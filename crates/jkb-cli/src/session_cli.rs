@@ -881,14 +881,17 @@ pub(crate) fn work(
             adopt,
         };
         open_worktree(kb, &facts.uid, &owner, &open).map_err(|e| match &passed_over {
-            // The `.jkb/work` fallback failed — inside the sandbox it always does — so the
-            // operator is told why the worktree they stand in was not used instead.
-            Some(why) if !adopt => e.context(format!(
+            // The `.jkb/work` fallback failed because the worktree registry refuses the write —
+            // inside the sandbox it always does — so the operator is told why the worktree they
+            // stand in was not used instead. Any other failure is reported as itself.
+            Some(why) if !adopt && session::worktree_registry_refused(&ctx.root) => {
+                e.context(format!(
                 "this worktree was not adopted as the session: {why} — and {} could not be made \
                  instead. Run it from a clean worktree that is detached or on Claude Code's own \
                  branch, or where `git worktree add` can run (the host).",
                 worktree.display()
-            )),
+            ))
+            }
             _ => e,
         })?;
     }
@@ -944,33 +947,34 @@ fn drop_vanished(
     // branch anywhere else refuse a branch a registration holds (measured on git 2.51.1, for a
     // registration whose directory is gone). Dropped by path, never by a prune.
     let forgot = gitrepo::forget_worktree(root, worktree);
-    // A checkout that vanished elsewhere while this run stands in its own Claude Code worktree is not
-    // reopened at its old path — `git worktree add` is what cannot run there — and adopting this one
-    // would leave the claim just taken naming the vanished path. So this run stops, with its claim
-    // released, whether or not the registration could be dropped: inside the sandbox it cannot (it
-    // is another worktree's `.git/worktrees` entry), and returning that error through `?` kept the
-    // claim, so every re-run claimed again and failed the same way.
+    // ANY failure to drop it stops the run with its claim released and the host-side remedy —
+    // whatever worktree this run stands in. Inside the sandbox it is another worktree's read-only
+    // `.git/worktrees` entry, and returning that error through `?` kept the claim just taken, so
+    // every re-run claimed again and failed the same way.
+    if let Err(e) = forgot {
+        let _ = kb.release(uid, owner);
+        anyhow::bail!(
+            "{uid}'s checkout {gone} is gone, but git still registers it, and its registration \
+             could not be dropped from here ({e:#}). Nothing else changed. Drop that one \
+             registration where `.git/worktrees` is writable (the host): `git -C {root} worktree \
+             remove {gone}` — never `git worktree prune` — then run `jkb task work {uid}` again.",
+            gone = worktree.display(),
+            root = root.display()
+        );
+    }
+    // Dropped. A checkout that vanished elsewhere while this run stands in its own Claude Code
+    // worktree is not reopened at its old path — `git worktree add` is what cannot run there — and
+    // adopting this one would leave the claim just taken naming the vanished path: this run stops,
+    // claim released, and a re-run finds no live checkout and adopts this one.
     if elsewhere {
         let _ = kb.release(uid, owner);
-        match forgot {
-            Err(e) => anyhow::bail!(
-                "{uid}'s checkout {gone} is gone, but git still registers it, and its registration \
-                 could not be dropped from here ({e:#}). Nothing else changed. Drop that one \
-                 registration where `.git/worktrees` is writable (the host): `git -C {root} \
-                 worktree remove {gone}` — never `git worktree prune` — then run `jkb task work \
-                 {uid}` here again.",
-                gone = worktree.display(),
-                root = root.display()
-            ),
-            Ok(()) => anyhow::bail!(
-                "{uid}'s checkout {} is gone, and its registration was dropped — nothing else \
-                 changed. Run `jkb task work {uid}` again to open the session here, in this \
-                 worktree.",
-                worktree.display()
-            ),
-        }
+        anyhow::bail!(
+            "{uid}'s checkout {} is gone, and its registration was dropped — nothing else \
+             changed. Run `jkb task work {uid}` again to open the session here, in this worktree.",
+            worktree.display()
+        );
     }
-    forgot
+    Ok(())
 }
 
 /// How `task work` came by its checkout, for its report.

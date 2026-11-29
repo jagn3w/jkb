@@ -1621,6 +1621,17 @@ pub fn switch_in_place(dir: &Path, worktree: &Path, branch: &str, start: &str) -
     Ok(())
 }
 
+/// The git directory of the checkout at `dir` and its repository's common directory, both absolute
+/// and canonical — `None` when `dir` is not a checkout git can read. A linked worktree's git
+/// directory is `<common>/worktrees/<name>`; the main checkout's is the common directory itself.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed, or refuses a git directory redirected elsewhere
+/// (see [`check_layout`]).
+pub fn git_dirs(dir: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    check_layout(dir)
+}
+
 /// Whether a rebase is in progress in the worktree at `dir` — what a landing killed mid-graft
 /// leaves (`rebase-merge` or `rebase-apply` in its own git directory).
 ///

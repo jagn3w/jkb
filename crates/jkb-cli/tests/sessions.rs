@@ -7902,3 +7902,111 @@ fn reap_reports_its_agent_branch_deletions_when_the_record_sweep_fails() {
         "{out:?}"
     );
 }
+
+/// The same vanished checkout met from a Claude Code worktree jkb may NOT adopt (detached, with an
+/// untracked file): the registration still cannot be dropped, and the claim is released and the
+/// host remedy given all the same — not only when this worktree was adoptable.
+#[cfg(unix)]
+#[test]
+fn a_vanished_checkout_refuses_and_frees_the_claim_from_a_worktree_it_cannot_adopt() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let uid = f.add_task("vanished, refused worktree");
+    let s = f.work(&uid);
+    std::fs::remove_dir_all(s["worktree"].as_str().unwrap()).unwrap();
+    let cc = claude_code_worktree(&f.repo, "agent-scratch");
+    std::fs::write(cc.join("scratch.txt"), "notes\n").unwrap();
+    let registry = f.repo.join(".git/worktrees");
+    std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out = jkb_in(&f, &cc)
+        .args(["task", "work", &uid])
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("worktree remove"), "{stderr}");
+    assert_eq!(claim_of(&f.db, &uid), None, "the run's claim is released");
+}
+
+/// Grafting in the caller's own worktree, a target checked out in a worktree whose git directory
+/// cannot be written (every other worktree's, inside the sandbox) is refused in the preflight —
+/// before the gate runs — with the host remedy, not after the gate when the fast-forward fails.
+#[cfg(unix)]
+#[test]
+fn a_target_held_by_an_unwritable_checkout_is_refused_before_the_gate() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let uid = f.add_task("target held read-only");
+    git(&f.repo, &["branch", "held", "main"]);
+    let holder = f.home.path().join("holder");
+    git(
+        &f.repo,
+        &["worktree", "add", "-q", holder.to_str().unwrap(), "held"],
+    );
+    let cc = claude_code_worktree(&f.repo, "agent-impl");
+    jkb_in(&f, &cc)
+        .args(["task", "work", &uid, "--onto", "held"])
+        .assert()
+        .success();
+    commit_in(&cc, "held.txt", "x\n", "add held");
+    let lander = claude_code_worktree(&f.repo, "agent-coord");
+    let admin = f.repo.join(".git/worktrees/holder");
+    let ran = f.home.path().join("gate-ran");
+    let gate = format!("touch {}", ran.display());
+    std::fs::set_permissions(&admin, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out = jkb_in(&f, &lander)
+        .args(["task", "land", &uid, "--gate", &gate, "--no-review"])
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&admin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("cannot be written from here"), "{stderr}");
+    assert!(stderr.contains("switch --detach"), "{stderr}");
+    assert!(!ran.exists(), "refused before the gate ran");
+    assert_eq!(git(&holder, &["symbolic-ref", "--short", "HEAD"]), "held");
+}
+
+/// On the host, a fallback that fails for a reason of its own is reported as itself: the "this
+/// worktree was passed over" sentence, with its advice to go where `git worktree add` can run, is
+/// for the sandbox's refused registry only.
+#[test]
+fn a_fallback_that_fails_for_its_own_reason_does_not_blame_the_passed_over_worktree() {
+    let f = Fixture::new();
+    let cc = claude_code_worktree(&f.repo, "agent-person");
+    git(&cc, &["switch", "-q", "-c", "jagnew/feature"]);
+    // `.jkb/work` and `.jkb/graft` are files, so neither fallback can be made — for no sandbox reason.
+    std::fs::create_dir_all(f.repo.join(".jkb")).unwrap();
+    std::fs::write(f.repo.join(".jkb/work"), "").unwrap();
+    let out = jkb_in(&f, &cc)
+        .args(["task", "work", &f.add_task("work fallback")])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(!stderr.contains("was not adopted"), "{stderr}");
+
+    std::fs::remove_file(f.repo.join(".jkb/work")).unwrap();
+    let uid = f.add_task("land fallback");
+    let s = f.work(&uid);
+    commit_in(
+        Path::new(s["worktree"].as_str().unwrap()),
+        "fb.txt",
+        "x\n",
+        "add fb",
+    );
+    std::fs::write(f.repo.join(".jkb/graft"), "").unwrap();
+    let out = jkb_in(&f, &cc)
+        .args(["task", "land", &uid, "--gate", "true", "--no-review"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("did not graft in this worktree"),
+        "{stderr}"
+    );
+}

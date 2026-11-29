@@ -4734,11 +4734,13 @@ fn land_checkouts(
         Ok((target_dir, graft.dir().to_path_buf()))
     };
     ready().map_err(|e| match graft {
-        // `.jkb/graft` or `.jkb/base` could not be made — inside the sandbox they never can — so
-        // the operator is told why the worktree they stand in was passed over, with its remedy.
+        // `.jkb/graft` or `.jkb/base` could not be made BECAUSE the worktree registry refuses the
+        // write — inside the sandbox it always does — so the operator is told why the worktree they
+        // stand in was passed over, with its remedy. Any other failure is reported as itself: on
+        // the host, advice to "land where `git worktree add` can run" is advice to be where they are.
         session::GraftPlace::Jkb {
             refused: Some(why), ..
-        } => e.context(format!(
+        } if session::worktree_registry_refused(&ctx.root) => e.context(format!(
             "the landing did not graft in this worktree: {why}. Land from a clean worktree that \
              is detached or on Claude Code's own branch, or where `git worktree add` can run (the \
              host)."
@@ -4762,7 +4764,9 @@ fn existing_checkout_of(ctx: &repo::RepoCtx, onto: &str) -> Result<Option<PathBu
             ctx.root.display()
         )
     })?;
-    Ok(staging::land_target_in(&worktrees, &ctx.root, onto, true).map(|d| d.path().to_owned()))
+    staging::land_target_in(&worktrees, &ctx.root, onto, true)
+        .map(|found| found.map(|d| d.path().to_owned()))
+        .map_err(anyhow::Error::msg)
 }
 
 /// The checkout a landing advances `onto` in: wherever `onto` is already checked out, else a

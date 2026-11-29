@@ -258,22 +258,62 @@ pub fn graft_place_for(repo_root: &Path, own: Option<&OwnWorktree>, onto: &str) 
 /// with the registration when Claude Code removes the worktree.
 const ADOPTED_MARKER: &str = "jkb-session";
 
-/// `<repo>/.git/worktrees/<name>`: the git directory of the linked worktree at `worktree`, named by
-/// the `gitdir:` its `.git` file points at, else by the worktree's own directory name (a worktree
-/// whose directory is gone has no `.git` file to read). Read from the common directory under
-/// `repo_root` rather than from the path the file names, so the answer is the same on either side
-/// of the container bind.
+/// The git directory of the linked worktree at `worktree` (`<common>/worktrees/<name>`), as git
+/// itself resolves it — so a repository whose `.git` is a gitfile (`--separate-git-dir`, a
+/// submodule) is answered where its git directory really is, not at `<repo_root>/.git`.
+///
+/// A worktree whose directory is gone cannot be asked; its git directory is found by name under the
+/// repository's common directory, which is where git keeps the registration. A checkout whose
+/// answer is the common directory itself is not a linked worktree (its `.git` file is gone and git
+/// walked up to the main checkout) and gets that same by-name answer, never the main one.
 fn admin_dir(repo_root: &Path, worktree: &Path) -> Option<PathBuf> {
-    let from_file = fs::read_to_string(worktree.join(".git"))
+    if let Ok(Some((git_dir, common))) = gitrepo::git_dirs(worktree) {
+        if git_dir != common {
+            return Some(git_dir);
+        }
+    }
+    let (_, common) = gitrepo::git_dirs(repo_root).ok().flatten()?;
+    Some(common.join("worktrees").join(worktree.file_name()?))
+}
+
+/// Whether this process may create a file in `dir` — asked of the kernel, by creating and removing
+/// an empty probe file, not inferred from mode bits: the sandbox's read-only binds keep the bits a
+/// writable directory has. `No` only for a refusal (`EROFS`, `EACCES`, `EPERM`); any other failure,
+/// a directory that is not there included, is `Unknown`.
+#[must_use]
+pub fn may_write_in(dir: &Path) -> Fact {
+    let probe = dir.join(format!(".jkb-write-probe-{}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            Fact::Yes
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            Fact::No
+        }
+        Err(_) => Fact::Unknown,
+    }
+}
+
+/// Whether `git worktree add` is refused here because the repository's worktree registry
+/// (`<common>/worktrees`) cannot be written — the agent sandbox's read-only bind. Only a proven
+/// refusal is `true`: it is what licenses blaming a failed `.jkb/work` or `.jkb/graft` on the
+/// sandbox and pointing at the worktree that was passed over.
+#[must_use]
+pub fn worktree_registry_refused(repo_root: &Path) -> bool {
+    gitrepo::git_dirs(repo_root)
         .ok()
-        .and_then(|t| {
-            t.trim()
-                .strip_prefix("gitdir:")
-                .map(|p| PathBuf::from(p.trim()))
-        })
-        .and_then(|p| p.file_name().map(std::ffi::OsStr::to_os_string));
-    let name = from_file.or_else(|| worktree.file_name().map(std::ffi::OsStr::to_os_string))?;
-    Some(repo_root.join(".git").join("worktrees").join(name))
+        .flatten()
+        .is_some_and(|(_, common)| may_write_in(&common.join("worktrees")).is_no())
 }
 
 /// Record that jkb adopted the Claude Code worktree at `worktree` as the session on `branch` —
@@ -1554,6 +1594,47 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].path.ends_with(".claude/worktrees/stray"));
         assert!(found[0].stub);
+    }
+
+    /// A repository whose `.git` is a gitfile (`--separate-git-dir`) keeps its worktree registry
+    /// elsewhere: the adoption record is written and read where git says it is, never at
+    /// `<repo>/.git/worktrees`, which is not a directory there.
+    #[test]
+    fn an_adoption_is_recorded_where_git_keeps_the_worktree_with_a_separate_git_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        let git_dir = t.path().join("elsewhere.git");
+        git(
+            t.path(),
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                &git_dir.to_string_lossy(),
+                &repo.to_string_lossy(),
+            ],
+        );
+        fs::write(repo.join("base.txt"), "base").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let cc = repo.join(".claude/worktrees/agent-1");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &cc.to_string_lossy(),
+                "main",
+            ],
+        );
+        super::mark_adopted(&repo, &cc, "task/sep").unwrap();
+        assert!(git_dir.join("worktrees/agent-1/jkb-session").exists());
+        assert!(super::adopted_for(&repo, &cc, "task/sep"));
+        assert!(!super::adopted_for(&repo, &cc, "task/other"));
     }
 
     /// A session root that cannot be read is reported, and does not hide what the other holds.

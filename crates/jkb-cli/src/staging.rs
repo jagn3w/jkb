@@ -532,15 +532,40 @@ pub(crate) fn land_dir_in(
 /// `.git/worktrees` write the sandbox refuses), and a target checked out nowhere is moved by ref
 /// (`gitrepo::advance_ref`) — so a `.jkb/base` left dirty on some other branch is not this
 /// landing's business.
+///
+/// `Err` is a refusal, as a sentence with its remedy: grafting in the caller's own worktree, a
+/// checkout that has `onto` but whose git directory this process cannot write (inside the sandbox,
+/// every other worktree's `.git/worktrees/<name>`, measured with access(2)). The fast-forward after
+/// the gate writes there, so it would fail only after the whole gate had run, every retry. Moving
+/// the ref instead is not safe while a checkout holds it — that checkout's tree would describe the
+/// old tip — so it is refused here, before the gates, and the In Flight row says the same.
 pub(crate) fn land_target_in(
     worktrees: &[gitrepo::Worktree],
     root: &std::path::Path,
     onto: &str,
     own_graft: bool,
-) -> Option<LandDir> {
+) -> std::result::Result<Option<LandDir>, String> {
     match land_dir_in(worktrees, root, onto) {
-        Some(LandDir::Base(_)) if own_graft => None,
-        other => other,
+        Some(LandDir::Base(_)) if own_graft => Ok(None),
+        Some(LandDir::Checkout(dir)) if own_graft => {
+            let refused = gitrepo::git_dirs(&dir)
+                .ok()
+                .flatten()
+                .filter(|(git_dir, _)| session::may_write_in(git_dir).is_no());
+            match refused {
+                Some((git_dir, _)) => Err(format!(
+                    "{} has {onto} checked out, and its git directory {} cannot be written from \
+                     here, so the fast-forward after the gate would fail. Land from where it can be \
+                     written (the host), or free {onto} there first (`git -C {} switch --detach`, \
+                     run on the host) so the landing moves the ref instead.",
+                    dir.display(),
+                    git_dir.display(),
+                    dir.display()
+                )),
+                None => Ok(Some(LandDir::Checkout(dir))),
+            }
+        }
+        other => Ok(other),
     }
 }
 
@@ -585,8 +610,11 @@ pub(crate) fn target_dirty_reason(
     let Some(worktrees) = worktrees else {
         return Ok(Some(worktree_listing_refusal(root)));
     };
-    let Some(dir) = land_target_in(worktrees, root, onto, own_graft).map(|d| d.path().to_owned())
-    else {
+    let dir = match land_target_in(worktrees, root, onto, own_graft) {
+        Ok(found) => found.map(|d| d.path().to_owned()),
+        Err(refused) => return Ok(Some(refused)),
+    };
+    let Some(dir) = dir else {
         return Ok(None);
     };
     // Memoized per directory: staging branches usually have no checkout of their own, so
