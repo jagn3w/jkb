@@ -914,7 +914,26 @@ fn the_slash_command_reads_the_frontier_by_phase_with_a_designer_budget() {
     assert!(md.contains("integration_worktree=\"$INTEG_WT\""));
     assert!(md.contains("--git-common-dir"), "REPO is the main checkout");
     assert!(md.contains("Never pass `--ignore-other-worktrees`"));
-    assert!(md.contains("The worktree must be clean\nafter the switch"));
+    // Clean BEFORE the switch (a switch carries changes over), and the held-branch check is about
+    // OTHER worktrees: this one already on `$INTEG` is a re-run, not an obstacle.
+    let clean = md
+        .find("**This worktree must be clean**")
+        .expect("the clean check");
+    let held = md
+        .find("**Find any OTHER worktree that already has `$INTEG` checked out**")
+        .expect("the held-branch check");
+    let switch = md.find("git switch \"$INTEG\"").expect("the switch");
+    assert!(
+        clean < switch && held < switch,
+        "both checks come before the switch"
+    );
+    assert!(md.contains("is not `$INTEG_WT`"));
+    assert!(md.contains("the switch below is a no-op, and the run continues"));
+    // The coordinator template says the same.
+    let packaged =
+        std::fs::read_to_string(crate::manifest_dir().join("src/workflow/agents.json")).unwrap();
+    assert!(packaged.contains("BEFORE it was switched to {{integration}}"));
+    assert!(packaged.contains("Only ANOTHER"));
     assert!(md.contains("The design gate is ON"));
     assert!(md.contains("The design gate is OFF"));
     assert!(md.contains("no run builds a finding"));

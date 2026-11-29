@@ -185,32 +185,36 @@ agent sandbox `.git/worktrees` is read-only except for the session's own worktre
 ```sh
 INTEG="${BRANCH:-fleet/$BASE}"
 git show-ref --verify --quiet "refs/heads/$INTEG" || git branch "$INTEG" "$BASE"
+INTEG_WT="$(git rev-parse --show-toplevel)"
+git status --porcelain
 git worktree list --porcelain
 ```
 
-**Before switching, find any worktree that already has `$INTEG` checked out** (a `branch
-refs/heads/$INTEG` line in that listing). Git checks a branch out in one worktree only, so
-`git switch "$INTEG"` would be refused. If one does, stop and tell the user which: resume the run
-from that worktree, or have them remove it by name from outside the sandbox (`git worktree remove
-<path>`; never a bare `git worktree prune`, which unregisters every worktree this side cannot see).
-Never pass `--ignore-other-worktrees`: two worktrees on one branch go stale under each other after
-every merge-queue landing. **Migrating from an older run:** a `.swarm/integration` or
-`.swarm/integration-main` worktree left by the instructions before this one holds its branch the
-same way; it is removed the same way, by name, from the host.
+Run those as separate commands if the harness refuses the `$(…)`; `INTEG_WT` is this worktree's
+own top-level directory. Then, **before switching**:
 
-Otherwise switch, and take the worktree's top-level directory:
+- **This worktree must be clean** (`git status --porcelain` prints nothing). `git switch` carries
+  uncommitted changes onto the integration branch, and the merge queue refuses to graft in a
+  worktree with changes, so a run started over one would spend an implementer and a reviewer per
+  group and then stall every landing. If it is not clean, stop, and start again from a fresh
+  worktree (EnterWorktree) or once the user has committed or discarded what is there.
+- **Find any OTHER worktree that already has `$INTEG` checked out**: a record in that listing whose
+  `worktree` line is not `$INTEG_WT` and whose `branch` line is `refs/heads/$INTEG`. Git checks a
+  branch out in one worktree only, so `git switch "$INTEG"` would be refused. If one does, stop and
+  tell the user which: resume the run from that worktree, or have them remove it by name from
+  outside the sandbox (`git worktree remove <path>`; never a bare `git worktree prune`, which
+  unregisters every worktree this side cannot see). Never pass `--ignore-other-worktrees`: two
+  worktrees on one branch go stale under each other after every merge-queue landing. **Migrating
+  from an older run:** a `.swarm/integration` or `.swarm/integration-main` worktree left by the
+  instructions before this one holds its branch the same way; it is removed the same way, by name,
+  from the host. If it is THIS worktree that already has `$INTEG` (a re-run), that is no
+  obstacle: the switch below is a no-op, and the run continues.
+
+Then switch:
 
 ```sh
 git switch "$INTEG"
-INTEG_WT="$(git rev-parse --show-toplevel)"
-git status --porcelain
 ```
-
-Run those as separate commands if the harness refuses the `$(…)`. **The worktree must be clean
-after the switch** (`git status --porcelain` prints nothing): the merge queue refuses to graft in a
-worktree with changes, so a run started over one would spend an implementer and a reviewer per
-group and then stall every landing. If it is not, stop, and start again from a fresh worktree
-(EnterWorktree) or once the user has committed or discarded what is there.
 
 Claims are owned by a live process, so a crashed run's claims can be told from this one's. Start a
 keepalive with the Bash tool's `run_in_background: true`, and use its pid:
