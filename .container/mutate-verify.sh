@@ -721,7 +721,9 @@ run "GIT_CONFIG_NOSYSTEM is set in the container" "GIT_CONFIG_NOSYSTEM is set" \
 
 # ONE GIT ON EVERY PATH: undo the Dockerfile's divert, so /usr/bin/git is apt's 2.43 again -- the git
 # Claude Code spawns with PATH /usr/bin:/bin, which refuses extensions.relativeWorktrees.
-mutant jkb-dev-distro-git "rm /usr/bin/git && dpkg-divert --local --rename --remove /usr/bin/git"
+# The command ends by checking the defect is back: an apt git that reads such a repo would make this
+# a no-op mutant, which must fail to build (SKIPPED) rather than report 3g as MISSED.
+mutant jkb-dev-distro-git "rm /usr/bin/git && dpkg-divert --local --rename --remove /usr/bin/git && p=\$(mktemp -d) && git init -q \$p && git -C \$p config core.repositoryformatversion 1 && git -C \$p config extensions.relativeWorktrees true && ! env -i PATH=/usr/bin:/bin git -C \$p config --local --list >/dev/null 2>&1"
 run "/usr/bin/git is the distro's older git again" "cannot read a repo with extensions.relativeWorktrees" \
     "${HEALTHY[@]}"
 
