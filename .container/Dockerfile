@@ -247,6 +247,23 @@ RUN mkdir -p /home/vscode/.jkb/claude-memory /home/vscode/.jkb/logs /home/vscode
 # alternatives; check-config.sh pins the value, verify.sh the running container.
 RUN git config --system --add safe.directory '/home/vscode/repos/*' && chmod 0644 /etc/gitconfig
 
+# ONE GIT ON EVERY PATH. The base image ships git 2.51.1 at /usr/local/bin and apt's `git` above puts
+# 2.43.0 at /usr/bin. Claude Code spawns git with its own PATH, /usr/bin:/bin, so it got 2.43, which
+# refuses this repo's `extensions.relativeWorktrees` (git 2.48+, set by the host's git), and its
+# worktree creation failed "Could not read the repository git config to neutralize filter drivers"
+# (measured 2026-11-29, README "One git on every path"). The distro binary is diverted, not deleted,
+# so apt still owns its files; the probe fails the BUILD if the base image stops shipping a git that
+# reads such a repo, rather than every agent worktree.
+RUN test -x /usr/local/bin/git \
+    && dpkg-divert --local --rename --add /usr/bin/git \
+    && ln -s /usr/local/bin/git /usr/bin/git \
+    && probe="$(mktemp -d)" \
+    && /usr/bin/git init -q "$probe" \
+    && /usr/bin/git -C "$probe" config core.repositoryformatversion 1 \
+    && /usr/bin/git -C "$probe" config extensions.relativeWorktrees true \
+    && env -i PATH=/usr/bin:/bin git -C "$probe" config --local --list >/dev/null \
+    && rm -rf "$probe"
+
 # --- non-root from here on ------------------------------------------------------------------
 USER vscode
 ENV PATH=/home/vscode/.local/bin:/home/vscode/.cargo/bin:$PATH

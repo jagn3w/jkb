@@ -2132,6 +2132,22 @@ else
     bad "GIT_CONFIG_NOSYSTEM is set in the container's environment — git skips /etc/gitconfig, and with it the repos bind's safe.directory grant"
 fi
 
+# 3g. ONE GIT ON EVERY PATH (README, "One git on every path"). Claude Code spawns git with PATH
+#     /usr/bin:/bin, so the git there must read a repo with extensions.relativeWorktrees, or its
+#     worktree creation refuses ("Could not read the repository git config"). Asked of a probe
+#     repo, the way the Dockerfile asks it, and with that PATH and nothing else.
+#     The probe is built with an emptied environment too, so a caller's GIT_DIR cannot redirect it.
+rw_probe="$(mktemp -d)"
+if env -i HOME="$HOME" PATH="$PATH" git init -q "$rw_probe" 2>/dev/null \
+    && env -i HOME="$HOME" PATH="$PATH" git -C "$rw_probe" config core.repositoryformatversion 1 \
+    && env -i HOME="$HOME" PATH="$PATH" git -C "$rw_probe" config extensions.relativeWorktrees true \
+    && env -i HOME="$HOME" PATH=/usr/bin:/bin git -C "$rw_probe" config --local --list >/dev/null 2>&1; then
+    ok "the git on Claude Code's PATH (/usr/bin:/bin) reads a repo with extensions.relativeWorktrees"
+else
+    bad "the git on /usr/bin:/bin ($(env -i PATH=/usr/bin:/bin git --version 2>&1)) cannot read a repo with extensions.relativeWorktrees — Claude Code's worktrees fail here (rebuild the image)"
+fi
+rm -rf "$rw_probe"
+
 # 4. ...and these must be present, or the container is merely empty rather than confined.
 # THE MOUNT, asked of the kernel — and asked about THIS checkout rather than about a path.
 #

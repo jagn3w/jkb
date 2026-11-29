@@ -1251,6 +1251,35 @@ ownership is native.
 `/etc/gitconfig` is root-owned and not writable by `vscode`, and that `GIT_CONFIG_NOSYSTEM` is unset;
 `mutate-verify.sh` breaks each.
 
+## One git on every path
+
+**The defect.** After the 2026-11-28 rebuild (Claude Code 2.1.332), every `isolation: worktree` agent
+failed to start with "Could not read the repository git config to neutralize filter drivers". Before
+it creates a worktree, Claude Code lists the repository's config (`git config --local --includes -z
+--list`, then `--worktree`) to neutralize its filter drivers. It spawns that git with its own PATH,
+`/usr/bin:/bin:/usr/sbin:/sbin`, and treats any exit it does not recognize as unreadable.
+
+**The cause, measured 2026-11-29.** The image had two gits: the base image's 2.51.1 at
+`/usr/local/bin/git`, first on every shell's PATH, and apt's 2.43.0 at `/usr/bin/git`. The repo's
+config sets `extensions.relativeWorktrees` (git 2.48+, written by the host's git), and 2.43 refuses
+such a repo outright. `env -i HOME=$HOME PATH=/usr/bin:/bin git config --local --includes -z --list`
+in the repo exited 128 ("unknown repository extension found: relativeworktrees", then "--local can only
+be used inside a git repository"). The same command with `/usr/local/bin/git` exited 0, and its
+`--worktree` gave the "worktreeConfig is not enabled" refusal that Claude Code accepts as empty.
+
+**The fix.** The Dockerfile diverts the distro binary (`dpkg-divert --local --rename`, so apt still
+owns its files) and links `/usr/bin/git` to `/usr/local/bin/git`, so every PATH gets one git. A probe
+repo with `extensions.relativeWorktrees`, read with PATH `/usr/bin:/bin` and nothing else, fails the
+build if the base image ever stops shipping a git that reads it. `verify.sh` (3g) asks the same of the
+running container: the probe failed on the old image and passed with 2.51.1. Dropping
+`relativeWorktrees` from the repo was rejected, because the relative paths are what let the host and
+the container resolve the same worktrees.
+
+**What it does not fix.** In the sandbox, `.git/worktrees` stays read-only apart from Claude Code's own
+worktrees, so `git worktree add` from a sandboxed shell still fails. That is by design. jkb adopts
+Claude Code's worktrees inside the sandbox instead of creating its own (decided 2026-11-29, task
+`claude-code-2-1-332-container-re`).
+
 ## Sibling-repo toolchains: Ruby and PostgreSQL
 
 One container serves every repo under `~/repos`, so when a sibling needs a toolchain, it goes in
