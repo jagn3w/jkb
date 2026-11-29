@@ -778,9 +778,13 @@ pub(crate) fn work(
     let branch = session::branch_for(&name);
     // Run from inside a Claude Code worktree, the session is THAT worktree, switched to the task's
     // branch in place: inside the sandbox `.git/worktrees` is read-only but for the session's own,
-    // so `git worktree add` cannot run (`session::adoptable_worktree`).
-    let own = session::adoptable_worktree(&ctx.root, &cwd)?;
-    let worktree = session_checkout(&ctx.root, &sessions, own.as_deref(), &branch, &name)?;
+    // so `git worktree add` cannot run. Only when `OwnWorktree::refusal` allows — clean, and
+    // detached or on Claude Code's own branch; otherwise this falls back to `.jkb/work`, and says
+    // why the worktree was passed over if that cannot be made either.
+    let found = session::own_worktree(&ctx.root, &cwd)?;
+    let passed_over = found.as_ref().and_then(|o| o.refusal(None));
+    let own = found.filter(|o| o.refusal(None).is_none()).map(|o| o.path);
+    let worktree = session_checkout(&ctx.root, &sessions, own.as_deref(), &branch, &name);
     let adopt = own
         .as_deref()
         .is_some_and(|o| session::same_path(o, &worktree));
@@ -858,22 +862,14 @@ pub(crate) fn work(
     // release that claim.
     let vanished = resumed && presence::present_under(&worktree, &ctx.root).fact().is_no();
     if vanished {
-        // Git still registers it — the sweep's own unregister is best-effort, and a checkout removed
-        // by hand was never unregistered — and `git worktree add` refuses a registered path. Dropped
-        // by path.
-        gitrepo::forget_worktree(&ctx.root, &worktree)?;
-    }
-    // A checkout that vanished elsewhere while this run stands in its own Claude Code worktree is not
-    // reopened at its old path — `git worktree add` is what cannot run here — and adopting this one
-    // would leave the claim just taken naming the vanished path. Its registration is dropped above,
-    // so a re-run finds no live checkout and adopts this one.
-    if vanished && !adopt && own.is_some() {
-        let _ = kb.release(&facts.uid, &owner);
-        anyhow::bail!(
-            "{uid}'s checkout {} is gone, and its registration was dropped — nothing else changed. \
-             Run `jkb task work {uid}` again to open the session here, in this worktree.",
-            worktree.display()
-        );
+        drop_vanished(
+            kb,
+            &ctx.root,
+            &facts.uid,
+            &owner,
+            &worktree,
+            own.is_some() && !adopt,
+        )?;
     }
     let resumed = resumed && !vanished;
     if !resumed {
@@ -884,7 +880,17 @@ pub(crate) fn work(
             onto: &onto,
             adopt,
         };
-        open_worktree(kb, &facts.uid, &owner, &open)?;
+        open_worktree(kb, &facts.uid, &owner, &open).map_err(|e| match &passed_over {
+            // The `.jkb/work` fallback failed — inside the sandbox it always does — so the
+            // operator is told why the worktree they stand in was not used instead.
+            Some(why) if !adopt => e.context(format!(
+                "this worktree was not adopted as the session: {why} — and {} could not be made \
+                 instead. Run it from a clean worktree that is detached or on Claude Code's own \
+                 branch, or where `git worktree add` can run (the host).",
+                worktree.display()
+            )),
+            _ => e,
+        })?;
     }
     // Where the work is, now that it is there — only while this run still holds the claim, so a
     // run displaced meanwhile does not overwrite its successor's record. The place was judged by the
@@ -919,6 +925,52 @@ pub(crate) fn work(
         json,
     );
     Ok(())
+}
+
+/// A resumed checkout `task work` found PROVEN gone: drop its registration, by path.
+///
+/// Split out of [`work`] for length; `elsewhere` is "this run stands in its own Claude Code
+/// worktree, and the vanished checkout is not it".
+fn drop_vanished(
+    kb: &Kb<'_>,
+    root: &Path,
+    uid: &str,
+    owner: &str,
+    worktree: &Path,
+    elsewhere: bool,
+) -> Result<()> {
+    // Git still registers it — the sweep's own unregister is best-effort, and a checkout removed by
+    // hand was never unregistered — and both `git worktree add` at that path and `git switch` to its
+    // branch anywhere else refuse a branch a registration holds (measured on git 2.51.1, for a
+    // registration whose directory is gone). Dropped by path, never by a prune.
+    let forgot = gitrepo::forget_worktree(root, worktree);
+    // A checkout that vanished elsewhere while this run stands in its own Claude Code worktree is not
+    // reopened at its old path — `git worktree add` is what cannot run there — and adopting this one
+    // would leave the claim just taken naming the vanished path. So this run stops, with its claim
+    // released, whether or not the registration could be dropped: inside the sandbox it cannot (it
+    // is another worktree's `.git/worktrees` entry), and returning that error through `?` kept the
+    // claim, so every re-run claimed again and failed the same way.
+    if elsewhere {
+        let _ = kb.release(uid, owner);
+        match forgot {
+            Err(e) => anyhow::bail!(
+                "{uid}'s checkout {gone} is gone, but git still registers it, and its registration \
+                 could not be dropped from here ({e:#}). Nothing else changed. Drop that one \
+                 registration where `.git/worktrees` is writable (the host): `git -C {root} \
+                 worktree remove {gone}` — never `git worktree prune` — then run `jkb task work \
+                 {uid}` here again.",
+                gone = worktree.display(),
+                root = root.display()
+            ),
+            Ok(()) => anyhow::bail!(
+                "{uid}'s checkout {} is gone, and its registration was dropped — nothing else \
+                 changed. Run `jkb task work {uid}` again to open the session here, in this \
+                 worktree.",
+                worktree.display()
+            ),
+        }
+    }
+    forgot
 }
 
 /// How `task work` came by its checkout, for its report.
@@ -975,37 +1027,19 @@ fn report_work(
 ///
 /// In order: a live checkout of `branch`, wherever it is — under either session root, so a session
 /// is resumed and never forked; else the caller's own Claude Code worktree (`own`), adopted; else
-/// `<repo>/.jkb/work/<name>`. An `own` that already holds ANOTHER session's branch is refused:
-/// switching it would end that session under whoever is working in it.
-///
-/// # Errors
-/// Refuses `own` when it holds another session.
+/// `<repo>/.jkb/work/<name>`. `own` is only ever one `session::OwnWorktree::refusal` allowed, so it
+/// is detached or on Claude Code's own branch and cannot be holding another session.
 pub(crate) fn session_checkout(
     root: &Path,
     sessions: &[session::Session],
     own: Option<&Path>,
     branch: &str,
     name: &str,
-) -> Result<PathBuf> {
+) -> PathBuf {
     if let Some(live) = sessions.iter().find(|s| s.branch == branch) {
-        return Ok(live.worktree.clone());
+        return live.worktree.clone();
     }
-    let Some(own) = own else {
-        return Ok(session::worktree_path(root, name));
-    };
-    if let Some(other) = sessions
-        .iter()
-        .find(|s| session::same_path(&s.worktree, own))
-    {
-        anyhow::bail!(
-            "{} already holds the session {} (on {}) — switching it to {branch} would end that \
-             session. Work this task from a worktree of its own, or finish that one first.",
-            own.display(),
-            other.name,
-            other.branch
-        );
-    }
-    Ok(own.to_path_buf())
+    own.map_or_else(|| session::worktree_path(root, name), Path::to_path_buf)
 }
 
 /// The session `task work` opens for a task: the one it already has, or a fresh name.
@@ -2174,7 +2208,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     /// `task work`'s checkout: a live one of the branch wherever it is, else the caller's own Claude
-    /// Code worktree, else `.jkb/work/<name>` — and never an own worktree holding another session.
+    /// Code worktree, else `.jkb/work/<name>`.
     #[test]
     fn task_work_resumes_a_live_checkout_else_adopts_its_own_worktree() {
         use crate::session::Session;
@@ -2188,25 +2222,20 @@ mod tests {
         };
         let elsewhere = [live("t", "/r/.claude/worktrees/agent-2")];
         assert_eq!(
-            super::session_checkout(root, &elsewhere, Some(&own), "task/t", "t").unwrap(),
+            super::session_checkout(root, &elsewhere, Some(&own), "task/t", "t"),
             PathBuf::from("/r/.claude/worktrees/agent-2"),
             "a live checkout is resumed, not forked into this worktree"
         );
         assert_eq!(
-            super::session_checkout(root, &[], Some(&own), "task/t", "t").unwrap(),
+            super::session_checkout(root, &[], Some(&own), "task/t", "t"),
             own,
             "no checkout yet: this worktree is adopted"
         );
         assert_eq!(
-            super::session_checkout(root, &[], None, "task/t", "t").unwrap(),
+            super::session_checkout(root, &[], None, "task/t", "t"),
             PathBuf::from("/r/.jkb/work/t"),
             "outside a Claude Code worktree, as before"
         );
-        let mine = [live("other", "/r/.claude/worktrees/agent-1")];
-        let e = super::session_checkout(root, &mine, Some(&own), "task/t", "t")
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("already holds the session other"), "{e}");
     }
 
     /// `task work`'s pre-check honours whatever refusal `task.facts` reports, whatever the status.

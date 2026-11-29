@@ -7605,10 +7605,20 @@ fn task_work_in_a_claude_code_worktree_adopts_it_and_land_grafts_in_the_landers_
     assert_eq!(again["resumed"], serde_json::Value::Bool(true));
     assert_eq!(again["worktree"], s["worktree"]);
 
-    in_dir(&cc, &["task", "work", &other])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("already holds the session"));
+    // A worktree already holding a session is not adopted for another task: that task gets a
+    // `.jkb/work` checkout of its own (this is not the sandbox, so one can be made), and this
+    // worktree stays on its branch.
+    let out = in_dir(&cc, &["task", "work", &other, "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let o: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(o["adopted"], serde_json::Value::Bool(false));
+    assert!(
+        o["worktree"].as_str().unwrap().contains("/.jkb/work/"),
+        "{o}"
+    );
+    assert_eq!(git(&cc, &["symbolic-ref", "--short", "HEAD"]), branch);
 
     f.jkb()
         .args(["task", "sessions"])
@@ -7727,4 +7737,168 @@ fn reap_deletes_spent_agent_branches_only_when_asked() {
         "it carries a commit trunk lacks"
     );
     assert!(has("worktree-agent-held"), "it is checked out");
+}
+
+/// `jkb` run from `dir` against the fixture's database.
+fn jkb_in(f: &Fixture, dir: &Path) -> Command {
+    let mut cmd = jkb(Some(&f.db));
+    cmd.current_dir(dir);
+    cmd
+}
+
+/// A Claude Code worktree that has the land target checked out — the coordinator's integration
+/// worktree — is never detached to graft in. The landing grafts in `.jkb/graft` (this is not the
+/// sandbox, so it can be made) and fast-forwards the target in that worktree, which stays on it.
+#[test]
+fn a_land_from_a_claude_code_worktree_on_the_target_keeps_it_on_its_branch() {
+    let f = Fixture::new();
+    let uid = f.add_task("land onto the lander's branch");
+    git(&f.repo, &["branch", "batch", "main"]);
+    let lander = claude_code_worktree(&f.repo, "agent-coord");
+    git(&lander, &["switch", "-q", "batch"]);
+    let cc = claude_code_worktree(&f.repo, "agent-impl");
+    jkb_in(&f, &cc)
+        .args(["task", "work", &uid, "--onto", "batch"])
+        .assert()
+        .success();
+    commit_in(&cc, "on-target.txt", "x\n", "add on-target");
+
+    jkb_in(&f, &lander)
+        .args(["task", "land", &uid, "--gate", "true", "--no-review"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("landed"));
+    assert_eq!(
+        git(&lander, &["symbolic-ref", "--short", "HEAD"]),
+        "batch",
+        "the worktree holding the target is still on it"
+    );
+    assert_eq!(git(&lander, &["rev-parse", "HEAD"]), tip(&f.repo, "batch"));
+    assert!(
+        lander.join("on-target.txt").exists(),
+        "fast-forwarded in place"
+    );
+    assert_eq!(f.status_of(&uid), "done");
+}
+
+/// The preflight judges the checkout the landing will actually advance. Grafting in the caller's
+/// own Claude Code worktree onto a target checked out nowhere, the landing moves the ref and never
+/// touches `.jkb/base` — so a `.jkb/base` left dirty on some other branch does not refuse it.
+#[test]
+fn a_dirty_base_checkout_does_not_refuse_a_landing_that_never_uses_it() {
+    let f = Fixture::new();
+    let uid = f.add_task("land past a dirty base");
+    git(&f.repo, &["branch", "other", "main"]);
+    git(&f.repo, &["branch", "batch-free", "main"]);
+    let base = f.repo.join(".jkb/base");
+    git(
+        &f.repo,
+        &["worktree", "add", "-q", base.to_str().unwrap(), "other"],
+    );
+    std::fs::write(base.join("someones.txt"), "work in progress\n").unwrap();
+    let cc = claude_code_worktree(&f.repo, "agent-impl");
+    jkb_in(&f, &cc)
+        .args(["task", "work", &uid, "--onto", "batch-free"])
+        .assert()
+        .success();
+    commit_in(&cc, "free.txt", "x\n", "add free");
+    let lander = claude_code_worktree(&f.repo, "agent-coord");
+
+    jkb_in(&f, &lander)
+        .args(["task", "land", &uid, "--gate", "true", "--no-review"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("landed"));
+    assert_eq!(git(&base, &["symbolic-ref", "--short", "HEAD"]), "other");
+    assert_eq!(
+        std::fs::read_to_string(base.join("someones.txt")).unwrap(),
+        "work in progress\n"
+    );
+    assert!(git(&f.repo, &["ls-tree", "-r", "--name-only", "batch-free"]).contains("free.txt"));
+}
+
+/// A Claude Code worktree on somebody's branch, or with somebody's edit, is not adopted: `task
+/// work` falls back to a `.jkb/work` checkout, and the worktree keeps its branch and its edit.
+#[test]
+fn task_work_does_not_adopt_a_claude_code_worktree_that_is_somebodys_work() {
+    let f = Fixture::new();
+    let work_from = |dir: &Path, uid: &str| {
+        let out = jkb_in(&f, dir)
+            .args(["task", "work", uid, "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let s: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(s["adopted"], serde_json::Value::Bool(false), "{s}");
+        assert!(
+            s["worktree"].as_str().unwrap().contains("/.jkb/work/"),
+            "{s}"
+        );
+    };
+
+    // Clean, but on a person's feature branch.
+    let on_branch = claude_code_worktree(&f.repo, "agent-person");
+    git(&on_branch, &["switch", "-q", "-c", "jagnew/feature"]);
+    work_from(&on_branch, &f.add_task("not on a feature branch"));
+    assert_eq!(
+        git(&on_branch, &["symbolic-ref", "--short", "HEAD"]),
+        "jagnew/feature"
+    );
+
+    // Detached, but carrying an edit.
+    let dirty = claude_code_worktree(&f.repo, "agent-dirty");
+    std::fs::write(dirty.join("README.md"), "an edit in progress\n").unwrap();
+    work_from(&dirty, &f.add_task("not over an edit"));
+    assert!(git(&dirty, &["status", "--porcelain"]).contains("README.md"));
+    assert_eq!(
+        std::fs::read_to_string(dirty.join("README.md")).unwrap(),
+        "an edit in progress\n"
+    );
+}
+
+/// A session whose checkout vanished but is still registered, met from a Claude Code worktree
+/// where that registration cannot be dropped (inside the sandbox it is another worktree's
+/// read-only entry): refused with the host-side remedy, and this run's claim released — not left
+/// behind on every re-run.
+#[cfg(unix)]
+#[test]
+fn a_vanished_checkout_that_cannot_be_unregistered_refuses_and_frees_the_claim() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let uid = f.add_task("vanished session");
+    let s = f.work(&uid);
+    let gone = PathBuf::from(s["worktree"].as_str().unwrap());
+    std::fs::remove_dir_all(&gone).unwrap();
+    let cc = claude_code_worktree(&f.repo, "agent-impl");
+    let registry = f.repo.join(".git/worktrees");
+    std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let out = jkb_in(&f, &cc)
+        .args(["task", "work", &uid])
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("worktree remove"), "{stderr}");
+    assert!(stderr.contains("never `git worktree prune`"), "{stderr}");
+    assert_eq!(claim_of(&f.db, &uid), None, "the run's claim is released");
+}
+
+/// Agent branches deleted before the record sweep are reported even when that sweep then fails.
+#[test]
+fn reap_reports_its_agent_branch_deletions_when_the_record_sweep_fails() {
+    let f = Fixture::new();
+    git(&f.repo, &["branch", "worktree-agent-spent", "main"]);
+    let not_a_db = f.home.path().join("not-a-db");
+    std::fs::create_dir_all(&not_a_db).unwrap();
+    let mut cmd = jkb(Some(&not_a_db));
+    cmd.current_dir(&f.repo)
+        .args(["task", "reap", "--agent-branches"]);
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success(), "the record sweep cannot open the db");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("deleted agent branch worktree-agent-spent"),
+        "{out:?}"
+    );
 }

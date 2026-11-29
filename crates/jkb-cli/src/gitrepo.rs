@@ -1597,19 +1597,47 @@ pub fn worktree_add(dir: &Path, path: &Path, branch: &str, start: &str) -> Resul
 /// would. Then `git switch`, which carries uncommitted changes over or refuses with git's own text.
 /// A branch this call cut is deleted again when the switch fails, as [`worktree_add`] does.
 ///
+/// THE ADOPTION IS RECORDED FIRST (`session::mark_adopted`), before the switch: a Claude Code
+/// worktree is a session only while that record names its branch, so a run interrupted after the
+/// switch still leaves a session a re-run resumes, never an unrecorded `task/*` checkout. A failed
+/// switch drops the record again.
+///
 /// # Errors
-/// Returns an error if `git` cannot be executed or refuses the branch or the switch.
+/// Returns an error if `git` cannot be executed, refuses the branch or the switch, or the adoption
+/// cannot be recorded.
 pub fn switch_in_place(dir: &Path, worktree: &Path, branch: &str, start: &str) -> Result<()> {
     valid_ref(branch)?;
     valid_ref(start)?;
     let created = ensure_branch(dir, branch, start)?;
-    if let Err(e) = git_must(worktree, &["switch", branch]) {
+    let switched = crate::session::mark_adopted(dir, worktree, branch)
+        .and_then(|()| git_must(worktree, &["switch", branch]).map(drop));
+    if let Err(e) = switched {
+        crate::session::unmark_adopted(dir, worktree);
         if created {
             let _ = git_run(dir, &["branch", "-D", branch])?;
         }
         return Err(e);
     }
     Ok(())
+}
+
+/// Whether a rebase is in progress in the worktree at `dir` — what a landing killed mid-graft
+/// leaves (`rebase-merge` or `rebase-apply` in its own git directory).
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed.
+pub fn rebase_in_progress(dir: &Path) -> Result<bool> {
+    for state in ["rebase-merge", "rebase-apply"] {
+        if let Some(p) = git(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-path", state],
+        )? {
+            if Path::new(&p).exists() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Every local branch whose name starts with `prefix`, with the commit it points at.
@@ -2256,7 +2284,7 @@ fn physical(path: &Path) -> PathBuf {
 }
 
 /// Make `path` — jkb's graft worktree, `<repo>/.jkb/graft`, or the caller's own clean Claude Code
-/// worktree when it lands from one (`session::graft_dir` decides, and refuses one with changes) — a
+/// worktree when it lands from one (`session::graft_place` decides, by `OwnWorktree::refusal`) — a
 /// registered checkout **detached at `onto`'s tip**, whatever an earlier landing left in it.
 ///
 /// THE RESET IS UNCONDITIONAL. Nothing but a landing ever works in this tree, and nothing reads

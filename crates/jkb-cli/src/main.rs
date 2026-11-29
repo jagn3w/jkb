@@ -3079,6 +3079,9 @@ struct Preflight {
     branch: String,
     onto: String,
     ahead: usize,
+    /// Where the graft runs — decided once, here, so the checkout the preflight judged dirty is the
+    /// one `land_checkouts` advances (`staging::land_target_in`).
+    graft: session::GraftPlace,
 }
 
 /// Everything `land` checks before the review gate: it must be landable *at all*, and nothing
@@ -3181,8 +3184,16 @@ fn land_preflight(
         .is_none()
         .then(|| staging::worktree_listing_refusal(&ctx.root));
     let mut dirty_cache = BTreeMap::new();
-    let target_dirty =
-        staging::target_dirty_reason(worktrees.as_deref(), &ctx.root, &onto, &mut dirty_cache)?;
+    // Where the graft runs decides which checkout the landing advances, so it is decided before the
+    // dirty check and handed on to `land_checkouts` rather than asked a second time there.
+    let graft = session::graft_place(&ctx.root, &std::env::current_dir()?, &onto)?;
+    let target_dirty = staging::target_dirty_reason(
+        worktrees.as_deref(),
+        &ctx.root,
+        &onto,
+        graft.is_own(),
+        &mut dirty_cache,
+    )?;
     // Three-valued: `land_blocker` requires it PROVEN clean, so a session checkout git cannot
     // read refuses here — before the graft — instead of at `archive::dispose`, which runs after
     // it and leaves the task frozen over work already in the target.
@@ -3261,6 +3272,7 @@ fn land_preflight(
         branch,
         onto,
         ahead,
+        graft,
     })
 }
 
@@ -3299,14 +3311,7 @@ pub(crate) fn cmd_task_land(
     // token in the environment, it missed the container credential a terminal in the container holds,
     // which grafted, ran the gate, and was refused its waiver only then — landed, not marked landed.
     if no_review {
-        match kb.call(jkb_api::Request::RoleWhoami {})? {
-            jkb_api::Response::WhoAmI { whoami }
-                if whoami.roles.iter().any(|r| r == "operator") => {}
-            _ => anyhow::bail!(
-                "--no-review waives the review gate, which only the operator may do; run another \
-                 review round instead"
-            ),
-        }
+        refuse_a_waiver_unless_operator(kb)?;
     }
 
     // The lock is taken **before** anything is checked, not just before the graft.
@@ -3333,6 +3338,7 @@ pub(crate) fn cmd_task_land(
         branch,
         onto,
         ahead,
+        graft,
     } = land_preflight(kb, &ctx, uid, &facts)?;
 
     // The review gate (design D38.5), before the graft: a refusal must not have moved a
@@ -3350,7 +3356,7 @@ pub(crate) fn cmd_task_land(
     // landing, finished or interrupted, changes what branch anyone's checkout is on. This used to
     // fast-forward `onto` first and rewind it with `reset --hard` on red, so for the whole gate
     // `onto` named commits that had passed nothing, and an interrupted gate left it there.
-    let (target_dir, graft_dir) = land_checkouts(&ctx, &onto)?;
+    let (target_dir, graft_dir) = land_checkouts(&ctx, &onto, &graft)?;
     let gate_place = gate_place_for(kb, uid, &head, &graft_dir, no_gate, gate_on_host)?;
     let (outcome, pre) = gitrepo::graft(&graft_dir, &branch, &onto)?;
     let grafted = match outcome {
@@ -3424,6 +3430,19 @@ pub(crate) fn cmd_task_land(
         },
         json,
     )
+}
+
+/// `--no-review` is the operator's alone (D52.4): refused for any other caller, before anything moves.
+fn refuse_a_waiver_unless_operator(kb: &session_cli::Kb<'_>) -> Result<()> {
+    match kb.call(jkb_api::Request::RoleWhoami {})? {
+        jkb_api::Response::WhoAmI { whoami } if whoami.roles.iter().any(|r| r == "operator") => {
+            Ok(())
+        }
+        _ => anyhow::bail!(
+            "--no-review waives the review gate, which only the operator may do; run another \
+             review round instead"
+        ),
+    }
 }
 
 /// What a landing's gate said. No gate at all is `Green`: `--no-gate`, or none found, which the
@@ -3897,6 +3916,16 @@ fn sweep_agent_branches(cwd: &Path, dry_run: bool) -> Result<AgentSweep> {
     Ok(out)
 }
 
+/// An [`AgentSweep`] as the report's `agent_branches` object.
+fn agent_sweep_json(a: &AgentSweep) -> serde_json::Value {
+    serde_json::json!({
+        "deleted": a.deleted,
+        "kept": a.kept.iter()
+            .map(|(branch, why)| serde_json::json!({ "branch": branch, "reason": why }))
+            .collect::<Vec<_>>(),
+    })
+}
+
 /// The human lines for an [`AgentSweep`].
 fn agent_sweep_lines(a: &AgentSweep, dry_run: bool) -> Vec<String> {
     let verb = if dry_run { "would delete" } else { "deleted" };
@@ -3924,6 +3953,47 @@ fn agent_sweep_lines(a: &AgentSweep, dry_run: bool) -> Vec<String> {
 /// context, so one service sweeps every repo on the machine. `agent_branches` is the one half that
 /// does need a repo — the one this runs in ([`sweep_agent_branches`]) — and is never the service's.
 fn cmd_task_reap(db_path: &Path, flags: ReapFlags, agent_branches: bool, json: bool) -> Result<()> {
+    // First, because it is the half that needs a repository: run outside one, it refuses before
+    // the sweep below has done anything.
+    let agents = if agent_branches {
+        Some(sweep_agent_branches(
+            &std::env::current_dir()?,
+            flags.dry_run,
+        )?)
+    } else {
+        None
+    };
+    let swept = reap_records(db_path, flags, json, agents.as_ref());
+    // THE DELETIONS ALREADY MADE ARE REPORTED WHATEVER BECAME OF THE REST. They happened before the
+    // record sweep, so an error there must not be the only thing printed: the branches are gone,
+    // and saying nothing about them leaves the operator looking for refs that no longer exist.
+    if let (Err(e), Some(a)) = (&swept, &agents) {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "dry_run": flags.dry_run,
+                    "agent_branches": agent_sweep_json(a),
+                    "error": format!("{e:#}"),
+                })
+            );
+        } else {
+            for line in agent_sweep_lines(a, flags.dry_run) {
+                println!("{line}");
+            }
+        }
+    }
+    swept
+}
+
+/// Everything `task reap` does after the agent-branch sweep: the records, the archives and the
+/// queue's compaction — `agents` rides along into the one report.
+fn reap_records(
+    db_path: &Path,
+    flags: ReapFlags,
+    json: bool,
+    agents: Option<&AgentSweep>,
+) -> Result<()> {
     let ReapFlags {
         retain_days,
         dry_run,
@@ -3931,13 +4001,6 @@ fn cmd_task_reap(db_path: &Path, flags: ReapFlags, agent_branches: bool, json: b
         watch,
         interval_secs,
     } = flags;
-    // First, because it is the half that needs a repository: run outside one, it refuses before
-    // the sweep below has done anything.
-    let agents = if agent_branches {
-        Some(sweep_agent_branches(&std::env::current_dir()?, dry_run)?)
-    } else {
-        None
-    };
     if break_lock {
         let db = open_db(db_path)?;
         let backend = jkb_api::LocalBackend::new(db).with_actor("reap");
@@ -3967,7 +4030,7 @@ fn cmd_task_reap(db_path: &Path, flags: ReapFlags, agent_branches: bool, json: b
     if !watch {
         let report = reap_once(db_path, retain_days, dry_run)?;
         let compaction = (!dry_run).then(|| compact_queue(db_path));
-        report_reap(&report, dry_run, json, compaction.as_ref(), agents.as_ref());
+        report_reap(&report, dry_run, json, compaction.as_ref(), agents);
         return Ok(());
     }
     // The service form. SIGINT or SIGTERM stops it, the same shared-flag shape `sync --watch` uses.
@@ -4417,14 +4480,7 @@ fn report_reap(
     agents: Option<&AgentSweep>,
 ) {
     if json {
-        let agent_branches = agents.map(|a| {
-            serde_json::json!({
-                "deleted": a.deleted,
-                "kept": a.kept.iter()
-                    .map(|(branch, why)| serde_json::json!({ "branch": branch, "reason": why }))
-                    .collect::<Vec<_>>(),
-            })
-        });
+        let agent_branches = agents.map(agent_sweep_json);
         // The queue's compaction rides in the same object: a second JSON document after this one
         // made `jkb --json task reap`'s stdout neither JSON nor NDJSON.
         let mq_compact = match compaction {
@@ -4645,29 +4701,54 @@ impl Disposal {
     }
 }
 
-/// The two checkouts a landing onto `onto` uses: the one it advances `onto` in ([`land_dir_for`]),
-/// and the graft checkout made ready for the graft and its gate — `.jkb/graft`, or the caller's own
-/// Claude Code worktree when it lands from one (`session::graft_dir`).
+/// The two checkouts a landing onto `onto` uses, by the `graft` place the preflight decided: the
+/// one it advances `onto` in, and the graft checkout made ready for the graft and its gate.
 ///
-/// Landing from the caller's own worktree, the target is advanced in a checkout only when `onto` is
-/// already checked out somewhere; otherwise there is NO target checkout (`None`) and the green gate
-/// moves the ref itself (`gitrepo::advance_ref`). Making or switching `.jkb/base` is a
-/// `.git/worktrees` write, which inside the agent sandbox — the only place a landing grafts in its
-/// own Claude Code worktree — cannot be made.
-fn land_checkouts(ctx: &repo::RepoCtx, onto: &str) -> Result<(Option<PathBuf>, PathBuf)> {
-    let graft_dir = session::graft_dir(&ctx.root, &std::env::current_dir()?)?;
-    let target_dir = if graft_dir == session::graft_worktree(&ctx.root) {
-        Some(land_dir_for(ctx, onto)?)
-    } else {
-        existing_checkout_of(ctx, onto)?
+/// Grafting in `.jkb/graft`, the target is [`land_dir_for`]'s: a checkout of `onto`, else
+/// `.jkb/base`, made or switched. Grafting in the caller's own Claude Code worktree, it is a
+/// checkout that already has `onto`, or none at all (`None`), and then the green gate moves the ref
+/// itself (`gitrepo::advance_ref`): making or switching `.jkb/base` is a `.git/worktrees` write,
+/// which inside the agent sandbox — the case this place exists for — cannot be made. Both choices
+/// are `staging::land_target_in`'s, the one the preflight judged.
+///
+/// The caller's own worktree is ASKED AGAIN here, because the graft resets and cleans it and the
+/// preflight's answer is from before the review gate: one that has picked up changes since is
+/// refused rather than discarded.
+fn land_checkouts(
+    ctx: &repo::RepoCtx,
+    onto: &str,
+    graft: &session::GraftPlace,
+) -> Result<(Option<PathBuf>, PathBuf)> {
+    let ready = || -> Result<(Option<PathBuf>, PathBuf)> {
+        let target_dir = match graft {
+            session::GraftPlace::Own(own) => {
+                let now = session::own_worktree(&ctx.root, own)?;
+                if let Some(why) = now.as_ref().and_then(|o| o.refusal(Some(onto))) {
+                    anyhow::bail!("nothing was changed: {why}");
+                }
+                existing_checkout_of(ctx, onto)?
+            }
+            session::GraftPlace::Jkb { .. } => Some(land_dir_for(ctx, onto)?),
+        };
+        gitrepo::prepare_graft_tree(&ctx.root, graft.dir(), onto)?;
+        Ok((target_dir, graft.dir().to_path_buf()))
     };
-    gitrepo::prepare_graft_tree(&ctx.root, &graft_dir, onto)?;
-    Ok((target_dir, graft_dir))
+    ready().map_err(|e| match graft {
+        // `.jkb/graft` or `.jkb/base` could not be made — inside the sandbox they never can — so
+        // the operator is told why the worktree they stand in was passed over, with its remedy.
+        session::GraftPlace::Jkb {
+            refused: Some(why), ..
+        } => e.context(format!(
+            "the landing did not graft in this worktree: {why}. Land from a clean worktree that \
+             is detached or on Claude Code's own branch, or where `git worktree add` can run (the \
+             host)."
+        )),
+        _ => e,
+    })
 }
 
 /// A worktree that already has `onto` checked out — the only checkout a landing from the caller's
-/// own Claude Code worktree advances `onto` in. A `.jkb/base` holding some other branch is not one:
-/// switching it is the `.git/worktrees` write this path avoids.
+/// own Claude Code worktree advances `onto` in (`staging::land_target_in` with `own_graft`).
 ///
 /// # Errors
 /// Refuses when git cannot list the worktrees: "checked out nowhere" is what licenses moving the
@@ -4681,10 +4762,7 @@ fn existing_checkout_of(ctx: &repo::RepoCtx, onto: &str) -> Result<Option<PathBu
             ctx.root.display()
         )
     })?;
-    Ok(match staging::land_dir_in(&worktrees, &ctx.root, onto) {
-        Some(staging::LandDir::Checkout(dir)) => Some(dir),
-        Some(staging::LandDir::Base(_)) | None => None,
-    })
+    Ok(staging::land_target_in(&worktrees, &ctx.root, onto, true).map(|d| d.path().to_owned()))
 }
 
 /// The checkout a landing advances `onto` in: wherever `onto` is already checked out, else a
@@ -5016,9 +5094,20 @@ fn report_sessions(kb: &session_cli::Kb<'_>) {
 /// session's own answers `EPERM`) is left and said so, never turned into a failure.
 fn report_untracked_sessions(kb: &session_cli::Kb<'_>, fix: bool) {
     let Ok(ctx) = repo::repo_ctx() else { return };
-    let Some(mut found) = session::untracked(&ctx.root) else {
+    let Some(session::UntrackedReport {
+        mut found,
+        unreadable,
+    }) = session::untracked(&ctx.root)
+    else {
         return;
     };
+    // One unreadable root is reported, and the others are still answered below.
+    for root in &unreadable {
+        println!(
+            "untracked session directories: {} could not be read, so what is under it is unknown",
+            root.display()
+        );
+    }
     if let Ok(store) = archive::entries(&archive::Stores::new(*kb, None)) {
         let recorded: Vec<&Path> = store
             .records
