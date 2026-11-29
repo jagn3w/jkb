@@ -124,9 +124,15 @@ step and a namespace named after it.
 `BASE` is `--base` when given, else `git rev-parse --abbrev-ref HEAD`. Taken from HEAD, refuse a
 `BASE` that is `fleet/*` (an integration branch: a re-run in a worktree a run left on it would build
 onto `fleet/fleet/…`), `worktree-*` (Claude Code's own branch for a worktree, which carries nothing)
-or `HEAD` (detached): stop and ask the user to name it with `--base`. If the working tree is dirty,
-warn the user: the swarm branches off `BASE`, and uncommitted work is not in it. Ask whether to
-continue.
+or `HEAD` (detached): stop and ask the user to name it with `--base`.
+
+If the working tree is dirty (`git status --porcelain` prints anything):
+- **In a Claude Code worktree** (the session is under `.claude/worktrees/`), stop here. This is the
+  worktree step 5 switches to the integration branch, and step 5 refuses a dirty one, so asking
+  would only waste the preview and the confirmation. Start again from a fresh worktree
+  (EnterWorktree), or once the user has committed or discarded what is there.
+- **In the main checkout**, warn the user: the swarm branches off `BASE`, and uncommitted work is not
+  in it. Ask whether to continue (step 5 enters a fresh worktree, so the dirt stays behind here).
 
 ## 3. Scout and preview
 

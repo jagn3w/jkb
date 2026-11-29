@@ -929,6 +929,20 @@ fn the_slash_command_reads_the_frontier_by_phase_with_a_designer_budget() {
     );
     assert!(md.contains("is not `$INTEG_WT`"));
     assert!(md.contains("the switch below is a no-op, and the run continues"));
+    // Step 2 does not ask to continue over a dirty Claude Code worktree that step 5 will refuse:
+    // it stops there, and the question is kept for the main checkout only.
+    assert!(md.contains(
+        "- **In a Claude Code worktree** (the session is under `.claude/worktrees/`), stop here."
+    ));
+    let main_only = md
+        .find("- **In the main checkout**, warn the user")
+        .expect("main-checkout arm");
+    let ask = md.find("Ask whether to continue").expect("the question");
+    assert!(
+        main_only < ask,
+        "the continue question is the main checkout's alone"
+    );
+    assert_eq!(md.matches("Ask whether to continue").count(), 1);
     // The coordinator template says the same.
     let packaged =
         std::fs::read_to_string(crate::manifest_dir().join("src/workflow/agents.json")).unwrap();
