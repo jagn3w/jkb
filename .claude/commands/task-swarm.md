@@ -168,11 +168,20 @@ Ask the user to confirm before starting anything. Continue only on a clear yes.
 The integration branch is an ordinary feature branch with no swarm artifact in its name. It
 defaults to `fleet/<BASE>`.
 
+It is checked out in **this session's own Claude Code worktree**, never in one you add: inside the
+agent sandbox `.git/worktrees` is read-only except for the session's own worktree, so
+`git worktree add` fails there. If this session is not already in a worktree under
+`.claude/worktrees/`, enter one first (the EnterWorktree tool). Then, from inside it:
+
 ```sh
 INTEG="${BRANCH:-fleet/$BASE}"
 git show-ref --verify --quiet "refs/heads/$INTEG" || git branch "$INTEG" "$BASE"
-mkdir -p .swarm && git worktree add .swarm/integration "$INTEG" 2>/dev/null || true
+git switch "$INTEG"
+INTEG_WT="$(git rev-parse --show-toplevel)"
 ```
+
+Run those as separate commands if the harness refuses the `$(…)`; `INTEG_WT` is the worktree's own
+top-level directory.
 
 Claims are owned by a live process, so a crashed run's claims can be told from this one's. Start a
 keepalive with the Bash tool's `run_in_background: true`, and use its pid:
@@ -187,7 +196,7 @@ Fill the coordinator template and follow it as your instructions for the rest of
 
 ```sh
 jkb workflow agent show swarm-coordinator \
-  --var repo="$REPO" --var integration="$INTEG" --var integration_worktree="$REPO/.swarm/integration" \
+  --var repo="$REPO" --var integration="$INTEG" --var integration_worktree="$INTEG_WT" \
   --var owner="$OWNER" --var group_cap=4 --var retry_cap=3 --var designers="${DESIGNERS:-3}" \
   --var scope_block="<see below>"
 ```
@@ -213,11 +222,13 @@ Stop the keepalive (`kill <its pid>`) and relay the coordinator's report, its ta
 design approval first: approve each with `jkb workflow fire <uid> approve_design` (or reject it
 with `reject_design --reason <notes>`, and a designer answers the notes). An approval or rejection
 given while the run is going is picked up by its next frontier. Then tell the user how to finish:
-- **Check the result.** `git -C .swarm/integration log --oneline "$BASE".."$INTEG"`, and run the
-  tests there.
+- **Check the result.** `git log --oneline "$BASE".."$INTEG"` in this session's worktree
+  (`$INTEG_WT`), and run the tests there.
 - **Merge it.** Merge or open a PR from `$INTEG` as with any feature branch.
-- **Clean up.** `git worktree remove .swarm/integration`, then delete the local `swarm-task/*`
-  branches. Never push them.
+- **Clean up.** Delete the local `swarm-task/*` branches; never push them. The worktrees are Claude
+  Code's, so it removes them, and `jkb task reap --agent-branches --dry-run` lists the
+  `worktree-agent-*` branches it leaves behind (drop `--dry-run` to delete them). Never run a bare
+  `git worktree prune`: it unregisters every worktree this side of the container cannot see.
 - **Leftover claims.** If a run crashed and left claims, `jkb doctor --fix` clears them. It exits 1
   whenever a finding it cannot repair remains (an unplanned task, a sync file needing attention, a
   failed full-text integrity check), after the repair has run: read its `task claims:` lines for

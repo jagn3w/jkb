@@ -776,7 +776,14 @@ pub(crate) fn work(
     let sessions = session::discover(&ctx.root)?;
     let name = session_name(kb, &ctx, &facts, &sessions, uid, onto)?;
     let branch = session::branch_for(&name);
-    let worktree = session::worktree_path(&ctx.root, &name);
+    // Run from inside a Claude Code worktree, the session is THAT worktree, switched to the task's
+    // branch in place: inside the sandbox `.git/worktrees` is read-only but for the session's own,
+    // so `git worktree add` cannot run (`session::adoptable_worktree`).
+    let own = session::adoptable_worktree(&ctx.root, &cwd)?;
+    let worktree = session_checkout(&ctx.root, &sessions, own.as_deref(), &branch, &name)?;
+    let adopt = own
+        .as_deref()
+        .is_some_and(|o| session::same_path(o, &worktree));
     // Whether this run may take the claim at all — another live owner, or a running session in this
     // checkout — is judged here too, before any git side effect: refused only after them, the verb
     // left an `.git/info/exclude` entry and a freshly cut land target behind for work it never did.
@@ -856,9 +863,28 @@ pub(crate) fn work(
         // by path.
         gitrepo::forget_worktree(&ctx.root, &worktree)?;
     }
+    // A checkout that vanished elsewhere while this run stands in its own Claude Code worktree is not
+    // reopened at its old path — `git worktree add` is what cannot run here — and adopting this one
+    // would leave the claim just taken naming the vanished path. Its registration is dropped above,
+    // so a re-run finds no live checkout and adopts this one.
+    if vanished && !adopt && own.is_some() {
+        let _ = kb.release(&facts.uid, &owner);
+        anyhow::bail!(
+            "{uid}'s checkout {} is gone, and its registration was dropped — nothing else changed. \
+             Run `jkb task work {uid}` again to open the session here, in this worktree.",
+            worktree.display()
+        );
+    }
     let resumed = resumed && !vanished;
     if !resumed {
-        open_worktree(kb, &facts.uid, &owner, &ctx.root, &worktree, &branch, &onto)?;
+        let open = Open {
+            root: &ctx.root,
+            worktree: &worktree,
+            branch: &branch,
+            onto: &onto,
+            adopt,
+        };
+        open_worktree(kb, &facts.uid, &owner, &open)?;
     }
     // Where the work is, now that it is there — only while this run still holds the claim, so a
     // run displaced meanwhile does not overwrite its successor's record. The place was judged by the
@@ -882,6 +908,39 @@ pub(crate) fn work(
         }
     }
 
+    report_work(
+        uid,
+        &name,
+        &worktree,
+        &branch,
+        &onto,
+        &owner,
+        WorkOutcome { resumed, adopt },
+        json,
+    );
+    Ok(())
+}
+
+/// How `task work` came by its checkout, for its report.
+#[derive(Clone, Copy)]
+struct WorkOutcome {
+    resumed: bool,
+    adopt: bool,
+}
+
+/// `task work`'s report. Split out of [`work`] for length.
+#[allow(clippy::too_many_arguments)]
+fn report_work(
+    uid: &str,
+    name: &str,
+    worktree: &Path,
+    branch: &str,
+    onto: &str,
+    owner: &str,
+    how: WorkOutcome,
+    json: bool,
+) {
+    let WorkOutcome { resumed, adopt } = how;
     if json {
         println!(
             "{}",
@@ -892,18 +951,61 @@ pub(crate) fn work(
                 "branch": branch,
                 "onto": onto,
                 "resumed": resumed,
+                "adopted": adopt,
                 "owner": owner,
             })
         );
-    } else {
-        let verb = if resumed { "resumed" } else { "opened" };
-        println!("{verb} session {name} for {uid}");
-        println!("  worktree: {}", worktree.display());
-        println!("  branch:   {branch} (lands on {onto})");
-        println!("  next:     cd {} && claude", worktree.display());
-        println!("  finish:   jkb task land {uid}");
+        return;
     }
-    Ok(())
+    let verb = match (resumed, adopt) {
+        (true, _) => "resumed",
+        (false, true) => "opened, in this worktree,",
+        (false, false) => "opened",
+    };
+    println!("{verb} session {name} for {uid}");
+    println!("  worktree: {}", worktree.display());
+    println!("  branch:   {branch} (lands on {onto})");
+    if !adopt {
+        println!("  next:     cd {} && claude", worktree.display());
+    }
+    println!("  finish:   jkb task land {uid}");
+}
+
+/// The checkout `task work` uses for the session on `branch`, decided before anything is written.
+///
+/// In order: a live checkout of `branch`, wherever it is — under either session root, so a session
+/// is resumed and never forked; else the caller's own Claude Code worktree (`own`), adopted; else
+/// `<repo>/.jkb/work/<name>`. An `own` that already holds ANOTHER session's branch is refused:
+/// switching it would end that session under whoever is working in it.
+///
+/// # Errors
+/// Refuses `own` when it holds another session.
+pub(crate) fn session_checkout(
+    root: &Path,
+    sessions: &[session::Session],
+    own: Option<&Path>,
+    branch: &str,
+    name: &str,
+) -> Result<PathBuf> {
+    if let Some(live) = sessions.iter().find(|s| s.branch == branch) {
+        return Ok(live.worktree.clone());
+    }
+    let Some(own) = own else {
+        return Ok(session::worktree_path(root, name));
+    };
+    if let Some(other) = sessions
+        .iter()
+        .find(|s| session::same_path(&s.worktree, own))
+    {
+        anyhow::bail!(
+            "{} already holds the session {} (on {}) — switching it to {branch} would end that \
+             session. Work this task from a worktree of its own, or finish that one first.",
+            own.display(),
+            other.name,
+            other.branch
+        );
+    }
+    Ok(own.to_path_buf())
 }
 
 /// The session `task work` opens for a task: the one it already has, or a fresh name.
@@ -938,13 +1040,13 @@ fn session_name(
         .and_then(|b| session::name_from_branch(b))
         .map(str::to_owned);
     let claimed = if live_recorded.is_none() {
-        claimed_session(facts, sessions, &by_branch).map(|s| s.name.clone())
+        claimed_session(facts, sessions, &by_branch)
     } else {
         None
     };
     let existing = live_recorded
         .clone()
-        .or_else(|| claimed.clone())
+        .or_else(|| claimed.map(|s| s.name.clone()))
         .or_else(|| {
             recorded
                 .iter()
@@ -958,9 +1060,9 @@ fn session_name(
         claimed.is_none() || onto.is_some(),
         "{uid}'s checkout {} was opened but where it lands was never recorded — run `jkb task work \
          {uid} --onto <branch>` naming the branch it was cut from",
+        // The session's own path: a Claude Code worktree is not at `.jkb/work/<name>`.
         claimed
-            .as_deref()
-            .map(|n| session::worktree_path(&ctx.root, n).display().to_string())
+            .map(|s| s.worktree.display().to_string())
             .unwrap_or_default()
     );
     Ok(if let Some(existing) = existing {
@@ -986,24 +1088,40 @@ fn session_name(
 ///
 /// The release is a compare-and-set on the owner this run took the claim as: a claim somebody else
 /// took in the meantime is not this run's to drop.
-fn open_worktree(
-    kb: &Kb<'_>,
-    uid: &str,
-    owner: &str,
-    root: &Path,
-    worktree: &Path,
-    branch: &str,
-    onto: &str,
-) -> Result<()> {
-    let opened = open_worktree_inner(root, worktree, branch, onto);
+fn open_worktree(kb: &Kb<'_>, uid: &str, owner: &str, open: &Open<'_>) -> Result<()> {
+    let opened = open_worktree_inner(open);
     if opened.is_err() {
         let _ = kb.release(uid, owner);
     }
     opened
 }
 
+/// Where and how [`open_worktree`] opens a session's checkout.
+struct Open<'a> {
+    /// The repository's main root.
+    root: &'a Path,
+    /// The session's checkout.
+    worktree: &'a Path,
+    branch: &'a str,
+    /// Where a branch this has to cut starts.
+    onto: &'a str,
+    /// `worktree` is the caller's own Claude Code worktree, switched to `branch` in place rather
+    /// than added.
+    adopt: bool,
+}
+
 /// The fallible half of [`open_worktree`], so one `Err` covers every way it can fail.
-fn open_worktree_inner(root: &Path, worktree: &Path, branch: &str, onto: &str) -> Result<()> {
+fn open_worktree_inner(open: &Open<'_>) -> Result<()> {
+    let Open {
+        root,
+        worktree,
+        branch,
+        onto,
+        adopt,
+    } = *open;
+    if adopt {
+        return gitrepo::switch_in_place(root, worktree, branch, onto);
+    }
     if let Some(parent) = worktree.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
@@ -2055,6 +2173,42 @@ mod tests {
     use jkb_api::sessions::BranchTask;
     use std::collections::BTreeMap;
 
+    /// `task work`'s checkout: a live one of the branch wherever it is, else the caller's own Claude
+    /// Code worktree, else `.jkb/work/<name>` — and never an own worktree holding another session.
+    #[test]
+    fn task_work_resumes_a_live_checkout_else_adopts_its_own_worktree() {
+        use crate::session::Session;
+        use std::path::{Path, PathBuf};
+        let root = Path::new("/r");
+        let own = PathBuf::from("/r/.claude/worktrees/agent-1");
+        let live = |name: &str, worktree: &str| Session {
+            name: name.to_owned(),
+            worktree: PathBuf::from(worktree),
+            branch: format!("task/{name}"),
+        };
+        let elsewhere = [live("t", "/r/.claude/worktrees/agent-2")];
+        assert_eq!(
+            super::session_checkout(root, &elsewhere, Some(&own), "task/t", "t").unwrap(),
+            PathBuf::from("/r/.claude/worktrees/agent-2"),
+            "a live checkout is resumed, not forked into this worktree"
+        );
+        assert_eq!(
+            super::session_checkout(root, &[], Some(&own), "task/t", "t").unwrap(),
+            own,
+            "no checkout yet: this worktree is adopted"
+        );
+        assert_eq!(
+            super::session_checkout(root, &[], None, "task/t", "t").unwrap(),
+            PathBuf::from("/r/.jkb/work/t"),
+            "outside a Claude Code worktree, as before"
+        );
+        let mine = [live("other", "/r/.claude/worktrees/agent-1")];
+        let e = super::session_checkout(root, &mine, Some(&own), "task/t", "t")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("already holds the session other"), "{e}");
+    }
+
     /// `task work`'s pre-check honours whatever refusal `task.facts` reports, whatever the status.
     /// It used to re-state `is_terminal` beside the machine's answer and drop any refusal of a task
     /// that was not terminal — which then came back from the write, after the git work had run.
@@ -2422,6 +2576,13 @@ mod tests {
         // Something is already where the worktree goes, so the add fails before git runs.
         let worktree = tmp.path().join(".jkb/work/s");
         std::fs::create_dir_all(&worktree).unwrap();
+        let open = super::Open {
+            root: tmp.path(),
+            worktree: &worktree,
+            branch: "b",
+            onto: "o",
+            adopt: false,
+        };
         let kb = Kb::new(&b);
         let claim = |owner: &str| {
             b.call(Request::TaskClaim {
@@ -2432,9 +2593,7 @@ mod tests {
         };
 
         claim("host:someone-else");
-        assert!(
-            open_worktree(&kb, &uid, "session:1:~/w", tmp.path(), &worktree, "b", "o").is_err()
-        );
+        assert!(open_worktree(&kb, &uid, "session:1:~/w", &open).is_err());
         assert_eq!(
             claim_of(&b, &uid).as_deref(),
             Some("host:someone-else"),
@@ -2447,9 +2606,7 @@ mod tests {
         })
         .unwrap();
         claim("session:1:~/w");
-        assert!(
-            open_worktree(&kb, &uid, "session:1:~/w", tmp.path(), &worktree, "b", "o").is_err()
-        );
+        assert!(open_worktree(&kb, &uid, "session:1:~/w", &open).is_err());
         assert_eq!(claim_of(&b, &uid), None, "the run's own claim is released");
     }
 }

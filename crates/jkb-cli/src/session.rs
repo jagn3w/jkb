@@ -18,8 +18,24 @@ use crate::gitrepo;
 
 /// Repo-local directory holding every session artifact. Git-ignored.
 const JKB_DIR: &str = ".jkb";
-/// Where session worktrees live: `<repo>/.jkb/work/<session>`.
+/// Where jkb's own session worktrees live: `<repo>/.jkb/work/<session>`.
 const WORK_DIR: &str = "work";
+/// Where Claude Code puts the worktrees it makes for its agents: `<repo>/.claude/worktrees/<name>`.
+const CC_WORKTREES: [&str; 2] = [".claude", "worktrees"];
+/// **Every directory a session worktree may live in**, as path components under the repo root —
+/// the one statement of that rule, read by [`session_roots`] and [`session_root_of`], and through
+/// them by every reader of the worktree list (`discover`, `untracked`, the archive's records, the
+/// git audit, the layout check in `gitrepo`).
+///
+/// Two roots, because two things make session checkouts. `jkb task work` run by the host or a
+/// person makes one under `.jkb/work`. Inside the agent sandbox `.git/worktrees` is read-only except
+/// for the session's own Claude Code worktree, so `git worktree add` cannot run there and jkb
+/// ADOPTS that worktree instead ([`adoptable_worktree`]): its directory is Claude Code's
+/// (`agent-<id>`), and the session's identity is the `task/<name>` branch checked out in it.
+const SESSION_ROOTS: [[&str; 2]; 2] = [[JKB_DIR, WORK_DIR], CC_WORKTREES];
+/// The branch prefix Claude Code gives the worktrees it makes for its agents. It removes the
+/// worktree of an agent that changed nothing when the agent stops, and leaves the branch behind.
+pub const AGENT_BRANCH_PREFIX: &str = "worktree-agent-";
 /// A checkout of the land target, made only when it is checked out nowhere else.
 const BASE_DIR: &str = "base";
 /// Where a landing rebases and gates its graft: a worktree that is never on a branch.
@@ -40,6 +56,143 @@ pub fn jkb_dir(repo_root: &Path) -> PathBuf {
 #[must_use]
 pub fn worktree_path(repo_root: &Path, name: &str) -> PathBuf {
     jkb_dir(repo_root).join(WORK_DIR).join(name)
+}
+
+/// Every directory a session worktree may live in ([`SESSION_ROOTS`]): `<repo>/.jkb/work` and
+/// `<repo>/.claude/worktrees`.
+#[must_use]
+pub fn session_roots(repo_root: &Path) -> Vec<PathBuf> {
+    SESSION_ROOTS
+        .iter()
+        .map(|parts| parts.iter().fold(repo_root.to_path_buf(), |p, c| p.join(c)))
+        .collect()
+}
+
+/// Whether `path` is a session worktree's path: strictly under one of the [`session_roots`] of
+/// `repo_root`, compared as given (no symlinks resolved).
+#[must_use]
+pub fn is_session_path(repo_root: &Path, path: &Path) -> bool {
+    session_roots(repo_root)
+        .iter()
+        .any(|r| path.starts_with(r) && path != r)
+}
+
+/// The repository a session worktree belongs to and that worktree's own root, read from the path
+/// alone: `<main>/<root>/<name>/…` for any of [`SESSION_ROOTS`] gives `(<main>, <main>/<root>/<name>)`.
+/// `None` for a path under no session root, or for a session root itself.
+#[must_use]
+pub fn session_root_of(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let parts: Vec<_> = dir.components().collect();
+    let (at, root) = parts.windows(2).enumerate().find_map(|(i, w)| {
+        SESSION_ROOTS
+            .iter()
+            .find(|r| w[0].as_os_str() == r[0] && w[1].as_os_str() == r[1])
+            .map(|r| (i, r))
+    })?;
+    let name = parts.get(at + 2)?;
+    let main: PathBuf = parts[..at].iter().collect();
+    let root = main.join(root[0]).join(root[1]).join(name);
+    Some((main, root))
+}
+
+/// The Claude Code worktree `cwd` is inside, when there is one jkb may **adopt** as a session
+/// checkout: the top of the checkout `cwd` is in, when that is a linked worktree directly under
+/// `<repo>/.claude/worktrees/`.
+///
+/// Only Claude Code's root is adopted, never `.jkb/work`: a checkout there is already some task's
+/// session, and switching it to another task's branch would end that session under whoever is in
+/// it. The caller still refuses a Claude Code worktree that holds a different session's branch.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed.
+pub fn adoptable_worktree(repo_root: &Path, cwd: &Path) -> Result<Option<PathBuf>> {
+    let Some(top) = gitrepo::root(cwd)? else {
+        return Ok(None);
+    };
+    let cc_root = CC_WORKTREES
+        .iter()
+        .fold(repo_root.to_path_buf(), |p, c| p.join(c));
+    let adoptable = !same_path(&top, repo_root)
+        && canonical(&top).parent() == Some(canonical(&cc_root).as_path());
+    Ok(adoptable.then_some(top))
+}
+
+/// The checkout `jkb task land` rebases and gates its graft in: the caller's own Claude Code
+/// worktree when it is in one ([`adoptable_worktree`]) — inside the sandbox `.jkb/graft` cannot be
+/// made, because `git worktree add` writes the read-only `.git/worktrees` — else `.jkb/graft`.
+///
+/// The graft RESETS AND CLEANS the tree it is given (`gitrepo::prepare_graft_tree`), which for
+/// `.jkb/graft` discards nothing anyone owns. The caller's own worktree is used only when that is
+/// true of it too:
+/// - one holding a session branch (`task/*`) is somebody's work, and detaching it would end that
+///   session — `.jkb/graft` is used instead, as before;
+/// - one with uncommitted or untracked changes is refused: they would be discarded.
+///
+/// # Errors
+/// Refuses the caller's own worktree when git cannot establish it clean or it is not; also when
+/// `git` cannot be executed.
+pub fn graft_dir(repo_root: &Path, cwd: &Path) -> Result<PathBuf> {
+    let Some(own) = adoptable_worktree(repo_root, cwd)? else {
+        return Ok(graft_worktree(repo_root));
+    };
+    if gitrepo::current_branch(&own)?
+        .as_deref()
+        .and_then(name_from_branch)
+        .is_some()
+    {
+        return Ok(graft_worktree(repo_root));
+    }
+    anyhow::ensure!(
+        gitrepo::is_dirty(&own, repo_root)?.is_no(),
+        "{} is this session's own worktree, and the landing rebases and gates its graft there — \
+         which resets it and deletes its untracked files. It is not established clean, so nothing \
+         was changed: commit or discard what is in it, then land again.",
+        own.display()
+    );
+    Ok(own)
+}
+
+/// A local `worktree-agent-*` branch Claude Code left behind, merged into trunk and checked out
+/// nowhere ([`spent_agent_branches`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpentAgentBranch {
+    /// The branch's short name.
+    pub name: String,
+    /// The commit it pointed at when it was judged spent — what a deletion compares against.
+    pub tip: String,
+}
+
+/// Every local [`AGENT_BRANCH_PREFIX`] branch whose commits are all in `trunk` and that no worktree
+/// has checked out: what Claude Code leaves when it removes an unchanged agent's worktree. A branch
+/// carrying a commit `trunk` lacks is not listed, whatever its name — it may be the only copy.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed, cannot list the branches or the worktrees, or
+/// cannot count a branch against `trunk`: a listing git did not answer is never read as "none
+/// checked out".
+pub fn spent_agent_branches(repo_root: &Path, trunk: &str) -> Result<Vec<SpentAgentBranch>> {
+    let branches = gitrepo::branches_with_prefix(repo_root, AGENT_BRANCH_PREFIX)?;
+    let checked_out: Vec<String> = gitrepo::worktrees(repo_root)?
+        .with_context(|| {
+            format!(
+                "git could not list the worktrees of {}, so no agent branch can be established \
+                 as checked out nowhere",
+                repo_root.display()
+            )
+        })?
+        .into_iter()
+        .filter_map(|w| w.branch)
+        .collect();
+    let mut out = Vec::new();
+    for (name, tip) in branches {
+        if checked_out.contains(&name) {
+            continue;
+        }
+        if gitrepo::ahead_count(repo_root, trunk, &tip)? == 0 {
+            out.push(SpentAgentBranch { name, tip });
+        }
+    }
+    Ok(out)
 }
 
 /// `<repo>/.jkb/base` — the land target's checkout, when it has none of its own.
@@ -202,12 +355,16 @@ fn canonical(p: &Path) -> PathBuf {
 }
 
 /// Every session worktree of the repo at `repo_root`, discovered from git rather than from a
-/// state file — a worktree removed by hand simply stops being a session.
+/// state file — a worktree removed by hand simply stops being a session. Sessions live under any of
+/// the [`session_roots`]; a Claude Code worktree is one while it holds a `task/*` branch.
 ///
 /// # Errors
 /// Returns an error if `git` cannot be executed.
 pub fn discover(repo_root: &Path) -> Result<Vec<Session>> {
-    let work_root = canonical(&jkb_dir(repo_root).join(WORK_DIR));
+    let roots: Vec<PathBuf> = session_roots(repo_root)
+        .iter()
+        .map(|r| canonical(r))
+        .collect();
     let mut out = Vec::new();
     // A DELIBERATE collapse, and the one place it is dangerous enough to name: when git cannot
     // answer, this reports NO sessions, so `jkb task abandon` finds nothing to dispose and
@@ -221,9 +378,10 @@ pub fn discover(repo_root: &Path) -> Result<Vec<Session>> {
         let Some(name) = name_from_branch(&branch) else {
             continue;
         };
-        // Only worktrees under `.jkb/work` are sessions; a `task/*` branch someone checked
+        // Only worktrees under a session root are sessions; a `task/*` branch someone checked
         // out elsewhere is their business.
-        if !canonical(&wt.path).starts_with(&work_root) {
+        let here = canonical(&wt.path);
+        if !roots.iter().any(|r| here.starts_with(r) && here != *r) {
             continue;
         }
         out.push(Session {
@@ -236,7 +394,7 @@ pub fn discover(repo_root: &Path) -> Result<Vec<Session>> {
     Ok(out)
 }
 
-/// A directory under `<repo>/.jkb/work` that git does not list as a worktree.
+/// A directory under a session root ([`session_roots`]) that git does not list as a worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Untracked {
     /// The directory.
@@ -248,7 +406,7 @@ pub struct Untracked {
     pub stub: bool,
 }
 
-/// Every directory under `<repo>/.jkb/work` that `git worktree list` does not name.
+/// Every directory under a session root ([`session_roots`]) that `git worktree list` does not name.
 ///
 /// `None` when that cannot be established, and the caller reports nothing: an absent registration
 /// is evidence that the directory is untracked only where git answered, and only where the repo
@@ -263,13 +421,18 @@ pub fn untracked(repo_root: &Path) -> Option<Vec<Untracked>> {
     if !matches!(repo_root.try_exists(), Ok(true)) {
         return None;
     }
-    let work_root = jkb_dir(repo_root).join(WORK_DIR);
-    let entries = match fs::read_dir(&work_root) {
-        Ok(entries) => entries,
-        // No session was ever opened here: nothing is untracked.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
-        Err(_) => return None,
-    };
+    let mut dirs = Vec::new();
+    for root in session_roots(repo_root) {
+        match fs::read_dir(&root) {
+            Ok(entries) => dirs.push(entries),
+            // No session was ever opened under this root: nothing is untracked there.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    if dirs.is_empty() {
+        return Some(Vec::new());
+    }
     let listed = gitrepo::worktrees(repo_root).ok().flatten()?;
     let (seen, unseen): (Vec<_>, Vec<_>) = listed
         .into_iter()
@@ -277,7 +440,7 @@ pub fn untracked(repo_root: &Path) -> Option<Vec<Untracked>> {
         .partition(|p| matches!(p.try_exists(), Ok(true)));
     let seen: Vec<PathBuf> = seen.iter().map(|p| canonical(p)).collect();
     let mut out = Vec::new();
-    for entry in entries {
+    for entry in dirs.into_iter().flatten() {
         let Ok(entry) = entry else { return None };
         // A real directory only: a file or a link here is not a checkout of anything.
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -918,5 +1081,233 @@ mod tests {
         assert_eq!(branch_for("fix-ls"), "task/fix-ls");
         assert_eq!(name_from_branch("task/fix-ls"), Some("fix-ls"));
         assert_eq!(name_from_branch("main"), None);
+    }
+
+    // --- Claude Code worktrees as sessions ---------------------------------------------------
+
+    use super::{
+        adoptable_worktree, discover, graft_dir, graft_worktree, is_session_path, same_path,
+        session_root_of, spent_agent_branches,
+    };
+    use std::path::{Path, PathBuf};
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        crate::archive::tests::git(dir, args)
+    }
+
+    /// A repo with a `.jkb/work/sess` session on `task/sess`, and a Claude Code worktree at
+    /// `.claude/worktrees/<agent>` detached at `main` — what Claude Code makes for an agent.
+    fn with_cc(t: &Path, agent: &str) -> (PathBuf, PathBuf) {
+        let repo = t.join("repo");
+        let _ = crate::archive::tests::session(&repo, "sess");
+        let cc = repo.join(".claude/worktrees").join(agent);
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &cc.to_string_lossy(),
+                "main",
+            ],
+        );
+        (repo, cc)
+    }
+
+    fn names(repo: &Path) -> Vec<String> {
+        discover(repo)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
+    }
+
+    /// A Claude Code worktree holding a `task/*` branch is listed as that branch's session; its
+    /// directory name (`agent-<id>`) is not the session's name, the branch is.
+    #[test]
+    fn a_claude_code_worktree_on_a_task_branch_is_a_session() {
+        let t = tempfile::tempdir().unwrap();
+        let (repo, cc) = with_cc(t.path(), "agent-abc");
+        assert_eq!(
+            names(&repo),
+            ["sess"],
+            "a detached agent worktree is no session"
+        );
+
+        git(&cc, &["switch", "-q", "-c", "task/cc-work"]);
+        let found = discover(&repo).unwrap();
+        let s = found
+            .iter()
+            .find(|s| s.name == "cc-work")
+            .expect("the Claude Code worktree is listed");
+        assert!(same_path(&s.worktree, &cc), "{:?}", s.worktree);
+        assert_eq!(s.branch, "task/cc-work");
+
+        // An agent worktree on Claude Code's own branch is not a session.
+        let other = repo.join(".claude/worktrees/agent-def");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "worktree-agent-def",
+                &other.to_string_lossy(),
+                "main",
+            ],
+        );
+        // Nor is a `task/*` branch checked out outside both roots.
+        let outside = t.path().join("outside");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "task/outside",
+                &outside.to_string_lossy(),
+                "main",
+            ],
+        );
+        assert_eq!(names(&repo), ["cc-work", "sess"]);
+    }
+
+    #[test]
+    fn a_session_root_is_read_from_the_path_for_both_roots() {
+        let p = |s: &str| PathBuf::from(s);
+        assert_eq!(
+            session_root_of(Path::new("/r/.jkb/work/s/src/x.rs")),
+            Some((p("/r"), p("/r/.jkb/work/s")))
+        );
+        assert_eq!(
+            session_root_of(Path::new("/r/.claude/worktrees/agent-1/a")),
+            Some((p("/r"), p("/r/.claude/worktrees/agent-1")))
+        );
+        assert_eq!(session_root_of(Path::new("/r/.claude/worktrees")), None);
+        assert_eq!(session_root_of(Path::new("/r/.claude/agents/x")), None);
+        assert_eq!(session_root_of(Path::new("/r/src/work")), None);
+
+        let r = Path::new("/r");
+        assert!(is_session_path(
+            r,
+            Path::new("/r/.claude/worktrees/agent-1")
+        ));
+        assert!(is_session_path(r, Path::new("/r/.jkb/work/s")));
+        assert!(!is_session_path(r, Path::new("/r/.claude/worktrees")));
+        assert!(!is_session_path(r, Path::new("/r/.jkb/archive/s")));
+        assert!(!is_session_path(
+            r,
+            Path::new("/elsewhere/.claude/worktrees/a")
+        ));
+    }
+
+    /// Only a checkout directly under `.claude/worktrees` is adopted — from anywhere inside it —
+    /// never the main checkout or a `.jkb/work` session.
+    #[test]
+    fn only_a_claude_code_worktree_is_adoptable() {
+        let t = tempfile::tempdir().unwrap();
+        let (repo, cc) = with_cc(t.path(), "agent-abc");
+        let deep = cc.join("deep/er");
+        fs::create_dir_all(&deep).unwrap();
+        let got = adoptable_worktree(&repo, &deep)
+            .unwrap()
+            .expect("adoptable");
+        assert!(same_path(&got, &cc), "{got:?}");
+        assert_eq!(adoptable_worktree(&repo, &repo).unwrap(), None);
+        assert_eq!(
+            adoptable_worktree(&repo, &repo.join(".jkb/work/sess")).unwrap(),
+            None
+        );
+        let not_a_repo = t.path().join("plain");
+        fs::create_dir_all(&not_a_repo).unwrap();
+        assert_eq!(adoptable_worktree(&repo, &not_a_repo).unwrap(), None);
+    }
+
+    /// A landing grafts in the caller's own clean Claude Code worktree; one with changes is
+    /// refused (the graft would discard them), one holding a session falls back to `.jkb/graft`.
+    #[test]
+    fn a_landing_grafts_in_its_own_clean_claude_code_worktree() {
+        let t = tempfile::tempdir().unwrap();
+        let (repo, cc) = with_cc(t.path(), "agent-abc");
+        assert_eq!(graft_dir(&repo, &repo).unwrap(), graft_worktree(&repo));
+        assert!(same_path(&graft_dir(&repo, &cc).unwrap(), &cc));
+
+        fs::write(cc.join("scratch.txt"), "mine").unwrap();
+        let e = graft_dir(&repo, &cc).unwrap_err().to_string();
+        assert!(e.contains("not established clean"), "{e}");
+        fs::remove_file(cc.join("scratch.txt")).unwrap();
+
+        git(&cc, &["switch", "-q", "-c", "task/held"]);
+        assert_eq!(graft_dir(&repo, &cc).unwrap(), graft_worktree(&repo));
+    }
+
+    /// Only an agent branch merged into trunk and checked out nowhere is spent.
+    #[test]
+    fn a_spent_agent_branch_is_merged_and_checked_out_nowhere() {
+        let t = tempfile::tempdir().unwrap();
+        let (repo, cc) = with_cc(t.path(), "agent-held");
+        git(&repo, &["branch", "worktree-agent-merged", "main"]);
+        git(&repo, &["branch", "worktree-agent-ahead", "main"]);
+        git(&repo, &["branch", "unrelated", "main"]);
+        git(&cc, &["switch", "-q", "worktree-agent-ahead"]);
+        fs::write(cc.join("new.txt"), "work").unwrap();
+        git(&cc, &["add", "-A"]);
+        git(&cc, &["commit", "-qm", "the only copy"]);
+        git(&cc, &["switch", "-q", "-c", "worktree-agent-held", "main"]);
+
+        let spent = spent_agent_branches(&repo, "main").unwrap();
+        let spent_names: Vec<_> = spent.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(spent_names, ["worktree-agent-merged"]);
+        assert_eq!(spent[0].tip, git(&repo, &["rev-parse", "main"]));
+    }
+
+    /// A stray directory under `.claude/worktrees` is untracked, as one under `.jkb/work` is.
+    #[test]
+    fn a_stray_directory_under_claude_worktrees_is_untracked() {
+        let t = tempfile::tempdir().unwrap();
+        let (repo, _cc) = with_cc(t.path(), "agent-abc");
+        fs::create_dir_all(repo.join(".claude/worktrees/stray")).unwrap();
+        let found = untracked(&repo).expect("answered");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].path.ends_with(".claude/worktrees/stray"));
+        assert!(found[0].stub);
+    }
+
+    /// `switch_in_place` puts an existing worktree on the session branch — cut from `start`, or
+    /// the existing one — and a refused switch leaves no branch it cut behind.
+    #[test]
+    fn a_claude_code_worktree_is_switched_to_its_session_branch_in_place() {
+        use crate::gitrepo::{current_branch, has_branch, switch_in_place};
+        let t = tempfile::tempdir().unwrap();
+        let (repo, cc) = with_cc(t.path(), "agent-abc");
+        switch_in_place(&repo, &cc, "task/adopted", "main").unwrap();
+        assert_eq!(
+            current_branch(&cc).unwrap().as_deref(),
+            Some("task/adopted")
+        );
+        assert!(names(&repo).contains(&"adopted".to_owned()));
+
+        git(&cc, &["switch", "-q", "--detach", "main"]);
+        switch_in_place(&repo, &cc, "task/adopted", "main").unwrap();
+        assert_eq!(
+            current_branch(&cc).unwrap().as_deref(),
+            Some("task/adopted"),
+            "an existing branch is switched to"
+        );
+
+        // A start that changes `base.txt`, under an uncommitted change to it: git refuses.
+        git(&cc, &["switch", "-q", "-c", "other", "main"]);
+        fs::write(cc.join("base.txt"), "other").unwrap();
+        git(&cc, &["commit", "-qam", "other"]);
+        git(&cc, &["switch", "-q", "--detach", "main"]);
+        fs::write(cc.join("base.txt"), "uncommitted").unwrap();
+        assert!(switch_in_place(&repo, &cc, "task/refused", "other").is_err());
+        assert!(
+            has_branch(&repo, "task/refused").unwrap().is_no(),
+            "the branch the refused switch cut is gone again"
+        );
     }
 }

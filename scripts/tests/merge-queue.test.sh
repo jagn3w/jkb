@@ -55,8 +55,11 @@ queue() {
     # tag cases below plant exactly that.
     pre="$(git -C "$r" rev-parse refs/heads/trunk)"
     : >"$r/.jkb-calls"
-    out="$( cd "$r" && PATH="$work/bin:$PATH" JKB=jkb JKB_CALLS="$r/.jkb-calls" env "$@" \
-        bash scripts/merge-queue.sh feat trunk "$r" 2>&1 )"
+    # The queue's worktree: the repo's main checkout, unless the case sets QUEUE_WT — run from
+    # there, with the repo's own copy of the script, as the coordinator runs it.
+    local wt="${QUEUE_WT:-$r}"
+    out="$( cd "$wt" && PATH="$work/bin:$PATH" JKB=jkb JKB_CALLS="$r/.jkb-calls" env "$@" \
+        bash "$r/scripts/merge-queue.sh" feat trunk "$wt" 2>&1 )"
     rc=$?
     # The whole output, kept beside the repo for `queue_detail`; what this prints is unchanged.
     printf '%s\n' "$out" >"$r.out"
@@ -103,6 +106,21 @@ case_land() {       # the ordinary path: green gate, base advances
     git -C "$r" checkout -qb feat; echo x >>"$r/f"; git -C "$r" commit -qam work
     git -C "$r" checkout -q trunk
     check "a green branch lands" "$r" 0 moved 1
+}
+
+# THE COORDINATOR'S OWN CLAUDE CODE WORKTREE IS THE QUEUE'S WORKTREE. Inside the agent sandbox
+# `git worktree add` cannot run, so there is no `.swarm/integration` to make: the coordinator puts
+# the integration branch in the worktree Claude Code gave it, under `.claude/worktrees/`, and the
+# queue must land from there exactly as from anywhere else.
+case_claude_code_worktree() {
+    local r wt; r="$(mkrepo ccwt)"
+    git -C "$r" checkout -qb feat; echo x >>"$r/f"; git -C "$r" commit -qam work
+    git -C "$r" checkout -q --detach trunk
+    wt="$r/.claude/worktrees/agent-coord"
+    git -C "$r" worktree add -q "$wt" trunk
+    QUEUE_WT="$wt" check "a branch lands from a Claude Code worktree" "$r" 0 moved 1
+    [ "$(git -C "$wt" rev-parse HEAD)" = "$(git -C "$r" rev-parse refs/heads/trunk)" ] \
+        || fail "queue: claude code worktree" "the coordinator's worktree is not on the advanced base"
 }
 
 # NO REVIEWER'S APPROVAL, NO GRAFT. jkb is asked before anything moves, because the landing is
@@ -583,7 +601,7 @@ case_signalled() {   # killed mid-gate by any signal: never `landed`, and the ba
     [ -n "$bad" ] || ok "a queue killed mid-gate by TERM, HUP, USR1 or USR2 reports a stall and leaves the base (TERM/HUP after the gate)"
 }
 
-run_cases case_signalled case_land case_unapproved case_moved_after_approval case_red_gate case_red_suite case_nothing_ahead case_empty_work \
+run_cases case_signalled case_land case_claude_code_worktree case_unapproved case_moved_after_approval case_red_gate case_red_suite case_nothing_ahead case_empty_work \
           case_conflict case_phantom case_parity case_parity_ff case_dirty_tracked case_untracked_collision \
           case_untracked_rename_collision case_untracked_prefix_collision \
           case_multi_author case_base_unswitchable \

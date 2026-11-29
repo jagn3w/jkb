@@ -517,17 +517,11 @@ fn submodule_worktree(git_dir: &Path, value: &str) -> bool {
     in_modules && inside(&git_dir.join(value), top, dot_git)
 }
 
-/// The repository a jkb session worktree (`<main>/.jkb/work/<name>/…`) belongs to, and the session
-/// worktree's own root.
+/// The repository a session worktree (`<main>/.jkb/work/<name>/…`, or a Claude Code worktree at
+/// `<main>/.claude/worktrees/<name>/…`) belongs to, and the session worktree's own root. The roots
+/// are `session`'s one rule ([`crate::session::session_root_of`]), not a second spelling here.
 fn session_of(dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    let parts: Vec<_> = dir.components().collect();
-    let at = parts
-        .windows(2)
-        .position(|w| w[0].as_os_str() == ".jkb" && w[1].as_os_str() == "work")?;
-    let name = parts.get(at + 2)?;
-    let main: PathBuf = parts[..at].iter().collect();
-    let root = main.join(".jkb").join("work").join(name);
-    Some((main, root))
+    crate::session::session_root_of(dir)
 }
 
 /// The deepest submodule nesting [`module_findings`] walks.
@@ -1594,6 +1588,62 @@ pub fn worktree_add(dir: &Path, path: &Path, branch: &str, start: &str) -> Resul
     Ok(())
 }
 
+/// Put the EXISTING worktree at `worktree` on `branch`, in place — what [`worktree_add`] does for a
+/// new path, for a checkout that is already there: a Claude Code worktree jkb adopts as a session
+/// inside the sandbox, where `git worktree add` cannot write `.git/worktrees`.
+///
+/// The branch follows [`worktree_add`]'s rule ([`ensure_branch`]: the local branch, else
+/// `origin/<branch>`, else cut from `start`), so an adopted session starts where a `.jkb/work` one
+/// would. Then `git switch`, which carries uncommitted changes over or refuses with git's own text.
+/// A branch this call cut is deleted again when the switch fails, as [`worktree_add`] does.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed or refuses the branch or the switch.
+pub fn switch_in_place(dir: &Path, worktree: &Path, branch: &str, start: &str) -> Result<()> {
+    valid_ref(branch)?;
+    valid_ref(start)?;
+    let created = ensure_branch(dir, branch, start)?;
+    if let Err(e) = git_must(worktree, &["switch", branch]) {
+        if created {
+            let _ = git_run(dir, &["branch", "-D", branch])?;
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Every local branch whose name starts with `prefix`, with the commit it points at.
+///
+/// # Errors
+/// Returns an error if `prefix` cannot be handed to git, if `git` cannot be executed, or if it
+/// cannot list the branches — never an empty list for a listing git did not give.
+pub fn branches_with_prefix(dir: &Path, prefix: &str) -> Result<Vec<(String, String)>> {
+    valid_ref(prefix)?;
+    anyhow::ensure!(
+        !prefix.contains(['*', '?', '[']),
+        "`{prefix}` is a branch-name prefix, not a pattern"
+    );
+    let pattern = format!("refs/heads/{prefix}*");
+    let text = git(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname)\t%(objectname)",
+            &pattern,
+        ],
+    )?
+    .with_context(|| format!("git could not list the branches of {}", dir.display()))?;
+    Ok(text
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter_map(|(full, oid)| {
+            full.strip_prefix("refs/heads/")
+                .filter(|n| n.starts_with(prefix))
+                .map(|n| (n.to_owned(), oid.to_owned()))
+        })
+        .collect())
+}
+
 /// Remove the worktree at `path`, which also drops its own administrative entry. `force` discards
 /// uncommitted changes; without it git refuses a dirty worktree, which is the check the
 /// caller wants.
@@ -2205,8 +2255,9 @@ fn physical(path: &Path) -> PathBuf {
     }
 }
 
-/// Make `path` — jkb's graft worktree, `<repo>/.jkb/graft` — a registered checkout **detached at
-/// `onto`'s tip**, whatever an earlier landing left in it.
+/// Make `path` — jkb's graft worktree, `<repo>/.jkb/graft`, or the caller's own clean Claude Code
+/// worktree when it lands from one (`session::graft_dir` decides, and refuses one with changes) — a
+/// registered checkout **detached at `onto`'s tip**, whatever an earlier landing left in it.
 ///
 /// THE RESET IS UNCONDITIONAL. Nothing but a landing ever works in this tree, and nothing reads
 /// it, so what a landing interrupted mid-rebase or mid-gate left there (a rebase in progress, a

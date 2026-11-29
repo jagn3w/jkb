@@ -1528,6 +1528,11 @@ enum TaskCmd {
         /// container killed mid-sweep and then rebuilt leaves one nothing can ever clear.
         #[arg(long)]
         break_lock: bool,
+        /// Also delete this repo's local `worktree-agent-*` branches that Claude Code left behind
+        /// when it removed an agent's worktree — only those checked out nowhere and whose every
+        /// commit is already in trunk. Run from inside the repo; with `--dry-run`, lists them.
+        #[arg(long, conflicts_with = "watch")]
+        agent_branches: bool,
         /// Keep sweeping, for the installed service. Ctrl-C stops it.
         #[arg(long)]
         watch: bool,
@@ -1848,6 +1853,7 @@ fn run(cli: Cli) -> Result<()> {
             retain_days,
             dry_run,
             break_lock,
+            agent_branches,
             watch,
             interval_secs,
         } = cmd
@@ -1863,6 +1869,7 @@ fn run(cli: Cli) -> Result<()> {
                 watch,
                 interval_secs,
             },
+            agent_branches,
             cli.json,
         );
     }
@@ -2807,6 +2814,7 @@ fn cmd_task(db: &Db, db_path: &Path, cmd: TaskCmd, json: bool) -> Result<()> {
             retain_days,
             dry_run,
             break_lock,
+            agent_branches,
             watch,
             interval_secs,
         } => cmd_task_reap(
@@ -2818,6 +2826,7 @@ fn cmd_task(db: &Db, db_path: &Path, cmd: TaskCmd, json: bool) -> Result<()> {
                 watch,
                 interval_secs,
             },
+            agent_branches,
             json,
         )?,
     }
@@ -3842,13 +3851,71 @@ struct ReapFlags {
     interval_secs: u64,
 }
 
+/// What `task reap --agent-branches` did with the `worktree-agent-*` branches Claude Code left.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AgentSweep {
+    /// Deleted — or, under `--dry-run`, what would be.
+    deleted: Vec<String>,
+    /// Judged spent and then not deleted, with why.
+    kept: Vec<(String, String)>,
+}
+
+/// Delete the spent agent branches of the repo `cwd` is in (`session::spent_agent_branches`): each
+/// by a compare-and-delete at the tip it was judged at, so a commit that arrived since is kept with
+/// it. Under `dry_run`, only lists them.
+///
+/// The cleanup Claude Code does not do: it removes an unchanged agent's worktree when the agent
+/// stops and leaves its branch. `update-ref` rather than `git branch -D`, which in the sandbox also
+/// tries to edit the read-only `.git/config`.
+fn sweep_agent_branches(cwd: &Path, dry_run: bool) -> Result<AgentSweep> {
+    let root = gitrepo::main_root(cwd)?
+        .context("--agent-branches sweeps the git repository you run it in, and this is not one")?;
+    let trunk = gitrepo::trunk(&root)?.context(
+        "could not determine this repo's trunk, so no agent branch can be established as merged",
+    )?;
+    let mut out = AgentSweep::default();
+    for b in session::spent_agent_branches(&root, &trunk)? {
+        if dry_run || gitrepo::delete_branch_at(&root, &b.name, &b.tip)? {
+            out.deleted.push(b.name);
+        } else {
+            out.kept.push((
+                b.name,
+                "git refused the delete — it moved since it was judged merged, or its ref is \
+                 locked; it is kept"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// The human lines for an [`AgentSweep`].
+fn agent_sweep_lines(a: &AgentSweep, dry_run: bool) -> Vec<String> {
+    let verb = if dry_run { "would delete" } else { "deleted" };
+    let mut out: Vec<String> = a
+        .deleted
+        .iter()
+        .map(|b| format!("{verb} agent branch {b} (merged into trunk, checked out nowhere)"))
+        .chain(
+            a.kept
+                .iter()
+                .map(|(b, why)| format!("kept agent branch {b}: {why}")),
+        )
+        .collect();
+    if out.is_empty() {
+        out.push("no spent agent branches".to_owned());
+    }
+    out
+}
+
 /// `task reap` — archive worktrees a landing could not move, then delete archives past the
 /// retention window (design D49).
 ///
 /// Takes the database **path** rather than a handle, and opens it per pass (`reap_once`), so a
 /// database this binary cannot open fails a pass rather than the service. The records need no repo
-/// context, so one service sweeps every repo on the machine.
-fn cmd_task_reap(db_path: &Path, flags: ReapFlags, json: bool) -> Result<()> {
+/// context, so one service sweeps every repo on the machine. `agent_branches` is the one half that
+/// does need a repo — the one this runs in ([`sweep_agent_branches`]) — and is never the service's.
+fn cmd_task_reap(db_path: &Path, flags: ReapFlags, agent_branches: bool, json: bool) -> Result<()> {
     let ReapFlags {
         retain_days,
         dry_run,
@@ -3856,6 +3923,13 @@ fn cmd_task_reap(db_path: &Path, flags: ReapFlags, json: bool) -> Result<()> {
         watch,
         interval_secs,
     } = flags;
+    // First, because it is the half that needs a repository: run outside one, it refuses before
+    // the sweep below has done anything.
+    let agents = if agent_branches {
+        Some(sweep_agent_branches(&std::env::current_dir()?, dry_run)?)
+    } else {
+        None
+    };
     if break_lock {
         let db = open_db(db_path)?;
         let backend = jkb_api::LocalBackend::new(db).with_actor("reap");
@@ -3885,7 +3959,7 @@ fn cmd_task_reap(db_path: &Path, flags: ReapFlags, json: bool) -> Result<()> {
     if !watch {
         let report = reap_once(db_path, retain_days, dry_run)?;
         let compaction = (!dry_run).then(|| compact_queue(db_path));
-        report_reap(&report, dry_run, json, compaction.as_ref());
+        report_reap(&report, dry_run, json, compaction.as_ref(), agents.as_ref());
         return Ok(());
     }
     // The service form. SIGINT or SIGTERM stops it, the same shared-flag shape `sync --watch` uses.
@@ -3946,7 +4020,7 @@ fn cmd_task_reap(db_path: &Path, flags: ReapFlags, json: bool) -> Result<()> {
             Ok(r) => {
                 last_sweep_failure.clear();
                 last_observed = r.observed();
-                report_reap(&r, dry_run, json, None);
+                report_reap(&r, dry_run, json, None, None);
             }
             // A sweep that failed must not stop the service — the next one may well succeed, and
             // this is the process that finishes every deferred landing on the machine. Said once
@@ -4327,8 +4401,22 @@ fn compact_queue(db_path: &Path) -> Compaction {
     }
 }
 
-fn report_reap(r: &archive::Report, dry_run: bool, json: bool, compaction: Option<&Compaction>) {
+fn report_reap(
+    r: &archive::Report,
+    dry_run: bool,
+    json: bool,
+    compaction: Option<&Compaction>,
+    agents: Option<&AgentSweep>,
+) {
     if json {
+        let agent_branches = agents.map(|a| {
+            serde_json::json!({
+                "deleted": a.deleted,
+                "kept": a.kept.iter()
+                    .map(|(branch, why)| serde_json::json!({ "branch": branch, "reason": why }))
+                    .collect::<Vec<_>>(),
+            })
+        });
         // The queue's compaction rides in the same object: a second JSON document after this one
         // made `jkb --json task reap`'s stdout neither JSON nor NDJSON.
         let mq_compact = match compaction {
@@ -4359,9 +4447,15 @@ fn report_reap(r: &archive::Report, dry_run: bool, json: bool, compaction: Optio
                 "old_records": r.old_records,
                 "retained": r.retained.len(),
                 "retained_bytes": r.retained.iter().map(|p| archive::dir_size(p)).sum::<u64>(),
+                "agent_branches": agent_branches,
             })
         );
         return;
+    }
+    if let Some(a) = agents {
+        for line in agent_sweep_lines(a, dry_run) {
+            println!("{line}");
+        }
     }
     // Two verb forms rather than one prefix: a `{would}` prefix produces "would archived", and
     // this is the line an operator reads to decide whether to run it for real.
@@ -4544,10 +4638,11 @@ impl Disposal {
 }
 
 /// The two checkouts a landing onto `onto` uses: the one it advances `onto` in ([`land_dir_for`]),
-/// and `.jkb/graft`, made ready for the graft and its gate.
+/// and the graft checkout made ready for the graft and its gate — `.jkb/graft`, or the caller's own
+/// Claude Code worktree when it lands from one (`session::graft_dir`).
 fn land_checkouts(ctx: &repo::RepoCtx, onto: &str) -> Result<(PathBuf, PathBuf)> {
+    let graft_dir = session::graft_dir(&ctx.root, &std::env::current_dir()?)?;
     let target_dir = land_dir_for(ctx, onto)?;
-    let graft_dir = session::graft_worktree(&ctx.root);
     gitrepo::prepare_graft_tree(&ctx.root, &graft_dir, onto)?;
     Ok((target_dir, graft_dir))
 }
@@ -4821,6 +4916,7 @@ fn fix_worktree_removals(stores: &archive::Stores<'_>) {
             false,
             false,
             None,
+            None,
         ),
         Err(e) => println!("  sweep failed: {e}"),
     }
@@ -4866,8 +4962,8 @@ fn report_sessions(kb: &session_cli::Kb<'_>) {
     }
 }
 
-/// The `doctor` lines for directories under this repo's `.jkb/work` that git does not list as
-/// worktrees — directories nothing is tracking.
+/// The `doctor` lines for directories under this repo's session roots (`session::session_roots`)
+/// that git does not list as worktrees — directories nothing is tracking.
 ///
 /// NOT the deferred-removal report: a removal record names a tree something will finish, and is
 /// reported there. These have no record at all, so a directory a record names is left to that
@@ -4896,7 +4992,8 @@ fn report_untracked_sessions(kb: &session_cli::Kb<'_>, fix: bool) {
         return;
     }
     println!(
-        "untracked session directories: {} under .jkb/work that git does not list as a worktree",
+        "untracked session directories: {} under .jkb/work or .claude/worktrees that git does not \
+         list as a worktree",
         found.len()
     );
     for u in &found {

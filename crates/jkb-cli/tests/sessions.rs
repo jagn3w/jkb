@@ -7542,3 +7542,145 @@ fn the_unplanned_gate_holds_through_the_daemon() {
     );
     assert_eq!(f.status_of(&uid), "done");
 }
+
+/// A linked worktree at `<repo>/.claude/worktrees/<agent>`, detached at `main` — what Claude Code
+/// makes for an agent.
+fn claude_code_worktree(repo: &Path, agent: &str) -> PathBuf {
+    let wt = repo.join(".claude/worktrees").join(agent);
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    wt
+}
+
+/// Inside the agent sandbox `git worktree add` cannot run, so `task work` run from inside a Claude
+/// Code worktree ADOPTS it: switched to the session branch in place, listed as the session,
+/// resumed by a second run — and `.jkb/work` is never made. A worktree already holding a session
+/// is refused another task, and a landing run from a second, clean Claude Code worktree grafts
+/// and gates in that one, so `.jkb/graft` is never made either.
+#[test]
+fn task_work_in_a_claude_code_worktree_adopts_it_and_land_grafts_in_the_landers_own() {
+    let f = Fixture::new();
+    let uid = f.add_task("adopted task");
+    let other = f.add_task("another task");
+    let cc = claude_code_worktree(&f.repo, "agent-impl");
+    let in_dir = |dir: &Path, args: &[&str]| {
+        let mut cmd = jkb(Some(&f.db));
+        cmd.current_dir(dir).args(args);
+        cmd
+    };
+
+    let out = in_dir(&cc, &["task", "work", &uid, "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let s: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let worktree = PathBuf::from(s["worktree"].as_str().unwrap());
+    assert_eq!(
+        worktree.canonicalize().unwrap(),
+        cc.canonicalize().unwrap(),
+        "the session is this worktree: {s}"
+    );
+    assert_eq!(s["adopted"], serde_json::Value::Bool(true));
+    let branch = s["branch"].as_str().unwrap().to_owned();
+    assert_eq!(git(&cc, &["symbolic-ref", "--short", "HEAD"]), branch);
+    assert!(
+        !f.repo.join(".jkb/work").exists(),
+        "no `git worktree add` under .jkb/work"
+    );
+
+    let again = in_dir(&cc, &["task", "work", &uid, "--json"])
+        .output()
+        .unwrap();
+    assert!(again.status.success(), "{again:?}");
+    let again: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(again["resumed"], serde_json::Value::Bool(true));
+    assert_eq!(again["worktree"], s["worktree"]);
+
+    in_dir(&cc, &["task", "work", &other])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already holds the session"));
+
+    f.jkb()
+        .args(["task", "sessions"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(branch.trim_start_matches("task/")));
+
+    commit_in(&cc, "adopted.txt", "from the agent\n", "add adopted");
+    let onto = s["onto"].as_str().unwrap().to_owned();
+    let lander = claude_code_worktree(&f.repo, "agent-coord");
+    in_dir(
+        &lander,
+        &["task", "land", &uid, "--gate", "true", "--no-review"],
+    )
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("landed"));
+    assert_eq!(f.status_of(&uid), "done");
+    assert!(
+        !f.repo.join(".jkb/graft").exists(),
+        "the graft ran in the lander's own worktree, not a new one"
+    );
+    assert_eq!(
+        git(&lander, &["rev-parse", "HEAD"]),
+        tip(&f.repo, &onto),
+        "the lander's worktree holds the gated graft, detached"
+    );
+    assert!(git(&f.repo, &["ls-tree", "-r", "--name-only", &onto]).contains("adopted.txt"));
+}
+
+/// `task reap --agent-branches` deletes Claude Code's leftover `worktree-agent-*` branches that
+/// are merged and checked out nowhere, keeps the rest, and under `--dry-run` only lists them.
+#[test]
+fn reap_deletes_spent_agent_branches_only_when_asked() {
+    let f = Fixture::new();
+    git(&f.repo, &["branch", "worktree-agent-spent", "main"]);
+    let cc = claude_code_worktree(&f.repo, "agent-held");
+    git(&cc, &["switch", "-q", "-c", "worktree-agent-ahead"]);
+    commit_in(&cc, "only-copy.txt", "x\n", "unmerged");
+    git(&cc, &["switch", "-q", "-c", "worktree-agent-held", "main"]);
+    let has = |b: &str| {
+        let full = format!("refs/heads/{b}");
+        !git(&f.repo, &["for-each-ref", "--format=%(refname)", &full]).is_empty()
+    };
+
+    f.jkb().args(["task", "reap"]).assert().success();
+    assert!(has("worktree-agent-spent"), "not without --agent-branches");
+
+    f.jkb()
+        .args(["task", "reap", "--agent-branches", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "would delete agent branch worktree-agent-spent",
+        ));
+    assert!(has("worktree-agent-spent"), "a dry run deletes nothing");
+
+    let out = f
+        .jkb()
+        .args(["--json", "task", "reap", "--agent-branches"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["agent_branches"]["deleted"],
+        serde_json::json!(["worktree-agent-spent"])
+    );
+    assert!(!has("worktree-agent-spent"));
+    assert!(
+        has("worktree-agent-ahead"),
+        "it carries a commit trunk lacks"
+    );
+    assert!(has("worktree-agent-held"), "it is checked out");
+}
