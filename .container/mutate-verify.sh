@@ -849,7 +849,7 @@ control_ok=no
 # the harness with a diagnosis blaming the container.
 control_phrase="$(grep -oE "printf 'every failure above is [^\\']*" "$REPO/.container/verify.sh" \
     | sed -n "1s/^printf '//p" \
-    | sed -n '1{s/\\\\n$//;p}')"
+    | sed -n '1{s/\\\\n$//;p;}')"
 if [ -z "$control_phrase" ]; then
     printf '\033[31mverify.sh no longer prints an accepted-failure summary line, so this control\n'
     printf 'cannot tell a legitimate exit 3 from a broken container\033[0m\n'
