@@ -719,6 +719,14 @@ run "/etc/gitconfig is writable by the agent" "/etc/gitconfig is not root-owned-
 run "GIT_CONFIG_NOSYSTEM is set in the container" "GIT_CONFIG_NOSYSTEM is set" \
     "${HEALTHY[@]}" -e GIT_CONFIG_NOSYSTEM=1
 
+# ONE GIT ON EVERY PATH: undo the Dockerfile's divert, so /usr/bin/git is apt's 2.43 again -- the git
+# Claude Code spawns with PATH /usr/bin:/bin, which refuses extensions.relativeWorktrees.
+# The command ends by checking the defect is back: an apt git that reads such a repo would make this
+# a no-op mutant, which must fail to build (SKIPPED) rather than report 3g as MISSED.
+mutant jkb-dev-distro-git "rm /usr/bin/git && dpkg-divert --local --rename --remove /usr/bin/git && p=\$(mktemp -d) && git init -q \$p && git -C \$p config core.repositoryformatversion 1 && git -C \$p config extensions.relativeWorktrees true && ! env -i PATH=/usr/bin:/bin git -C \$p config --local --list >/dev/null 2>&1"
+run "/usr/bin/git is the distro's older git again" "cannot read a repo with extensions.relativeWorktrees" \
+    "${HEALTHY[@]}"
+
 # A PID 1 THAT NEVER wait()s. Replacing the image's reaper with an init that runs the command and
 # observes its exit through waitid(WNOWAIT) -- which leaves that child, and every orphan this
 # process adopts, a zombie -- removes exactly the property the handover exists to supply, and
