@@ -1264,6 +1264,52 @@ mod tests {
         assert_eq!(spent[0].tip, git(&repo, &["rev-parse", "main"]));
     }
 
+    /// `advance_ref` moves a target checked out nowhere by compare-and-swap: refused when it moved
+    /// since the graft read it, or when a worktree has checked it out; otherwise advanced.
+    #[test]
+    fn a_ref_only_advance_is_a_compare_and_swap_on_an_unchecked_out_target() {
+        use crate::gitrepo::{advance_ref, Advance};
+        let t = tempfile::tempdir().unwrap();
+        let (repo, cc) = with_cc(t.path(), "agent-abc");
+        git(&repo, &["branch", "target", "main"]);
+        let pre = git(&repo, &["rev-parse", "main"]);
+        fs::write(cc.join("g.txt"), "graft").unwrap();
+        git(&cc, &["add", "-A"]);
+        git(&cc, &["commit", "-qm", "graft"]);
+        let grafted = git(&cc, &["rev-parse", "HEAD"]);
+        let tip = || git(&repo, &["rev-parse", "refs/heads/target"]);
+
+        let stale = "0".repeat(40);
+        assert!(matches!(
+            advance_ref(&repo, "target", &stale, &grafted).unwrap(),
+            Advance::Refused { .. }
+        ));
+        assert_eq!(tip(), pre, "a stale pre moves nothing");
+
+        let holder = t.path().join("holder");
+        git(
+            &repo,
+            &["worktree", "add", "-q", &holder.to_string_lossy(), "target"],
+        );
+        let held = advance_ref(&repo, "target", &pre, &grafted).unwrap();
+        assert!(
+            matches!(&held, Advance::Refused { why } if why.contains("checked out")),
+            "{held:?}"
+        );
+        assert_eq!(
+            tip(),
+            pre,
+            "a checked-out target is not moved under its checkout"
+        );
+        git(&holder, &["switch", "-q", "--detach"]);
+
+        assert_eq!(
+            advance_ref(&repo, "target", &pre, &grafted).unwrap(),
+            Advance::Advanced
+        );
+        assert_eq!(tip(), grafted);
+    }
+
     /// A stray directory under `.claude/worktrees` is untracked, as one under `.jkb/work` is.
     #[test]
     fn a_stray_directory_under_claude_worktrees_is_untracked() {

@@ -2503,6 +2503,50 @@ pub fn advance(target_dir: &Path, onto: &str, pre: &str, grafted: &str) -> Resul
     Ok(Advance::Advanced)
 }
 
+/// [`advance`] for a land target **checked out nowhere**: a compare-and-swap of the ref itself,
+/// `update-ref refs/heads/<onto> <grafted> <pre>`, with no checkout to fast-forward. What a landing
+/// run from inside the agent sandbox uses, where the `.jkb/base` checkout [`advance`] needs cannot
+/// be made (`git worktree add` writes the read-only `.git/worktrees`).
+///
+/// The same two refusals as [`advance`], asked of the ref instead of a checkout: `onto` must still
+/// be at `pre` (git's own old-value check, so a move in any instant is refused, never clobbered),
+/// and no worktree may have checked it out since — moving a checked-out branch's ref under it would
+/// leave that checkout's index and files describing the old tip. A checkout made in the instant
+/// between that listing and the update is the one window left; it is the same order of window as
+/// [`advance`]'s own, between its comparison and `git merge`.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed or cannot list the worktrees. Every refusal is an
+/// [`Advance::Refused`], as in [`advance`].
+pub fn advance_ref(root: &Path, onto: &str, pre: &str, grafted: &str) -> Result<Advance> {
+    valid_ref(onto)?;
+    valid_ref(pre)?;
+    valid_ref(grafted)?;
+    let listed = worktrees(root)?.with_context(|| {
+        format!(
+            "git could not list the worktrees of {}, so {onto} cannot be established as checked \
+             out nowhere",
+            root.display()
+        )
+    })?;
+    if let Some(w) = listed.iter().find(|w| w.branch.as_deref() == Some(onto)) {
+        return Ok(Advance::Refused {
+            why: format!(
+                "{onto} was checked out in {} while the gate ran — it is left as it is",
+                w.path.display()
+            ),
+        });
+    }
+    let full = format!("refs/heads/{onto}");
+    let (moved, why) = git_run(root, &["update-ref", &full, grafted, pre])?;
+    if !moved {
+        return Ok(Advance::Refused {
+            why: format!("git refused to move {onto} from {}: {why}", short(pre)),
+        });
+    }
+    Ok(Advance::Advanced)
+}
+
 /// The first eight characters of a commit id, for a message.
 fn short(sha: &str) -> &str {
     &sha[..sha.len().min(8)]

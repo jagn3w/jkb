@@ -3390,7 +3390,8 @@ pub(crate) fn cmd_task_land(
     })();
     let (gate, source) = conclude_graft(
         &PendingGraft {
-            target_dir: &target_dir,
+            target_dir: target_dir.as_deref(),
+            root: &ctx.root,
             onto: &onto,
             branch: &branch,
             pre: &pre,
@@ -3437,8 +3438,11 @@ enum Verdict {
 
 /// A graft [`gitrepo::graft`] left detached in `.jkb/graft`, awaiting its gate's verdict.
 struct PendingGraft<'a> {
-    /// The checkout holding `onto`, which a green verdict advances.
-    target_dir: &'a Path,
+    /// The checkout holding `onto`, which a green verdict advances; `None` when there is none and
+    /// the verdict moves the ref itself (`gitrepo::advance_ref`).
+    target_dir: Option<&'a Path>,
+    /// The repository's main root, where a ref-only advance runs.
+    root: &'a Path,
     onto: &'a str,
     branch: &'a str,
     /// `onto`'s tip when the graft rebased onto it — what the advance compares against.
@@ -3461,6 +3465,7 @@ fn conclude_graft(
 ) -> Result<(Option<String>, session::GateSource)> {
     let PendingGraft {
         target_dir,
+        root,
         onto,
         branch,
         pre,
@@ -3485,16 +3490,19 @@ fn conclude_graft(
         }
         Ok((gate, source, Verdict::Green)) => {
             // Green: put `onto` on the gated commit — only if it is still where the graft found it.
-            if let gitrepo::Advance::Refused { why } =
-                gitrepo::advance(target_dir, onto, pre, grafted)?
-            {
+            // In its checkout when it has one; else the ref itself, checked out nowhere.
+            let advanced = match target_dir {
+                Some(dir) => gitrepo::advance(dir, onto, pre, grafted)?,
+                None => gitrepo::advance_ref(root, onto, pre, grafted)?,
+            };
+            if let gitrepo::Advance::Refused { why } = advanced {
                 anyhow::bail!(
                     "{branch} rebased onto {onto} cleanly and PASSED the gate, but {onto} was not \
                      advanced onto the result: {why}\n\nNothing was landed and the branch is fine \
                      — rebasing it will not help. Land again; if it repeats, look at what else is \
                      writing to {onto} (`git worktree list`, a running watcher, a held index.lock \
                      in {})",
-                    target_dir.display()
+                    target_dir.unwrap_or(root).display()
                 );
             }
             Ok((gate, source))
@@ -4640,11 +4648,43 @@ impl Disposal {
 /// The two checkouts a landing onto `onto` uses: the one it advances `onto` in ([`land_dir_for`]),
 /// and the graft checkout made ready for the graft and its gate — `.jkb/graft`, or the caller's own
 /// Claude Code worktree when it lands from one (`session::graft_dir`).
-fn land_checkouts(ctx: &repo::RepoCtx, onto: &str) -> Result<(PathBuf, PathBuf)> {
+///
+/// Landing from the caller's own worktree, the target is advanced in a checkout only when `onto` is
+/// already checked out somewhere; otherwise there is NO target checkout (`None`) and the green gate
+/// moves the ref itself (`gitrepo::advance_ref`). Making or switching `.jkb/base` is a
+/// `.git/worktrees` write, which inside the agent sandbox — the only place a landing grafts in its
+/// own Claude Code worktree — cannot be made.
+fn land_checkouts(ctx: &repo::RepoCtx, onto: &str) -> Result<(Option<PathBuf>, PathBuf)> {
     let graft_dir = session::graft_dir(&ctx.root, &std::env::current_dir()?)?;
-    let target_dir = land_dir_for(ctx, onto)?;
+    let target_dir = if graft_dir == session::graft_worktree(&ctx.root) {
+        Some(land_dir_for(ctx, onto)?)
+    } else {
+        existing_checkout_of(ctx, onto)?
+    };
     gitrepo::prepare_graft_tree(&ctx.root, &graft_dir, onto)?;
     Ok((target_dir, graft_dir))
+}
+
+/// A worktree that already has `onto` checked out — the only checkout a landing from the caller's
+/// own Claude Code worktree advances `onto` in. A `.jkb/base` holding some other branch is not one:
+/// switching it is the `.git/worktrees` write this path avoids.
+///
+/// # Errors
+/// Refuses when git cannot list the worktrees: "checked out nowhere" is what licenses moving the
+/// ref without a checkout, so an unanswered listing is never read as it.
+fn existing_checkout_of(ctx: &repo::RepoCtx, onto: &str) -> Result<Option<PathBuf>> {
+    gitrepo::valid_ref(onto)?;
+    let worktrees = gitrepo::worktrees(&ctx.root)?.with_context(|| {
+        format!(
+            "git could not list the worktrees of {}, so whether {onto} is checked out anywhere \
+             cannot be established",
+            ctx.root.display()
+        )
+    })?;
+    Ok(match staging::land_dir_in(&worktrees, &ctx.root, onto) {
+        Some(staging::LandDir::Checkout(dir)) => Some(dir),
+        Some(staging::LandDir::Base(_)) | None => None,
+    })
 }
 
 /// The checkout a landing advances `onto` in: wherever `onto` is already checked out, else a

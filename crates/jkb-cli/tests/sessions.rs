@@ -7639,6 +7639,50 @@ fn task_work_in_a_claude_code_worktree_adopts_it_and_land_grafts_in_the_landers_
     assert!(git(&f.repo, &["ls-tree", "-r", "--name-only", &onto]).contains("adopted.txt"));
 }
 
+/// Landing from a Claude Code worktree onto a target checked out NOWHERE moves the target's ref
+/// itself, after the gate, and never makes `.jkb/base` — a `git worktree add` that cannot run
+/// inside the agent sandbox.
+#[test]
+fn a_land_from_a_claude_code_worktree_onto_an_unchecked_out_target_makes_no_base() {
+    let f = Fixture::new();
+    let uid = f.add_task("ref-only landing");
+    let onto = "batch-ref";
+    git(&f.repo, &["branch", onto, "main"]);
+    let cc = claude_code_worktree(&f.repo, "agent-impl");
+    let in_dir = |dir: &Path, args: &[&str]| {
+        let mut cmd = jkb(Some(&f.db));
+        cmd.current_dir(dir).args(args);
+        cmd
+    };
+    in_dir(&cc, &["task", "work", &uid, "--onto", onto])
+        .assert()
+        .success();
+    commit_in(&cc, "ref.txt", "landed by ref\n", "add ref");
+    let lander = claude_code_worktree(&f.repo, "agent-coord");
+    let before = tip(&f.repo, onto);
+
+    in_dir(
+        &lander,
+        &["task", "land", &uid, "--gate", "true", "--no-review"],
+    )
+    .assert()
+    .success()
+    .stdout(predicate::str::contains("landed"));
+    assert!(
+        !f.repo.join(".jkb/base").exists(),
+        "no checkout of the target was made"
+    );
+    let after = tip(&f.repo, onto);
+    assert_ne!(after, before, "the target moved");
+    assert_eq!(
+        git(&lander, &["rev-parse", "HEAD"]),
+        after,
+        "onto the gated graft"
+    );
+    assert!(git(&f.repo, &["ls-tree", "-r", "--name-only", onto]).contains("ref.txt"));
+    assert_eq!(f.status_of(&uid), "done");
+}
+
 /// `task reap --agent-branches` deletes Claude Code's leftover `worktree-agent-*` branches that
 /// are merged and checked out nowhere, keeps the rest, and under `--dry-run` only lists them.
 #[test]
