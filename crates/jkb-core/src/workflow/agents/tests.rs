@@ -901,6 +901,20 @@ fn the_slash_command_reads_the_frontier_by_phase_with_a_designer_budget() {
     ] {
         assert!(md.contains(read), "the scout's read: {read}");
     }
+    // The integration branch lives in the session's own Claude Code worktree: inside the sandbox
+    // `git worktree add` cannot run, so step 5 must never tell the coordinator to make one.
+    // Asked of the commands, not the prose: the text says why `git worktree add` is not used.
+    assert!(
+        !md.lines()
+            .any(|l| l.contains("git worktree add") && !l.contains('`')),
+        "step 5 adds a worktree the sandbox cannot make"
+    );
+    assert!(!md.contains("git worktree add .swarm"));
+    assert!(md.contains("git switch \"$INTEG\""));
+    assert!(md.contains("integration_worktree=\"$INTEG_WT\""));
+    assert!(md.contains("--git-common-dir"), "REPO is the main checkout");
+    assert!(md.contains("Never pass `--ignore-other-worktrees`"));
+    assert!(md.contains("The worktree must be clean\nafter the switch"));
     assert!(md.contains("The design gate is ON"));
     assert!(md.contains("The design gate is OFF"));
     assert!(md.contains("no run builds a finding"));

@@ -178,7 +178,10 @@
         "  integration branch    {{integration}} (its worktree: {{integration_worktree}}, your own Claude Code",
         "                        worktree. Never `git worktree add` one, and never `jkb task work` for a",
         "                        worker: inside the sandbox only a session's own worktree is writable, so",
-        "                        each worker builds in the worktree its Agent call gives it)",
+        "                        each worker builds in the worktree its Agent call gives it. Keep it clean:",
+        "                        the merge queue refuses a worktree with changes. Never switch another",
+        "                        worktree to {{integration}}, and never `--ignore-other-worktrees`; never a",
+        "                        bare `git worktree prune`)",
         "  claim owner           {{owner}} (a live process; a crashed run's claims are reclaimed by liveness)",
         "  work-group size       at most {{group_cap}} tasks",
         "  attempts per group    {{retry_cap}} per run (a review that sends the work back and a merge-queue eject both use one)",
@@ -520,7 +523,10 @@
         "approval\": in scope mode, `jkb query --global --json 'kind:task phase:design_review <SCOPE>'`; in",
         "uid mode, those of your tasks at `design_review`. One `<uid> — <title>` line each, marking those",
         "this run's designers wrote, and a PAUSED group's lead as a systemic redesign, with its branch. Then",
-        "`git -C {{integration_worktree}} log --oneline` shows what landed on {{integration}}."
+        "`git -C {{integration_worktree}} log --oneline` shows what landed on {{integration}}.",
+        "Say, too, that Claude Code KEPT every worker worktree whose agent changed or committed anything, each",
+        "still on its `swarm-task/*` branch: they are removed by name from outside the sandbox (`git worktree",
+        "remove <path>`, never a prune) before those branches can be deleted."
       ]
     },
     {

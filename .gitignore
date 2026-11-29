@@ -17,7 +17,9 @@ openspec/
 *.db-wal
 *.db-shm
 
-# /task-swarm integration + per-task git worktrees
+# Older /task-swarm runs' integration worktree (.swarm/integration*). A run now checks the
+# integration branch out in the coordinator's own Claude Code worktree (.claude/worktrees/,
+# ignored below), since the sandbox cannot `git worktree add`. Kept ignored while old ones remain.
 .swarm/
 
 # `jkb task work` sessions: per-task git worktrees, the land target's checkout, the land
