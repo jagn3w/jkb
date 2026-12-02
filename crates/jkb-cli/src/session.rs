@@ -606,6 +606,21 @@ pub fn discover(repo_root: &Path) -> Result<Vec<Session>> {
         if here.starts_with(&cc_root) && !adopted_for(repo_root, &wt.path, &branch) {
             continue;
         }
+        // AN ADOPTED CHECKOUT PROVEN GONE IS NO SESSION. Claude Code unregisters the worktrees it
+        // removes, so a registration under its root whose directory is gone is what a disposal
+        // left: archived by another session inside the sandbox, which cannot drop that worktree's
+        // read-only `.git/worktrees` entry (`archive::dispose` names the host command), or removed
+        // by hand. Counted, it was listed as live for ever. A `.jkb/work` registration is still
+        // counted, because `task work`, `abandon` and `land` each drop its registration when they
+        // meet it; for this root `task work` asks [`vanished_holder`] instead. Proven gone only:
+        // a directory this process cannot stat is still a session.
+        if here.starts_with(&cc_root)
+            && crate::presence::present_under(&wt.path, repo_root)
+                .fact()
+                .is_no()
+        {
+            continue;
+        }
         out.push(Session {
             name: name.to_owned(),
             worktree: wt.path,
@@ -614,6 +629,33 @@ pub fn discover(repo_root: &Path) -> Result<Vec<Session>> {
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
+}
+
+/// The session checkout git still registers on `branch` although its directory is proven gone —
+/// the registration [`discover`] does not count as a session (an adopted Claude Code worktree
+/// another session archived), which still holds `branch`: git refuses to check a branch out
+/// anywhere else while a registration has it, even one whose directory is gone (measured on git
+/// 2.51.1). `task work` drops it, or names the host command, before opening the session again.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed.
+pub fn vanished_holder(repo_root: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    let roots: Vec<PathBuf> = session_roots(repo_root)
+        .iter()
+        .map(|r| canonical(r))
+        .collect();
+    Ok(gitrepo::worktrees(repo_root)?
+        .unwrap_or_default()
+        .into_iter()
+        .find(|wt| {
+            let here = canonical(&wt.path);
+            wt.branch.as_deref() == Some(branch)
+                && roots.iter().any(|r| here.starts_with(r) && here != *r)
+                && crate::presence::present_under(&wt.path, repo_root)
+                    .fact()
+                    .is_no()
+        })
+        .map(|wt| wt.path))
 }
 
 /// A directory under a session root ([`session_roots`]) that git does not list as a worktree.
@@ -1743,7 +1785,12 @@ mod tests {
             fs::create_dir_all(dir).unwrap();
             assert!(git_dirs(dir).unwrap().is_some(), "{} passes", dir.display());
             let main = main_root(dir).unwrap().expect("a repository");
-            assert!(same_path(&main, &repo), "{} -> {}", dir.display(), main.display());
+            assert!(
+                same_path(&main, &repo),
+                "{} -> {}",
+                dir.display(),
+                main.display()
+            );
         }
         switch_in_place(&repo, &cc, "task/adopted", "main").unwrap();
         assert_eq!(names(&repo), ["adopted", "sess"]);

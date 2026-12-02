@@ -868,6 +868,11 @@ pub enum Disposed {
         /// the caller to print. Returned rather than printed here so a caller can tell that
         /// this disposal's verdict on the branch was reached, and must not be re-decided.
         branch_note: Option<String>,
+        /// When git's registration of the moved checkout could not be dropped from here (inside
+        /// the sandbox, another worktree's read-only entry): the sentence for the operator, with
+        /// the host-side command — and the branch deletion, when the plan asked for one, since the
+        /// registration still holds the branch.
+        unregistered: Option<String>,
     },
     /// Nothing moved — this process may not unlink the tree — and a record was left for the
     /// reaper. Carries the refusal, because "it did not work" without the reason is what makes an
@@ -940,13 +945,43 @@ pub fn dispose(
                     dest.display()
                 );
             }
-            let _ = gitrepo::forget_worktree(repo_root, worktree);
-            let branch_note = if plan.delete_branch {
+            // THE REGISTRATION MAY NOT BE DROPPABLE FROM HERE, and that is not a failure of the
+            // disposal: inside the agent sandbox every worktree's `.git/worktrees` entry but the
+            // caller's own is read-only, so a session disposing of ANOTHER session's adopted
+            // checkout archives it and cannot unregister it. `forget_worktree` refuses that before
+            // git touches the entry, and the operator is told the one host-side command. Discovery
+            // stops counting the archived checkout as a session either way (`session::discover`).
+            let unregistered = gitrepo::forget_worktree(repo_root, worktree)
+                .err()
+                .map(|e| {
+                    let then = if plan.delete_branch {
+                        format!(
+                            ", then delete its branch: `git -C {} branch -D {branch}`",
+                            repo_root.display()
+                        )
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{} was archived to {}, but git still registers it ({e:#}). {}{then}.",
+                        worktree.display(),
+                        dest.display(),
+                        gitrepo::forget_remedy(repo_root, worktree)
+                    )
+                });
+            // A registration still there still holds the branch, and git will not delete a branch
+            // a worktree has checked out — so the deletion is the operator's, after theirs, and is
+            // said in the one sentence above rather than as a second, contradictory note.
+            let branch_note = if plan.delete_branch && unregistered.is_none() {
                 delete_disposed_branch(repo_root, branch, entry.head.as_deref())
             } else {
                 None
             };
-            Ok(Disposed::Archived { dest, branch_note })
+            Ok(Disposed::Archived {
+                dest,
+                branch_note,
+                unregistered,
+            })
         }
         // A SESSION CANNOT ARCHIVE ITSELF, and that is the ordinary case rather than an error:
         // the refusal covers the session's own working directories, and every other process — the

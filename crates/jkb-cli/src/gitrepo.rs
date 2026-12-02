@@ -1588,9 +1588,16 @@ pub fn worktrees(dir: &Path) -> Result<Option<Vec<Worktree>>> {
 ///
 /// Refused while the directory is there: `worktree remove` would delete a clean one.
 ///
+/// REFUSED BEFORE GIT RUNS when the registration cannot be written from here — its git directory
+/// (`<common>/worktrees/<name>`) or the registry holding it — as inside the agent sandbox, where
+/// every worktree's entry but the session's own is read-only. git removes the entry's files one by
+/// one and only then the directory, so with the registry read-only and the entry writable it
+/// deleted the entry's contents (its `gitdir`, `HEAD`, jkb's adoption record) and then failed,
+/// leaving a registration that is half gone. [`forget_remedy`] is the host-side command.
+///
 /// # Errors
-/// Returns an error if the directory is present or cannot be examined, or git refuses — including
-/// for a path it does not register.
+/// Returns an error if the directory is present or cannot be examined, if the registration cannot
+/// be written from here, or git refuses — including for a path it does not register.
 pub fn forget_worktree(dir: &Path, path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1600,9 +1607,58 @@ pub fn forget_worktree(dir: &Path, path: &Path) -> Result<()> {
         ),
         Err(e) => return Err(e).with_context(|| format!("examining {}", path.display())),
     }
+    if let Some(entry) = registration_dir(dir, path) {
+        let registry = entry.parent().map(Path::to_path_buf);
+        let refused = [Some(entry), registry]
+            .into_iter()
+            .flatten()
+            .find(|d| crate::session::may_write_in(d).is_no());
+        if let Some(read_only) = refused {
+            anyhow::bail!(
+                "git's registration of {} cannot be dropped from here: {} is read-only to this \
+                 process, so the registration is left exactly as it was",
+                path.display(),
+                read_only.display()
+            );
+        }
+    }
     let path_s = path.to_string_lossy().into_owned();
     git_must(dir, &["worktree", "remove", "--", &path_s])?;
     Ok(())
+}
+
+/// The host-side command that drops git's registration of the worktree at `path` in the repository
+/// at `root`, for when [`forget_worktree`] could not: that one registration, by path — never `git
+/// worktree prune`, which drops every registration whose directory the side running it cannot see.
+/// A sentence without its full stop, so a caller can go on with what to do next.
+#[must_use]
+pub fn forget_remedy(root: &Path, path: &Path) -> String {
+    format!(
+        "Drop that one registration where `.git/worktrees` is writable (the host): `git -C {} \
+         worktree remove {}` — never `git worktree prune`",
+        root.display(),
+        path.display()
+    )
+}
+
+/// The git directory of the registration of the worktree at `path` (`<common>/worktrees/<name>`),
+/// found by the `gitdir` file git keeps in each entry rather than by guessing `<name>` from the
+/// path — git suffixes a name already taken. `None` when no entry names `path`, or the registry
+/// cannot be read.
+fn registration_dir(dir: &Path, path: &Path) -> Option<PathBuf> {
+    let (_, common) = git_dirs(dir).ok().flatten()?;
+    let want = physical(path);
+    fs::read_dir(common.join("worktrees"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|entry| {
+            fs::read_to_string(entry.join("gitdir")).is_ok_and(|g| {
+                Path::new(g.trim())
+                    .parent()
+                    .is_some_and(|wt| physical(wt) == want)
+            })
+        })
 }
 
 /// Add a worktree at `path` checked out to `branch`. A local `branch` is used as it is; when

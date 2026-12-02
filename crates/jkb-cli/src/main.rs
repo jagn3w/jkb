@@ -4654,8 +4654,12 @@ fn dispose_session(
                 accept_dirty: false,
             },
         )? {
-            archive::Disposed::Archived { dest, branch_note } => {
-                if let Some(note) = branch_note {
+            archive::Disposed::Archived {
+                dest,
+                branch_note,
+                unregistered,
+            } => {
+                for note in branch_note.iter().chain(&unregistered) {
                     eprintln!("note: {note}");
                 }
                 disposal = Disposal::Archived(dest);

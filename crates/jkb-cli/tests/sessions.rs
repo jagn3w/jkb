@@ -7883,6 +7883,101 @@ fn a_vanished_checkout_that_cannot_be_unregistered_refuses_and_frees_the_claim()
     assert!(stderr.contains("worktree remove"), "{stderr}");
     assert!(stderr.contains("never `git worktree prune`"), "{stderr}");
     assert_eq!(claim_of(&f.db, &uid), None, "the run's claim is released");
+    // Refused before git touched it: git empties a registration's entry and only then removes the
+    // directory, so with the registry read-only and the entry writable it left the entry gutted.
+    let entry = registry.join(s["session"].as_str().unwrap());
+    assert!(
+        entry.join("gitdir").exists() && entry.join("HEAD").exists(),
+        "the registration is left whole: {:?}",
+        std::fs::read_dir(&entry).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+    );
+}
+
+/// Another session archives a worker's ADOPTED Claude Code worktree but cannot drop its read-only
+/// registration (inside the sandbox, every entry but the caller's own): the landing still
+/// completes, the entry is left whole, the archived checkout is no longer listed as a session, and
+/// the operator is told the exact host-side command — by path, never a prune. A later `task work`
+/// meets the stale registration holding the branch and names the same command.
+#[cfg(unix)]
+#[test]
+fn an_adopted_worktree_archived_from_another_session_is_no_session_and_names_the_host_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let uid = f.add_task("archived by the coordinator");
+    git(&f.repo, &["branch", "batch-arch", "main"]);
+    let cc = claude_code_worktree(&f.repo, "agent-impl");
+    jkb_in(&f, &cc)
+        .args(["task", "work", &uid, "--onto", "batch-arch"])
+        .assert()
+        .success();
+    commit_in(&cc, "impl.txt", "x\n", "add impl");
+    let lander = claude_code_worktree(&f.repo, "agent-coord");
+    let registry = f.repo.join(".git/worktrees");
+    let entry = registry.join("agent-impl");
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+    mode(&entry, 0o555).unwrap();
+    mode(&registry, 0o555).unwrap();
+
+    let out = jkb_in(&f, &lander)
+        .args(["task", "land", &uid, "--gate", "true", "--no-review"])
+        .output()
+        .unwrap();
+    let sessions = jkb_in(&f, &lander)
+        .args(["task", "sessions", "--json"])
+        .output()
+        .unwrap();
+    let rework = jkb_in(&f, &lander)
+        .args(["task", "work", &uid, "--onto", "batch-arch"])
+        .output()
+        .unwrap();
+    mode(&registry, 0o755).unwrap();
+    mode(&entry, 0o755).unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(f.status_of(&uid), "done");
+    assert!(git(&f.repo, &["ls-tree", "-r", "--name-only", "batch-arch"]).contains("impl.txt"));
+    assert!(!cc.exists(), "the checkout was archived");
+    let remove = format!(
+        "git -C {} worktree remove {}",
+        f.repo.display(),
+        cc.display()
+    );
+    assert!(stderr.contains(&remove), "{stderr}");
+    assert!(stderr.contains("never `git worktree prune`"), "{stderr}");
+    assert!(
+        entry.join("gitdir").exists() && entry.join("jkb-session").exists(),
+        "the registration is left whole"
+    );
+
+    let listed: serde_json::Value = serde_json::from_slice(&sessions.stdout).unwrap();
+    assert!(
+        listed.as_array().unwrap().iter().all(|s| !s["worktree"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("agent-impl")),
+        "the archived checkout is listed as a session: {listed}"
+    );
+
+    // The task is done, so a re-run is refused by the lifecycle before it meets the registration;
+    // reopened, `task work` meets the stale registration holding the branch.
+    assert!(!rework.status.success());
+    f.jkb()
+        .args(["--global", "task", "set", &uid, "--status", "open"])
+        .assert()
+        .success();
+    mode(&entry, 0o555).unwrap();
+    mode(&registry, 0o555).unwrap();
+    let again = jkb_in(&f, &lander)
+        .args(["task", "work", &uid, "--onto", "batch-arch"])
+        .output()
+        .unwrap();
+    mode(&registry, 0o755).unwrap();
+    mode(&entry, 0o755).unwrap();
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(!again.status.success(), "{stderr}");
+    assert!(stderr.contains(&remove), "{stderr}");
+    assert_eq!(claim_of(&f.db, &uid), None, "the run's claim is released");
 }
 
 /// Agent branches deleted before the record sweep are reported even when that sweep then fails.

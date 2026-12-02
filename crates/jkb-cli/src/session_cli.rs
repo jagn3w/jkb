@@ -885,23 +885,18 @@ pub(crate) fn work(
             )
         })?;
 
-    // ASKED AGAIN after the cancel. The discovery above predates it, and a sweep that finished in
-    // between has already moved the checkout — reporting that as a resume would send the operator to
-    // a directory now under `.jkb/archive` (stage-3 review). Only a checkout PROVEN gone is opened
-    // afresh: one this process cannot stat is still a claim's live checkout, and a failed add would
-    // release that claim.
-    let vanished = resumed && presence::present_under(&worktree, &ctx.root).fact().is_no();
-    if vanished {
-        drop_vanished(
-            kb,
-            &ctx.root,
-            &facts.uid,
-            &owner,
-            &worktree,
-            own.is_some() && !adopt,
-        )?;
-    }
-    let resumed = resumed && !vanished;
+    let resumed = settle_gone_checkouts(
+        kb,
+        &Gone {
+            root: &ctx.root,
+            uid: &facts.uid,
+            owner: &owner,
+            worktree: &worktree,
+            branch: &branch,
+            elsewhere: own.is_some() && !adopt,
+        },
+        resumed,
+    )?;
     if !resumed {
         let open = Open {
             root: &ctx.root,
@@ -960,6 +955,44 @@ pub(crate) fn work(
     Ok(())
 }
 
+/// What [`settle_gone_checkouts`] needs to know about the session `task work` is opening.
+struct Gone<'a> {
+    root: &'a Path,
+    uid: &'a str,
+    owner: &'a str,
+    /// The checkout the session uses — and the claim just taken names.
+    worktree: &'a Path,
+    branch: &'a str,
+    /// This run stands in its own Claude Code worktree, and `worktree` is not it.
+    elsewhere: bool,
+}
+
+/// Drop the registrations of this session's checkouts that are PROVEN gone, by path, before it is
+/// opened — or stop with the host command, claim released ([`drop_vanished`]). Returns whether the
+/// session is still a resume. Split out of [`work`] for length.
+fn settle_gone_checkouts(kb: &Kb<'_>, g: &Gone<'_>, resumed: bool) -> Result<bool> {
+    // ASKED AGAIN after the cancel. The discovery above predates it, and a sweep that finished in
+    // between has already moved the checkout — reporting that as a resume would send the operator to
+    // a directory now under `.jkb/archive` (stage-3 review). Only a checkout PROVEN gone is opened
+    // afresh: one this process cannot stat is still a claim's live checkout, and a failed add would
+    // release that claim.
+    let vanished = resumed && presence::present_under(g.worktree, g.root).fact().is_no();
+    if vanished {
+        drop_vanished(kb, g.root, g.uid, g.owner, g.worktree, g.elsewhere)?;
+        return Ok(false);
+    }
+    // A checkout of this branch that discovery no longer counts — an adopted Claude Code worktree
+    // archived by another session, whose read-only registration still holds the branch, so git
+    // would refuse to check it out here. Dropped by path the same way, or the host command named.
+    // Not this run's checkout, so the claim just taken (which names `worktree`) stands.
+    if !resumed {
+        if let Some(gone) = session::vanished_holder(g.root, g.branch)? {
+            drop_vanished(kb, g.root, g.uid, g.owner, &gone, false)?;
+        }
+    }
+    Ok(resumed)
+}
+
 /// A resumed checkout `task work` found PROVEN gone: drop its registration, by path.
 ///
 /// Split out of [`work`] for length; `elsewhere` is "this run stands in its own Claude Code
@@ -985,11 +1018,10 @@ fn drop_vanished(
         let _ = kb.release(uid, owner);
         anyhow::bail!(
             "{uid}'s checkout {gone} is gone, but git still registers it, and its registration \
-             could not be dropped from here ({e:#}). Nothing else changed. Drop that one \
-             registration where `.git/worktrees` is writable (the host): `git -C {root} worktree \
-             remove {gone}` — never `git worktree prune` — then run `jkb task work {uid}` again.",
+             could not be dropped from here ({e:#}). Nothing else changed. {remedy}, then run \
+             `jkb task work {uid}` again.",
             gone = worktree.display(),
-            root = root.display()
+            remedy = gitrepo::forget_remedy(root, worktree),
         );
     }
     // Dropped. A checkout that vanished elsewhere while this run stands in its own Claude Code
@@ -1627,8 +1659,9 @@ enum SessionDisposal {
     /// from the tree. Its verdict stands: re-deciding it here at the CURRENT tip, which always
     /// matches, deleted the very branch `dispose` had just kept and said so.
     Archived {
-        /// Why `dispose` did not delete the branch it was asked to, if it did not.
-        branch_note: Option<String>,
+        /// Why `dispose` did not delete the branch it was asked to, if it did not; and why git
+        /// still registers the moved checkout, with the host-side command, if it does.
+        notes: Vec<String>,
     },
     /// Not moved; the record's plan carries the decision to the sweep.
     Deferred(archive::Deferral),
@@ -1673,12 +1706,8 @@ fn abandoned_branch(
             branch,
             archive::branch_tip(root, branch),
         )),
-        SessionDisposal::Archived {
-            branch_note: Some(note),
-        } => notes.push(note.clone()),
-        SessionDisposal::NotRun
-        | SessionDisposal::Archived { branch_note: None }
-        | SessionDisposal::Deferred(_) => {}
+        SessionDisposal::Archived { notes: theirs } => notes.extend(theirs.iter().cloned()),
+        SessionDisposal::NotRun | SessionDisposal::Deferred(_) => {}
     }
     // Read from git rather than from what this function did, asked once after everything that
     // could have removed it, and folded into ONE value so no two lines can disagree. Three-valued:
@@ -1793,9 +1822,13 @@ fn abandon_session(
                 accept_dirty: force,
             },
         )? {
-            archive::Disposed::Archived { branch_note, .. } => {
-                Ok(SessionDisposal::Archived { branch_note })
-            }
+            archive::Disposed::Archived {
+                branch_note,
+                unregistered,
+                ..
+            } => Ok(SessionDisposal::Archived {
+                notes: branch_note.into_iter().chain(unregistered).collect(),
+            }),
             archive::Disposed::Deferred(d) => Ok(SessionDisposal::Deferred(d)),
         }
     }
