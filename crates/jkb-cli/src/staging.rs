@@ -198,6 +198,9 @@ pub(crate) fn collect(kb: &Kb<'_>, ctx: &RepoCtx, include_merged: bool) -> Resul
     // listing means for a landing; `Staging::checkout` below takes the "no checkouts" reading,
     // which is the direction the row already takes for a branch it cannot resolve.
     let worktrees = gitrepo::worktrees(&ctx.root)?;
+    // The Claude Code worktree this listing runs in, if any: a landing from it may graft there and
+    // then never touches `.jkb/base` (`land_target_in`). Read once, like everything above.
+    let own = session::own_worktree(&ctx.root, &std::env::current_dir()?)?;
     // Built once for the whole listing: `sessions` above came from this same question, so when it
     // did not answer, EVERY row's session is unestablished rather than absent.
     let listing_failed = worktrees
@@ -244,10 +247,14 @@ pub(crate) fn collect(kb: &Kb<'_>, ctx: &RepoCtx, include_merged: bool) -> Resul
 
         // Per branch, not per task: whether the target checkout is dirty is a property of
         // the branch, and it is the one land precondition a row could not previously see.
+        // Where a landing from here would graft decides which checkout it advances — asked of
+        // the caller's own worktree read once above, per branch, by the rule `task land` uses.
+        let own_graft = session::graft_place_for(&ctx.root, own.as_ref(), &branch).is_own();
         let target_dirty = target_dirty_reason(
             worktrees.as_deref(),
             &ctx.root,
             &branch,
+            own_graft,
             &mut cache.target_dirty,
         )?;
         let branch_ctx = BranchCtx {
@@ -515,6 +522,53 @@ pub(crate) fn land_dir_in(
         .map(|w| LandDir::Base(w.path.clone()))
 }
 
+/// The checkout a land onto `onto` **advances**, given where its graft runs — the one decision
+/// `land_checkouts` acts on and the preflight and the In Flight row judge dirty, so they cannot
+/// describe different landings.
+///
+/// Grafting in `.jkb/graft` (`own_graft` false), it is [`land_dir_in`]: a checkout of `onto`, else
+/// `.jkb/base`, made or switched. Grafting in the caller's own Claude Code worktree, it is only a
+/// checkout that already has `onto`: `.jkb/base` is never made or switched there (that is a
+/// `.git/worktrees` write the sandbox refuses), and a target checked out nowhere is moved by ref
+/// (`gitrepo::advance_ref`) — so a `.jkb/base` left dirty on some other branch is not this
+/// landing's business.
+///
+/// `Err` is a refusal, as a sentence with its remedy: grafting in the caller's own worktree, a
+/// checkout that has `onto` but whose git directory this process cannot write (inside the sandbox,
+/// every other worktree's `.git/worktrees/<name>`, measured with access(2)). The fast-forward after
+/// the gate writes there, so it would fail only after the whole gate had run, every retry. Moving
+/// the ref instead is not safe while a checkout holds it — that checkout's tree would describe the
+/// old tip — so it is refused here, before the gates, and the In Flight row says the same.
+pub(crate) fn land_target_in(
+    worktrees: &[gitrepo::Worktree],
+    root: &std::path::Path,
+    onto: &str,
+    own_graft: bool,
+) -> std::result::Result<Option<LandDir>, String> {
+    match land_dir_in(worktrees, root, onto) {
+        Some(LandDir::Base(_)) if own_graft => Ok(None),
+        Some(LandDir::Checkout(dir)) if own_graft => {
+            let refused = gitrepo::git_dirs(&dir)
+                .ok()
+                .flatten()
+                .filter(|(git_dir, _)| session::may_write_in(git_dir).is_no());
+            match refused {
+                Some((git_dir, _)) => Err(format!(
+                    "{} has {onto} checked out, and its git directory {} cannot be written from \
+                     here, so the fast-forward after the gate would fail. Land from where it can be \
+                     written (the host), or free {onto} there first (`git -C {} switch --detach`, \
+                     run on the host) so the landing moves the ref instead.",
+                    dir.display(),
+                    git_dir.display(),
+                    dir.display()
+                )),
+                None => Ok(Some(LandDir::Checkout(dir))),
+            }
+        }
+        other => Ok(other),
+    }
+}
+
 /// Why the land target cannot be grafted into right now, or `None`.
 ///
 /// A pure read, so the CLI's preflight and this view's rows ask the same question of the same
@@ -550,12 +604,17 @@ pub(crate) fn target_dirty_reason(
     worktrees: Option<&[gitrepo::Worktree]>,
     root: &std::path::Path,
     onto: &str,
+    own_graft: bool,
     dirty: &mut BTreeMap<std::path::PathBuf, Fact>,
 ) -> Result<Option<String>> {
     let Some(worktrees) = worktrees else {
         return Ok(Some(worktree_listing_refusal(root)));
     };
-    let Some(dir) = land_dir_in(worktrees, root, onto).map(|d| d.path().to_owned()) else {
+    let dir = match land_target_in(worktrees, root, onto, own_graft) {
+        Ok(found) => found.map(|d| d.path().to_owned()),
+        Err(refused) => return Ok(Some(refused)),
+    };
+    let Some(dir) = dir else {
         return Ok(None);
     };
     // Memoized per directory: staging branches usually have no checkout of their own, so
@@ -923,7 +982,7 @@ mod tests {
     #[test]
     fn a_worktree_listing_that_did_not_answer_is_not_a_clean_target() {
         let mut cache = BTreeMap::new();
-        let reason = target_dirty_reason(None, Path::new("/repo"), "batch", &mut cache)
+        let reason = target_dirty_reason(None, Path::new("/repo"), "batch", false, &mut cache)
             .expect("pure, so it cannot fail here")
             .expect("an unanswered listing is not a clean target");
         // NOT about the branch. This assertion used to require the branch name too, and the
@@ -936,7 +995,8 @@ mod tests {
         );
         // And the control: a listing that answered, holding no checkout for the branch, is clean.
         assert_eq!(
-            target_dirty_reason(Some(&[]), Path::new("/repo"), "batch", &mut cache).expect("pure"),
+            target_dirty_reason(Some(&[]), Path::new("/repo"), "batch", false, &mut cache)
+                .expect("pure"),
             None,
             "an empty ANSWER is a real answer — only the absent one refuses"
         );

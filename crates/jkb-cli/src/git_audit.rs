@@ -25,7 +25,8 @@ const NOTIFY_ID: &str = "jkb-git-audit";
 /// filled with directories to make the scan slow.
 const MAX_DIRS: usize = 2000;
 
-/// Every repository directly under `root`, and each one's `.jkb/work/*` session worktrees.
+/// Every repository directly under `root`, and the session worktrees under each one's session roots
+/// (`.jkb/work/*`, `.claude/worktrees/*`).
 fn candidates(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -36,12 +37,14 @@ fn candidates(root: &Path) -> Vec<PathBuf> {
             continue;
         }
         out.push(repo.clone());
-        if let Ok(work) = std::fs::read_dir(repo.join(".jkb/work")) {
-            out.extend(
-                work.flatten()
-                    .map(|e| e.path())
-                    .filter(|w| w.join(".git").exists()),
-            );
+        for root in crate::session::session_roots(&repo) {
+            if let Ok(work) = std::fs::read_dir(root) {
+                out.extend(
+                    work.flatten()
+                        .map(|e| e.path())
+                        .filter(|w| w.join(".git").exists()),
+                );
+            }
         }
         if out.len() >= MAX_DIRS {
             break;

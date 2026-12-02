@@ -1197,7 +1197,10 @@ workaround exec-99 used until it is rebuilt.
 **What was measured, and what was not.**
 
 - Inside the agent's sandbox (git 2.51.1, uid 1000): `stat -c %u:%g` gives `1000:1000` for the repo,
-  its `.git`, `.swarm/integration-main` and `.git/worktrees/integration-main/*`; `/proc/self/uid_map`
+  its `.git`, `.swarm/integration-main` (the swarm's integration worktree as the instructions of the
+  time made it; since 2026-11-29 the coordinator checks the integration branch out in its own Claude
+  Code worktree under `.claude/worktrees/`, because the sandbox mounts `.git/worktrees` read-only
+  except for a session's own) and `.git/worktrees/integration-main/*`; `/proc/self/uid_map`
   is `1000 1000 1`; with the sandbox's grants removed (`env -u GIT_CONFIG_COUNT git status`) git
   does not complain in the repo or in the integration worktree; `/etc/gitconfig` does not exist.
 - Outside the sandbox, as a container run request (exec-107, 2026-11-25): the same container

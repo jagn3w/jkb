@@ -1,6 +1,6 @@
 ---
 description: Make this session the COORDINATOR of a task swarm. It starts a jkb-designer for ready tasks still awaiting a design, up to the run's designer budget, groups overlapping ready jkb tasks, starts one jkb-implementer per group and a fresh jkb-reviewer per pass, starts a jkb-systemic-reviewer when review keeps failing in one area, and runs the deterministic merge queue (no agent), which lands approved branches on one feature branch and records each landing. Claim-guarded, and it keeps going as dependents unblock.
-argument-hint: "<jkb-path | task-uids...>  [--branch <name>]  [--dry-run]  [--no-design-gate]  [--designers <n>]"
+argument-hint: "<jkb-path | task-uids...>  [--branch <name>]  [--base <name>]  [--dry-run]  [--no-design-gate]  [--designers <n>]"
 ---
 
 This session becomes the **coordinator** of a task swarm. It works inside the tasks' lifecycle
@@ -87,6 +87,7 @@ until after the cost preview and confirmation (steps 3–4).**
 - If `$ARGUMENTS` is empty, stop and ask for a jkb path or task uids.
 - `--dry-run` → steps 2–3 only.
 - `--branch <name>` → `<name>` is the integration branch (step 5).
+- `--base <name>` → `BASE=<name>`, the branch the swarm builds on (step 2).
 - `--no-design-gate` → the design gate is off. Otherwise it is on.
 - `--designers <n>` → `DESIGNERS=<n>`, the most tasks the run gives a designer, in all, not at once.
   Default 3; `0` designs nothing.
@@ -115,9 +116,23 @@ a finding named by uid is refused and reported as one.
 
 ## 2. Preflight
 
-`git rev-parse --show-toplevel` gives `REPO`, and `git rev-parse --abbrev-ref HEAD` gives `BASE`. If
-the working tree is dirty, warn the user: the swarm branches off `BASE`, and uncommitted work is
-not in it. Ask whether to continue.
+`REPO` is the repository's **main checkout**, never the worktree this session may be standing in:
+the parent directory of `git rev-parse --path-format=absolute --git-common-dir`. Inside a Claude
+Code worktree `--show-toplevel` names the worktree, and the coordinator would then file under a
+step and a namespace named after it.
+
+`BASE` is `--base` when given, else `git rev-parse --abbrev-ref HEAD`. Taken from HEAD, refuse a
+`BASE` that is `fleet/*` (an integration branch: a re-run in a worktree a run left on it would build
+onto `fleet/fleet/…`), `worktree-*` (Claude Code's own branch for a worktree, which carries nothing)
+or `HEAD` (detached): stop and ask the user to name it with `--base`.
+
+If the working tree is dirty (`git status --porcelain` prints anything):
+- **In a Claude Code worktree** (the session is under `.claude/worktrees/`), stop here. This is the
+  worktree step 5 switches to the integration branch, and step 5 refuses a dirty one, so asking
+  would only waste the preview and the confirmation. Start again from a fresh worktree
+  (EnterWorktree), or once the user has committed or discarded what is there.
+- **In the main checkout**, warn the user: the swarm branches off `BASE`, and uncommitted work is not
+  in it. Ask whether to continue (step 5 enters a fresh worktree, so the dirt stays behind here).
 
 ## 3. Scout and preview
 
@@ -168,10 +183,43 @@ Ask the user to confirm before starting anything. Continue only on a clear yes.
 The integration branch is an ordinary feature branch with no swarm artifact in its name. It
 defaults to `fleet/<BASE>`.
 
+It is checked out in **this session's own Claude Code worktree**, never in one you add: inside the
+agent sandbox `.git/worktrees` is read-only except for the session's own worktree, so
+`git worktree add` fails there. If this session is not already in a worktree under
+`.claude/worktrees/`, enter one first (the EnterWorktree tool). Then, from inside it:
+
 ```sh
 INTEG="${BRANCH:-fleet/$BASE}"
 git show-ref --verify --quiet "refs/heads/$INTEG" || git branch "$INTEG" "$BASE"
-mkdir -p .swarm && git worktree add .swarm/integration "$INTEG" 2>/dev/null || true
+INTEG_WT="$(git rev-parse --show-toplevel)"
+git status --porcelain
+git worktree list --porcelain
+```
+
+Run those as separate commands if the harness refuses the `$(…)`; `INTEG_WT` is this worktree's
+own top-level directory. Then, **before switching**:
+
+- **This worktree must be clean** (`git status --porcelain` prints nothing). `git switch` carries
+  uncommitted changes onto the integration branch, and the merge queue refuses to graft in a
+  worktree with changes, so a run started over one would spend an implementer and a reviewer per
+  group and then stall every landing. If it is not clean, stop, and start again from a fresh
+  worktree (EnterWorktree) or once the user has committed or discarded what is there.
+- **Find any OTHER worktree that already has `$INTEG` checked out**: a record in that listing whose
+  `worktree` line is not `$INTEG_WT` and whose `branch` line is `refs/heads/$INTEG`. Git checks a
+  branch out in one worktree only, so `git switch "$INTEG"` would be refused. If one does, stop and
+  tell the user which: resume the run from that worktree, or have them remove it by name from
+  outside the sandbox (`git worktree remove <path>`; never a bare `git worktree prune`, which
+  unregisters every worktree this side cannot see). Never pass `--ignore-other-worktrees`: two
+  worktrees on one branch go stale under each other after every merge-queue landing. **Migrating
+  from an older run:** a `.swarm/integration` or `.swarm/integration-main` worktree left by the
+  instructions before this one holds its branch the same way; it is removed the same way, by name,
+  from the host. If it is THIS worktree that already has `$INTEG` (a re-run), that is no
+  obstacle: the switch below is a no-op, and the run continues.
+
+Then switch:
+
+```sh
+git switch "$INTEG"
 ```
 
 Claims are owned by a live process, so a crashed run's claims can be told from this one's. Start a
@@ -187,7 +235,7 @@ Fill the coordinator template and follow it as your instructions for the rest of
 
 ```sh
 jkb workflow agent show swarm-coordinator \
-  --var repo="$REPO" --var integration="$INTEG" --var integration_worktree="$REPO/.swarm/integration" \
+  --var repo="$REPO" --var integration="$INTEG" --var integration_worktree="$INTEG_WT" \
   --var owner="$OWNER" --var group_cap=4 --var retry_cap=3 --var designers="${DESIGNERS:-3}" \
   --var scope_block="<see below>"
 ```
@@ -213,11 +261,18 @@ Stop the keepalive (`kill <its pid>`) and relay the coordinator's report, its ta
 design approval first: approve each with `jkb workflow fire <uid> approve_design` (or reject it
 with `reject_design --reason <notes>`, and a designer answers the notes). An approval or rejection
 given while the run is going is picked up by its next frontier. Then tell the user how to finish:
-- **Check the result.** `git -C .swarm/integration log --oneline "$BASE".."$INTEG"`, and run the
-  tests there.
+- **Check the result.** `git log --oneline "$BASE".."$INTEG"` in this session's worktree
+  (`$INTEG_WT`), and run the tests there.
 - **Merge it.** Merge or open a PR from `$INTEG` as with any feature branch.
-- **Clean up.** `git worktree remove .swarm/integration`, then delete the local `swarm-task/*`
-  branches. Never push them.
+- **Clean up.** Claude Code removes an agent's worktree only when the agent changed nothing; it
+  KEEPS every worktree whose agent changed or committed anything, and so every implementer's, still
+  on its `swarm-task/*` branch — and this session's own, on `$INTEG`. While a worktree holds a
+  branch, `git branch -D` refuses it. So first remove the kept worktrees, each by name, from outside
+  the sandbox (`git worktree list` names them; `git worktree remove <path>` for each), never with a
+  bare `git worktree prune`, which unregisters every worktree this side of the container cannot
+  see. Then delete the local `swarm-task/*` branches; never push them. `jkb task reap
+  --agent-branches --dry-run` lists the `worktree-agent-*` branches Claude Code left behind (drop
+  `--dry-run` to delete them).
 - **Leftover claims.** If a run crashed and left claims, `jkb doctor --fix` clears them. It exits 1
   whenever a finding it cannot repair remains (an unplanned task, a sync file needing attention, a
   failed full-text integrity check), after the repair has run: read its `task claims:` lines for

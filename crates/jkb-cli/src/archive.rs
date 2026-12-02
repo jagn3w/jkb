@@ -1181,7 +1181,8 @@ impl Record {
     ///
     /// # Errors
     /// Returns the reason the record is refused: a path that is not plain and absolute, or one
-    /// that names something outside `<repo_root>/.jkb/{work,archive}`.
+    /// that names something outside a session root of `<repo_root>` (`session::session_roots`) or
+    /// its `.jkb/archive`.
     pub fn parse(entry: Entry) -> Result<Self, String> {
         for (what, path) in [
             ("repo_root", entry.repo_root.as_path()),
@@ -1197,12 +1198,17 @@ impl Record {
                 ));
             }
         }
-        let work = entry.repo_root.join(".jkb").join("work");
-        if !entry.worktree.starts_with(&work) || entry.worktree == work {
+        // Under any session root — a Claude Code worktree adopted as a session is disposed of the
+        // same way — by `session`'s one rule.
+        if !crate::session::is_session_path(&entry.repo_root, &entry.worktree) {
             return Err(format!(
                 "{} is not a session worktree under {}",
                 entry.worktree.display(),
-                work.display()
+                crate::session::session_roots(&entry.repo_root)
+                    .iter()
+                    .map(|r| r.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" or ")
             ));
         }
         if let Some(dir) = &entry.archive {
@@ -1537,7 +1543,7 @@ fn observe_pending(entry: &Entry) -> Observed {
         // A WRECK, whether or not the record carries a head. A tree that cannot answer git can
         // neither prove nor refute an identity, ever — so holding for one is a permanent hold,
         // and `stow` is a lossless rename within our own `.jkb/` (`Record::parse` has already
-        // constrained the path to `<repo>/.jkb/{work,archive}`).
+        // constrained the path to a session root or `<repo>/.jkb/archive`).
         //
         // ESTABLISHED, and only established: `Foreign` now means git answered and named an
         // enclosing repo. It used to also cover "git would not answer", which is how a repo under
@@ -5188,6 +5194,32 @@ pub(crate) mod tests {
         assert_eq!(r.cleared.len(), 1);
         let left = entries(&s).expect("entries").records;
         assert!(left.is_empty());
+    }
+
+    /// A Claude Code worktree adopted as a session is removed by Claude Code when its agent stops.
+    /// Its record is a session's record like any other: the sweep reports it cleared, no error.
+    #[test]
+    fn a_record_whose_claude_code_worktree_vanished_is_cleared() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let db = t.path().join("jkb.db");
+        let kb = TestKb::at(&db);
+        let s = kb.stores();
+        let repo = t.path().join("repo");
+        fs::create_dir_all(&repo).expect("mk");
+        record(
+            &s,
+            &entry(&repo.join(".claude/worktrees/agent-gone"), &repo),
+        )
+        .expect("record");
+
+        let r = reap(&s, RETAIN_DAYS, false).expect("reap");
+        assert_eq!(r.cleared.len(), 1, "{r:?}");
+        assert!(r.held.is_empty(), "{:?}", r.held);
+        assert!(entries(&s).expect("entries").records.is_empty());
+
+        // Outside every session root is still refused.
+        let parsed = Record::parse(entry(&repo.join(".claude/agents/x"), &repo));
+        assert!(parsed.is_err(), "{:?}", parsed.map(|_| ()));
     }
 
     #[test]

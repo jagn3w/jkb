@@ -517,17 +517,11 @@ fn submodule_worktree(git_dir: &Path, value: &str) -> bool {
     in_modules && inside(&git_dir.join(value), top, dot_git)
 }
 
-/// The repository a jkb session worktree (`<main>/.jkb/work/<name>/…`) belongs to, and the session
-/// worktree's own root.
+/// The repository a session worktree (`<main>/.jkb/work/<name>/…`, or a Claude Code worktree at
+/// `<main>/.claude/worktrees/<name>/…`) belongs to, and the session worktree's own root. The roots
+/// are `session`'s one rule ([`crate::session::session_root_of`]), not a second spelling here.
 fn session_of(dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    let parts: Vec<_> = dir.components().collect();
-    let at = parts
-        .windows(2)
-        .position(|w| w[0].as_os_str() == ".jkb" && w[1].as_os_str() == "work")?;
-    let name = parts.get(at + 2)?;
-    let main: PathBuf = parts[..at].iter().collect();
-    let root = main.join(".jkb").join("work").join(name);
-    Some((main, root))
+    crate::session::session_root_of(dir)
 }
 
 /// The deepest submodule nesting [`module_findings`] walks.
@@ -1594,6 +1588,101 @@ pub fn worktree_add(dir: &Path, path: &Path, branch: &str, start: &str) -> Resul
     Ok(())
 }
 
+/// Put the EXISTING worktree at `worktree` on `branch`, in place — what [`worktree_add`] does for a
+/// new path, for a checkout that is already there: a Claude Code worktree jkb adopts as a session
+/// inside the sandbox, where `git worktree add` cannot write `.git/worktrees`.
+///
+/// The branch follows [`worktree_add`]'s rule ([`ensure_branch`]: the local branch, else
+/// `origin/<branch>`, else cut from `start`), so an adopted session starts where a `.jkb/work` one
+/// would. Then `git switch`, which carries uncommitted changes over or refuses with git's own text.
+/// A branch this call cut is deleted again when the switch fails, as [`worktree_add`] does.
+///
+/// THE ADOPTION IS RECORDED FIRST (`session::mark_adopted`), before the switch: a Claude Code
+/// worktree is a session only while that record names its branch, so a run interrupted after the
+/// switch still leaves a session a re-run resumes, never an unrecorded `task/*` checkout. A failed
+/// switch drops the record again.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed, refuses the branch or the switch, or the adoption
+/// cannot be recorded.
+pub fn switch_in_place(dir: &Path, worktree: &Path, branch: &str, start: &str) -> Result<()> {
+    valid_ref(branch)?;
+    valid_ref(start)?;
+    let created = ensure_branch(dir, branch, start)?;
+    let switched = crate::session::mark_adopted(dir, worktree, branch)
+        .and_then(|()| git_must(worktree, &["switch", branch]).map(drop));
+    if let Err(e) = switched {
+        crate::session::unmark_adopted(dir, worktree);
+        if created {
+            let _ = git_run(dir, &["branch", "-D", branch])?;
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// The git directory of the checkout at `dir` and its repository's common directory, both absolute
+/// and canonical — `None` when `dir` is not a checkout git can read. A linked worktree's git
+/// directory is `<common>/worktrees/<name>`; the main checkout's is the common directory itself.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed, or refuses a git directory redirected elsewhere
+/// (see [`check_layout`]).
+pub fn git_dirs(dir: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    check_layout(dir)
+}
+
+/// Whether a rebase is in progress in the worktree at `dir` — what a landing killed mid-graft
+/// leaves (`rebase-merge` or `rebase-apply` in its own git directory).
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed.
+pub fn rebase_in_progress(dir: &Path) -> Result<bool> {
+    for state in ["rebase-merge", "rebase-apply"] {
+        if let Some(p) = git(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-path", state],
+        )? {
+            if Path::new(&p).exists() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Every local branch whose name starts with `prefix`, with the commit it points at.
+///
+/// # Errors
+/// Returns an error if `prefix` cannot be handed to git, if `git` cannot be executed, or if it
+/// cannot list the branches — never an empty list for a listing git did not give.
+pub fn branches_with_prefix(dir: &Path, prefix: &str) -> Result<Vec<(String, String)>> {
+    valid_ref(prefix)?;
+    anyhow::ensure!(
+        !prefix.contains(['*', '?', '[']),
+        "`{prefix}` is a branch-name prefix, not a pattern"
+    );
+    let pattern = format!("refs/heads/{prefix}*");
+    let text = git(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname)\t%(objectname)",
+            &pattern,
+        ],
+    )?
+    .with_context(|| format!("git could not list the branches of {}", dir.display()))?;
+    Ok(text
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter_map(|(full, oid)| {
+            full.strip_prefix("refs/heads/")
+                .filter(|n| n.starts_with(prefix))
+                .map(|n| (n.to_owned(), oid.to_owned()))
+        })
+        .collect())
+}
+
 /// Remove the worktree at `path`, which also drops its own administrative entry. `force` discards
 /// uncommitted changes; without it git refuses a dirty worktree, which is the check the
 /// caller wants.
@@ -2205,8 +2294,9 @@ fn physical(path: &Path) -> PathBuf {
     }
 }
 
-/// Make `path` — jkb's graft worktree, `<repo>/.jkb/graft` — a registered checkout **detached at
-/// `onto`'s tip**, whatever an earlier landing left in it.
+/// Make `path` — jkb's graft worktree, `<repo>/.jkb/graft`, or the caller's own clean Claude Code
+/// worktree when it lands from one (`session::graft_place` decides, by `OwnWorktree::refusal`) — a
+/// registered checkout **detached at `onto`'s tip**, whatever an earlier landing left in it.
 ///
 /// THE RESET IS UNCONDITIONAL. Nothing but a landing ever works in this tree, and nothing reads
 /// it, so what a landing interrupted mid-rebase or mid-gate left there (a rebase in progress, a
@@ -2447,6 +2537,50 @@ pub fn advance(target_dir: &Path, onto: &str, pre: &str, grafted: &str) -> Resul
     if !advanced {
         return Ok(Advance::Refused {
             why: format!("git refused the fast-forward: {why}"),
+        });
+    }
+    Ok(Advance::Advanced)
+}
+
+/// [`advance`] for a land target **checked out nowhere**: a compare-and-swap of the ref itself,
+/// `update-ref refs/heads/<onto> <grafted> <pre>`, with no checkout to fast-forward. What a landing
+/// run from inside the agent sandbox uses, where the `.jkb/base` checkout [`advance`] needs cannot
+/// be made (`git worktree add` writes the read-only `.git/worktrees`).
+///
+/// The same two refusals as [`advance`], asked of the ref instead of a checkout: `onto` must still
+/// be at `pre` (git's own old-value check, so a move in any instant is refused, never clobbered),
+/// and no worktree may have checked it out since — moving a checked-out branch's ref under it would
+/// leave that checkout's index and files describing the old tip. A checkout made in the instant
+/// between that listing and the update is the one window left; it is the same order of window as
+/// [`advance`]'s own, between its comparison and `git merge`.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed or cannot list the worktrees. Every refusal is an
+/// [`Advance::Refused`], as in [`advance`].
+pub fn advance_ref(root: &Path, onto: &str, pre: &str, grafted: &str) -> Result<Advance> {
+    valid_ref(onto)?;
+    valid_ref(pre)?;
+    valid_ref(grafted)?;
+    let listed = worktrees(root)?.with_context(|| {
+        format!(
+            "git could not list the worktrees of {}, so {onto} cannot be established as checked \
+             out nowhere",
+            root.display()
+        )
+    })?;
+    if let Some(w) = listed.iter().find(|w| w.branch.as_deref() == Some(onto)) {
+        return Ok(Advance::Refused {
+            why: format!(
+                "{onto} was checked out in {} while the gate ran — it is left as it is",
+                w.path.display()
+            ),
+        });
+    }
+    let full = format!("refs/heads/{onto}");
+    let (moved, why) = git_run(root, &["update-ref", &full, grafted, pre])?;
+    if !moved {
+        return Ok(Advance::Refused {
+            why: format!("git refused to move {onto} from {}: {why}", short(pre)),
         });
     }
     Ok(Advance::Advanced)

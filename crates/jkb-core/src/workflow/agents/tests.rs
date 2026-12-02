@@ -203,7 +203,7 @@ fn the_packaged_templates_are_what_the_coordinators_fill() {
         assert_eq!(get(c).def.role, Role::Coordinator, "{c}");
     }
     // `/task-swarm` fills the swarm's coordinator, the designer budget included.
-    assert_eq!(get("swarm-coordinator").version, 8);
+    assert_eq!(get("swarm-coordinator").version, 9);
     assert_eq!(
         placeholders(&get("swarm-coordinator").def.template).unwrap(),
         [
@@ -901,6 +901,53 @@ fn the_slash_command_reads_the_frontier_by_phase_with_a_designer_budget() {
     ] {
         assert!(md.contains(read), "the scout's read: {read}");
     }
+    // The integration branch lives in the session's own Claude Code worktree: inside the sandbox
+    // `git worktree add` cannot run, so step 5 must never tell the coordinator to make one.
+    // Asked of the commands, not the prose: the text says why `git worktree add` is not used.
+    assert!(
+        !md.lines()
+            .any(|l| l.contains("git worktree add") && !l.contains('`')),
+        "step 5 adds a worktree the sandbox cannot make"
+    );
+    assert!(!md.contains("git worktree add .swarm"));
+    assert!(md.contains("git switch \"$INTEG\""));
+    assert!(md.contains("integration_worktree=\"$INTEG_WT\""));
+    assert!(md.contains("--git-common-dir"), "REPO is the main checkout");
+    assert!(md.contains("Never pass `--ignore-other-worktrees`"));
+    // Clean BEFORE the switch (a switch carries changes over), and the held-branch check is about
+    // OTHER worktrees: this one already on `$INTEG` is a re-run, not an obstacle.
+    let clean = md
+        .find("**This worktree must be clean**")
+        .expect("the clean check");
+    let held = md
+        .find("**Find any OTHER worktree that already has `$INTEG` checked out**")
+        .expect("the held-branch check");
+    let switch = md.find("git switch \"$INTEG\"").expect("the switch");
+    assert!(
+        clean < switch && held < switch,
+        "both checks come before the switch"
+    );
+    assert!(md.contains("is not `$INTEG_WT`"));
+    assert!(md.contains("the switch below is a no-op, and the run continues"));
+    // Step 2 does not ask to continue over a dirty Claude Code worktree that step 5 will refuse:
+    // it stops there, and the question is kept for the main checkout only.
+    assert!(md.contains(
+        "- **In a Claude Code worktree** (the session is under `.claude/worktrees/`), stop here."
+    ));
+    let main_only = md
+        .find("- **In the main checkout**, warn the user")
+        .expect("main-checkout arm");
+    let ask = md.find("Ask whether to continue").expect("the question");
+    assert!(
+        main_only < ask,
+        "the continue question is the main checkout's alone"
+    );
+    assert_eq!(md.matches("Ask whether to continue").count(), 1);
+    // The coordinator template says the same.
+    let packaged =
+        std::fs::read_to_string(crate::manifest_dir().join("src/workflow/agents.json")).unwrap();
+    assert!(packaged.contains("BEFORE it was switched to {{integration}}"));
+    assert!(packaged.contains("Only ANOTHER"));
     assert!(md.contains("The design gate is ON"));
     assert!(md.contains("The design gate is OFF"));
     assert!(md.contains("no run builds a finding"));
