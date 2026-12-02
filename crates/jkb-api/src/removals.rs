@@ -24,7 +24,7 @@ use jkb_types::ItemId;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::tasks::FileRoots;
+use crate::tasks::{writable, FileRoots};
 use crate::{ApiError, ErrorCode};
 
 /// The removal sweep's lease: one sweep at a time, across the host and every client.
@@ -252,11 +252,14 @@ pub struct Cancelled {
 /// scope check admitted it for: any other is skipped. That trusts the uid a record carries, which
 /// holds while no such caller can write a record (`removal.add` is shared state). `uid` must name an
 /// item for everyone: a reference that resolves to nothing is where the scope check admits without
-/// a scope to judge, and must not run as an unscoped cancel.
+/// a scope to judge, and must not run as an unscoped cancel. And under `roots` it must be a task the
+/// client may write, as for every write naming a task ([`writable`]) — `jkb task work` has already
+/// claimed it, which asks the same.
 ///
 /// # Errors
-/// [`ErrorCode::Invalid`] for too many ids, [`ErrorCode::NotFound`] for a `uid` naming nothing, or a
-/// failed write. A record outside `roots`, or — for a scoped caller — naming another task, is skipped.
+/// [`ErrorCode::Invalid`] for too many ids, [`ErrorCode::NotFound`] for a `uid` naming nothing,
+/// [`ErrorCode::Forbidden`] for a task filed outside `roots`, or a failed write. A record outside
+/// `roots`, or — for a scoped caller — naming another task, is skipped.
 pub fn cancel(
     conn: &Connection,
     meta: &WriteMeta,
@@ -271,12 +274,7 @@ pub fn cancel(
             format!("at most {MAX_CANCEL} records per cancel"),
         ));
     }
-    let Some(task) = task::resolve_ref(conn, uid)? else {
-        return Err(ApiError::with_code(
-            ErrorCode::NotFound,
-            format!("no task `{uid}` whose removals to cancel"),
-        ));
-    };
+    let task = writable(conn, uid, roots)?;
     let held_to = scope.map(|_| task);
     if let Some(held) = lease::get(conn, SWEEP_LEASE)? {
         return Ok(Cancelled {
