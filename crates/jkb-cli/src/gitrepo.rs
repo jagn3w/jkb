@@ -2691,6 +2691,50 @@ pub fn advance_ref(root: &Path, onto: &str, pre: &str, grafted: &str) -> Result<
     Ok(Advance::Advanced)
 }
 
+/// Put the session worktree at `dir`, which a landing detached to graft in, back on `branch` after
+/// the landing did not go green. Nothing to do when it is still on `branch` (the landing stopped
+/// before detaching it). A rebase the graft left is aborted; then a plain `git switch`, which
+/// refuses rather than discards anything the gate left in the tree — so on a refusal the tree is
+/// left as it is and the error names the commands that clear what a gate leaves and switch back.
+///
+/// # Errors
+/// Returns an error, carrying those commands, if `git` cannot be executed or refuses the switch.
+pub fn return_to_branch(dir: &Path, branch: &str) -> Result<()> {
+    valid_ref(branch)?;
+    if current_branch(dir)?.as_deref() == Some(branch) {
+        return Ok(());
+    }
+    let _ = git_run(dir, &["rebase", "--abort"])?;
+    git_must(dir, &["switch", branch])
+        .map(drop)
+        .with_context(|| {
+            let d = dir.display();
+            format!(
+            "{d} could not be put back on {branch}. `git -C {d} status` shows what the landing \
+             left; it is the gate's, in a tree that was clean before it — `git -C {d} reset \
+             --hard && git -C {d} clean -fd && git -C {d} switch {branch}` puts it back"
+        )
+        })
+}
+
+/// Point `branch` at `to` — only while it is still at `from` — and check it out in `dir`, which a
+/// landing detached at `to` to graft in: the session worktree back on its branch, at what landed,
+/// as a landing grafted elsewhere leaves it (`reset --hard` on the branch).
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed, `branch` moved from `from`, or the switch fails.
+pub fn reattach(dir: &Path, branch: &str, from: &str, to: &str) -> Result<()> {
+    valid_ref(branch)?;
+    valid_ref(from)?;
+    valid_ref(to)?;
+    git_must(
+        dir,
+        &["update-ref", &format!("refs/heads/{branch}"), to, from],
+    )?;
+    git_must(dir, &["switch", branch])?;
+    Ok(())
+}
+
 /// The first eight characters of a commit id, for a message.
 fn short(sha: &str) -> &str {
     &sha[..sha.len().min(8)]

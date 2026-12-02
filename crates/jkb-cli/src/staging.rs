@@ -249,7 +249,26 @@ pub(crate) fn collect(kb: &Kb<'_>, ctx: &RepoCtx, include_merged: bool) -> Resul
         // the branch, and it is the one land precondition a row could not previously see.
         // Where a landing from here would graft decides which checkout it advances — asked of
         // the caller's own worktree read once above, per branch, by the rule `task land` uses.
-        let own_graft = session::graft_place_for(&ctx.root, own.as_ref(), &branch).is_own();
+        // A landing from here would integrate the session this worktree holds when it holds one of
+        // this batch's sessions — at its own head, since a checked-out branch is at it — so the row
+        // asks the rule the way `task land` asks it for that task.
+        let landing = own
+            .as_ref()
+            .and_then(|o| {
+                Some(session::Landing {
+                    branch: o.branch.as_deref()?,
+                    head: o.head.as_deref()?,
+                })
+            })
+            .filter(|l| {
+                group.iter().any(|t| {
+                    facet_values(&t.tags, FACET_BRANCH)
+                        .iter()
+                        .any(|b| b == l.branch)
+                })
+            });
+        let own_graft =
+            session::graft_place_for(&ctx.root, own.as_ref(), &branch, landing).is_own();
         let target_dirty = target_dirty_reason(
             worktrees.as_deref(),
             &ctx.root,

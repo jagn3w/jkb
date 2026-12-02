@@ -812,8 +812,8 @@ pub(crate) fn work(
     // detached or on Claude Code's own branch; otherwise this falls back to `.jkb/work`, and says
     // why the worktree was passed over if that cannot be made either.
     let found = session::own_worktree(&ctx.root, &cwd)?;
-    let passed_over = found.as_ref().and_then(|o| o.refusal(None));
-    let own = found.filter(|o| o.refusal(None).is_none()).map(|o| o.path);
+    let passed_over = found.as_ref().and_then(|o| o.refusal(None, None));
+    let own = found.filter(|_| passed_over.is_none()).map(|o| o.path);
     let worktree = session_checkout(&ctx.root, &sessions, own.as_deref(), &branch, &name);
     let adopt = own
         .as_deref()

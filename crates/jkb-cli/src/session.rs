@@ -118,6 +118,18 @@ pub struct OwnWorktree {
     pub dirty: Fact,
     /// A rebase is in progress in it: what a landing interrupted mid-graft leaves.
     pub rebasing: bool,
+    /// The commit checked out there, or `None` when git could not say.
+    pub head: Option<String>,
+}
+
+/// The session a landing integrates, as [`OwnWorktree::refusal`] needs it: its branch, and the
+/// commit on it being landed (what the landing read and asked permission for).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Landing<'a> {
+    /// The session branch being landed.
+    pub branch: &'a str,
+    /// The commit on it being landed.
+    pub head: &'a str,
 }
 
 impl OwnWorktree {
@@ -132,8 +144,16 @@ impl OwnWorktree {
     /// moving it off that branch, or carrying its edits onto a task branch, is the harm this rule
     /// exists to prevent. Callers fall back to `.jkb/work` / `.jkb/graft` when this refuses; where
     /// those cannot be made (the sandbox) they report this sentence.
+    ///
+    /// **One exception, for a landing only:** the worktree that IS the session being landed
+    /// (`landing`) — a worker landing its own adopted session from inside it, where `.jkb/graft`
+    /// cannot be made. Grafting there detaches it from its own branch, and the landing disposes of
+    /// the session afterwards anyway; so it is allowed only clean, on that very branch
+    /// (`landing.branch`), and at the very commit being landed (`landing.head`) — a tip that moved
+    /// since is work the landing never judged. A landing that does not go green puts it back on its
+    /// branch (`gitrepo::return_to_branch`), and says how before it starts.
     #[must_use]
-    pub fn refusal(&self, onto: Option<&str>) -> Option<String> {
+    pub fn refusal(&self, onto: Option<&str>, landing: Option<Landing<'_>>) -> Option<String> {
         let path = self.path.display();
         if let Some(b) = &self.branch {
             if onto == Some(b.as_str()) {
@@ -142,11 +162,25 @@ impl OwnWorktree {
                      detached to graft in"
                 ));
             }
-            if !b.starts_with(AGENT_BRANCH_PREFIX) {
-                return Some(format!(
-                    "{path} is on {b}, which is not Claude Code's own `{AGENT_BRANCH_PREFIX}*` \
-                     branch, so jkb does not move it off that branch"
-                ));
+            match landing.filter(|l| l.branch == b) {
+                Some(l) => {
+                    let at = self.head.as_deref();
+                    if at != Some(l.head) {
+                        return Some(format!(
+                            "{path} is the session being landed, but it is at {} on {b}, not at \
+                             {}, the commit this landing integrates — land again from there",
+                            at.unwrap_or("a commit git could not read"),
+                            l.head
+                        ));
+                    }
+                }
+                None if !b.starts_with(AGENT_BRANCH_PREFIX) => {
+                    return Some(format!(
+                        "{path} is on {b}, which is not Claude Code's own `{AGENT_BRANCH_PREFIX}*` \
+                         branch, so jkb does not move it off that branch"
+                    ));
+                }
+                None => {}
             }
         }
         if self.dirty.is_no() && !self.rebasing {
@@ -200,6 +234,7 @@ pub fn own_worktree(repo_root: &Path, cwd: &Path) -> Result<Option<OwnWorktree>>
         branch: gitrepo::current_branch(&top)?,
         dirty: gitrepo::is_dirty(&top, repo_root)?,
         rebasing: gitrepo::rebase_in_progress(&top)?,
+        head: gitrepo::worktree_head(&top, repo_root)?,
         path: top,
     }))
 }
@@ -236,22 +271,34 @@ impl GraftPlace {
     }
 }
 
-/// Where a landing onto `onto`, run from `cwd`, grafts ([`GraftPlace`]): the caller's own Claude
-/// Code worktree when [`OwnWorktree::refusal`] allows — inside the sandbox `.jkb/graft` cannot be
-/// made, because `git worktree add` writes the read-only `.git/worktrees` — else `.jkb/graft`.
+/// Where a landing of `landing` onto `onto`, run from `cwd`, grafts ([`GraftPlace`]): the caller's
+/// own Claude Code worktree when [`OwnWorktree::refusal`] allows — inside the sandbox `.jkb/graft`
+/// cannot be made, because `git worktree add` writes the read-only `.git/worktrees` — else
+/// `.jkb/graft`.
 ///
 /// # Errors
 /// Returns an error if `git` cannot be executed.
-pub fn graft_place(repo_root: &Path, cwd: &Path, onto: &str) -> Result<GraftPlace> {
+pub fn graft_place(
+    repo_root: &Path,
+    cwd: &Path,
+    onto: &str,
+    landing: Option<Landing<'_>>,
+) -> Result<GraftPlace> {
     let own = own_worktree(repo_root, cwd)?;
-    Ok(graft_place_for(repo_root, own.as_ref(), onto))
+    Ok(graft_place_for(repo_root, own.as_ref(), onto, landing))
 }
 
 /// [`graft_place`] for an [`OwnWorktree`] already read — what a listing of many land targets asks
-/// once per row without asking git again.
+/// once per row without asking git again. `landing` is the session a landing from here would
+/// integrate, where the caller knows it.
 #[must_use]
-pub fn graft_place_for(repo_root: &Path, own: Option<&OwnWorktree>, onto: &str) -> GraftPlace {
-    match own.map(|o| (o, o.refusal(Some(onto)))) {
+pub fn graft_place_for(
+    repo_root: &Path,
+    own: Option<&OwnWorktree>,
+    onto: &str,
+    landing: Option<Landing<'_>>,
+) -> GraftPlace {
+    match own.map(|o| (o, o.refusal(Some(onto), landing))) {
         Some((o, None)) => GraftPlace::Own(o.path.clone()),
         other => GraftPlace::Jkb {
             dir: graft_worktree(repo_root),
@@ -1529,13 +1576,17 @@ mod tests {
             branch: branch.map(str::to_owned),
             dirty,
             rebasing,
+            head: Some("aaa".to_owned()),
         };
-        assert_eq!(own(None, Fact::No, false).refusal(Some("batch")), None);
         assert_eq!(
-            own(Some("worktree-agent-1"), Fact::No, false).refusal(Some("batch")),
+            own(None, Fact::No, false).refusal(Some("batch"), None),
             None
         );
-        let why = |o: OwnWorktree, onto: Option<&str>| o.refusal(onto).expect("refused");
+        assert_eq!(
+            own(Some("worktree-agent-1"), Fact::No, false).refusal(Some("batch"), None),
+            None
+        );
+        let why = |o: OwnWorktree, onto: Option<&str>| o.refusal(onto, None).expect("refused");
         assert!(why(own(Some("batch"), Fact::No, false), Some("batch")).contains("advances"));
         assert!(why(own(Some("feature/x"), Fact::No, false), None).contains("is on feature/x"));
         assert!(why(own(Some("swarm-task/g"), Fact::No, false), None).contains("swarm-task/g"));
@@ -1548,6 +1599,59 @@ mod tests {
         assert!(leftovers.contains("reset --hard"), "{leftovers}");
     }
 
+    /// THE ONE EXCEPTION: the worktree that is the session being landed — clean, on that very branch,
+    /// at the very commit being landed. Any of the three missing, it is refused like any other.
+    #[test]
+    fn a_landing_takes_over_its_own_session_only_clean_on_its_branch_at_the_landed_commit() {
+        use super::Landing;
+        let own = |branch: &str, dirty: Fact, head: Option<&str>| OwnWorktree {
+            path: PathBuf::from("/r/.claude/worktrees/agent-1"),
+            branch: Some(branch.to_owned()),
+            dirty,
+            rebasing: false,
+            head: head.map(str::to_owned),
+        };
+        let landing = Some(Landing {
+            branch: "task/s",
+            head: "aaa",
+        });
+        let onto = Some("batch");
+        assert_eq!(
+            own("task/s", Fact::No, Some("aaa")).refusal(onto, landing),
+            None
+        );
+        let moved = own("task/s", Fact::No, Some("bbb"))
+            .refusal(onto, landing)
+            .expect("a tip that moved");
+        assert!(moved.contains("bbb") && moved.contains("aaa"), "{moved}");
+        assert!(own("task/s", Fact::No, None)
+            .refusal(onto, landing)
+            .is_some());
+        let dirty = own("task/s", Fact::Yes, Some("aaa"))
+            .refusal(onto, landing)
+            .expect("dirty");
+        assert!(dirty.contains("uncommitted"), "{dirty}");
+        assert!(own("task/s", Fact::Unknown, Some("aaa"))
+            .refusal(onto, landing)
+            .is_some());
+        let other = own("task/other", Fact::No, Some("aaa"))
+            .refusal(onto, landing)
+            .expect("another session's branch");
+        assert!(other.contains("is on task/other"), "{other}");
+        assert!(
+            own("task/s", Fact::No, Some("aaa"))
+                .refusal(onto, None)
+                .is_some(),
+            "not for `task work`, which lands nothing"
+        );
+        assert!(
+            own("task/s", Fact::No, Some("aaa"))
+                .refusal(Some("task/s"), landing)
+                .is_some(),
+            "never the branch being advanced"
+        );
+    }
+
     /// A landing grafts in the caller's own Claude Code worktree when the rule allows, and
     /// otherwise in `.jkb/graft`, carrying the reason it passed the worktree over.
     #[test]
@@ -1555,11 +1659,11 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let (repo, cc) = with_cc(t.path(), "agent-abc");
         let jkb = |p: &GraftPlace| matches!(p, GraftPlace::Jkb { dir, .. } if *dir == graft_worktree(&repo));
-        assert!(jkb(&graft_place(&repo, &repo, "batch").unwrap()));
-        assert!(graft_place(&repo, &cc, "batch").unwrap().is_own());
+        assert!(jkb(&graft_place(&repo, &repo, "batch", None).unwrap()));
+        assert!(graft_place(&repo, &cc, "batch", None).unwrap().is_own());
 
         fs::write(cc.join("scratch.txt"), "mine").unwrap();
-        let dirty = graft_place(&repo, &cc, "batch").unwrap();
+        let dirty = graft_place(&repo, &cc, "batch", None).unwrap();
         assert!(jkb(&dirty), "{dirty:?}");
         assert!(
             matches!(&dirty, GraftPlace::Jkb { refused: Some(w), .. } if w.contains("uncommitted"))
@@ -1567,14 +1671,14 @@ mod tests {
         fs::remove_file(cc.join("scratch.txt")).unwrap();
 
         git(&cc, &["switch", "-q", "-c", "batch"]);
-        let on_onto = graft_place(&repo, &cc, "batch").unwrap();
+        let on_onto = graft_place(&repo, &cc, "batch", None).unwrap();
         assert!(
             jkb(&on_onto),
             "never the worktree holding onto: {on_onto:?}"
         );
         git(&cc, &["switch", "-q", "-c", "jagnew/feature"]);
         assert!(
-            jkb(&graft_place(&repo, &cc, "batch").unwrap()),
+            jkb(&graft_place(&repo, &cc, "batch", None).unwrap()),
             "nor any other branch"
         );
     }

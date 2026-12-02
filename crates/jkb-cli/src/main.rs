@@ -3186,7 +3186,15 @@ fn land_preflight(
     let mut dirty_cache = BTreeMap::new();
     // Where the graft runs decides which checkout the landing advances, so it is decided before the
     // dirty check and handed on to `land_checkouts` rather than asked a second time there.
-    let graft = session::graft_place(&ctx.root, &std::env::current_dir()?, &onto)?;
+    // The session being landed, at the commit it is at now: the caller's own worktree may be that
+    // session, and grafting there is allowed only at that commit (`OwnWorktree::refusal`). Asked
+    // again in `land_checkouts` against the head the landing was permitted for.
+    let head = archive::branch_head(&ctx.root, &branch)?;
+    let landing = head.as_deref().map(|head| session::Landing {
+        branch: &branch,
+        head,
+    });
+    let graft = session::graft_place(&ctx.root, &std::env::current_dir()?, &onto, landing)?;
     let target_dirty = staging::target_dirty_reason(
         worktrees.as_deref(),
         &ctx.root,
@@ -3356,15 +3364,135 @@ pub(crate) fn cmd_task_land(
     // landing, finished or interrupted, changes what branch anyone's checkout is on. This used to
     // fast-forward `onto` first and rewind it with `reset --hard` on red, so for the whole gate
     // `onto` named commits that had passed nothing, and an interrupted gate left it there.
-    let (target_dir, graft_dir) = land_checkouts(&ctx, &onto, &graft)?;
-    let gate_place = gate_place_for(kb, uid, &head, &graft_dir, no_gate, gate_on_host)?;
-    let (outcome, pre) = gitrepo::graft(&graft_dir, &branch, &onto)?;
+    // A worker landing its OWN adopted session from inside it grafts in that very worktree
+    // (`OwnWorktree::refusal`'s one exception): detached off its branch for the graft and the gate,
+    // and put back on it whatever happens — at what landed, or, if the landing does not go green, as
+    // it was. Said first, because an interrupted landing cannot say it afterwards.
+    let in_session = graft.is_own() && session::same_path(graft.dir(), &sess.worktree);
+    if in_session && !json {
+        println!(
+            "grafting in this session's own worktree; if the landing is interrupted, `git -C {} \
+             switch {branch}` puts it back on its branch",
+            sess.worktree.display()
+        );
+    }
+    let run = GraftRun {
+        store,
+        uid,
+        ctx: &ctx,
+        onto: &onto,
+        branch: &branch,
+        head: &head,
+        graft: &graft,
+        session: &sess.worktree,
+        gate_flag,
+        no_gate,
+        gate_on_host,
+        json,
+    };
+    let (gate, source, grafted) = match graft_and_gate(kb, &run) {
+        Ok(done) => done,
+        Err(e) => {
+            if in_session {
+                match gitrepo::return_to_branch(&sess.worktree, &branch) {
+                    Ok(()) => eprintln!(
+                        "note: {} is back on {branch}, as it was before the landing",
+                        sess.worktree.display()
+                    ),
+                    Err(back) => eprintln!("note: {back:#}"),
+                }
+            }
+            return Err(e);
+        }
+    };
+    if in_session {
+        // Back on its branch, at what landed — what `dispose_session`'s `reset --hard` does for a
+        // session grafted elsewhere. Left detached, its branch would read as not what landed, and be
+        // kept rather than deleted. Best-effort: the landing has happened.
+        if let Err(e) = gitrepo::reattach(&sess.worktree, &branch, &head, &grafted) {
+            eprintln!(
+                "note: {} was not put back on {branch} at what landed ({e:#}) — `git -C {} switch \
+                 {branch}` does",
+                sess.worktree.display(),
+                sess.worktree.display()
+            );
+        }
+    }
+
+    settle_landing(
+        kb,
+        stores,
+        &facts.uid,
+        &ctx,
+        &sess,
+        Landed {
+            uid,
+            branch: &branch,
+            onto: &onto,
+            grafted: &grafted,
+            ahead,
+            gate: gate.as_deref(),
+            gate_source: source.label(),
+            keep_worktree,
+            waiver: waiver_owed.then_some(head.as_str()),
+            // Only a real commit id: `head` falls back to the literal "unknown" for the waiver
+            // string, and a landing event whose `landed_head` is not a commit can never be
+            // credited — it would silently mean "never credited" rather than "not recorded".
+            head: (head != "unknown").then_some(head.as_str()),
+        },
+        json,
+    )
+}
+
+/// What [`graft_and_gate`] needs: the landing `cmd_task_land` has established.
+struct GraftRun<'a> {
+    store: Option<&'a Db>,
+    uid: &'a str,
+    ctx: &'a repo::RepoCtx,
+    onto: &'a str,
+    branch: &'a str,
+    /// The branch's head the landing was permitted for.
+    head: &'a str,
+    graft: &'a session::GraftPlace,
+    /// The session worktree, where a conflict or a red gate is reproduced.
+    session: &'a Path,
+    gate_flag: Option<&'a str>,
+    no_gate: bool,
+    gate_on_host: bool,
+    json: bool,
+}
+
+/// The graft, its gate and the advance of `onto` on green — split out of [`cmd_task_land`] so that
+/// every way it can stop short is one `Err` the caller can answer for the graft tree: what landed
+/// is the third value, with the gate and where it came from.
+fn graft_and_gate(
+    kb: &session_cli::Kb<'_>,
+    run: &GraftRun<'_>,
+) -> Result<(Option<String>, session::GateSource, String)> {
+    let GraftRun {
+        store,
+        uid,
+        ctx,
+        onto,
+        branch,
+        head,
+        graft,
+        session,
+        gate_flag,
+        no_gate,
+        gate_on_host,
+        json,
+    } = *run;
+    let (target_dir, graft_dir) =
+        land_checkouts(ctx, onto, graft, session::Landing { branch, head })?;
+    let gate_place = gate_place_for(kb, uid, head, &graft_dir, no_gate, gate_on_host)?;
+    let (outcome, pre) = gitrepo::graft(&graft_dir, branch, onto)?;
     let grafted = match outcome {
         gitrepo::Graft::Rebased { grafted } => grafted,
         gitrepo::Graft::Conflict => anyhow::bail!(
             "{branch} does not rebase cleanly onto {onto} — nothing changed. Rebase it where \
              the context is: cd {} && git rebase {onto}, fix the conflict, then land again",
-            sess.worktree.display()
+            session.display()
         ),
     };
 
@@ -3398,38 +3526,16 @@ pub(crate) fn cmd_task_land(
         &PendingGraft {
             target_dir: target_dir.as_deref(),
             root: &ctx.root,
-            onto: &onto,
-            branch: &branch,
+            onto,
+            branch,
             pre: &pre,
             grafted: &grafted,
-            session: &sess.worktree,
+            session,
         },
         gated,
     )?;
 
-    settle_landing(
-        kb,
-        stores,
-        &facts.uid,
-        &ctx,
-        &sess,
-        Landed {
-            uid,
-            branch: &branch,
-            onto: &onto,
-            grafted: &grafted,
-            ahead,
-            gate: gate.as_deref(),
-            gate_source: source.label(),
-            keep_worktree,
-            waiver: waiver_owed.then_some(head.as_str()),
-            // Only a real commit id: `head` falls back to the literal "unknown" for the waiver
-            // string, and a landing event whose `landed_head` is not a commit can never be
-            // credited — it would silently mean "never credited" rather than "not recorded".
-            head: (head != "unknown").then_some(head.as_str()),
-        },
-        json,
-    )
+    Ok((gate, source, grafted))
 }
 
 /// `--no-review` is the operator's alone (D52.4): refused for any other caller, before anything moves.
@@ -4722,12 +4828,16 @@ fn land_checkouts(
     ctx: &repo::RepoCtx,
     onto: &str,
     graft: &session::GraftPlace,
+    landing: session::Landing<'_>,
 ) -> Result<(Option<PathBuf>, PathBuf)> {
     let ready = || -> Result<(Option<PathBuf>, PathBuf)> {
         let target_dir = match graft {
             session::GraftPlace::Own(own) => {
                 let now = session::own_worktree(&ctx.root, own)?;
-                if let Some(why) = now.as_ref().and_then(|o| o.refusal(Some(onto))) {
+                if let Some(why) = now
+                    .as_ref()
+                    .and_then(|o| o.refusal(Some(onto), Some(landing)))
+                {
                     anyhow::bail!("nothing was changed: {why}");
                 }
                 existing_checkout_of(ctx, onto)?
@@ -4746,8 +4856,8 @@ fn land_checkouts(
             refused: Some(why), ..
         } if session::worktree_registry_refused(&ctx.root) => e.context(format!(
             "the landing did not graft in this worktree: {why}. Land from a clean worktree that \
-             is detached or on Claude Code's own branch, or where `git worktree add` can run (the \
-             host)."
+             is detached or on Claude Code's own branch, from the session's own clean worktree at \
+             the commit being landed, or where `git worktree add` can run (the host)."
         )),
         _ => e,
     })
