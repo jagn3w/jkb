@@ -222,10 +222,10 @@ pub fn drop_record(
     Ok(removal::remove(conn, meta, id)?)
 }
 
-/// The most records one `removal.cancel` names.
+/// The most records one `removal.cancel` or `removal.cancel_task` names.
 pub const MAX_CANCEL: usize = 256;
 
-/// What `removal.cancel` did.
+/// What `removal.cancel` or `removal.cancel_task` did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cancelled {
     /// How many pending records it dropped.
@@ -238,15 +238,33 @@ pub struct Cancelled {
     pub skipped: Vec<i64>,
 }
 
-/// `removal.cancel`: drop the pending records `ids` — `jkb task work` handing back the checkout of task
-/// `uid` — unless a sweep is in flight, in one transaction.
+/// `removal.cancel`: drop the pending records `ids` — `jkb task work` handing a checkout back — unless a
+/// sweep is in flight, in one transaction.
 ///
 /// **Without taking the sweep's lease.** A sweep reads the records and then acts on them, so a
 /// cancellation while one runs is refused: the sweep may archive the checkout being handed back. But
 /// the check and the delete need no lease of their own — they are one write — and taking one would
 /// let a `task work` killed in between leave the lease to a holder the host cannot probe, stopping
 /// the host's reap service until an operator broke it. A record already archived, or gone, is left.
-/// An empty `ids` still asks: it is how a `task work` with nothing to cancel is held back by a sweep.
+///
+/// It names no task, so it is shared state a caller held to one task is refused; such a caller sends
+/// [`cancel_task`].
+///
+/// # Errors
+/// [`ErrorCode::Invalid`] for too many ids, or a failed write. A record outside `roots` is skipped.
+pub fn cancel(
+    conn: &Connection,
+    meta: &WriteMeta,
+    ids: &[i64],
+    roots: Option<&FileRoots>,
+) -> Result<Cancelled, ApiError> {
+    check_cancel_size(ids)?;
+    cancel_records(conn, meta, ids, roots, None)
+}
+
+/// `removal.cancel_task`: [`cancel`], for the checkout of task `uid` — the same one write, refused
+/// while a sweep is in flight, and an empty `ids` still asks: it is how a `task work` with nothing to
+/// cancel is held back by a sweep.
 ///
 /// **A caller held to one task** (`scope`, D52.4) cancels only records naming `uid`, the task the
 /// scope check admitted it for: any other is skipped. That trusts the uid a record carries, which
@@ -260,7 +278,7 @@ pub struct Cancelled {
 /// [`ErrorCode::Invalid`] for too many ids, [`ErrorCode::NotFound`] for a `uid` naming nothing,
 /// [`ErrorCode::Forbidden`] for a task filed outside `roots`, or a failed write. A record outside
 /// `roots`, or — for a scoped caller — naming another task, is skipped.
-pub fn cancel(
+pub fn cancel_task(
     conn: &Connection,
     meta: &WriteMeta,
     uid: &str,
@@ -268,14 +286,31 @@ pub fn cancel(
     roots: Option<&FileRoots>,
     scope: Option<ItemId>,
 ) -> Result<Cancelled, ApiError> {
+    check_cancel_size(ids)?;
+    let task = writable(conn, uid, roots)?;
+    cancel_records(conn, meta, ids, roots, scope.map(|_| task))
+}
+
+fn check_cancel_size(ids: &[i64]) -> Result<(), ApiError> {
     if ids.len() > MAX_CANCEL {
         return Err(ApiError::with_code(
             ErrorCode::Invalid,
             format!("at most {MAX_CANCEL} records per cancel"),
         ));
     }
-    let task = writable(conn, uid, roots)?;
-    let held_to = scope.map(|_| task);
+    Ok(())
+}
+
+/// The cancel both ops make: nothing while a sweep holds its lease, else every pending record of
+/// `ids` this client may name — under `roots`, and naming task `held_to` when the caller is held to
+/// one — and the rest skipped.
+fn cancel_records(
+    conn: &Connection,
+    meta: &WriteMeta,
+    ids: &[i64],
+    roots: Option<&FileRoots>,
+    held_to: Option<ItemId>,
+) -> Result<Cancelled, ApiError> {
     if let Some(held) = lease::get(conn, SWEEP_LEASE)? {
         return Ok(Cancelled {
             cancelled: 0,

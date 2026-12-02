@@ -25,7 +25,7 @@ use jkb_api::sessions::{
 use jkb_api::{Backend, Request, Response, SessionStateIs};
 use jkb_types::AgentId;
 
-use crate::ops_cli::{op_error, unexpected, Ops};
+use crate::ops_cli::{daemon_lacks_op, op_error, unexpected, Ops};
 use crate::{archive, branch_fate, gitrepo, owner, presence, repo, session, BranchFate};
 
 /// What recording a landing made of one task ([`Kb::landed`]).
@@ -210,19 +210,41 @@ impl<'a> Kb<'a> {
         )
     }
 
-    /// `removal.cancel` for task `uid`'s checkout: how many were cancelled, or the sweep that refused
-    /// it. A caller held to one task names that task, and has any record naming another skipped.
+    /// `removal.cancel_task` for task `uid`'s checkout: how many were cancelled, or the sweep that
+    /// refused it. A caller held to one task may send it for its own task, and has any record naming
+    /// another skipped.
+    ///
+    /// **A daemon one build older** does not know the op, so — and only then — this sends the
+    /// task-less `removal.cancel` it does know: `task work` keeps working for an unscoped caller while
+    /// the container and the host are a build apart. A caller held to one task is refused that one,
+    /// and is told the host is what is behind. Here, the one place, rather than at each call site.
     pub(crate) fn removal_cancel(
         &self,
         uid: &str,
         ids: Vec<i64>,
     ) -> Result<jkb_api::removals::Cancelled> {
-        match self.call(Request::RemovalCancel {
+        let ask = Request::RemovalCancelTask {
             uid: uid.to_owned(),
-            ids,
-        })? {
+            ids: ids.clone(),
+        };
+        let op = ask.op();
+        let answer = match self.backend.call(ask) {
+            Err(e) if daemon_lacks_op(&e, self.remote, op) => {
+                let old = Request::RemovalCancel { ids };
+                let old_op = old.op();
+                self.backend.call(old).map_err(|e| {
+                    op_error(e, self.remote, old_op).context(format!(
+                        "the host's `jkb serve` is older than this client: it does not know \
+                         `{op}`, and its `{old_op}` was refused. Update the machine running `jkb \
+                         serve` (./scripts/setup.sh there) and try again"
+                    ))
+                })?
+            }
+            other => other.map_err(|e| op_error(e, self.remote, op))?,
+        };
+        match answer {
             Response::RemovalsCancelled { cancelled } => Ok(cancelled),
-            other => unexpected("removal.cancel", &other),
+            other => unexpected(op, &other),
         }
     }
 
@@ -2649,5 +2671,124 @@ mod tests {
         claim("session:1:~/w");
         assert!(open_worktree(&kb, &uid, "session:1:~/w", &open).is_err());
         assert_eq!(claim_of(&b, &uid), None, "the run's own claim is released");
+    }
+
+    /// A daemon whose answer to `removal.cancel_task` is scripted, and which records every request
+    /// sent to it. Anything else it answers as a cancel of nothing.
+    struct Daemon {
+        task_answer: fn() -> jkb_api::ApiError,
+        old_answer: Option<fn() -> jkb_api::ApiError>,
+        sent: std::cell::RefCell<Vec<jkb_api::Request>>,
+    }
+
+    impl jkb_api::Backend for Daemon {
+        fn call(&self, request: jkb_api::Request) -> Result<jkb_api::Response, jkb_api::ApiError> {
+            self.sent.borrow_mut().push(request.clone());
+            match (&request, self.old_answer) {
+                (jkb_api::Request::RemovalCancelTask { .. }, _) => Err((self.task_answer)()),
+                (jkb_api::Request::RemovalCancel { .. }, Some(refuse)) => Err(refuse()),
+                _ => Ok(jkb_api::Response::RemovalsCancelled {
+                    cancelled: jkb_api::removals::Cancelled {
+                        cancelled: 2,
+                        sweep_holder: None,
+                        skipped: vec![],
+                    },
+                }),
+            }
+        }
+    }
+
+    fn daemon(
+        task_answer: fn() -> jkb_api::ApiError,
+        old_answer: Option<fn() -> jkb_api::ApiError>,
+    ) -> Daemon {
+        Daemon {
+            task_answer,
+            old_answer,
+            sent: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// What a `jkb serve` from before `removal.cancel_task` answers it with — serde's wording,
+    /// as `ops_cli`'s stale-daemon test measures it.
+    fn stale() -> jkb_api::ApiError {
+        jkb_api::ApiError::bad_request(
+            "unknown variant `removal.cancel_task`, expected one of `removal.cancel`, `removal.drop`",
+        )
+    }
+
+    fn ops(d: &Daemon) -> Vec<&'static str> {
+        d.sent.borrow().iter().map(jkb_api::Request::op).collect()
+    }
+
+    /// A daemon one build older does not know `removal.cancel_task`: the cancel is sent again as the
+    /// `removal.cancel` it does know, with the same records, so an unscoped `task work` still works.
+    #[test]
+    fn a_daemon_without_the_task_cancel_is_sent_the_old_one() {
+        let d = daemon(stale, None);
+        let kb = Kb {
+            backend: &d,
+            remote: true,
+        };
+        let c = kb.removal_cancel("task:t", vec![4, 5]).expect("fell back");
+        assert_eq!(c.cancelled, 2);
+        assert_eq!(ops(&d), ["removal.cancel_task", "removal.cancel"]);
+        assert!(matches!(
+            &d.sent.borrow()[1],
+            jkb_api::Request::RemovalCancel { ids } if ids == &[4, 5]
+        ));
+
+        // A caller held to one task is refused the old op: told the host is what is behind.
+        let forbidden = || {
+            jkb_api::ApiError::with_code(
+                jkb_api::ErrorCode::Forbidden,
+                "`removal.cancel` refused: i is held to one task: this writes state no one task owns",
+            )
+        };
+        let d = daemon(stale, Some(forbidden));
+        let kb = Kb {
+            backend: &d,
+            remote: true,
+        };
+        let e = format!(
+            "{:#}",
+            kb.removal_cancel("task:t", vec![]).expect_err("refused")
+        );
+        assert!(e.contains("older than this client"), "{e}");
+        assert!(e.contains("./scripts/setup.sh"), "{e}");
+        assert!(
+            e.contains("no one task owns"),
+            "and the refusal itself: {e}"
+        );
+    }
+
+    /// Only a daemon that does not know the op is sent the old one: any other refusal of the new op —
+    /// an unknown value inside it, a scope refusal, a task not found — is the answer, and on the host,
+    /// where nothing crosses a wire to be stale, not even that.
+    #[test]
+    fn no_other_refusal_falls_back_to_the_old_cancel() {
+        fn inner_value() -> jkb_api::ApiError {
+            jkb_api::ApiError::bad_request("unknown variant `bogus`, expected one of `a`")
+        }
+        fn forbidden() -> jkb_api::ApiError {
+            jkb_api::ApiError::with_code(jkb_api::ErrorCode::Forbidden, "scoped to another task")
+        }
+        fn not_found() -> jkb_api::ApiError {
+            jkb_api::ApiError::with_code(jkb_api::ErrorCode::NotFound, "no item with uid task:t")
+        }
+        for (answer, remote) in [
+            (inner_value as fn() -> jkb_api::ApiError, true),
+            (forbidden, true),
+            (not_found, true),
+            (stale, false),
+        ] {
+            let d = daemon(answer, None);
+            let kb = Kb {
+                backend: &d,
+                remote,
+            };
+            assert!(kb.removal_cancel("task:t", vec![1]).is_err());
+            assert_eq!(ops(&d), ["removal.cancel_task"], "{}", answer().message);
+        }
     }
 }

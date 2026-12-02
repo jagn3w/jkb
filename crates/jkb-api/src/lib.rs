@@ -735,6 +735,15 @@ pub enum Request {
     /// Cancel pending records unless a sweep is in flight ([`removals::cancel`]).
     #[serde(rename = "removal.cancel")]
     RemovalCancel {
+        /// The records.
+        ids: Vec<i64>,
+    },
+    /// Cancel pending records of task `uid`'s checkout unless a sweep is in flight
+    /// ([`removals::cancel_task`]): `removal.cancel` held to one task, so a caller held to one task
+    /// may send it. A new op rather than a field on `removal.cancel`, because an op never changes
+    /// shape.
+    #[serde(rename = "removal.cancel_task")]
+    RemovalCancelTask {
         /// The task whose checkout is being handed back. A caller held to one task is held to it:
         /// the scope check admits only its own task, and a record naming any other is skipped.
         uid: String,
@@ -1985,6 +1994,7 @@ impl Request {
         "removal.list",
         "removal.archived",
         "removal.cancel",
+        "removal.cancel_task",
         "removal.drop",
         "lease.get",
         "lease.take",
@@ -2140,6 +2150,7 @@ impl Request {
             Self::RemovalList { .. } => "removal.list",
             Self::RemovalArchived { .. } => "removal.archived",
             Self::RemovalCancel { .. } => "removal.cancel",
+            Self::RemovalCancelTask { .. } => "removal.cancel_task",
             Self::RemovalDrop { .. } => "removal.drop",
             Self::LeaseGet { .. } => "lease.get",
             Self::LeaseTake { .. } => "lease.take",
@@ -2362,6 +2373,7 @@ impl Request {
             | Self::RemovalAdd { .. }
             | Self::RemovalArchived { .. }
             | Self::RemovalCancel { .. }
+            | Self::RemovalCancelTask { .. }
             | Self::RemovalDrop { .. }
             | Self::LeaseTake { .. }
             | Self::LeaseRelease { .. }
@@ -2806,7 +2818,7 @@ pub enum Response {
         /// Whether it did.
         changed: bool,
     },
-    /// A `removal.cancel`.
+    /// A `removal.cancel` or `removal.cancel_task`.
     RemovalsCancelled {
         /// What it did.
         #[serde(flatten)]
@@ -4688,12 +4700,20 @@ impl LocalBackend {
                     })?,
                 }
             }
-            Request::RemovalCancel { uid, ids } => {
+            Request::RemovalCancel { ids } => {
+                let roots = self.file_roots.clone();
+                Response::RemovalsCancelled {
+                    cancelled: db.write_txn_with(actor, move |c, m| {
+                        removals::cancel(c, m, &ids, roots.as_ref())
+                    })?,
+                }
+            }
+            Request::RemovalCancelTask { uid, ids } => {
                 let roots = self.file_roots.clone();
                 let scope = principal.scope;
                 Response::RemovalsCancelled {
                     cancelled: db.write_txn_with(actor, move |c, m| {
-                        removals::cancel(c, m, &uid, &ids, roots.as_ref(), scope)
+                        removals::cancel_task(c, m, &uid, &ids, roots.as_ref(), scope)
                     })?,
                 }
             }

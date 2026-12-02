@@ -2006,7 +2006,7 @@ fn a_malformed_command_digest_is_refused() {
 }
 
 /// `jkb task work` cancels its checkout's pending removals — and, with none, still probes for a sweep
-/// in flight — so a worker held to one task must be able to call `removal.cancel` for that task. It
+/// in flight — so a worker held to one task must be able to call `removal.cancel_task` for that task. It
 /// names the task, so the scope check holds it there, and its callee holds every record to it: a
 /// record naming another task is skipped, never cancelled.
 #[test]
@@ -2026,7 +2026,7 @@ fn a_worker_held_to_one_task_cancels_only_that_tasks_removals() {
     };
     let cancel = |b: &LocalBackend, uid: &str, ids: &[i64]| match ok(
         b,
-        json!({ "op": "removal.cancel", "uid": uid, "ids": ids }),
+        json!({ "op": "removal.cancel_task", "uid": uid, "ids": ids }),
     ) {
         Response::RemovalsCancelled { cancelled } => cancelled,
         other => panic!("{other:?}"),
@@ -2065,14 +2065,14 @@ fn a_worker_held_to_one_task_cancels_only_that_tasks_removals() {
     for ids in [&[][..], &[theirs][..]] {
         let e = refused(
             &w,
-            json!({ "op": "removal.cancel", "uid": b_task, "ids": ids }),
+            json!({ "op": "removal.cancel_task", "uid": b_task, "ids": ids }),
         );
         assert!(e.message.contains("scoped to another task"), "{e:?}");
     }
     // A task that does not exist names no scope to judge, so it is not found, never unscoped.
     let e = call(
         &w,
-        json!({ "op": "removal.cancel", "uid": "task:nope", "ids": [theirs] }),
+        json!({ "op": "removal.cancel_task", "uid": "task:nope", "ids": [theirs] }),
     )
     .unwrap_err();
     assert_eq!(e.code, ErrorCode::NotFound, "{e:?}");
@@ -2121,13 +2121,13 @@ fn an_unbound_attested_worker_cancels_as_one_held_to_its_task() {
     };
     let e = call(
         &w,
-        json!({ "op": "removal.cancel", "uid": "task:nope", "ids": [theirs] }),
+        json!({ "op": "removal.cancel_task", "uid": "task:nope", "ids": [theirs] }),
     )
     .unwrap_err();
     assert_eq!(e.code, ErrorCode::NotFound, "{e:?}");
     match ok(
         &w,
-        json!({ "op": "removal.cancel", "uid": a, "ids": [theirs] }),
+        json!({ "op": "removal.cancel_task", "uid": a, "ids": [theirs] }),
     ) {
         Response::RemovalsCancelled { cancelled } => {
             assert_eq!((cancelled.cancelled, cancelled.skipped), (0, vec![theirs]));
@@ -2160,9 +2160,53 @@ fn a_removal_record_is_shared_state_no_worker_writes() {
         },
     };
     assert_eq!(add.target(), super::Target::Shared);
-    let cancel = crate::Request::RemovalCancel {
+    let cancel = crate::Request::RemovalCancelTask {
         uid: "task:a".into(),
         ids: vec![],
     };
     assert_eq!(cancel.target(), super::Target::Task("task:a"));
+    // The task-less op cancels any record, so it stays shared.
+    let any = crate::Request::RemovalCancel { ids: vec![] };
+    assert_eq!(any.target(), super::Target::Shared);
+}
+
+/// `removal.cancel` is unchanged by its task-held twin: the same wire shape (`ids`, and nothing else),
+/// refused to a worker held to one task, and for the operator a cancel of any record it names. A
+/// container and a host one build apart both still speak it.
+#[test]
+fn the_task_less_cancel_keeps_its_shape_and_is_refused_to_a_worker() {
+    let kb = Kb::new();
+    let a = add(&kb.op, "task a");
+    let b_task = add(&kb.op, "task b");
+    let (_, implementer) = grant(&kb.op, "implementer", Some(&a), "i");
+    let w = kb.as_token(&implementer);
+    let theirs = match ok(
+        &kb.op,
+        json!({ "op": "removal.add", "removal": { "worktree": "/w/s", "repo_root": "/r",
+                "branch": "b", "uid": b_task, "recorded_at": 0 } }),
+    ) {
+        Response::RemovalAdded { id } => id,
+        other => panic!("{other:?}"),
+    };
+    for ids in [&[][..], &[theirs][..]] {
+        let e = refused(&w, json!({ "op": "removal.cancel", "ids": ids }));
+        assert!(e.message.contains("no one task owns"), "{e:?}");
+    }
+    assert!(
+        serde_json::from_value::<crate::Request>(
+            json!({ "op": "removal.cancel", "uid": a, "ids": [theirs] })
+        )
+        .is_err(),
+        "no new field"
+    );
+    assert_eq!(
+        serde_json::to_value(crate::Request::RemovalCancel { ids: vec![theirs] }).unwrap(),
+        json!({ "op": "removal.cancel", "ids": [theirs] })
+    );
+    match ok(&kb.op, json!({ "op": "removal.cancel", "ids": [theirs] })) {
+        Response::RemovalsCancelled { cancelled } => {
+            assert_eq!((cancelled.cancelled, cancelled.skipped), (1, vec![]));
+        }
+        other => panic!("{other:?}"),
+    }
 }

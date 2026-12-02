@@ -306,7 +306,8 @@ fn samples() -> Vec<Request> {
             archive: "~/repos/p/.jkb/archive/s".into(),
             at: 0,
         },
-        Request::RemovalCancel {
+        Request::RemovalCancel { ids: vec![1] },
+        Request::RemovalCancelTask {
             uid: "u".into(),
             ids: vec![1],
         },
@@ -4133,6 +4134,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("removal.add", "queue"),
     ("removal.archived", "archive"),
     ("removal.cancel", "cancel"),
+    ("removal.cancel_task", "cancel"),
     ("removal.drop", "drop worktree removals"),
     ("task.review_file", "file"),
     ("task.review_record", "record a review"),

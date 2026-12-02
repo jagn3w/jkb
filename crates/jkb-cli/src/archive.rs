@@ -670,11 +670,14 @@ pub fn revoke(stores: &Stores<'_>, uid: &str, worktree: &Path) -> Result<bool> {
         }
         cancelled += outcome.cancelled;
         // A record for this checkout that this process may not cancel is still owed, so the
-        // checkout is not handed back.
+        // checkout is not handed back. The daemon skips one for either of two reasons and does not
+        // say which, so both are named.
         if !outcome.skipped.is_empty() {
             let e = anyhow::anyhow!(
-            "a pending removal of {} ({}) was recorded where this process may not cancel it — run \
-             `jkb task work` on the host",
+            "a pending removal of {} ({}) may not be cancelled from here, so the checkout is not \
+             handed back. Either the record lies outside the directories this client may name — \
+             run `jkb task work {uid}` on the host — or it names a task other than {uid}: it is \
+             that task's session's, and this checkout is still promised to it",
             worktree.display(),
             outcome
                 .skipped
@@ -2830,7 +2833,12 @@ pub(crate) mod tests {
         record(&host.stores(), &entry(&wt, &t.path().join("repo"))).expect("record");
         let client = TestKb::client(&db, &t.path().join("home"));
         let e = revoke(&client.stores(), uid, &wt).expect_err("refused");
-        assert!(e.to_string().contains("may not cancel"), "{e:#}");
+        let e = e.to_string();
+        assert!(e.contains("may not be cancelled from here"), "{e}");
+        assert!(
+            e.contains("on the host") && e.contains("names a task other than task:t"),
+            "both reasons a record is skipped are named: {e}"
+        );
         assert_eq!(host.stores().kb.removals().expect("rows").len(), 1);
     }
 
