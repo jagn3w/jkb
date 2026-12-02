@@ -35,6 +35,14 @@ const CC_WORKTREES: [&str; 2] = [".claude", "worktrees"];
 /// (`agent-<id>`), and the session's identity is the `task/<name>` branch jkb recorded adopting it
 /// for ([`mark_adopted`]) and checked out in it.
 const SESSION_ROOTS: [[&str; 2]; 2] = [[JKB_DIR, WORK_DIR], CC_WORKTREES];
+/// **Every directory git must ignore for sessions to leave the main checkout clean**, as path
+/// components under the repo root — the one list [`ensure_excluded`] writes to the repository's
+/// `info/exclude`. Beside [`SESSION_ROOTS`] because it covers them: `.jkb` whole (its `work`
+/// sessions, and the `base`, `graft` and `archive` checkouts beside them), and Claude Code's
+/// worktree root, which a repository's own `.gitignore` need not name — an unignored worktree
+/// there makes the main checkout read dirty, which refuses a landing whose target is checked out
+/// in it.
+const EXCLUDED_ROOTS: [&[&str]; 2] = [&[JKB_DIR], &CC_WORKTREES];
 /// The branch prefix Claude Code gives the worktrees it makes for its agents. It removes the
 /// worktree of an agent that changed nothing when the agent stops, and leaves the branch behind.
 pub const AGENT_BRANCH_PREFIX: &str = "worktree-agent-";
@@ -471,20 +479,21 @@ pub struct Session {
     pub branch: String,
 }
 
-/// Make git ignore `.jkb/` in this repo, locally.
+/// Make git ignore every [`EXCLUDED_ROOTS`] directory (`/.jkb/`, `/.claude/worktrees/`) in this
+/// repo, locally.
 ///
 /// Session worktrees live inside the repo, so without this the very first session makes the
 /// working tree dirty — and `land` refuses a dirty target, because it fast-forwards it.
 /// The exclusion goes in `.git/info/exclude` rather than `.gitignore`: it is local, needs no
 /// commit, and jkb has no business editing a tracked file in someone else's repo.
 ///
-/// This **appends** and never rewrites. Read the file to decide whether the entry is already
+/// This **appends** and never rewrites. Read the file to decide which entries are already
 /// there, by all means — but a read that failed must not become an empty `current` that a
 /// whole-file write then makes true, destroying ignore rules jkb did not author. Appending
 /// makes the worst case a duplicate line, which git ignores.
 ///
 /// # Errors
-/// Returns an error if the entry cannot be appended.
+/// Returns an error if the entries cannot be appended.
 pub fn ensure_excluded(repo_root: &Path) -> Result<()> {
     let exclude = repo_root.join(".git").join("info").join("exclude");
     let Some(parent) = exclude.parent() else {
@@ -504,8 +513,12 @@ pub fn ensure_excluded(repo_root: &Path) -> Result<()> {
     // marker in its own `exclude_known_markers` — so this marker must never be added to that
     // list, or a `setup.sh` run would retract the rule that keeps every session worktree out
     // of `git status`. `scripts/tests/git-hooks.test.sh` case6i pins that from the other side.
-    let entry = format!("/{JKB_DIR}/");
-    if text.lines().any(|l| l.trim() == entry) {
+    let missing: Vec<String> = EXCLUDED_ROOTS
+        .iter()
+        .map(|parts| format!("/{}/", parts.join("/")))
+        .filter(|entry| !text.lines().any(|l| l.trim() == entry))
+        .collect();
+    if missing.is_empty() {
         return Ok(());
     }
     let sep = if current.is_empty() || current.ends_with(b"\n") {
@@ -518,8 +531,12 @@ pub fn ensure_excluded(repo_root: &Path) -> Result<()> {
         .append(true)
         .open(&exclude)
         .with_context(|| format!("opening {}", exclude.display()))?;
-    write!(file, "{sep}# jkb task sessions (git worktrees)\n{entry}\n")
-        .with_context(|| format!("appending to {}", exclude.display()))?;
+    write!(
+        file,
+        "{sep}# jkb task sessions (git worktrees)\n{}\n",
+        missing.join("\n")
+    )
+    .with_context(|| format!("appending to {}", exclude.display()))?;
     Ok(())
 }
 
@@ -1582,6 +1599,38 @@ mod tests {
             Advance::Advanced
         );
         assert_eq!(tip(), grafted);
+    }
+
+    /// A Claude Code worktree does not make the main checkout read dirty once jkb has excluded its
+    /// roots, in a repository whose own `.gitignore` names neither — and a second call appends
+    /// nothing.
+    #[test]
+    fn excluding_covers_the_claude_code_worktree_root() {
+        let t = tempfile::tempdir().unwrap();
+        let (repo, _cc) = with_cc(t.path(), "agent-abc");
+        assert!(!repo.join(".gitignore").exists(), "the premise");
+        let dirty = || crate::gitrepo::is_dirty(&repo, &repo).unwrap();
+        super::ensure_excluded(&repo).unwrap();
+        assert!(
+            dirty().is_no(),
+            "{}",
+            git(&repo, &["status", "--porcelain"])
+        );
+        let exclude = repo.join(".git/info/exclude");
+        let once = fs::read_to_string(&exclude).unwrap();
+        for entry in ["/.jkb/", "/.claude/worktrees/"] {
+            assert_eq!(once.lines().filter(|l| *l == entry).count(), 1, "{once}");
+        }
+        super::ensure_excluded(&repo).unwrap();
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), once);
+
+        // An older exclusion naming only `.jkb/` gains the missing entry, and keeps the rest.
+        fs::write(&exclude, "# mine\n/.jkb/\n").unwrap();
+        super::ensure_excluded(&repo).unwrap();
+        let after = fs::read_to_string(&exclude).unwrap();
+        assert!(after.starts_with("# mine\n/.jkb/\n"), "{after}");
+        assert_eq!(after.lines().filter(|l| *l == "/.jkb/").count(), 1);
+        assert!(after.lines().any(|l| l == "/.claude/worktrees/"), "{after}");
     }
 
     /// A stray directory under `.claude/worktrees` is untracked, as one under `.jkb/work` is.
