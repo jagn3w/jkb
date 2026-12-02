@@ -251,9 +251,20 @@ fn a_cancel_drops_pending_records_unless_a_sweep_runs() {
         &record("/Users/u/src/p/.jkb/work/s", "/Users/u/src/p"),
     )
     .unwrap();
+    // The task whose checkout is handed back. The operator's cancel is held to no task, so the
+    // records' own uid does not matter here.
+    let uid = match call(
+        &host,
+        crate::test_repo::in_repo(&host, json!({ "op": "task.add", "text": "t" })),
+    )
+    .unwrap()
+    {
+        Response::Added { added } => added.uid,
+        other => panic!("{other:?}"),
+    };
     let cancel = |b: &LocalBackend, ids: &[i64]| match call(
         b,
-        json!({ "op": "removal.cancel", "ids": ids }),
+        json!({ "op": "removal.cancel", "uid": uid, "ids": ids }),
     )? {
         Response::RemovalsCancelled { cancelled } => Ok(cancelled),
         other => panic!("{other:?}"),

@@ -735,6 +735,9 @@ pub enum Request {
     /// Cancel pending records unless a sweep is in flight ([`removals::cancel`]).
     #[serde(rename = "removal.cancel")]
     RemovalCancel {
+        /// The task whose checkout is being handed back. A caller held to one task is held to it:
+        /// the scope check admits only its own task, and a record naming any other is skipped.
+        uid: String,
         /// The records.
         ids: Vec<i64>,
     },
@@ -4685,11 +4688,12 @@ impl LocalBackend {
                     })?,
                 }
             }
-            Request::RemovalCancel { ids } => {
+            Request::RemovalCancel { uid, ids } => {
                 let roots = self.file_roots.clone();
+                let scope = principal.scope;
                 Response::RemovalsCancelled {
                     cancelled: db.write_txn_with(actor, move |c, m| {
-                        removals::cancel(c, m, &ids, roots.as_ref())
+                        removals::cancel(c, m, &uid, &ids, roots.as_ref(), scope)
                     })?,
                 }
             }

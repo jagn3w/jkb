@@ -306,7 +306,10 @@ fn samples() -> Vec<Request> {
             archive: "~/repos/p/.jkb/archive/s".into(),
             at: 0,
         },
-        Request::RemovalCancel { ids: vec![1] },
+        Request::RemovalCancel {
+            uid: "u".into(),
+            ids: vec![1],
+        },
         Request::RemovalDrop { id: 1 },
         Request::LeaseGet {
             name: "removal-sweep".into(),

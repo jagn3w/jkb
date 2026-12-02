@@ -19,7 +19,8 @@
 //! registry from a repo key to its root on either side, and the owners of stage 2 already name a
 //! worktree `~/repos/…` for the same reason (design-s6-4.md, "As built").
 
-use jkb_core::{lease, removal, WriteMeta};
+use jkb_core::{lease, removal, task, WriteMeta};
+use jkb_types::ItemId;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -237,22 +238,32 @@ pub struct Cancelled {
     pub skipped: Vec<i64>,
 }
 
-/// `removal.cancel`: drop the pending records `ids` — `jkb task work` handing a checkout back — unless a
-/// sweep is in flight, in one transaction.
+/// `removal.cancel`: drop the pending records `ids` — `jkb task work` handing back the checkout of task
+/// `uid` — unless a sweep is in flight, in one transaction.
 ///
 /// **Without taking the sweep's lease.** A sweep reads the records and then acts on them, so a
 /// cancellation while one runs is refused: the sweep may archive the checkout being handed back. But
 /// the check and the delete need no lease of their own — they are one write — and taking one would
 /// let a `task work` killed in between leave the lease to a holder the host cannot probe, stopping
 /// the host's reap service until an operator broke it. A record already archived, or gone, is left.
+/// An empty `ids` still asks: it is how a `task work` with nothing to cancel is held back by a sweep.
+///
+/// **A caller held to one task** (`scope`, D52.4) cancels only records naming `uid`, the task the
+/// scope check admitted it for: any other is skipped. That trusts the uid a record carries, which
+/// holds while no such caller can write a record (`removal.add` is shared state). `uid` must name an
+/// item for everyone: a reference that resolves to nothing is where the scope check admits without
+/// a scope to judge, and must not run as an unscoped cancel.
 ///
 /// # Errors
-/// [`ErrorCode::Invalid`] for too many ids, or a failed write. A record outside `roots` is skipped.
+/// [`ErrorCode::Invalid`] for too many ids, [`ErrorCode::NotFound`] for a `uid` naming nothing, or a
+/// failed write. A record outside `roots`, or — for a scoped caller — naming another task, is skipped.
 pub fn cancel(
     conn: &Connection,
     meta: &WriteMeta,
+    uid: &str,
     ids: &[i64],
     roots: Option<&FileRoots>,
+    scope: Option<ItemId>,
 ) -> Result<Cancelled, ApiError> {
     if ids.len() > MAX_CANCEL {
         return Err(ApiError::with_code(
@@ -260,6 +271,13 @@ pub fn cancel(
             format!("at most {MAX_CANCEL} records per cancel"),
         ));
     }
+    let Some(task) = task::resolve_ref(conn, uid)? else {
+        return Err(ApiError::with_code(
+            ErrorCode::NotFound,
+            format!("no task `{uid}` whose removals to cancel"),
+        ));
+    };
+    let held_to = scope.map(|_| task);
     if let Some(held) = lease::get(conn, SWEEP_LEASE)? {
         return Ok(Cancelled {
             cancelled: 0,
@@ -272,15 +290,26 @@ pub fn cancel(
     let mut cancelled = 0;
     let mut skipped = Vec::new();
     for &id in ids {
-        let mayname = match reachable(conn, id, roots) {
-            Ok(found) => found,
-            Err(e) if e.code == ErrorCode::Forbidden => {
-                skipped.push(id);
-                false
-            }
+        let Some(row) = removal::get(conn, id)? else {
+            continue;
+        };
+        let mayname = match check_paths(record_paths(&row.removal), roots) {
+            Ok(()) => true,
+            Err(e) if e.code == ErrorCode::Forbidden => false,
             Err(e) => return Err(e),
         };
-        if mayname && removal::cancel_pending(conn, meta, id)? {
+        let ours = match held_to {
+            None => true,
+            Some(task) => {
+                !row.removal.uid.is_empty()
+                    && task::resolve_ref(conn, &row.removal.uid)? == Some(task)
+            }
+        };
+        if !(mayname && ours) {
+            skipped.push(id);
+            continue;
+        }
+        if removal::cancel_pending(conn, meta, id)? {
             cancelled += 1;
         }
     }

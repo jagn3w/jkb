@@ -210,9 +210,17 @@ impl<'a> Kb<'a> {
         )
     }
 
-    /// `removal.cancel`: how many were cancelled, or the sweep that refused it.
-    pub(crate) fn removal_cancel(&self, ids: Vec<i64>) -> Result<jkb_api::removals::Cancelled> {
-        match self.call(Request::RemovalCancel { ids })? {
+    /// `removal.cancel` for task `uid`'s checkout: how many were cancelled, or the sweep that refused
+    /// it. A caller held to one task names that task, and has any record naming another skipped.
+    pub(crate) fn removal_cancel(
+        &self,
+        uid: &str,
+        ids: Vec<i64>,
+    ) -> Result<jkb_api::removals::Cancelled> {
+        match self.call(Request::RemovalCancel {
+            uid: uid.to_owned(),
+            ids,
+        })? {
             Response::RemovalsCancelled { cancelled } => Ok(cancelled),
             other => unexpected("removal.cancel", &other),
         }
@@ -836,7 +844,7 @@ pub(crate) fn work(
     // checkout — a run stopped before its locate left nothing else — so releasing it would have the
     // re-run fork a second session and `abandon` find neither (stage-2 review, round 7).
     let resumed = sessions.iter().any(|s| s.branch == branch);
-    archive::revoke(stores, &worktree)
+    archive::revoke(stores, &facts.uid, &worktree)
         .inspect_err(|_| {
             if !resumed {
                 let _ = kb.release(&facts.uid, &owner);

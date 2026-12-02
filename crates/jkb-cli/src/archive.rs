@@ -594,7 +594,10 @@ impl LegacyOutlook {
     }
 }
 
-/// Cancel the pending removal of `worktree`, if one is recorded.
+/// Cancel the pending removal of `worktree`, task `uid`'s checkout, if one is recorded.
+///
+/// The cancel names `uid` because a caller held to one task may cancel only that task's records: a
+/// record here naming another task is skipped by the daemon, and refused below.
 ///
 /// A RECORD IS A PROMISE WITH A CANCEL. Without this the only way a record ended was something
 /// destructive happening, and a session legitimately brought back to life still had one: `jkb
@@ -608,7 +611,7 @@ impl LegacyOutlook {
 ///
 /// # Errors
 /// Returns an error if a sweep is running, or the store cannot be read, or the cancel fails.
-pub fn revoke(stores: &Stores<'_>, worktree: &Path) -> Result<bool> {
+pub fn revoke(stores: &Stores<'_>, uid: &str, worktree: &Path) -> Result<bool> {
     // REFUSED WHILE A SWEEP RUNS. A sweep already in flight is working from a snapshot taken before
     // this removal: it archives the checkout `task work` is at that moment handing back, and
     // re-writes the record this deleted. Refusing is the honest outcome — the caller says so and the
@@ -661,7 +664,7 @@ pub fn revoke(stores: &Stores<'_>, worktree: &Path) -> Result<bool> {
         ids.chunks(jkb_api::removals::MAX_CANCEL).collect()
     };
     for batch in batches {
-        let outcome = stores.kb.removal_cancel(batch.to_vec())?;
+        let outcome = stores.kb.removal_cancel(uid, batch.to_vec())?;
         if let Some(holder) = outcome.sweep_holder {
             return Err(refused(&holder, cancelled));
         }
@@ -2424,6 +2427,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// The task the records name, `task:t`, in the database at `db`: `revoke` hands its uid to the
+    /// cancel, which resolves it.
+    fn the_task(db: &Path) -> &'static str {
+        jkb_core::Db::open(db)
+            .expect("db")
+            .write_txn("t", |conn, meta| {
+                jkb_core::task::create(
+                    conn,
+                    meta,
+                    &jkb_core::task::NewTask::new(
+                        "task:t",
+                        "t",
+                        jkb_core::task::Under::inbox_of("t"),
+                    ),
+                )
+            })
+            .expect("task");
+        "task:t"
+    }
+
     fn entry(worktree: &Path, repo: &Path) -> Entry {
         Entry {
             worktree: worktree.to_path_buf(),
@@ -2737,6 +2760,7 @@ pub(crate) mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         let db = t.path().join("jkb.db");
         let kb = TestKb::at(&db);
+        let uid = the_task(&db);
         let s = kb.stores();
         let repo = t.path().join("repo");
         let (wt, branch, head) = session(&repo, "sess");
@@ -2761,7 +2785,7 @@ pub(crate) mod tests {
             );
             assert!(r.held.is_empty(), "and holds nothing: {r:?}");
         }
-        assert!(!revoke(&s, &wt).expect("revoke"));
+        assert!(!revoke(&s, uid, &wt).expect("revoke"));
         assert!(marker.exists(), "nothing removed it");
         assert!(s.kb.removals().expect("rows").is_empty(), "nothing took it");
     }
@@ -2801,10 +2825,11 @@ pub(crate) mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         let db = t.path().join("jkb.db");
         let host = TestKb::at(&db);
+        let uid = the_task(&db);
         let wt = t.path().join("repo/.jkb/work/s");
         record(&host.stores(), &entry(&wt, &t.path().join("repo"))).expect("record");
         let client = TestKb::client(&db, &t.path().join("home"));
-        let e = revoke(&client.stores(), &wt).expect_err("refused");
+        let e = revoke(&client.stores(), uid, &wt).expect_err("refused");
         assert!(e.to_string().contains("may not cancel"), "{e:#}");
         assert_eq!(host.stores().kb.removals().expect("rows").len(), 1);
     }
@@ -2816,12 +2841,13 @@ pub(crate) mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         let db = t.path().join("jkb.db");
         let kb = TestKb::at(&db);
+        let uid = the_task(&db);
         let s = kb.stores();
         let wt = t.path().join("repo/.jkb/work/s");
         for _ in 0..=jkb_api::removals::MAX_CANCEL {
             record(&s, &entry(&wt, &t.path().join("repo"))).expect("record");
         }
-        assert!(revoke(&s, &wt).expect("revoke"));
+        assert!(revoke(&s, uid, &wt).expect("revoke"));
         assert!(s.kb.removals().expect("rows").is_empty());
     }
 
@@ -4701,13 +4727,14 @@ pub(crate) mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         let db = t.path().join("jkb.db");
         let kb = TestKb::at(&db);
+        let uid = the_task(&db);
         let s = kb.stores();
         let repo = t.path().join("repo");
         let (wt, branch, head) = session(&repo, "sess");
         record(&s, &session_entry(&repo, &wt, &branch, &head)).expect("record");
 
         assert!(
-            revoke(&s, &wt).expect("revoke"),
+            revoke(&s, uid, &wt).expect("revoke"),
             "a pending record is cancellable"
         );
         assert!(entries(&s).expect("entries").records.is_empty());
@@ -4720,7 +4747,7 @@ pub(crate) mod tests {
         record(&s, &session_entry(&repo, &wt, &branch, &head)).expect("record");
         reap(&s, RETAIN_DAYS, false).expect("reap");
         assert!(
-            !revoke(&s, &wt).expect("revoke"),
+            !revoke(&s, uid, &wt).expect("revoke"),
             "an archived record is not cancellable"
         );
         assert_eq!(entries(&s).expect("entries").records.len(), 1);
@@ -5046,6 +5073,7 @@ pub(crate) mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         let db = t.path().join("jkb.db");
         let kb = TestKb::at(&db);
+        let uid = the_task(&db);
         let s = kb.stores();
         let repo = t.path().join("repo");
         let (wt, branch, head) = session(&repo, "sess");
@@ -5058,7 +5086,7 @@ pub(crate) mod tests {
         hold(&s, &crate::owner::self_owner());
 
         assert!(
-            revoke(&s, &wt).is_err(),
+            revoke(&s, uid, &wt).is_err(),
             "a cancellation that cannot exclude the sweep must say so, not report success"
         );
         assert_eq!(
