@@ -1665,13 +1665,18 @@ enum SessionDisposal {
     },
     /// Not moved; the record's plan carries the decision to the sweep.
     Deferred(archive::Deferral),
+    /// The checkout was proven gone, and git's registration of it could not be dropped from here
+    /// (inside the sandbox, another worktree's read-only entry). That registration still holds the
+    /// branch, so `--delete-branch` cannot be carried out here either: the note says what to run
+    /// where `.git/worktrees` is writable, the deletion included when it was asked for.
+    StillRegistered(String),
 }
 
 impl SessionDisposal {
     const fn deferral(&self) -> Option<&archive::Deferral> {
         match self {
             Self::Deferred(d) => Some(d),
-            Self::NotRun | Self::Archived { .. } => None,
+            Self::NotRun | Self::Archived { .. } | Self::StillRegistered(_) => None,
         }
     }
 }
@@ -1707,6 +1712,7 @@ fn abandoned_branch(
             archive::branch_tip(root, branch),
         )),
         SessionDisposal::Archived { notes: theirs } => notes.extend(theirs.iter().cloned()),
+        SessionDisposal::StillRegistered(note) => notes.push(note.clone()),
         SessionDisposal::NotRun | SessionDisposal::Deferred(_) => {}
     }
     // Read from git rather than from what this function did, asked once after everything that
@@ -1763,8 +1769,14 @@ fn abandon_session(
         .fact()
         .is_no()
     {
-        let _ = gitrepo::forget_worktree(&ctx.root, &sess.worktree);
-        return Ok(SessionDisposal::NotRun);
+        // Its registration dropped by path, through the one rule `dispose` uses — or, where that
+        // cannot be done from here, the host-side command, said rather than swallowed.
+        return Ok(
+            match archive::unregister(&ctx.root, &sess.worktree, branch, delete_branch, "is gone") {
+                Some(note) => SessionDisposal::StillRegistered(note),
+                None => SessionDisposal::NotRun,
+            },
+        );
     }
     {
         if !force {

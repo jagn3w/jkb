@@ -40,7 +40,7 @@ mod task_cli;
 mod timeline_cli;
 mod transcripts;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -3376,6 +3376,9 @@ pub(crate) fn cmd_task_land(
             sess.worktree.display()
         );
     }
+    let own_before = in_session
+        .then(|| uncommitted_before_graft(&sess.worktree, &ctx.root))
+        .transpose()?;
     let run = GraftRun {
         store,
         uid,
@@ -3439,9 +3442,23 @@ pub(crate) fn cmd_task_land(
             // string, and a landing event whose `landed_head` is not a commit can never be
             // credited — it would silently mean "never credited" rather than "not recorded".
             head: (head != "unknown").then_some(head.as_str()),
+            own_before: own_before.as_ref(),
         },
         json,
     )
+}
+
+/// What is uncommitted in a session before its own worktree is grafted in — nothing, since
+/// `OwnWorktree::refusal` grafts there only when it is clean, but taken rather than assumed: it is
+/// what `settle_landing` tells the gate's output apart by. Unreadable, nothing has moved yet, and
+/// the landing stops.
+fn uncommitted_before_graft(worktree: &Path, root: &Path) -> Result<BTreeSet<String>> {
+    gitrepo::dirty_paths(worktree, root)?.with_context(|| {
+        format!(
+            "nothing was changed: git could not say what is uncommitted in {}",
+            worktree.display()
+        )
+    })
 }
 
 /// What [`graft_and_gate`] needs: the landing `cmd_task_land` has established.
@@ -3705,6 +3722,10 @@ struct Landed<'a> {
     /// what lets a later reader tell this landing from one belonging to a namesake branch cut
     /// under the same name after the fact.
     head: Option<&'a str>,
+    /// Set when the session's OWN worktree was grafted in, so the gate ran in it: what was
+    /// uncommitted there before the graft. Whatever is uncommitted after it and not in this set is
+    /// the gate's output — the agent in the session is the lander, blocked on this command.
+    own_before: Option<&'a BTreeSet<String>>,
 }
 
 /// Where a landing's gate runs, settled BEFORE the graft so a refusal — no container to run the
@@ -3774,8 +3795,36 @@ fn settle_landing(
     // `is_no()`, not `!is_yes()`: a checkout git cannot read is not a clean one, and every
     // disposal below this line is destructive. The session is kept instead, which is exactly
     // what this guard does for a genuinely dirty tree.
+    //
+    // GRAFTED IN THE SESSION ITSELF, the gate ran there, and what it wrote is there now. Nobody
+    // else is writing in it: the agent sitting in the session is the lander, blocked on this very
+    // command. So what is uncommitted now and was not before the graft is the gate's output, and
+    // it does not keep the session — the landing is done and the session disposed of, its output
+    // going with it into the archive (nothing is reset or deleted; see `dispose_session`). Only a
+    // path that was already uncommitted before the graft, or a tree git cannot read, keeps it.
+    let gate_output = match landed.own_before {
+        Some(before) if !disposed_already => {
+            let now = gitrepo::dirty_paths(&sess.worktree, &ctx.root)?;
+            anyhow::ensure!(
+                now.as_ref().is_some_and(|now| now.is_disjoint(before)),
+                "{branch} landed on {onto} — the commits are there — but {} has uncommitted \
+                 changes that were there before the landing, or git could not say what it holds, \
+                 so the session is kept exactly as it is. Deal with them, then close the task \
+                 with `jkb task set {uid} --status done` and drop the session with \
+                 `jkb task abandon {uid} --force`.",
+                sess.worktree.display(),
+                branch = landed.branch,
+                onto = landed.onto,
+                uid = landed.uid,
+            );
+            now.unwrap_or_default()
+        }
+        _ => BTreeSet::new(),
+    };
     anyhow::ensure!(
-        disposed_already || gitrepo::is_dirty(&sess.worktree, &ctx.root)?.is_no(),
+        disposed_already
+            || landed.own_before.is_some()
+            || gitrepo::is_dirty(&sess.worktree, &ctx.root)?.is_no(),
         "{branch} landed on {onto} — the commits are there — but {} has uncommitted changes \
          written since the landing began, so the session is kept exactly as it is rather than \
          reset over them. Deal with them, then close the task with \
@@ -3787,7 +3836,22 @@ fn settle_landing(
         uid = landed.uid,
     );
 
-    let disposal = dispose_session(stores, ctx, sess, &landed, disposed_already)?;
+    if !gate_output.is_empty() {
+        eprintln!(
+            "note: the gate left {} uncommitted path(s) in {} — its own output, kept with the \
+             session rather than deleted",
+            gate_output.len(),
+            sess.worktree.display()
+        );
+    }
+    let disposal = dispose_session(
+        stores,
+        ctx,
+        sess,
+        &landed,
+        disposed_already,
+        !gate_output.is_empty(),
+    )?;
 
     // Landed: the task is done, the claim is free, and the session branch is a duplicate of
     // commits now in `onto`.
@@ -3875,7 +3939,7 @@ fn settle_landing(
 /// whose tree is still where it was — contradicts.
 fn kept_status_note(uid: &str, onto: &str, status: &str, why: &str, disposal: &Disposal) -> String {
     let session = match disposal {
-        Disposal::AlreadyGone => "its session was already gone",
+        Disposal::AlreadyGone { .. } => "its session was already gone",
         Disposal::Archived(_) => "its session has been archived",
         Disposal::Deferred(_) => {
             "its session could not be archived from in here and is still where it was"
@@ -3930,8 +3994,16 @@ fn report_landing(
             landed.branch, landed.onto, landed.ahead, landed.uid
         );
         match &disposal {
-            Disposal::AlreadyGone => {
-                println!("  session was already gone; pruned its registration");
+            Disposal::AlreadyGone {
+                unregistered: false,
+            } => {
+                println!("  session was already gone; dropped its registration");
+            }
+            Disposal::AlreadyGone { unregistered: true } => {
+                println!(
+                    "  session was already gone; git still registers it — the note above says \
+                     what to run on the host"
+                );
             }
             Disposal::Archived(dest) => {
                 println!(
@@ -4701,6 +4773,7 @@ fn dispose_session(
     sess: &session::Session,
     landed: &Landed<'_>,
     disposed_already: bool,
+    gate_output: bool,
 ) -> Result<Disposal> {
     // Dispose of the session FIRST, because it is the fallible half. Doing it after the status
     // write left the task marked `done` with its claim freed and its worktree still there — a
@@ -4717,9 +4790,20 @@ fn dispose_session(
     let mut disposal = Disposal::Kept;
     if disposed_already {
         // Somebody removed it while the gate ran. Nothing to dispose of; its registration is dropped,
-        // by path, so git stops listing a worktree whose directory is gone.
-        let _ = gitrepo::forget_worktree(&ctx.root, &sess.worktree);
-        disposal = Disposal::AlreadyGone;
+        // by path, so git stops listing a worktree whose directory is gone — or, where that cannot be
+        // done from here, the host-side command is said, with the branch deletion it still holds.
+        let unregistered =
+            archive::unregister(&ctx.root, &sess.worktree, landed.branch, true, "is gone");
+        if let Some(note) = &unregistered {
+            eprintln!("note: {note}");
+        }
+        disposal = Disposal::AlreadyGone {
+            unregistered: unregistered.is_some(),
+        };
+    } else if landed.keep_worktree && landed.own_before.is_some() {
+        // Grafted in itself and already put back on its branch at what landed
+        // (`gitrepo::reattach`). A reset would discard the gate's edits to tracked files for
+        // nothing: the branch is where it belongs.
     } else if landed.keep_worktree {
         // `graft` rebased a detached HEAD, so the branch ref still points at its pre-rebase
         // commits. Left there, the kept session reads as N commits ahead of a target that
@@ -4739,11 +4823,17 @@ fn dispose_session(
         //
         // Best-effort: the worktree is verified clean above, so nothing is lost either way, and a
         // landing must not be undone by a cosmetic ref move.
-        if let Err(reset) = gitrepo::reset_hard(&sess.worktree, landed.grafted) {
-            eprintln!(
-                "note: could not point {} at what landed: {reset}",
-                landed.branch
-            );
+        //
+        // Not for a session grafted in itself: `cmd_task_land` already put it back on its branch at
+        // what landed (`gitrepo::reattach`), and a reset there would discard the gate's edits to
+        // tracked files — output the session is archived with, never deleted.
+        if landed.own_before.is_none() {
+            if let Err(reset) = gitrepo::reset_hard(&sess.worktree, landed.grafted) {
+                eprintln!(
+                    "note: could not point {} at what landed: {reset}",
+                    landed.branch
+                );
+            }
         }
         // The one disposal both `land` and `abandon` call — see `archive::dispose` for why that
         // matters. A landing's branch is a duplicate of commits now in the target, so it goes.
@@ -4756,8 +4846,11 @@ fn dispose_session(
             archive::Plan {
                 // A landing's branch is a duplicate of commits now in the target.
                 delete_branch: true,
-                // Verified clean a few lines above, and nothing has run since.
-                accept_dirty: false,
+                // Verified clean a few lines above, and nothing has run since — except for a
+                // session grafted in itself, where what is uncommitted is the gate's output
+                // (`settle_landing`). Recorded as accepted, or a deferred record would be held
+                // for ever over a build artefact; the sweep archives, it does not delete.
+                accept_dirty: gate_output,
             },
         )? {
             archive::Disposed::Archived {
@@ -4792,8 +4885,9 @@ fn human_bytes(n: u64) -> String {
 /// What actually became of the session worktree. Three of these used to be one `bool`, which is
 /// how "removed session and its branch" got printed by the arm that had only run `worktree prune`.
 enum Disposal {
-    /// Somebody else removed it while the gate ran.
-    AlreadyGone,
+    /// Somebody else removed it while the gate ran. `unregistered` when git's registration of it
+    /// could not be dropped from here, and the host-side command was printed.
+    AlreadyGone { unregistered: bool },
     /// Moved into the repo's archive; the branch is deleted and the retention sweep owns it now.
     Archived(PathBuf),
     /// Nothing moved — this process may not unlink the tree — and a record was left for the
@@ -4807,7 +4901,7 @@ enum Disposal {
 impl Disposal {
     /// Whether the session directory is no longer where it was.
     fn session_gone(&self) -> bool {
-        matches!(self, Self::AlreadyGone | Self::Archived(_))
+        matches!(self, Self::AlreadyGone { .. } | Self::Archived(_))
     }
 }
 
@@ -5585,7 +5679,15 @@ mod tests {
             &Disposal::Archived(std::path::PathBuf::from("/a")),
         );
         assert!(archived.contains("has been archived"), "{archived}");
-        let gone = kept_status_note("task:t", "main", "cancelled", "x", &Disposal::AlreadyGone);
+        let gone = kept_status_note(
+            "task:t",
+            "main",
+            "cancelled",
+            "x",
+            &Disposal::AlreadyGone {
+                unregistered: false,
+            },
+        );
         assert!(gone.contains("already gone"), "{gone}");
         let kept = kept_status_note("task:t", "main", "cancelled", "x", &Disposal::Kept);
         assert!(kept.contains("was kept"), "{kept}");

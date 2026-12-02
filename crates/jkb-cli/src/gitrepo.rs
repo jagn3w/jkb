@@ -1627,6 +1627,19 @@ pub fn forget_worktree(dir: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether git still lists a worktree at `path` in the repository containing `dir` — what tells a
+/// [`forget_worktree`] that failed because there was nothing left to drop (somebody else already
+/// did) from one that left a registration behind. `Unknown` when `git worktree list` did not run.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed.
+pub fn registers(dir: &Path, path: &Path) -> Result<Fact> {
+    let want = physical(path);
+    Ok(Fact::maybe(worktrees(dir)?.map(|list| {
+        list.iter().any(|wt| physical(&wt.path) == want)
+    })))
+}
+
 /// The host-side command that drops git's registration of the worktree at `path` in the repository
 /// at `root`, for when [`forget_worktree`] could not: that one registration, by path — never `git
 /// worktree prune`, which drops every registration whose directory the side running it cannot see.
@@ -2060,6 +2073,43 @@ pub fn is_dirty(dir: &Path, anchor: &Path) -> Result<Fact> {
         WorktreeIdentity::Own => Ok(Fact::maybe(
             git(dir, &["status", "--porcelain"])?.map(|s| !s.is_empty()),
         )),
+    }
+}
+
+/// The paths `git status` reports as uncommitted in the worktree at `dir` — modified, staged,
+/// deleted, and every untracked file one by one (`-uall`, so a new file in a directory that already
+/// held one is its own path, not the same collapsed `dir/`). Renames are reported as their two
+/// paths. `None` when git cannot speak for this tree, for [`is_dirty`]'s reasons; an absent
+/// directory has none.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed at all.
+pub fn dirty_paths(
+    dir: &Path,
+    anchor: &Path,
+) -> Result<Option<std::collections::BTreeSet<String>>> {
+    match worktree_identity(dir, anchor)? {
+        WorktreeIdentity::Absent => Ok(Some(std::collections::BTreeSet::new())),
+        WorktreeIdentity::Foreign | WorktreeIdentity::Unestablished => Ok(None),
+        WorktreeIdentity::Own => {
+            // Not through `git`, which trims: the first entry's status column can be a space.
+            let args = ["status", "--porcelain", "-z", "-uall", "--no-renames"];
+            checked(dir, &args)?;
+            let out = git_cmd(dir, &args)
+                .output()
+                .with_context(|| format!("running `git {}`", args.join(" ")))?;
+            if !out.status.success() {
+                return Ok(None);
+            }
+            Ok(Some(
+                String::from_utf8_lossy(&out.stdout)
+                    .split('\0')
+                    .filter_map(|entry| entry.get(3..))
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            ))
+        }
     }
 }
 
@@ -5490,6 +5540,37 @@ mod tests {
             !answer.is_no(),
             "and every guard asks `is_no()`, which must therefore be false here — this is the \
              assertion that fails if `is_dirty` ever collapses back to a bool"
+        );
+    }
+
+    /// `dirty_paths` names each uncommitted path whole — the first entry's status column is a
+    /// space, which a trimmed read would eat and so shift the path by one — and every untracked
+    /// file on its own, not a collapsed directory a later file would hide in.
+    #[test]
+    fn dirty_paths_names_each_path_whole() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let root = t.path();
+        fixture(root);
+        let clean = super::dirty_paths(root, root).expect("git runs");
+        assert_eq!(clean, Some(std::collections::BTreeSet::new()));
+
+        std::fs::write(root.join("base.txt"), "edited").expect("edit");
+        std::fs::create_dir_all(root.join("out")).expect("mkdir");
+        std::fs::write(root.join("out/a.txt"), "a").expect("write");
+        let paths = super::dirty_paths(root, root)
+            .expect("git runs")
+            .expect("own tree");
+        let want: std::collections::BTreeSet<String> = ["base.txt", "out/a.txt"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(paths, want);
+
+        let none = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            super::dirty_paths(none.path(), none.path()).expect("git runs"),
+            None,
+            "a directory git cannot speak for has no answer, not an empty one"
         );
     }
 

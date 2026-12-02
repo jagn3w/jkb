@@ -8044,6 +8044,167 @@ fn a_worker_lands_its_own_adopted_session_from_inside_it() {
     );
 }
 
+/// Grafted in the session's own worktree, the gate runs IN the session, so whatever it writes is
+/// there afterwards. That is the gate's output, not work an agent wrote meanwhile — the agent in
+/// the session is the lander, blocked on this command — so a green landing still ends with the task
+/// done and the session disposed of, and nothing is deleted: the gate's file goes with the session.
+/// Run once archived and once deferred (`.jkb/archive` blocked, as a session archiving itself is
+/// inside the sandbox), where the record must be one the sweep will carry out rather than hold.
+#[cfg(unix)]
+#[test]
+fn a_gate_that_writes_into_the_own_grafted_session_still_ends_with_the_task_done() {
+    use std::os::unix::fs::PermissionsExt;
+    for deferred in [false, true] {
+        let f = Fixture::new();
+        let uid = f.add_task("own session, gate writes");
+        git(&f.repo, &["branch", "batch-out", "main"]);
+        let cc = claude_code_worktree(&f.repo, "agent-impl");
+        jkb_in(&f, &cc)
+            .args(["task", "work", &uid, "--onto", "batch-out"])
+            .assert()
+            .success();
+        commit_in(&cc, "own.txt", "x\n", "add own");
+        if deferred {
+            std::fs::create_dir_all(f.repo.join(".jkb")).unwrap();
+            std::fs::write(f.repo.join(".jkb/archive"), b"in the way").unwrap();
+        }
+        let registry = f.repo.join(".git/worktrees");
+        std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let out = jkb_in(&f, &cc)
+            .args(["--json", "task", "land", &uid, "--no-review"])
+            .args(["--gate", "echo built > gate-out.txt"])
+            .output()
+            .unwrap();
+        std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(out.status.success(), "deferred={deferred}: {out:?}");
+        assert_eq!(f.status_of(&uid), "done", "deferred={deferred}");
+        assert!(git(&f.repo, &["ls-tree", "-r", "--name-only", "batch-out"]).contains("own.txt"));
+        assert!(
+            !git(&f.repo, &["ls-tree", "-r", "--name-only", "batch-out"]).contains("gate-out.txt"),
+            "the gate's output does not land"
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        if deferred {
+            assert_eq!(
+                std::fs::read_to_string(cc.join("gate-out.txt")).unwrap(),
+                "built\n",
+                "nothing is deleted"
+            );
+            assert_eq!(
+                report["session_deferred_sweepable"],
+                serde_json::json!(true),
+                "the sweep will archive it, not hold it over the gate's file: {report}"
+            );
+        } else {
+            assert!(!cc.exists(), "the session was archived");
+            let archived: Vec<PathBuf> = std::fs::read_dir(f.repo.join(".jkb/archive"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            assert!(
+                archived.iter().any(|d| d.join("gate-out.txt").exists()),
+                "the gate's file went with the session: {archived:?}"
+            );
+        }
+    }
+}
+
+/// A session whose checkout is already gone, and whose registration cannot be dropped from here
+/// (its `.git/worktrees` entry read-only, as every other worktree's is inside the sandbox): `land`
+/// and `abandon` still finish, leave the entry whole, and name the host-side command — by path,
+/// never a prune — with the branch deletion the registration still blocks. Neither swallows it.
+#[cfg(unix)]
+#[test]
+fn a_gone_session_whose_registration_cannot_be_dropped_names_the_host_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+    for verb in ["land", "abandon"] {
+        let f = Fixture::new();
+        let uid = f.add_task(&format!("gone before {verb}"));
+        let s = f.work(&uid);
+        let wt = PathBuf::from(s["worktree"].as_str().unwrap());
+        let branch = s["branch"].as_str().unwrap().to_owned();
+        commit_in(&wt, "gone.txt", "x\n", "add gone");
+        let entry = f
+            .repo
+            .join(".git/worktrees")
+            .join(s["session"].as_str().unwrap());
+        mode(&entry, 0o555).unwrap();
+        let out = if verb == "land" {
+            // Removed while the gate runs: the landing's already-gone arm.
+            let gate = format!("rm -rf {}", wt.display());
+            f.jkb()
+                .args(["task", "land", &uid, "--gate", &gate, "--no-review"])
+                .output()
+                .unwrap()
+        } else {
+            std::fs::remove_dir_all(&wt).unwrap();
+            f.jkb()
+                .args(["task", "abandon", &uid, "--delete-branch"])
+                .output()
+                .unwrap()
+        };
+        mode(&entry, 0o755).unwrap();
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{verb}: {out:?}");
+        let remove = format!(
+            "git -C {} worktree remove {}",
+            f.repo.display(),
+            wt.display()
+        );
+        assert!(stderr.contains(&remove), "{verb}: {stderr}");
+        assert!(
+            stderr.contains("never `git worktree prune`"),
+            "{verb}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("branch -D {branch}")),
+            "{verb}: the branch deletion it still blocks: {stderr}"
+        );
+        assert!(
+            entry.join("gitdir").exists(),
+            "{verb}: the entry is left whole"
+        );
+        assert_eq!(
+            f.status_of(&uid),
+            if verb == "land" { "done" } else { "open" },
+            "{verb}"
+        );
+    }
+}
+
+/// The same already-gone arm, for a checkout somebody else removed AND unregistered while the gate
+/// ran: there is nothing left to drop — `git worktree remove` on it fails, but only because git no
+/// longer lists it — so nothing is owed to the operator and no host command is printed.
+#[test]
+fn a_gone_and_unregistered_session_owes_no_host_command() {
+    let f = Fixture::new();
+    let uid = f.add_task("gone and unregistered");
+    let s = f.work(&uid);
+    let wt = s["worktree"].as_str().unwrap().to_owned();
+    commit_in(Path::new(&wt), "gone.txt", "x\n", "add gone");
+    let gate = format!("git -C {} worktree remove --force {wt}", f.repo.display());
+    let out = f
+        .jkb()
+        .args(["task", "land", &uid, "--gate", &gate, "--no-review"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !Path::new(&wt).exists(),
+        "the premise: removed during the gate"
+    );
+    assert_eq!(f.status_of(&uid), "done");
+    assert!(!stderr.contains("worktree remove"), "{stderr}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("dropped its registration"),
+        "{out:?}"
+    );
+}
+
 /// The exception is for the session at the commit being landed only: a worker whose own session
 /// carries an uncommitted edit is refused, and nothing moves.
 #[cfg(unix)]

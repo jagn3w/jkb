@@ -880,6 +880,49 @@ pub enum Disposed {
     Deferred(Deferral),
 }
 
+/// Drop git's registration of `worktree`, whose directory is no longer there, by path — or, when
+/// that cannot be done from here and git still lists it, the sentence for the operator with the
+/// host-side command ([`gitrepo::forget_remedy`]), and the branch deletion after it when
+/// `delete_branch`: a registration still there still holds the branch, and git will not delete a
+/// branch a worktree has checked out. `state` says what became of the directory ("is gone", "was
+/// archived to …").
+///
+/// THE ONE PLACE a disposal drops a registration. `land` and `abandon` meeting a checkout somebody
+/// else already removed used to `let _ =` this, so inside the sandbox — where every worktree's
+/// `.git/worktrees` entry but the caller's own is read-only — a registration was left behind, still
+/// holding the branch, and nothing said so. A registration git no longer lists (somebody else
+/// already dropped it) is nothing owed, and says nothing.
+#[must_use]
+pub fn unregister(
+    repo_root: &Path,
+    worktree: &Path,
+    branch: &str,
+    delete_branch: bool,
+    state: &str,
+) -> Option<String> {
+    let e = gitrepo::forget_worktree(repo_root, worktree).err()?;
+    // `Unknown` is reported: a registration that may still be there is the operator's to check.
+    if gitrepo::registers(repo_root, worktree)
+        .unwrap_or(Fact::Unknown)
+        .is_no()
+    {
+        return None;
+    }
+    let then = if delete_branch {
+        format!(
+            ", then delete its branch: `git -C {} branch -D {branch}`",
+            repo_root.display()
+        )
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{} {state}, but git still registers it ({e:#}). {}{then}.",
+        worktree.display(),
+        gitrepo::forget_remedy(repo_root, worktree)
+    ))
+}
+
 /// Dispose of one session worktree, and leave a record either way.
 ///
 /// THE ONE DISPOSAL every verb calls. `land` and `abandon` both end a session, and having them
@@ -951,24 +994,13 @@ pub fn dispose(
             // checkout archives it and cannot unregister it. `forget_worktree` refuses that before
             // git touches the entry, and the operator is told the one host-side command. Discovery
             // stops counting the archived checkout as a session either way (`session::discover`).
-            let unregistered = gitrepo::forget_worktree(repo_root, worktree)
-                .err()
-                .map(|e| {
-                    let then = if plan.delete_branch {
-                        format!(
-                            ", then delete its branch: `git -C {} branch -D {branch}`",
-                            repo_root.display()
-                        )
-                    } else {
-                        String::new()
-                    };
-                    format!(
-                        "{} was archived to {}, but git still registers it ({e:#}). {}{then}.",
-                        worktree.display(),
-                        dest.display(),
-                        gitrepo::forget_remedy(repo_root, worktree)
-                    )
-                });
+            let unregistered = unregister(
+                repo_root,
+                worktree,
+                branch,
+                plan.delete_branch,
+                &format!("was archived to {}", dest.display()),
+            );
             // A registration still there still holds the branch, and git will not delete a branch
             // a worktree has checked out — so the deletion is the operator's, after theirs, and is
             // said in the one sentence above rather than as a second, contradictory note.
