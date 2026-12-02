@@ -478,7 +478,9 @@ fn check_layout(dir: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
         .filter(|o| o.status.success())
         .map(|o| real(String::from_utf8_lossy(&o.stdout).trim()));
         let nested = top.is_some_and(|t| t != root && t.starts_with(&root));
-        let own = real(&main.join(".git").to_string_lossy());
+        let Some(own) = main_git_dir(&main) else {
+            return Err(redirected(&git_dir, &common));
+        };
         // Nested, it must be one of the repository's own submodules: git keeps a linked worktree's
         // under `<main>/.git/worktrees/<name>/modules`, a checkout's under `<main>/.git/modules`.
         let submodule = common.starts_with(own.join("modules"))
@@ -489,6 +491,31 @@ fn check_layout(dir: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
         }
     }
     Ok(Some((git_dir, common)))
+}
+
+/// The git directory of the main checkout at `main`, canonical: its `.git` when that is a directory,
+/// as it is in every repository but one made with `--separate-git-dir` (or a submodule's checkout),
+/// whose `.git` is a gitfile naming the git directory elsewhere — and then the directory git itself
+/// resolves that file to. `None` when there is no `.git` at all, or git cannot say.
+///
+/// A gitfile here is writable from the dev container (D52.11), but a session adds no exposure by
+/// trusting it: git run in the main checkout follows the same file. A `.git` DIRECTORY is still
+/// (or anything else that is not a regular file) is taken as it is, never asked of git, so a
+/// planted `commondir` inside it is refused as before.
+fn main_git_dir(main: &Path) -> Option<PathBuf> {
+    let dot_git = main.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if !meta.is_file() {
+        return Some(fs::canonicalize(&dot_git).unwrap_or(dot_git));
+    }
+    // A gitfile, so git reads it rather than walking up: with no `.git` at all it would answer an
+    // enclosing repository's, which is not this checkout's (that case is `None` above).
+    let out = git_in(main, &["rev-parse", "--path-format=absolute", "--git-dir"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let dir = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!dir.is_empty()).then(|| fs::canonicalize(&dir).unwrap_or_else(|_| PathBuf::from(dir)))
 }
 
 /// Whether `git_dir` is a submodule's git directory — under a repository's `.git/modules/`, or
@@ -1348,18 +1375,40 @@ pub fn main_root(dir: &Path) -> Result<Option<PathBuf>> {
     // `--path-format=absolute` needs git 2.31; without it the answer would be relative to
     // git's cwd, which is not `here` when `dir` is a subdirectory. Falling back to this
     // checkout is right for the overwhelmingly common case of not being in a worktree.
-    let Some(common) = git(
-        dir,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?
-    .filter(|s| !s.is_empty()) else {
+    let Some((git_dir, common)) = git_dirs(dir)? else {
         return Ok(Some(here));
     };
-    Ok(Some(
-        PathBuf::from(common)
-            .parent()
-            .map_or(here, Path::to_path_buf),
-    ))
+    Ok(Some(main_checkout(&here, &git_dir, &common)))
+}
+
+/// The main checkout of the repository whose checkout `here` has `git_dir` and `common` — RESOLVED
+/// FROM GIT, not read off the common directory's parent, which is the checkout only when the git
+/// directory is its `.git`. A repository made with `--separate-git-dir` keeps it elsewhere, and
+/// there the parent is wherever that lives: every session there was refused as redirected, and its
+/// `.jkb` was looked for beside the git directory.
+///
+/// In order: `here` itself when it IS the main checkout (its git directory is the common one);
+/// the common directory's parent when that directory is a `.git`; a session worktree's own
+/// repository, read from its path ([`session_of`]) and accepted only when git says that checkout's
+/// git directory is this common one; else the parent as before. A linked worktree outside the
+/// session roots cannot be placed in such a repository at all: git records no path for the main
+/// checkout there (measured on git 2.51.1, `git worktree list` names the git directory itself).
+fn main_checkout(here: &Path, git_dir: &Path, common: &Path) -> PathBuf {
+    if git_dir == common {
+        return here.to_path_buf();
+    }
+    let parent = common.parent().map(Path::to_path_buf);
+    if common.file_name().is_some_and(|n| n == ".git") {
+        if let Some(p) = parent {
+            return p;
+        }
+    }
+    if let Some((main, _)) = session_of(&fs::canonicalize(here).unwrap_or_else(|_| here.into())) {
+        if main_git_dir(&main).as_deref() == Some(common) {
+            return main;
+        }
+    }
+    parent.unwrap_or_else(|| here.to_path_buf())
 }
 
 /// The repo's short name — the basename of its root. This is the `repo=` tag value and

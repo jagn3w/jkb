@@ -495,13 +495,15 @@ pub struct Session {
 /// # Errors
 /// Returns an error if the entries cannot be appended.
 pub fn ensure_excluded(repo_root: &Path) -> Result<()> {
-    let exclude = repo_root.join(".git").join("info").join("exclude");
-    let Some(parent) = exclude.parent() else {
+    // Where git keeps it: the repository's common directory, which is `<repo>/.git` except in a
+    // repository whose `.git` is a gitfile (`--separate-git-dir`) — there `<repo>/.git/info` is no
+    // directory at all, and the exclusion was silently never written.
+    let Some((_, common)) = gitrepo::git_dirs(repo_root)? else {
         return Ok(());
     };
-    // A linked worktree's `.git` is a file, so this only applies in the main copy — which is
-    // the only place `repo_root` ever points (see `gitrepo::main_root`).
-    if !parent.exists() {
+    let info = common.join("info");
+    let exclude = info.join("exclude");
+    if !info.exists() {
         return Ok(());
     }
     // Bytes, not `read_to_string`: an exclude file in some other encoding is still a file
@@ -1684,6 +1686,76 @@ mod tests {
         assert!(git_dir.join("worktrees/agent-1/jkb-session").exists());
         assert!(super::adopted_for(&repo, &cc, "task/sep"));
         assert!(!super::adopted_for(&repo, &cc, "task/other"));
+    }
+
+    /// In a repository whose `.git` is a gitfile (`--separate-git-dir`), the main checkout is
+    /// resolved from git, not from the git directory's parent: a session under either root passes
+    /// the layout check, names the checkout as its repository, and is listed; and the exclusion is
+    /// written where git reads it.
+    #[test]
+    fn sessions_work_in_a_repository_with_a_separate_git_dir() {
+        use crate::gitrepo::{git_dirs, main_root, switch_in_place};
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        let git_dir = t.path().join("elsewhere.git");
+        git(
+            t.path(),
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                &git_dir.to_string_lossy(),
+                &repo.to_string_lossy(),
+            ],
+        );
+        fs::write(repo.join("base.txt"), "base").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let wt = repo.join(".jkb/work/sess");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "task/sess",
+                &wt.to_string_lossy(),
+                "main",
+            ],
+        );
+        let cc = repo.join(".claude/worktrees/agent-1");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &cc.to_string_lossy(),
+                "main",
+            ],
+        );
+
+        for dir in [&repo, &wt, &wt.join("sub"), &cc] {
+            fs::create_dir_all(dir).unwrap();
+            assert!(git_dirs(dir).unwrap().is_some(), "{} passes", dir.display());
+            let main = main_root(dir).unwrap().expect("a repository");
+            assert!(same_path(&main, &repo), "{} -> {}", dir.display(), main.display());
+        }
+        switch_in_place(&repo, &cc, "task/adopted", "main").unwrap();
+        assert_eq!(names(&repo), ["adopted", "sess"]);
+
+        super::ensure_excluded(&repo).unwrap();
+        let exclude = fs::read_to_string(git_dir.join("info/exclude")).unwrap();
+        assert!(exclude.lines().any(|l| l == "/.jkb/"), "{exclude}");
+        assert!(
+            crate::gitrepo::is_dirty(&repo, &repo).unwrap().is_no(),
+            "{}",
+            git(&repo, &["status", "--porcelain"])
+        );
     }
 
     /// A session root that cannot be read is reported, and does not hide what the other holds.
