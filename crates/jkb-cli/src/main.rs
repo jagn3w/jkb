@@ -3826,7 +3826,7 @@ fn settle_landing(
 fn kept_status_note(uid: &str, onto: &str, status: &str, why: &str, disposal: &Disposal) -> String {
     let session = match disposal {
         Disposal::AlreadyGone { .. } => "its session was already gone",
-        Disposal::Archived(_) => "its session has been archived",
+        Disposal::Archived { .. } => "its session has been archived",
         Disposal::Deferred(_) => {
             "its session could not be archived from in here and is still where it was"
         }
@@ -3858,9 +3858,12 @@ fn report_landing(
                 "branch_deleted": branch_fate == BranchFate::Deleted,
                 "branch_owed_to_reaper": branch_fate == BranchFate::OwedToTheReaper,
                 "session_archived": match &disposal {
-                    Disposal::Archived(dest) => Some(dest.display().to_string()),
+                    Disposal::Archived { dest, .. } => Some(dest.display().to_string()),
                     _ => None,
                 },
+                // Git still registers the disposed checkout, so it still holds the branch: the
+                // host-side remedy, the same sentence the human report prints on stderr.
+                "registration_kept": disposal.registration_kept(),
                 "session_deferred": match &disposal {
                     Disposal::Deferred(d) => Some(d.why.clone()),
                     _ => None,
@@ -3880,18 +3883,18 @@ fn report_landing(
             landed.branch, landed.onto, landed.ahead, landed.uid
         );
         match &disposal {
-            Disposal::AlreadyGone {
-                unregistered: false,
-            } => {
+            Disposal::AlreadyGone { unregistered: None } => {
                 println!("  session was already gone; dropped its registration");
             }
-            Disposal::AlreadyGone { unregistered: true } => {
+            Disposal::AlreadyGone {
+                unregistered: Some(_),
+            } => {
                 println!(
                     "  session was already gone; git still registers it — the note above says \
                      what to run on the host"
                 );
             }
-            Disposal::Archived(dest) => {
+            Disposal::Archived { dest, .. } => {
                 println!(
                     "  archived session {} to {} (deleted after {} days)",
                     sess.name,
@@ -4696,9 +4699,7 @@ fn dispose_session(
                 eprintln!("note: {note}");
             }
         }
-        disposal = Disposal::AlreadyGone {
-            unregistered: unregistered.is_some(),
-        };
+        disposal = Disposal::AlreadyGone { unregistered };
     } else if landed.keep_worktree {
         // `graft` rebased a detached HEAD, so the branch ref still points at its pre-rebase
         // commits. Left there, the kept session reads as N commits ahead of a target that
@@ -4747,7 +4748,7 @@ fn dispose_session(
                 for note in branch_note.iter().chain(&unregistered) {
                     eprintln!("note: {note}");
                 }
-                disposal = Disposal::Archived(dest);
+                disposal = Disposal::Archived { dest, unregistered };
             }
             archive::Disposed::Deferred(d) => disposal = Disposal::Deferred(d),
         }
@@ -4771,11 +4772,15 @@ fn human_bytes(n: u64) -> String {
 /// What actually became of the session worktree. Three of these used to be one `bool`, which is
 /// how "removed session and its branch" got printed by the arm that had only run `worktree prune`.
 enum Disposal {
-    /// Somebody else removed it while the gate ran. `unregistered` when git's registration of it
-    /// could not be dropped from here, and the host-side command was printed.
-    AlreadyGone { unregistered: bool },
+    /// Somebody else removed it. `unregistered`, when git's registration of it could not be
+    /// dropped from here: the sentence with the host-side command (`archive::unregister`).
+    AlreadyGone { unregistered: Option<String> },
     /// Moved into the repo's archive; the branch is deleted and the retention sweep owns it now.
-    Archived(PathBuf),
+    /// `unregistered` as for `AlreadyGone`: the archived checkout's registration was left behind.
+    Archived {
+        dest: PathBuf,
+        unregistered: Option<String>,
+    },
     /// Nothing moved — this process may not unlink the tree — and a record was left for the
     /// reaper. Carries the refusal AND the verdict on the record, because a report that says
     /// "`jkb task reap` will finish it" has to have asked the thing that decides that.
@@ -4787,7 +4792,18 @@ enum Disposal {
 impl Disposal {
     /// Whether the session directory is no longer where it was.
     fn session_gone(&self) -> bool {
-        matches!(self, Self::AlreadyGone { .. } | Self::Archived(_))
+        matches!(self, Self::AlreadyGone { .. } | Self::Archived { .. })
+    }
+
+    /// The host-side remedy for a registration of the disposed checkout git still holds, or `None`
+    /// when nothing is owed — one value for the stderr note and the `--json` field.
+    fn registration_kept(&self) -> Option<&str> {
+        match self {
+            Self::AlreadyGone { unregistered } | Self::Archived { unregistered, .. } => {
+                unregistered.as_deref()
+            }
+            Self::Deferred(_) | Self::Kept => None,
+        }
     }
 }
 
@@ -5558,7 +5574,10 @@ mod tests {
             "main",
             "cancelled",
             "Cancelled.",
-            &Disposal::Archived(std::path::PathBuf::from("/a")),
+            &Disposal::Archived {
+                dest: std::path::PathBuf::from("/a"),
+                unregistered: None,
+            },
         );
         assert!(archived.contains("has been archived"), "{archived}");
         let gone = kept_status_note(
@@ -5566,9 +5585,7 @@ mod tests {
             "main",
             "cancelled",
             "x",
-            &Disposal::AlreadyGone {
-                unregistered: false,
-            },
+            &Disposal::AlreadyGone { unregistered: None },
         );
         assert!(gone.contains("already gone"), "{gone}");
         let kept = kept_status_note("task:t", "main", "cancelled", "x", &Disposal::Kept);

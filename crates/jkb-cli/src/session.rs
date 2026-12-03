@@ -1755,6 +1755,56 @@ mod tests {
         assert!(!super::adopted_for(&repo, &cc, "task/other"));
     }
 
+    /// A separate git directory that is ITSELF named `.git` (`--separate-git-dir
+    /// /srv/store/proj/.git`): its parent is not the checkout, so a session's main checkout is the
+    /// one its own path names and git confirms, not the git directory's parent.
+    #[test]
+    fn a_separate_git_dir_named_dot_git_does_not_make_its_parent_the_main_checkout() {
+        use crate::gitrepo::main_root;
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("code/proj");
+        let git_dir = t.path().join("store/proj/.git");
+        fs::create_dir_all(git_dir.parent().unwrap()).unwrap();
+        git(
+            t.path(),
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                &git_dir.to_string_lossy(),
+                &repo.to_string_lossy(),
+            ],
+        );
+        fs::write(repo.join("base.txt"), "base").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let wt = repo.join(".jkb/work/sess");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "task/sess",
+                &wt.to_string_lossy(),
+                "main",
+            ],
+        );
+        for dir in [&repo, &wt] {
+            let main = main_root(dir).unwrap().expect("a repository");
+            assert!(
+                same_path(&main, &repo),
+                "{} resolves to {}, not {}",
+                dir.display(),
+                main.display(),
+                repo.display()
+            );
+        }
+    }
+
     /// In a repository whose `.git` is a gitfile (`--separate-git-dir`), the main checkout is
     /// resolved from git, not from the git directory's parent: a session under either root passes
     /// the layout check, names the checkout as its repository, and is listed; and the exclusion is

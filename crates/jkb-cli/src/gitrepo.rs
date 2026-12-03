@@ -1387,28 +1387,31 @@ pub fn main_root(dir: &Path) -> Result<Option<PathBuf>> {
 /// there the parent is wherever that lives: every session there was refused as redirected, and its
 /// `.jkb` was looked for beside the git directory.
 ///
-/// In order: `here` itself when it IS the main checkout (its git directory is the common one);
-/// the common directory's parent when that directory is a `.git`; a session worktree's own
-/// repository, read from its path ([`session_of`]) and accepted only when git says that checkout's
-/// git directory is this common one; else the parent as before. A linked worktree outside the
-/// session roots cannot be placed in such a repository at all: git records no path for the main
-/// checkout there (measured on git 2.51.1, `git worktree list` names the git directory itself).
+/// In order: `here` itself when it IS the main checkout (its git directory is the common one); a
+/// session worktree's own repository, read from its path ([`session_of`]) and accepted only when
+/// git says that checkout's git directory is this common one; else the common directory's parent.
+/// The session rule comes FIRST because a separate git directory may itself be named `.git`
+/// (`--separate-git-dir /srv/store/proj/.git`), and then its parent is not the checkout: asked
+/// first, the "parent of a `.git`" shortcut resolved such a repository's sessions to
+/// `/srv/store/proj`, and looked for `.jkb`, the sessions and the exclude there. For an ordinary
+/// repository the session rule costs no git process (its `.git` is a directory). A linked worktree
+/// outside the session roots cannot be placed in a separate-git-dir repository at all: git records
+/// no path for the main checkout there (measured on git 2.51.1, `git worktree list` names the git
+/// directory itself).
 fn main_checkout(here: &Path, git_dir: &Path, common: &Path) -> PathBuf {
     if git_dir == common {
         return here.to_path_buf();
     }
-    let parent = common.parent().map(Path::to_path_buf);
-    if common.file_name().is_some_and(|n| n == ".git") {
-        if let Some(p) = parent {
-            return p;
-        }
-    }
     if let Some((main, _)) = session_of(&fs::canonicalize(here).unwrap_or_else(|_| here.into())) {
-        if main_git_dir(&main).as_deref() == Some(common) {
+        let ours = main_git_dir(&main)
+            .is_some_and(|g| g == common || fs::canonicalize(common).is_ok_and(|c| c == g));
+        if ours {
             return main;
         }
     }
-    parent.unwrap_or_else(|| here.to_path_buf())
+    common
+        .parent()
+        .map_or_else(|| here.to_path_buf(), Path::to_path_buf)
 }
 
 /// The repo's short name — the basename of its root. This is the `repo=` tag value and

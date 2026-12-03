@@ -8007,13 +8007,30 @@ fn a_vanished_adopted_session_is_unregistered_by_abandon_and_land_on_the_host() 
                 .unwrap()
         } else {
             f.jkb()
-                .args(["task", "land", &uid, "--gate", "true", "--no-review"])
+                .args([
+                    "--json",
+                    "task",
+                    "land",
+                    &uid,
+                    "--gate",
+                    "true",
+                    "--no-review",
+                ])
                 .output()
                 .unwrap()
         };
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{verb}: {out:?}");
         assert!(!stderr.contains("checked out"), "{verb}: {stderr}");
+        if verb == "land" {
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(
+                report["registration_kept"],
+                serde_json::Value::Null,
+                "nothing is owed: {report}"
+            );
+            assert!(report.get("registration_kept").is_some(), "{report}");
+        }
         assert!(
             !f.repo.join(".git/worktrees/agent-impl").exists(),
             "{verb}: the registration is dropped"
@@ -8176,7 +8193,15 @@ fn a_gone_session_whose_registration_cannot_be_dropped_names_the_host_command() 
             // Removed while the gate runs: the landing's already-gone arm.
             let gate = format!("rm -rf {}", wt.display());
             f.jkb()
-                .args(["task", "land", &uid, "--gate", &gate, "--no-review"])
+                .args([
+                    "--json",
+                    "task",
+                    "land",
+                    &uid,
+                    "--gate",
+                    &gate,
+                    "--no-review",
+                ])
                 .output()
                 .unwrap()
         } else {
@@ -8213,6 +8238,12 @@ fn a_gone_session_whose_registration_cannot_be_dropped_names_the_host_command() 
             if verb == "land" { "done" } else { "open" },
             "{verb}"
         );
+        if verb == "land" {
+            // The --json report carries the same remedy, not only stderr.
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let kept = report["registration_kept"].as_str().unwrap_or_default();
+            assert!(kept.contains(&remove), "{report}");
+        }
     }
 }
 
