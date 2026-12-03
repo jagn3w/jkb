@@ -663,6 +663,26 @@ pub fn vanished_holder(repo_root: &Path, branch: &str) -> Result<Option<PathBuf>
         .map(|wt| wt.path))
 }
 
+/// [`vanished_holder`] as the [`Session`] it was: what `abandon` and `land` dispose of when
+/// [`discover`] finds no session on `branch`. Its checkout is proven gone, so the disposal each
+/// runs is its already-gone arm, which drops the registration through `archive::unregister` — or,
+/// where that cannot be done from here, names the host-side command. Without it the registration
+/// went unmentioned and kept holding the branch: `abandon --delete-branch` then reported the
+/// branch "checked out", and on the host, where it could have been dropped, it never was.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed.
+pub fn vanished_session(repo_root: &Path, branch: &str) -> Result<Option<Session>> {
+    Ok(vanished_holder(repo_root, branch)?.map(|worktree| Session {
+        name: worktree
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        worktree,
+        branch: branch.to_owned(),
+    }))
+}
+
 /// A directory under a session root ([`session_roots`]) that git does not list as a worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Untracked {

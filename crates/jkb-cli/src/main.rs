@@ -3127,6 +3127,13 @@ fn land_preflight(
         branch,
     } = repo::work_for(ctx, tags)?;
     let branch = branch.context("this task records no branch")?;
+    // An adopted Claude Code checkout proven gone is no session to `discover`, but its registration
+    // still holds the branch. Found here, it lands as any session whose checkout went away does:
+    // the disposal's already-gone arm drops that registration, or names the host command.
+    let sess = match sess {
+        Some(s) => Some(s),
+        None => session::vanished_session(&ctx.root, &branch)?,
+    };
     // Where this task's work lands, from its own history — the last time anybody said so.
     let onto = facts
         .land_target
@@ -4667,13 +4674,27 @@ fn dispose_session(
     // Deleting it is a separate, later decision, taken by `jkb task reap` once it has aged out.
     let mut disposal = Disposal::Kept;
     if disposed_already {
-        // Somebody removed it while the gate ran. Nothing to dispose of; its registration is dropped,
-        // by path, so git stops listing a worktree whose directory is gone — or, where that cannot be
-        // done from here, the host-side command is said, with the branch deletion it still holds.
+        // Somebody removed it — while the gate ran, or before the landing began (an adopted Claude
+        // Code checkout archived from another session: `session::vanished_session`). Nothing to
+        // dispose of; its registration is dropped, by path, so git stops listing a worktree whose
+        // directory is gone — or, where that cannot be done from here, the host-side command is
+        // said, with the branch deletion it still holds.
         let unregistered =
             archive::unregister(&ctx.root, &sess.worktree, landed.branch, true, "is gone");
         if let Some(note) = &unregistered {
             eprintln!("note: {note}");
+        } else if !landed.keep_worktree {
+            // Its registration no longer holds the branch, and the branch is a duplicate of what
+            // landed: deleted as `dispose` deletes it, only while still at the head that landed.
+            let deleted = archive::delete_branch_planned(
+                &ctx.root,
+                landed.branch,
+                landed.head,
+                archive::branch_tip(&ctx.root, landed.branch),
+            );
+            if let Some(note) = deleted.note(&ctx.root, landed.branch) {
+                eprintln!("note: {note}");
+            }
         }
         disposal = Disposal::AlreadyGone {
             unregistered: unregistered.is_some(),

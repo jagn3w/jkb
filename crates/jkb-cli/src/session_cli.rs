@@ -1571,6 +1571,13 @@ pub(crate) fn abandon(
         }
     };
     let branch = branch.with_context(|| format!("{uid} has no session"))?;
+    // An adopted Claude Code checkout proven gone is no session to `discover`, but its registration
+    // still holds the branch: found here, it goes through the already-gone disposal below, which
+    // drops it or names the host command.
+    let sess = match sess {
+        Some(s) => Some(s),
+        None => session::vanished_session(&ctx.root, &branch)?,
+    };
 
     // Abandoning is for **this** session's work. Since the swarm now records `branch=` and its
     // branch's land target so its tasks appear in the same views (D38), a task another IMPLEMENTER is
