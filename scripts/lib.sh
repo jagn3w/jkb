@@ -2102,6 +2102,58 @@ EOF
     echo "   $n shell file(s) parse"
 }
 
+# run_shell_tests <file>… — run each scripts/tests/*.test.sh file at once, then show every file's
+# output whole, in the order given, and fail naming each file that failed. check.sh and ci.yml both
+# call this, so the two cannot drift into different runners.
+#
+# In parallel because the files are independent — each makes its own `mktemp -d` work directory and
+# points HOME into it (harness.sh's new_workdir/isolate_git), and none listens on a port — and the
+# serial loop was most of the gate's non-cargo time: measured 2026-12-03 in the arm64 dev container,
+# 88 s one after another, 23 s fourteen at a time, every file passing both ways.
+#
+# Each file writes to its own log, printed only once all have exited, so two files' lines never
+# interleave. Every file runs even when an earlier one fails (the serial loop under `set -e` stopped
+# at the first, hiding the rest). A file is given no stdin.
+#
+# Started by `xargs -P`, NOT by `bash "$t" &`. A shell without job control starts an `&` command
+# with SIGINT and SIGQUIT ignored, the child inherits that, and a signal ignored on entry cannot be
+# trapped or reset — so app-install.test.sh's Ctrl-C case, which interrupts a build it started and
+# expects it to stop, saw the build run to completion and failed (measured: every parallel run with
+# `&`, never serially or under xargs). xargs runs in the foreground, so its children keep the
+# default dispositions, and Ctrl-C still reaches every file, all being in the gate's process group.
+#
+# A file's exit status is written by the wrapper beside its log; a missing status (the wrapper never
+# ran) counts as a failure. Called with no files, it fails: a runner that ran nothing must not read
+# as one that passed.
+run_shell_tests() {
+    local logs t i rc failed=""
+    if [ "$#" -eq 0 ]; then
+        echo "   (no shell tests given — this gate is broken, not idle)" >&2
+        return 1
+    fi
+    logs="$(mktemp -d)" || { echo "   run_shell_tests: mktemp -d failed" >&2; return 1; }
+    i=0
+    for t in "$@"; do
+        printf '%s\0%s\0' "$i" "$t"
+        i=$((i + 1))
+    done | xargs -0 -n 2 -P "$#" bash -c \
+        'bash "$2" </dev/null >"$0/$1.out" 2>&1; echo "$?" >"$0/$1.rc"' "$logs" || true
+    i=0
+    for t in "$@"; do
+        rc="$(cat "$logs/$i.rc" 2>/dev/null)" || rc="never ran"
+        echo "--- $t"
+        cat "$logs/$i.out" 2>/dev/null || true
+        [ "$rc" = 0 ] || failed="$failed $t (exit $rc)"
+        i=$((i + 1))
+    done
+    rm -rf "$logs"
+    if [ -n "$failed" ]; then
+        echo "   shell test file(s) failed:$failed" >&2
+        return 1
+    fi
+    echo "   $# shell test file(s) passed"
+}
+
 # --- Code Factory: the installed copy (docs/code-factory.md, D53.3) -------------------------------
 # The desktop app runs unsandboxed on the host and opens host terminals, so it is never run from a
 # checkout an agent can write. It is built from a CLEAN CLONE of origin/main under the account's
