@@ -557,6 +557,30 @@ fn inbox_targets_are_this_boots_live_processes_newest_first() {
     assert_eq!(got, vec!["/s/new", "/s/bare", "/s/old"]);
 }
 
+/// Starts in the same millisecond come back last-recorded first, whatever their pids — and a revived
+/// row counts as recorded at its revival, not at its first insert.
+#[test]
+fn inbox_targets_order_a_same_tick_tie_by_the_last_recorded_start() {
+    let db = Db::open_in_memory().unwrap();
+    start_with(&db, &p("s1", "9", "h#b/ns1"), Some(("/s/a", "t")), T0);
+    start_with(&db, &p("s1", "10", "h#b/ns1"), Some(("/s/b", "t")), T0);
+    start_with(&db, &p("s1", "11", "h#b/ns1"), Some(("/s/c", "t")), T0);
+    let got = |db: &Db| -> Vec<String> {
+        targets(db, "s1", "h#b")
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect()
+    };
+    assert_eq!(got(&db), vec!["/s/c", "/s/b", "/s/a"]);
+    end(&db, &p("s1", "9", "h#b/ns1"), "exit", T0);
+    start_with(&db, &p("s1", "9", "h#b/ns1"), Some(("/s/a", "t")), T0);
+    assert_eq!(
+        got(&db),
+        vec!["/s/a", "/s/c", "/s/b"],
+        "a revival is newest"
+    );
+}
+
 #[test]
 fn a_malformed_inbox_is_refused_without_naming_its_value() {
     for (sock, tok) in [

@@ -4268,6 +4268,12 @@ mod tests {
             "spawns each candidate `bash` only to test `BASH_VERSINFO`; it calls `env_clear` and \
              runs no command, so it is never asked about a repository",
         ),
+        (
+            "src/exec_cli/forward/tests.rs",
+            "the_lock_is_released_while_another_thread_spawns",
+            "spawns `true` in a loop only so that some child is always between its fork and its \
+             exec; it is never asked about a repository",
+        ),
     ];
 
     /// The function a declaration line declares, or `UNPARSED` when the line declares one
