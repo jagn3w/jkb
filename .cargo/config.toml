@@ -20,3 +20,16 @@
 # LIBSQLITE3_FLAGS already set in the environment wins over this one (cargo's `[env]` never
 # overrides the environment), so it must then carry this flag itself.
 LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"
+
+# Link aarch64 Linux builds with lld rather than GNU ld: measured 2026-12-03 in the arm64 dev
+# container, an incremental relink of jkb-cli took 3.9 s with lld and 15.8 s with GNU ld. The
+# wrapper only adds `-fuse-ld=lld` to cc, and fails with a message naming lld when the machine has
+# none (gcc's own error does not). Cargo resolves the path against this file's repository root.
+#
+# Linux on aarch64 ONLY. Never macOS (aarch64-apple-darwin is another triple): the Code Factory app
+# and setup.sh build on the Mac host, whose linker this must not touch. Not x86_64 Linux either:
+# rustc has linked x86_64-unknown-linux-gnu with its own bundled rust-lld by default since 1.90,
+# so there is nothing to gain, and `-fuse-ld=lld` there would swap the bundled lld for a system
+# one that CI's Ubuntu runner (x86_64) and other machines would then have to install.
+[target.aarch64-unknown-linux-gnu]
+linker = "scripts/link-lld.sh"
