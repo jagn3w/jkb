@@ -2076,43 +2076,6 @@ pub fn is_dirty(dir: &Path, anchor: &Path) -> Result<Fact> {
     }
 }
 
-/// The paths `git status` reports as uncommitted in the worktree at `dir` — modified, staged,
-/// deleted, and every untracked file one by one (`-uall`, so a new file in a directory that already
-/// held one is its own path, not the same collapsed `dir/`). Renames are reported as their two
-/// paths. `None` when git cannot speak for this tree, for [`is_dirty`]'s reasons; an absent
-/// directory has none.
-///
-/// # Errors
-/// Returns an error if `git` cannot be executed at all.
-pub fn dirty_paths(
-    dir: &Path,
-    anchor: &Path,
-) -> Result<Option<std::collections::BTreeSet<String>>> {
-    match worktree_identity(dir, anchor)? {
-        WorktreeIdentity::Absent => Ok(Some(std::collections::BTreeSet::new())),
-        WorktreeIdentity::Foreign | WorktreeIdentity::Unestablished => Ok(None),
-        WorktreeIdentity::Own => {
-            // Not through `git`, which trims: the first entry's status column can be a space.
-            let args = ["status", "--porcelain", "-z", "-uall", "--no-renames"];
-            checked(dir, &args)?;
-            let out = git_cmd(dir, &args)
-                .output()
-                .with_context(|| format!("running `git {}`", args.join(" ")))?;
-            if !out.status.success() {
-                return Ok(None);
-            }
-            Ok(Some(
-                String::from_utf8_lossy(&out.stdout)
-                    .split('\0')
-                    .filter_map(|entry| entry.get(3..))
-                    .filter(|path| !path.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
-            ))
-        }
-    }
-}
-
 /// Whether a per-worktree git question asked in `dir` is answered by `dir` itself.
 ///
 /// **Git's discovery walks up**, and that quietly invalidates every question this module asks of
@@ -2739,50 +2702,6 @@ pub fn advance_ref(root: &Path, onto: &str, pre: &str, grafted: &str) -> Result<
         });
     }
     Ok(Advance::Advanced)
-}
-
-/// Put the session worktree at `dir`, which a landing detached to graft in, back on `branch` after
-/// the landing did not go green. Nothing to do when it is still on `branch` (the landing stopped
-/// before detaching it). A rebase the graft left is aborted; then a plain `git switch`, which
-/// refuses rather than discards anything the gate left in the tree — so on a refusal the tree is
-/// left as it is and the error names the commands that clear what a gate leaves and switch back.
-///
-/// # Errors
-/// Returns an error, carrying those commands, if `git` cannot be executed or refuses the switch.
-pub fn return_to_branch(dir: &Path, branch: &str) -> Result<()> {
-    valid_ref(branch)?;
-    if current_branch(dir)?.as_deref() == Some(branch) {
-        return Ok(());
-    }
-    let _ = git_run(dir, &["rebase", "--abort"])?;
-    git_must(dir, &["switch", branch])
-        .map(drop)
-        .with_context(|| {
-            let d = dir.display();
-            format!(
-            "{d} could not be put back on {branch}. `git -C {d} status` shows what the landing \
-             left; it is the gate's, in a tree that was clean before it — `git -C {d} reset \
-             --hard && git -C {d} clean -fd && git -C {d} switch {branch}` puts it back"
-        )
-        })
-}
-
-/// Point `branch` at `to` — only while it is still at `from` — and check it out in `dir`, which a
-/// landing detached at `to` to graft in: the session worktree back on its branch, at what landed,
-/// as a landing grafted elsewhere leaves it (`reset --hard` on the branch).
-///
-/// # Errors
-/// Returns an error if `git` cannot be executed, `branch` moved from `from`, or the switch fails.
-pub fn reattach(dir: &Path, branch: &str, from: &str, to: &str) -> Result<()> {
-    valid_ref(branch)?;
-    valid_ref(from)?;
-    valid_ref(to)?;
-    git_must(
-        dir,
-        &["update-ref", &format!("refs/heads/{branch}"), to, from],
-    )?;
-    git_must(dir, &["switch", branch])?;
-    Ok(())
 }
 
 /// The first eight characters of a commit id, for a message.
@@ -5540,37 +5459,6 @@ mod tests {
             !answer.is_no(),
             "and every guard asks `is_no()`, which must therefore be false here — this is the \
              assertion that fails if `is_dirty` ever collapses back to a bool"
-        );
-    }
-
-    /// `dirty_paths` names each uncommitted path whole — the first entry's status column is a
-    /// space, which a trimmed read would eat and so shift the path by one — and every untracked
-    /// file on its own, not a collapsed directory a later file would hide in.
-    #[test]
-    fn dirty_paths_names_each_path_whole() {
-        let t = tempfile::tempdir().expect("tempdir");
-        let root = t.path();
-        fixture(root);
-        let clean = super::dirty_paths(root, root).expect("git runs");
-        assert_eq!(clean, Some(std::collections::BTreeSet::new()));
-
-        std::fs::write(root.join("base.txt"), "edited").expect("edit");
-        std::fs::create_dir_all(root.join("out")).expect("mkdir");
-        std::fs::write(root.join("out/a.txt"), "a").expect("write");
-        let paths = super::dirty_paths(root, root)
-            .expect("git runs")
-            .expect("own tree");
-        let want: std::collections::BTreeSet<String> = ["base.txt", "out/a.txt"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(paths, want);
-
-        let none = tempfile::tempdir().expect("tempdir");
-        assert_eq!(
-            super::dirty_paths(none.path(), none.path()).expect("git runs"),
-            None,
-            "a directory git cannot speak for has no answer, not an empty one"
         );
     }
 

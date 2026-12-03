@@ -7980,12 +7980,14 @@ fn an_adopted_worktree_archived_from_another_session_is_no_session_and_names_the
     assert_eq!(claim_of(&f.db, &uid), None, "the run's claim is released");
 }
 
-/// A worker lands its OWN adopted session from inside it, where `.jkb/graft` cannot be made (the
-/// registry read-only, as in the sandbox): it grafts in that worktree, and a red gate puts it back
-/// on its task branch at the commit it was on; a green one lands it.
+/// A worker landing its OWN adopted session from inside it, inside the sandbox (`.git/worktrees`
+/// read-only), is refused before anything moves — before the review gate, so the refusal is this
+/// one and not the review's — and told who lands it instead. A session is never the graft tree of
+/// its own landing, and `.jkb/graft` cannot be made there. On the host (the registry writable) the
+/// same landing, from the same worktree, goes ahead in `.jkb/graft` as ever.
 #[cfg(unix)]
 #[test]
-fn a_worker_lands_its_own_adopted_session_from_inside_it() {
+fn a_worker_landing_its_own_session_in_the_sandbox_is_refused_before_anything_moves() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     let uid = f.add_task("landed from its own worktree");
@@ -7996,118 +7998,58 @@ fn a_worker_lands_its_own_adopted_session_from_inside_it() {
         .assert()
         .success();
     commit_in(&cc, "own.txt", "x\n", "add own");
-    // The target moves on after the session was cut, so the graft makes new commits.
-    git(&f.repo, &["checkout", "-q", "batch-own"]);
-    commit_in(&f.repo, "other.txt", "y\n", "meanwhile");
-    git(&f.repo, &["checkout", "-q", "main"]);
     let branch = git(&cc, &["symbolic-ref", "--short", "HEAD"]);
     let head = git(&cc, &["rev-parse", "HEAD"]);
     let target = git(&f.repo, &["rev-parse", "batch-own"]);
+    let status = f.status_of(&uid);
+    let ran = f.repo.parent().unwrap().join("gate-ran");
+    let gate = format!("touch {}", ran.display());
     let registry = f.repo.join(".git/worktrees");
     let mode = |m: u32| std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(m));
-    let land = |gate: &str| {
-        mode(0o555).unwrap();
-        let out = jkb_in(&f, &cc)
-            .args(["task", "land", &uid, "--gate", gate, "--no-review"])
-            .output()
-            .unwrap();
-        mode(0o755).unwrap();
-        out
-    };
 
-    let red = land("false");
-    let stderr = String::from_utf8_lossy(&red.stderr);
-    assert!(!red.status.success(), "{stderr}");
-    assert!(stderr.contains("gate failed"), "{stderr}");
+    mode(0o555).unwrap();
+    let out = jkb_in(&f, &cc)
+        .args(["task", "land", &uid, "--gate", &gate])
+        .output()
+        .unwrap();
+    mode(0o755).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr.contains("nothing was changed"), "{stderr}");
+    assert!(stderr.contains("is the session being landed"), "{stderr}");
+    assert!(stderr.contains("merge queue"), "{stderr}");
     assert!(
-        String::from_utf8_lossy(&red.stdout).contains(&format!("switch {branch}")),
-        "the way back is said before the graft: {red:?}"
+        stderr.contains(&format!("`jkb task land {uid}` from the host")),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("review"),
+        "refused before the review gate: {stderr}"
     );
     assert_eq!(git(&cc, &["symbolic-ref", "--short", "HEAD"]), branch);
     assert_eq!(git(&cc, &["rev-parse", "HEAD"]), head);
-    assert_eq!(git(&cc, &["status", "--porcelain"]), "", "left clean");
-    assert_eq!(git(&f.repo, &["rev-parse", "batch-own"]), target);
-    assert_ne!(f.status_of(&uid), "done");
-
-    let green = land("true");
-    assert!(green.status.success(), "{green:?}");
-    assert_eq!(f.status_of(&uid), "done");
-    let landed = git(&f.repo, &["rev-parse", "batch-own"]);
-    assert_ne!(landed, head, "the premise: the graft made new commits");
-    assert!(git(&f.repo, &["ls-tree", "-r", "--name-only", "batch-own"]).contains("own.txt"));
-    // Put back on its branch at what landed before it was archived. Its registration could not be
-    // dropped (the registry is read-only here), so the branch is kept — at the landed commit, not
-    // at the pre-graft one, which would read as work that never landed.
     assert_eq!(
-        git(&f.repo, &["rev-parse", &format!("refs/heads/{branch}")]),
-        landed
+        git(&f.repo, &["rev-parse", "batch-own"]),
+        target,
+        "onto unmoved"
     );
-}
+    assert_eq!(f.status_of(&uid), status, "the task is where it was");
+    assert_ne!(status, "done");
+    assert!(!ran.exists(), "no gate ran");
+    assert!(
+        !f.repo.join(".jkb/graft").exists(),
+        "no graft tree was made"
+    );
 
-/// Grafted in the session's own worktree, the gate runs IN the session, so whatever it writes is
-/// there afterwards. That is the gate's output, not work an agent wrote meanwhile — the agent in
-/// the session is the lander, blocked on this command — so a green landing still ends with the task
-/// done and the session disposed of, and nothing is deleted: the gate's file goes with the session.
-/// Run once archived and once deferred (`.jkb/archive` blocked, as a session archiving itself is
-/// inside the sandbox), where the record must be one the sweep will carry out rather than hold.
-#[cfg(unix)]
-#[test]
-fn a_gate_that_writes_into_the_own_grafted_session_still_ends_with_the_task_done() {
-    use std::os::unix::fs::PermissionsExt;
-    for deferred in [false, true] {
-        let f = Fixture::new();
-        let uid = f.add_task("own session, gate writes");
-        git(&f.repo, &["branch", "batch-out", "main"]);
-        let cc = claude_code_worktree(&f.repo, "agent-impl");
-        jkb_in(&f, &cc)
-            .args(["task", "work", &uid, "--onto", "batch-out"])
-            .assert()
-            .success();
-        commit_in(&cc, "own.txt", "x\n", "add own");
-        if deferred {
-            std::fs::create_dir_all(f.repo.join(".jkb")).unwrap();
-            std::fs::write(f.repo.join(".jkb/archive"), b"in the way").unwrap();
-        }
-        let registry = f.repo.join(".git/worktrees");
-        std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let out = jkb_in(&f, &cc)
-            .args(["--json", "task", "land", &uid, "--no-review"])
-            .args(["--gate", "echo built > gate-out.txt"])
-            .output()
-            .unwrap();
-        std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        assert!(out.status.success(), "deferred={deferred}: {out:?}");
-        assert_eq!(f.status_of(&uid), "done", "deferred={deferred}");
-        assert!(git(&f.repo, &["ls-tree", "-r", "--name-only", "batch-out"]).contains("own.txt"));
-        assert!(
-            !git(&f.repo, &["ls-tree", "-r", "--name-only", "batch-out"]).contains("gate-out.txt"),
-            "the gate's output does not land"
-        );
-        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        if deferred {
-            assert_eq!(
-                std::fs::read_to_string(cc.join("gate-out.txt")).unwrap(),
-                "built\n",
-                "nothing is deleted"
-            );
-            assert_eq!(
-                report["session_deferred_sweepable"],
-                serde_json::json!(true),
-                "the sweep will archive it, not hold it over the gate's file: {report}"
-            );
-        } else {
-            assert!(!cc.exists(), "the session was archived");
-            let archived: Vec<PathBuf> = std::fs::read_dir(f.repo.join(".jkb/archive"))
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .collect();
-            assert!(
-                archived.iter().any(|d| d.join("gate-out.txt").exists()),
-                "the gate's file went with the session: {archived:?}"
-            );
-        }
-    }
+    // The host: the same landing from the same worktree grafts in `.jkb/graft` and lands.
+    let out = jkb_in(&f, &cc)
+        .args(["task", "land", &uid, "--gate", &gate, "--no-review"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(ran.exists(), "the gate ran");
+    assert_eq!(f.status_of(&uid), "done");
+    assert!(git(&f.repo, &["ls-tree", "-r", "--name-only", "batch-own"]).contains("own.txt"));
 }
 
 /// A session whose checkout is already gone, and whose registration cannot be dropped from here
@@ -8203,39 +8145,6 @@ fn a_gone_and_unregistered_session_owes_no_host_command() {
         String::from_utf8_lossy(&out.stdout).contains("dropped its registration"),
         "{out:?}"
     );
-}
-
-/// The exception is for the session at the commit being landed only: a worker whose own session
-/// carries an uncommitted edit is refused, and nothing moves.
-#[cfg(unix)]
-#[test]
-fn a_worker_cannot_land_its_own_session_over_an_uncommitted_edit() {
-    use std::os::unix::fs::PermissionsExt;
-    let f = Fixture::new();
-    let uid = f.add_task("own session, dirty");
-    git(&f.repo, &["branch", "batch-dirty", "main"]);
-    let cc = claude_code_worktree(&f.repo, "agent-impl");
-    jkb_in(&f, &cc)
-        .args(["task", "work", &uid, "--onto", "batch-dirty"])
-        .assert()
-        .success();
-    commit_in(&cc, "own.txt", "x\n", "add own");
-    std::fs::write(cc.join("own.txt"), "edited\n").unwrap();
-    let branch = git(&cc, &["symbolic-ref", "--short", "HEAD"]);
-    let registry = f.repo.join(".git/worktrees");
-    std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let out = jkb_in(&f, &cc)
-        .args(["task", "land", &uid, "--gate", "true", "--no-review"])
-        .output()
-        .unwrap();
-    std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(!out.status.success(), "{out:?}");
-    assert_eq!(git(&cc, &["symbolic-ref", "--short", "HEAD"]), branch);
-    assert_eq!(
-        std::fs::read_to_string(cc.join("own.txt")).unwrap(),
-        "edited\n"
-    );
-    assert_ne!(f.status_of(&uid), "done");
 }
 
 /// Agent branches deleted before the record sweep are reported even when that sweep then fails.
