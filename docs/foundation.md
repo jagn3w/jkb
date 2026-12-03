@@ -1,4 +1,4 @@
-<!-- generated from jkb design design:foundation-18dcdeed0ab4d7709fd734, edit there (version 97.X4LfyqDozfwPAYLqkPH_p0UBhO2vnI20zgcBgvvZ1Mnb6Q0Bhu3u9vOuwQkBiefImrSgjgUBidepvMKL7AEBi-7vkr7UzwIBi4v13NKE4A0BjYWn0daWdwGQh6fnuO31DwGR4vys_rxrAZL-t5Wzl7ICAZSF453X3fYEAZXKovzQiI0NAZaB3JHjhKcNAZXZobTRvY8BAZi63c-qh70EAZmJ45HLrq0FAZXg2b340Z4KAZSTl_SJ7oQFAZ2Mx8bk4tkPAZ6VgO30xcYDAZ_PkrepqIABAZ-1w8KT-x0BosCV7pXhvg4BpfzbiJXP4AYBqY3Z4duPywYBqprvqf_k7gEBq7u0h9q0nwUBrcmgvui4_wgBreSM8OOM2gkBree0z5aL5Q4BsdCT8faJigQBtZjXif6wiwrfigS3l83i_4DFDwG46drXpriLDAG5hZyS-ojYDwG5wtCE2tavCgG72ZXjnJ-SCwG3kt3Iv43oAwG9x6qT5dr8CAG-9pjn9d3dBQG7npCdiY76CQHAwa2RrfHpBwHCkYvEusHvBAHEtOjXn4XQDgHGlI6whPnXCgHH3YKwwavqCAHIma7i1oOPBQHJ2JD6kb3dBQHKnpvM_br_DwHHlqzaquDIAQHMifX37fX2BgHNh9aKpqLsDQHJkYme__L_BAHPj-2Nzu2ZAwHP0onzzJWFCwHQ3-Lz5JSaCAHS5JfUxey_CgHQgOOmwqabCAHP8rD1vuNbAdWdgLio6tkIAdbDh5TWtcsPAdG3oL6mwcgIAdmW_t3a-ZELAdrm6Y-sraINAdvzrNjN48QKAdvs6rbhh7oPAduVj4GcpKMOAd6KqrX5jeMJAd62u72N-u4IAeDB0Pji9bcEAeHIyrDgov4LAeGGtb_I-v4OAeOTuJeas8gEAeT-nOrLy70IAeX8mPaHz6QEAebo062N5XoB5LHZ1qPBvQIB6OOByP2wgAMB6Jnf1O2t0QgB6KTkp5qUtgsB6O7o0pLooAUB4K_Th6zmqgcB6JOdntPMtwcB7pjK-piqhgcB8JSB9sq66g0B8ZCj_YuxuAQB8q_6gYm9lQQB8Prj56_kzgoB9vaf2vzcpA8B-dnGtKGi-A8B_PG7hYj2wgYB_6Px-ICjmg0B, blake3 b80a85becac53f82daf5e6868e092513c2c707f1775dbeecd65922efec78845d) -->
+<!-- generated from jkb design design:foundation-18dcdeed0ab4d7709fd734, edit there (version 97.X4LfyqDozfwPAYLqkPH_p0UBhO2vnI20zgcBgvvZ1Mnb6Q0Bhu3u9vOuwQkBiefImrSgjgUBidepvMKL7AEBi-7vkr7UzwIBi4v13NKE4A0BjYWn0daWdwGQh6fnuO31DwGR4vys_rxrAZL-t5Wzl7ICAZSF453X3fYEAZXKovzQiI0NAZaB3JHjhKcNAZXZobTRvY8BAZi63c-qh70EAZmJ45HLrq0FAZXg2b340Z4KAZSTl_SJ7oQFAZ2Mx8bk4tkPAZ6VgO30xcYDAZ_PkrepqIABAZ-1w8KT-x0BosCV7pXhvg4BpfzbiJXP4AYBqY3Z4duPywYBqprvqf_k7gEBq7u0h9q0nwUBrcmgvui4_wgBreSM8OOM2gkBree0z5aL5Q4BsdCT8faJigQBtZjXif6wiwrfigS3l83i_4DFDwG46drXpriLDAG5hZyS-ojYDwG5wtCE2tavCgG72ZXjnJ-SCwG3kt3Iv43oAwG9x6qT5dr8CAG-9pjn9d3dBQG7npCdiY76CQHAwa2RrfHpBwHCkYvEusHvBAHEtOjXn4XQDgHGlI6whPnXCgHH3YKwwavqCAHIma7i1oOPBQHJ2JD6kb3dBQHKnpvM_br_DwHHlqzaquDIAQHMifX37fX2BgHNh9aKpqLsDQHJkYme__L_BAHPj-2Nzu2ZAwHP0onzzJWFCwHQ3-Lz5JSaCAHS5JfUxey_CgHQgOOmwqabCAHP8rD1vuNbAdWdgLio6tkIAdbDh5TWtcsPAdG3oL6mwcgIAdmW_t3a-ZELAdrm6Y-sraINAdvzrNjN48QKAdvs6rbhh7oPAduVj4GcpKMOAd6KqrX5jeMJAd62u72N-u4IAeDB0Pji9bcEAeHIyrDgov4LAeGGtb_I-v4OAeOTuJeas8gEAeT-nOrLy70IAeX8mPaHz6QEAebo062N5XoB5LHZ1qPBvQIB6OOByP2wgAMB6Jnf1O2t0QgB6KTkp5qUtgsB6O7o0pLooAUB4K_Th6zmqgcB6JOdntPMtwcB7pjK-piqhgcB8JSB9sq66g0B8ZCj_YuxuAQB8q_6gYm9lQQB8Prj56_kzgoB9vaf2vzcpA8B-dnGtKGi-A8B_PG7hYj2wgYB_6Px-ICjmg0B, blake3 d30e4537bc30f653b2427bb3c9f655b2a33aa7cf6768c8fc9f72245e5e58216d) -->
 # Foundation
 
 jkb is a local-first, agent-native knowledge base. It replaced two rigid tools: the arch-helper
@@ -857,6 +857,24 @@ Raw `cargo build|test|clippy|fmt|check` is denied by a PreToolUse hook; the scri
 raw `sqlite3` against a jkb database: the CLI covers every read and write an agent needs, each
 through the audited writer.
 
+### Build settings live in `.cargo/config.toml`
+
+The wrappers, CI's raw cargo and setup.sh's `cargo install` (run from the repo root) all read it,
+so a setting there reaches every build. `[env] LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"`:
+with memory statistics on, every SQLite allocation takes one process-wide mutex, and the test
+binaries' parallel in-memory databases queued on it. Measured 2026-12-03 (arm64 dev container,
+10 cores): jkb-core's lib tests went from 146 s to 15.5 s, `cargo test --all` from 265 s to about
+65 s, and strace put 98.5% of syscall time in futex. Nothing in jkb reads the memory counters
+or sets a heap limit. `store::tests::the_bundled_sqlite_keeps_no_memory_statistics` fails on a
+build that lost the flag; an environment `LIBSQLITE3_FLAGS` overrides the config and must carry it.
+
+aarch64 Linux links through `scripts/link-lld.sh` (cc with `-fuse-ld=lld`): an incremental
+jkb-cli relink measured 3.9 s instead of 15.8 s with GNU ld. When lld is missing the wrapper
+says so by name, where gcc reports only `cannot find 'ld'`. macOS is a different target and
+never affected (the app and setup.sh build there). x86_64 Linux is left out because rustc 1.90
+and later already link it with their bundled lld, so a system-lld setting there would only add
+an install requirement.
+
 ## The CI gate
 
 ### Hosted CI mirrors the local gate
@@ -877,6 +895,15 @@ The job has since gained steps owned by other designs (the shell tests, the yjs 
 `check.sh`, it does: two hand-written copies of the shell-syntax list drifted by a `*.md` skip
 within one commit of each other, green locally and red in CI on the same tree. A skip in
 `check.sh` that says "CI runs this gate" is honest only if CI really does.
+
+The shell tests run in parallel through `lib.sh`'s `run_shell_tests`, which `check.sh` and
+CI share. Each file is self-contained (its own `mktemp` work directory and HOME). Every file
+runs, even after one fails; each file's output is printed whole and in glob order once all have
+finished, failures are named with their exit status, and no files or a missing file is itself a
+failure. Measured 88 s serial, 24 s parallel. Files are started through `xargs -P`, never `&`:
+a shell without job control starts `&` commands with SIGINT ignored, beyond the child's power
+to undo, which broke `app-install.test.sh`'s Ctrl-C case on every run. `dev-scripts.test.sh`
+case12 pins all of this.
 
 ### Making CI a required check is the owner's setting
 
