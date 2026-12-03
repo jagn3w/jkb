@@ -8002,7 +8002,7 @@ fn a_vanished_adopted_session_is_unregistered_by_abandon_and_land_on_the_host() 
         std::fs::remove_dir_all(&cc).unwrap();
         let out = if verb == "abandon" {
             f.jkb()
-                .args(["task", "abandon", &uid, "--delete-branch"])
+                .args(["--json", "task", "abandon", &uid, "--delete-branch"])
                 .output()
                 .unwrap()
         } else {
@@ -8022,14 +8022,20 @@ fn a_vanished_adopted_session_is_unregistered_by_abandon_and_land_on_the_host() 
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{verb}: {out:?}");
         assert!(!stderr.contains("checked out"), "{verb}: {stderr}");
-        if verb == "land" {
-            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(
-                report["registration_kept"],
-                serde_json::Value::Null,
-                "nothing is owed: {report}"
-            );
-            assert!(report.get("registration_kept").is_some(), "{report}");
+        // Both reports carry the field, null because nothing is owed.
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            report["registration_kept"],
+            serde_json::Value::Null,
+            "{verb}: nothing is owed: {report}"
+        );
+        assert!(
+            report.get("registration_kept").is_some(),
+            "{verb}: {report}"
+        );
+        if verb == "abandon" {
+            // Nothing was removed by this run: the checkout was already gone.
+            assert_eq!(report["worktree_removed"], false, "{report}");
         }
         assert!(
             !f.repo.join(".git/worktrees/agent-impl").exists(),
@@ -8076,7 +8082,7 @@ fn a_vanished_adopted_session_abandoned_in_the_sandbox_names_the_host_command() 
     mode(&registry, 0o555).unwrap();
     let out = f
         .jkb()
-        .args(["task", "abandon", &uid, "--delete-branch"])
+        .args(["--json", "task", "abandon", &uid, "--delete-branch"])
         .output()
         .unwrap();
     mode(&registry, 0o755).unwrap();
@@ -8090,10 +8096,123 @@ fn a_vanished_adopted_session_abandoned_in_the_sandbox_names_the_host_command() 
         cc.display()
     );
     assert!(stderr.contains(&remove), "{stderr}");
+    // The --json report carries the same remedy, and claims no removal: the checkout was already
+    // gone, and git still registers it.
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let kept = report["registration_kept"].as_str().unwrap_or_default();
+    assert!(kept.contains(&remove), "{report}");
+    assert_eq!(report["worktree_removed"], false, "{report}");
     assert!(stderr.contains(&format!("branch -D {branch}")), "{stderr}");
     assert!(!stderr.contains("checked out"), "{stderr}");
     assert!(entry.join("gitdir").exists(), "the entry is left whole");
     assert_eq!(f.status_of(&uid), "open");
+}
+
+/// The In Flight row and `jkb task land` agree about a vanished adopted session: the row names the
+/// registration's checkout rather than calling the task "being built elsewhere… not through
+/// `jkb task land`", and the command then lands it. Both resolve the session by one rule.
+#[test]
+fn the_row_and_land_agree_about_a_vanished_adopted_session() {
+    let f = Fixture::new();
+    let uid = f.add_task("vanished, listed then landed");
+    git(&f.repo, &["branch", "batch-gone", "main"]);
+    let cc = claude_code_worktree(&f.repo, "agent-impl");
+    jkb_in(&f, &cc)
+        .args(["task", "work", &uid, "--onto", "batch-gone"])
+        .assert()
+        .success();
+    commit_in(&cc, "impl.txt", "x\n", "add impl");
+    std::fs::remove_dir_all(&cc).unwrap();
+
+    let rows = f.staging(&[]);
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|b| b["tasks"].as_array().cloned().unwrap_or_default())
+        .find(|t| t["uid"] == serde_json::json!(uid))
+        .unwrap_or_default();
+    let blocked = row["land_blocked"].as_str().unwrap_or_default();
+    assert!(
+        !blocked.contains("no session checkout"),
+        "the row refused a task `land` lands: {rows}"
+    );
+    assert_eq!(
+        row["worktree"],
+        serde_json::json!(cc.display().to_string()),
+        "{rows}"
+    );
+    assert_eq!(row["commits"], 1, "{rows}");
+
+    f.jkb()
+        .args(["task", "land", &uid, "--gate", "true", "--no-review"])
+        .assert()
+        .success();
+    assert_eq!(f.status_of(&uid), "done");
+}
+
+/// `abandon --json` of a live session it archives says the worktree was removed, and owes nothing.
+#[test]
+fn abandon_json_reports_a_removed_worktree_and_no_kept_registration() {
+    let f = Fixture::new();
+    let uid = f.add_task("abandoned live");
+    git(&f.repo, &["branch", "batch-live", "main"]);
+    let cc = claude_code_worktree(&f.repo, "agent-live");
+    jkb_in(&f, &cc)
+        .args(["task", "work", &uid, "--onto", "batch-live"])
+        .assert()
+        .success();
+    let out = f
+        .jkb()
+        .args(["--json", "task", "abandon", &uid])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["worktree_removed"], true, "{report}");
+    assert_eq!(
+        report["registration_kept"],
+        serde_json::Value::Null,
+        "{report}"
+    );
+    assert!(report.get("registration_kept").is_some(), "{report}");
+}
+
+/// `abandon --json` of a session it archives where git's registration cannot be dropped (its
+/// `.git/worktrees` entry read-only, as inside the sandbox): `registration_kept` carries the
+/// host-side command printed on stderr, and the worktree is not reported removed — git still lists
+/// it, and it still holds the branch.
+#[cfg(unix)]
+#[test]
+fn abandon_json_reports_a_kept_registration_of_an_archived_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+    let f = Fixture::new();
+    let uid = f.add_task("archived, registration kept");
+    let s = f.work(&uid);
+    let wt = PathBuf::from(s["worktree"].as_str().unwrap());
+    let entry = f
+        .repo
+        .join(".git/worktrees")
+        .join(s["session"].as_str().unwrap());
+    mode(&entry, 0o555).unwrap();
+    let out = f
+        .jkb()
+        .args(["--json", "task", "abandon", &uid])
+        .output()
+        .unwrap();
+    mode(&entry, 0o755).unwrap();
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(!wt.exists(), "the checkout is archived: {out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let kept = report["registration_kept"].as_str().unwrap_or_default();
+    assert!(
+        kept.contains("worktree remove") && stderr.contains(kept),
+        "the same remedy as stderr: {report} / {stderr}"
+    );
+    assert_eq!(report["worktree_removed"], false, "{report}");
 }
 
 /// A worker landing its OWN adopted session from inside it, inside the sandbox (`.git/worktrees`

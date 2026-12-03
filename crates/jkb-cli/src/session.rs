@@ -645,42 +645,63 @@ pub fn discover(repo_root: &Path) -> Result<Vec<Session>> {
 /// # Errors
 /// Returns an error if `git` cannot be executed.
 pub fn vanished_holder(repo_root: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    Ok(vanished(repo_root)?
+        .into_iter()
+        .find(|s| s.branch == branch)
+        .map(|s| s.worktree))
+}
+
+/// Every registration [`vanished_holder`] would find, read with ONE `git worktree list`, as the
+/// [`Session`] each was: what `abandon` and `land` dispose of when [`discover`] finds no session on
+/// a task's work branch, and what the In Flight row reports about the same task.
+///
+/// Its checkout is proven gone, so the disposal each runs is its already-gone arm, which drops the
+/// registration through `archive::unregister` — or, where that cannot be done from here, names the
+/// host-side command. Without it the registration went unmentioned and kept holding the branch:
+/// `abandon --delete-branch` then reported the branch "checked out", and on the host, where it
+/// could have been dropped, it never was.
+///
+/// Consulted for a task's work by the one resolver, `repo::resolve_work`, never by `land` or
+/// `abandon` on their own (`task work` asks [`vanished_holder`] for the branch it is opening):
+/// asked at those two call sites only, it left the In Flight row calling the task "being built
+/// elsewhere… not through `jkb task land`" while `jkb task land` found and landed it.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed.
+pub fn vanished(repo_root: &Path) -> Result<Vec<Session>> {
+    Ok(vanished_in(
+        repo_root,
+        &gitrepo::worktrees(repo_root)?.unwrap_or_default(),
+    ))
+}
+
+/// [`vanished`] over a worktree listing the caller has already read — the In Flight listing reads
+/// it once for every row.
+pub fn vanished_in(repo_root: &Path, worktrees: &[gitrepo::Worktree]) -> Vec<Session> {
     let roots: Vec<PathBuf> = session_roots(repo_root)
         .iter()
         .map(|r| canonical(r))
         .collect();
-    Ok(gitrepo::worktrees(repo_root)?
-        .unwrap_or_default()
-        .into_iter()
-        .find(|wt| {
+    worktrees
+        .iter()
+        .filter_map(|wt| {
+            let branch = wt.branch.clone()?;
             let here = canonical(&wt.path);
-            wt.branch.as_deref() == Some(branch)
-                && roots.iter().any(|r| here.starts_with(r) && here != *r)
+            (roots.iter().any(|r| here.starts_with(r) && here != *r)
                 && crate::presence::present_under(&wt.path, repo_root)
                     .fact()
-                    .is_no()
+                    .is_no())
+            .then(|| Session {
+                name: wt
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                worktree: wt.path.clone(),
+                branch,
+            })
         })
-        .map(|wt| wt.path))
-}
-
-/// [`vanished_holder`] as the [`Session`] it was: what `abandon` and `land` dispose of when
-/// [`discover`] finds no session on `branch`. Its checkout is proven gone, so the disposal each
-/// runs is its already-gone arm, which drops the registration through `archive::unregister` — or,
-/// where that cannot be done from here, names the host-side command. Without it the registration
-/// went unmentioned and kept holding the branch: `abandon --delete-branch` then reported the
-/// branch "checked out", and on the host, where it could have been dropped, it never was.
-///
-/// # Errors
-/// Returns an error if `git` cannot be executed.
-pub fn vanished_session(repo_root: &Path, branch: &str) -> Result<Option<Session>> {
-    Ok(vanished_holder(repo_root, branch)?.map(|worktree| Session {
-        name: worktree
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        worktree,
-        branch: branch.to_owned(),
-    }))
+        .collect()
 }
 
 /// A directory under a session root ([`session_roots`]) that git does not list as a worktree.

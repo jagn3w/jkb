@@ -1549,16 +1549,22 @@ pub(crate) fn abandon(
     // delete `a-old` and forget its cut point under `--delete-branch`, while `jkb staging ls` and
     // `jkb task land` both named `z-live` as the branch the row was about. Abandon acted on a
     // branch the user was never shown, and reported it as though it were the one they clicked.
+    //
+    // That includes an adopted Claude Code checkout proven gone, whose registration still holds
+    // the branch (`repo::resolve_work`): it goes through the already-gone disposal below, which
+    // drops it or names the host command.
     let repo::Work {
         session: sess,
         branch,
+        vanished,
     } = repo::work_for(&ctx, tags)?;
     // A session only the claim names — its location was never recorded — is still this task's.
-    // The same rule `work` resumes by: with no checkout a recorded branch names, the one the claim
-    // names — whatever branches are recorded, since a `task start` before an interrupted `task work`
-    // leaves one that is not the session's (stage-2 review, round 5).
-    let (sess, branch) = if let Some(s) = sess {
-        (Some(s), branch)
+    // The same rule `work` resumes by: with no live checkout a recorded branch names, the one the
+    // claim names — whatever branches are recorded, since a `task start` before an interrupted
+    // `task work` leaves one that is not the session's (stage-2 review, round 5). A live checkout
+    // the claim names wins over a vanished registration, which is only the next best thing.
+    let (sess, branch) = if sess.is_some() && !vanished {
+        (sess, branch)
     } else {
         let sessions = session::discover(&ctx.root)?;
         let by_branch = kb.by_branch(&ctx.key)?;
@@ -1567,17 +1573,10 @@ pub(crate) fn abandon(
                 let b = found.branch.clone();
                 (Some(found), Some(b))
             }
-            None => (None, branch),
+            None => (sess, branch),
         }
     };
     let branch = branch.with_context(|| format!("{uid} has no session"))?;
-    // An adopted Claude Code checkout proven gone is no session to `discover`, but its registration
-    // still holds the branch: found here, it goes through the already-gone disposal below, which
-    // drops it or names the host command.
-    let sess = match sess {
-        Some(s) => Some(s),
-        None => session::vanished_session(&ctx.root, &branch)?,
-    };
 
     // Abandoning is for **this** session's work. Since the swarm now records `branch=` and its
     // branch's land target so its tasks appear in the same views (D38), a task another IMPLEMENTER is
@@ -1647,7 +1646,8 @@ pub(crate) fn abandon(
             released,
             reopened,
             final_status: &final_status,
-            worktree_removed: sess.is_some() && deferred.is_none(),
+            worktree_removed: disposal.worktree_removed(),
+            registration_kept: disposal.registration_kept(),
             deferred,
             branch: branch_fate,
         },
@@ -1666,9 +1666,10 @@ enum SessionDisposal {
     /// from the tree. Its verdict stands: re-deciding it here at the CURRENT tip, which always
     /// matches, deleted the very branch `dispose` had just kept and said so.
     Archived {
-        /// Why `dispose` did not delete the branch it was asked to, if it did not; and why git
-        /// still registers the moved checkout, with the host-side command, if it does.
-        notes: Vec<String>,
+        /// Why `dispose` did not delete the branch it was asked to, if it did not.
+        branch_note: Option<String>,
+        /// Why git still registers the moved checkout, with the host-side command, if it does.
+        unregistered: Option<String>,
     },
     /// Not moved; the record's plan carries the decision to the sweep.
     Deferred(archive::Deferral),
@@ -1685,6 +1686,29 @@ impl SessionDisposal {
             Self::Deferred(d) => Some(d),
             Self::NotRun | Self::Archived { .. } | Self::StillRegistered(_) => None,
         }
+    }
+
+    /// The host-side remedy for a registration of the checkout git still holds, or `None` when
+    /// nothing is owed — one value for the stderr note and the `--json` field, as `land` reports it.
+    fn registration_kept(&self) -> Option<&str> {
+        match self {
+            Self::StillRegistered(note) => Some(note),
+            Self::Archived { unregistered, .. } => unregistered.as_deref(),
+            Self::NotRun | Self::Deferred(_) => None,
+        }
+    }
+
+    /// Whether THIS run took the checkout away, and git no longer has it: archived, with its
+    /// registration dropped. Not a checkout that was already gone — nothing was removed — and not
+    /// one whose registration was kept, which git still lists and which still holds the branch.
+    const fn worktree_removed(&self) -> bool {
+        matches!(
+            self,
+            Self::Archived {
+                unregistered: None,
+                ..
+            }
+        )
     }
 }
 
@@ -1718,7 +1742,10 @@ fn abandoned_branch(
             branch,
             archive::branch_tip(root, branch),
         )),
-        SessionDisposal::Archived { notes: theirs } => notes.extend(theirs.iter().cloned()),
+        SessionDisposal::Archived {
+            branch_note,
+            unregistered,
+        } => notes.extend(branch_note.iter().chain(unregistered).cloned()),
         SessionDisposal::StillRegistered(note) => notes.push(note.clone()),
         SessionDisposal::NotRun | SessionDisposal::Deferred(_) => {}
     }
@@ -1846,7 +1873,8 @@ fn abandon_session(
                 unregistered,
                 ..
             } => Ok(SessionDisposal::Archived {
-                notes: branch_note.into_iter().chain(unregistered).collect(),
+                branch_note,
+                unregistered,
             }),
             archive::Disposed::Deferred(d) => Ok(SessionDisposal::Deferred(d)),
         }
@@ -1861,8 +1889,13 @@ struct AbandonOutcome<'a> {
     released: bool,
     reopened: bool,
     final_status: &'a str,
-    /// The checkout is no longer where it was — archived, or there was none.
+    /// This run archived the checkout and git no longer registers it
+    /// ([`SessionDisposal::worktree_removed`]). False with no session, with a checkout that was
+    /// already gone, and with one whose registration was kept.
     worktree_removed: bool,
+    /// Git still registers the checkout, so it still holds the branch: the host-side remedy, the
+    /// same sentence printed on stderr. `None` when nothing is owed.
+    registration_kept: Option<&'a str>,
     /// Why the checkout could not be archived from here, and what will become of the record —
     /// so the sentence about `jkb task reap` is derived rather than assumed.
     deferred: Option<&'a archive::Deferral>,
@@ -1884,6 +1917,9 @@ fn report_abandon(uid: &str, branch: &str, out: &AbandonOutcome<'_>, json: bool)
                 // What happened, not what was asked for: `--delete-branch` on a branch that was
                 // already gone deletes nothing.
                 "worktree_removed": out.worktree_removed,
+                // Git still registers the checkout, so it still holds the branch: the host-side
+                // remedy, the same sentence printed on stderr — as `land --json` reports it.
+                "registration_kept": out.registration_kept,
                 "branch_deleted": out.branch == BranchFate::Deleted,
                 "branch_owed_to_reaper": out.branch == BranchFate::OwedToTheReaper,
                 "worktree_deferred": out.deferred.map(|d| d.why.clone()),

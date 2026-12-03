@@ -3122,18 +3122,16 @@ fn land_preflight(
     // while this took whichever came first, so the one shared blocker explained the same task two
     // opposite ways — and this side's advice, `jkb task work`, cuts a second branch and detaches
     // the task from its batch.
+    //
+    // That includes an adopted Claude Code checkout proven gone, whose registration still holds
+    // the branch (`repo::resolve_work`): it lands as any session whose checkout went away does, the
+    // disposal's already-gone arm dropping that registration or naming the host command.
     let repo::Work {
         session: sess,
         branch,
+        ..
     } = repo::work_for(ctx, tags)?;
     let branch = branch.context("this task records no branch")?;
-    // An adopted Claude Code checkout proven gone is no session to `discover`, but its registration
-    // still holds the branch. Found here, it lands as any session whose checkout went away does:
-    // the disposal's already-gone arm drops that registration, or names the host command.
-    let sess = match sess {
-        Some(s) => Some(s),
-        None => session::vanished_session(&ctx.root, &branch)?,
-    };
     // Where this task's work lands, from its own history — the last time anybody said so.
     let onto = facts
         .land_target
@@ -4678,7 +4676,7 @@ fn dispose_session(
     let mut disposal = Disposal::Kept;
     if disposed_already {
         // Somebody removed it — while the gate ran, or before the landing began (an adopted Claude
-        // Code checkout archived from another session: `session::vanished_session`). Nothing to
+        // Code checkout archived from another session: `repo::resolve_work`). Nothing to
         // dispose of; its registration is dropped, by path, so git stops listing a worktree whose
         // directory is gone — or, where that cannot be done from here, the host-side command is
         // said, with the branch deletion it still holds.
