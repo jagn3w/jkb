@@ -19,11 +19,12 @@
 //! registry from a repo key to its root on either side, and the owners of stage 2 already name a
 //! worktree `~/repos/…` for the same reason (design-s6-4.md, "As built").
 
-use jkb_core::{lease, removal, WriteMeta};
+use jkb_core::{lease, removal, task, WriteMeta};
+use jkb_types::ItemId;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::tasks::FileRoots;
+use crate::tasks::{writable, FileRoots};
 use crate::{ApiError, ErrorCode};
 
 /// The removal sweep's lease: one sweep at a time, across the host and every client.
@@ -221,10 +222,10 @@ pub fn drop_record(
     Ok(removal::remove(conn, meta, id)?)
 }
 
-/// The most records one `removal.cancel` names.
+/// The most records one `removal.cancel` or `removal.cancel_task` names.
 pub const MAX_CANCEL: usize = 256;
 
-/// What `removal.cancel` did.
+/// What `removal.cancel` or `removal.cancel_task` did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cancelled {
     /// How many pending records it dropped.
@@ -246,6 +247,9 @@ pub struct Cancelled {
 /// let a `task work` killed in between leave the lease to a holder the host cannot probe, stopping
 /// the host's reap service until an operator broke it. A record already archived, or gone, is left.
 ///
+/// It names no task, so it is shared state a caller held to one task is refused; such a caller sends
+/// [`cancel_task`].
+///
 /// # Errors
 /// [`ErrorCode::Invalid`] for too many ids, or a failed write. A record outside `roots` is skipped.
 pub fn cancel(
@@ -254,12 +258,59 @@ pub fn cancel(
     ids: &[i64],
     roots: Option<&FileRoots>,
 ) -> Result<Cancelled, ApiError> {
+    check_cancel_size(ids)?;
+    cancel_records(conn, meta, ids, roots, None)
+}
+
+/// `removal.cancel_task`: [`cancel`], for the checkout of task `uid` — the same one write, refused
+/// while a sweep is in flight, and an empty `ids` still asks: it is how a `task work` with nothing to
+/// cancel is held back by a sweep.
+///
+/// **A caller held to one task** (`scope`, D52.4) cancels only records naming `uid`, the task the
+/// scope check admitted it for: any other is skipped. That trusts the uid a record carries, which
+/// holds while no such caller can write a record (`removal.add` is shared state). `uid` must name an
+/// item for everyone: a reference that resolves to nothing is where the scope check admits without
+/// a scope to judge, and must not run as an unscoped cancel. And under `roots` it must be a task the
+/// client may write, as for every write naming a task ([`writable`]) — `jkb task work` has already
+/// claimed it, which asks the same.
+///
+/// # Errors
+/// [`ErrorCode::Invalid`] for too many ids, [`ErrorCode::NotFound`] for a `uid` naming nothing,
+/// [`ErrorCode::Forbidden`] for a task filed outside `roots`, or a failed write. A record outside
+/// `roots`, or — for a scoped caller — naming another task, is skipped.
+pub fn cancel_task(
+    conn: &Connection,
+    meta: &WriteMeta,
+    uid: &str,
+    ids: &[i64],
+    roots: Option<&FileRoots>,
+    scope: Option<ItemId>,
+) -> Result<Cancelled, ApiError> {
+    check_cancel_size(ids)?;
+    let task = writable(conn, uid, roots)?;
+    cancel_records(conn, meta, ids, roots, scope.map(|_| task))
+}
+
+fn check_cancel_size(ids: &[i64]) -> Result<(), ApiError> {
     if ids.len() > MAX_CANCEL {
         return Err(ApiError::with_code(
             ErrorCode::Invalid,
             format!("at most {MAX_CANCEL} records per cancel"),
         ));
     }
+    Ok(())
+}
+
+/// The cancel both ops make: nothing while a sweep holds its lease, else every pending record of
+/// `ids` this client may name — under `roots`, and naming task `held_to` when the caller is held to
+/// one — and the rest skipped.
+fn cancel_records(
+    conn: &Connection,
+    meta: &WriteMeta,
+    ids: &[i64],
+    roots: Option<&FileRoots>,
+    held_to: Option<ItemId>,
+) -> Result<Cancelled, ApiError> {
     if let Some(held) = lease::get(conn, SWEEP_LEASE)? {
         return Ok(Cancelled {
             cancelled: 0,
@@ -272,15 +323,26 @@ pub fn cancel(
     let mut cancelled = 0;
     let mut skipped = Vec::new();
     for &id in ids {
-        let mayname = match reachable(conn, id, roots) {
-            Ok(found) => found,
-            Err(e) if e.code == ErrorCode::Forbidden => {
-                skipped.push(id);
-                false
-            }
+        let Some(row) = removal::get(conn, id)? else {
+            continue;
+        };
+        let mayname = match check_paths(record_paths(&row.removal), roots) {
+            Ok(()) => true,
+            Err(e) if e.code == ErrorCode::Forbidden => false,
             Err(e) => return Err(e),
         };
-        if mayname && removal::cancel_pending(conn, meta, id)? {
+        let ours = match held_to {
+            None => true,
+            Some(task) => {
+                !row.removal.uid.is_empty()
+                    && task::resolve_ref(conn, &row.removal.uid)? == Some(task)
+            }
+        };
+        if !(mayname && ours) {
+            skipped.push(id);
+            continue;
+        }
+        if removal::cancel_pending(conn, meta, id)? {
             cancelled += 1;
         }
     }

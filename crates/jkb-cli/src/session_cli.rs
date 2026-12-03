@@ -25,7 +25,7 @@ use jkb_api::sessions::{
 use jkb_api::{Backend, Request, Response, SessionStateIs};
 use jkb_types::AgentId;
 
-use crate::ops_cli::{op_error, unexpected, Ops};
+use crate::ops_cli::{daemon_lacks_op, op_error, unexpected, Ops};
 use crate::{archive, branch_fate, gitrepo, owner, presence, repo, session, BranchFate};
 
 /// What recording a landing made of one task ([`Kb::landed`]).
@@ -210,11 +210,41 @@ impl<'a> Kb<'a> {
         )
     }
 
-    /// `removal.cancel`: how many were cancelled, or the sweep that refused it.
-    pub(crate) fn removal_cancel(&self, ids: Vec<i64>) -> Result<jkb_api::removals::Cancelled> {
-        match self.call(Request::RemovalCancel { ids })? {
+    /// `removal.cancel_task` for task `uid`'s checkout: how many were cancelled, or the sweep that
+    /// refused it. A caller held to one task may send it for its own task, and has any record naming
+    /// another skipped.
+    ///
+    /// **A daemon one build older** does not know the op, so — and only then — this sends the
+    /// task-less `removal.cancel` it does know: `task work` keeps working for an unscoped caller while
+    /// the container and the host are a build apart. A caller held to one task is refused that one,
+    /// and is told the host is what is behind. Here, the one place, rather than at each call site.
+    pub(crate) fn removal_cancel(
+        &self,
+        uid: &str,
+        ids: Vec<i64>,
+    ) -> Result<jkb_api::removals::Cancelled> {
+        let ask = Request::RemovalCancelTask {
+            uid: uid.to_owned(),
+            ids: ids.clone(),
+        };
+        let op = ask.op();
+        let answer = match self.backend.call(ask) {
+            Err(e) if daemon_lacks_op(&e, self.remote, op) => {
+                let old = Request::RemovalCancel { ids };
+                let old_op = old.op();
+                self.backend.call(old).map_err(|e| {
+                    op_error(e, self.remote, old_op).context(format!(
+                        "the host's `jkb serve` is older than this client: it does not know \
+                         `{op}`, and its `{old_op}` was refused. Update the machine running `jkb \
+                         serve` (./scripts/setup.sh there) and try again"
+                    ))
+                })?
+            }
+            other => other.map_err(|e| op_error(e, self.remote, op))?,
+        };
+        match answer {
             Response::RemovalsCancelled { cancelled } => Ok(cancelled),
-            other => unexpected("removal.cancel", &other),
+            other => unexpected(op, &other),
         }
     }
 
@@ -836,7 +866,7 @@ pub(crate) fn work(
     // checkout — a run stopped before its locate left nothing else — so releasing it would have the
     // re-run fork a second session and `abandon` find neither (stage-2 review, round 7).
     let resumed = sessions.iter().any(|s| s.branch == branch);
-    archive::revoke(stores, &worktree)
+    archive::revoke(stores, &facts.uid, &worktree)
         .inspect_err(|_| {
             if !resumed {
                 let _ = kb.release(&facts.uid, &owner);
@@ -855,23 +885,18 @@ pub(crate) fn work(
             )
         })?;
 
-    // ASKED AGAIN after the cancel. The discovery above predates it, and a sweep that finished in
-    // between has already moved the checkout — reporting that as a resume would send the operator to
-    // a directory now under `.jkb/archive` (stage-3 review). Only a checkout PROVEN gone is opened
-    // afresh: one this process cannot stat is still a claim's live checkout, and a failed add would
-    // release that claim.
-    let vanished = resumed && presence::present_under(&worktree, &ctx.root).fact().is_no();
-    if vanished {
-        drop_vanished(
-            kb,
-            &ctx.root,
-            &facts.uid,
-            &owner,
-            &worktree,
-            own.is_some() && !adopt,
-        )?;
-    }
-    let resumed = resumed && !vanished;
+    let resumed = settle_gone_checkouts(
+        kb,
+        &Gone {
+            root: &ctx.root,
+            uid: &facts.uid,
+            owner: &owner,
+            worktree: &worktree,
+            branch: &branch,
+            elsewhere: own.is_some() && !adopt,
+        },
+        resumed,
+    )?;
     if !resumed {
         let open = Open {
             root: &ctx.root,
@@ -930,6 +955,44 @@ pub(crate) fn work(
     Ok(())
 }
 
+/// What [`settle_gone_checkouts`] needs to know about the session `task work` is opening.
+struct Gone<'a> {
+    root: &'a Path,
+    uid: &'a str,
+    owner: &'a str,
+    /// The checkout the session uses — and the claim just taken names.
+    worktree: &'a Path,
+    branch: &'a str,
+    /// This run stands in its own Claude Code worktree, and `worktree` is not it.
+    elsewhere: bool,
+}
+
+/// Drop the registrations of this session's checkouts that are PROVEN gone, by path, before it is
+/// opened — or stop with the host command, claim released ([`drop_vanished`]). Returns whether the
+/// session is still a resume. Split out of [`work`] for length.
+fn settle_gone_checkouts(kb: &Kb<'_>, g: &Gone<'_>, resumed: bool) -> Result<bool> {
+    // ASKED AGAIN after the cancel. The discovery above predates it, and a sweep that finished in
+    // between has already moved the checkout — reporting that as a resume would send the operator to
+    // a directory now under `.jkb/archive` (stage-3 review). Only a checkout PROVEN gone is opened
+    // afresh: one this process cannot stat is still a claim's live checkout, and a failed add would
+    // release that claim.
+    let vanished = resumed && presence::present_under(g.worktree, g.root).fact().is_no();
+    if vanished {
+        drop_vanished(kb, g.root, g.uid, g.owner, g.worktree, g.elsewhere)?;
+        return Ok(false);
+    }
+    // A checkout of this branch that discovery no longer counts — an adopted Claude Code worktree
+    // archived by another session, whose read-only registration still holds the branch, so git
+    // would refuse to check it out here. Dropped by path the same way, or the host command named.
+    // Not this run's checkout, so the claim just taken (which names `worktree`) stands.
+    if !resumed {
+        if let Some(gone) = session::vanished_holder(g.root, g.branch)? {
+            drop_vanished(kb, g.root, g.uid, g.owner, &gone, false)?;
+        }
+    }
+    Ok(resumed)
+}
+
 /// A resumed checkout `task work` found PROVEN gone: drop its registration, by path.
 ///
 /// Split out of [`work`] for length; `elsewhere` is "this run stands in its own Claude Code
@@ -955,11 +1018,10 @@ fn drop_vanished(
         let _ = kb.release(uid, owner);
         anyhow::bail!(
             "{uid}'s checkout {gone} is gone, but git still registers it, and its registration \
-             could not be dropped from here ({e:#}). Nothing else changed. Drop that one \
-             registration where `.git/worktrees` is writable (the host): `git -C {root} worktree \
-             remove {gone}` — never `git worktree prune` — then run `jkb task work {uid}` again.",
+             could not be dropped from here ({e:#}). Nothing else changed. {remedy}, then run \
+             `jkb task work {uid}` again.",
             gone = worktree.display(),
-            root = root.display()
+            remedy = gitrepo::forget_remedy(root, worktree),
         );
     }
     // Dropped. A checkout that vanished elsewhere while this run stands in its own Claude Code
@@ -1487,16 +1549,22 @@ pub(crate) fn abandon(
     // delete `a-old` and forget its cut point under `--delete-branch`, while `jkb staging ls` and
     // `jkb task land` both named `z-live` as the branch the row was about. Abandon acted on a
     // branch the user was never shown, and reported it as though it were the one they clicked.
+    //
+    // That includes an adopted Claude Code checkout proven gone, whose registration still holds
+    // the branch (`repo::resolve_work`): it goes through the already-gone disposal below, which
+    // drops it or names the host command.
     let repo::Work {
         session: sess,
         branch,
+        vanished,
     } = repo::work_for(&ctx, tags)?;
     // A session only the claim names — its location was never recorded — is still this task's.
-    // The same rule `work` resumes by: with no checkout a recorded branch names, the one the claim
-    // names — whatever branches are recorded, since a `task start` before an interrupted `task work`
-    // leaves one that is not the session's (stage-2 review, round 5).
-    let (sess, branch) = if let Some(s) = sess {
-        (Some(s), branch)
+    // The same rule `work` resumes by: with no live checkout a recorded branch names, the one the
+    // claim names — whatever branches are recorded, since a `task start` before an interrupted
+    // `task work` leaves one that is not the session's (stage-2 review, round 5). A live checkout
+    // the claim names wins over a vanished registration, which is only the next best thing.
+    let (sess, branch) = if sess.is_some() && !vanished {
+        (sess, branch)
     } else {
         let sessions = session::discover(&ctx.root)?;
         let by_branch = kb.by_branch(&ctx.key)?;
@@ -1505,7 +1573,7 @@ pub(crate) fn abandon(
                 let b = found.branch.clone();
                 (Some(found), Some(b))
             }
-            None => (None, branch),
+            None => (sess, branch),
         }
     };
     let branch = branch.with_context(|| format!("{uid} has no session"))?;
@@ -1578,7 +1646,8 @@ pub(crate) fn abandon(
             released,
             reopened,
             final_status: &final_status,
-            worktree_removed: sess.is_some() && deferred.is_none(),
+            worktree_removed: disposal.worktree_removed(),
+            registration_kept: disposal.registration_kept(),
             deferred,
             branch: branch_fate,
         },
@@ -1599,17 +1668,47 @@ enum SessionDisposal {
     Archived {
         /// Why `dispose` did not delete the branch it was asked to, if it did not.
         branch_note: Option<String>,
+        /// Why git still registers the moved checkout, with the host-side command, if it does.
+        unregistered: Option<String>,
     },
     /// Not moved; the record's plan carries the decision to the sweep.
     Deferred(archive::Deferral),
+    /// The checkout was proven gone, and git's registration of it could not be dropped from here
+    /// (inside the sandbox, another worktree's read-only entry). That registration still holds the
+    /// branch, so `--delete-branch` cannot be carried out here either: the note says what to run
+    /// where `.git/worktrees` is writable, the deletion included when it was asked for.
+    StillRegistered(String),
 }
 
 impl SessionDisposal {
     const fn deferral(&self) -> Option<&archive::Deferral> {
         match self {
             Self::Deferred(d) => Some(d),
-            Self::NotRun | Self::Archived { .. } => None,
+            Self::NotRun | Self::Archived { .. } | Self::StillRegistered(_) => None,
         }
+    }
+
+    /// The host-side remedy for a registration of the checkout git still holds, or `None` when
+    /// nothing is owed — one value for the stderr note and the `--json` field, as `land` reports it.
+    fn registration_kept(&self) -> Option<&str> {
+        match self {
+            Self::StillRegistered(note) => Some(note),
+            Self::Archived { unregistered, .. } => unregistered.as_deref(),
+            Self::NotRun | Self::Deferred(_) => None,
+        }
+    }
+
+    /// Whether THIS run took the checkout away, and git no longer has it: archived, with its
+    /// registration dropped. Not a checkout that was already gone — nothing was removed — and not
+    /// one whose registration was kept, which git still lists and which still holds the branch.
+    const fn worktree_removed(&self) -> bool {
+        matches!(
+            self,
+            Self::Archived {
+                unregistered: None,
+                ..
+            }
+        )
     }
 }
 
@@ -1644,11 +1743,11 @@ fn abandoned_branch(
             archive::branch_tip(root, branch),
         )),
         SessionDisposal::Archived {
-            branch_note: Some(note),
-        } => notes.push(note.clone()),
-        SessionDisposal::NotRun
-        | SessionDisposal::Archived { branch_note: None }
-        | SessionDisposal::Deferred(_) => {}
+            branch_note,
+            unregistered,
+        } => notes.extend(branch_note.iter().chain(unregistered).cloned()),
+        SessionDisposal::StillRegistered(note) => notes.push(note.clone()),
+        SessionDisposal::NotRun | SessionDisposal::Deferred(_) => {}
     }
     // Read from git rather than from what this function did, asked once after everything that
     // could have removed it, and folded into ONE value so no two lines can disagree. Three-valued:
@@ -1704,8 +1803,14 @@ fn abandon_session(
         .fact()
         .is_no()
     {
-        let _ = gitrepo::forget_worktree(&ctx.root, &sess.worktree);
-        return Ok(SessionDisposal::NotRun);
+        // Its registration dropped by path, through the one rule `dispose` uses — or, where that
+        // cannot be done from here, the host-side command, said rather than swallowed.
+        return Ok(
+            match archive::unregister(&ctx.root, &sess.worktree, branch, delete_branch, "is gone") {
+                Some(note) => SessionDisposal::StillRegistered(note),
+                None => SessionDisposal::NotRun,
+            },
+        );
     }
     {
         if !force {
@@ -1763,9 +1868,14 @@ fn abandon_session(
                 accept_dirty: force,
             },
         )? {
-            archive::Disposed::Archived { branch_note, .. } => {
-                Ok(SessionDisposal::Archived { branch_note })
-            }
+            archive::Disposed::Archived {
+                branch_note,
+                unregistered,
+                ..
+            } => Ok(SessionDisposal::Archived {
+                branch_note,
+                unregistered,
+            }),
             archive::Disposed::Deferred(d) => Ok(SessionDisposal::Deferred(d)),
         }
     }
@@ -1779,8 +1889,13 @@ struct AbandonOutcome<'a> {
     released: bool,
     reopened: bool,
     final_status: &'a str,
-    /// The checkout is no longer where it was — archived, or there was none.
+    /// This run archived the checkout and git no longer registers it
+    /// ([`SessionDisposal::worktree_removed`]). False with no session, with a checkout that was
+    /// already gone, and with one whose registration was kept.
     worktree_removed: bool,
+    /// Git still registers the checkout, so it still holds the branch: the host-side remedy, the
+    /// same sentence printed on stderr. `None` when nothing is owed.
+    registration_kept: Option<&'a str>,
     /// Why the checkout could not be archived from here, and what will become of the record —
     /// so the sentence about `jkb task reap` is derived rather than assumed.
     deferred: Option<&'a archive::Deferral>,
@@ -1802,6 +1917,9 @@ fn report_abandon(uid: &str, branch: &str, out: &AbandonOutcome<'_>, json: bool)
                 // What happened, not what was asked for: `--delete-branch` on a branch that was
                 // already gone deletes nothing.
                 "worktree_removed": out.worktree_removed,
+                // Git still registers the checkout, so it still holds the branch: the host-side
+                // remedy, the same sentence printed on stderr — as `land --json` reports it.
+                "registration_kept": out.registration_kept,
                 "branch_deleted": out.branch == BranchFate::Deleted,
                 "branch_owed_to_reaper": out.branch == BranchFate::OwedToTheReaper,
                 "worktree_deferred": out.deferred.map(|d| d.why.clone()),
@@ -2641,5 +2759,124 @@ mod tests {
         claim("session:1:~/w");
         assert!(open_worktree(&kb, &uid, "session:1:~/w", &open).is_err());
         assert_eq!(claim_of(&b, &uid), None, "the run's own claim is released");
+    }
+
+    /// A daemon whose answer to `removal.cancel_task` is scripted, and which records every request
+    /// sent to it. Anything else it answers as a cancel of nothing.
+    struct Daemon {
+        task_answer: fn() -> jkb_api::ApiError,
+        old_answer: Option<fn() -> jkb_api::ApiError>,
+        sent: std::cell::RefCell<Vec<jkb_api::Request>>,
+    }
+
+    impl jkb_api::Backend for Daemon {
+        fn call(&self, request: jkb_api::Request) -> Result<jkb_api::Response, jkb_api::ApiError> {
+            self.sent.borrow_mut().push(request.clone());
+            match (&request, self.old_answer) {
+                (jkb_api::Request::RemovalCancelTask { .. }, _) => Err((self.task_answer)()),
+                (jkb_api::Request::RemovalCancel { .. }, Some(refuse)) => Err(refuse()),
+                _ => Ok(jkb_api::Response::RemovalsCancelled {
+                    cancelled: jkb_api::removals::Cancelled {
+                        cancelled: 2,
+                        sweep_holder: None,
+                        skipped: vec![],
+                    },
+                }),
+            }
+        }
+    }
+
+    fn daemon(
+        task_answer: fn() -> jkb_api::ApiError,
+        old_answer: Option<fn() -> jkb_api::ApiError>,
+    ) -> Daemon {
+        Daemon {
+            task_answer,
+            old_answer,
+            sent: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// What a `jkb serve` from before `removal.cancel_task` answers it with — serde's wording,
+    /// as `ops_cli`'s stale-daemon test measures it.
+    fn stale() -> jkb_api::ApiError {
+        jkb_api::ApiError::bad_request(
+            "unknown variant `removal.cancel_task`, expected one of `removal.cancel`, `removal.drop`",
+        )
+    }
+
+    fn ops(d: &Daemon) -> Vec<&'static str> {
+        d.sent.borrow().iter().map(jkb_api::Request::op).collect()
+    }
+
+    /// A daemon one build older does not know `removal.cancel_task`: the cancel is sent again as the
+    /// `removal.cancel` it does know, with the same records, so an unscoped `task work` still works.
+    #[test]
+    fn a_daemon_without_the_task_cancel_is_sent_the_old_one() {
+        let d = daemon(stale, None);
+        let kb = Kb {
+            backend: &d,
+            remote: true,
+        };
+        let c = kb.removal_cancel("task:t", vec![4, 5]).expect("fell back");
+        assert_eq!(c.cancelled, 2);
+        assert_eq!(ops(&d), ["removal.cancel_task", "removal.cancel"]);
+        assert!(matches!(
+            &d.sent.borrow()[1],
+            jkb_api::Request::RemovalCancel { ids } if ids == &[4, 5]
+        ));
+
+        // A caller held to one task is refused the old op: told the host is what is behind.
+        let forbidden = || {
+            jkb_api::ApiError::with_code(
+                jkb_api::ErrorCode::Forbidden,
+                "`removal.cancel` refused: i is held to one task: this writes state no one task owns",
+            )
+        };
+        let d = daemon(stale, Some(forbidden));
+        let kb = Kb {
+            backend: &d,
+            remote: true,
+        };
+        let e = format!(
+            "{:#}",
+            kb.removal_cancel("task:t", vec![]).expect_err("refused")
+        );
+        assert!(e.contains("older than this client"), "{e}");
+        assert!(e.contains("./scripts/setup.sh"), "{e}");
+        assert!(
+            e.contains("no one task owns"),
+            "and the refusal itself: {e}"
+        );
+    }
+
+    /// Only a daemon that does not know the op is sent the old one: any other refusal of the new op —
+    /// an unknown value inside it, a scope refusal, a task not found — is the answer, and on the host,
+    /// where nothing crosses a wire to be stale, not even that.
+    #[test]
+    fn no_other_refusal_falls_back_to_the_old_cancel() {
+        fn inner_value() -> jkb_api::ApiError {
+            jkb_api::ApiError::bad_request("unknown variant `bogus`, expected one of `a`")
+        }
+        fn forbidden() -> jkb_api::ApiError {
+            jkb_api::ApiError::with_code(jkb_api::ErrorCode::Forbidden, "scoped to another task")
+        }
+        fn not_found() -> jkb_api::ApiError {
+            jkb_api::ApiError::with_code(jkb_api::ErrorCode::NotFound, "no item with uid task:t")
+        }
+        for (answer, remote) in [
+            (inner_value as fn() -> jkb_api::ApiError, true),
+            (forbidden, true),
+            (not_found, true),
+            (stale, false),
+        ] {
+            let d = daemon(answer, None);
+            let kb = Kb {
+                backend: &d,
+                remote,
+            };
+            assert!(kb.removal_cancel("task:t", vec![1]).is_err());
+            assert_eq!(ops(&d), ["removal.cancel_task"], "{}", answer().message);
+        }
     }
 }

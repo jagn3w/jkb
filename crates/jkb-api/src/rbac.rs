@@ -358,6 +358,7 @@ impl Request {
             | Self::RemovalAdd { .. }
             | Self::RemovalArchived { .. }
             | Self::RemovalCancel { .. }
+            | Self::RemovalCancelTask { .. }
             | Self::RemovalDrop { .. } => OpPermission::TaskClaim,
             Self::TaskReviewFile(_) | Self::TaskReviewRecord(_) => OpPermission::Review,
             Self::TaskLand { .. }
@@ -461,7 +462,10 @@ impl Request {
             | Self::WorkflowFire { uid, .. }
             | Self::WorkflowObserve { uid }
             | Self::WorkflowSet { uid, .. }
-            | Self::RoleBind { uid } => Target::Task(uid),
+            | Self::RoleBind { uid }
+            // A cancel held to the task whose checkout `jkb task work` hands back: its callee
+            // skips every record naming another (`removals::cancel_task`).
+            | Self::RemovalCancelTask { uid, .. } => Target::Task(uid),
             Self::TaskStart(ask) => Target::Task(&ask.uid),
             Self::TaskTake(ask) => Target::Task(&ask.uid),
             // A new top-level task is where a scope would otherwise stop.
@@ -469,7 +473,10 @@ impl Request {
             Self::RoleGrant { task, .. } => task.as_deref().map_or(Target::Shared, Target::Task),
             // What no one task owns: a namespace, an item outside the task tree, a repo's land lease,
             // a worktree removal (its path and branch are its own fields, whatever uid it names), and
-            // every operator-only op.
+            // every operator-only op. A removal's `uid` is trusted by `removal.cancel_task` only
+            // because `removal.add` stays here: were it a task's op, a worker could record another
+            // task's checkout under its own uid and then cancel it. `removal.cancel` names no task,
+            // so it cancels any record and stays here too.
             Self::IngestText(_)
             | Self::InvWrite(_)
             | Self::LeaseTake { .. }

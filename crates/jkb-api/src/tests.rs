@@ -307,6 +307,10 @@ fn samples() -> Vec<Request> {
             at: 0,
         },
         Request::RemovalCancel { ids: vec![1] },
+        Request::RemovalCancelTask {
+            uid: "u".into(),
+            ids: vec![1],
+        },
         Request::RemovalDrop { id: 1 },
         Request::LeaseGet {
             name: "removal-sweep".into(),
@@ -2560,7 +2564,7 @@ fn every_task_write_a_client_can_send_is_refused_for_a_task_filed_outside_the_ro
         assert_eq!(e.code, ErrorCode::Forbidden, "{wire}: {e:?}");
         checked += 1;
     }
-    assert_eq!(checked, 30, "every write naming an item was asked");
+    assert_eq!(checked, 31, "every write naming an item was asked");
     many_task_writes_leave_a_task_outside_the_roots_alone(&db, &inside, &outside);
     // And a verb that does git work first can ask, before it does any.
     for (uid, writable) in [(&outside, false), (&inside, true)] {
@@ -4130,6 +4134,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("removal.add", "queue"),
     ("removal.archived", "archive"),
     ("removal.cancel", "cancel"),
+    ("removal.cancel_task", "cancel"),
     ("removal.drop", "drop worktree removals"),
     ("task.review_file", "file"),
     ("task.review_record", "record a review"),

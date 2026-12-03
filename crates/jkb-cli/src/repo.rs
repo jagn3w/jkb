@@ -54,12 +54,49 @@ pub(crate) fn work_branch(
         .cloned()
 }
 
-/// A task's live session, if it has one, and the branch its work is on.
+/// A task's session, if it has one, and the branch its work is on.
 pub(crate) struct Work {
-    /// The `.jkb/work` session checked out on one of the task's recorded branches.
+    /// The session checked out on one of the task's recorded branches — or, when none is, the
+    /// registration whose checkout is proven gone that still holds the work branch
+    /// ([`resolve_work`]).
     pub(crate) session: Option<crate::session::Session>,
     /// The branch [`work_branch`] chose. `None` only when the task records no branch at all.
     pub(crate) branch: Option<String>,
+    /// `session` is such a vanished registration (`session::vanished`), not one
+    /// [`crate::session::discover`] counts. `abandon` still prefers a live session the claim names
+    /// over it, as it did before the registration was resolved here.
+    pub(crate) vanished: bool,
+}
+
+/// Which session a task's work is in, and on which branch — **the** rule, over sessions and refs the
+/// caller has already read: [`work_for`] for one task, `staging::collect` once for a whole listing.
+///
+/// A discovered session on one of the task's recorded branches wins (matched by worktree rather
+/// than by "the task's branch tag": a task that picked up a second `branch=` still resolves to the
+/// session that actually exists on disk, D36.2). Failing that, a registration whose checkout is
+/// proven gone — an adopted Claude Code worktree archived from another session — that still holds
+/// the chosen work branch: `land` and `abandon` dispose of it through their already-gone arms.
+///
+/// Decided HERE, for every surface. It was asked at the land and abandon call sites only, so the In
+/// Flight row called such a task "being built elsewhere… not through `jkb task land`" while
+/// `jkb task land` found the registration and landed it.
+pub(crate) fn resolve_work(
+    sessions: &[crate::session::Session],
+    vanished: &[crate::session::Session],
+    branches: &[String],
+    refs: &BTreeMap<String, String>,
+) -> Work {
+    let live = sessions.iter().find(|s| branches.contains(&s.branch));
+    let branch = work_branch(live.map(|s| s.branch.as_str()), branches, refs);
+    let gone = match (live, &branch) {
+        (None, Some(b)) => vanished.iter().find(|s| &s.branch == b),
+        _ => None,
+    };
+    Work {
+        session: live.or(gone).cloned(),
+        branch,
+        vanished: gone.is_some(),
+    }
 }
 
 /// Everything "where is this task's work" means, resolved **once** — the entry point for a caller
@@ -72,21 +109,18 @@ pub(crate) struct Work {
 /// `z-live` had `--delete-branch` destroy `a-old` and forget its cut point while the row the user
 /// clicked Abandon on named `z-live` — the third consumer of a rule two of them already shared.
 ///
-/// The batched surface ([`crate::staging`]) still calls [`work_branch`] directly with the sessions
-/// and refs it has already read once for the whole listing — the same rule, not a second one.
+/// The batched surface ([`crate::staging`]) calls [`resolve_work`] directly with the sessions and
+/// refs it has already read once for the whole listing — the same rule, not a second one.
 ///
 /// # Errors
 /// Returns an error if git cannot be run.
 pub(crate) fn work_for(ctx: &RepoCtx, tags: &BTreeMap<String, Vec<String>>) -> Result<Work> {
-    let branches = facet_values(tags, FACET_BRANCH);
-    // Match by worktree rather than by "the task's branch tag": a task that picked up a second
-    // `branch=` still resolves to the session that actually exists on disk (D36.2).
-    let session = crate::session::discover(&ctx.root)?
-        .into_iter()
-        .find(|s| branches.contains(&s.branch));
-    let refs = gitrepo::branch_refs(&ctx.root)?;
-    let branch = work_branch(session.as_ref().map(|s| s.branch.as_str()), branches, &refs);
-    Ok(Work { session, branch })
+    Ok(resolve_work(
+        &crate::session::discover(&ctx.root)?,
+        &crate::session::vanished(&ctx.root)?,
+        facet_values(tags, FACET_BRANCH),
+        &gitrepo::branch_refs(&ctx.root)?,
+    ))
 }
 
 /// What the session commands need to know about the repo they are running in.

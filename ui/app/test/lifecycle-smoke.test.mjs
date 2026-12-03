@@ -120,17 +120,37 @@ before(async () => {
   fs.mkdirSync(tokenDir, { recursive: true });
   fs.writeFileSync(path.join(tokenDir, "token"), TOKEN, { mode: 0o600 });
 
-  app = await electron.launch({
-    executablePath: binary,
-    args: [appDir],
-    // JKB_APP_FROM_CHECKOUT: this is the checkout's build, which refuses to start without it (D53.3).
-    env: { ...process.env, HOME: home, JKB_REMOTE: `127.0.0.1:${port}`, JKB_REMOTE_TOKEN_FILE: "", ELECTRON_RENDERER_URL: "", JKB_APP_FROM_CHECKOUT: "1" },
-  });
-  page = await app.firstWindow();
-  await page.waitForSelector('[role="tablist"]');
-  await page.getByRole("tab", { name: "Workflows", exact: true }).click();
-  await page.locator("#pane-workflows .lifecycle-pane svg").waitFor();
-  await page.evaluate(() => document.fonts.ready);
+  // Each setup step is bounded and named, and a stalled one prints what the app said: a setup that
+  // hangs otherwise surfaces only as the whole file's 120 s timeout, which names no step.
+  const said = [];
+  const step = async (name, run) => {
+    let timer;
+    const limit = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`setup step "${name}" did not finish in 25 s; the app said:\n${said.join("\n") || "(nothing)"}\nthe stand-in served: graphs ${JSON.stringify(graphsServed)}, roles ${JSON.stringify(rolesServed)}`)), 25_000);
+    });
+    try {
+      return await Promise.race([run(), limit]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  app = await step("launch Electron", () =>
+    electron.launch({
+      executablePath: binary,
+      args: [appDir],
+      // JKB_APP_FROM_CHECKOUT: this is the checkout's build, which refuses to start without it (D53.3).
+      env: { ...process.env, HOME: home, JKB_REMOTE: `127.0.0.1:${port}`, JKB_REMOTE_TOKEN_FILE: "", ELECTRON_RENDERER_URL: "", JKB_APP_FROM_CHECKOUT: "1" },
+    }),
+  );
+  app.process().stdout?.on("data", (d) => said.push(`main stdout: ${String(d).trimEnd()}`));
+  app.process().stderr?.on("data", (d) => said.push(`main stderr: ${String(d).trimEnd()}`));
+  page = await step("first window", () => app.firstWindow());
+  page.on("console", (m) => said.push(`renderer ${m.type()}: ${m.text()}`));
+  page.on("pageerror", (e) => said.push(`renderer error: ${e.message}`));
+  await step("tab list", () => page.waitForSelector('[role="tablist"]'));
+  await step("Workflows tab", () => page.getByRole("tab", { name: "Workflows", exact: true }).click());
+  await step("lifecycle picture", () => page.locator("#pane-workflows .lifecycle-pane svg").waitFor());
+  await step("fonts", () => page.evaluate(() => document.fonts.ready));
 });
 
 after(async () => {

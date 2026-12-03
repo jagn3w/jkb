@@ -3122,9 +3122,14 @@ fn land_preflight(
     // while this took whichever came first, so the one shared blocker explained the same task two
     // opposite ways — and this side's advice, `jkb task work`, cuts a second branch and detaches
     // the task from its batch.
+    //
+    // That includes an adopted Claude Code checkout proven gone, whose registration still holds
+    // the branch (`repo::resolve_work`): it lands as any session whose checkout went away does, the
+    // disposal's already-gone arm dropping that registration or naming the host command.
     let repo::Work {
         session: sess,
         branch,
+        ..
     } = repo::work_for(ctx, tags)?;
     let branch = branch.context("this task records no branch")?;
     // Where this task's work lands, from its own history — the last time anybody said so.
@@ -3187,6 +3192,9 @@ fn land_preflight(
     // Where the graft runs decides which checkout the landing advances, so it is decided before the
     // dirty check and handed on to `land_checkouts` rather than asked a second time there.
     let graft = session::graft_place(&ctx.root, &std::env::current_dir()?, &onto)?;
+    if let Some(why) = own_session_landing_refusal(ctx, uid, sess.as_ref(), &graft)? {
+        anyhow::bail!("{why}");
+    }
     let target_dirty = staging::target_dirty_reason(
         worktrees.as_deref(),
         &ctx.root,
@@ -3430,6 +3438,52 @@ pub(crate) fn cmd_task_land(
         },
         json,
     )
+}
+
+/// The refusal for a worker landing, from inside the sandbox, the very session it stands in — said
+/// before the review gate and before anything moves.
+///
+/// A session is never the graft tree of its own landing (`OwnWorktree::refusal` has no exception
+/// for it), so such a landing falls back to `.jkb/graft`, which `git worktree add` cannot make
+/// while `.git/worktrees` is read-only. Left to that, it failed only at `land_checkouts`, after the
+/// review gate, with a sentence about graft trees rather than the remedy. On the host `.jkb/graft`
+/// can be made, and the landing goes ahead there as ever.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed.
+fn own_session_landing_refusal(
+    ctx: &repo::RepoCtx,
+    uid: &str,
+    sess: Option<&session::Session>,
+    graft: &session::GraftPlace,
+) -> Result<Option<String>> {
+    let (
+        session::GraftPlace::Jkb {
+            refused: Some(_), ..
+        },
+        Some(sess),
+    ) = (graft, sess)
+    else {
+        return Ok(None);
+    };
+    let Some(own) = session::own_worktree(&ctx.root, &std::env::current_dir()?)? else {
+        return Ok(None);
+    };
+    if !session::same_path(&own.path, &sess.worktree)
+        || !session::worktree_registry_refused(&ctx.root)
+    {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "nothing was changed: `{}` is the session being landed, and a landing does not graft in the \
+         session it lands — the gate would run in, and a failure would strand, the worktree you are \
+         working in; `.jkb/graft` cannot be made in here (`.git/worktrees` is read-only in the \
+         sandbox). Commit your work and leave the landing to the coordinator's merge queue, or to \
+         the operator: `jkb task land {uid}` from the host, or from another clean worktree that is \
+         detached or on Claude Code's own `{}*` branch.",
+        own.path.display(),
+        session::AGENT_BRANCH_PREFIX,
+    )))
 }
 
 /// `--no-review` is the operator's alone (D52.4): refused for any other caller, before anything moves.
@@ -3769,8 +3823,8 @@ fn settle_landing(
 /// whose tree is still where it was — contradicts.
 fn kept_status_note(uid: &str, onto: &str, status: &str, why: &str, disposal: &Disposal) -> String {
     let session = match disposal {
-        Disposal::AlreadyGone => "its session was already gone",
-        Disposal::Archived(_) => "its session has been archived",
+        Disposal::AlreadyGone { .. } => "its session was already gone",
+        Disposal::Archived { .. } => "its session has been archived",
         Disposal::Deferred(_) => {
             "its session could not be archived from in here and is still where it was"
         }
@@ -3802,9 +3856,12 @@ fn report_landing(
                 "branch_deleted": branch_fate == BranchFate::Deleted,
                 "branch_owed_to_reaper": branch_fate == BranchFate::OwedToTheReaper,
                 "session_archived": match &disposal {
-                    Disposal::Archived(dest) => Some(dest.display().to_string()),
+                    Disposal::Archived { dest, .. } => Some(dest.display().to_string()),
                     _ => None,
                 },
+                // Git still registers the disposed checkout, so it still holds the branch: the
+                // host-side remedy, the same sentence the human report prints on stderr.
+                "registration_kept": disposal.registration_kept(),
                 "session_deferred": match &disposal {
                     Disposal::Deferred(d) => Some(d.why.clone()),
                     _ => None,
@@ -3824,10 +3881,18 @@ fn report_landing(
             landed.branch, landed.onto, landed.ahead, landed.uid
         );
         match &disposal {
-            Disposal::AlreadyGone => {
-                println!("  session was already gone; pruned its registration");
+            Disposal::AlreadyGone { unregistered: None } => {
+                println!("  session was already gone; dropped its registration");
             }
-            Disposal::Archived(dest) => {
+            Disposal::AlreadyGone {
+                unregistered: Some(_),
+            } => {
+                println!(
+                    "  session was already gone; git still registers it — the note above says \
+                     what to run on the host"
+                );
+            }
+            Disposal::Archived { dest, .. } => {
                 println!(
                     "  archived session {} to {} (deleted after {} days)",
                     sess.name,
@@ -4610,10 +4675,29 @@ fn dispose_session(
     // Deleting it is a separate, later decision, taken by `jkb task reap` once it has aged out.
     let mut disposal = Disposal::Kept;
     if disposed_already {
-        // Somebody removed it while the gate ran. Nothing to dispose of; its registration is dropped,
-        // by path, so git stops listing a worktree whose directory is gone.
-        let _ = gitrepo::forget_worktree(&ctx.root, &sess.worktree);
-        disposal = Disposal::AlreadyGone;
+        // Somebody removed it — while the gate ran, or before the landing began (an adopted Claude
+        // Code checkout archived from another session: `repo::resolve_work`). Nothing to
+        // dispose of; its registration is dropped, by path, so git stops listing a worktree whose
+        // directory is gone — or, where that cannot be done from here, the host-side command is
+        // said, with the branch deletion it still holds.
+        let unregistered =
+            archive::unregister(&ctx.root, &sess.worktree, landed.branch, true, "is gone");
+        if let Some(note) = &unregistered {
+            eprintln!("note: {note}");
+        } else if !landed.keep_worktree {
+            // Its registration no longer holds the branch, and the branch is a duplicate of what
+            // landed: deleted as `dispose` deletes it, only while still at the head that landed.
+            let deleted = archive::delete_branch_planned(
+                &ctx.root,
+                landed.branch,
+                landed.head,
+                archive::branch_tip(&ctx.root, landed.branch),
+            );
+            if let Some(note) = deleted.note(&ctx.root, landed.branch) {
+                eprintln!("note: {note}");
+            }
+        }
+        disposal = Disposal::AlreadyGone { unregistered };
     } else if landed.keep_worktree {
         // `graft` rebased a detached HEAD, so the branch ref still points at its pre-rebase
         // commits. Left there, the kept session reads as N commits ahead of a target that
@@ -4654,11 +4738,15 @@ fn dispose_session(
                 accept_dirty: false,
             },
         )? {
-            archive::Disposed::Archived { dest, branch_note } => {
-                if let Some(note) = branch_note {
+            archive::Disposed::Archived {
+                dest,
+                branch_note,
+                unregistered,
+            } => {
+                for note in branch_note.iter().chain(&unregistered) {
                     eprintln!("note: {note}");
                 }
-                disposal = Disposal::Archived(dest);
+                disposal = Disposal::Archived { dest, unregistered };
             }
             archive::Disposed::Deferred(d) => disposal = Disposal::Deferred(d),
         }
@@ -4682,10 +4770,15 @@ fn human_bytes(n: u64) -> String {
 /// What actually became of the session worktree. Three of these used to be one `bool`, which is
 /// how "removed session and its branch" got printed by the arm that had only run `worktree prune`.
 enum Disposal {
-    /// Somebody else removed it while the gate ran.
-    AlreadyGone,
+    /// Somebody else removed it. `unregistered`, when git's registration of it could not be
+    /// dropped from here: the sentence with the host-side command (`archive::unregister`).
+    AlreadyGone { unregistered: Option<String> },
     /// Moved into the repo's archive; the branch is deleted and the retention sweep owns it now.
-    Archived(PathBuf),
+    /// `unregistered` as for `AlreadyGone`: the archived checkout's registration was left behind.
+    Archived {
+        dest: PathBuf,
+        unregistered: Option<String>,
+    },
     /// Nothing moved — this process may not unlink the tree — and a record was left for the
     /// reaper. Carries the refusal AND the verdict on the record, because a report that says
     /// "`jkb task reap` will finish it" has to have asked the thing that decides that.
@@ -4697,7 +4790,18 @@ enum Disposal {
 impl Disposal {
     /// Whether the session directory is no longer where it was.
     fn session_gone(&self) -> bool {
-        matches!(self, Self::AlreadyGone | Self::Archived(_))
+        matches!(self, Self::AlreadyGone { .. } | Self::Archived { .. })
+    }
+
+    /// The host-side remedy for a registration of the disposed checkout git still holds, or `None`
+    /// when nothing is owed — one value for the stderr note and the `--json` field.
+    fn registration_kept(&self) -> Option<&str> {
+        match self {
+            Self::AlreadyGone { unregistered } | Self::Archived { unregistered, .. } => {
+                unregistered.as_deref()
+            }
+            Self::Deferred(_) | Self::Kept => None,
+        }
     }
 }
 
@@ -5468,10 +5572,19 @@ mod tests {
             "main",
             "cancelled",
             "Cancelled.",
-            &Disposal::Archived(std::path::PathBuf::from("/a")),
+            &Disposal::Archived {
+                dest: std::path::PathBuf::from("/a"),
+                unregistered: None,
+            },
         );
         assert!(archived.contains("has been archived"), "{archived}");
-        let gone = kept_status_note("task:t", "main", "cancelled", "x", &Disposal::AlreadyGone);
+        let gone = kept_status_note(
+            "task:t",
+            "main",
+            "cancelled",
+            "x",
+            &Disposal::AlreadyGone { unregistered: None },
+        );
         assert!(gone.contains("already gone"), "{gone}");
         let kept = kept_status_note("task:t", "main", "cancelled", "x", &Disposal::Kept);
         assert!(kept.contains("was kept"), "{kept}");

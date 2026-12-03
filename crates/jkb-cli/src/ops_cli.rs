@@ -846,6 +846,14 @@ impl<'a> Ops<'a> {
     }
 }
 
+/// Whether `e` is a daemon older than this client refusing `op` because it does not know it — the
+/// one test, for [`op_error`]'s wording and for a client that falls back to an older op.
+pub(crate) fn daemon_lacks_op(e: &ApiError, remote: bool, op: &str) -> bool {
+    remote
+        && e.code == ErrorCode::BadRequest
+        && e.message.starts_with(&format!("unknown variant `{op}`"))
+}
+
 /// An op's refusal as this command's error — the one mapping, for [`Ops`] and every client module
 /// that speaks to a backend directly.
 pub(crate) fn op_error(e: ApiError, remote: bool, op: &str) -> anyhow::Error {
@@ -860,9 +868,7 @@ pub(crate) fn op_error(e: ApiError, remote: bool, op: &str) -> anyhow::Error {
         // (measured against a `jkb serve` sent an op it lacks). Normal here: a pull rebuilds this
         // client and not the host's daemon. Keyed on the op actually sent, because serde words an
         // unknown value INSIDE a request (a status, say) the same way, and that is not a stale daemon.
-        ErrorCode::BadRequest
-            if remote && e.message.starts_with(&format!("unknown variant `{op}`")) =>
-        {
+        ErrorCode::BadRequest if daemon_lacks_op(&e, remote, op) => {
             anyhow::anyhow!(
                 "the daemon does not know `{op}`: its jkb is older than this client. Update the \
                  machine running `jkb serve` (./scripts/setup.sh there) and try again"

@@ -198,6 +198,9 @@ pub(crate) fn collect(kb: &Kb<'_>, ctx: &RepoCtx, include_merged: bool) -> Resul
     // listing means for a landing; `Staging::checkout` below takes the "no checkouts" reading,
     // which is the direction the row already takes for a branch it cannot resolve.
     let worktrees = gitrepo::worktrees(&ctx.root)?;
+    // The registrations `repo::resolve_work` falls back to, from that same listing. A listing that
+    // did not answer yields none, and `listing_failed` below refuses every row for it anyway.
+    let vanished = session::vanished_in(&ctx.root, worktrees.as_deref().unwrap_or_default());
     // The Claude Code worktree this listing runs in, if any: a landing from it may graft there and
     // then never touches `.jkb/base` (`land_target_in`). Read once, like everything above.
     let own = session::own_worktree(&ctx.root, &std::env::current_dir()?)?;
@@ -260,6 +263,7 @@ pub(crate) fn collect(kb: &Kb<'_>, ctx: &RepoCtx, include_merged: bool) -> Resul
         let branch_ctx = BranchCtx {
             onto_ref: &branch_ref,
             sessions: &sessions,
+            vanished: &vanished,
             existing: &existing,
             target_dirty: target_dirty.as_deref(),
             listing_failed: listing_failed.as_deref(),
@@ -343,6 +347,9 @@ struct BranchCtx<'a> {
     /// the plain name is kept out so no question can be asked with a name git cannot resolve.
     onto_ref: &'a str,
     sessions: &'a [session::Session],
+    /// Registrations whose checkout is proven gone (`session::vanished`), for
+    /// `repo::resolve_work`.
+    vanished: &'a [session::Session],
     /// Branch name → the ref that resolves to it, for every branch this repo has.
     existing: &'a BTreeMap<String, String>,
     target_dirty: Option<&'a str>,
@@ -365,25 +372,34 @@ fn stage_task(
     let BranchCtx {
         onto_ref,
         sessions,
+        vanished,
         existing,
         target_dirty,
         listing_failed,
         unplanned,
     } = *branch_ctx;
-    // Match by worktree rather than by "the task's branch tag": a task that picked up a
-    // second `branch=` still resolves to the session that actually exists on disk (D36.2).
-    let branches = facet_values(&t.tags, FACET_BRANCH);
-    let sess = sessions.iter().find(|s| branches.contains(&s.branch));
+    // The session and the branch this task's work is on, by the one rule `jkb task land` and
+    // `jkb task abandon` resolve them with (`repo::work_for`): its session's branch, or — for a
+    // swarm task, whose branch is not a session — whichever `branch=` it recorded that still
+    // exists; and, with no session counted, the registration whose checkout is proven gone that
+    // still holds that branch, which `land` lands.
+    let crate::repo::Work {
+        session: sess,
+        branch: work_branch,
+        ..
+    } = crate::repo::resolve_work(
+        sessions,
+        vanished,
+        facet_values(&t.tags, FACET_BRANCH),
+        existing,
+    );
+    let sess = sess.as_ref();
     let status = t.status.clone();
 
     // Read the status directly. An earlier version inferred `landed` from "no session and
     // not open/in_progress", which quietly called a **cancelled** task landed — the one
     // status that means the opposite.
     let state = State::from_status(&status);
-
-    // The branch this task's work is on: its session's, or — for a swarm task, whose branch
-    // is not a `.jkb/work` session — whichever `branch=` it recorded that still exists.
-    let work_branch = crate::repo::work_branch(sess.map(|s| s.branch.as_str()), branches, existing);
 
     // A terminal task is history: it is not landing, so its commit count cannot change what
     // the row says or what the gate would do, and counting it costs a `git rev-list` per row

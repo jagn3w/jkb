@@ -1771,9 +1771,63 @@ link into $share — SQLite would create the database at the link's target"
     fi
 }
 
+# --- 12. the shell-test runner: every file runs, a failure is named, output stays whole ----------
+# lib.sh's run_shell_tests replaced check.sh's serial `bash "$t"` loop and ci.yml's copy of it. What
+# the loop guaranteed, asked of fixture files rather than the real suites (which would re-enter this
+# one): a failing file fails the run and is named with its status, a file after it still runs, each
+# file's output is shown as one block, a missing file fails, and no files at all is a failure. And
+# the reason it uses xargs rather than `&`: a file's children can still be interrupted — started with
+# `&`, they ignored SIGINT and app-install.test.sh's Ctrl-C case failed.
+case12() {
+    local d="$work/runner" out rc
+    mkdir -p "$d"
+    printf '%s\n' 'echo "a: one"; sleep 0.3; echo "a: two"' >"$d/a.test.sh"
+    printf '%s\n' 'echo "b: before"; exit 3' >"$d/b.test.sh"
+    printf '%s\n' 'echo "c: one"; sleep 0.2; echo "c: two"; touch "$(dirname "$0")/c.ran"' >"$d/c.test.sh"
+    # Interrupts a child of its own and passes only when the interrupt ends it. The child is started
+    # under `set -m`, as app-install.test.sh starts its build, because a plain `&` would itself
+    # ignore SIGINT; under job control it ignores it only if this file already did on entry.
+    printf '%s\n' 'set -m; sleep 5 & k=$!; set +m; sleep 0.2; kill -INT "$k"; wait "$k"; [ "$?" -gt 128 ] || { echo "SIGINT ignored"; exit 1; }' \
+        >"$d/d.test.sh"
+    out="$(run_shell_tests "$d/a.test.sh" "$d/b.test.sh" "$d/c.test.sh" "$d/d.test.sh" 2>&1)"; rc=$?
+    [ "$rc" -ne 0 ] && ok "runner: a failing file fails the run" \
+        || fail "runner: failure swallowed" "rc=$rc: $out"
+    case "$out" in
+        *"$d/b.test.sh (exit 3)"*) ok "runner: the failing file is named with its status" ;;
+        *) fail "runner: failure not named" "$out" ;;
+    esac
+    case "$out" in
+        *"$d/a.test.sh (exit"*|*"$d/c.test.sh (exit"*|*"$d/d.test.sh (exit"*)
+            fail "runner: a passing file named as failed" "$out" ;;
+        *) ok "runner: only the failing file is named" ;;
+    esac
+    [ -e "$d/c.ran" ] && ok "runner: a file after a failing one still runs" \
+        || fail "runner: stopped at the first failure" "$out"
+    case "$out" in
+        *"--- $d/a.test.sh"$'\n'"a: one"$'\n'"a: two"$'\n'"--- $d/b.test.sh"$'\n'"b: before"$'\n'"--- $d/c.test.sh"$'\n'"c: one"$'\n'"c: two"$'\n'"--- $d/d.test.sh"$'\n'*)
+            ok "runner: each file's output is one block, in the order given" ;;
+        *) fail "runner: output interleaved or reordered" "$out" ;;
+    esac
+    case "$out" in
+        *"SIGINT ignored"*) fail "runner: a file's children ignore SIGINT" "$out" ;;
+        *) ok "runner: a file's children can be interrupted" ;;
+    esac
+    out="$(run_shell_tests "$d/a.test.sh" "$d/no-such.test.sh" 2>&1)"; rc=$?
+    [ "$rc" -ne 0 ] && case "$out" in *"$d/no-such.test.sh (exit"*) true ;; *) false ;; esac \
+        && ok "runner: a missing file fails, named (CI's unmatched glob)" \
+        || fail "runner: missing file" "rc=$rc: $out"
+    out="$(run_shell_tests 2>&1)"; rc=$?
+    [ "$rc" -ne 0 ] && ok "runner: no files at all is a failure" \
+        || fail "runner: ran nothing and passed" "$out"
+    out="$(run_shell_tests "$d/a.test.sh" "$d/c.test.sh" 2>&1)"; rc=$?
+    [ "$rc" -eq 0 ] && case "$out" in *"2 shell test file(s) passed"*) true ;; *) false ;; esac \
+        && ok "runner: all passing passes, and says how many ran" \
+        || fail "runner: passing run" "rc=$rc: $out"
+}
+
 # ONE `run_cases`, because the harness requires the call to name every defined case — which is how
 # it catches a case written and never wired up.
 echo "==> scripts/*.sh: a reachable toolchain, and no pipe into a quiet grep"
-run_cases case0 case1 case2 case3 case4 case5 case6 case7 case8 case9 case10 case11
+run_cases case0 case1 case2 case3 case4 case5 case6 case7 case8 case9 case10 case11 case12
 
 finish

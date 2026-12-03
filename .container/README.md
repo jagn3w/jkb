@@ -1402,6 +1402,9 @@ forwards the Vite port to the Mac. No port publishing and no permission change i
   its matcher, and the auto-memory shadow. Those verdicts are driven instead by `verify.sh
   --self-test` from injected facts (`kit_mirror_problems`, `memory_shadow`). Cases for them are open
   work (review round 10).
+  With no usable docker (not on PATH, or its daemon unreachable) it runs nothing and exits 77,
+  never 0: a run that tested nothing must not read as a pass (`scripts/tests/mutate-verify.test.sh`).
+  77 is outside `verify.sh`'s codes, which `--control` passes through.
 - `mutate-verify.sh --control` — **the one way to ask "is this container healthy" from outside**.
   One healthy run, printed verbatim, using the same flags and the same preamble every mutation
   runs against. Do not hand-roll the `docker run`: it needs the seccomp profile, `NET_ADMIN`, both

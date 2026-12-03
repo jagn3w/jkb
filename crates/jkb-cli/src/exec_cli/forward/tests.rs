@@ -211,6 +211,34 @@ fn the_lock_admits_one_forwarder() {
     assert!(lock(&path).unwrap().is_some());
 }
 
+/// A release is immediate even while another thread is spawning processes: a child holds a copy of
+/// the lock's descriptor from its fork to its exec, and a release by close alone waited for it.
+#[test]
+fn the_lock_is_released_while_another_thread_spawns() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let spawning = std::sync::Arc::clone(&stop);
+    let spawner = std::thread::spawn(move || {
+        while !spawning.load(Ordering::Relaxed) {
+            let _ = std::process::Command::new("true").status();
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("exec-forward.lock");
+    let busy = (0..2000)
+        .filter(|_| match lock(&path).unwrap() {
+            Some(held) => {
+                drop(held);
+                lock(&path).unwrap().is_none()
+            }
+            None => true,
+        })
+        .count();
+    stop.store(true, Ordering::Relaxed);
+    spawner.join().unwrap();
+    assert_eq!(busy, 0, "the lock outlived its release");
+}
+
 /// The re-pin check fires when the watched binary is replaced (a new inode, as `mv -f` makes) or
 /// removed, and not while it is the running one.
 #[test]

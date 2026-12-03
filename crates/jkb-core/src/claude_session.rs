@@ -363,6 +363,7 @@ pub fn started_with_inbox(
               inbox_token) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5, ?7, ?8) \
          ON CONFLICT(session, pid, instance) DO UPDATE SET cwd = excluded.cwd, \
+             rowid = (SELECT max(rowid) + 1 FROM claude_sessions), \
              started_at = excluded.started_at, start_source = excluded.start_source, \
              seen_at = excluded.seen_at, ended_at = NULL, end_reason = NULL, \
              inbox_socket = coalesce(excluded.inbox_socket, claude_sessions.inbox_socket), \
@@ -473,6 +474,11 @@ pub struct Target {
 /// instance's part before its `/pidns`), newest start first. A rebuilt container's rows never match:
 /// its boot differs. The only reader of a token.
 ///
+/// Two starts in the same millisecond are ordered by which was recorded last: [`started_with_inbox`]
+/// gives every start — a revival included — the table's next rowid, so `rowid DESC` means "newest"
+/// where `started_at` cannot tell. Ordering such a tie by pid ranked them by an unrelated number, and
+/// the API's forwarder test saw the older inbox first in most runs.
+///
 /// # Errors
 /// A database error, or a stored inbox that no longer validates.
 pub fn inbox_targets(conn: &Connection, session: &str, host_boot: &str) -> Result<Vec<Target>> {
@@ -482,7 +488,7 @@ pub fn inbox_targets(conn: &Connection, session: &str, host_boot: &str) -> Resul
              WHERE session = ?1 AND ended_at IS NULL \
                AND inbox_socket IS NOT NULL AND inbox_token IS NOT NULL \
                AND (instance = ?2 OR substr(instance, 1, length(?2) + 1) = ?2 || '/') \
-             ORDER BY started_at IS NULL, started_at DESC, pid, instance",
+             ORDER BY started_at IS NULL, started_at DESC, rowid DESC",
         )?
         .query_map(params![session, host_boot], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))

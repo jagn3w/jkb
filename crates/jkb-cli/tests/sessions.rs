@@ -7883,6 +7883,517 @@ fn a_vanished_checkout_that_cannot_be_unregistered_refuses_and_frees_the_claim()
     assert!(stderr.contains("worktree remove"), "{stderr}");
     assert!(stderr.contains("never `git worktree prune`"), "{stderr}");
     assert_eq!(claim_of(&f.db, &uid), None, "the run's claim is released");
+    // Refused before git touched it: git empties a registration's entry and only then removes the
+    // directory, so with the registry read-only and the entry writable it left the entry gutted.
+    let entry = registry.join(s["session"].as_str().unwrap());
+    assert!(
+        entry.join("gitdir").exists() && entry.join("HEAD").exists(),
+        "the registration is left whole: {:?}",
+        std::fs::read_dir(&entry).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+    );
+}
+
+/// Another session archives a worker's ADOPTED Claude Code worktree but cannot drop its read-only
+/// registration (inside the sandbox, every entry but the caller's own): the landing still
+/// completes, the entry is left whole, the archived checkout is no longer listed as a session, and
+/// the operator is told the exact host-side command — by path, never a prune. A later `task work`
+/// meets the stale registration holding the branch and names the same command.
+#[cfg(unix)]
+#[test]
+fn an_adopted_worktree_archived_from_another_session_is_no_session_and_names_the_host_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let uid = f.add_task("archived by the coordinator");
+    git(&f.repo, &["branch", "batch-arch", "main"]);
+    let cc = claude_code_worktree(&f.repo, "agent-impl");
+    jkb_in(&f, &cc)
+        .args(["task", "work", &uid, "--onto", "batch-arch"])
+        .assert()
+        .success();
+    commit_in(&cc, "impl.txt", "x\n", "add impl");
+    let lander = claude_code_worktree(&f.repo, "agent-coord");
+    let registry = f.repo.join(".git/worktrees");
+    let entry = registry.join("agent-impl");
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+    mode(&entry, 0o555).unwrap();
+    mode(&registry, 0o555).unwrap();
+
+    let out = jkb_in(&f, &lander)
+        .args(["task", "land", &uid, "--gate", "true", "--no-review"])
+        .output()
+        .unwrap();
+    let sessions = jkb_in(&f, &lander)
+        .args(["task", "sessions", "--json"])
+        .output()
+        .unwrap();
+    let rework = jkb_in(&f, &lander)
+        .args(["task", "work", &uid, "--onto", "batch-arch"])
+        .output()
+        .unwrap();
+    mode(&registry, 0o755).unwrap();
+    mode(&entry, 0o755).unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(f.status_of(&uid), "done");
+    assert!(git(&f.repo, &["ls-tree", "-r", "--name-only", "batch-arch"]).contains("impl.txt"));
+    assert!(!cc.exists(), "the checkout was archived");
+    let remove = format!(
+        "git -C {} worktree remove {}",
+        f.repo.display(),
+        cc.display()
+    );
+    assert!(stderr.contains(&remove), "{stderr}");
+    assert!(stderr.contains("never `git worktree prune`"), "{stderr}");
+    assert!(
+        entry.join("gitdir").exists() && entry.join("jkb-session").exists(),
+        "the registration is left whole"
+    );
+
+    let listed: serde_json::Value = serde_json::from_slice(&sessions.stdout).unwrap();
+    assert!(
+        listed.as_array().unwrap().iter().all(|s| !s["worktree"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("agent-impl")),
+        "the archived checkout is listed as a session: {listed}"
+    );
+
+    // The task is done, so a re-run is refused by the lifecycle before it meets the registration;
+    // reopened, `task work` meets the stale registration holding the branch.
+    assert!(!rework.status.success());
+    f.jkb()
+        .args(["--global", "task", "set", &uid, "--status", "open"])
+        .assert()
+        .success();
+    mode(&entry, 0o555).unwrap();
+    mode(&registry, 0o555).unwrap();
+    let again = jkb_in(&f, &lander)
+        .args(["task", "work", &uid, "--onto", "batch-arch"])
+        .output()
+        .unwrap();
+    mode(&registry, 0o755).unwrap();
+    mode(&entry, 0o755).unwrap();
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(!again.status.success(), "{stderr}");
+    assert!(stderr.contains(&remove), "{stderr}");
+    assert_eq!(claim_of(&f.db, &uid), None, "the run's claim is released");
+}
+
+/// An adopted Claude Code worktree whose directory is gone (archived from another session, or
+/// removed by hand) is no session to `discover`, but git's registration of it still holds the
+/// branch. `abandon` and `land` find it all the same, and drop that registration through the one
+/// disposal rule — so, where `.git/worktrees` is writable (the host), `abandon --delete-branch`
+/// deletes the branch as planned and `land` lands it, rather than ending with a note that the
+/// branch is "checked out" in a worktree nobody can see.
+#[test]
+fn a_vanished_adopted_session_is_unregistered_by_abandon_and_land_on_the_host() {
+    for verb in ["abandon", "land"] {
+        let f = Fixture::new();
+        let uid = f.add_task(&format!("vanished before {verb}"));
+        git(&f.repo, &["branch", "batch-gone", "main"]);
+        let cc = claude_code_worktree(&f.repo, "agent-impl");
+        jkb_in(&f, &cc)
+            .args(["task", "work", &uid, "--onto", "batch-gone"])
+            .assert()
+            .success();
+        commit_in(&cc, "impl.txt", "x\n", "add impl");
+        let branch = git(&cc, &["symbolic-ref", "--short", "HEAD"]);
+        std::fs::remove_dir_all(&cc).unwrap();
+        let out = if verb == "abandon" {
+            f.jkb()
+                .args(["--json", "task", "abandon", &uid, "--delete-branch"])
+                .output()
+                .unwrap()
+        } else {
+            f.jkb()
+                .args([
+                    "--json",
+                    "task",
+                    "land",
+                    &uid,
+                    "--gate",
+                    "true",
+                    "--no-review",
+                ])
+                .output()
+                .unwrap()
+        };
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{verb}: {out:?}");
+        assert!(!stderr.contains("checked out"), "{verb}: {stderr}");
+        // Both reports carry the field, null because nothing is owed.
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            report["registration_kept"],
+            serde_json::Value::Null,
+            "{verb}: nothing is owed: {report}"
+        );
+        assert!(
+            report.get("registration_kept").is_some(),
+            "{verb}: {report}"
+        );
+        if verb == "abandon" {
+            // Nothing was removed by this run: the checkout was already gone.
+            assert_eq!(report["worktree_removed"], false, "{report}");
+        }
+        assert!(
+            !f.repo.join(".git/worktrees/agent-impl").exists(),
+            "{verb}: the registration is dropped"
+        );
+        assert!(
+            git(&f.repo, &["branch", "--list", &branch]).is_empty(),
+            "{verb}: the branch is deleted"
+        );
+        if verb == "land" {
+            assert_eq!(f.status_of(&uid), "done");
+            assert!(
+                git(&f.repo, &["ls-tree", "-r", "--name-only", "batch-gone"]).contains("impl.txt")
+            );
+        } else {
+            assert_eq!(f.status_of(&uid), "open");
+        }
+    }
+}
+
+/// The same vanished adopted session, abandoned where its registration cannot be dropped (its
+/// `.git/worktrees` entry read-only, as every other worktree's is inside the sandbox): the entry is
+/// left whole, and the note names the host-side command and the branch deletion it still blocks —
+/// not that the branch is "checked out".
+#[cfg(unix)]
+#[test]
+fn a_vanished_adopted_session_abandoned_in_the_sandbox_names_the_host_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let uid = f.add_task("vanished, abandoned in the sandbox");
+    git(&f.repo, &["branch", "batch-gone", "main"]);
+    let cc = claude_code_worktree(&f.repo, "agent-impl");
+    jkb_in(&f, &cc)
+        .args(["task", "work", &uid, "--onto", "batch-gone"])
+        .assert()
+        .success();
+    commit_in(&cc, "impl.txt", "x\n", "add impl");
+    let branch = git(&cc, &["symbolic-ref", "--short", "HEAD"]);
+    std::fs::remove_dir_all(&cc).unwrap();
+    let registry = f.repo.join(".git/worktrees");
+    let entry = registry.join("agent-impl");
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+    mode(&entry, 0o555).unwrap();
+    mode(&registry, 0o555).unwrap();
+    let out = f
+        .jkb()
+        .args(["--json", "task", "abandon", &uid, "--delete-branch"])
+        .output()
+        .unwrap();
+    mode(&registry, 0o755).unwrap();
+    mode(&entry, 0o755).unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{out:?}");
+    let remove = format!(
+        "git -C {} worktree remove {}",
+        f.repo.display(),
+        cc.display()
+    );
+    assert!(stderr.contains(&remove), "{stderr}");
+    // The --json report carries the same remedy, and claims no removal: the checkout was already
+    // gone, and git still registers it.
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let kept = report["registration_kept"].as_str().unwrap_or_default();
+    assert!(kept.contains(&remove), "{report}");
+    assert_eq!(report["worktree_removed"], false, "{report}");
+    assert!(stderr.contains(&format!("branch -D {branch}")), "{stderr}");
+    assert!(!stderr.contains("checked out"), "{stderr}");
+    assert!(entry.join("gitdir").exists(), "the entry is left whole");
+    assert_eq!(f.status_of(&uid), "open");
+}
+
+/// The In Flight row and `jkb task land` agree about a vanished adopted session: the row names the
+/// registration's checkout rather than calling the task "being built elsewhere… not through
+/// `jkb task land`", and the command then lands it. Both resolve the session by one rule.
+#[test]
+fn the_row_and_land_agree_about_a_vanished_adopted_session() {
+    let f = Fixture::new();
+    let uid = f.add_task("vanished, listed then landed");
+    git(&f.repo, &["branch", "batch-gone", "main"]);
+    let cc = claude_code_worktree(&f.repo, "agent-impl");
+    jkb_in(&f, &cc)
+        .args(["task", "work", &uid, "--onto", "batch-gone"])
+        .assert()
+        .success();
+    commit_in(&cc, "impl.txt", "x\n", "add impl");
+    std::fs::remove_dir_all(&cc).unwrap();
+
+    let rows = f.staging(&[]);
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|b| b["tasks"].as_array().cloned().unwrap_or_default())
+        .find(|t| t["uid"] == serde_json::json!(uid))
+        .unwrap_or_default();
+    let blocked = row["land_blocked"].as_str().unwrap_or_default();
+    assert!(
+        !blocked.contains("no session checkout"),
+        "the row refused a task `land` lands: {rows}"
+    );
+    assert_eq!(
+        row["worktree"],
+        serde_json::json!(cc.display().to_string()),
+        "{rows}"
+    );
+    assert_eq!(row["commits"], 1, "{rows}");
+
+    f.jkb()
+        .args(["task", "land", &uid, "--gate", "true", "--no-review"])
+        .assert()
+        .success();
+    assert_eq!(f.status_of(&uid), "done");
+}
+
+/// `abandon --json` of a live session it archives says the worktree was removed, and owes nothing.
+#[test]
+fn abandon_json_reports_a_removed_worktree_and_no_kept_registration() {
+    let f = Fixture::new();
+    let uid = f.add_task("abandoned live");
+    git(&f.repo, &["branch", "batch-live", "main"]);
+    let cc = claude_code_worktree(&f.repo, "agent-live");
+    jkb_in(&f, &cc)
+        .args(["task", "work", &uid, "--onto", "batch-live"])
+        .assert()
+        .success();
+    let out = f
+        .jkb()
+        .args(["--json", "task", "abandon", &uid])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["worktree_removed"], true, "{report}");
+    assert_eq!(
+        report["registration_kept"],
+        serde_json::Value::Null,
+        "{report}"
+    );
+    assert!(report.get("registration_kept").is_some(), "{report}");
+}
+
+/// `abandon --json` of a session it archives where git's registration cannot be dropped (its
+/// `.git/worktrees` entry read-only, as inside the sandbox): `registration_kept` carries the
+/// host-side command printed on stderr, and the worktree is not reported removed — git still lists
+/// it, and it still holds the branch.
+#[cfg(unix)]
+#[test]
+fn abandon_json_reports_a_kept_registration_of_an_archived_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+    let f = Fixture::new();
+    let uid = f.add_task("archived, registration kept");
+    let s = f.work(&uid);
+    let wt = PathBuf::from(s["worktree"].as_str().unwrap());
+    let entry = f
+        .repo
+        .join(".git/worktrees")
+        .join(s["session"].as_str().unwrap());
+    mode(&entry, 0o555).unwrap();
+    let out = f
+        .jkb()
+        .args(["--json", "task", "abandon", &uid])
+        .output()
+        .unwrap();
+    mode(&entry, 0o755).unwrap();
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(!wt.exists(), "the checkout is archived: {out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let kept = report["registration_kept"].as_str().unwrap_or_default();
+    assert!(
+        kept.contains("worktree remove") && stderr.contains(kept),
+        "the same remedy as stderr: {report} / {stderr}"
+    );
+    assert_eq!(report["worktree_removed"], false, "{report}");
+}
+
+/// A worker landing its OWN adopted session from inside it, inside the sandbox (`.git/worktrees`
+/// read-only), is refused before anything moves — before the review gate, so the refusal is this
+/// one and not the review's — and told who lands it instead. A session is never the graft tree of
+/// its own landing, and `.jkb/graft` cannot be made there. On the host (the registry writable) the
+/// same landing, from the same worktree, goes ahead in `.jkb/graft` as ever.
+#[cfg(unix)]
+#[test]
+fn a_worker_landing_its_own_session_in_the_sandbox_is_refused_before_anything_moves() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let uid = f.add_task("landed from its own worktree");
+    git(&f.repo, &["branch", "batch-own", "main"]);
+    let cc = claude_code_worktree(&f.repo, "agent-impl");
+    jkb_in(&f, &cc)
+        .args(["task", "work", &uid, "--onto", "batch-own"])
+        .assert()
+        .success();
+    commit_in(&cc, "own.txt", "x\n", "add own");
+    let branch = git(&cc, &["symbolic-ref", "--short", "HEAD"]);
+    let head = git(&cc, &["rev-parse", "HEAD"]);
+    let target = git(&f.repo, &["rev-parse", "batch-own"]);
+    let status = f.status_of(&uid);
+    let ran = f.repo.parent().unwrap().join("gate-ran");
+    let gate = format!("touch {}", ran.display());
+    let registry = f.repo.join(".git/worktrees");
+    let mode = |m: u32| std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(m));
+
+    mode(0o555).unwrap();
+    let out = jkb_in(&f, &cc)
+        .args(["task", "land", &uid, "--gate", &gate])
+        .output()
+        .unwrap();
+    mode(0o755).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr.contains("nothing was changed"), "{stderr}");
+    assert!(stderr.contains("is the session being landed"), "{stderr}");
+    assert!(stderr.contains("merge queue"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("`jkb task land {uid}` from the host")),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("review"),
+        "refused before the review gate: {stderr}"
+    );
+    assert_eq!(git(&cc, &["symbolic-ref", "--short", "HEAD"]), branch);
+    assert_eq!(git(&cc, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git(&f.repo, &["rev-parse", "batch-own"]),
+        target,
+        "onto unmoved"
+    );
+    assert_eq!(f.status_of(&uid), status, "the task is where it was");
+    assert_ne!(status, "done");
+    assert!(!ran.exists(), "no gate ran");
+    assert!(
+        !f.repo.join(".jkb/graft").exists(),
+        "no graft tree was made"
+    );
+
+    // The host: the same landing from the same worktree grafts in `.jkb/graft` and lands.
+    let out = jkb_in(&f, &cc)
+        .args(["task", "land", &uid, "--gate", &gate, "--no-review"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(ran.exists(), "the gate ran");
+    assert_eq!(f.status_of(&uid), "done");
+    assert!(git(&f.repo, &["ls-tree", "-r", "--name-only", "batch-own"]).contains("own.txt"));
+}
+
+/// A session whose checkout is already gone, and whose registration cannot be dropped from here
+/// (its `.git/worktrees` entry read-only, as every other worktree's is inside the sandbox): `land`
+/// and `abandon` still finish, leave the entry whole, and name the host-side command — by path,
+/// never a prune — with the branch deletion the registration still blocks. Neither swallows it.
+#[cfg(unix)]
+#[test]
+fn a_gone_session_whose_registration_cannot_be_dropped_names_the_host_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+    for verb in ["land", "abandon"] {
+        let f = Fixture::new();
+        let uid = f.add_task(&format!("gone before {verb}"));
+        let s = f.work(&uid);
+        let wt = PathBuf::from(s["worktree"].as_str().unwrap());
+        let branch = s["branch"].as_str().unwrap().to_owned();
+        commit_in(&wt, "gone.txt", "x\n", "add gone");
+        let entry = f
+            .repo
+            .join(".git/worktrees")
+            .join(s["session"].as_str().unwrap());
+        mode(&entry, 0o555).unwrap();
+        let out = if verb == "land" {
+            // Removed while the gate runs: the landing's already-gone arm.
+            let gate = format!("rm -rf {}", wt.display());
+            f.jkb()
+                .args([
+                    "--json",
+                    "task",
+                    "land",
+                    &uid,
+                    "--gate",
+                    &gate,
+                    "--no-review",
+                ])
+                .output()
+                .unwrap()
+        } else {
+            std::fs::remove_dir_all(&wt).unwrap();
+            f.jkb()
+                .args(["task", "abandon", &uid, "--delete-branch"])
+                .output()
+                .unwrap()
+        };
+        mode(&entry, 0o755).unwrap();
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{verb}: {out:?}");
+        let remove = format!(
+            "git -C {} worktree remove {}",
+            f.repo.display(),
+            wt.display()
+        );
+        assert!(stderr.contains(&remove), "{verb}: {stderr}");
+        assert!(
+            stderr.contains("never `git worktree prune`"),
+            "{verb}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("branch -D {branch}")),
+            "{verb}: the branch deletion it still blocks: {stderr}"
+        );
+        assert!(
+            entry.join("gitdir").exists(),
+            "{verb}: the entry is left whole"
+        );
+        assert_eq!(
+            f.status_of(&uid),
+            if verb == "land" { "done" } else { "open" },
+            "{verb}"
+        );
+        if verb == "land" {
+            // The --json report carries the same remedy, not only stderr.
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let kept = report["registration_kept"].as_str().unwrap_or_default();
+            assert!(kept.contains(&remove), "{report}");
+        }
+    }
+}
+
+/// The same already-gone arm, for a checkout somebody else removed AND unregistered while the gate
+/// ran: there is nothing left to drop — `git worktree remove` on it fails, but only because git no
+/// longer lists it — so nothing is owed to the operator and no host command is printed.
+#[test]
+fn a_gone_and_unregistered_session_owes_no_host_command() {
+    let f = Fixture::new();
+    let uid = f.add_task("gone and unregistered");
+    let s = f.work(&uid);
+    let wt = s["worktree"].as_str().unwrap().to_owned();
+    commit_in(Path::new(&wt), "gone.txt", "x\n", "add gone");
+    let gate = format!("git -C {} worktree remove --force {wt}", f.repo.display());
+    let out = f
+        .jkb()
+        .args(["task", "land", &uid, "--gate", &gate, "--no-review"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !Path::new(&wt).exists(),
+        "the premise: removed during the gate"
+    );
+    assert_eq!(f.status_of(&uid), "done");
+    assert!(!stderr.contains("worktree remove"), "{stderr}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("dropped its registration"),
+        "{out:?}"
+    );
 }
 
 /// Agent branches deleted before the record sweep are reported even when that sweep then fails.

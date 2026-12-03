@@ -35,6 +35,14 @@ const CC_WORKTREES: [&str; 2] = [".claude", "worktrees"];
 /// (`agent-<id>`), and the session's identity is the `task/<name>` branch jkb recorded adopting it
 /// for ([`mark_adopted`]) and checked out in it.
 const SESSION_ROOTS: [[&str; 2]; 2] = [[JKB_DIR, WORK_DIR], CC_WORKTREES];
+/// **Every directory git must ignore for sessions to leave the main checkout clean**, as path
+/// components under the repo root — the one list [`ensure_excluded`] writes to the repository's
+/// `info/exclude`. Beside [`SESSION_ROOTS`] because it covers them: `.jkb` whole (its `work`
+/// sessions, and the `base`, `graft` and `archive` checkouts beside them), and Claude Code's
+/// worktree root, which a repository's own `.gitignore` need not name — an unignored worktree
+/// there makes the main checkout read dirty, which refuses a landing whose target is checked out
+/// in it.
+const EXCLUDED_ROOTS: [&[&str]; 2] = [&[JKB_DIR], &CC_WORKTREES];
 /// The branch prefix Claude Code gives the worktrees it makes for its agents. It removes the
 /// worktree of an agent that changed nothing when the agent stops, and leaves the branch behind.
 pub const AGENT_BRANCH_PREFIX: &str = "worktree-agent-";
@@ -124,6 +132,11 @@ impl OwnWorktree {
     /// moving it off that branch, or carrying its edits onto a task branch, is the harm this rule
     /// exists to prevent. Callers fall back to `.jkb/work` / `.jkb/graft` when this refuses; where
     /// those cannot be made (the sandbox) they report this sentence.
+    ///
+    /// **No exceptions** — not even for a landing of the session this worktree holds. Landing in
+    /// place was built and withdrawn: the gate would run in, and a failure would strand, the tree
+    /// the worker is working in. Inside the sandbox that landing is refused up front instead
+    /// (`land_preflight`), naming the merge queue or the host.
     #[must_use]
     pub fn refusal(&self, onto: Option<&str>) -> Option<String> {
         let path = self.path.display();
@@ -471,28 +484,31 @@ pub struct Session {
     pub branch: String,
 }
 
-/// Make git ignore `.jkb/` in this repo, locally.
+/// Make git ignore every [`EXCLUDED_ROOTS`] directory (`/.jkb/`, `/.claude/worktrees/`) in this
+/// repo, locally.
 ///
 /// Session worktrees live inside the repo, so without this the very first session makes the
 /// working tree dirty — and `land` refuses a dirty target, because it fast-forwards it.
 /// The exclusion goes in `.git/info/exclude` rather than `.gitignore`: it is local, needs no
 /// commit, and jkb has no business editing a tracked file in someone else's repo.
 ///
-/// This **appends** and never rewrites. Read the file to decide whether the entry is already
+/// This **appends** and never rewrites. Read the file to decide which entries are already
 /// there, by all means — but a read that failed must not become an empty `current` that a
 /// whole-file write then makes true, destroying ignore rules jkb did not author. Appending
 /// makes the worst case a duplicate line, which git ignores.
 ///
 /// # Errors
-/// Returns an error if the entry cannot be appended.
+/// Returns an error if the entries cannot be appended.
 pub fn ensure_excluded(repo_root: &Path) -> Result<()> {
-    let exclude = repo_root.join(".git").join("info").join("exclude");
-    let Some(parent) = exclude.parent() else {
+    // Where git keeps it: the repository's common directory, which is `<repo>/.git` except in a
+    // repository whose `.git` is a gitfile (`--separate-git-dir`) — there `<repo>/.git/info` is no
+    // directory at all, and the exclusion was silently never written.
+    let Some((_, common)) = gitrepo::git_dirs(repo_root)? else {
         return Ok(());
     };
-    // A linked worktree's `.git` is a file, so this only applies in the main copy — which is
-    // the only place `repo_root` ever points (see `gitrepo::main_root`).
-    if !parent.exists() {
+    let info = common.join("info");
+    let exclude = info.join("exclude");
+    if !info.exists() {
         return Ok(());
     }
     // Bytes, not `read_to_string`: an exclude file in some other encoding is still a file
@@ -504,8 +520,12 @@ pub fn ensure_excluded(repo_root: &Path) -> Result<()> {
     // marker in its own `exclude_known_markers` — so this marker must never be added to that
     // list, or a `setup.sh` run would retract the rule that keeps every session worktree out
     // of `git status`. `scripts/tests/git-hooks.test.sh` case6i pins that from the other side.
-    let entry = format!("/{JKB_DIR}/");
-    if text.lines().any(|l| l.trim() == entry) {
+    let missing: Vec<String> = EXCLUDED_ROOTS
+        .iter()
+        .map(|parts| format!("/{}/", parts.join("/")))
+        .filter(|entry| !text.lines().any(|l| l.trim() == entry))
+        .collect();
+    if missing.is_empty() {
         return Ok(());
     }
     let sep = if current.is_empty() || current.ends_with(b"\n") {
@@ -518,8 +538,12 @@ pub fn ensure_excluded(repo_root: &Path) -> Result<()> {
         .append(true)
         .open(&exclude)
         .with_context(|| format!("opening {}", exclude.display()))?;
-    write!(file, "{sep}# jkb task sessions (git worktrees)\n{entry}\n")
-        .with_context(|| format!("appending to {}", exclude.display()))?;
+    write!(
+        file,
+        "{sep}# jkb task sessions (git worktrees)\n{}\n",
+        missing.join("\n")
+    )
+    .with_context(|| format!("appending to {}", exclude.display()))?;
     Ok(())
 }
 
@@ -587,6 +611,21 @@ pub fn discover(repo_root: &Path) -> Result<Vec<Session>> {
         if here.starts_with(&cc_root) && !adopted_for(repo_root, &wt.path, &branch) {
             continue;
         }
+        // AN ADOPTED CHECKOUT PROVEN GONE IS NO SESSION. Claude Code unregisters the worktrees it
+        // removes, so a registration under its root whose directory is gone is what a disposal
+        // left: archived by another session inside the sandbox, which cannot drop that worktree's
+        // read-only `.git/worktrees` entry (`archive::dispose` names the host command), or removed
+        // by hand. Counted, it was listed as live for ever. A `.jkb/work` registration is still
+        // counted, because `task work`, `abandon` and `land` each drop its registration when they
+        // meet it; for this root `task work` asks [`vanished_holder`] instead. Proven gone only:
+        // a directory this process cannot stat is still a session.
+        if here.starts_with(&cc_root)
+            && crate::presence::present_under(&wt.path, repo_root)
+                .fact()
+                .is_no()
+        {
+            continue;
+        }
         out.push(Session {
             name: name.to_owned(),
             worktree: wt.path,
@@ -595,6 +634,74 @@ pub fn discover(repo_root: &Path) -> Result<Vec<Session>> {
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
+}
+
+/// The session checkout git still registers on `branch` although its directory is proven gone —
+/// the registration [`discover`] does not count as a session (an adopted Claude Code worktree
+/// another session archived), which still holds `branch`: git refuses to check a branch out
+/// anywhere else while a registration has it, even one whose directory is gone (measured on git
+/// 2.51.1). `task work` drops it, or names the host command, before opening the session again.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed.
+pub fn vanished_holder(repo_root: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    Ok(vanished(repo_root)?
+        .into_iter()
+        .find(|s| s.branch == branch)
+        .map(|s| s.worktree))
+}
+
+/// Every registration [`vanished_holder`] would find, read with ONE `git worktree list`, as the
+/// [`Session`] each was: what `abandon` and `land` dispose of when [`discover`] finds no session on
+/// a task's work branch, and what the In Flight row reports about the same task.
+///
+/// Its checkout is proven gone, so the disposal each runs is its already-gone arm, which drops the
+/// registration through `archive::unregister` — or, where that cannot be done from here, names the
+/// host-side command. Without it the registration went unmentioned and kept holding the branch:
+/// `abandon --delete-branch` then reported the branch "checked out", and on the host, where it
+/// could have been dropped, it never was.
+///
+/// Consulted for a task's work by the one resolver, `repo::resolve_work`, never by `land` or
+/// `abandon` on their own (`task work` asks [`vanished_holder`] for the branch it is opening):
+/// asked at those two call sites only, it left the In Flight row calling the task "being built
+/// elsewhere… not through `jkb task land`" while `jkb task land` found and landed it.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed.
+pub fn vanished(repo_root: &Path) -> Result<Vec<Session>> {
+    Ok(vanished_in(
+        repo_root,
+        &gitrepo::worktrees(repo_root)?.unwrap_or_default(),
+    ))
+}
+
+/// [`vanished`] over a worktree listing the caller has already read — the In Flight listing reads
+/// it once for every row.
+pub fn vanished_in(repo_root: &Path, worktrees: &[gitrepo::Worktree]) -> Vec<Session> {
+    let roots: Vec<PathBuf> = session_roots(repo_root)
+        .iter()
+        .map(|r| canonical(r))
+        .collect();
+    worktrees
+        .iter()
+        .filter_map(|wt| {
+            let branch = wt.branch.clone()?;
+            let here = canonical(&wt.path);
+            (roots.iter().any(|r| here.starts_with(r) && here != *r)
+                && crate::presence::present_under(&wt.path, repo_root)
+                    .fact()
+                    .is_no())
+            .then(|| Session {
+                name: wt
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                worktree: wt.path.clone(),
+                branch,
+            })
+        })
+        .collect()
 }
 
 /// A directory under a session root ([`session_roots`]) that git does not list as a worktree.
@@ -1584,6 +1691,38 @@ mod tests {
         assert_eq!(tip(), grafted);
     }
 
+    /// A Claude Code worktree does not make the main checkout read dirty once jkb has excluded its
+    /// roots, in a repository whose own `.gitignore` names neither — and a second call appends
+    /// nothing.
+    #[test]
+    fn excluding_covers_the_claude_code_worktree_root() {
+        let t = tempfile::tempdir().unwrap();
+        let (repo, _cc) = with_cc(t.path(), "agent-abc");
+        assert!(!repo.join(".gitignore").exists(), "the premise");
+        let dirty = || crate::gitrepo::is_dirty(&repo, &repo).unwrap();
+        super::ensure_excluded(&repo).unwrap();
+        assert!(
+            dirty().is_no(),
+            "{}",
+            git(&repo, &["status", "--porcelain"])
+        );
+        let exclude = repo.join(".git/info/exclude");
+        let once = fs::read_to_string(&exclude).unwrap();
+        for entry in ["/.jkb/", "/.claude/worktrees/"] {
+            assert_eq!(once.lines().filter(|l| *l == entry).count(), 1, "{once}");
+        }
+        super::ensure_excluded(&repo).unwrap();
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), once);
+
+        // An older exclusion naming only `.jkb/` gains the missing entry, and keeps the rest.
+        fs::write(&exclude, "# mine\n/.jkb/\n").unwrap();
+        super::ensure_excluded(&repo).unwrap();
+        let after = fs::read_to_string(&exclude).unwrap();
+        assert!(after.starts_with("# mine\n/.jkb/\n"), "{after}");
+        assert_eq!(after.lines().filter(|l| *l == "/.jkb/").count(), 1);
+        assert!(after.lines().any(|l| l == "/.claude/worktrees/"), "{after}");
+    }
+
     /// A stray directory under `.claude/worktrees` is untracked, as one under `.jkb/work` is.
     #[test]
     fn a_stray_directory_under_claude_worktrees_is_untracked() {
@@ -1635,6 +1774,131 @@ mod tests {
         assert!(git_dir.join("worktrees/agent-1/jkb-session").exists());
         assert!(super::adopted_for(&repo, &cc, "task/sep"));
         assert!(!super::adopted_for(&repo, &cc, "task/other"));
+    }
+
+    /// A separate git directory that is ITSELF named `.git` (`--separate-git-dir
+    /// /srv/store/proj/.git`): its parent is not the checkout, so a session's main checkout is the
+    /// one its own path names and git confirms, not the git directory's parent.
+    #[test]
+    fn a_separate_git_dir_named_dot_git_does_not_make_its_parent_the_main_checkout() {
+        use crate::gitrepo::main_root;
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("code/proj");
+        let git_dir = t.path().join("store/proj/.git");
+        fs::create_dir_all(git_dir.parent().unwrap()).unwrap();
+        git(
+            t.path(),
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                &git_dir.to_string_lossy(),
+                &repo.to_string_lossy(),
+            ],
+        );
+        fs::write(repo.join("base.txt"), "base").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let wt = repo.join(".jkb/work/sess");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "task/sess",
+                &wt.to_string_lossy(),
+                "main",
+            ],
+        );
+        for dir in [&repo, &wt] {
+            let main = main_root(dir).unwrap().expect("a repository");
+            assert!(
+                same_path(&main, &repo),
+                "{} resolves to {}, not {}",
+                dir.display(),
+                main.display(),
+                repo.display()
+            );
+        }
+    }
+
+    /// In a repository whose `.git` is a gitfile (`--separate-git-dir`), the main checkout is
+    /// resolved from git, not from the git directory's parent: a session under either root passes
+    /// the layout check, names the checkout as its repository, and is listed; and the exclusion is
+    /// written where git reads it.
+    #[test]
+    fn sessions_work_in_a_repository_with_a_separate_git_dir() {
+        use crate::gitrepo::{git_dirs, main_root, switch_in_place};
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        let git_dir = t.path().join("elsewhere.git");
+        git(
+            t.path(),
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                &git_dir.to_string_lossy(),
+                &repo.to_string_lossy(),
+            ],
+        );
+        fs::write(repo.join("base.txt"), "base").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let wt = repo.join(".jkb/work/sess");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "task/sess",
+                &wt.to_string_lossy(),
+                "main",
+            ],
+        );
+        let cc = repo.join(".claude/worktrees/agent-1");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &cc.to_string_lossy(),
+                "main",
+            ],
+        );
+
+        for dir in [&repo, &wt, &wt.join("sub"), &cc] {
+            fs::create_dir_all(dir).unwrap();
+            assert!(git_dirs(dir).unwrap().is_some(), "{} passes", dir.display());
+            let main = main_root(dir).unwrap().expect("a repository");
+            assert!(
+                same_path(&main, &repo),
+                "{} -> {}",
+                dir.display(),
+                main.display()
+            );
+        }
+        switch_in_place(&repo, &cc, "task/adopted", "main").unwrap();
+        assert_eq!(names(&repo), ["adopted", "sess"]);
+
+        super::ensure_excluded(&repo).unwrap();
+        let exclude = fs::read_to_string(git_dir.join("info/exclude")).unwrap();
+        assert!(exclude.lines().any(|l| l == "/.jkb/"), "{exclude}");
+        assert!(
+            crate::gitrepo::is_dirty(&repo, &repo).unwrap().is_no(),
+            "{}",
+            git(&repo, &["status", "--porcelain"])
+        );
     }
 
     /// A session root that cannot be read is reported, and does not hide what the other holds.

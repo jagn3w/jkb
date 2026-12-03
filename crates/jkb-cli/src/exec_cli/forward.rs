@@ -224,7 +224,20 @@ fn unexpected(op: &str, r: &Response) -> ApiError {
 
 /// The forwarder's single-instance lock: held while the value lives.
 #[derive(Debug)]
-pub struct Lock(#[allow(dead_code)] std::fs::File);
+pub struct Lock(std::fs::File);
+
+/// Releases with an explicit `LOCK_UN` rather than by closing the descriptor. A `flock` belongs to the
+/// open file description, and a process spawned by another thread holds a copy of every descriptor
+/// from its fork until its exec closes the close-on-exec ones; a release by close alone left the lock
+/// held for that window, and the next taker found it busy (reproduced: a loop of take, drop, take
+/// beside a thread spawning `true` failed within its first few hundred rounds). `LOCK_UN` releases the
+/// description itself, whoever else holds a descriptor to it.
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // A failed unlock leaves only the close, which still releases once every copy is closed.
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
 
 /// Take the lock at `path`, or `None` when another live forwarder holds it.
 ///

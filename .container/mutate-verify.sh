@@ -16,6 +16,17 @@
 # Needs a Docker host and the image built (`docker build -t jkb-dev .container`), so the mutation
 # run is this change's #[ignore] test — the host-side static checks live in check-config.sh.
 #
+# Exit codes:
+#   0   every guard was watched failing (or, with --control, the container passed verify.sh)
+#   1   a guard did not fire, or the control itself is broken
+#   2   a usage error, or the image named does not exist
+#   77  NOTHING WAS TESTED: docker is not on PATH, or its daemon is not reachable. Distinct from 0
+#       because a run that verified nothing must never read as a pass to whatever ran it, and from
+#       1 and 2 because no guard failed and the command was well-formed. 77 is the conventional
+#       "skipped" code (automake's test driver), and it is outside verify.sh's own codes, which
+#       --control passes through.
+#   --shell: the command's own exit code, once docker is usable.
+#
 # NO MODE HERE RUNS WITHOUT DOCKER any more. `--print-flags` existed so check-config.sh could
 # compare the control's assembled flags against container.json on every ./scripts/check.sh -- and
 # under D54.1 the control no longer assembles anything: it asks `run.sh --print-args --posture`,
@@ -63,7 +74,7 @@ fi
 # Desktop installed but not running — and every mutation then printed MISSED with exit 125 before
 # the control finally said they were unattributable. Ten container starts to deliver the exact
 # ten-broken-guards alarm this block exists to remove, for the same fact about the host that the
-# PATH case reports as a clean skip.
+# PATH case reports as a skip -- exit 77, never 0: a run that tested nothing is not a pass.
 #
 # THE SUBJECT HAS TO EXIST, and be named on purpose, for the same reason: without the image check,
 # an image that is not there produces nine MISSED lines and three BUILD-FAILED blocks before the
@@ -75,13 +86,13 @@ if true; then
     if ! command -v docker >/dev/null 2>&1; then
         echo "=== container guards ==="
         echo "   (skipped: docker is not on PATH — try: export PATH=\"\$HOME/.docker/bin:\$PATH\")"
-        echo "   Nothing was verified. This is NOT a passing result, and not a failing one either."
-        exit 0
+        echo "   NOTHING WAS TESTED: no container guard ran. This is NOT a passing result (exit 77)."
+        exit 77
     elif ! docker info >/dev/null 2>&1; then
         echo "=== container guards ==="
         echo "   (skipped: the Docker daemon is not reachable — is Docker Desktop running?)"
-        echo "   Nothing was verified. This is NOT a passing result, and not a failing one either."
-        exit 0
+        echo "   NOTHING WAS TESTED: no container guard ran. This is NOT a passing result (exit 77)."
+        exit 77
     fi
     if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
         echo "=== container guards ==="
@@ -849,7 +860,7 @@ control_ok=no
 # the harness with a diagnosis blaming the container.
 control_phrase="$(grep -oE "printf 'every failure above is [^\\']*" "$REPO/.container/verify.sh" \
     | sed -n "1s/^printf '//p" \
-    | sed -n '1{s/\\\\n$//;p}')"
+    | sed -n '1{s/\\\\n$//;p;}')"
 if [ -z "$control_phrase" ]; then
     printf '\033[31mverify.sh no longer prints an accepted-failure summary line, so this control\n'
     printf 'cannot tell a legitimate exit 3 from a broken container\033[0m\n'

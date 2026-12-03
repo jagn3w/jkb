@@ -401,6 +401,27 @@ mod tests {
     use super::Db;
     use crate::item::{upsert, NewItem};
 
+    /// The bundled `SQLite` is built without memory statistics (`.cargo/config.toml`'s
+    /// `LIBSQLITE3_FLAGS`): with them, every allocation takes one process-wide mutex, and the test
+    /// suite spent most of its time queued on it. A build that lost the flag — the config moved, or
+    /// an environment `LIBSQLITE3_FLAGS` that does not carry it — fails here rather than only
+    /// getting slower.
+    #[test]
+    fn the_bundled_sqlite_keeps_no_memory_statistics() {
+        let db = Db::open_in_memory().unwrap();
+        let options: Vec<String> = db
+            .read(|c| {
+                let mut stmt = c.prepare("PRAGMA compile_options")?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        assert!(
+            options.iter().any(|o| o == "DEFAULT_MEMSTATUS=0"),
+            "{options:?}"
+        );
+    }
+
     /// The guard is asked under the write lock, not before taking it. `stale` starts its write while
     /// `newer` holds the lock mid-migration, and blocks; `newer` then commits the migration. Asked
     /// before the lock, `stale` would have read the old history, passed, and written after the

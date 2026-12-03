@@ -594,7 +594,10 @@ impl LegacyOutlook {
     }
 }
 
-/// Cancel the pending removal of `worktree`, if one is recorded.
+/// Cancel the pending removal of `worktree`, task `uid`'s checkout, if one is recorded.
+///
+/// The cancel names `uid` because a caller held to one task may cancel only that task's records: a
+/// record here naming another task is skipped by the daemon, and refused below.
 ///
 /// A RECORD IS A PROMISE WITH A CANCEL. Without this the only way a record ended was something
 /// destructive happening, and a session legitimately brought back to life still had one: `jkb
@@ -608,7 +611,7 @@ impl LegacyOutlook {
 ///
 /// # Errors
 /// Returns an error if a sweep is running, or the store cannot be read, or the cancel fails.
-pub fn revoke(stores: &Stores<'_>, worktree: &Path) -> Result<bool> {
+pub fn revoke(stores: &Stores<'_>, uid: &str, worktree: &Path) -> Result<bool> {
     // REFUSED WHILE A SWEEP RUNS. A sweep already in flight is working from a snapshot taken before
     // this removal: it archives the checkout `task work` is at that moment handing back, and
     // re-writes the record this deleted. Refusing is the honest outcome — the caller says so and the
@@ -661,17 +664,20 @@ pub fn revoke(stores: &Stores<'_>, worktree: &Path) -> Result<bool> {
         ids.chunks(jkb_api::removals::MAX_CANCEL).collect()
     };
     for batch in batches {
-        let outcome = stores.kb.removal_cancel(batch.to_vec())?;
+        let outcome = stores.kb.removal_cancel(uid, batch.to_vec())?;
         if let Some(holder) = outcome.sweep_holder {
             return Err(refused(&holder, cancelled));
         }
         cancelled += outcome.cancelled;
         // A record for this checkout that this process may not cancel is still owed, so the
-        // checkout is not handed back.
+        // checkout is not handed back. The daemon skips one for either of two reasons and does not
+        // say which, so both are named.
         if !outcome.skipped.is_empty() {
             let e = anyhow::anyhow!(
-            "a pending removal of {} ({}) was recorded where this process may not cancel it — run \
-             `jkb task work` on the host",
+            "a pending removal of {} ({}) may not be cancelled from here, so the checkout is not \
+             handed back. Either the record lies outside the directories this client may name — \
+             run `jkb task work {uid}` on the host — or it names a task other than {uid}: it is \
+             that task's session's, and this checkout is still promised to it",
             worktree.display(),
             outcome
                 .skipped
@@ -862,11 +868,59 @@ pub enum Disposed {
         /// the caller to print. Returned rather than printed here so a caller can tell that
         /// this disposal's verdict on the branch was reached, and must not be re-decided.
         branch_note: Option<String>,
+        /// When git's registration of the moved checkout could not be dropped from here (inside
+        /// the sandbox, another worktree's read-only entry): the sentence for the operator, with
+        /// the host-side command — and the branch deletion, when the plan asked for one, since the
+        /// registration still holds the branch.
+        unregistered: Option<String>,
     },
     /// Nothing moved — this process may not unlink the tree — and a record was left for the
     /// reaper. Carries the refusal, because "it did not work" without the reason is what makes an
     /// operator go looking in the wrong place.
     Deferred(Deferral),
+}
+
+/// Drop git's registration of `worktree`, whose directory is no longer there, by path — or, when
+/// that cannot be done from here and git still lists it, the sentence for the operator with the
+/// host-side command ([`gitrepo::forget_remedy`]), and the branch deletion after it when
+/// `delete_branch`: a registration still there still holds the branch, and git will not delete a
+/// branch a worktree has checked out. `state` says what became of the directory ("is gone", "was
+/// archived to …").
+///
+/// THE ONE PLACE a disposal drops a registration. `land` and `abandon` meeting a checkout somebody
+/// else already removed used to `let _ =` this, so inside the sandbox — where every worktree's
+/// `.git/worktrees` entry but the caller's own is read-only — a registration was left behind, still
+/// holding the branch, and nothing said so. A registration git no longer lists (somebody else
+/// already dropped it) is nothing owed, and says nothing.
+#[must_use]
+pub fn unregister(
+    repo_root: &Path,
+    worktree: &Path,
+    branch: &str,
+    delete_branch: bool,
+    state: &str,
+) -> Option<String> {
+    let e = gitrepo::forget_worktree(repo_root, worktree).err()?;
+    // `Unknown` is reported: a registration that may still be there is the operator's to check.
+    if gitrepo::registers(repo_root, worktree)
+        .unwrap_or(Fact::Unknown)
+        .is_no()
+    {
+        return None;
+    }
+    let then = if delete_branch {
+        format!(
+            ", then delete its branch: `git -C {} branch -D {branch}`",
+            repo_root.display()
+        )
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{} {state}, but git still registers it ({e:#}). {}{then}.",
+        worktree.display(),
+        gitrepo::forget_remedy(repo_root, worktree)
+    ))
 }
 
 /// Dispose of one session worktree, and leave a record either way.
@@ -934,13 +988,32 @@ pub fn dispose(
                     dest.display()
                 );
             }
-            let _ = gitrepo::forget_worktree(repo_root, worktree);
-            let branch_note = if plan.delete_branch {
+            // THE REGISTRATION MAY NOT BE DROPPABLE FROM HERE, and that is not a failure of the
+            // disposal: inside the agent sandbox every worktree's `.git/worktrees` entry but the
+            // caller's own is read-only, so a session disposing of ANOTHER session's adopted
+            // checkout archives it and cannot unregister it. `forget_worktree` refuses that before
+            // git touches the entry, and the operator is told the one host-side command. Discovery
+            // stops counting the archived checkout as a session either way (`session::discover`).
+            let unregistered = unregister(
+                repo_root,
+                worktree,
+                branch,
+                plan.delete_branch,
+                &format!("was archived to {}", dest.display()),
+            );
+            // A registration still there still holds the branch, and git will not delete a branch
+            // a worktree has checked out — so the deletion is the operator's, after theirs, and is
+            // said in the one sentence above rather than as a second, contradictory note.
+            let branch_note = if plan.delete_branch && unregistered.is_none() {
                 delete_disposed_branch(repo_root, branch, entry.head.as_deref())
             } else {
                 None
             };
-            Ok(Disposed::Archived { dest, branch_note })
+            Ok(Disposed::Archived {
+                dest,
+                branch_note,
+                unregistered,
+            })
         }
         // A SESSION CANNOT ARCHIVE ITSELF, and that is the ordinary case rather than an error:
         // the refusal covers the session's own working directories, and every other process — the
@@ -2424,6 +2497,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// The task the records name, `task:t`, in the database at `db`: `revoke` hands its uid to the
+    /// cancel, which resolves it.
+    fn the_task(db: &Path) -> &'static str {
+        jkb_core::Db::open(db)
+            .expect("db")
+            .write_txn("t", |conn, meta| {
+                jkb_core::task::create(
+                    conn,
+                    meta,
+                    &jkb_core::task::NewTask::new(
+                        "task:t",
+                        "t",
+                        jkb_core::task::Under::inbox_of("t"),
+                    ),
+                )
+            })
+            .expect("task");
+        "task:t"
+    }
+
     fn entry(worktree: &Path, repo: &Path) -> Entry {
         Entry {
             worktree: worktree.to_path_buf(),
@@ -2737,6 +2830,7 @@ pub(crate) mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         let db = t.path().join("jkb.db");
         let kb = TestKb::at(&db);
+        let uid = the_task(&db);
         let s = kb.stores();
         let repo = t.path().join("repo");
         let (wt, branch, head) = session(&repo, "sess");
@@ -2761,7 +2855,7 @@ pub(crate) mod tests {
             );
             assert!(r.held.is_empty(), "and holds nothing: {r:?}");
         }
-        assert!(!revoke(&s, &wt).expect("revoke"));
+        assert!(!revoke(&s, uid, &wt).expect("revoke"));
         assert!(marker.exists(), "nothing removed it");
         assert!(s.kb.removals().expect("rows").is_empty(), "nothing took it");
     }
@@ -2801,11 +2895,17 @@ pub(crate) mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         let db = t.path().join("jkb.db");
         let host = TestKb::at(&db);
+        let uid = the_task(&db);
         let wt = t.path().join("repo/.jkb/work/s");
         record(&host.stores(), &entry(&wt, &t.path().join("repo"))).expect("record");
         let client = TestKb::client(&db, &t.path().join("home"));
-        let e = revoke(&client.stores(), &wt).expect_err("refused");
-        assert!(e.to_string().contains("may not cancel"), "{e:#}");
+        let e = revoke(&client.stores(), uid, &wt).expect_err("refused");
+        let e = e.to_string();
+        assert!(e.contains("may not be cancelled from here"), "{e}");
+        assert!(
+            e.contains("on the host") && e.contains("names a task other than task:t"),
+            "both reasons a record is skipped are named: {e}"
+        );
         assert_eq!(host.stores().kb.removals().expect("rows").len(), 1);
     }
 
@@ -2816,12 +2916,13 @@ pub(crate) mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         let db = t.path().join("jkb.db");
         let kb = TestKb::at(&db);
+        let uid = the_task(&db);
         let s = kb.stores();
         let wt = t.path().join("repo/.jkb/work/s");
         for _ in 0..=jkb_api::removals::MAX_CANCEL {
             record(&s, &entry(&wt, &t.path().join("repo"))).expect("record");
         }
-        assert!(revoke(&s, &wt).expect("revoke"));
+        assert!(revoke(&s, uid, &wt).expect("revoke"));
         assert!(s.kb.removals().expect("rows").is_empty());
     }
 
@@ -4701,13 +4802,14 @@ pub(crate) mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         let db = t.path().join("jkb.db");
         let kb = TestKb::at(&db);
+        let uid = the_task(&db);
         let s = kb.stores();
         let repo = t.path().join("repo");
         let (wt, branch, head) = session(&repo, "sess");
         record(&s, &session_entry(&repo, &wt, &branch, &head)).expect("record");
 
         assert!(
-            revoke(&s, &wt).expect("revoke"),
+            revoke(&s, uid, &wt).expect("revoke"),
             "a pending record is cancellable"
         );
         assert!(entries(&s).expect("entries").records.is_empty());
@@ -4720,7 +4822,7 @@ pub(crate) mod tests {
         record(&s, &session_entry(&repo, &wt, &branch, &head)).expect("record");
         reap(&s, RETAIN_DAYS, false).expect("reap");
         assert!(
-            !revoke(&s, &wt).expect("revoke"),
+            !revoke(&s, uid, &wt).expect("revoke"),
             "an archived record is not cancellable"
         );
         assert_eq!(entries(&s).expect("entries").records.len(), 1);
@@ -5046,6 +5148,7 @@ pub(crate) mod tests {
         let t = tempfile::tempdir().expect("tempdir");
         let db = t.path().join("jkb.db");
         let kb = TestKb::at(&db);
+        let uid = the_task(&db);
         let s = kb.stores();
         let repo = t.path().join("repo");
         let (wt, branch, head) = session(&repo, "sess");
@@ -5058,7 +5161,7 @@ pub(crate) mod tests {
         hold(&s, &crate::owner::self_owner());
 
         assert!(
-            revoke(&s, &wt).is_err(),
+            revoke(&s, uid, &wt).is_err(),
             "a cancellation that cannot exclude the sweep must say so, not report success"
         );
         assert_eq!(

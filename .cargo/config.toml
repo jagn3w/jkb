@@ -1,0 +1,35 @@
+# Build settings every cargo invocation in this repository picks up: the wrappers under scripts/,
+# CI's raw `cargo`, and setup.sh's `cargo install` (it runs from the repository root, which is
+# where cargo looks for this file).
+
+[env]
+# Bundled SQLite without its global memory-statistics mutex. With SQLITE_DEFAULT_MEMSTATUS=1 (the
+# default) every allocation in every connection of a process takes one process-wide mutex to keep
+# `sqlite3_memory_used` current. A test binary runs hundreds of in-memory databases on parallel
+# threads, so they queue on it: measured on 2026-12-03 (aarch64 dev container, 10 cores), the
+# jkb-core lib tests took 146 s inside `cargo test --all` and 15.5 s with this flag, strace put
+# 98.5% of syscall time in futex, and the whole suite went from 265 s to 64 s with the same 2075
+# tests passing.
+#
+# What it costs: `sqlite3_memory_used`/`sqlite3_memory_highwater`, `sqlite3_status`'s memory
+# counters, and the soft/hard heap limits (which are enforced from those counters) stop working.
+# Nothing in the workspace calls any of them.
+#
+# libsqlite3-sys's build script passes each `-D…` word of LIBSQLITE3_FLAGS to the C compiler for
+# the bundled build, after its own defaults, and reruns when the value changes. An
+# LIBSQLITE3_FLAGS already set in the environment wins over this one (cargo's `[env]` never
+# overrides the environment), so it must then carry this flag itself.
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"
+
+# Link aarch64 Linux builds with lld rather than GNU ld: measured 2026-12-03 in the arm64 dev
+# container, an incremental relink of jkb-cli took 3.9 s with lld and 15.8 s with GNU ld. The
+# wrapper only adds `-fuse-ld=lld` to cc, and fails with a message naming lld when the machine has
+# none (gcc's own error does not). Cargo resolves the path against this file's repository root.
+#
+# Linux on aarch64 ONLY. Never macOS (aarch64-apple-darwin is another triple): the Code Factory app
+# and setup.sh build on the Mac host, whose linker this must not touch. Not x86_64 Linux either:
+# rustc has linked x86_64-unknown-linux-gnu with its own bundled rust-lld by default since 1.90,
+# so there is nothing to gain, and `-fuse-ld=lld` there would swap the bundled lld for a system
+# one that CI's Ubuntu runner (x86_64) and other machines would then have to install.
+[target.aarch64-unknown-linux-gnu]
+linker = "scripts/link-lld.sh"
