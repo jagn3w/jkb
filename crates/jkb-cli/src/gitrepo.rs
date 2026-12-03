@@ -1607,20 +1607,33 @@ pub fn forget_worktree(dir: &Path, path: &Path) -> Result<()> {
         ),
         Err(e) => return Err(e).with_context(|| format!("examining {}", path.display())),
     }
-    if let Some(entry) = registration_dir(dir, path) {
-        let registry = entry.parent().map(Path::to_path_buf);
-        let refused = [Some(entry), registry]
-            .into_iter()
-            .flatten()
-            .find(|d| crate::session::may_write_in(d).is_no());
-        if let Some(read_only) = refused {
-            anyhow::bail!(
-                "git's registration of {} cannot be dropped from here: {} is read-only to this \
-                 process, so the registration is left exactly as it was",
-                path.display(),
-                read_only.display()
-            );
+    match registration_dir(dir, path) {
+        Some(entry) => {
+            let registry = entry.parent().map(Path::to_path_buf);
+            let refused = [Some(entry), registry]
+                .into_iter()
+                .flatten()
+                .find(|d| crate::session::may_write_in(d).is_no());
+            if let Some(read_only) = refused {
+                anyhow::bail!(
+                    "git's registration of {} cannot be dropped from here: {} is read-only to \
+                     this process, so the registration is left exactly as it was",
+                    path.display(),
+                    read_only.display()
+                );
+            }
         }
+        // FAIL CLOSED. git lists it, but no entry was found naming it, so whether that entry can
+        // be written from here is unchecked — and handing it to git unchecked is the half-deleted
+        // registration the check above exists to prevent. A path git does not list falls through
+        // to git, which refuses it with its own message.
+        None if registers(dir, path)?.is_yes() => anyhow::bail!(
+            "git still registers {} but no entry under its `.git/worktrees` was found naming it, \
+             so whether it can be dropped from here cannot be checked; the registration is left \
+             exactly as it was",
+            path.display()
+        ),
+        None => {}
     }
     let path_s = path.to_string_lossy().into_owned();
     git_must(dir, &["worktree", "remove", "--", &path_s])?;
@@ -1658,6 +1671,10 @@ pub fn forget_remedy(root: &Path, path: &Path) -> String {
 /// found by the `gitdir` file git keeps in each entry rather than by guessing `<name>` from the
 /// path — git suffixes a name already taken. `None` when no entry names `path`, or the registry
 /// cannot be read.
+///
+/// A RELATIVE `gitdir` is resolved against its entry, as git resolves it: `worktree.useRelativePaths`
+/// writes `../../../.jkb/work/x/.git`, which compared as it stands names nothing, so the lookup
+/// found no entry and [`forget_worktree`]'s read-only check was skipped.
 fn registration_dir(dir: &Path, path: &Path) -> Option<PathBuf> {
     let (_, common) = git_dirs(dir).ok().flatten()?;
     let want = physical(path);
@@ -1667,11 +1684,34 @@ fn registration_dir(dir: &Path, path: &Path) -> Option<PathBuf> {
         .map(|e| e.path())
         .find(|entry| {
             fs::read_to_string(entry.join("gitdir")).is_ok_and(|g| {
-                Path::new(g.trim())
-                    .parent()
-                    .is_some_and(|wt| physical(wt) == want)
+                let gitdir = Path::new(g.trim());
+                let gitdir = if gitdir.is_relative() {
+                    lexical(&physical(entry).join(gitdir))
+                } else {
+                    gitdir.to_path_buf()
+                };
+                gitdir.parent().is_some_and(|wt| physical(wt) == want)
             })
         })
+}
+
+/// `path` with its `.` and `..` components folded away by name, never through the filesystem —
+/// for a path some of whose directories may be gone (a vanished worktree), which
+/// `fs::canonicalize` cannot resolve. `path` is expected to be absolute and free of symlinks above
+/// a `..`, as a path git writes relative to its own (physical) entry is.
+fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Add a worktree at `path` checked out to `branch`. A local `branch` is used as it is; when
@@ -4761,6 +4801,76 @@ mod tests {
             forget_worktree(&dir, &dir.join(".jkb/work/theirs")).is_err(),
             "a directory that is there is not forgotten"
         );
+    }
+
+    /// `worktree.useRelativePaths` writes each entry's `gitdir` relative to the entry
+    /// (`../../../.jkb/work/rel/.git`). The read-only pre-check must still find that entry: with the
+    /// registry read-only and the entry writable, git deletes the entry's files one by one and only
+    /// then fails on the directory, so a skipped pre-check leaves the registration half gone.
+    #[cfg(unix)]
+    #[test]
+    fn forgetting_a_relative_path_registration_is_refused_while_its_registry_is_read_only() {
+        use super::{forget_worktree, worktree_add};
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("r");
+        std::fs::create_dir_all(&dir).unwrap();
+        fixture(&dir);
+        let ok = fixture_git(&dir, &["config", "worktree.useRelativePaths", "true"])
+            .output()
+            .unwrap();
+        assert!(ok.status.success(), "{ok:?}");
+        let wt = dir.join(".jkb/work/rel");
+        worktree_add(&dir, &wt, "task/rel", "main").unwrap();
+        let entry = dir.join(".git/worktrees/rel");
+        let gitdir = std::fs::read_to_string(entry.join("gitdir")).unwrap();
+        assert!(
+            Path::new(gitdir.trim()).is_relative(),
+            "the premise: a relative gitdir, {gitdir}"
+        );
+        std::fs::remove_dir_all(&wt).unwrap();
+        let registry = dir.join(".git/worktrees");
+        let mode = |m: u32| std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(m));
+        mode(0o555).unwrap();
+        let refused = forget_worktree(&dir, &wt);
+        mode(0o755).unwrap();
+        let why = format!("{:#}", refused.expect_err("refused before git runs"));
+        assert!(why.contains("read-only"), "{why}");
+        assert!(entry.join("gitdir").exists(), "the entry is left whole");
+        forget_worktree(&dir, &wt).unwrap();
+        assert!(!entry.exists(), "and dropped once it can be");
+    }
+
+    /// Fail closed: git lists the worktree, yet no entry's `gitdir` is found naming it — here a
+    /// `gitdir` without the `/.git` git strips when it lists one, so git lists `wt` and the lookup
+    /// (which takes the parent) does not. Whether the entry can be written is then unchecked, and
+    /// with the registry read-only git would half-delete it; so it is refused, the entry whole.
+    #[cfg(unix)]
+    #[test]
+    fn forgetting_a_listed_registration_whose_entry_is_not_found_is_refused() {
+        use super::{forget_worktree, registers, worktree_add};
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("r");
+        std::fs::create_dir_all(&dir).unwrap();
+        fixture(&dir);
+        let wt = dir.join(".jkb/work/lost");
+        worktree_add(&dir, &wt, "task/lost", "main").unwrap();
+        std::fs::remove_dir_all(&wt).unwrap();
+        let entry = dir.join(".git/worktrees/lost");
+        std::fs::write(entry.join("gitdir"), format!("{}\n", wt.display())).unwrap();
+        assert!(
+            registers(&dir, &wt).unwrap().is_yes(),
+            "the premise: git still lists it"
+        );
+        let registry = dir.join(".git/worktrees");
+        let mode = |m: u32| std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(m));
+        mode(0o555).unwrap();
+        let refused = forget_worktree(&dir, &wt);
+        mode(0o755).unwrap();
+        let why = format!("{:#}", refused.expect_err("not handed to git unchecked"));
+        assert!(why.contains("left exactly as it was"), "{why}");
+        assert!(entry.join("gitdir").exists(), "the entry is left whole");
     }
 
     /// Build a throwaway repo exercising all three GitHub merge strategies plus an
