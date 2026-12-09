@@ -139,6 +139,8 @@ export interface TaskDetail {
   readonly findings: readonly FindingSummary[];
   /** For a finding: the tasks it was found in. */
   readonly found_in: readonly TaskRef[];
+  /** The design its plan step is under (`task.place.design`); `null` under none, or from an older daemon. */
+  readonly design: string | null;
 }
 
 // ---- requests ---------------------------------------------------------------------------------
@@ -700,6 +702,13 @@ export function decodeTaskDetail(o: Outcome<OpResponse>): Outcome<TaskDetail> {
         design: f.design ?? null,
       })),
       found_in: foundIn,
+      design: placedDesign(isObject(task) ? task["place"] : undefined),
     },
   };
+}
+
+/** The design uid a `task.show` answer's `place` names, or `null`. */
+function placedDesign(place: unknown): string | null {
+  const design = isObject(place) ? place["design"] : undefined;
+  return isObject(design) && isString(design["uid"]) ? design["uid"] : null;
 }

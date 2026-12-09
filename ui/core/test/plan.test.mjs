@@ -394,16 +394,19 @@ test("design.plans and task.show decode found_in and findings, and an older daem
         review: { namespaces: ["repos/jkb/codereviews/r1"] },
         findings: [finding],
         found_in: [{ uid: "task:o", title: "Origin" }],
+        place: { design: { uid: "design:d", title: "D" }, plan: null, root: null, step: null },
       },
     }),
   );
   assert.ok(shown.ok);
+  assert.equal(shown.value.design, "design:d", "the design its step is under: where Jump opens it");
   assert.deepEqual(shown.value.findings, [finding]);
   assert.deepEqual(shown.value.found_in, [{ uid: "task:o", title: "Origin" }]);
   assert.deepEqual(shown.value.review_namespaces, ["repos/jkb/codereviews/r1"]);
   const older = decodeTaskDetail(ok({ result: "task", task: { item, transitions: [], subtasks: [] } }));
   assert.ok(older.ok);
   assert.deepEqual([older.value.findings, older.value.found_in, older.value.review_namespaces], [[], [], []]);
+  assert.equal(older.value.design, null, "no place: no design");
   const bad = decodeTaskDetail(ok({ result: "task", task: { item, transitions: [], findings: [{ uid: "x" }] } }));
   assert.equal(bad.ok, false);
 });

@@ -90,7 +90,7 @@ function PlanCard({
           type="button"
           className="bar-button"
           onClick={() => nav.openTimeline("plan", plan.uid)}
-          title="Open, in progress and done over time, in the Executions tab"
+          title="Open, in progress and done over time, in the Sessions tab's timeline"
         >
           Timeline
         </button>

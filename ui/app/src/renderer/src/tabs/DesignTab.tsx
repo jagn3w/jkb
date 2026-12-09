@@ -47,6 +47,14 @@ const VIEWS_KEY = "jkb.app.design.views";
 /** The open design's four views, after a pull request's tabs. */
 const VIEWS = ["design", "plans", "tasks", "prompts"] as const;
 type View = (typeof VIEWS)[number];
+
+/** Where a jump from a session lands in the open design; `seq` is the request's, so each is served once. */
+interface Reveal {
+  readonly design: string;
+  readonly seq: number;
+  readonly span?: string;
+  readonly task?: string;
+}
 const VIEW_LABEL: Record<View, string> = { design: "Design", plans: "Plans", tasks: "Tasks", prompts: "Prompts" };
 
 function rememberedView(uid: string): View {
@@ -159,6 +167,7 @@ function DesignView({
   onRetire,
   repoTree,
   onMoved,
+  reveal,
 }: {
   readonly design: Design;
   readonly session: DesignSession | undefined;
@@ -178,6 +187,8 @@ function DesignView({
   readonly repoTree: RepoNode | undefined;
   /** After a task was moved: the sidebar's unplanned counts are read again. */
   readonly onMoved: () => void;
+  /** Where a jump from a session lands: a passage, or a task in the Tasks view. */
+  readonly reveal?: Reveal;
 }): React.JSX.Element {
   // Arriving by *Next* is a review walk: it lands on the Design view whatever was last shown here,
   // or the passage it reveals would be off screen and `n` dead.
@@ -240,6 +251,30 @@ function DesignView({
     }
     onRevealed();
   }, [revealFirst, passages, editorReady, onRevealed]);
+
+  // A jump from a session: the task in the Tasks view at once; the passage once the editor shows
+  // the text its span's offsets are into. Each jump is served once.
+  const revealed = useRef(0);
+  useEffect(() => {
+    if (reveal === undefined || reveal.seq === revealed.current) return;
+    if (reveal.task !== undefined) {
+      revealed.current = reveal.seq;
+      setTask(reveal.task);
+      setView("tasks");
+      return;
+    }
+    if (reveal.span === undefined) return;
+    const v = editor.current;
+    const span = current?.spans.find((s) => s.uid === reveal.span);
+    if (!editorReady || v === undefined || current === undefined) return;
+    revealed.current = reveal.seq;
+    setView("design");
+    if (span === undefined || !span.anchored || span.end > v.state.doc.length) {
+      onNotice(`${reveal.span} is not anchored in ${design.title} now.`);
+      return;
+    }
+    v.dispatch({ selection: { anchor: span.start, head: span.end }, effects: EditorView.scrollIntoView(span.start, { y: "center" }) });
+  }, [reveal, current, editorReady, design.title, onNotice]);
 
   const counts: Record<View, number | undefined> = {
     design: passages?.length,
@@ -501,8 +536,11 @@ export function DesignTab(): React.JSX.Element {
 
   // A design another tab asked for (*Jump to context*, D53.9): opened once the listing has it. A
   // design newer than the listing is read again once, then said to be missing.
-  const { designRequest } = useNavigation();
+  const { designRequest, openSession } = useNavigation();
   const [handled, setHandled] = useState<{ readonly seq: number; readonly reloaded: boolean }>({ seq: 0, reloaded: false });
+  // A jump from a session: where it lands, and the session *← Back to session* returns to.
+  const [reveal, setReveal] = useState<Reveal | undefined>(undefined);
+  const [backTo, setBackTo] = useState<string | undefined>(undefined);
   useEffect(() => {
     if (designRequest === undefined || designRequest.seq === handled.seq) return;
     const jump = jumpTo(listing, designRequest.uid, handled.reloaded);
@@ -511,6 +549,17 @@ export function DesignTab(): React.JSX.Element {
         return;
       case "open":
         pickDesign(jump.uid);
+        setReveal(
+          designRequest.span === undefined && designRequest.task === undefined
+            ? undefined
+            : {
+                design: jump.uid,
+                seq: designRequest.seq,
+                ...(designRequest.span === undefined ? {} : { span: designRequest.span }),
+                ...(designRequest.task === undefined ? {} : { task: designRequest.task }),
+              },
+        );
+        setBackTo(designRequest.back);
         break;
       case "reload":
         setHandled({ seq: handled.seq, reloaded: true });
@@ -669,6 +718,23 @@ export function DesignTab(): React.JSX.Element {
         onPickUnplanned={setUnplannedPick}
       />
       <div className="design-main">
+        {backTo !== undefined && (
+          <p className="design-notice design-back" role="status">
+            <button
+              type="button"
+              className="bar-button"
+              onClick={() => {
+                setBackTo(undefined);
+                openSession(backTo);
+              }}
+            >
+              ← Back to session
+            </button>
+            <button type="button" className="bar-button" onClick={() => setBackTo(undefined)} aria-label="Dismiss">
+              ×
+            </button>
+          </p>
+        )}
         {notice !== undefined && (
           <p className="design-notice" role="status">
             {notice}
@@ -753,6 +819,7 @@ export function DesignTab(): React.JSX.Element {
               onRetire={() => onRetire(design.uid)}
               repoTree={tree?.find((r) => r.repo === repo)}
               onMoved={() => void unplanned.load()}
+              {...(reveal?.design === design.uid ? { reveal } : {})}
             />
           )}
         </div>

@@ -177,7 +177,78 @@ export const execOps = {
   }),
   /** What a request's argv names, looked up now. */
   describe: (id: string) => ({ op: "exec.describe", id }),
+  /** A request, now: its state, exit and stored tail. */
+  status: (id: string) => ({ op: "exec.status", id }),
+  /** A request's messages after seq `after` (its decision, output and end), at most `max`. */
+  follow: (id: string, after: number, max: number = EXEC_FOLLOW_MAX) => ({
+    op: "exec.follow",
+    id,
+    ...(after > 0 ? { after } : {}),
+    max,
+  }),
 } as const;
+
+/** `jkb_core::mq::MAX_BATCH`: the most messages one `exec.follow` returns. */
+export const EXEC_FOLLOW_MAX = 256;
+
+/** A message on a request's topic, as `exec.follow` answers it. */
+export interface FollowedMessage {
+  readonly seq: number;
+  readonly kind: string;
+  readonly payload: unknown;
+}
+
+/** `exec.follow`'s answer. */
+export function decodeFollowed(r: OpResponse): Outcome<readonly FollowedMessage[]> {
+  if (r.result !== "messages" || !Array.isArray(r["messages"])) return failed("unknown", `expected messages, got ${r.result}`);
+  const out: FollowedMessage[] = [];
+  for (const m of r["messages"] as unknown[]) {
+    const v = m as { seq?: unknown; kind?: unknown; payload?: unknown } | null;
+    if (typeof v !== "object" || v === null || !Number.isInteger(v.seq) || typeof v.kind !== "string") {
+      return failed("unknown", "a followed message is malformed");
+    }
+    out.push({ seq: v.seq as number, kind: v.kind, payload: v.payload });
+  }
+  return { ok: true, value: out };
+}
+
+/**
+ * A run's output as it is followed on its topic (`exec.follow`), the way `jkb exec request` follows
+ * it: the seq to continue after, the text so far, the chunks the topic dropped (a gap in their
+ * numbers: the log has them), and whether the request has ended. A chunk seen twice is skipped.
+ */
+export class OutputFollow {
+  /** The last seq read: the next `exec.follow`'s `after`. */
+  after = 0;
+  /** The chunks the topic did not carry (it was full), counted. */
+  missed = 0;
+  /** An `exec.end`, or a decision that ended it, has been read. */
+  ended = false;
+  private nextN = 0;
+  private readonly text = new OutputText();
+
+  /** Read `messages`; returns the text they add. */
+  push(messages: readonly FollowedMessage[]): string {
+    let added = "";
+    for (const m of messages) {
+      if (m.seq > this.after) this.after = m.seq;
+      if (m.kind === "exec.output") {
+        const frame = decodeOutputFrame(m.payload);
+        if (frame === undefined || frame.n < this.nextN) continue;
+        if (frame.n > this.nextN) this.missed += frame.n - this.nextN;
+        this.nextN = frame.n + 1;
+        added += this.text.push(frame.bytes);
+      } else if (m.kind === "exec.end") {
+        this.ended = true;
+      } else if (m.kind === "exec.decision") {
+        const state = (m.payload as { state?: unknown } | null)?.state;
+        if (state !== "running") this.ended = true;
+      }
+    }
+    if (this.ended) added += this.text.end();
+    return added;
+  }
+}
 
 /** `jkb_api::exec::SpanVersion`: a span's words in a version the argv names. */
 export interface ExecSpanVersion {

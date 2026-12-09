@@ -53,7 +53,7 @@ import {
   type Outcome,
 } from "@jkb/core";
 
-import type { ExecPreview, ExecStarted, ProgramFile } from "../shared/bridge";
+import type { ExecLog, ExecPreview, ExecStarted, ProgramFile } from "../shared/bridge";
 import { containerPathOf, hostPathOf, parseSpec, type TerminalResult, type TerminalRoots, type TerminalSpec } from "../shared/terminal";
 import type { RunFile } from "./update";
 import { dockerSearchPath, PATH_KEEP_IN_HOME, type OnceHandle, type OnceRun } from "./terminals";
@@ -828,6 +828,42 @@ function readLogTail(home: string, id: string): { tail: Buffer; total: number; p
     return { tail, total: st.size, path };
   } catch {
     return undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The most of a log *Open full log* reads: its last 8 MiB. */
+export const FULL_LOG_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Request `id`'s whole log (its last `max` bytes) for the Output overlay's *Open full log*: read by
+ * main, from the path main names itself (never one the renderer sent), without following a link and
+ * without blocking on anything but a regular file. Its bytes decoded as UTF-8; the renderer escapes
+ * them as it does every run's output.
+ */
+export function readFullLog(
+  home: string,
+  id: unknown,
+  max: number = FULL_LOG_MAX_BYTES,
+): { ok: true; value: ExecLog } | { ok: false; error: string } {
+  if (execId(id) === undefined) return { ok: false, error: "not a run request id" };
+  const path = logPathFor(home, id as string);
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  } catch (e) {
+    return { ok: false, error: `no log at ${path}: ${(e as { code?: string }).code ?? String(e)}` };
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { ok: false, error: `${path} is not a regular file` };
+    const len = Math.min(st.size, max);
+    const buf = Buffer.alloc(len);
+    readSync(fd, buf, 0, len, st.size - len);
+    return { ok: true, value: { path, text: buf.toString("utf8"), totalBytes: st.size, skippedBytes: st.size - len } };
+  } catch (e) {
+    return { ok: false, error: `reading ${path}: ${String(e)}` };
   } finally {
     closeSync(fd);
   }

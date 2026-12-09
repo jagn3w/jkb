@@ -29,10 +29,10 @@ export interface Holders {
   readonly truncated: boolean;
 }
 
-export async function loadHolders(op: Op, all: boolean): Promise<Outcome<Holders>> {
+export async function loadHolders(op: Op, all: boolean, pages: number = MAX_PAGES): Promise<Outcome<Holders>> {
   const holders: SessionHolder[] = [];
   let after: string | undefined;
-  for (let page = 0; page < MAX_PAGES; page++) {
+  for (let page = 0; page < pages; page++) {
     const answer = decodeSessionPage(await op(sessionOps.list(all, after)));
     if (!answer.ok) return answer;
     holders.push(...answer.value.holders);

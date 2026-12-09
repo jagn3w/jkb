@@ -1,11 +1,16 @@
-//! The Requests pane of the Executions tab in the built app, in Electron (the Executions design): a
-//! pending run request renders with its argv escaped, its reason, and Run and Decline; Run stays
-//! disabled while main cannot say what would run (here: the directory is not on this machine); Decline
-//! asks for a note before it sends anything; the history lists a finished request.
+//! A session's run requests in the built app, in Electron (the Sessions tab design, and the
+//! Executions design it carries): the session's chip carries the red dot while a request waits; its
+//! side panel shows the request as its command, escaped, and where it runs; *Review & run* opens the
+//! full review over the terminal, where Run stays disabled while main cannot say what would run (here:
+//! the directory is not on this machine) and Decline asks for a note before it sends anything; the
+//! history rows show each run's exit code, a failure not yet opened keeps a dot, and opening it shows
+//! its output and takes the dot away.
 //
 // The app talks to a stand-in `jkb serve` on loopback (lifecycle-smoke.test.mjs's pattern) answering
-// `hello`, `exec.list`, `exec.decline` and the feed's `mq.*` on `exec/requests`; anything else is
-// refused. The skip, and where a skip is a failure, are electron-harness.mjs's.
+// `hello`, the registry (`session.list`, `notify.open_sessions`), `exec.list` (every session's, and one
+// session's), `exec.status`, `exec.decline` and the feeds' `mq.*`; anything else is refused, which the
+// tab survives (no names from `session.summary`, no designs' prompts). The skip, and where a skip is a
+// failure, are electron-harness.mjs's.
 
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -21,27 +26,50 @@ import { appDir, binary, mainEntry, quit, smokeSkip } from "./electron-harness.m
 const skip = smokeSkip();
 const TOKEN = "requests-smoke-token";
 const PIN = { head: "a".repeat(40), changes: "b".repeat(64) };
+const NOW = Date.now();
 const base = {
   topic: "exec/1", target: "host", dir_side: "host", session: "sess-1", role: "implementer", agent_type: "implementer",
-  timeout_ms: 900000, created_at: Date.now(), expires_at: Date.now() + 3_600_000, pin: PIN,
+  timeout_ms: 900000, created_at: NOW, expires_at: NOW + 3_600_000, pin: PIN,
 };
 const PENDING = { ...base, id: "exec-1", state: "pending", dir: "/nowhere/repo", argv: ["rm", "-rf‮", "x "], reason: "the sandbox cannot reach docker" };
-const FINISHED = { ...base, id: "exec-2", topic: "exec/2", state: "finished", dir: "/nowhere/repo", argv: ["make"], reason: "build", outcome: "exited", exit_status: 0 };
+const tail = (s) => ({ tail_b64: Buffer.from(s).toString("base64"), total_bytes: s.length, truncated: false, chunks: 1 });
+const FINISHED = {
+  ...base, id: "exec-2", topic: "exec/2", state: "finished", dir: "/nowhere/repo", argv: ["make"], reason: "build", outcome: "exited", exit_status: 0,
+  started_at: NOW - 5_000, ended_at: NOW - 2_000, output: tail("built\n"),
+};
+const FAILED = {
+  ...base, id: "exec-3", topic: "exec/3", state: "finished", dir: "/nowhere/repo", argv: ["make", "check"], reason: "check", outcome: "exited", exit_status: 2,
+  // Ended after the app's first start, so its failure is one the operator has not seen.
+  started_at: NOW + 60_000, ended_at: NOW + 90_000, output: tail("error: the check failed\n"),
+};
+const ALL = [PENDING, FINISHED, FAILED];
 const declines = [];
+
+const holder = { session: "sess-1", pid: "1", instance: "host#boot", cwd: "/nowhere/repo", started_at: NOW - 60_000, start_source: null, seen_at: NOW, ended_at: null, end_reason: null };
 
 function answer(req) {
   switch (req.op) {
+    case "session.list":
+      return { result: "claude_sessions", sessions: [holder], next: null };
+    case "notify.open_sessions":
+      return { result: "sessions", sessions: [] };
     case "exec.list": {
-      const all = [PENDING, FINISHED];
-      return { result: "exec_requests", requests: req.state === undefined ? all : all.filter((r) => r.state === req.state) };
+      let rows = req.state === undefined ? ALL : ALL.filter((r) => r.state === req.state);
+      if (req.session !== undefined) rows = rows.filter((r) => r.session === req.session);
+      if (req.newest_first === true) rows = [...rows].reverse();
+      return { result: "exec_requests", requests: rows };
+    }
+    case "exec.status": {
+      const row = ALL.find((r) => r.id === req.id);
+      return row === undefined ? undefined : { result: "exec_request", request: row };
     }
     case "exec.decline":
       declines.push(req);
       return { result: "exec_request", request: { ...PENDING, state: "declined", note: req.note } };
     case "mq.group_create":
-      return req.topic === "exec/requests" ? { result: "created", created: true } : undefined;
+      return { result: "created", created: true };
     case "mq.poll":
-      return req.topic === "exec/requests" ? { result: "messages", messages: [] } : undefined;
+      return { result: "messages", messages: [] };
     case "mq.group_delete":
       return { result: "group_deleted", deleted: true };
     default:
@@ -67,7 +95,7 @@ before(async () => {
       };
       if (req.headers.authorization !== `Bearer ${TOKEN}`) return reply(401, { code: "unauthorized", message: "bad token" });
       if (req.method === "GET" && req.url === "/v1/hello") {
-        return reply(200, { protocol: 1, schema_version: 1, supported_schema: 1, ops: ["exec.list", "exec.decline"] });
+        return reply(200, { protocol: 1, schema_version: 1, supported_schema: 1, ops: ["exec.list", "exec.decline", "session.list"] });
       }
       let parsed;
       try {
@@ -95,7 +123,7 @@ before(async () => {
   });
   page = await app.firstWindow();
   await page.waitForSelector('[role="tablist"]');
-  await page.getByRole("tab", { name: "Executions", exact: true }).click();
+  await page.getByRole("tab", { name: "Sessions", exact: true }).click();
 });
 
 after(async () => {
@@ -104,29 +132,54 @@ after(async () => {
   if (home !== undefined) fs.rmSync(home, { recursive: true, force: true });
 });
 
-test("a pending request renders escaped, with Run and Decline; Decline needs a note", { skip }, async () => {
-  const card = page.locator("#pane-executions").getByRole("article", { name: "Run request exec-1" });
+test("the session's chip carries the dot, and its request is shown by its command and where it runs", { skip }, async () => {
+  const pane = page.locator("#pane-sessions");
+  const chip = pane.locator(".session-chip").first();
+  await chip.locator(".needs-dot").waitFor();
+  assert.equal(await page.locator("#tab-sessions .needs-dot").count(), 1, "and so does the tab");
+  const card = pane.getByRole("article", { name: "Run request exec-1" });
   await card.waitFor();
-  const argv = card.getByRole("list", { name: "argv" }).locator("li");
+  assert.equal(await card.locator(".request-command code").textContent(), "rm -rf\\u{202e} x␠");
+  assert.equal(await card.locator('.target-badge[data-target="host"]').textContent(), "HOST");
+  assert.equal(await card.getByRole("button", { name: "Run", exact: true }).count(), 0, "Run is only in the review");
+});
+
+test("Review & run shows the full argv; Run stays disabled; Decline needs a note", { skip }, async () => {
+  const pane = page.locator("#pane-sessions");
+  await pane.getByRole("article", { name: "Run request exec-1" }).getByRole("button", { name: "Review & run" }).click();
+  const review = pane.getByRole("dialog", { name: "Review & run" });
+  await review.waitFor();
+  const argv = review.getByRole("list", { name: "argv" }).locator("li");
   assert.deepEqual(await argv.locator("code").allTextContents(), ["rm", "-rf\\u{202e}", "x␠"]);
-  assert.match(await card.textContent(), /the sandbox cannot reach docker/);
-  assert.equal(await card.locator('.target-badge[data-target="host"]').count(), 1);
-  const run = card.getByRole("button", { name: "Run", exact: true });
-  await run.waitFor();
+  assert.match(await review.textContent(), /the sandbox cannot reach docker/);
+  const run = review.getByRole("button", { name: "Run", exact: true });
   // The directory is not on this machine: main says so, and Run stays disabled.
   await page.waitForFunction(() => !document.body.textContent?.includes("Pinning the tree"));
   assert.equal(await run.isDisabled(), true);
-  await card.getByRole("button", { name: "Decline…" }).click();
-  const submit = card.getByRole("button", { name: "Decline", exact: true });
+  assert.equal(await run.getAttribute("tabindex"), "-1", "the keyboard never lands on Run");
+  await review.getByRole("button", { name: "Decline…" }).click();
+  const submit = review.getByRole("button", { name: "Decline", exact: true });
   assert.equal(await submit.isDisabled(), true, "no note, no decline");
-  await card.getByRole("textbox").fill("ask for make check");
+  await review.getByRole("textbox").fill("ask for make check");
   await submit.click();
   for (let i = 0; i < 50 && declines.length === 0; i++) await new Promise((r) => setTimeout(r, 100));
   assert.deepEqual(declines.map((d) => [d.id, d.note]), [["exec-1", "ask for make check"]]);
+  await review.getByRole("button", { name: "Close the review" }).click();
 });
 
-test("the history lists a finished request with its outcome", { skip }, async () => {
-  const row = page.locator("#pane-executions .history-row").filter({ hasText: "exec-2" });
-  await row.waitFor();
-  assert.match(await row.textContent(), /exited 0/);
+test("history rows show the exit code; an unopened failure keeps its dot until its output is opened", { skip }, async () => {
+  const pane = page.locator("#pane-sessions");
+  const ok = pane.getByRole("button", { name: "Output of exec-2" });
+  await ok.waitFor();
+  assert.match(await ok.textContent(), /exit 0/);
+  const failed = pane.getByRole("button", { name: "Output of exec-3" });
+  assert.match(await failed.textContent(), /exit 2/);
+  assert.equal(await failed.locator(".history-status").getAttribute("data-alert"), "true");
+  assert.equal(await failed.locator(".needs-dot").count(), 1);
+  await failed.click();
+  const output = pane.getByRole("dialog", { name: "Output" });
+  await output.locator(".exec-pre", { hasText: "the check failed" }).waitFor();
+  assert.equal(await failed.locator(".needs-dot").count(), 0, "opened: the dot goes");
+  const kept = await page.evaluate(() => JSON.parse(window.localStorage.getItem("jkb.app.exec.opened") ?? "{}"));
+  assert.deepEqual(kept.ids, ["exec-3"], "opened is the window's own record");
 });

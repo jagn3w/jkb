@@ -52,6 +52,7 @@ export const BRIDGE_CHANNELS = {
   sessionsPlace: "jkb:sessions:place",
   execRun: "jkb:exec:run",
   execPreview: "jkb:exec:preview",
+  execLog: "jkb:exec:log",
   execSubscribe: "jkb:exec:subscribe",
   execUnsubscribe: "jkb:exec:unsubscribe",
   /** main → renderer: a run request was made or moved, or the feed's standing changed. */
@@ -239,6 +240,15 @@ export interface ExecStarted {
   readonly timeoutMs: number;
 }
 
+/** A run's log, as *Open full log* reads it: untrusted text, which the renderer shows escaped. */
+export interface ExecLog {
+  readonly path: string;
+  readonly text: string;
+  readonly totalBytes: number;
+  /** How many bytes from its start were left out (only its last 8 MiB are read). */
+  readonly skippedBytes: number;
+}
+
 /**
  * `window.jkb.exec`: running a run request (the Executions design). The renderer names a request id
  * and nothing else: main reads the request, recomputes the pin, begins it, builds the terminal spec
@@ -254,6 +264,8 @@ export interface ExecBridge {
    * resolves to anything else, it is refused rather than run somewhere the operator was not shown.
    */
   run(id: string, shown: { readonly hostDir: string; readonly program?: string }): Promise<TerminalResult<ExecStarted>>;
+  /** Request `id`'s whole log (its last 8 MiB), read by main from the path main names: *Open full log*. */
+  log(id: string): Promise<TerminalResult<ExecLog>>;
   /**
    * Hear the run-request index. Resolves once main's group is on it: read the queue after that, and
    * no change falls between the read and the feed.

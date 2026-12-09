@@ -1,147 +1,288 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   NOT_IN_A_REPOSITORY,
+  OutputFollow,
+  decodeExecDescription,
   decodeExecRequest,
+  decodeExecRequests,
+  decodeFollowed,
+  decodeWorkflowGraph,
   escapeArg,
-  outcomeText,
+  escapeSegments,
+  execOps,
+  graphsNeeded,
+  parseArgv,
   requestView,
+  summarize,
   tailText,
+  type ApprovalPeek,
+  type ArgvFacts,
+  type ArgvSummary,
   type ExecView,
+  type WorkflowGraph,
 } from "@jkb/core";
 
-import type { ExecPreview, ExecStarted } from "../../../shared/bridge";
-import { useNavigation } from "../navigation";
+import type { ExecLog, ExecPreview, ExecStarted } from "../../../shared/bridge";
+import { useJump } from "../sessions/jump";
+import { commandLine, dirTailShown, historyStatus, runDuration } from "./command";
 import { DiffPre, EscapedPre, Segments } from "./Escaped";
-import { ClickGate, MAX_PAGES, declineOp, history, historyFull, listAll, runBlocked } from "./queue";
+import { ClickGate, declineOp, runBlocked } from "./queue";
+import { useRequests } from "./RequestsProvider";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
-type Loaded =
-  | { readonly kind: "loading" }
-  | { readonly kind: "loaded"; readonly open: readonly ExecView[]; readonly ended: readonly ExecView[]; readonly openCut: boolean }
-  | { readonly kind: "failed"; readonly message: string };
+/** One gate for the window: a request is run or declined once, whichever view the click came from. */
+const GATE = new ClickGate();
+
+/** The most of a session's history the panel lists. */
+export const SESSION_HISTORY = 50;
+
+// ---- the summary -----------------------------------------------------------------------------
 
 /**
- * The Requests section of the Executions tab (the Executions design): every pending run request,
- * with exactly what would run — the requester, the reason, the argv one argument per line with
- * control and invisible characters escaped, the directory and target, the program file, and the diff
- * of the pinned tree against a base the host verified — and Run and Decline. Below it, the history:
- * what finished, was declined, refused or expired, with its output.
- *
- * Live by subscription, never a poll: main's group on `exec/requests` says when a request was made
- * or moved, and the queue re-reads `exec.list`. Everything a session or a repository wrote — and
- * every message that may quote it — is shown as escaped text, never as HTML.
+ * A request's command in the operator's words (`describeArgv`): the grammar is applied at once, and
+ * the names it needs — `exec.describe`'s lookups, a fired task's graph — are read for it. Until they
+ * arrive, or when the grammar does not know the argv, the summary is the uid's or nothing.
  */
-export function RequestsPane(): React.JSX.Element {
-  const [loaded, setLoaded] = useState<Loaded>({ kind: "loading" });
-  const [feed, setFeed] = useState<string | undefined>(undefined);
-  const reads = useRef(0);
-  const gate = useRef(new ClickGate());
-
-  const reload = useCallback(async () => {
-    const mine = ++reads.current;
-    const [pending, running, all] = await Promise.all([
-      listAll(op, "pending"),
-      listAll(op, "running"),
-      listAll(op, undefined, { newest: true, enough: historyFull }),
-    ]);
-    if (mine !== reads.current) return;
-    if (!pending.ok || !running.ok || !all.ok) {
-      const e = !pending.ok ? pending.error : !running.ok ? running.error : !all.ok ? all.error : undefined;
-      setLoaded({ kind: "failed", message: e?.message ?? "could not read the run requests" });
+export function useArgvSummary(request: ExecView): ArgvSummary | undefined {
+  // The argv's text, not its array: every re-read of the lists makes a new array of the same words.
+  const words = request.argv.join("\0");
+  const parsed = useMemo(() => parseArgv(words.split("\0")), [words]);
+  const key = `${request.id}:${request.state}`;
+  const [facts, setFacts] = useState<ArgvFacts>(() => FACTS.get(key) ?? {});
+  useEffect(() => {
+    if (parsed === undefined) return;
+    const known = FACTS.get(key);
+    if (known !== undefined) {
+      setFacts(known);
       return;
     }
-    setLoaded({
-      kind: "loaded",
-      open: [...pending.value.requests, ...running.value.requests],
-      ended: history(all.value.requests),
-      openCut: pending.value.cut || running.value.cut,
-    });
-  }, []);
-
-  useEffect(() => {
     let live = true;
-    const off = window.jkb.exec.onEvent((event) => {
-      if (event.kind === "changed" || event.kind === "gap") void reload();
-      if (event.kind === "error") setFeed(event.message);
-      if (event.kind === "live" || event.kind === "gap") setFeed(undefined);
-    });
-    // Read after the group is on the topic, so no change falls between the read and the feed.
-    void window.jkb.exec.subscribe().then((joined) => {
-      if (!live) return;
-      if (!joined.ok) setFeed(`live updates are off: ${joined.error.message}`);
-      void reload();
-    });
+    void (async () => {
+      const described = await op(execOps.describe(request.id));
+      const description = described.ok ? decodeExecDescription(described.value) : described;
+      const graphs = new Map<string, WorkflowGraph>();
+      for (const uid of graphsNeeded(parsed)) {
+        const g = decodeWorkflowGraph(await op({ op: "workflow.graph", uid }));
+        if (g.ok) graphs.set(uid, g.value);
+      }
+      const read: ArgvFacts = { ...(description.ok ? { description: description.value } : {}), graphs };
+      // Only a full answer about a request that ended is kept: a waiting one is read fresh each
+      // time, so its peek says whether its passage changed or was approved since; a failed lookup
+      // is asked again.
+      if (description.ok && request.state !== "pending" && request.state !== "running") remember(key, read);
+      if (live) setFacts(read);
+    })();
     return () => {
       live = false;
-      off();
-      window.jkb.exec.unsubscribe();
     };
-  }, [reload]);
-
-  return (
-    <section className="requests-pane" aria-label="Requests">
-      <header className="pane-bar">
-        <h2>Requests</h2>
-        <button type="button" onClick={() => void reload()}>
-          Refresh
-        </button>
-        {feed !== undefined && <span className="muted"> {escapeArg(feed)}</span>}
-      </header>
-      <div className="pane-body">
-        {loaded.kind === "loading" && <p className="muted">Reading run requests…</p>}
-        {loaded.kind === "failed" && (
-          <p className="requests-failed plan-hint">
-            Cannot read run requests: {escapeArg(loaded.message)}. Whether jkb serve answers is shown in the top bar.
-          </p>
-        )}
-        {loaded.kind === "loaded" && (
-          <>
-            {loaded.openCut && (
-              <p className="request-banner" role="status">
-                More requests are waiting than the {MAX_PAGES} pages read here; the oldest are shown. Answer some, then refresh.
-              </p>
-            )}
-            {loaded.open.length === 0 && <p className="muted">No request is waiting.</p>}
-            {loaded.open.map((v) => (
-              <RequestCard key={v.id} request={v} gate={gate.current} onDone={() => void reload()} />
-            ))}
-            <h3 className="requests-history-title">History</h3>
-            {loaded.ended.length === 0 && <p className="muted">Nothing has finished yet.</p>}
-            {loaded.ended.map((v) => (
-              <HistoryRow key={v.id} request={v} />
-            ))}
-          </>
-        )}
-      </div>
-    </section>
-  );
+  }, [parsed, key, request.id, request.state]);
+  return parsed === undefined ? undefined : summarize(parsed, facts);
 }
 
-/** At most 400 characters, then `…` (non-ASCII, so never part of shown argument text). */
-function shortened(text: string): string {
-  return text.length > 400 ? `${text.slice(0, 400)}…` : text;
+/**
+ * What each request's argv named, by request and state, so the history's rows are not looked up
+ * again on every change the feed announces. A request's state is in the key: once it moves (run,
+ * declined), its passage's approval may have too, and it is asked again.
+ */
+const FACTS = new Map<string, ArgvFacts>();
+const FACTS_KEPT = 500;
+function remember(key: string, facts: ArgvFacts): void {
+  FACTS.set(key, facts);
+  if (FACTS.size > FACTS_KEPT) FACTS.delete(FACTS.keys().next().value as string);
 }
 
 function Target({ target }: { readonly target: string }): React.JSX.Element {
   return (
     <span className="target-badge" data-target={target === "host" ? "host" : "container"}>
-      {target === "host" ? "host" : "container"}
+      {target === "host" ? "HOST" : "container"}
     </span>
   );
 }
 
-function RequestCard({ request, gate, onDone }: { readonly request: ExecView; readonly gate: ClickGate; readonly onDone: () => void }): React.JSX.Element {
-  const nav = useNavigation();
+/** An approval's peek: the passage as the request read it, flagged when it changed or is already approved. */
+export function Peek({ peek }: { readonly peek: ApprovalPeek }): React.JSX.Element {
+  return (
+    <div className="request-peek" aria-label="The passage at the request's version">
+      <p className="request-peek-flags">
+        <span className="span-state" data-state={peek.state}>
+          {peek.state.toLowerCase()}
+        </span>{" "}
+        in {escapeArg(peek.designTitle)}
+        {peek.changedSince && <strong className="request-unverified"> changed since the request</strong>}
+        {peek.alreadyApproved && <strong> already approved</strong>}
+      </p>
+      {peek.text === null ? (
+        <p className="muted">The passage was not anchored at the request's version.</p>
+      ) : (
+        <EscapedPre text={peek.text} className="request-peek-text" />
+      )}
+    </div>
+  );
+}
+
+// ---- the side panel --------------------------------------------------------------------------
+
+/**
+ * A session's run requests, in its side panel: each waiting one as two lines (its command, and where
+ * it runs), *Review & run* opening the full review over the terminal; the runs still going; and its
+ * history, each row with its exit code and duration and a dot on a failure not yet opened. A line at
+ * the bottom counts requests waiting in other sessions.
+ */
+export function RequestsPanel({
+  session,
+  onReview,
+  onOutput,
+  onSession,
+}: {
+  readonly session: string;
+  readonly onReview: (id: string) => void;
+  readonly onOutput: (id: string) => void;
+  readonly onSession: (session: string) => void;
+}): React.JSX.Element {
+  const requests = useRequests();
+  const [history, setHistory] = useState<readonly ExecView[] | undefined>(undefined);
+  const [historyFailed, setHistoryFailed] = useState<string | undefined>(undefined);
+  const reads = useRef(0);
+
+  // The session's own history, re-read on every announced change: `exec.list {session}`.
+  useEffect(() => {
+    const mine = ++reads.current;
+    void (async () => {
+      const r = await op(execOps.listBySession(session, { newestFirst: true }));
+      if (mine !== reads.current) return;
+      const d = r.ok ? decodeExecRequests(r.value) : r;
+      if (!d.ok) {
+        setHistoryFailed(d.error.message);
+        return;
+      }
+      setHistoryFailed(undefined);
+      setHistory(d.value.requests.filter((v) => v.state !== "pending" && v.state !== "running").slice(0, SESSION_HISTORY));
+    })();
+  }, [session, requests.version]);
+
+  const mine = (requests.open ?? []).filter((v) => v.session === session);
+  const waiting = mine.filter((v) => v.state === "pending");
+  const running = mine.filter((v) => v.state === "running");
+  const elsewhere = (requests.open ?? []).filter((v) => v.state === "pending" && v.session !== session);
+
+  return (
+    <div className="requests-panel">
+      <div className="requests-panel-body">
+        {requests.feed !== undefined && <p className="muted plan-hint">{escapeArg(requests.feed)}</p>}
+        {requests.failed !== undefined && (
+          <p className="requests-failed plan-hint">Cannot read run requests: {escapeArg(requests.failed)}. Whether jkb serve answers is shown in the top bar.</p>
+        )}
+        {requests.openCut && (
+          <p className="request-banner" role="status">
+            More requests are waiting than one read takes; the oldest are shown.
+          </p>
+        )}
+        {requests.open === undefined && requests.failed === undefined && <p className="muted plan-hint">Reading run requests…</p>}
+        {requests.open !== undefined && waiting.length === 0 && running.length === 0 && <p className="muted plan-hint">No request is waiting.</p>}
+        {waiting.map((v) => (
+          <RequestCard key={v.id} request={v} session={session} onReview={() => onReview(v.id)} />
+        ))}
+        {running.map((v) => (
+          <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} />
+        ))}
+        <h3 className="requests-history-title">History</h3>
+        {historyFailed !== undefined && <p className="requests-failed plan-hint">Cannot read this session's history: {escapeArg(historyFailed)}</p>}
+        {history !== undefined && history.length === 0 && <p className="muted plan-hint">Nothing has run for this session.</p>}
+        <ul className="history-rows" aria-label="History">
+          {(history ?? []).map((v) => (
+            <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} unseen={requests.unseen(v)} />
+          ))}
+        </ul>
+      </div>
+      {elsewhere.length > 0 && (
+        <button type="button" className="requests-elsewhere" onClick={() => onSession((elsewhere[0] as ExecView).session)}>
+          {elsewhere.length === 1 ? "1 request waiting in another session" : `${elsewhere.length} requests waiting in other sessions`} →
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** A waiting request: its command, and where it runs. Run is never here: only in the review. */
+function RequestCard({ request, session, onReview }: { readonly request: ExecView; readonly session: string; readonly onReview: () => void }): React.JSX.Element {
+  const summary = useArgvSummary(request);
+  const { jump } = useJump(session);
+  const [peeking, setPeeking] = useState(false);
+  const view = requestView(request, Date.now());
+  const full = view.argv.map((a) => a.text).join(" ");
+  return (
+    <article className="request-card" aria-label={`Run request ${request.id}`} data-state={request.state}>
+      <p className="request-command" title={full}>
+        <code>{commandLine(request.argv, summary)}</code>
+      </p>
+      <p className="request-where">
+        <Target target={request.target} /> <span title={escapeArg(request.dir)}>{dirTailShown(request.dir)}</span>
+        {view.expiresIn !== undefined && <span className="muted"> · {view.expiresIn}</span>}
+        <span className="spacer" />
+        {summary?.peek !== undefined && (
+          <button type="button" className="bar-button" aria-expanded={peeking} onClick={() => setPeeking(!peeking)}>
+            Peek
+          </button>
+        )}
+        {summary?.jump !== undefined && (
+          <button type="button" className="bar-button" onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
+            Jump
+          </button>
+        )}
+        <button type="button" className="bar-button primary" onClick={onReview}>
+          Review &amp; run
+        </button>
+      </p>
+      {peeking && summary?.peek !== undefined && <Peek peek={summary.peek} />}
+    </article>
+  );
+}
+
+/** A run going or ended: its command, exit code and duration; opening it shows its output. */
+function RunRow({ request, onOpen, unseen = false }: { readonly request: ExecView; readonly onOpen: () => void; readonly unseen?: boolean }): React.JSX.Element {
+  const summary = useArgvSummary(request);
+  const status = request.state === "running" ? { text: "running", alert: false } : historyStatus(request);
+  const took = runDuration(request, Date.now());
+  return (
+    <li className="history-row" data-state={request.state}>
+      <button type="button" className="history-open" onClick={onOpen} aria-label={`Output of ${request.id}`}>
+        <span className="history-mark" aria-hidden="true">
+          {unseen && <span className="needs-dot" title="A failure you have not opened" />}
+        </span>
+        <code className="history-command">{commandLine(request.argv, summary)}</code>
+        <span className="history-status" data-alert={status.alert || undefined}>
+          {status.text}
+        </span>
+        {took !== undefined && <span className="muted history-took">{took}</span>}
+      </button>
+    </li>
+  );
+}
+
+// ---- the review --------------------------------------------------------------------------------
+
+/**
+ * *Review & run*: everything Run would run — the full escaped argv, the reason, the expiry, and the
+ * whole preview (the verdict, the base, the program file and whether the pin covers it, the glyph
+ * warnings, the timeout and the diff). Run is here only, enabled once the preview has loaded, and
+ * pressed by pointer only: it takes no keyboard focus, and a keyboard press of it does nothing.
+ * Nothing advances to the next request on its own. Decline needs a note.
+ */
+export function ReviewRun({ request, onClose }: { readonly request: ExecView; readonly onClose: () => void }): React.JSX.Element {
+  const requests = useRequests();
+  const summary = useArgvSummary(request);
+  const { jump } = useJump(request.session);
   const view = requestView(request, Date.now());
   const [preview, setPreview] = useState<ExecPreview | undefined>(undefined);
   const [previewError, setPreviewError] = useState<string | undefined>(undefined);
   const [declining, setDeclining] = useState(false);
   const [note, setNote] = useState("");
-  const [busy, setBusy] = useState(gate.holds(request.id));
+  const [busy, setBusy] = useState(GATE.holds(request.id));
   const [said, setSaid] = useState<string | undefined>(undefined);
   const [started, setStarted] = useState<ExecStarted | undefined>(undefined);
+  const [declined, setDeclined] = useState(false);
   const asks = useRef(0);
 
   const check = useCallback(async () => {
@@ -161,7 +302,7 @@ function RequestCard({ request, gate, onDone }: { readonly request: ExecView; re
   const blocked = request.state === "pending" ? runBlocked(preview) : `${request.id} is ${request.state}`;
 
   const run = (): void => {
-    if (preview === undefined || blocked !== undefined || !gate.take(request.id)) return;
+    if (preview === undefined || blocked !== undefined || !GATE.take(request.id)) return;
     setBusy(true);
     void (async () => {
       const r = await window.jkb.exec.run(request.id, {
@@ -171,11 +312,11 @@ function RequestCard({ request, gate, onDone }: { readonly request: ExecView; re
       if (r.ok) {
         setStarted(r.value);
       } else {
-        gate.release(request.id);
+        GATE.release(request.id);
         setBusy(false);
         setSaid(r.error);
       }
-      onDone();
+      requests.reload();
     })();
   };
 
@@ -185,113 +326,135 @@ function RequestCard({ request, gate, onDone }: { readonly request: ExecView; re
       setSaid(d.error);
       return;
     }
-    if (!gate.take(request.id)) return;
+    if (!GATE.take(request.id)) return;
     setBusy(true);
     void (async () => {
       const r = await op(d.request);
       const answered = r.ok ? decodeExecRequest(r.value) : r;
-      if (!answered.ok) {
-        gate.release(request.id);
+      if (answered.ok) {
+        setDeclined(true);
+      } else {
+        GATE.release(request.id);
         setBusy(false);
         setSaid(`Decline failed: ${answered.error.message}`);
       }
-      onDone();
+      requests.reload();
     })();
   };
 
+  const pending = request.state === "pending" && started === undefined && !declined;
   return (
-    <article className="request-card" aria-label={`Run request ${request.id}`} data-state={request.state}>
-      <header className="request-head">
+    <div className="review-run" aria-label={`Review run request ${request.id}`}>
+      <header className="overlay-head">
         <strong>{view.id}</strong> <Target target={view.target} /> <span className="muted">{view.state}</span>
         {view.expiresIn !== undefined && <span className="muted"> · expires in {view.expiresIn}</span>}
+        <span className="spacer" />
+        {summary?.jump !== undefined && (
+          <button type="button" className="bar-button" onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
+            Jump
+          </button>
+        )}
+        <button type="button" className="bar-button" onClick={onClose} aria-label="Close the review">
+          ×
+        </button>
       </header>
-      <dl className="request-facts">
-        <dt>Asked by</dt>
-        <dd>
-          <button type="button" className="link" onClick={() => nav.goTo("sessions")} title="Show the Sessions tab">
-            {view.session}
-          </button>{" "}
-          ({view.role}
-          {view.agentType !== undefined && `, ${view.agentType}`})
-          {view.task !== undefined && (
-            <>
-              {" for "}
-              <button type="button" className="link" onClick={() => nav.openTimeline("task", request.task ?? "")}>
-                {view.task}
-              </button>
-            </>
-          )}
-        </dd>
-        <dt>Reason</dt>
-        <dd>{view.reason.length === 0 ? <span className="muted">none given</span> : <Segments segments={view.reason} />}</dd>
-        <dt>Directory</dt>
-        <dd>
-          <code>{view.dir}</code> <span className="muted">({view.dirSide}'s path)</span>
-          {preview?.hostDir !== undefined && (
-            <>
-              {" → on this side "}
-              <code>{escapeArg(preview.hostDir)}</code>
-            </>
-          )}
-        </dd>
-        <dt>Timeout</dt>
-        <dd>{view.timeout}</dd>
-        <dt>Command</dt>
-        <dd>
-          <ol className="request-argv" aria-label="argv">
-            {view.argv.map((a, i) => (
-              <li key={i}>
-                <code>{a.text}</code>
-                {a.glyphs !== undefined && <span className="muted request-glyphs"> looks like: {a.glyphs}</span>}
-              </li>
-            ))}
-          </ol>
-          {preview?.programShown !== undefined && (
-            <p className="muted">
-              runs <code>{preview.programShown}</code>
-            </p>
-          )}
-        </dd>
-      </dl>
-      {request.state === "pending" && <Preview preview={preview} error={previewError} />}
-      {started !== undefined && (
-        <p className="request-started">
-          Started: <code>{started.argv.map(escapeArg).join(" ")}</code>
-        </p>
-      )}
-      {said !== undefined && <p className="request-said">{escapeArg(said)}</p>}
-      {request.state === "pending" && started === undefined && (
-        <div className="request-actions">
-          <button type="button" className="primary" disabled={busy || blocked !== undefined} title={blocked === undefined ? undefined : escapeArg(blocked)} onClick={run}>
+      <div className="overlay-body">
+        {summary !== undefined && <p className="review-summary">{summary.text}</p>}
+        {summary?.peek !== undefined && <Peek peek={summary.peek} />}
+        <dl className="request-facts">
+          <dt>Asked by</dt>
+          <dd>
+            {view.role}
+            {view.agentType !== undefined && `, ${view.agentType}`}
+            {view.task !== undefined && <> for {view.task}</>}
+          </dd>
+          <dt>Reason</dt>
+          <dd>{view.reason.length === 0 ? <span className="muted">none given</span> : <Segments segments={view.reason} />}</dd>
+          <dt>Directory</dt>
+          <dd>
+            <code>{view.dir}</code> <span className="muted">({view.dirSide}'s path)</span>
+            {preview?.hostDir !== undefined && (
+              <>
+                {" → on this side "}
+                <code>{escapeArg(preview.hostDir)}</code>
+              </>
+            )}
+          </dd>
+          <dt>Timeout</dt>
+          <dd>{view.timeout}</dd>
+          <dt>Command</dt>
+          <dd>
+            <ol className="request-argv" aria-label="argv">
+              {view.argv.map((a, i) => (
+                <li key={i}>
+                  <code>{a.text}</code>
+                  {a.glyphs !== undefined && <span className="muted request-glyphs"> looks like: {a.glyphs}</span>}
+                </li>
+              ))}
+            </ol>
+            {preview?.programShown !== undefined && (
+              <p className="muted">
+                runs <code>{preview.programShown}</code>
+              </p>
+            )}
+          </dd>
+        </dl>
+        {request.state === "pending" && <Preview preview={preview} error={previewError} />}
+        {started !== undefined && (
+          <p className="request-started" role="status">
+            Started, headless: <code>{started.argv.map(escapeArg).join(" ")}</code>. Its status is its row in the session's history.
+          </p>
+        )}
+        {declined && (
+          <p className="request-started" role="status">
+            Declined. The note goes back to the session.
+          </p>
+        )}
+        {said !== undefined && <p className="request-said">{escapeArg(said)}</p>}
+      </div>
+      {pending && (
+        <footer className="overlay-foot">
+          <button
+            type="button"
+            className="primary"
+            tabIndex={-1}
+            disabled={busy || blocked !== undefined}
+            title={blocked === undefined ? "Run it, on a click: the keyboard does not press Run" : escapeArg(blocked)}
+            // Pointer only: a click from the keyboard (Enter, Space) has no pointer detail.
+            onClick={(e) => {
+              if (e.detail > 0) run();
+            }}
+            onKeyDown={(e) => e.preventDefault()}
+          >
             Run
           </button>
-          <button type="button" disabled={busy} onClick={() => setDeclining(!declining)}>
+          <button type="button" disabled={busy} aria-expanded={declining} onClick={() => setDeclining(!declining)}>
             Decline…
           </button>
           <button type="button" disabled={busy} onClick={() => void check()}>
             Check again
           </button>
           {blocked !== undefined && preview !== undefined && <span className="request-blocked">{escapeArg(blocked)}</span>}
-        </div>
+          {declining && (
+            <form
+              className="request-decline"
+              onSubmit={(e) => {
+                e.preventDefault();
+                decline();
+              }}
+            >
+              <label>
+                Note for the session (required): what to ask for instead
+                <textarea value={note} required onChange={(e) => setNote(e.target.value)} rows={3} />
+              </label>
+              <button type="submit" disabled={busy || note.trim() === ""}>
+                Decline
+              </button>
+            </form>
+          )}
+        </footer>
       )}
-      {declining && request.state === "pending" && (
-        <form
-          className="request-decline"
-          onSubmit={(e) => {
-            e.preventDefault();
-            decline();
-          }}
-        >
-          <label>
-            Note for the session (required): what to ask for instead
-            <textarea value={note} required onChange={(e) => setNote(e.target.value)} rows={3} />
-          </label>
-          <button type="submit" disabled={busy || note.trim() === ""}>
-            Decline
-          </button>
-        </form>
-      )}
-    </article>
+    </div>
   );
 }
 
@@ -369,61 +532,141 @@ function Preview({ preview, error }: { readonly preview: ExecPreview | undefined
   );
 }
 
-function HistoryRow({ request }: { readonly request: ExecView }): React.JSX.Element {
-  const [full, setFull] = useState<ExecView | undefined>(undefined);
-  const [failed, setFailed] = useState<string | undefined>(undefined);
-  const view = requestView(request, Date.now());
-  const open = async (): Promise<void> => {
-    if (full !== undefined) return;
-    const r = await op({ op: "exec.status", id: request.id });
-    const d = r.ok ? decodeExecRequest(r.value) : r;
-    if (d.ok) setFull(d.value);
-    else setFailed(d.error.message);
+// ---- the output ----------------------------------------------------------------------------------
+
+/** How long the Output overlay waits between reads of a live run's topic when nothing arrived. */
+export const FOLLOW_IDLE_MS = 1000;
+/** The most of a run's output the overlay draws: its last 1 MiB of text. */
+export const OUTPUT_SHOWN_CHARS = 1024 * 1024;
+
+/**
+ * The Output overlay: a run's output, opened on demand. It replays the stored tail (`exec.status`),
+ * follows the request's topic (`exec.follow`) while the run is live, and offers *Open full log* (main
+ * reads the log) and *Copy*. Every byte is shown escaped. Opening it marks a failure as seen.
+ */
+export function OutputView({ id, onClose }: { readonly id: string; readonly onClose: () => void }): React.JSX.Element {
+  const requests = useRequests();
+  const [view, setView] = useState<ExecView | undefined>(undefined);
+  const [text, setText] = useState("");
+  const [problem, setProblem] = useState<string | undefined>(undefined);
+  const [missed, setMissed] = useState(0);
+  const [log, setLog] = useState<ExecLog | undefined>(undefined);
+  const [copied, setCopied] = useState(false);
+  const { markOpened } = requests;
+
+  useEffect(() => {
+    markOpened(id);
+  }, [id, markOpened]);
+
+  useEffect(() => {
+    let live = true;
+    const status = async (): Promise<ExecView | undefined> => {
+      const r = await op(execOps.status(id));
+      const d = r.ok ? decodeExecRequest(r.value) : r;
+      if (!d.ok) {
+        if (live) setProblem(d.error.message);
+        return undefined;
+      }
+      if (live) setView(d.value);
+      return d.value;
+    };
+    void (async () => {
+      const first = await status();
+      if (!live || first === undefined) return;
+      if (first.state !== "running" && first.state !== "pending") {
+        setText(tailText(first) ?? "");
+        return;
+      }
+      // Live: follow the topic from its start, as `jkb exec request` does, until it ends.
+      const follow = new OutputFollow();
+      while (live && !follow.ended) {
+        const r = await op(execOps.follow(id, follow.after));
+        const d = r.ok ? decodeFollowed(r.value) : r;
+        if (!live) return;
+        if (!d.ok) {
+          setProblem(d.error.message);
+          await new Promise((res) => setTimeout(res, FOLLOW_IDLE_MS));
+          continue;
+        }
+        const added = follow.push(d.value);
+        if (added !== "") setText((t) => (t + added).slice(-OUTPUT_SHOWN_CHARS));
+        setMissed(follow.missed);
+        if (d.value.length === 0) {
+          // Nothing new: confirm with the row, which holds an ending the topic could not carry.
+          const now = await status();
+          if (now !== undefined && now.state !== "running" && now.state !== "pending") break;
+          await new Promise((res) => setTimeout(res, FOLLOW_IDLE_MS));
+        }
+      }
+      if (!live) return;
+      const ended = await status();
+      // The row's tail is the record: shown in place of what was followed when chunks were lost.
+      if (ended !== undefined && follow.missed > 0) setText(tailText(ended) ?? "");
+    })();
+    return () => {
+      live = false;
+    };
+  }, [id]);
+
+  const openLog = async (): Promise<void> => {
+    const r = await window.jkb.exec.log(id);
+    if (r.ok) setLog(r.value);
+    else setProblem(r.error);
   };
-  const v = full ?? request;
-  const tail = full === undefined ? undefined : tailText(full);
+
+  const shown = log?.text ?? text;
+  const copy = (): void => {
+    // What is copied is what is shown: escaped, so a control character cannot ride along.
+    const escaped = escapeSegments(shown)
+      .map((s) => s.text)
+      .join("");
+    void navigator.clipboard.writeText(escaped).then(
+      () => setCopied(true),
+      () => setProblem("the clipboard refused the copy"),
+    );
+  };
+
+  const status = view === undefined ? undefined : view.state === "running" ? { text: "running", alert: false } : historyStatus(view);
+  const took = view === undefined ? undefined : runDuration(view, Date.now());
   return (
-    <details className="history-row" onToggle={(e) => (e.currentTarget.open ? void open() : undefined)}>
-      <summary>
-        <strong>{view.id}</strong> <Target target={view.target} /> {outcomeText(v)}{" "}
-        {/* `·` never occurs in shown argument text (it would be spelt `\u{00b7}`), so it separates. */}
-        <code className="history-argv">{shortened(view.argv.map((a) => a.text).join(" · "))}</code>
-      </summary>
-      <dl className="request-facts">
-        <dt>Asked by</dt>
-        <dd>
-          {view.session} ({view.role})
-        </dd>
-        <dt>Reason</dt>
-        <dd>
-          <Segments segments={view.reason} />
-        </dd>
-        {v.note !== undefined && (
-          <>
-            <dt>Note</dt>
-            <dd>
-              <EscapedPre text={v.note} className="exec-note" />
-            </dd>
-          </>
+    <div className="output-view" aria-label={`Output of ${id}`}>
+      <header className="overlay-head">
+        <strong>{id}</strong>
+        {view !== undefined && <code className="history-command">{commandLine(view.argv, undefined)}</code>}
+        {status !== undefined && (
+          <span className="history-status" data-alert={status.alert || undefined}>
+            {status.text}
+          </span>
         )}
-        {v.exit_status !== undefined && (
-          <>
-            <dt>Exit status</dt>
-            <dd>{v.exit_status}</dd>
-          </>
+        {took !== undefined && <span className="muted">{took}</span>}
+        <span className="spacer" />
+        <button type="button" className="bar-button" onClick={() => void openLog()} disabled={log !== undefined}>
+          Open full log
+        </button>
+        <button type="button" className="bar-button" onClick={copy}>
+          {copied ? "Copied" : "Copy"}
+        </button>
+        <button type="button" className="bar-button" onClick={onClose} aria-label="Close the output">
+          ×
+        </button>
+      </header>
+      <div className="overlay-body">
+        {problem !== undefined && <p className="request-said">{escapeArg(problem)}</p>}
+        {view !== undefined && view.note !== undefined && <EscapedPre text={view.note} className="exec-note" />}
+        {log !== undefined && (
+          <p className="muted">
+            The whole log, <code>{escapeArg(log.path)}</code>
+            {log.skippedBytes > 0 && `: its first ${log.skippedBytes} bytes are left out`}.
+          </p>
         )}
-        {v.output?.log_path !== undefined && (
-          <>
-            <dt>Log</dt>
-            <dd>
-              <code>{escapeArg(v.output.log_path)}</code>
-            </dd>
-          </>
+        {log === undefined && view?.output?.truncated === true && <p className="request-banner">Only the last 256 KiB are kept here; the log has it all.</p>}
+        {log === undefined && missed > 0 && (
+          <p className="request-banner" role="status">
+            {missed} chunk{missed === 1 ? "" : "s"} did not reach the topic; the log has everything.
+          </p>
         )}
-      </dl>
-      {failed !== undefined && <p className="request-said">{escapeArg(failed)}</p>}
-      {v.output?.truncated === true && <p className="request-banner">Only the last 256 KiB are kept here; the log has it all.</p>}
-      {tail !== undefined && <EscapedPre text={tail} />}
-    </details>
+        {shown === "" ? <p className="muted">{view?.state === "running" ? "Waiting for output…" : "No output."}</p> : <EscapedPre text={shown} />}
+      </div>
+    </div>
   );
 }

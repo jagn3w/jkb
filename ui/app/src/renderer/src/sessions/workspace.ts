@@ -1,0 +1,346 @@
+//! The Sessions workspace's rules (the Sessions tab design), kept apart from React so they are tested
+//! without a window: which sessions the strip shows and in what order, what a chip says, which of
+//! the terminal area's three states a session is in, how *More sessions* groups the ended ones, and
+//! how the header and *Agents & rules* word the facts `session.summary` carries.
+//
+// Nothing here decides a role, a phase or a name: those are Rust's (`session.summary`), and this only
+// spells them. What is decided here is presentation: order, grouping, wording.
+
+import {
+  sessionLabel,
+  type AgentFacts,
+  type Hold,
+  type NotifyRecord,
+  type SessionCard,
+  type SessionRow,
+  type StrategyFacts,
+  type ToggleFacts,
+} from "@jkb/core";
+
+/** How many live sessions the strip shows before the rest go to *More sessions*. */
+export const STRIP_SHOWN = 6;
+/** How far back *More sessions* lists ended sessions before *Older than 7 days*. */
+export const ENDED_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * How long a session the app has no terminal for must have been silent before *Resume here anyway* is
+ * offered: a crashed `claude` never ends its registry hold, so silence is the only evidence it is gone.
+ */
+export const QUIET_BEFORE_RESUME_MS = 30 * 60 * 1000;
+/** A live session seen within this long, and not waiting on the operator, is working. */
+export const WORKING_WITHIN_MS = 5 * 60 * 1000;
+
+// ---- the dot ---------------------------------------------------------------------------------
+
+/** Why a session needs the operator, in the order the header names it. */
+export type Need =
+  | { readonly kind: "requests"; readonly count: number }
+  | { readonly kind: "input" }
+  | { readonly kind: "permission"; readonly tool: string };
+
+/** Why `row` needs the operator, or `undefined` when it does not: a run request, its input, a permission prompt. */
+export function needOf(notify: NotifyRecord | null, pendingRequests: number): Need | undefined {
+  if (pendingRequests > 0) return { kind: "requests", count: pendingRequests };
+  if (notify?.state === "awaiting_user") return { kind: "input" };
+  if (notify?.state === "awaiting_tool") return { kind: "permission", tool: notify.tool };
+  return undefined;
+}
+
+/** What the header says about a need, in words. */
+export function needWords(need: Need): string {
+  switch (need.kind) {
+    case "requests":
+      return need.count === 1 ? "1 run request waiting" : `${need.count} run requests waiting`;
+    case "input":
+      return "needs your input";
+    case "permission":
+      return need.tool === "" ? "awaiting permission" : `awaiting permission: ${need.tool}`;
+  }
+}
+
+/**
+ * Every session whose chip carries the red dot, and every one with a failed run not yet opened: what
+ * the tab's dot counts.
+ */
+export function dottedSessions(
+  records: readonly NotifyRecord[],
+  pending: ReadonlyMap<string, number>,
+  unseen: ReadonlySet<string>,
+): ReadonlySet<string> {
+  const out = new Set<string>(pending.keys());
+  for (const r of records) if (r.state === "awaiting_user" || r.state === "awaiting_tool") out.add(r.session);
+  for (const s of unseen) out.add(s);
+  return out;
+}
+
+// ---- ink -------------------------------------------------------------------------------------
+
+/** A chip's weight: working is ink, idle muted, stalled muted with how long. */
+export type Ink = { readonly kind: "working" } | { readonly kind: "idle" } | { readonly kind: "stalled"; readonly text: string } | { readonly kind: "ended" };
+
+/** A duration as a chip says it: `40m`, `3h`, `2d`. */
+export function shortSpan(ms: number): string {
+  const m = Math.max(0, Math.round(ms / 60_000));
+  if (m < 60) return `${m}m`;
+  const h = Math.round(m / 60);
+  if (h < 48) return `${h}h`;
+  return `${Math.round(h / 24)}d`;
+}
+
+/** How `row` is inked: stalled by the timeline's own rule (Rust's), working when seen lately, else idle. */
+export function inkOf(row: Pick<SessionRow, "live" | "seenAt">, card: Pick<SessionCard, "summary"> | undefined, now: number): Ink {
+  if (!row.live) return { kind: "ended" };
+  if (card?.summary.stalled === true) {
+    return { kind: "stalled", text: `stalled ${shortSpan(card.summary.stalled_for_ms ?? 0)}` };
+  }
+  return row.seenAt !== null && now - row.seenAt <= WORKING_WITHIN_MS ? { kind: "working" } : { kind: "idle" };
+}
+
+// ---- the strip -------------------------------------------------------------------------------
+
+/** Start-time order: nothing moves under the pointer when a session's state changes. */
+export function byStart(a: Pick<SessionRow, "startedAt" | "session">, b: Pick<SessionRow, "startedAt" | "session">): number {
+  const sa = a.startedAt ?? Number.POSITIVE_INFINITY;
+  const sb = b.startedAt ?? Number.POSITIVE_INFINITY;
+  return sa === sb ? a.session.localeCompare(b.session) : sa - sb;
+}
+
+/**
+ * The strip's chips and the live sessions past them: the first `STRIP_SHOWN` live sessions in start
+ * order (and the selected one, wherever it falls), then the ended ones the operator added from *More
+ * sessions*, in the order they were added.
+ */
+export function stripOf(
+  rows: readonly SessionRow[],
+  pinned: readonly string[],
+  selected: string | undefined,
+): { readonly strip: readonly SessionRow[]; readonly more: readonly SessionRow[] } {
+  const live = rows.filter((r) => r.live).sort(byStart);
+  const shown = live.slice(0, STRIP_SHOWN);
+  const more = live.slice(STRIP_SHOWN);
+  const picked = more.find((r) => r.session === selected);
+  const strip = picked === undefined ? shown : [...shown, picked];
+  const ended = pinned
+    .map((s) => rows.find((r) => r.session === s))
+    .filter((r): r is SessionRow => r !== undefined && !strip.includes(r) && !live.includes(r));
+  return { strip: [...strip, ...ended], more: more.filter((r) => r !== picked) };
+}
+
+// ---- *More sessions* ---------------------------------------------------------------------------
+
+/** The start of the local day holding `ms`. */
+function dayStart(ms: number): number {
+  const d = new Date(ms);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+/** Which group an ended session falls under: Today, Yesterday, or its date. */
+export function dayLabel(ms: number, now: number, date: (ms: number) => string = (t) => new Date(t).toLocaleDateString()): string {
+  const days = Math.round((dayStart(now) - dayStart(ms)) / 86_400_000);
+  if (days <= 0) return "Today";
+  if (days === 1) return "Yesterday";
+  return date(ms);
+}
+
+/** The ended sessions of the last 7 days, newest first, grouped by day; and those older. */
+export function endedGroups(
+  rows: readonly SessionRow[],
+  now: number,
+  date?: (ms: number) => string,
+): { readonly groups: readonly { readonly label: string; readonly rows: readonly SessionRow[] }[]; readonly older: readonly SessionRow[] } {
+  const at = (r: SessionRow): number => r.endedAt ?? r.seenAt ?? r.startedAt ?? 0;
+  const ended = rows.filter((r) => !r.live).sort((a, b) => at(b) - at(a));
+  const groups: { label: string; rows: SessionRow[] }[] = [];
+  const older: SessionRow[] = [];
+  for (const r of ended) {
+    if (now - at(r) > ENDED_WINDOW_MS) {
+      older.push(r);
+      continue;
+    }
+    const label = dayLabel(at(r), now, date);
+    const last = groups[groups.length - 1];
+    if (last?.label === label) last.rows.push(r);
+    else groups.push({ label, rows: [r] });
+  }
+  return { groups, older };
+}
+
+/**
+ * Why a session ended, in a few words: Claude Code's `SessionEnd` reason as the registry recorded it,
+ * or `gone` (`claude_session::GONE`), a process proved gone — what a container rebuild leaves.
+ */
+export function endedWhy(reason: string | null): string {
+  switch (reason) {
+    case null:
+    case "":
+      return "ended";
+    case "prompt_input_exit":
+    case "logout":
+      return "exited";
+    case "clear":
+      return "cleared";
+    case "other":
+      return "was closed";
+    case "gone":
+      return "its process is gone (a rebuild?)";
+    default:
+      return reason;
+  }
+}
+
+/** Whether every word of `query` is in one of `fields` (case-folded): the search box's rule. */
+export function matchesSearch(query: string, fields: readonly (string | null | undefined)[]): boolean {
+  const words = query.toLowerCase().split(/\s+/).filter((w) => w !== "");
+  if (words.length === 0) return true;
+  const hay = fields.filter((f): f is string => typeof f === "string").join("\n").toLowerCase();
+  return words.every((w) => hay.includes(w));
+}
+
+/** What an ended session did, from its holds: "landed: …", or each task with its phase. */
+export function whatItDid(holds: readonly Hold[]): string | undefined {
+  if (holds.length === 0) return undefined;
+  return holds.map((h) => (h.phase === "landed" ? `landed: ${h.title}` : `${h.title} — ${h.phase ?? h.status ?? "?"}`)).join("; ");
+}
+
+// ---- the terminal area -----------------------------------------------------------------------
+
+/** Which of the three states the terminal area is in. */
+export type Area =
+  /** The app runs the session's terminal: it is attached in the pane. */
+  | { readonly kind: "here"; readonly key: number }
+  /**
+   * The registry holds it live, but the app has no terminal for it. Resume is offered (behind a
+   * confirm naming the directory) only once it has been silent `QUIET_BEFORE_RESUME_MS`.
+   */
+  | { readonly kind: "elsewhere"; readonly quietMs: number | null; readonly resumable: boolean }
+  /** It ended: *Resume here*. */
+  | { readonly kind: "ended" };
+
+/** The area's state for `row`, given the app's terminal running it (`owningTerminals`), if any. */
+export function areaOf(row: Pick<SessionRow, "live" | "seenAt">, owner: { readonly key: number } | undefined, now: number): Area {
+  if (owner !== undefined) return { kind: "here", key: owner.key };
+  if (!row.live) return { kind: "ended" };
+  const quietMs = row.seenAt === null ? null : Math.max(0, now - row.seenAt);
+  return { kind: "elsewhere", quietMs, resumable: quietMs !== null && quietMs >= QUIET_BEFORE_RESUME_MS };
+}
+
+/**
+ * Whether `gitPlace`'s refusal says the session's directory is gone — a task worktree removed after
+ * landing — so `claude --resume`, which finds a session by its directory, cannot resume it.
+ */
+export function directoryGone(cwd: string, error: string): boolean {
+  return cwd !== "" && error === `${cwd.replace(/\/+$/, "")} does not exist`;
+}
+
+// ---- the name ------------------------------------------------------------------------------------
+
+/** The last two segments of a directory. */
+export function dirTail(dir: string): string {
+  const parts = dir.split("/").filter((p) => p !== "");
+  return parts.length <= 2 ? dir : `…/${parts.slice(-2).join("/")}`;
+}
+
+/**
+ * A session's name: the rung `session.summary` chose, or — before it has answered, or for a session
+ * it did not name — its design prompt's title, else its directory's tail. Never its id.
+ */
+export function nameOf(
+  row: Pick<SessionRow, "cwd" | "prompt">,
+  card: SessionCard | undefined,
+  time: (ms: number) => string,
+  promptTitle?: string,
+): string {
+  if (card !== undefined) return sessionLabel(card, time);
+  if (row.prompt !== null) return promptTitle ?? row.prompt.title;
+  return row.cwd === "" ? "session" : dirTail(row.cwd);
+}
+
+/**
+ * Names told apart: sessions with the same name get their branch after it, never an ordinal that
+ * shifts as sessions come and go. Keyed by session.
+ */
+export function distinctNames(
+  named: readonly { readonly session: string; readonly name: string; readonly branch: string | null }[],
+): ReadonlyMap<string, string> {
+  const count = new Map<string, number>();
+  for (const n of named) count.set(n.name, (count.get(n.name) ?? 0) + 1);
+  return new Map(
+    named.map((n) => [n.session, (count.get(n.name) ?? 0) > 1 && n.branch !== null && n.branch !== n.name ? `${n.name} · ${n.branch}` : n.name]),
+  );
+}
+
+// ---- the header ----------------------------------------------------------------------------------
+
+/** The main agent: the one with no agent id. */
+export function mainAgent(agents: readonly AgentFacts[]): AgentFacts | undefined {
+  return agents.find((a) => a.agent_id === null);
+}
+
+/** The strategies the held tasks run, by name, once each, in hold order. */
+export function strategiesOf(holds: readonly Hold[]): readonly StrategyFacts[] {
+  const seen = new Map<string, StrategyFacts>();
+  for (const h of holds) if (h.strategy !== null && !seen.has(h.strategy.name)) seen.set(h.strategy.name, h.strategy);
+  return [...seen.values()];
+}
+
+/** The header's role summary: "coordinator, 2 agents, design-reviewed". */
+export function roleSummary(card: Pick<SessionCard, "agents" | "holds">): string {
+  const main = mainAgent(card.agents);
+  const subagents = card.agents.filter((a) => a.agent_id !== null).length;
+  const parts = [main?.role ?? "no role"];
+  if (subagents > 0) parts.push(subagents === 1 ? "1 agent" : `${subagents} agents`);
+  const strategies = strategiesOf(card.holds).map((s) => s.name);
+  if (strategies.length > 0) parts.push(strategies.join(" + "));
+  return parts.join(", ");
+}
+
+/** A hold as the header lists it: "title — phase". */
+export function holdLine(h: Pick<Hold, "title" | "phase" | "status">): string {
+  return `${h.title} — ${h.phase ?? h.status ?? "no phase"}`;
+}
+
+/** The holds the header shows before "+N", claimed first (bound-only ones dimmed). */
+export const HOLDS_SHOWN = 2;
+
+// ---- *Agents & rules* -----------------------------------------------------------------------
+
+/** Who a toggle names, with the operator read as **you**. */
+export function toggleWho(t: Pick<ToggleFacts, "roles">): readonly { readonly name: string; readonly you: boolean }[] {
+  return t.roles.map((r) => (r === "operator" ? { name: "you", you: true } : { name: r, you: false }));
+}
+
+/** The review gate's attributes, in words. */
+export function reviewGateWords(s: Pick<StrategyFacts, "repeated_rounds" | "repeated_scope">): string {
+  const per = s.repeated_scope === "directory" ? "directory" : "file";
+  return `a clean last review round; an area flagged in ${s.repeated_rounds} rounds of one ${per} is escalated`;
+}
+
+/** Where a credential's role came from, in words. */
+export function roleFromWords(a: Pick<AgentFacts, "role_from" | "grant" | "agent_type">): string {
+  switch (a.role_from) {
+    case "credential":
+      return a.grant === null ? "the container credential, attested per call" : `role token (grant ${a.grant})`;
+    case "agent_type":
+      return a.agent_type === null ? "its agent type" : `agent type ${a.agent_type}`;
+    case "none":
+      return "no mapping: it holds no role";
+    default:
+      return a.role_from;
+  }
+}
+
+/**
+ * What the session must ask the operator to do: run anything outside its sandbox, always; approve
+ * designs and land where a held task's toggle does not name its role (or when it holds none); grant
+ * reviewers, always — a coordinator never may.
+ */
+export function mustAsk(card: Pick<SessionCard, "agents" | "holds">): readonly string[] {
+  const role = mainAgent(card.agents)?.role ?? null;
+  const strategies = strategiesOf(card.holds);
+  const toggled = (name: string): boolean =>
+    strategies.length > 0 && role !== null && strategies.every((s) => s.toggles.find((t) => t.name === name)?.roles.includes(role) === true);
+  const out = ["run anything outside its sandbox (run requests)"];
+  if (!toggled("approves_design")) out.push("approve designs");
+  if (!toggled("lands")) out.push("land");
+  out.push("grant reviewers");
+  return out;
+}

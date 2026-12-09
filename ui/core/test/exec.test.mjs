@@ -306,3 +306,35 @@ test("jkb exec base and jkb exec diff are read as answers or faults", () => {
   assert.deepEqual(parseDiffOutput(0, JSON.stringify({ dir: "/r", repo: null }), ""), { state: "no_repo" });
   assert.equal(parseDiffOutput(1, "", "no base").state, "error");
 });
+
+test("a run's output is followed on its topic: in order, a dropped chunk counted, a repeat skipped, the end seen", async () => {
+  const { EXEC_FOLLOW_MAX, OutputFollow, decodeFollowed, execOps } = await import("../dist/index.js");
+  const mq = fs.readFileSync(path.join(crates, "jkb-core", "src", "mq.rs"), "utf8");
+  assert.equal(rustProduct(mq, "MAX_BATCH"), EXEC_FOLLOW_MAX);
+  assert.deepEqual(execOps.follow("exec-3", 0), { op: "exec.follow", id: "exec-3", max: EXEC_FOLLOW_MAX });
+  assert.deepEqual(execOps.follow("exec-3", 9, 10), { op: "exec.follow", id: "exec-3", after: 9, max: 10 });
+  const enc = (s) => bytesToBase64(new TextEncoder().encode(s));
+  const euro = new TextEncoder().encode("€");
+  const f = new OutputFollow();
+  // A UTF-8 sequence split across two chunks is held until the second arrives.
+  const first = [
+    { seq: 1, kind: "exec.decision", payload: { state: "running" } },
+    { seq: 2, kind: "exec.output", payload: { n: 0, b64: bytesToBase64(euro.subarray(0, 1)) } },
+  ];
+  assert.equal(f.push(first), "");
+  assert.equal(f.push([{ seq: 3, kind: "exec.output", payload: { n: 1, b64: bytesToBase64(euro.subarray(1)) } }]), "€");
+  assert.equal(f.push([{ seq: 3, kind: "exec.output", payload: { n: 1, b64: enc("dup") } }]), "", "a chunk seen twice");
+  assert.equal(f.push([{ seq: 5, kind: "exec.output", payload: { n: 3, b64: enc("late\n") } }]), "late\n");
+  assert.equal(f.missed, 1, "chunk 2 was dropped");
+  assert.equal(f.ended, false);
+  f.push([{ seq: 6, kind: "exec.end", payload: {} }]);
+  assert.equal(f.ended, true);
+  assert.equal(f.after, 6);
+  const declined = new OutputFollow();
+  declined.push([{ seq: 1, kind: "exec.decision", payload: { state: "declined" } }]);
+  assert.equal(declined.ended, true, "a decision that is not running ends it");
+  const d = decodeFollowed({ result: "messages", messages: [{ seq: 1, kind: "exec.end", payload: null }] });
+  assert.ok(d.ok);
+  assert.equal(decodeFollowed({ result: "messages", messages: [{ seq: "1", kind: "x" }] }).ok, false);
+  assert.equal(decodeFollowed({ result: "exec_request" }).ok, false);
+});

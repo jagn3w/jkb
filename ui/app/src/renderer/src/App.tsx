@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { DaemonStatus } from "./DaemonStatus";
-import { NavigationContext, type DesignRequest, type Navigation, type TimelineRequest } from "./navigation";
+import { RequestsProvider, useRequests } from "./executions/RequestsProvider";
+import { NavigationContext, type DesignRequest, type Navigation, type SessionRequest, type TimelineRequest } from "./navigation";
 import { NeedsInputProvider, useNeedsInput } from "./sessions/NeedsInputProvider";
+import { dottedSessions } from "./sessions/workspace";
 import { DEFAULT_TAB, TABS, isTabId, tabForKey, type TabId } from "./tabs";
 import { TerminalDrawer } from "./terminal/TerminalDrawer";
 import { TerminalProvider } from "./terminal/TerminalProvider";
 import { ContainerTab } from "./tabs/ContainerTab";
 import { DesignTab } from "./tabs/DesignTab";
-import { ExecutionsTab } from "./tabs/ExecutionsTab";
 import { SessionsTab } from "./tabs/SessionsTab";
 import { WorkflowsTab } from "./tabs/WorkflowsTab";
 
@@ -37,7 +38,6 @@ const PANES: Record<TabId, () => React.JSX.Element> = {
   workflows: WorkflowsTab,
   container: ContainerTab,
   sessions: SessionsTab,
-  executions: ExecutionsTab,
 };
 
 export function App(): React.JSX.Element {
@@ -53,7 +53,9 @@ export function App(): React.JSX.Element {
   return (
     <TerminalProvider onShowPane={showPane}>
       <NeedsInputProvider>
-        <Shell active={active} show={show} />
+        <RequestsProvider>
+          <Shell active={active} show={show} />
+        </RequestsProvider>
       </NeedsInputProvider>
     </TerminalProvider>
   );
@@ -63,20 +65,26 @@ export function App(): React.JSX.Element {
 const dotId = (tab: TabId): string => `tab-${tab}-needs`;
 
 /**
- * The red dot on the Sessions tab: sessions whose notification awaits the operator (D53.9). Hidden
+ * The red dot on the Sessions tab: every session whose chip carries one (a run request waiting, a
+ * notification awaiting the operator's input or permission, a failed run not yet opened). Hidden
  * from the tab's name, so the tab is still called "Sessions", and read as its description instead.
  */
-function TabDot({ tab }: { readonly tab: TabId }): React.JSX.Element | null {
-  const { needing } = useNeedsInput();
-  if (tab !== "sessions" || needing.size === 0) return null;
-  const said = needing.size === 1 ? "1 session needs input" : `${needing.size} sessions need input`;
+function TabDot({ tab, dotted }: { readonly tab: TabId; readonly dotted: ReadonlySet<string> }): React.JSX.Element | null {
+  if (tab !== "sessions" || dotted.size === 0) return null;
+  const said = dotted.size === 1 ? "1 session needs you" : `${dotted.size} sessions need you`;
   return <span id={dotId(tab)} className="needs-dot" aria-hidden="true" aria-label={said} title={said} />;
 }
 
 function Shell({ active, show }: { readonly active: TabId; readonly show: (tab: TabId) => void }): React.JSX.Element {
   const [designRequest, setDesignRequest] = useState<DesignRequest | undefined>(undefined);
   const [timelineRequest, setTimelineRequest] = useState<TimelineRequest | undefined>(undefined);
-  const { needing } = useNeedsInput();
+  const [sessionRequest, setSessionRequest] = useState<SessionRequest | undefined>(undefined);
+  const { records } = useNeedsInput();
+  const requests = useRequests();
+  const dotted = useMemo(
+    () => dottedSessions(records, requests.pendingSessions, requests.unseenSessions),
+    [records, requests.pendingSessions, requests.unseenSessions],
+  );
   const tabRefs = useRef(new Map<TabId, HTMLButtonElement>());
 
   const select = useCallback(
@@ -91,21 +99,26 @@ function Shell({ active, show }: { readonly active: TabId; readonly show: (tab: 
     () => ({
       active,
       goTo: (tab) => select(tab, false),
-      openDesign: (uid) => {
-        setDesignRequest((r) => ({ uid, seq: (r?.seq ?? 0) + 1 }));
+      openDesign: (uid, at) => {
+        setDesignRequest((r) => ({ uid, seq: (r?.seq ?? 0) + 1, ...at }));
         select("design", false);
       },
       designRequest,
       openTimeline: (scope, id) => {
         setTimelineRequest((r) => ({ scope, id, seq: (r?.seq ?? 0) + 1 }));
-        select("executions", false);
+        select("sessions", false);
       },
       timelineRequest,
+      openSession: (session) => {
+        setSessionRequest((r) => ({ session, seq: (r?.seq ?? 0) + 1 }));
+        select("sessions", false);
+      },
+      sessionRequest,
     }),
-    [active, select, designRequest, timelineRequest],
+    [active, select, designRequest, timelineRequest, sessionRequest],
   );
 
-  // Cmd/Ctrl+1…5 from anywhere in the window.
+  // Cmd/Ctrl+1…4 from anywhere in the window.
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
@@ -146,12 +159,12 @@ function Shell({ active, show }: { readonly active: TabId; readonly show: (tab: 
                 className="tab"
                 aria-selected={active === t.id}
                 aria-controls={`pane-${t.id}`}
-                aria-describedby={t.id === "sessions" && needing.size > 0 ? dotId(t.id) : undefined}
+                aria-describedby={t.id === "sessions" && dotted.size > 0 ? dotId(t.id) : undefined}
                 tabIndex={active === t.id ? 0 : -1}
                 onClick={() => select(t.id, false)}
               >
                 {t.label}
-                <TabDot tab={t.id} />
+                <TabDot tab={t.id} dotted={dotted} />
               </button>
             ))}
           </div>

@@ -1108,3 +1108,38 @@ test("a request in a repository whose diff could not be produced cannot be run; 
   assert.equal(p.value.problem, undefined);
   assert.equal(queue.runBlocked(p.value), undefined);
 });
+
+test("Open full log reads main's own log path from a valid id, never through a link, and only its tail", () => {
+  const h = home();
+  for (const id of ["x", "exec-0", "../exec-1", 7, null]) {
+    const r = exec.readFullLog(h.h, id);
+    assert.equal(r.ok, false, String(id));
+    assert.match(r.error, /not a run request id/);
+  }
+  assert.match(exec.readFullLog(h.h, "exec-1").error, /no log at/, "nothing written yet");
+  const dir = path.join(h.h, ".jkb", "logs", "exec");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "exec-1.log"), "line one\nline two €\n");
+  const whole = exec.readFullLog(h.h, "exec-1");
+  assert.deepEqual(whole, { ok: true, value: { path: path.join(dir, "exec-1.log"), text: "line one\nline two €\n", totalBytes: 22, skippedBytes: 0 } });
+  const tail = exec.readFullLog(h.h, "exec-1", 4);
+  assert.equal(tail.value.skippedBytes, 18);
+  assert.equal(tail.value.text, "€\n", "the last 4 bytes: the euro sign's 3 and the newline");
+  assert.equal(tail.value.totalBytes, 22);
+  // A link planted where the log goes is not followed.
+  fs.writeFileSync(path.join(h.h, "secret"), "secret");
+  fs.symlinkSync(path.join(h.h, "secret"), path.join(dir, "exec-2.log"));
+  const linked = exec.readFullLog(h.h, "exec-2");
+  assert.equal(linked.ok, false);
+  assert.match(linked.error, /ELOOP|no log at/);
+  // A FIFO is refused without blocking main.
+  fs.rmSync(path.join(dir, "exec-2.log"));
+  try {
+    require("node:child_process").execFileSync("mkfifo", [path.join(dir, "exec-3.log")]);
+    const fifo = exec.readFullLog(h.h, "exec-3");
+    assert.equal(fifo.ok, false);
+    assert.match(fifo.error, /not a regular file/);
+  } catch (e) {
+    if (e?.code !== "ENOENT") throw e;
+  }
+});

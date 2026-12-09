@@ -36,23 +36,12 @@ export function TerminalPane(): React.JSX.Element {
           <span className="muted">No session terminal</span>
         ) : (
           <>
-            {/* One tab per terminal here, so one with no registry row (Contribute) can be selected again. */}
-            <div className="terminal-tabs" role="tablist" aria-label="Session terminals">
-              {entries.map((e) => (
-                <button
-                  key={e.key}
-                  type="button"
-                  className="terminal-tab"
-                  role="tab"
-                  aria-selected={e.key === state.pane}
-                  title={e.spec.title}
-                  onClick={() => terminals.select(e.key)}
-                >
-                  <span className="terminal-title">{e.spec.title}</span>
-                  <StatusNote entry={e} />
-                </button>
-              ))}
-            </div>
+            {/* The Sessions tab's chip strip selects what shows here (a Contribute terminal, which no
+                registry row names, has a chip of its own): the bar names it and nothing more. */}
+            <span className="terminal-title" title={selected.spec.title}>
+              {selected.spec.title}
+            </span>
+            <StatusNote entry={selected} />
             <TargetBadge target={selected.spec.target} />
             <span className="spacer" />
             <RestartButton entry={selected} />

@@ -52,7 +52,7 @@ import { ContainerKit, machineKit } from "./container";
 import { DaemonClient } from "./daemon";
 import { DesignFeeds } from "./designFeeds";
 import { ExecFeed } from "./execFeed";
-import { ExecRunner, bootId, machineBase, machineDiff, machineFindProgram, machinePin, readProgramFile } from "./execRun";
+import { ExecRunner, bootId, machineBase, machineDiff, machineFindProgram, machinePin, readFullLog, readProgramFile } from "./execRun";
 import { rendererSource } from "./devRenderer";
 import { gitPlace } from "./gitPlace";
 import { NotifyFeed } from "./notifyFeed";
@@ -344,6 +344,11 @@ function registerBridge(): void {
   ipcMain.handle(BRIDGE_CHANNELS.execRun, (event, id: unknown, shown: unknown) => {
     assertTrusted(event);
     return execRunner.run(id, shown);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.execLog, (event, id: unknown) => {
+    assertTrusted(event);
+    // The path is main's own (`logPathFor`), from a validated id: the renderer names a request only.
+    return readFullLog(accountHome(), id);
   });
   ipcMain.handle(BRIDGE_CHANNELS.execSubscribe, (event) => {
     assertTrusted(event);
