@@ -26,6 +26,12 @@ use serde::{Deserialize, Serialize};
 use crate::claude_session::{self, SessionState};
 use crate::{design, item, transition, Error, Result};
 
+mod summary;
+pub use summary::{
+    summaries, AgentFacts, Hold, LiveAgent, SessionCard, SessionHint, SessionName, StrategyFacts,
+    ToggleFacts, MAX_SUMMARY_SESSIONS,
+};
+
 /// How long a session holding a claim may go without an event before it is shown as stalled
 /// (operator decision, 2026-10-16): 30 minutes.
 pub const STALLED_AFTER_MS: i64 = 30 * 60 * 1000;

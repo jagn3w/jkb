@@ -98,6 +98,10 @@ fn a_start_claims_and_records_where_the_work_is() {
         (t[0].uid.as_str(), t[0].onto.as_deref()),
         (uid.as_str(), Some("batch"))
     );
+    assert_eq!(
+        t[0].title, "do the thing",
+        "each row carries its task's title"
+    );
     // A second task on the same branch is listed beside the first, in id order, not in its place.
     let second = add(&b, "same branch +tasks/x");
     assert!(start(&b, &second, "host:2", None).unwrap());

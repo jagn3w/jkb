@@ -196,14 +196,26 @@ test("jump to context: a session's prompt, a worktree's git files, and the tasks
   const by = decodeBranchTasks(
     ok({
       result: "branch_tasks",
-      tasks: { "task/a": [{ uid: "task:a", status: "in_progress", onto: "main" }, { uid: "task:b", status: "done" }] },
+      tasks: {
+        "task/a": [
+          { uid: "task:a", title: "Write the parser", status: "in_progress", onto: "main" },
+          { uid: "task:b", status: "done" },
+          { uid: "task:c", title: "", status: "open", onto: null },
+        ],
+      },
     }),
   );
   assert.ok(by.ok);
   assert.deepEqual(tasksOn(by.value, "task/a"), [
-    { uid: "task:a", status: "in_progress", onto: "main" },
-    { uid: "task:b", status: "done", onto: null },
+    { uid: "task:a", title: "Write the parser", status: "in_progress", onto: "main" },
+    { uid: "task:b", title: null, status: "done", onto: null },
+    { uid: "task:c", title: null, status: "open", onto: null },
   ]);
+  assert.equal(
+    decodeBranchTasks(ok({ result: "branch_tasks", tasks: { a: [{ uid: "task:a", title: 1, status: "open" }] } })).ok,
+    false,
+    "a title that is not a string is refused",
+  );
   assert.deepEqual(tasksOn(by.value, "main"), []);
   assert.deepEqual(tasksOn(by.value, null), [], "a detached HEAD records no branch");
   assert.equal(decodeBranchTasks(ok({ result: "branch_tasks", tasks: { a: [{ uid: 1 }] } })).ok, false);

@@ -1,0 +1,679 @@
+//! `session.summary`: each session named by its work, the tasks it holds with their phase and the
+//! strategy each runs, and who acts in it with which role — a batch form of the joins the rest of
+//! [`super`] does, so a client draws a session's header and its *Agents & rules* view from one read.
+//!
+//! **The name is decided here, once.** The first of these that exists: the title of the task it
+//! claims (with a count of the others), its design prompt, its branch, or its repo and start time.
+//! [`SessionName`] carries the rung and its parts; a client formats them (a start time is shown in
+//! the reader's own time zone, which only the client knows), but never chooses another rung.
+//!
+//! **Every role is derived from what enforces it**, never guessed: the main agent acts as the role of
+//! the credential that mints its tickets (the dev container's), a subagent as the role the operator's
+//! agent-type map gives its type ([`crate::roles::role_for_agent_type`], never operator), bound to the
+//! task its first write bound it to. A subagent's type comes from a ticket live now, else from what
+//! its own records name: the newest run request it filed, else the newest workflow move or review
+//! round its principal (`<type>@<agent>`) wrote.
+//!
+//! **What the database cannot know, the caller says** (as every session op's caller does): a
+//! session's branch and repo are read from its checkout, which an op never reads. A caller that read
+//! them passes them as a [`SessionHint`]; without one, the branch is the one branch the session's
+//! claimed tasks record (else its bound tasks'), when they record exactly one.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use jkb_types::{is_session_id, ItemId};
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use super::{invalid, last_events, ms, split_claims, summarize, Bindings, Held, SessionSummary};
+use crate::claude_session;
+use crate::design::{self, prompts};
+use crate::location::{FACET_BRANCH, FACET_REPO};
+use crate::roles::{self, Role};
+use crate::workflow::store as wf;
+use crate::workflow::strategy::TOGGLES;
+use crate::{item, tag, Result};
+
+/// The most sessions one `session.summary` names.
+pub const MAX_SUMMARY_SESSIONS: usize = 64;
+
+/// A session to summarize, with what its caller read from its checkout.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionHint {
+    /// The Claude Code session id.
+    pub session: String,
+    /// The branch its checkout is on, as the caller read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Its repo key (the main checkout's directory name), as the caller read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+}
+
+/// An agent a harness ticket says is acting now: one tool call in flight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveAgent {
+    /// The Claude Code session.
+    pub session: String,
+    /// The subagent, or `None` for the main agent.
+    pub agent_id: Option<String>,
+    /// Its type, as the harness reported it.
+    pub agent_type: Option<String>,
+    /// The grant that minted the ticket.
+    pub minted_by: i64,
+}
+
+/// What a session is called: the first rung of the ladder that exists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "rung", rename_all = "snake_case")]
+pub enum SessionName {
+    /// The task it claims.
+    Task {
+        /// The task.
+        uid: String,
+        /// Its title.
+        title: String,
+        /// How many other tasks it claims ("+N").
+        more: usize,
+    },
+    /// The design prompt it was launched as.
+    Prompt {
+        /// `discuss`, `play`, `task` or `new`.
+        launch: String,
+        /// The design.
+        design: String,
+        /// The design's title.
+        design_title: String,
+        /// The prompt's recorded title (a *Play*'s plan, a *New prompt*'s first line).
+        title: String,
+        /// The plan or task it was started on.
+        subject: Option<String>,
+    },
+    /// The branch it works on.
+    Branch {
+        /// The branch.
+        branch: String,
+    },
+    /// Nothing better: its repo and when it started.
+    Started {
+        /// The repo key, when known.
+        repo: Option<String>,
+        /// When it first started (Unix ms), when the registry remembers.
+        started_at_ms: Option<i64>,
+    },
+}
+
+impl SessionName {
+    /// The name as one line, with a start time as `fmt_time` spells it. The rung is never re-chosen.
+    #[must_use]
+    pub fn label(&self, fmt_time: impl Fn(i64) -> String) -> String {
+        match self {
+            Self::Task { title, more, .. } if *more > 0 => format!("{title} +{more}"),
+            Self::Task { title, .. } => title.clone(),
+            Self::Prompt {
+                launch,
+                design_title,
+                title,
+                ..
+            } => match launch.as_str() {
+                "discuss" => format!("Discuss: {design_title}"),
+                "play" => format!("Play: {title}"),
+                "task" => format!("Task: {title}"),
+                _ => format!("New: {title}"),
+            },
+            Self::Branch { branch } => branch.clone(),
+            Self::Started {
+                repo,
+                started_at_ms,
+            } => {
+                let who = repo
+                    .as_deref()
+                    .map_or_else(|| "session".to_owned(), |r| format!("{r} session"));
+                match started_at_ms {
+                    Some(at) => format!("{who}, started {}", fmt_time(*at)),
+                    None => who,
+                }
+            }
+        }
+    }
+}
+
+/// A toggle of a strategy, with the roles it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToggleFacts {
+    /// Its name (`approves_design`, `lands`).
+    pub name: String,
+    /// What it grants, in a few words (`approves designs`).
+    pub label: String,
+    /// The roles that hold it; `operator` always does.
+    pub roles: Vec<String>,
+}
+
+/// The strategy a task runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyFacts {
+    /// Its name: a preset, or `name@version`.
+    pub name: String,
+    /// Whether the task pinned it at its first move; `false` while it runs the current default.
+    pub pinned: bool,
+    /// One sentence on why to choose it.
+    pub describe: String,
+    /// Its execution graph.
+    pub graph: String,
+    /// The phases the graph passes through when nothing goes back, in order.
+    pub phases: Vec<String>,
+    /// Its permission toggles.
+    pub toggles: Vec<ToggleFacts>,
+    /// The review gate's knob: how many consecutive rounds of must-fixes in the same area send the
+    /// work to a systemic review.
+    pub repeated_rounds: u32,
+    /// The area those rounds must share: `file` or `directory`.
+    pub repeated_scope: String,
+}
+
+/// A task a session holds or is bound to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hold {
+    /// The task.
+    pub uid: String,
+    /// Its title.
+    pub title: String,
+    /// Its lifecycle status.
+    pub status: Option<String>,
+    /// Its workflow phase.
+    pub phase: Option<String>,
+    /// The session holds its claim (else a subagent of the session is only bound to it).
+    pub claimed: bool,
+    /// When that claim was taken (Unix ms).
+    pub claimed_at_ms: Option<i64>,
+    /// The session's subagents bound to it.
+    pub bound_agents: Vec<String>,
+    /// The strategy it runs; `None` when its stored strategy cannot be read (see `unreadable`).
+    pub strategy: Option<StrategyFacts>,
+    /// Why its strategy could not be read: a stored spec from a newer jkb, say. Refused, never
+    /// replaced by a guess.
+    pub unreadable: Option<String>,
+}
+
+/// One agent acting in a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentFacts {
+    /// The subagent, or `None` for the session's main agent.
+    pub agent_id: Option<String>,
+    /// Its type, as its ticket or its records name it.
+    pub agent_type: Option<String>,
+    /// The role it acts as; `None` for an untyped or unmapped subagent, which holds no role.
+    pub role: Option<String>,
+    /// Where that role comes from: `credential` (the grant minting the session's tickets),
+    /// `agent_type` (the operator's agent-type map), or `none`.
+    pub role_from: String,
+    /// The grant the role comes from, for the main agent.
+    pub grant: Option<i64>,
+    /// The task it is bound to.
+    pub task: Option<String>,
+    /// That task's title.
+    pub task_title: Option<String>,
+    /// A ticket of its is live now: it is making a tool call.
+    pub live: bool,
+    /// Its newest event (Unix ms).
+    pub last_event_ms: Option<i64>,
+}
+
+/// One session, summarized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCard {
+    /// The session at a glance (state, directory, claims, newest event, stalled).
+    pub summary: SessionSummary,
+    /// What it is called.
+    pub name: SessionName,
+    /// The branch it works on: its caller's reading, else the one its tasks record.
+    pub branch: Option<String>,
+    /// The repo key: its caller's reading, else the one its tasks record.
+    pub repo: Option<String>,
+    /// Its design prompt, when a launch recorded one.
+    pub prompt: Option<String>,
+    /// The tasks it claims, then those only its subagents are bound to.
+    pub holds: Vec<Hold>,
+    /// Its main agent first, then its subagents by id.
+    pub agents: Vec<AgentFacts>,
+}
+
+/// `session.summary`: `hints`' sessions, in the order asked (when `hints` is empty, the live sessions
+/// the registry holds, by id, the first [`MAX_SUMMARY_SESSIONS`] of them), named, with their holds
+/// and agents, judged at `now_ms`. `live` is the harness tickets live now (a daemon's; empty for an
+/// in-process caller).
+///
+/// # Errors
+/// [`crate::Error::Types`] (validation) for a malformed session id or more than
+/// [`MAX_SUMMARY_SESSIONS`]; a database error.
+pub fn summaries(
+    conn: &Connection,
+    hints: &[SessionHint],
+    live: &[LiveAgent],
+    now_ms: i64,
+) -> Result<Vec<SessionCard>> {
+    if hints.len() > MAX_SUMMARY_SESSIONS {
+        return Err(invalid(format!(
+            "at most {MAX_SUMMARY_SESSIONS} sessions a summary"
+        )));
+    }
+    for h in hints {
+        if !is_session_id(&h.session) {
+            return Err(invalid(format!(
+                "`{}` is not a Claude Code session id",
+                h.session
+            )));
+        }
+    }
+    let hints: Vec<SessionHint> = if hints.is_empty() {
+        let mut live_ids = BTreeSet::new();
+        for row in claude_session::list(conn, false, None)?.rows {
+            live_ids.insert(row.session);
+        }
+        live_ids
+            .into_iter()
+            .take(MAX_SUMMARY_SESSIONS)
+            .map(|session| SessionHint {
+                session,
+                ..SessionHint::default()
+            })
+            .collect()
+    } else {
+        hints.to_vec()
+    };
+    let bindings = Bindings::read(conn)?;
+    let held = super::held_claims(conn, None)?;
+    let last = last_events(conn, &bindings, &held)?;
+    let (claims, _) = split_claims(&bindings, &held);
+    let container = container_grant(conn)?;
+    hints
+        .iter()
+        .map(|h| {
+            let mine: Vec<&Held> = claims.get(&h.session).cloned().unwrap_or_default();
+            card(
+                conn,
+                &bindings,
+                &mine,
+                h,
+                live,
+                container.as_ref(),
+                last.get(&h.session).copied(),
+                now_ms,
+            )
+        })
+        .collect()
+}
+
+/// The dev container's live credential: what mints a session's tickets, and so the main agent's role.
+fn container_grant(conn: &Connection) -> Result<Option<roles::GrantRow>> {
+    Ok(roles::list(conn, None, false)?
+        .into_iter()
+        .find(|g| g.container))
+}
+
+#[allow(clippy::too_many_arguments)] // one card's inputs, read once for the batch
+fn card(
+    conn: &Connection,
+    bindings: &Bindings,
+    mine: &[&Held],
+    hint: &SessionHint,
+    live: &[LiveAgent],
+    container: Option<&roles::GrantRow>,
+    attributed_last: Option<i64>,
+    now_ms: i64,
+) -> Result<SessionCard> {
+    let session = hint.session.as_str();
+    let summary = summarize(conn, session, mine.len(), attributed_last, now_ms)?;
+    let bound: Vec<(String, ItemId)> = bindings
+        .by_session
+        .get(session)
+        .cloned()
+        .unwrap_or_default();
+
+    // The holds: claimed tasks first, in claim order, then tasks only a subagent is bound to.
+    let mut order: Vec<ItemId> = Vec::new();
+    let mut claimed_at: HashMap<ItemId, Option<i64>> = HashMap::new();
+    for h in mine {
+        if !order.contains(&h.id) {
+            order.push(h.id);
+        }
+        claimed_at.insert(h.id, h.at_ms);
+    }
+    for (_, id) in &bound {
+        if !order.contains(id) {
+            order.push(*id);
+        }
+    }
+    let metas = item::get_many(conn, &order)?;
+    let tags = tag::applications_for(conn, &order)?;
+    let mut holds = Vec::new();
+    for id in &order {
+        let Some(meta) = metas.get(id) else { continue };
+        let (phase, strategy, unreadable) = match wf::current(conn, *id) {
+            Ok(cur) => (
+                Some(cur.phase.as_str().to_owned()),
+                Some(strategy_facts(conn, &cur)?),
+                None,
+            ),
+            Err(crate::Error::Types(e)) => (None, None, Some(e.to_string())),
+            Err(e) => return Err(e),
+        };
+        holds.push(Hold {
+            uid: meta.uid.clone(),
+            title: item::title_of(meta),
+            status: meta.status.clone(),
+            phase,
+            claimed: claimed_at.contains_key(id),
+            claimed_at_ms: claimed_at.get(id).copied().flatten(),
+            bound_agents: bound
+                .iter()
+                .filter(|(_, b)| b == id)
+                .map(|(a, _)| a.clone())
+                .collect(),
+            strategy,
+            unreadable,
+        });
+    }
+
+    // What the tasks record, for a caller that read nothing: the one value the claimed tier records,
+    // else the one the bound tier does.
+    let recorded = |facet: &str| -> Option<String> {
+        for claimed in [true, false] {
+            let values: BTreeSet<&str> = order
+                .iter()
+                .filter(|id| claimed_at.contains_key(id) == claimed)
+                .flat_map(|id| tags.get(id).map(Vec::as_slice).unwrap_or_default())
+                .filter(|(f, _)| f == facet)
+                .map(|(_, v)| v.as_str())
+                .collect();
+            if values.len() == 1 {
+                return values.into_iter().next().map(str::to_owned);
+            }
+            if !values.is_empty() {
+                return None;
+            }
+        }
+        None
+    };
+    let branch = hint.branch.clone().or_else(|| recorded(FACET_BRANCH));
+    let repo = hint.repo.clone().or_else(|| recorded(FACET_REPO));
+
+    let prompt = prompts::of_session(conn, session)?;
+    let name = name_of(
+        conn,
+        &holds,
+        prompt.as_ref(),
+        branch.as_deref(),
+        repo.as_deref(),
+        summary.started_at_ms,
+    )?;
+    let agents = agents(conn, session, &bound, live, container, &metas)?;
+    Ok(SessionCard {
+        summary,
+        name,
+        branch,
+        repo,
+        prompt: prompt.map(|p| p.uid),
+        holds,
+        agents,
+    })
+}
+
+/// The ladder: the first claimed task (and how many others), the design prompt, the branch, the repo
+/// and start time — the first that exists.
+fn name_of(
+    conn: &Connection,
+    holds: &[Hold],
+    prompt: Option<&prompts::PromptRecord>,
+    branch: Option<&str>,
+    repo: Option<&str>,
+    started_at_ms: Option<i64>,
+) -> Result<SessionName> {
+    let mut claimed = holds.iter().filter(|h| h.claimed);
+    if let Some(first) = claimed.next() {
+        return Ok(SessionName::Task {
+            uid: first.uid.clone(),
+            title: first.title.clone(),
+            more: claimed.count(),
+        });
+    }
+    if let Some(p) = prompt {
+        let design_title = match design::row(conn, &p.design) {
+            Ok(d) => d.title,
+            Err(crate::Error::Types(_)) => p.design.clone(),
+            Err(e) => return Err(e),
+        };
+        return Ok(SessionName::Prompt {
+            launch: p.launch.as_str().to_owned(),
+            design: p.design.clone(),
+            design_title,
+            title: p.title.clone(),
+            subject: p.subject.clone(),
+        });
+    }
+    Ok(match branch {
+        Some(b) => SessionName::Branch {
+            branch: b.to_owned(),
+        },
+        None => SessionName::Started {
+            repo: repo.map(str::to_owned),
+            started_at_ms,
+        },
+    })
+}
+
+fn strategy_facts(conn: &Connection, cur: &wf::Current) -> Result<StrategyFacts> {
+    let pinned = cur.pinned();
+    let name = cur
+        .source
+        .strip_prefix("default:")
+        .unwrap_or(&cur.source)
+        .to_owned();
+    let describe =
+        wf::describe_of(conn, &cur.source)?.unwrap_or_else(|| wf::undescribed(cur.spec.graph));
+    let area = cur.spec.attributes.repeated_area;
+    Ok(StrategyFacts {
+        name,
+        pinned,
+        describe,
+        graph: cur.spec.graph.as_str().to_owned(),
+        phases: cur
+            .spec
+            .graph
+            .phases()
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
+        toggles: TOGGLES
+            .iter()
+            .map(|t| ToggleFacts {
+                name: t.name.to_owned(),
+                label: t.label.to_owned(),
+                roles: with_operator(cur.spec.toggles.get(t.name)),
+            })
+            .collect(),
+        repeated_rounds: area.rounds,
+        repeated_scope: area.scope.unit().to_owned(),
+    })
+}
+
+/// A toggle's roles with the operator, who always holds it, first and once.
+fn with_operator(roles: &[Role]) -> Vec<String> {
+    let mut out = vec![Role::Operator.as_str().to_owned()];
+    for r in roles {
+        let r = r.as_str().to_owned();
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// The session's agents: its main agent, then every subagent a binding, a live ticket or a run request
+/// it filed names, by id.
+fn agents(
+    conn: &Connection,
+    session: &str,
+    bound: &[(String, ItemId)],
+    live: &[LiveAgent],
+    container: Option<&roles::GrantRow>,
+    metas: &HashMap<ItemId, item::ItemMeta>,
+) -> Result<Vec<AgentFacts>> {
+    let live: Vec<&LiveAgent> = live.iter().filter(|l| l.session == session).collect();
+
+    // The main agent: the role of the credential minting its tickets — a live ticket's minter, else
+    // the container's credential.
+    let minter = match live.iter().find(|l| l.agent_id.is_none()) {
+        Some(l) => roles::get(conn, l.minted_by)?.filter(|g| g.revoked_at.is_none()),
+        None => container.cloned(),
+    };
+    let mut out = vec![AgentFacts {
+        agent_id: None,
+        agent_type: None,
+        role: minter.as_ref().map(|g| g.role.as_str().to_owned()),
+        role_from: if minter.is_some() {
+            "credential"
+        } else {
+            "none"
+        }
+        .to_owned(),
+        grant: minter.as_ref().map(|g| g.id),
+        task: None,
+        task_title: None,
+        live: live.iter().any(|l| l.agent_id.is_none()),
+        last_event_ms: newest(conn, &format!("session:{session}"), None, session)?,
+    }];
+
+    let mut ids: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for (a, _) in bound {
+        ids.entry(a.clone()).or_default();
+    }
+    for l in &live {
+        if let Some(a) = &l.agent_id {
+            let t = ids.entry(a.clone()).or_default();
+            if t.is_none() {
+                t.clone_from(&l.agent_type);
+            }
+        }
+    }
+    for (a, t) in filed_agents(conn, session)? {
+        let e = ids.entry(a).or_default();
+        if e.is_none() {
+            *e = t;
+        }
+    }
+    for (agent, ty) in ids {
+        let ty = match ty {
+            Some(t) => Some(t),
+            None => principal_type(conn, &agent)?,
+        };
+        let role = match &ty {
+            Some(t) => roles::role_for_agent_type(conn, t)?.filter(|r| *r != Role::Operator),
+            None => None,
+        };
+        let task = bound.iter().find(|(a, _)| *a == agent).map(|(_, id)| *id);
+        let task_meta = task.and_then(|id| metas.get(&id));
+        out.push(AgentFacts {
+            role_from: if role.is_some() { "agent_type" } else { "none" }.to_owned(),
+            role: role.map(|r| r.as_str().to_owned()),
+            grant: None,
+            task: task_meta.map(|m| m.uid.clone()),
+            task_title: task_meta.map(item::title_of),
+            live: live
+                .iter()
+                .any(|l| l.agent_id.as_deref() == Some(agent.as_str())),
+            last_event_ms: newest(conn, "", Some(&agent), session)?,
+            agent_type: ty,
+            agent_id: Some(agent),
+        });
+    }
+    Ok(out)
+}
+
+/// Every subagent that filed a run request in `session`, with the type its newest request recorded.
+fn filed_agents(conn: &Connection, session: &str) -> Result<Vec<(String, Option<String>)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT d.agent_id, r.agent_type FROM exec_requests r
+           JOIN exec_delivery d ON d.request_id = r.id
+          WHERE r.session = ?1 AND d.agent_id IS NOT NULL
+          ORDER BY r.id DESC",
+    )?;
+    let rows = stmt
+        .query_map([session], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut seen = BTreeSet::new();
+    Ok(rows
+        .into_iter()
+        .filter(|(a, _)| seen.insert(a.clone()))
+        .collect())
+}
+
+/// The type the newest workflow move or review round by `<type>@<agent>` recorded. `untyped` is the
+/// principal of a subagent whose harness reported no type: no type.
+fn principal_type(conn: &Connection, agent: &str) -> Result<Option<String>> {
+    let read = |sql: &str| -> Result<Option<String>> {
+        Ok(conn
+            .prepare_cached(sql)?
+            .query_row([agent], |r| r.get::<_, String>(0))
+            .optional()?)
+    };
+    let found = match read(
+        "SELECT substr(actor, 1, instr(actor, '@') - 1) FROM workflow_transitions
+          WHERE instr(actor, '@') > 1 AND substr(actor, instr(actor, '@') + 1) = ?1
+          ORDER BY id DESC LIMIT 1",
+    )? {
+        Some(t) => Some(t),
+        None => read(
+            "SELECT substr(actor, 1, instr(actor, '@') - 1) FROM review_rounds
+              WHERE instr(actor, '@') > 1 AND substr(actor, instr(actor, '@') + 1) = ?1
+              ORDER BY id DESC LIMIT 1",
+        )?,
+    };
+    Ok(found.filter(|t| t != "untyped"))
+}
+
+/// The newest event an agent of `session` fired (Unix ms): the main agent's principal
+/// (`session:<id>`) and the worktree claims it opened, or a subagent's (`<type>@<agent>`,
+/// `agent:<agent>`) — across the workflow log, review rounds, the status log, and its run requests.
+fn newest(
+    conn: &Connection,
+    principal: &str,
+    agent: Option<&str>,
+    session: &str,
+) -> Result<Option<i64>> {
+    let sql = format!(
+        "SELECT max(at) FROM (
+            SELECT {w} AS at FROM workflow_transitions
+             WHERE (?2 IS NULL AND actor = ?1)
+                OR (instr(actor, '@') > 0 AND substr(actor, instr(actor, '@') + 1) = ?2)
+            UNION ALL
+            SELECT {r} FROM review_rounds
+             WHERE (?2 IS NULL AND actor = ?1)
+                OR (instr(actor, '@') > 0 AND substr(actor, instr(actor, '@') + 1) = ?2)
+            UNION ALL
+            SELECT {t} FROM task_transitions
+             WHERE (?2 IS NULL AND agent_id LIKE 'session:%'
+                    AND instr(agent_id, '@' || ?3 || ':') > 0)
+                OR agent_id = 'agent:' || ?2
+            UNION ALL
+            SELECT r.created_at FROM exec_requests r
+              LEFT JOIN exec_delivery d ON d.request_id = r.id
+             WHERE r.session = ?3
+               AND ((?2 IS NULL AND d.agent_id IS NULL AND r.agent_type IS NULL)
+                    OR d.agent_id = ?2))",
+        w = ms("at"),
+        r = ms("recorded_at"),
+        t = ms("at"),
+    );
+    Ok(conn
+        .prepare_cached(&sql)?
+        .query_row(rusqlite::params![principal, agent, session], |r| {
+            r.get::<_, Option<i64>>(0)
+        })?)
+}
+
+#[cfg(test)]
+mod tests;

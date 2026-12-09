@@ -3,7 +3,9 @@
 
 use anyhow::Result;
 use jkb_api::{Request, Response};
-use jkb_core::timeline::{Event, SessionSummary};
+use std::path::Path;
+
+use jkb_core::timeline::{Event, SessionCard, SessionHint, SessionSummary};
 
 use crate::ops_cli::{unexpected, Ops};
 use crate::TimelineCmd;
@@ -18,6 +20,7 @@ pub fn run(ops: &Ops<'_>, cmd: TimelineCmd) -> Result<()> {
         TimelineCmd::Session { session, after } => session_of(ops, session, after),
         TimelineCmd::Task { uid, after } => task(ops, uid, after),
         TimelineCmd::Plan { uid } => plan(ops, uid),
+        TimelineCmd::Summary { sessions } => summary(ops, sessions),
     }
 }
 
@@ -225,6 +228,128 @@ fn plan(ops: &Ops<'_>, uid: String) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn summaries(ops: &Ops<'_>, sessions: Vec<SessionHint>) -> Result<Vec<SessionCard>> {
+    match ops.call(Request::SessionSummary { sessions })? {
+        Response::SessionSummaries { sessions } => Ok(sessions),
+        other => unexpected("session.summary", &other),
+    }
+}
+
+/// What a session's checkout says, when its directory is on this machine: its branch and repo key
+/// (the main checkout's directory name, what `jkb task work` tags `repo=` with). Read with jkb's own
+/// git; a directory git cannot read says nothing.
+fn read_checkout(cwd: &str) -> (Option<String>, Option<String>) {
+    let dir = Path::new(cwd);
+    if !dir.is_dir() {
+        return (None, None);
+    }
+    let branch = crate::gitrepo::current_branch(dir).ok().flatten();
+    let repo = crate::gitrepo::main_root(dir)
+        .ok()
+        .flatten()
+        .and_then(|root| crate::gitrepo::key(&root).ok().flatten());
+    (branch, repo)
+}
+
+/// `jkb timeline summary`: asked once to learn each session's directory, then again with what each
+/// checkout on this machine says — the op never reads a checkout, so its caller does.
+fn summary(ops: &Ops<'_>, sessions: Vec<String>) -> Result<()> {
+    let hints = |ids: Vec<String>| -> Vec<SessionHint> {
+        ids.into_iter()
+            .map(|session| SessionHint {
+                session,
+                ..SessionHint::default()
+            })
+            .collect()
+    };
+    let mut cards = summaries(ops, hints(sessions))?;
+    let read: Vec<SessionHint> = cards
+        .iter()
+        .map(|c| {
+            let (branch, repo) = c.summary.cwd.as_deref().map_or((None, None), read_checkout);
+            SessionHint {
+                session: c.summary.session.clone(),
+                branch,
+                repo,
+            }
+        })
+        .collect();
+    if read.iter().any(|h| h.branch.is_some() || h.repo.is_some()) {
+        cards = summaries(ops, read)?;
+    }
+    if ops.json {
+        return print_json(&cards);
+    }
+    if cards.is_empty() {
+        println!("(no live sessions)");
+    }
+    for c in &cards {
+        print_card(c);
+    }
+    Ok(())
+}
+
+fn print_card(c: &SessionCard) {
+    println!("{}", c.name.label(when));
+    println!("  {}", summary_line(&c.summary));
+    if let Some(b) = &c.branch {
+        println!("  branch {b}");
+    }
+    if let Some(p) = &c.prompt {
+        println!("  prompt {p}");
+    }
+    for h in &c.holds {
+        let how = if h.claimed { "holds" } else { "bound" };
+        println!(
+            "  {how}  {} — {}  [{} / {}]",
+            h.uid,
+            h.title,
+            h.status.as_deref().unwrap_or("-"),
+            h.phase.as_deref().unwrap_or("-")
+        );
+        match (&h.strategy, &h.unreadable) {
+            (Some(s), _) => {
+                let pinned = if s.pinned { "" } else { ", not pinned yet" };
+                println!("      strategy {}{pinned}: {}", s.name, s.describe);
+                println!("      phases {}", s.phases.join(" → "));
+                for t in &s.toggles {
+                    println!("      {}: {}", t.label, t.roles.join(", "));
+                }
+                println!(
+                    "      systemic review after {} rounds of must-fixes in one {}",
+                    s.repeated_rounds, s.repeated_scope
+                );
+            }
+            (None, Some(why)) => println!("      strategy unreadable: {why}"),
+            (None, None) => {}
+        }
+    }
+    for a in &c.agents {
+        let who = match (&a.agent_id, &a.agent_type) {
+            (None, _) => "main agent".to_owned(),
+            (Some(id), Some(t)) => format!("{t}@{id}"),
+            (Some(id), None) => format!("untyped@{id}"),
+        };
+        let role = match (&a.role, a.role_from.as_str()) {
+            (Some(r), "credential") => format!(
+                "{r} (credential{})",
+                a.grant.map_or_else(String::new, |g| format!(" grant:{g}"))
+            ),
+            (Some(r), from) => format!("{r} ({from})"),
+            (None, _) => "no role".to_owned(),
+        };
+        let task = a
+            .task
+            .as_deref()
+            .map_or_else(String::new, |t| format!("  bound to {t}"));
+        let last = a
+            .last_event_ms
+            .map_or_else(String::new, |at| format!("  last {}", when(at)));
+        let live = if a.live { "  [in a tool call]" } else { "" };
+        println!("  agent {who}: {role}{task}{last}{live}");
+    }
 }
 
 #[cfg(test)]

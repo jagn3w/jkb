@@ -67,6 +67,32 @@ fn the_two_graphs_differ_in_exactly_where_a_design_goes() {
     assert!(GraphId::Direct.reaches_unforced(Phase::Landable));
 }
 
+/// Each graph's phase path starts where its machine does, and every step of it is an edge of the
+/// machine that is not an operator override — so the steps a session view draws are steps a task can
+/// take, and the path lists only phases the graph reaches.
+#[test]
+fn each_graphs_phase_path_is_a_walk_of_its_machine() {
+    for &g in GraphId::ALL {
+        let m = g.machine();
+        let phases = g.phases();
+        assert_eq!(phases.first(), Some(&m.initial), "{g:?}");
+        assert_eq!(phases.last(), Some(&Phase::Landed), "{g:?}");
+        for pair in phases.windows(2) {
+            assert!(
+                m.transitions
+                    .iter()
+                    .any(|t| t.from == pair[0]
+                        && matches!(t.to, jkb_fsm::Dest::To(to) if to == pair[1])),
+                "{g:?}: no edge {:?} -> {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+    assert!(GraphId::DesignGate.phases().contains(&Phase::DesignReview));
+    assert!(!GraphId::Direct.phases().contains(&Phase::DesignReview));
+}
+
 fn review(new_round: Fact, must_fix: Fact, repeated: Fact) -> WorkflowFacts {
     WorkflowFacts {
         task_status: TaskStatus::NeedsReview,

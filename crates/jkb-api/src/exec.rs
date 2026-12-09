@@ -401,26 +401,37 @@ pub fn status(
     })
 }
 
-/// `exec.list`: a page of requests, held to whose requests `principal` may read.
+/// `exec.list`: a page of requests, held to whose requests `principal` may read, and to `session`'s
+/// when one is named. An attested session naming another session reads nothing of it — as
+/// `exec.status` answers another session's request `not_found` — so its page is empty.
 ///
 /// # Errors
-/// [`ErrorCode::Forbidden`] for a grant's holder; [`ErrorCode::Invalid`] for an unknown state; a
-/// database error.
+/// [`ErrorCode::Forbidden`] for a grant's holder; [`ErrorCode::Invalid`] for an unknown state or a
+/// malformed session; a database error.
+#[allow(clippy::too_many_arguments)] // the op's fields, and who asks
 pub fn list(
     db: &Db,
     actor: &str,
     principal: &Principal,
     state_: Option<&str>,
+    session: Option<&str>,
     after: Option<i64>,
     newest_first: bool,
     now: i64,
 ) -> Result<(Vec<ExecView>, Option<i64>), ApiError> {
     let reader = reader(principal)?;
     let state_ = state_.map(state).transpose()?;
+    if let Some(s) = session {
+        check_session(s)?;
+        if reader.as_deref().is_some_and(|r| r != s) {
+            return Ok((Vec::new(), None));
+        }
+    }
+    let only = reader.or_else(|| session.map(str::to_owned));
     db.write_txn_with(actor, move |c, m| {
         let filter = exec::Filter {
             state: state_,
-            session: reader.as_deref(),
+            session: only.as_deref(),
             newest_first,
         };
         let (rows, next) = exec::list(c, m, filter, after, now)?;
@@ -429,6 +440,214 @@ pub fn list(
             .map(|r| view(c, r))
             .collect::<Result<Vec<_>, _>>()?;
         Ok((views, next))
+    })
+}
+
+/// A span a request's argv names, looked up ([`jkb_core::design::lookup::span_lookup`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpanRef {
+    /// The span, as the argv names it.
+    pub uid: String,
+    /// The design that contains it.
+    pub design: String,
+    /// That design's title.
+    pub design_title: String,
+    /// Who approves it: `operator` or `claude`.
+    pub reviewer: String,
+    /// Whether the document still anchors it.
+    pub anchored: bool,
+    /// Its state now: `PROPOSED`, `APPROVED`, `STAGED` or `IMPLEMENTED`.
+    pub state: String,
+    /// Its words now.
+    pub text: String,
+    /// Who approved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+    /// When.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<String>,
+    /// The version its approval read it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_version: Option<String>,
+    /// Its words in each version token the argv names that is one of its design's versions, in argv
+    /// order; `text` is absent where the span was not anchored in that version.
+    pub at: Vec<SpanVersion>,
+}
+
+/// A span's words in one version a request names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpanVersion {
+    /// The version token, as the argv names it.
+    pub version: String,
+    /// The span's words in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// A design a request's argv names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesignRef {
+    /// The design.
+    pub uid: String,
+    /// Its title.
+    pub title: String,
+}
+
+/// A task a request's argv names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRef {
+    /// The task.
+    pub uid: String,
+    /// Its title.
+    pub title: String,
+    /// Its lifecycle status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Its workflow phase; absent when its stored strategy cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+/// `exec.describe`'s answer: what the references in a request's argv name now.
+///
+/// **Lookups, not a parse.** Every argument (and the value of every `--flag=value`) that is a span,
+/// design or task uid is resolved exactly as written; nothing here decides what the command does with
+/// it. The grammar that turns an argv into a summary is the client's (`describeArgv`), which shows the
+/// raw argv for anything it does not know; a token this does not resolve is simply absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecDescription {
+    /// `exec-<n>`.
+    pub id: String,
+    /// The request's argv, as stored.
+    pub argv: Vec<String>,
+    /// The spans it names, in argv order.
+    pub spans: Vec<SpanRef>,
+    /// The designs it names.
+    pub designs: Vec<DesignRef>,
+    /// The tasks it names.
+    pub tasks: Vec<TaskRef>,
+}
+
+/// The tokens of `argv` a reference may be: each argument, and the value of each `--flag=value`,
+/// once each, in order.
+fn reference_tokens(argv: &[String]) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for a in argv {
+        let value = a
+            .strip_prefix("--")
+            .and_then(|f| f.split_once('='))
+            .map(|(_, v)| v);
+        for t in std::iter::once(a.as_str()).chain(value) {
+            if !t.is_empty() && !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
+/// What `argv`'s references name now ([`ExecDescription`]).
+///
+/// # Errors
+/// A database error, or a span naming no design.
+pub fn describe_argv(
+    conn: &rusqlite::Connection,
+    id: String,
+    argv: Vec<String>,
+) -> Result<ExecDescription, ApiError> {
+    use jkb_core::design::lookup;
+    let tokens = reference_tokens(&argv);
+    let mut spans = Vec::new();
+    let mut designs = Vec::new();
+    let mut tasks = Vec::new();
+    for t in &tokens {
+        if t.starts_with("span:") {
+            if let Some(s) = lookup::span_lookup(conn, t, &tokens)? {
+                spans.push(SpanRef {
+                    uid: s.uid,
+                    design: s.design,
+                    design_title: s.design_title,
+                    reviewer: s.reviewer,
+                    anchored: s.anchored,
+                    state: s.state,
+                    text: s.text,
+                    approved_by: s.approved_by,
+                    approved_at: s.approved_at,
+                    approved_version: s.approved_version,
+                    at: s
+                        .at
+                        .into_iter()
+                        .map(|a| SpanVersion {
+                            version: a.version,
+                            text: a.text,
+                        })
+                        .collect(),
+                });
+            }
+        } else if t.starts_with("design:") {
+            if let Some(title) = lookup::design_title(conn, t)? {
+                designs.push(DesignRef {
+                    uid: (*t).to_owned(),
+                    title,
+                });
+            }
+        } else if t.starts_with("task:") {
+            if let Some(task) = task_ref(conn, t)? {
+                tasks.push(task);
+            }
+        }
+    }
+    Ok(ExecDescription {
+        id,
+        argv,
+        spans,
+        designs,
+        tasks,
+    })
+}
+
+/// The task `uid` names exactly, or `None` for no item, or one that is not a task.
+fn task_ref(conn: &rusqlite::Connection, uid: &str) -> Result<Option<TaskRef>, ApiError> {
+    let Some(item) = jkb_core::item::id_for_uid(conn, uid)? else {
+        return Ok(None);
+    };
+    let Some(meta) = jkb_core::item::get(conn, item)? else {
+        return Ok(None);
+    };
+    if meta.kind != jkb_core::nstype::tasks::KIND_TASK {
+        return Ok(None);
+    }
+    let phase = match jkb_core::workflow::store::current(conn, item) {
+        Ok(cur) => Some(cur.phase.as_str().to_owned()),
+        Err(jkb_core::Error::Types(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Some(TaskRef {
+        uid: meta.uid.clone(),
+        title: jkb_core::item::title_of(&meta),
+        status: meta.status.clone(),
+        phase,
+    }))
+}
+
+/// `exec.describe`: what request `wire`'s argv names, held to whose requests `principal` may read —
+/// the requester's session, or the operator.
+///
+/// # Errors
+/// [`ErrorCode::NotFound`] for no such request, or another session's; [`ErrorCode::Forbidden`] for a
+/// grant's holder; a database error.
+pub fn describe(db: &Db, principal: &Principal, wire: &str) -> Result<ExecDescription, ApiError> {
+    let reader = reader(principal)?;
+    let n = id(wire)?;
+    let wire = wire.to_owned();
+    db.read_with(move |c| {
+        let Some(row) = exec::get(c, n)? else {
+            return Err(not_found(&wire));
+        };
+        if reader.as_ref().is_some_and(|s| *s != row.requester.session) {
+            return Err(not_found(&wire));
+        }
+        describe_argv(c, row.wire_id(), row.ask.argv)
     })
 }
 

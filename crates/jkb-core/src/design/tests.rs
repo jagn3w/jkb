@@ -3784,3 +3784,72 @@ fn unplanned_page_and_count_agree_with_the_full_read() {
         .collect();
     assert_eq!(uncapped, all);
 }
+
+/// A span looked up by name: its design and its words now, its words in each named version of its
+/// design (a token of another design, or no token at all, is left out), and its approval — so a
+/// request to approve it can be shown as the words it would approve, flagged when they changed.
+#[test]
+fn a_span_looked_up_carries_its_words_now_and_in_each_version_named() {
+    let db = db();
+    let uid = create(&db, "Keep the parser strict. Never guess.");
+    let other = create(&db, "Another design.");
+    let s = span(&db, &uid, "Keep the parser strict.", Reviewer::Operator).unwrap();
+    let read_at = token(&db, &uid);
+    edit_at(&db, &uid, &read_at, replace("strict", "very strict")).unwrap();
+    let foreign = token(&db, &other);
+
+    let look = |versions: Vec<String>| {
+        let s = s.clone();
+        db.read(move |c| {
+            let v: Vec<&str> = versions.iter().map(String::as_str).collect();
+            lookup::span_lookup(c, &s, &v)
+        })
+        .unwrap()
+        .unwrap()
+    };
+    let l = look(vec![read_at.clone(), foreign, "not-a-token".into()]);
+    assert_eq!(l.design, uid);
+    assert_eq!(l.design_title, "Code Factory");
+    assert_eq!(l.state, "PROPOSED");
+    assert_eq!(l.text, "Keep the parser very strict.");
+    assert_eq!(
+        l.at.len(),
+        1,
+        "only the token of its own design: {:?}",
+        l.at
+    );
+    assert_eq!(l.at[0].version, read_at);
+    assert_eq!(l.at[0].text.as_deref(), Some("Keep the parser strict."));
+    assert_eq!(l.approved_by, None);
+
+    approve_as(&db, &s, Approver::Operator).unwrap();
+    let l = look(Vec::new());
+    assert_eq!(l.state, "APPROVED");
+    assert_eq!(l.approved_by.as_deref(), Some("operator"));
+    assert_eq!(
+        l.approved_version.as_deref(),
+        Some(token(&db, &uid).as_str())
+    );
+
+    // Not a span, or nothing at all: no lookup, and no error.
+    let (u, missing) = (uid.clone(), "span:nope".to_owned());
+    assert!(db
+        .read(move |c| lookup::span_lookup(c, &u, &[]))
+        .unwrap()
+        .is_none());
+    assert!(db
+        .read(move |c| lookup::span_lookup(c, &missing, &[]))
+        .unwrap()
+        .is_none());
+    let (u, s2) = (uid.clone(), s.clone());
+    assert_eq!(
+        db.read(move |c| lookup::design_title(c, &u))
+            .unwrap()
+            .as_deref(),
+        Some("Code Factory")
+    );
+    assert_eq!(
+        db.read(move |c| lookup::design_title(c, &s2)).unwrap(),
+        None
+    );
+}

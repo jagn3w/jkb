@@ -736,6 +736,31 @@ impl GraphId {
         }
     }
 
+    /// The phases a task passes through when nothing goes back, in order: the steps a session's
+    /// *Agents & rules* view draws with the current phase marked. The loops [`GraphId::path`] names
+    /// (review back to implement, systemic review) are not steps of their own; each consecutive pair
+    /// is an edge of [`GraphId::machine`] (pinned by a test).
+    #[must_use]
+    pub const fn phases(self) -> &'static [Phase] {
+        match self {
+            Self::DesignGate => &[
+                Phase::Design,
+                Phase::DesignReview,
+                Phase::Implement,
+                Phase::Review,
+                Phase::Landable,
+                Phase::Landed,
+            ],
+            Self::Direct => &[
+                Phase::Design,
+                Phase::Implement,
+                Phase::Review,
+                Phase::Landable,
+                Phase::Landed,
+            ],
+        }
+    }
+
     /// The graph as a checkable machine.
     #[must_use]
     pub fn machine(self) -> WorkflowMachine {

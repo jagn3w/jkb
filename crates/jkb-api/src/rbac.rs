@@ -309,9 +309,11 @@ impl Request {
             | Self::TimelineSession { .. }
             | Self::TimelineTask { .. }
             | Self::TimelinePlan { .. }
+            | Self::SessionSummary { .. }
             // Held to the reader's own session by the op ([`crate::exec::reader`]).
             | Self::ExecStatus { .. }
             | Self::ExecList { .. }
+            | Self::ExecDescribe { .. }
             | Self::ExecFollow { .. } => OpPermission::Read,
             Self::ExecRequest(_) => OpPermission::ExecRequest,
             Self::MqTopicCreate { .. }
@@ -597,6 +599,7 @@ impl Request {
             | Self::TimelineSession { .. }
             | Self::TimelineTask { .. }
             | Self::TimelinePlan { .. }
+            | Self::SessionSummary { .. }
             | Self::MqTopicCreate { .. }
             | Self::MqSend { .. }
             | Self::MqGroupCreate { .. }
@@ -619,6 +622,7 @@ impl Request {
             | Self::ExecRequest(_)
             | Self::ExecStatus { .. }
             | Self::ExecList { .. }
+            | Self::ExecDescribe { .. }
             | Self::ExecFollow { .. } => Target::Free,
         }
     }
@@ -812,6 +816,33 @@ impl Tickets {
         let mut live = self.lock()?;
         live.expire(now);
         Ok(live.by_token.get(token).cloned())
+    }
+
+    /// Who holds a live ticket now — one entry per (session, agent), a tool call in flight — for
+    /// `session.summary`'s agents. Never a token: what it carries is what the ticket says about who
+    /// made the call.
+    ///
+    /// # Errors
+    /// [`ErrorCode::Internal`] for a poisoned store.
+    pub fn acting(&self) -> Result<Vec<jkb_core::timeline::LiveAgent>, ApiError> {
+        let mut live = self.lock()?;
+        live.expire(Instant::now());
+        let mut out: Vec<jkb_core::timeline::LiveAgent> = Vec::new();
+        for t in live.by_token.values() {
+            if out
+                .iter()
+                .any(|o| o.session == t.session && o.agent_id == t.agent_id)
+            {
+                continue;
+            }
+            out.push(jkb_core::timeline::LiveAgent {
+                session: t.session.clone(),
+                agent_id: t.agent_id.clone(),
+                agent_type: t.agent_type.clone(),
+                minted_by: t.minted_by,
+            });
+        }
+        Ok(out)
     }
 
     /// Whether `token` names a live ticket — for a daemon deciding whether a request authenticates.
@@ -1874,9 +1905,7 @@ pub fn strategies(conn: &Connection) -> Result<(Vec<StrategyInfo>, String), ApiE
         out.push(StrategyInfo {
             name: format!("{}@{}", d.name, d.version),
             preset: false,
-            describe: d.describe.unwrap_or_else(|| {
-                format!("No description recorded (graph: {})", spec.graph.describe())
-            }),
+            describe: d.describe.unwrap_or_else(|| wf::undescribed(spec.graph)),
             graph: spec.graph.describe().to_owned(),
             spec: json(&spec)?,
             defined_at: Some(d.defined_at),

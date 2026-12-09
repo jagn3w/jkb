@@ -21,3 +21,4 @@ export * from "./sessions.js";
 export * from "./update.js";
 export * from "./timeline.js";
 export * from "./exec.js";
+export * from "./sessionSummary.js";

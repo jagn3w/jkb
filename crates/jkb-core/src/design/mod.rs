@@ -34,6 +34,7 @@ macro_rules! step_kind {
 pub mod crdt;
 mod discuss;
 pub mod export;
+pub mod lookup;
 pub mod plan;
 pub mod prompts;
 pub mod threads;

@@ -188,6 +188,39 @@ pub fn definitions(conn: &Connection) -> Result<Vec<Definition>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// What a strategy that records no description is described as: a definition written before
+/// descriptions were recorded (V032) names its graph instead.
+#[must_use]
+pub fn undescribed(graph: super::GraphId) -> String {
+    format!("No description recorded (graph: {})", graph.describe())
+}
+
+/// The one sentence a strategy source describes itself by, as [`current`]'s `source` names it: a
+/// preset's own, a definition version's (`name@version`) as recorded, or `None` for a version that
+/// recorded none, or a source naming no preset and no stored version. A `default:` prefix (a task
+/// that pinned nothing) is read through to the strategy it names.
+///
+/// # Errors
+/// A database error.
+pub fn describe_of(conn: &Connection, source: &str) -> Result<Option<String>> {
+    let name = source.strip_prefix("default:").unwrap_or(source);
+    if let Some((base, version)) = name.rsplit_once('@') {
+        if let Ok(version) = version.parse::<i64>() {
+            return Ok(conn
+                .prepare_cached(
+                    "SELECT describe FROM workflow_strategies WHERE name = ?1 AND version = ?2",
+                )?
+                .query_row(params![base, version], |r| r.get::<_, Option<String>>(0))
+                .optional()?
+                .flatten());
+        }
+    }
+    Ok(strategy::PRESETS
+        .iter()
+        .find(|p| p.name == name)
+        .map(|p| p.describe.to_owned()))
+}
+
 /// The strategy a new task runs: the `default` definition if the operator made one, else
 /// [`DEFAULT_PRESET`].
 ///

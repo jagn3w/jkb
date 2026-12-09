@@ -2029,6 +2029,7 @@ pub(crate) fn sessions(kb: &Kb<'_>, stores: &archive::Stores<'_>, json: bool) ->
             "branch": s.branch,
             "onto": onto,
             "uid": task.map(|t| t.uid.clone()),
+            "title": task.map(|t| t.title.clone()),
             "status": task.map(|t| t.status.clone()),
             // Three-valued, like every other reader of this: `"unknown"` is a checkout git
             // could not read, which `jkb task land` refuses and which a listing must not
@@ -2081,7 +2082,14 @@ pub(crate) fn sessions(kb: &Kb<'_>, stores: &archive::Stores<'_>, json: bool) ->
                 r["onto"].as_str().unwrap_or("?"),
             );
             if let Some(uid) = r["uid"].as_str() {
-                println!("  {uid} ({})", r["status"].as_str().unwrap_or("?"));
+                // An older daemon sends no title: the uid alone, as before.
+                match r["title"].as_str().filter(|t| !t.is_empty()) {
+                    Some(title) => println!(
+                        "  {uid} — {title} ({})",
+                        r["status"].as_str().unwrap_or("?")
+                    ),
+                    None => println!("  {uid} ({})", r["status"].as_str().unwrap_or("?")),
+                }
             }
         }
     }
@@ -2657,6 +2665,7 @@ mod tests {
     fn task(uid: &str, status: &str, onto: &str) -> BranchTask {
         BranchTask {
             uid: uid.into(),
+            title: String::new(),
             status: status.into(),
             onto: Some(onto.into()),
         }
