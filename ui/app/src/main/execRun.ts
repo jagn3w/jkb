@@ -1,8 +1,8 @@
 //! Running an approved run request (the Executions design), in main: the renderer names a request
 //! id, and everything else is here — read the request, recompute its tree pin with the host's own
 //! jkb (which runs the hooks-off git audit first), move it to running with `exec.begin`, build the
-//! terminal spec, issue it to the window for ONE open, and stream what the terminal shows to the
-//! request's topic and a log until it ends.
+//! terminal spec, run it ONCE headless (a PTY no window owns or sees), and stream what it prints to
+//! the request's topic and a log until it ends.
 //
 // Plain Node (no Electron), so it is tested against a stand-in daemon and a stand-in `jkb exec pin`.
 // Everything outside it is injected for the same reason.
@@ -64,7 +64,7 @@ export const HOST_JKB_IN_HOME = ".cargo/bin/jkb";
 /** Where a run's full output goes, under the account's home: `exec-<n>.log`. */
 export const EXEC_LOG_DIR_IN_HOME = ".jkb/logs/exec";
 
-/** How long the issued terminal may wait to be opened before the run is ended as interrupted. */
+/** How long the headless spawn may take before the run is ended as interrupted. */
 export const OPEN_DEADLINE_MS = 30_000;
 
 /** How long a timed-out host program's group gets after SIGTERM before SIGKILL. */
@@ -248,7 +248,11 @@ export interface ExecRunnerDeps {
   findHostProgram(name: string): string | undefined;
   /** The docker client, as a container terminal finds it, or `undefined`. */
   docker(): string | undefined;
-  issueOnce(owner: number, spec: TerminalSpec, run: OnceRun): () => boolean;
+  /**
+   * Run `spec` headless, once (`TerminalHost.runHeadless`): a PTY no window owns, whose output only
+   * `run` hears. Calls `run.onOpen` or `run.onFail`.
+   */
+  runHeadless(spec: TerminalSpec, run: OnceRun): void;
   processAlive(pid: number): boolean;
   /** This process, and the boot it runs in: its runner name, and how a stale one is recognised. */
   readonly pid: number;
@@ -516,11 +520,12 @@ export class ExecRunner {
   }
 
   /**
-   * Run request `rawId` for window `owner`: the spec it opens once, or why nothing was started. The
-   * per-id gate is taken before the first await (`ActionGate`'s rule), and is never released once
-   * `exec.begin` moved the request to running: one run per request from this app, whatever happens.
+   * Run request `rawId`, headless: what started, or why nothing did. The per-id gate is taken before
+   * the first await (`ActionGate`'s rule), and is never released once `exec.begin` moved the request
+   * to running: one run per request from this app, whatever happens. No window opens anything: main
+   * spawns the program itself, and its status and output are read from the request.
    */
-  async run(owner: number, rawId: unknown, rawShown: unknown): Promise<TerminalResult<ExecStarted>> {
+  async run(rawId: unknown, rawShown: unknown): Promise<TerminalResult<ExecStarted>> {
     const id = execId(rawId);
     if (id === undefined) return { ok: false, error: `not a run request id: ${JSON.stringify(rawId)}` };
     const shown = rawShown as { hostDir?: unknown; program?: unknown } | null;
@@ -545,7 +550,7 @@ export class ExecRunner {
         }
         return { ok: false, error: p.stopped.error };
       }
-      const { request, spec } = p.value;
+      const { request } = p.value;
       // What runs must be what the operator was shown: a directory or program that resolves
       // differently now — a link retargeted inside the mount, say — refuses the request.
       if (p.value.hostDir !== shown.hostDir || p.value.program !== shown.program) {
@@ -561,9 +566,10 @@ export class ExecRunner {
         return { ok: false, error: started.error };
       }
       begun = true;
-      this.issue(owner, p.value);
+      const notStarted = await this.start(p.value);
+      if (notStarted !== undefined) return { ok: false, error: `${id} began, but nothing started: ${notStarted}; it ends interrupted` };
       const shownArgv = p.value.program === undefined ? [...request.argv] : [p.value.program, ...request.argv.slice(1)];
-      return { ok: true, value: { id, spec, argv: shownArgv, timeoutMs: request.timeout_ms } };
+      return { ok: true, value: { id, argv: shownArgv, timeoutMs: request.timeout_ms } };
     } finally {
       if (!begun) this.taken.delete(id);
     }
@@ -614,7 +620,7 @@ export class ExecRunner {
       const now = await this.status(id);
       if (now.ok) {
         if (now.value.state === "running" && now.value.runner === this.runner) {
-          this.deps.log(`${id}: its begin took after all, with no terminal; ending it as interrupted`);
+          this.deps.log(`${id}: its begin took after all, with nothing started; ending it as interrupted`);
           await new ExecStream(id, this.runner, this.deps, t, false).finish("interrupted", undefined);
         } else {
           this.taken.delete(id);
@@ -626,8 +632,12 @@ export class ExecRunner {
     }
   }
 
-  /** Issue `spec` to `owner` for one open, and own what follows: the deadline, the timeout, the stream. */
-  private issue(owner: number, prepared: Prepared): void {
+  /**
+   * Spawn `prepared` headless, and own what follows: the timeout and the stream. Resolves once it
+   * started (`undefined`) or did not (why; the run is then ended interrupted). The spawn is bounded by
+   * the open deadline: one that has not answered by then ends the run, and a start after it is stopped.
+   */
+  private start(prepared: Prepared): Promise<string | undefined> {
     const { request, spec, hostDir, identity, nonce } = prepared;
     const id = request.id;
     let refusedByLauncher: boolean | undefined;
@@ -636,6 +646,8 @@ export class ExecRunner {
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
+    let answer: (notStarted: string | undefined) => void = () => undefined;
+    const answered = new Promise<string | undefined>((resolve) => (answer = resolve));
     const end = (outcome: string, exitStatus: number | undefined): void => {
       if (settled) return;
       settled = true;
@@ -657,6 +669,12 @@ export class ExecRunner {
         : {}),
       onOpen: (handle: OnceHandle) => {
         clearTimeout(deadline);
+        // Started after the deadline ended the run: nothing may run for a request already ended.
+        if (settled) {
+          void handle.stop(t.killGraceMs);
+          return;
+        }
+        answer(undefined);
         stream = new ExecStream(id, this.runner, this.deps, t, true);
         timer = setTimeout(() => {
           timedOut = true;
@@ -675,16 +693,23 @@ export class ExecRunner {
         else end("exited", exitCode);
       },
       onFail: (error) => {
-        this.deps.log(`${id}: the terminal did not start: ${error}`);
+        this.deps.log(`${id}: the program did not start: ${error}`);
+        answer(error);
         end("interrupted", undefined);
       },
     };
-    const revoke = this.deps.issueOnce(owner, spec, run);
     const deadline = setTimeout(() => {
-      if (!revoke()) return;
-      this.deps.log(`${id}: the window did not open its terminal within ${Math.round(t.openDeadlineMs / 1000)}s`);
+      const why = `it did not start within ${Math.round(t.openDeadlineMs / 1000)}s`;
+      this.deps.log(`${id}: ${why}`);
+      answer(why);
       end("interrupted", undefined);
     }, t.openDeadlineMs);
+    try {
+      this.deps.runHeadless(spec, run);
+    } catch (e) {
+      run.onFail(e instanceof Error ? e.message : String(e));
+    }
+    return answered;
   }
 
   /**

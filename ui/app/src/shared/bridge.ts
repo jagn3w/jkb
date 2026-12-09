@@ -228,15 +228,12 @@ export type ExecFeedEvent =
   | { readonly topic: string; readonly kind: "error"; readonly message: string }
   | { readonly topic: string; readonly kind: "live" };
 
-/** What Run started: the terminal the window opens ONCE, in its drawer, with no Restart. */
+/**
+ * What Run started. Main runs it headless: no window opens a terminal for it, and its status and
+ * output are read from the request (`exec.status`, `exec.follow`).
+ */
 export interface ExecStarted {
   readonly id: string;
-  /**
-   * The terminal to open. A host run's argv is main's launcher (`/bin/sh -c <launcher>`), which
-   * enters the pinned directory only if it is still that directory, then execs the program: show
-   * `argv`, not this.
-   */
-  readonly spec: TerminalSpec;
   /** The program and its arguments as they run: the resolved host program, then the request's arguments. */
   readonly argv: readonly string[];
   readonly timeoutMs: number;
@@ -244,14 +241,15 @@ export interface ExecStarted {
 
 /**
  * `window.jkb.exec`: running a run request (the Executions design). The renderer names a request id
- * and nothing else: main reads the request, recomputes the pin, begins it and builds the terminal
- * itself. The generic `op` refuses the runner's own ops (`EXEC_RUNNER_OPS`).
+ * and nothing else: main reads the request, recomputes the pin, begins it, builds the terminal spec
+ * and runs it headless itself. The generic `op` refuses the runner's own ops (`EXEC_RUNNER_OPS`).
  */
 export interface ExecBridge {
   /** What Run would do now. Changes nothing. */
   preview(id: string): Promise<TerminalResult<ExecPreview>>;
   /**
-   * Run request `id`: the spec to open once, or why nothing started (refused, expired, already run).
+   * Run request `id`, headless in main: what started, or why nothing did (refused, expired, already
+   * run, a spawn that failed).
    * `shown` is what its preview showed (`hostDir`, and `program` for a host run): if the request now
    * resolves to anything else, it is refused rather than run somewhere the operator was not shown.
    */

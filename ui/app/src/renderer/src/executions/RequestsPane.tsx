@@ -12,7 +12,6 @@ import {
 
 import type { ExecPreview, ExecStarted } from "../../../shared/bridge";
 import { useNavigation } from "../navigation";
-import { useTerminals } from "../terminal/TerminalProvider";
 import { DiffPre, EscapedPre, Segments } from "./Escaped";
 import { ClickGate, MAX_PAGES, declineOp, history, historyFull, listAll, runBlocked } from "./queue";
 
@@ -135,7 +134,6 @@ function Target({ target }: { readonly target: string }): React.JSX.Element {
 
 function RequestCard({ request, gate, onDone }: { readonly request: ExecView; readonly gate: ClickGate; readonly onDone: () => void }): React.JSX.Element {
   const nav = useNavigation();
-  const terminals = useTerminals();
   const view = requestView(request, Date.now());
   const [preview, setPreview] = useState<ExecPreview | undefined>(undefined);
   const [previewError, setPreviewError] = useState<string | undefined>(undefined);
@@ -172,7 +170,6 @@ function RequestCard({ request, gate, onDone }: { readonly request: ExecView; re
       });
       if (r.ok) {
         setStarted(r.value);
-        terminals.open(r.value.spec, "drawer", { once: true });
       } else {
         gate.release(request.id);
         setBusy(false);
@@ -259,7 +256,7 @@ function RequestCard({ request, gate, onDone }: { readonly request: ExecView; re
       {request.state === "pending" && <Preview preview={preview} error={previewError} />}
       {started !== undefined && (
         <p className="request-started">
-          Started in the drawer: <code>{started.argv.map(escapeArg).join(" ")}</code>
+          Started: <code>{started.argv.map(escapeArg).join(" ")}</code>
         </p>
       )}
       {said !== undefined && <p className="request-said">{escapeArg(said)}</p>}
