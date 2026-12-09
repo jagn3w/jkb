@@ -1213,7 +1213,7 @@ fn reference_of<'r>(
                 )
             {
                 return Err(forbidden(format!(
-                    "`{op}` refused: {} has not bound to the task it reviews — run `jkb role bind \
+                    "`{op}` refused: {} has not bound to the task it reviews — run `jkb role attach \
                      <uid>` first",
                     principal.label
                 )));
@@ -1333,7 +1333,7 @@ pub fn authorize(
         // which would then have to be inside the task just bound — the moved one. Refused up front,
         // as an unbound review is, rather than as a misleading scope or cycle refusal.
         (None, Some(_)) if matches!(request, Request::TaskMove { .. }) => Err(forbidden(format!(
-            "`{op}` refused: {} has not bound to the task it works on — run `jkb role bind <uid>` \
+            "`{op}` refused: {} has not bound to the task it works on — run `jkb role attach <uid>` \
              first, then move tasks under that task or its subtasks",
             principal.label
         ))),

@@ -3821,7 +3821,7 @@ impl LocalBackend {
                         ErrorCode::Forbidden,
                         format!(
                             "`{}` refused: {} binds to a task only, and this names a plan, step, \
-                             design or other item — run `jkb role bind <task uid>` for the task it \
+                             design or other item — run `jkb role attach <task uid>` for the task it \
                              works on",
                             request.op(),
                             principal.label

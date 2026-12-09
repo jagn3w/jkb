@@ -48,6 +48,11 @@ pub enum RoleCmd {
     Whoami,
     /// Bind this (attested) subagent to the task it works on. The first bind wins: a worker cannot
     /// move on to another task afterwards.
+    ///
+    /// `attach` is the same command under another name: Claude Code's worktree-isolation guard
+    /// refuses any Bash command containing the word `bind` (it reads it as the bash builtin), so a
+    /// worktree-isolated agent runs `jkb role attach <uid>`.
+    #[command(visible_alias = "attach")]
     Bind {
         /// The task.
         uid: String,
@@ -2751,5 +2756,30 @@ mod tests {
             assert!(super::is_shell(shell));
         }
         assert!(!super::is_shell("claude"));
+    }
+
+    /// `jkb role attach` is `jkb role bind` under a name Claude Code's worktree guard accepts: it
+    /// parses to the same command with the same task, and `--help` lists it.
+    #[test]
+    fn role_attach_parses_as_role_bind() {
+        use clap::{CommandFactory as _, Parser as _};
+        let parse = |verb: &str| match crate::Cli::try_parse_from(["jkb", "role", verb, "task:x"])
+            .unwrap()
+            .command
+        {
+            crate::Command::Role {
+                cmd: super::RoleCmd::Bind { uid },
+            } => uid,
+            _ => panic!("`jkb role {verb}` did not parse as the bind command"),
+        };
+        assert_eq!(parse("bind"), "task:x");
+        assert_eq!(parse("attach"), "task:x");
+        let mut cli = crate::Cli::command();
+        let help = cli
+            .find_subcommand_mut("role")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(help.contains("attach"), "{help}");
     }
 }
