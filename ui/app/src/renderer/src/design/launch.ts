@@ -16,6 +16,16 @@ import { isSessionUuid, type DesignPromptRecord, type Launch } from "@jkb/core";
 import { containerPathOf, type TerminalRoots, type TerminalSpec } from "../../../shared/terminal";
 
 /**
+ * Every Claude the app starts draws with its fullscreen renderer (the integrated terminal design,
+ * "Measured: any resize corrupts the classic renderer, and the fullscreen renderer does not", and
+ * the operator's decision under it). The classic renderer redraws over what it last drew and cannot
+ * reach what xterm has already scrolled off, so any resize, rows-only included, left duplicated or
+ * lost lines (`ui/app/test/claude-reflow.measure.mjs`); the fullscreen one clears and repaints one
+ * screen. Exported before `exec`, so it is in Claude's environment and nothing else's.
+ */
+export const FULLSCREEN_CLAUDE = "export CLAUDE_CODE_NO_FLICKER=1";
+
+/**
  * Record the prompt, then become Claude. Positional parameters: `$1` design, `$2` session uuid,
  * `$3` launch, `$4` subject (empty for the design itself), `$5` title, `$6` the prompt. The record
  * takes the cwd it runs in (no `--cwd`): where `claude` is about to start, and so where
@@ -23,7 +33,7 @@ import { containerPathOf, type TerminalRoots, type TerminalSpec } from "../../..
  * image's environment, not a login's).
  */
 const RECORD_THEN_CLAUDE =
-  'jkb design prompt record "$1" --session "$2" --launch "$3" --subject "$4" --title "$5" >/dev/null; exec claude --session-id "$2" "$6"';
+  `jkb design prompt record "$1" --session "$2" --launch "$3" --subject "$4" --title "$5" >/dev/null; ${FULLSCREEN_CLAUDE}; exec claude --session-id "$2" "$6"`;
 
 /** A launch in the design's repo: record, then Claude. */
 export const LAUNCH_SCRIPT = `set -euo pipefail; ${RECORD_THEN_CLAUDE}`;
@@ -48,7 +58,7 @@ export const PLAY_TASK_SCRIPT = `set -euo pipefail; dir=$(jkb --json task work "
 export const RESUME_SCRIPT =
   'cd -- "$2" 2>/dev/null || { case $2 in /*) d=$2 ;; *) d=${PWD%/}/${2#./} ;; esac; ' +
   'printf "jkb: %s no longer exists (a task removes its worktree when it lands), so this session cannot be resumed.\\n" "$d" >&2; exit 1; }; ' +
-  'exec claude --resume="$1"';
+  `${FULLSCREEN_CLAUDE}; exec claude --resume="$1"`;
 
 /** Where a design's repo is in the container: its directory under the repos mount. */
 export function repoDir(roots: TerminalRoots, repo: string): string {

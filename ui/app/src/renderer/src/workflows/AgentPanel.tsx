@@ -123,7 +123,7 @@ export function AgentPanel({
       onNotice(`\`${agent.name}\` is not a name jkb would package.`, true);
       return;
     }
-    terminals.open(spec, "drawer");
+    terminals.open(spec, "pane");
   };
 
   const permissions = current.permissions;

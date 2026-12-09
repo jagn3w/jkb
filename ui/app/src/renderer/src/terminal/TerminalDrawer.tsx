@@ -24,7 +24,12 @@ function saveHeight(height: number): void {
   }
 }
 
-/** The collapsible bottom drawer: a bar of terminal tabs, and the front terminal below it (D53.10). */
+/**
+ * The collapsible bottom drawer: a bar of terminal tabs, and the front terminal below it (D53.10).
+ * It holds the shells and the Container tab's actions; Claude sessions open in the Sessions pane.
+ * It starts folded and opens only on the person's act (a shell they asked for, a tab click, the
+ * toggle), never because something else opened.
+ */
 export function TerminalDrawer(): React.JSX.Element {
   const terminals = useTerminals();
   const { state } = terminals;
@@ -32,6 +37,15 @@ export function TerminalDrawer(): React.JSX.Element {
   const active = entries.find((e) => e.key === state.active);
   const [height, setHeight] = useState(() => clampHeight(loadHeight(), window.innerHeight));
   const drag = useRef<{ startY: number; startHeight: number } | undefined>(undefined);
+  const body = useRef<HTMLDivElement>(null);
+
+  // The drawer's terminals take its body's size once a drag or a window resize settles, not on
+  // every pixel of it (`geometry.ts`).
+  const { observe } = terminals;
+  useEffect(() => {
+    const el = body.current;
+    return el === null ? undefined : observe("drawer", el);
+  }, [observe]);
 
   useEffect(() => {
     const onResize = (): void => setHeight((h) => clampHeight(h, window.innerHeight));
@@ -150,7 +164,7 @@ export function TerminalDrawer(): React.JSX.Element {
           </>
         )}
       </div>
-      <div id="terminal-drawer-body" className="drawer-body" hidden={!state.drawerOpen} style={{ height }}>
+      <div ref={body} id="terminal-drawer-body" className="drawer-body" hidden={!state.drawerOpen} style={{ height }}>
         {entries.length === 0 && (
           <p className="drawer-empty muted">No terminals open. + starts a shell in the container.</p>
         )}
@@ -163,7 +177,7 @@ export function TerminalDrawer(): React.JSX.Element {
             aria-labelledby={`terminal-tab-${e.key}`}
             hidden={e.key !== state.active}
           >
-            <TerminalView session={terminals.session(e.key)} visible={state.drawerOpen && e.key === state.active} />
+            <TerminalView session={terminals.session(e.key)} />
           </div>
         ))}
       </div>

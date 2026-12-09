@@ -208,7 +208,7 @@ export function useThreads(
           roots,
           crypto.randomUUID(),
         );
-        terminals.open(spec, "drawer");
+        terminals.open(spec, "pane");
       })();
     },
     [terminals, repo, design.uid, design.title, run, onNotice],

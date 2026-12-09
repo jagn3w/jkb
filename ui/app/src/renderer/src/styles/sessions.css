@@ -31,7 +31,15 @@
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(260px, 2fr) minmax(0, 3fr);
+  /*
+   * The list, the session terminal pane, the preview. The side columns have fixed bounds, so the
+   * pane's width follows the window alone, never what the list or the preview holds.
+   */
+  grid-template-columns: minmax(220px, 1fr) minmax(0, 3fr) minmax(260px, 1fr);
+}
+
+.sessions-body > .terminal-pane {
+  border-right: var(--hairline-width) solid var(--hairline);
 }
 
 .sessions-list {

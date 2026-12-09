@@ -1,4 +1,4 @@
-/* The integrated terminal (D53.10): the bottom drawer, its tabs, and the popover. */
+/* The integrated terminal (D53.10): the bottom drawer, its tabs, and the Sessions pane. */
 
 .terminal-drawer {
   position: relative;
@@ -17,8 +17,7 @@
   z-index: 1;
 }
 
-.drawer-bar,
-.popover-bar {
+.drawer-bar {
   display: flex;
   align-items: center;
   gap: var(--space-2);
@@ -176,28 +175,56 @@
   background: var(--terminal-bg);
 }
 
-.terminal-popover {
-  position: absolute;
-  right: var(--space-4);
-  bottom: calc(var(--drawer-bar-height) + var(--space-4));
-  width: min(720px, calc(100% - 2 * var(--space-4)));
-  height: min(440px, calc(100% - var(--topbar-height) - var(--drawer-bar-height) - 2 * var(--space-4)));
+
+/*
+ * The Sessions pane: a fixed-height bar over a body that fills the rest, so the body's size (and
+ * every session's cols and rows) depends on the window alone, never on which session shows.
+ */
+.terminal-pane {
   display: grid;
   grid-template-rows: var(--drawer-bar-height) minmax(0, 1fr);
-  background: var(--bg);
-  border: var(--hairline-width) solid var(--hairline-strong);
-  border-radius: var(--radius);
-  z-index: 10;
+  min-width: 0;
+  min-height: 0;
+  background: var(--terminal-bg);
 }
 
-.popover-bar {
+.pane-terminal-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: var(--drawer-bar-height);
+  padding: 0 var(--space-2);
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-sm);
+  background: var(--bg);
   border-bottom: var(--hairline-width) solid var(--hairline);
 }
 
-.popover-bar .spacer {
+.pane-terminal-bar .spacer {
   flex: 1;
 }
 
-.popover-body {
+.pane-terminal-body {
+  position: relative;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
+}
+
+/* The pane's terminal tabs are buttons, drawn as the drawer's tabs. */
+.pane-terminal-bar .terminal-tab {
+  appearance: none;
+  border: 0;
+  font: inherit;
+  background: transparent;
+}
+
+.pane-terminal-bar .terminal-tab:hover {
+  background: var(--surface-hover);
+}
+
+.pane-terminal-bar .terminal-tab[aria-selected="true"] {
+  background: var(--surface-active);
+  color: var(--ink);
 }

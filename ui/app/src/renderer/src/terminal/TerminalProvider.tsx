@@ -7,26 +7,38 @@ import {
   type TerminalSpec,
   type TerminalTarget,
 } from "../../../shared/terminal";
+import { Bay } from "./geometry";
 import { TerminalEventRouter } from "./router";
 import { TerminalSession, themeFromTokens } from "./session";
-import { INITIAL_STATE, planOpen, reduce, type Placement, type TerminalsState } from "./state";
+import { INITIAL_STATE, planOpen, reduce, visibleIn, type Placement, type TerminalsState } from "./state";
+
+/** What opening a terminal may say beyond its spec and placement. */
+export interface OpenOptions {
+  /** It runs its program this one time, with no Restart (`canRerun`): the Container tab's actions. */
+  readonly once?: boolean;
+  /**
+   * Default true: the person asked for it, so it is selected, shown (a pane terminal brings the
+   * Sessions tab forward) and focused. `false` (a re-attach, which nobody clicked) selects it in its
+   * placement and leaves the tab and the focus where they are.
+   */
+  readonly focus?: boolean;
+}
 
 /**
  * The integrated terminal, as every tab sees it (D53.10). A caller builds a `TerminalSpec` (from
- * CLI output, usually) and opens it in the drawer or the popover; the terminal knows nothing of
- * Claude or jkb.
+ * CLI output, usually) and opens it in the Sessions pane (a Claude session) or the drawer (a shell);
+ * the terminal knows nothing of Claude or jkb.
  */
 export interface TerminalsApi {
   readonly state: TerminalsState;
   /** Where terminals run, once main has said; `undefined` until then. */
   readonly roots: TerminalRoots | undefined;
   /**
-   * Open a terminal from `spec`. A spec naming a `sessionUuid` that an open terminal is still
-   * running shows that terminal instead of starting a second; one whose program has ended runs
-   * `spec` in that terminal (`planOpen`). Returns the terminal's key. `once`: it runs its program
-   * this one time, with no Restart (`canRerun`).
+   * Open a terminal from `spec` in `placement`. A spec naming a `sessionUuid` that an open terminal
+   * is still running shows that terminal instead of starting a second; one whose program has ended
+   * runs `spec` in that terminal (`planOpen`). Returns the terminal's key.
    */
-  open(spec: TerminalSpec, placement?: Placement, options?: { readonly once?: boolean }): number;
+  open(spec: TerminalSpec, placement: Placement, options?: OpenOptions): number;
   /** Open the target's login shell in its default directory (the drawer's "+"). */
   openShell(target?: TerminalTarget): void;
   /**
@@ -35,8 +47,13 @@ export interface TerminalsApi {
    * forgets it.
    */
   close(key: number): void;
+  /** The person selects a terminal: it comes to the front of its placement and takes the focus. */
   select(key: number): void;
-  toDrawer(key: number): void;
+  /**
+   * Watch `el`, the area `placement` draws its terminals in: its size, once settled, is every one
+   * of their sizes (`geometry.ts`). Answers the function that stops watching.
+   */
+  observe(placement: Placement, el: HTMLElement): () => void;
   setDrawer(open: boolean): void;
   toggleDrawer(): void;
   /** Run the terminal's spec again (after it exited, say). */
@@ -62,14 +79,54 @@ export function isDrawerShortcut(e: { key: string; ctrlKey: boolean; metaKey: bo
   return e.key === "`" && e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
 }
 
-export function TerminalProvider({ children }: { readonly children: React.ReactNode }): React.JSX.Element {
+/**
+ * `onShowPane`: bring the Sessions tab forward, called whenever the person opens or selects a pane
+ * terminal, so every launch path shows its session without each caller remembering to.
+ */
+export function TerminalProvider({
+  children,
+  onShowPane,
+}: {
+  readonly children: React.ReactNode;
+  readonly onShowPane?: () => void;
+}): React.JSX.Element {
   const [state, dispatch] = useReducer(reduce, INITIAL_STATE);
   const [roots, setRoots] = useState<TerminalRoots | undefined>(undefined);
   const stateRef = useRef(state);
   stateRef.current = state;
   const sessions = useRef(new Map<number, TerminalSession>());
+  /** Each session's placement, recorded with the session itself, so a placement's members never wait on a render. */
+  const placements = useRef(new Map<number, Placement>());
   const router = useRef<TerminalEventRouter | undefined>(undefined);
   const nextKey = useRef(1);
+  const showPane = useRef(onShowPane);
+  showPane.current = onShowPane;
+
+  // One size per placement, shared by its terminals: measured from the visible one, given to the
+  // rest (`geometry.ts`).
+  const bays = useRef<Record<Placement, Bay<TerminalSession>> | undefined>(undefined);
+  if (bays.current === undefined) {
+    const bay = (placement: Placement): Bay<TerminalSession> =>
+      new Bay(
+        () => [...sessions.current].filter(([key]) => placements.current.get(key) === placement).map(([, s]) => s),
+        () => {
+          const key = visibleIn(stateRef.current, placement);
+          return key === undefined ? undefined : sessions.current.get(key);
+        },
+      );
+    bays.current = { drawer: bay("drawer"), pane: bay("pane") };
+  }
+
+  // Focus moves only when the person selects a terminal (`state.focus`), after the render that
+  // shows it: a hidden element cannot take the focus.
+  const focused = useRef(state.focus);
+  useEffect(() => {
+    const want = state.focus;
+    if (want === undefined || want === focused.current) return;
+    focused.current = want;
+    for (const [key, session] of sessions.current) if (key !== want.key) session.focus(false);
+    sessions.current.get(want.key)?.focus();
+  }, [state.focus]);
 
   // The bridge is reached only from effects and handlers, never during render.
   useEffect(() => {
@@ -86,10 +143,12 @@ export function TerminalProvider({ children }: { readonly children: React.ReactN
       () => undefined,
     );
     const all = sessions.current;
+    const areas = bays.current;
     return () => {
       live = false;
       for (const s of all.values()) s.dispose();
       all.clear();
+      if (areas !== undefined) for (const b of Object.values(areas)) b.dispose();
       r.dispose();
       router.current = undefined;
     };
@@ -121,31 +180,54 @@ export function TerminalProvider({ children }: { readonly children: React.ReactN
     return true;
   }, []);
 
-  const open = useCallback((spec: TerminalSpec, placement: Placement = "drawer", options?: { readonly once?: boolean }): number => {
+  /** The person selects `key`: to the front of its placement, focused, and a pane's tab shown. */
+  const select = useCallback((key: number): void => {
+    const entry = stateRef.current.entries.find((e) => e.key === key);
+    if (entry === undefined) return;
+    dispatch({ type: "select", key });
+    if (entry.placement === "pane") showPane.current?.();
+  }, []);
+
+  const open = useCallback((spec: TerminalSpec, placement: Placement, options: OpenOptions = {}): number => {
+    const asked = options.focus !== false;
     const plan = planOpen(stateRef.current, spec);
     if (plan.kind === "show" || plan.kind === "relaunch") {
       const { key } = plan.entry;
-      const session = sessions.current.get(key);
       if (plan.kind === "relaunch") rerun(key, spec);
-      if (plan.entry.placement === "drawer") dispatch({ type: "select", key });
-      session?.focus();
+      if (asked) select(key);
       return key;
     }
     const r = router.current;
-    if (r === undefined) throw new Error("the terminal is not ready");
+    const bay = bays.current?.[placement];
+    if (r === undefined || bay === undefined) throw new Error("the terminal is not ready");
     const key = nextKey.current++;
-    const session = new TerminalSession(r, (status) => dispatch({ type: "status", key, status }));
+    const session = new TerminalSession(r, (status) => dispatch({ type: "status", key, status }), {
+      size: () => bay.whenKnown(),
+      opened: () => bay.opened(),
+    });
+    // A placement already measured gives the new terminal its size before it is ever drawn.
+    if (bay.current !== undefined) session.resize(bay.current);
     sessions.current.set(key, session);
-    dispatch({ type: "open", key, spec, placement, once: options?.once === true });
+    placements.current.set(key, placement);
+    dispatch({ type: "open", key, spec, placement, once: options.once === true, focus: asked });
+    if (placement === "pane" && asked) showPane.current?.();
     void session.start(spec);
     return key;
-  }, [rerun]);
+  }, [rerun, select]);
+
+  const observe = useCallback((placement: Placement, el: HTMLElement): (() => void) => {
+    const bay = bays.current?.[placement];
+    if (bay === undefined) return () => undefined;
+    const observer = new ResizeObserver(() => bay.changed());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const openShell = useCallback(
     (target: TerminalTarget = DEFAULT_TARGET): void => {
       if (roots === undefined) return;
       // Titled for what it runs, not where: the badge says where.
-      open({ target, cwd: defaultCwd(target, roots), argv: [], title: "shell" });
+      open({ target, cwd: defaultCwd(target, roots), argv: [], title: "shell" }, "drawer");
     },
     [open, roots],
   );
@@ -156,6 +238,7 @@ export function TerminalProvider({ children }: { readonly children: React.ReactN
     const forget = (): void => {
       void session?.dispose();
       sessions.current.delete(key);
+      placements.current.delete(key);
       dispatch({ type: "close", key });
     };
     if (entry === undefined || session === undefined) return forget();
@@ -199,15 +282,15 @@ export function TerminalProvider({ children }: { readonly children: React.ReactN
       open,
       openShell,
       close,
-      select: (key) => dispatch({ type: "select", key }),
-      toDrawer: (key) => dispatch({ type: "toDrawer", key }),
+      select,
+      observe,
       setDrawer: (o) => dispatch({ type: "drawer", open: o }),
       toggleDrawer,
       restart,
       relaunch,
       session: (key) => sessions.current.get(key),
     }),
-    [state, roots, open, openShell, close, toggleDrawer, restart, relaunch],
+    [state, roots, open, openShell, close, select, observe, toggleDrawer, restart, relaunch],
   );
 
   return <TerminalsContext.Provider value={api}>{children}</TerminalsContext.Provider>;

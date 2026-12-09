@@ -590,7 +590,7 @@ export function DesignTab(): React.JSX.Element {
       setNotice(answer.error.message);
       return;
     }
-    terminals.open(discussSpec(answer.value, repo, roots, crypto.randomUUID()), "popover");
+    terminals.open(discussSpec(answer.value, repo, roots, crypto.randomUUID()), "pane");
   };
   // One *Discuss* at a time, across re-renders: the latest closure runs, the guard is the one made
   // on mount.

@@ -26,7 +26,7 @@ async function load(entry) {
 }
 
 const src = path.join(here, "..", "src");
-const { launchSpec, resumeSpec, LAUNCH_SCRIPT, RESUME_SCRIPT } = await load(path.join(src, "renderer", "src", "design", "launch.ts"));
+const { launchSpec, resumeSpec, LAUNCH_SCRIPT, RESUME_SCRIPT, PLAY_TASK_SCRIPT, FULLSCREEN_CLAUDE } = await load(path.join(src, "renderer", "src", "design", "launch.ts"));
 const { parseSpec } = await load(path.join(src, "shared", "terminal.ts"));
 
 const ROOTS = { container: "jkb-dev", containerRepos: "/home/vscode/repos", hostRepos: "/Users/me/repos", hostReposReal: "/Users/me/repos", hostHome: "/Users/me" };
@@ -114,6 +114,36 @@ test("a launch records its session from where Claude starts, then Claude gets it
     recorded(),
     `${cwd}|design|prompt|record|design:d|--session|${UUID}|--launch|discuss|--subject||--title|Discuss · $(x)|`,
   );
+});
+
+test("every Claude the app starts or resumes draws with the fullscreen renderer, and only Claude gets it", () => {
+  // The measurement behind it: any resize corrupts the classic renderer's transcript
+  // (`claude-reflow.measure.mjs`), and the operator decided every launch sets CLAUDE_CODE_NO_FLICKER=1.
+  const bin = fs.mkdtempSync(path.join(work, "bin-"));
+  const seen = path.join(bin, "jkb.env");
+  fs.writeFileSync(path.join(bin, "jkb"), `#!/bin/bash\nprintf '%s' "\${CLAUDE_CODE_NO_FLICKER-unset}" > '${seen}'\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "claude"), `#!/bin/bash\nprintf '%s' "\${CLAUDE_CODE_NO_FLICKER-unset}"\n`, { mode: 0o755 });
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+  delete env.CLAUDE_CODE_NO_FLICKER;
+  const run = (script, args, cwd) => spawnSync("/bin/bash", ["-c", script, "claude", ...args], { cwd, encoding: "utf8", env });
+  // *Discuss*, *Play* on a plan, *New prompt* and a thread's reply: the one launch script.
+  const launched = run(LAUNCH_SCRIPT, ["design:d", UUID, "discuss", "", "Discuss · t", "p"], work);
+  assert.equal(launched.status, 0, launched.stderr);
+  assert.equal(launched.stdout, "1", "Claude starts with the fullscreen renderer");
+  assert.equal(fs.readFileSync(seen, "utf8"), "unset", "the record before it does not get it");
+  // *Resume*, from the Sessions tab, the Prompts pane and re-attach: the one resume script.
+  const repos = fs.mkdtempSync(path.join(work, "repos-"));
+  fs.mkdirSync(path.join(repos, "jkb"));
+  const resumed = run(RESUME_SCRIPT, [UUID, "./jkb"], repos);
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.equal(resumed.stdout, "1");
+  // A task's *Play* runs the launch's own record-then-Claude after `jkb task work` (run with stand-ins
+  // in plan.test.mjs, where `jq` is needed): the same line.
+  assert.equal(FULLSCREEN_CLAUDE, "export CLAUDE_CODE_NO_FLICKER=1");
+  for (const script of [LAUNCH_SCRIPT, PLAY_TASK_SCRIPT, RESUME_SCRIPT]) {
+    assert.match(script, /export CLAUDE_CODE_NO_FLICKER=1; exec claude /, "set right before Claude, in every script that starts it");
+    assert.equal(script.match(/exec claude /g).length, 1, "and each starts Claude in one place");
+  }
 });
 
 test("a refused record stops the launch before Claude starts", () => {

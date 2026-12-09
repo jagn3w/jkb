@@ -32,6 +32,7 @@ const state = await load(path.join(src, "renderer", "src", "terminal", "state.ts
 const { TerminalRun } = await load(path.join(src, "renderer", "src", "terminal", "run.ts"));
 const { TerminalEventRouter, HELD_LIMIT_CHARS } = await load(path.join(src, "renderer", "src", "terminal", "router.ts"));
 const theme = await load(path.join(src, "renderer", "src", "terminal", "theme.ts"));
+const geometry = await load(path.join(src, "renderer", "src", "terminal", "geometry.ts"));
 const pty = require("node-pty");
 
 const ROOTS = { container: "jkb-dev", containerRepos: "/home/vscode/repos", hostRepos: "/Users/me/repos", hostReposReal: "/Users/me/repos", hostHome: "/Users/me" };
@@ -699,21 +700,94 @@ test("closing the front terminal brings its neighbour forward, and the last one 
   assert.equal(s.drawerOpen, false);
 });
 
-test("the popover holds one terminal; a second moves the first to the drawer; it can be moved there", () => {
-  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec(), placement: "popover" });
-  assert.equal(s.popover, 1);
-  assert.equal(s.drawerOpen, false, "a popover does not open the drawer");
+test("a session opens in the pane, selected, and never opens the drawer or moves into it", () => {
+  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec(), placement: "pane" });
+  assert.equal(s.pane, 1, "selected in the pane");
+  assert.equal(s.drawerOpen, false, "the drawer stays folded");
   assert.deepEqual(S.drawerEntries(s), []);
+  assert.deepEqual(S.paneEntries(s).map((e) => e.key), [1]);
+  assert.equal(S.visibleIn(s, "pane"), 1);
+  assert.equal(S.visibleIn(s, "drawer"), undefined);
+  s = S.reduce(s, { type: "open", key: 2, spec: spec(), placement: "pane" });
+  assert.equal(s.pane, 2, "the newest is selected");
+  assert.deepEqual(S.paneEntries(s).map((e) => e.key), [1, 2], "the first is kept, hidden");
   s = S.reduce(s, { type: "select", key: 1 });
-  assert.equal(s.active, undefined, "a popover terminal is not a drawer tab");
-  s = S.reduce(s, { type: "open", key: 2, spec: spec(), placement: "popover" });
-  assert.equal(s.popover, 2);
-  assert.deepEqual(S.drawerEntries(s).map((e) => e.key), [1], "the first is not lost");
-  s = S.reduce(s, { type: "toDrawer", key: 2 });
-  assert.equal(s.popover, undefined);
-  assert.equal(s.active, 2);
+  assert.equal(s.pane, 1);
+  assert.equal(s.active, undefined, "a pane terminal is not a drawer tab");
+  assert.equal(s.drawerOpen, false, "selecting it does not open the drawer either");
+  // A shell in the drawer beside them: the pane keeps its selection.
+  s = S.reduce(s, { type: "open", key: 3, spec: spec(), placement: "drawer" });
+  assert.equal(s.pane, 1);
+  assert.equal(s.active, 3);
+  assert.equal(s.drawerOpen, true, "a shell the person asked for shows the drawer");
+  assert.ok(s.entries.every((e) => e.placement === (e.key === 3 ? "drawer" : "pane")), "nothing changed placement");
+  // Closing the selected pane terminal selects its neighbour, and leaves the drawer alone.
+  s = S.reduce(s, { type: "select", key: 2 });
+  s = S.reduce(s, { type: "close", key: 2 });
+  assert.equal(s.pane, 1, "else the one before");
+  assert.equal(s.active, 3);
   assert.equal(s.drawerOpen, true);
-  assert.deepEqual(S.drawerEntries(s).map((e) => e.key), [1, 2]);
+  s = S.reduce(s, { type: "close", key: 1 });
+  assert.equal(s.pane, undefined);
+  assert.equal(s.drawerOpen, true, "the last pane terminal closing does not fold the drawer");
+});
+
+test("every session the app launches opens in the pane; the drawer gets only shells and the Container tab's actions", () => {
+  // The tabs are not rendered here, so their calls are read: each names its placement (the
+  // parameter has no default), and only these two open the drawer.
+  const renderer = path.join(src, "renderer", "src");
+  const files = fs.readdirSync(renderer, { recursive: true }).filter((f) => /\.tsx?$/.test(f) && !f.startsWith(`terminal${path.sep}`));
+  const opens = [];
+  for (const f of files) {
+    const text = fs.readFileSync(path.join(renderer, f), "utf8");
+    assert.doesNotMatch(text, /"popover"/, `${f}: there is no popover placement`);
+    for (const m of text.matchAll(/\.open\(([^;]*?), "(drawer|pane)"/g)) opens.push({ file: f.split(path.sep).join("/"), args: m[1], placement: m[2] });
+  }
+  const drawer = opens.filter((o) => o.placement === "drawer");
+  assert.deepEqual(
+    drawer.map((o) => o.file).sort(),
+    ["tabs/ContainerTab.tsx", "tabs/SessionsTab.tsx"],
+    "the Container tab's run.sh actions and *Shell here*",
+  );
+  assert.equal(drawer.find((o) => o.file === "tabs/SessionsTab.tsx").args.includes('argv: [], title: "shell"'), true, "*Shell here* is a login shell");
+  const pane = opens.filter((o) => o.placement === "pane").map((o) => o.file).sort();
+  for (const launcher of [
+    "design/usePlans.ts", // *Play*, a plan's or a task's
+    "tabs/DesignTab.tsx", // *Discuss*
+    "design/PromptsPane.tsx", // *New prompt* and *Resume*
+    "design/useThreads.ts", // a thread's reply
+    "workflows/AgentPanel.tsx", // *Contribute*
+    "tabs/SessionsTab.tsx", // *Resume*
+    "tabs/ContainerTab.tsx", // re-attach
+  ]) {
+    assert.ok(pane.includes(launcher), `${launcher} opens its session in the pane`);
+  }
+  // Re-attach relaunches the recorded sessions after a rebuild, which nobody clicked: it moves no focus.
+  assert.equal(opens.filter((o) => o.file === "tabs/ContainerTab.tsx" && o.placement === "pane").length, 2);
+  const container = fs.readFileSync(path.join(renderer, "tabs", "ContainerTab.tsx"), "utf8");
+  assert.equal(container.match(/t\.open\(step\.spec, "pane", \{ focus: false \}\)/g).length, 2);
+});
+
+test("focus moves only when the person selects a terminal, and again on each selection", () => {
+  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec(), placement: "pane" });
+  assert.equal(s.focus.key, 1, "Play (an open the person asked for) selects and focuses");
+  const first = s.focus;
+  s = S.reduce(s, { type: "open", key: 2, spec: spec(), placement: "pane", focus: false });
+  assert.equal(s.pane, 2, "a re-attach is selected in the pane");
+  assert.equal(s.focus, first, "but takes no focus");
+  s = S.reduce(s, { type: "status", key: 1, status: { kind: "running" } });
+  s = S.reduce(s, { type: "restart", key: 1, spec: spec() });
+  assert.equal(s.focus, first, "a status change or a relaunch never moves it");
+  s = S.reduce(s, { type: "drawer", open: true });
+  s = S.reduce(s, { type: "toggleDrawer" });
+  assert.equal(s.focus, first, "nor does the drawer's toggle");
+  s = S.reduce(s, { type: "select", key: 1 });
+  assert.equal(s.focus.key, 1);
+  assert.ok(s.focus.seq > first.seq, "selecting the focused terminal again focuses it again");
+  s = S.reduce(s, { type: "select", key: 99 });
+  assert.equal(s.focus.key, 1, "a terminal that is gone is not selected");
+  s = S.reduce(s, { type: "close", key: 1 });
+  assert.equal(s.focus, undefined, "a closed terminal's focus is forgotten");
 });
 
 test("opening a session that is still running shows it; one whose program ended runs the new spec in its tab", () => {
@@ -799,15 +873,17 @@ test("a closed terminal's late output and exit are dropped, not held", () => {
 
 // ---- one terminal's starts and ends, with a fake bridge ----------------------------------------
 
-function fakeRun({ end = { target: "container", confirmed: true, detail: "ended" } } = {}) {
+/** `size`: the screen's size answer; a test that passes one also sees each open's size in `calls`. */
+function fakeRun({ end = { target: "container", confirmed: true, detail: "ended" }, size } = {}) {
   const calls = [];
   const opens = [];
   let nextId = 1;
+  const sized = size !== undefined;
   const bridge = {
-    open: (s) =>
+    open: (s, cols, rows) =>
       new Promise((resolve) => {
         const id = nextId++;
-        calls.push(["open", id, s.argv.join(" ")]);
+        calls.push(["open", id, s.argv.join(" "), ...(sized ? [`${cols}x${rows}`] : [])]);
         opens.push(() => resolve({ ok: true, value: { id, spec: s } }));
       }),
     close: async (id) => {
@@ -818,7 +894,7 @@ function fakeRun({ end = { target: "container", confirmed: true, detail: "ended"
   const statuses = [];
   const notes = [];
   const screen = {
-    size: () => ({ cols: 80, rows: 24 }),
+    size: size ?? (() => ({ cols: 80, rows: 24 })),
     note: (t) => notes.push(t),
     status: (st) => statuses.push(st),
     attach: (id) => calls.push(["attach", id]),
@@ -905,6 +981,156 @@ test("a start after the program exited by itself opens without ending anything",
   void run.start(spec({ argv: ["b"] }));
   await settle();
   assert.deepEqual(calls.map((c) => c[0]), ["open", "attach", "open"]);
+});
+
+test("a program opens at its placement's size, waiting for the first measurement", async () => {
+  let known;
+  const measured = new Promise((resolve) => (known = resolve));
+  const { run, calls, settle } = fakeRun({ size: () => measured });
+  void run.start(spec({ argv: ["claude"] }));
+  await settle();
+  assert.deepEqual(calls, [], "nothing opens before the pane has a size");
+  known({ cols: 132, rows: 41 });
+  await settle();
+  assert.deepEqual(calls, [["open", 1, "claude", "132x41"]], "it opens at the pane's size, not 80x24");
+});
+
+test("a close while a start waits for its size opens nothing, and so does a newer start", async () => {
+  let known;
+  const measured = new Promise((resolve) => (known = resolve));
+  const { run, calls, settle } = fakeRun({ size: () => measured });
+  void run.start(spec({ argv: ["a"] }));
+  await settle();
+  assert.equal(await run.stop(), undefined, "the tab's close: nothing ran, so nothing to end");
+  known({ cols: 100, rows: 30 });
+  await settle();
+  assert.deepEqual(calls, [], "the superseded start opens no PTY nobody would end");
+  // A restart supersedes a waiting start the same way: only the newer one opens.
+  let again;
+  const later = new Promise((resolve) => (again = resolve));
+  const second = fakeRun({ size: () => later });
+  void second.run.start(spec({ argv: ["first"] }));
+  void second.run.start(spec({ argv: ["second"] }), { override: true });
+  again({ cols: 90, rows: 20 });
+  await settle();
+  assert.deepEqual(second.calls, [["open", 1, "second", "90x20"]]);
+});
+
+/** A fake clock for `Settle` and `Bay`: timers run only when `tick` passes them. */
+function fakeClock() {
+  let now = 0;
+  let next = 0;
+  const timers = new Map();
+  return {
+    timers: {
+      set: (run, ms) => {
+        const id = next++;
+        timers.set(id, { at: now + ms, run });
+        return id;
+      },
+      clear: (id) => timers.delete(id),
+    },
+    tick(ms) {
+      now += ms;
+      for (const [id, t] of [...timers]) {
+        if (t.at <= now) {
+          timers.delete(id);
+          t.run();
+        }
+      }
+    },
+  };
+}
+
+test("a resize is acted on once it has settled for 200 ms, not on every step of a drag", () => {
+  assert.equal(geometry.SETTLE_MS, 200);
+  const clock = fakeClock();
+  let runs = 0;
+  const settle = new geometry.Settle(() => runs++, geometry.SETTLE_MS, clock.timers);
+  for (let i = 0; i < 30; i++) {
+    settle.poke(); // One drag step per animation frame.
+    clock.tick(16);
+  }
+  assert.equal(runs, 0, "nothing while the drag goes on");
+  clock.tick(183);
+  assert.equal(runs, 0, "nor 199 ms after its last step");
+  clock.tick(1);
+  assert.equal(runs, 1, "once, 200 ms after it stopped");
+  settle.poke();
+  settle.dispose();
+  clock.tick(500);
+  assert.equal(runs, 1, "a disposed settle runs nothing");
+});
+
+/** A terminal as a placement sees it: what it would measure, and every size it was given. */
+function member(measured) {
+  const m = { measured, sizes: [], measure: () => m.measured, resize: (s) => m.sizes.push(`${s.cols}x${s.rows}`) };
+  return m;
+}
+
+test("a placement measures its visible terminal and gives every terminal that one size", () => {
+  const clock = fakeClock();
+  const shown = member({ cols: 120, rows: 40 });
+  const hidden = member(undefined); // display:none: cannot be measured.
+  const members = [shown, hidden];
+  let visible = shown;
+  const bay = new geometry.Bay(() => members, () => visible, geometry.SETTLE_MS, clock.timers);
+  assert.equal(bay.current, undefined);
+  bay.changed();
+  assert.deepEqual(bay.current, { cols: 120, rows: 40 }, "the first measurement is not delayed");
+  assert.deepEqual([shown.sizes, hidden.sizes], [["120x40"], ["120x40"]], "the hidden one is resized, unmeasured");
+  // The window is dragged: nothing until it settles, then one resize each.
+  shown.measured = { cols: 100, rows: 40 };
+  bay.changed();
+  clock.tick(100);
+  shown.measured = { cols: 90, rows: 35 };
+  bay.changed();
+  clock.tick(199);
+  assert.deepEqual(shown.sizes, ["120x40"], "not while the window is still changing");
+  clock.tick(1);
+  assert.deepEqual([shown.sizes, hidden.sizes], [["120x40", "90x35"], ["120x40", "90x35"]], "the settled size, never the one passed through");
+  // Selecting the other session: it already has the size, so nothing re-flows.
+  visible = hidden;
+  hidden.measured = { cols: 90, rows: 35 };
+  bay.changed();
+  clock.tick(200);
+  assert.deepEqual(hidden.sizes, ["120x40", "90x35"], "an unchanged size resizes nothing");
+  // A hidden placement (the tab switched away) measures zero: skipped, the size kept.
+  hidden.measured = { cols: 0, rows: 0 };
+  bay.changed();
+  clock.tick(200);
+  assert.deepEqual(bay.current, { cols: 90, rows: 35 });
+  hidden.measured = undefined;
+  assert.equal(bay.measure(), false, "nothing measurable: nothing changes");
+  visible = undefined;
+  assert.equal(bay.measure(), false, "no terminal on screen: nothing changes");
+  bay.dispose();
+});
+
+test("a terminal opening in an unmeasured placement waits for its first measurement", async () => {
+  const clock = fakeClock();
+  const t = member(undefined); // Its xterm has not opened yet (the font is loading).
+  const bay = new geometry.Bay(() => [t], () => t, geometry.SETTLE_MS, clock.timers);
+  let got;
+  void bay.whenKnown().then((s) => (got = s));
+  bay.changed(); // The pane was shown, but nothing in it can be measured.
+  await Promise.resolve();
+  assert.equal(got, undefined);
+  t.measured = { cols: 150, rows: 45 };
+  bay.opened(); // Its xterm opened: measured at once.
+  await Promise.resolve();
+  assert.deepEqual(got, { cols: 150, rows: 45 });
+  assert.deepEqual(await bay.whenKnown(), { cols: 150, rows: 45 }, "a later terminal opens at it at once");
+  t.measured = { cols: 10, rows: 10 };
+  bay.opened();
+  assert.deepEqual(bay.current, { cols: 150, rows: 45 }, "a later opening measures nothing: only a settled resize does");
+});
+
+test("a size main would refuse is never given to a terminal", () => {
+  assert.equal(geometry.usable({ cols: 80, rows: 24 }), true);
+  for (const bad of [undefined, { cols: 0, rows: 24 }, { cols: 80, rows: 0 }, { cols: Number.NaN, rows: 24 }, { cols: 80.5, rows: 24 }, { cols: 5000, rows: 24 }]) {
+    assert.equal(geometry.usable(bad), false, JSON.stringify(bad));
+  }
 });
 
 test("a tab being closed, or whose end was unconfirmed, is shown rather than started beside", () => {

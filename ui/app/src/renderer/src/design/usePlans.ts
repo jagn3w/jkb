@@ -103,7 +103,7 @@ export function usePlans(design: string, repo: string | undefined, onNotice: (me
           return;
         }
         const spec = (what === "plan" ? playPlanSpec : playTaskSpec)(answer.value, design, repo, roots, crypto.randomUUID());
-        terminals.open(spec, "drawer");
+        terminals.open(spec, "pane");
       } finally {
         setBusy(false);
         void load();

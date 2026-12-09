@@ -5,7 +5,6 @@ import { NavigationContext, type DesignRequest, type Navigation, type TimelineRe
 import { NeedsInputProvider, useNeedsInput } from "./sessions/NeedsInputProvider";
 import { DEFAULT_TAB, TABS, isTabId, tabForKey, type TabId } from "./tabs";
 import { TerminalDrawer } from "./terminal/TerminalDrawer";
-import { TerminalPopover } from "./terminal/TerminalPopover";
 import { TerminalProvider } from "./terminal/TerminalProvider";
 import { ContainerTab } from "./tabs/ContainerTab";
 import { DesignTab } from "./tabs/DesignTab";
@@ -42,10 +41,19 @@ const PANES: Record<TabId, () => React.JSX.Element> = {
 };
 
 export function App(): React.JSX.Element {
+  // The tab on screen lives above the terminals, so opening or selecting a session's terminal in
+  // the Sessions pane brings that tab forward from wherever it was asked for (*Play* in the Design
+  // tab, *Contribute* in Workflows), with no caller having to remember it.
+  const [active, setActive] = useState<TabId>(loadLastTab);
+  const show = useCallback((tab: TabId) => {
+    setActive(tab);
+    saveLastTab(tab);
+  }, []);
+  const showPane = useCallback(() => show("sessions"), [show]);
   return (
-    <TerminalProvider>
+    <TerminalProvider onShowPane={showPane}>
       <NeedsInputProvider>
-        <Shell />
+        <Shell active={active} show={show} />
       </NeedsInputProvider>
     </TerminalProvider>
   );
@@ -65,18 +73,19 @@ function TabDot({ tab }: { readonly tab: TabId }): React.JSX.Element | null {
   return <span id={dotId(tab)} className="needs-dot" aria-hidden="true" aria-label={said} title={said} />;
 }
 
-function Shell(): React.JSX.Element {
-  const [active, setActive] = useState<TabId>(loadLastTab);
+function Shell({ active, show }: { readonly active: TabId; readonly show: (tab: TabId) => void }): React.JSX.Element {
   const [designRequest, setDesignRequest] = useState<DesignRequest | undefined>(undefined);
   const [timelineRequest, setTimelineRequest] = useState<TimelineRequest | undefined>(undefined);
   const { needing } = useNeedsInput();
   const tabRefs = useRef(new Map<TabId, HTMLButtonElement>());
 
-  const select = useCallback((tab: TabId, focus: boolean) => {
-    setActive(tab);
-    saveLastTab(tab);
-    if (focus) tabRefs.current.get(tab)?.focus();
-  }, []);
+  const select = useCallback(
+    (tab: TabId, focus: boolean) => {
+      show(tab);
+      if (focus) tabRefs.current.get(tab)?.focus();
+    },
+    [show],
+  );
 
   const navigation = useMemo<Navigation>(
     () => ({
@@ -169,7 +178,6 @@ function Shell(): React.JSX.Element {
           })}
         </main>
         <TerminalDrawer />
-        <TerminalPopover />
       </div>
     </NavigationContext.Provider>
   );

@@ -119,8 +119,8 @@ export function ContainerTab(): React.JSX.Element {
     const plan = reattachPlan(recorded, t.state.entries, now?.container?.state === "running", t.roots);
     if (plan === undefined) return;
     for (const step of plan) {
-      if (step.kind === "relaunch" && !t.relaunch(step.key, step.spec)) t.open(step.spec, "drawer");
-      else if (step.kind === "open") t.open(step.spec, "drawer");
+      if (step.kind === "relaunch" && !t.relaunch(step.key, step.spec)) t.open(step.spec, "pane", { focus: false });
+      else if (step.kind === "open") t.open(step.spec, "pane", { focus: false });
     }
     setAttached([]);
   }, []);

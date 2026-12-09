@@ -120,6 +120,9 @@ test("the shell renders every tab and pane, with only the active pane shown", as
     assert.match(html, /id="terminal-drawer-body"[^>]*hidden/, "its body is hidden");
     assert.match(html, /aria-label="New terminal"[^>]*disabled/, "no new terminal before the roots are known");
     assert.doesNotMatch(html, /terminal-popover/, "no popover");
+    // The Sessions pane, where every session the app launches runs, is in the Sessions tab, empty.
+    assert.match(html, /id="pane-sessions"[\s\S]*<section class="terminal-pane" aria-label="Session terminal">/, "the session terminal pane");
+    assert.match(html, /No session terminal/);
     // The Design tab (D53.4): the design tree on the left, empty until the designs are listed —
     // which the bridge is asked for from an effect, never during render.
     assert.match(html, /<nav[^>]*class="design-sidebar"[^>]*aria-label="Designs"/, "the design tree");

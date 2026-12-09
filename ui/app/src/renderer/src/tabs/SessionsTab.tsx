@@ -25,6 +25,7 @@ import { loadHolders, loadPrompts, promptName, type Holders, type Prompts } from
 import { useNeedsInput } from "../sessions/NeedsInputProvider";
 import { HOST_SESSION_NOTE, owningTerminals, sessionAction } from "../sessions/resume";
 import type { TerminalEntry } from "../terminal/state";
+import { TerminalPane } from "../terminal/TerminalPane";
 import { useTerminals } from "../terminal/TerminalProvider";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
@@ -202,6 +203,8 @@ export function SessionsTab(): React.JSX.Element {
             <p className="muted plan-hint">Showing the first {listing.value.holders.length} processes the registry lists.</p>
           )}
         </section>
+        {/* Always mounted while the tab is: each session's screen is put in it once and never moved. */}
+        <TerminalPane />
         <section className="sessions-preview" aria-label="Session">
           {row === undefined ? <p className="muted plan-hint">Select a session.</p> : <SessionPreview key={row.session} row={row} owner={owned.get(row.session)} />}
         </section>
@@ -262,12 +265,8 @@ function SessionPreview({ row, owner }: { readonly row: SessionRow; readonly own
   const [notice, setNotice] = useState<string | undefined>(undefined);
   const prompt = context.prompt.kind === "loaded" ? context.prompt.value : null;
 
-  const showTerminal = (key: number): void => {
-    const entry = terminals.state.entries.find((e) => e.key === key);
-    if (entry?.placement === "popover") terminals.toDrawer(key);
-    else terminals.select(key);
-    terminals.session(key)?.focus();
-  };
+  // The person selects the session: its terminal comes forward in the pane, and takes the focus.
+  const showTerminal = (key: number): void => terminals.select(key);
 
   const resume = (): void => {
     const roots = terminals.roots;
@@ -295,7 +294,7 @@ function SessionPreview({ row, owner }: { readonly row: SessionRow; readonly own
     }
     setNotice(undefined);
     // An ended terminal of this session is started again in place by `open` (`planOpen`).
-    terminals.open(action.spec, "drawer");
+    terminals.open(action.spec, "pane");
   };
 
   const shellAt = (root: string): void => {
