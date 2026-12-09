@@ -54,6 +54,7 @@ button.link:hover {
 }
 
 .sessions-tab {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -226,8 +227,24 @@ button.link:hover {
   white-space: nowrap;
 }
 
+/* The tab-wide notices (the needs-input feed is off, the prompts could not be listed) float over
+ * the work area below the strip: they come and go, and in the column they would change the
+ * terminal pane's height, resizing every session it shows. The pane's size depends on the window
+ * alone. */
 .sessions-notices {
-  flex: none;
+  position: absolute;
+  top: 40px;
+  left: 0;
+  right: 340px;
+  z-index: 15;
+  pointer-events: none;
+}
+
+.sessions-notices .design-notice {
+  pointer-events: auto;
+  margin: 0;
+  background: var(--bg);
+  border-bottom: var(--hairline-width) solid var(--hairline-strong);
 }
 
 /* ---- the work area: the session, and its side panel ----------------------------------------- */
@@ -309,10 +326,21 @@ button.link:hover {
 
 /* The terminal area: the rest of the column, whatever state it is in. */
 .terminal-area {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+/* A refusal to resume floats too, for the same reason as the tab-wide notices. */
+.terminal-area > .design-notice {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 5;
+  background: var(--bg);
 }
 
 .terminal-area > .terminal-view {

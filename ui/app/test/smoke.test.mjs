@@ -248,6 +248,8 @@ test("the Sessions tab says why it lists nothing when the daemon is unreachable"
   const pane = page.locator("#pane-sessions");
   await pane.locator(".plan-hint", { hasText: "Cannot list sessions" }).waitFor();
   await pane.locator(".design-notice", { hasText: "claude/notify" }).first().waitFor();
+  // A notice coming or going never changes the work area's height: it floats over it.
+  assert.equal(await pane.locator(".sessions-notices").evaluate((el) => getComputedStyle(el).position), "absolute");
   assert.equal(await page.locator(".tab .needs-dot").count(), 0, "no dot without a record of one");
   // The Executions tab folded in here: there is no such tab, and its timeline is the Timeline
   // overlay, mounted and hidden until a Timeline link opens it.
