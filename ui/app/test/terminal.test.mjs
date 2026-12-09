@@ -757,7 +757,7 @@ test("every session the app launches opens in the pane; the drawer gets only she
     "design/PromptsPane.tsx", // *New prompt* and *Resume*
     "design/useThreads.ts", // a thread's reply
     "workflows/AgentPanel.tsx", // *Contribute*
-    "tabs/SessionsTab.tsx", // *Resume*
+    "sessions/TerminalArea.tsx", // *Resume*, from the Sessions tab's Ended and Live elsewhere states
     "tabs/ContainerTab.tsx", // re-attach
   ]) {
     assert.ok(pane.includes(launcher), `${launcher} opens its session in the pane`);

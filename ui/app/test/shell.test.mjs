@@ -123,6 +123,14 @@ test("the shell renders every tab and pane, with only the active pane shown", as
     // The Sessions pane, where every session the app launches runs, is in the Sessions tab, empty.
     assert.match(html, /id="pane-sessions"[\s\S]*<section class="terminal-pane" aria-label="Session terminal">/, "the session terminal pane");
     assert.match(html, /No session terminal/);
+    // It is mounted on the stage under the header's fixed slot, with no session yet; what shows
+    // instead (Loading sessions…) covers it, and nothing unmounts it.
+    assert.match(
+      html,
+      /<div class="session-header-slot"><\/div><div class="session-stage"><section class="terminal-pane"[\s\S]*?<div class="sessions-list stage-cover">/,
+      "the pane is on the stage, covered by the empty state",
+    );
+    assert.doesNotMatch(html, /aria-label="Session terminals"/, "the chip strip selects; the pane has no tab row of its own");
     // The Design tab (D53.4): the design tree on the left, empty until the designs are listed —
     // which the bridge is asked for from an effect, never during render.
     assert.match(html, /<nav[^>]*class="design-sidebar"[^>]*aria-label="Designs"/, "the design tree");

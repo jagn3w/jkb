@@ -19,6 +19,7 @@ import { AgentsRules } from "../sessions/AgentsRules";
 import { MAX_PAGES, loadHolders, loadPrompts, promptName, type Holders, type Prompts } from "../sessions/data";
 import { useJump } from "../sessions/jump";
 import { useNeedsInput } from "../sessions/NeedsInputProvider";
+import { containerPathOf } from "../../../shared/terminal";
 import { TerminalArea } from "../sessions/TerminalArea";
 import type { TerminalEntry } from "../terminal/state";
 import { TerminalPane } from "../terminal/TerminalPane";
@@ -284,6 +285,15 @@ export function SessionsTab(): React.JSX.Element {
   const card = row === undefined ? undefined : cards.get(row.session);
   const sessionRequests: readonly ExecView[] = row === undefined ? [] : (requests.open ?? []).filter((v) => v.session === row.session);
   const { openTask } = useJump(row?.session);
+  // The session's checkout, as main read it from git's files: where *Shell here* opens.
+  const place = row === undefined ? undefined : places.get(row.cwd);
+  const shellRoot = place?.ok === true ? place.place.root : undefined;
+  const shellAt = (root: string): void => {
+    const roots = terminals.roots;
+    if (roots === undefined) return;
+    // `root` is the host's spelling (main read git there); the shell runs in the container.
+    terminals.open({ target: "container", cwd: containerPathOf(root, roots) ?? roots.containerRepos, argv: [], title: "shell" }, "drawer");
+  };
   const reviewed = overlay?.kind === "review" ? (requests.open ?? []).find((v) => v.id === overlay.id) : undefined;
 
   return (
@@ -379,6 +389,7 @@ export function SessionsTab(): React.JSX.Element {
                 onRole={() => setSide("agents")}
                 onTimeline={() => nav.openTimeline("session", row.session)}
                 onHolds={() => setOverlay({ kind: "holds" })}
+                {...(shellRoot === undefined ? {} : { onShell: () => shellAt(shellRoot) })}
                 onTask={(uid) => void openTask(uid)}
               />
             )}
@@ -545,6 +556,7 @@ export function SessionHeader({
   onRole,
   onTimeline,
   onHolds,
+  onShell,
   onTask,
 }: {
   readonly row: SessionRow;
@@ -554,6 +566,8 @@ export function SessionHeader({
   readonly onRole: () => void;
   readonly onTimeline: () => void;
   readonly onHolds: () => void;
+  /** *Shell here*: a login shell in the drawer, in the session's checkout; absent until it is read. */
+  readonly onShell?: () => void;
   readonly onTask: (uid: string) => void;
 }): React.JSX.Element {
   const [copied, setCopied] = useState(false);
@@ -579,6 +593,11 @@ export function SessionHeader({
         <span className="muted">{last === null ? "no event yet" : `last event ${shortSpan(Date.now() - last)} ago`}</span>
         {need !== undefined && <span className="needs-text">{needWords(need)}</span>}
         <span className="spacer" />
+        {onShell !== undefined && (
+          <button type="button" className="bar-button" onClick={onShell} title="A shell in the container, in this session's checkout (the drawer)">
+            Shell here
+          </button>
+        )}
         <button type="button" className="bar-button" onClick={onTimeline} title="The tasks this session holds and the events it fired">
           Timeline
         </button>

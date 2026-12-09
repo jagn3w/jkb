@@ -212,19 +212,3 @@
   overflow: hidden;
 }
 
-/* The pane's terminal tabs are buttons, drawn as the drawer's tabs. */
-.pane-terminal-bar .terminal-tab {
-  appearance: none;
-  border: 0;
-  font: inherit;
-  background: transparent;
-}
-
-.pane-terminal-bar .terminal-tab:hover {
-  background: var(--surface-hover);
-}
-
-.pane-terminal-bar .terminal-tab[aria-selected="true"] {
-  background: var(--surface-active);
-  color: var(--ink);
-}

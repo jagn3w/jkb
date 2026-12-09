@@ -264,9 +264,34 @@ button.link:hover {
   flex-direction: column;
 }
 
-.sessions-list {
+/* The header's slot: its height is fixed whether or not a session is shown. */
+.session-header-slot {
+  flex: none;
+  height: 52px;
+}
+
+/*
+ * The stage: the Sessions pane, always mounted and filling it, and everything else in the terminal
+ * area drawn as a cover over it (Live elsewhere, Ended, the empty states, the overlays). Nothing here
+ * changes the pane's size, so no session it holds is resized by what the tab shows.
+ */
+.session-stage {
+  position: relative;
   flex: 1;
   min-height: 0;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+
+.stage-cover,
+.terminal-area {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  background: var(--bg);
+}
+
+.sessions-list {
   overflow: auto;
 }
 
@@ -326,11 +351,18 @@ button.link:hover {
 
 /* The terminal area: the rest of the column, whatever state it is in. */
 .terminal-area {
-  position: relative;
-  flex: 1;
-  min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+.terminal-area[hidden] {
+  display: none;
+}
+
+/* Here, the pane shows through: only a notice is drawn, along the top. */
+.terminal-area[data-area="here"] {
+  inset: 0 0 auto 0;
+  background: none;
 }
 
 /* A refusal to resume floats too, for the same reason as the tab-wide notices. */
@@ -341,11 +373,6 @@ button.link:hover {
   right: 0;
   z-index: 5;
   background: var(--bg);
-}
-
-.terminal-area > .terminal-view {
-  flex: 1;
-  min-height: 0;
 }
 
 .area-elsewhere,
@@ -375,7 +402,7 @@ button.link:hover {
 /* Overlays: over the terminal (below the header), never resizing it. */
 .session-overlay {
   position: absolute;
-  inset: 52px 0 0 0;
+  inset: 0;
   z-index: 10;
   display: flex;
   flex-direction: column;
