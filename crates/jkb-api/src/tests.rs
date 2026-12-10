@@ -593,6 +593,8 @@ fn samples() -> Vec<Request> {
         Request::TimelineSession {
             session: "s".into(),
             after: None,
+            before: None,
+            newest: false,
         },
         Request::TimelineTask {
             uid: "task:x".into(),
@@ -4031,6 +4033,49 @@ fn the_timeline_ops_are_reads_anyone_may_ask_and_answer_through_the_wire() {
         )
         .is_err(),
         "an unknown field is refused"
+    );
+}
+
+/// Newest first: `newest` for the first page, `before` for the next; never with `after`.
+#[test]
+fn a_sessions_timeline_pages_newest_first_by_before_and_never_both_ways() {
+    let b = backend();
+    let s = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    let Response::TimelineSession { timeline } = call(
+        &b,
+        json!({"op": "timeline.session", "session": s, "newest": true}),
+    )
+    .unwrap() else {
+        panic!("not timeline_session");
+    };
+    assert!(timeline.events.is_empty() && timeline.next.is_none());
+    assert!(call(
+        &b,
+        json!({"op": "timeline.session", "session": s, "before": "5.exec.1"})
+    )
+    .is_ok());
+    for bad in [
+        json!({"op": "timeline.session", "session": s, "after": "5.status.1", "newest": true}),
+        json!({"op": "timeline.session", "session": s, "after": "5.status.1", "before": "5.exec.1"}),
+        json!({"op": "timeline.session", "session": s, "before": "garbage"}),
+    ] {
+        assert_eq!(
+            call(&b, bad.clone()).unwrap_err().code,
+            ErrorCode::Invalid,
+            "{bad}"
+        );
+    }
+    let wire = serde_json::to_value(Request::TimelineSession {
+        session: s.into(),
+        after: None,
+        before: None,
+        newest: false,
+    })
+    .unwrap();
+    assert_eq!(
+        wire,
+        json!({"op": "timeline.session", "session": s}),
+        "an older daemon reads an oldest-first ask unchanged"
     );
 }
 

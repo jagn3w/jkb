@@ -69,6 +69,13 @@ pub enum Source {
     Workflow,
     /// A review round recorded, or the review gate waived or run on the host (`reviews`).
     Review,
+    /// A run request the session filed (`exec_requests`): what it asked to run, and how it ended.
+    /// Only a newest-first page carries it ([`session_newest`]): a client that pages oldest first
+    /// predates it and could not decode it.
+    Exec,
+    /// The design prompt the session was started with (`prompt:<session>`): why it started. Only a
+    /// newest-first page carries it, as for [`Source::Exec`].
+    Prompt,
 }
 
 impl Source {
@@ -81,6 +88,8 @@ impl Source {
             Self::Status => "status",
             Self::Workflow => "workflow",
             Self::Review => "review",
+            Self::Exec => "exec",
+            Self::Prompt => "prompt",
         }
     }
 
@@ -96,6 +105,8 @@ impl Source {
             Self::Status,
             Self::Workflow,
             Self::Review,
+            Self::Exec,
+            Self::Prompt,
         ]
         .into_iter()
         .find(|v| v.as_str() == s)
@@ -129,9 +140,29 @@ pub struct Event {
     /// strategy a workflow row pinned; how a session started or ended.
     pub detail: Option<String>,
     /// A status row recording an event a guard refused: it happened, and the task did not move
-    /// (`transition::observed`). Absent from an older daemon, which reads as not refused.
+    /// (`transition::observed`); or a run request the runner refused (its tree changed, its audit
+    /// refused, its directory went). Absent from an older daemon, which reads as not refused.
     #[serde(default)]
     pub refused: bool,
+    /// A run request's program and arguments ([`Source::Exec`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+    /// How a run request ended: `exited`, `signalled`, `timed_out` or `interrupted` once it finished,
+    /// or why it was refused (`tree_changed`, `audit_refused`, `dir_gone`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// A finished run's exit status (the signal number for `signalled`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<i64>,
+    /// The design a prompt worked ([`Source::Prompt`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design: Option<String>,
+    /// The plan or task a prompt's *Play* was started on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// The start of the passage a *Discuss* prompt was started on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
 }
 
 impl Event {
@@ -153,6 +184,12 @@ impl Event {
             reason: None,
             detail: None,
             refused: false,
+            argv: None,
+            outcome: None,
+            exit: None,
+            design: None,
+            subject: None,
+            quote: None,
         }
     }
 }
@@ -297,7 +334,7 @@ fn speaks_for(bindings: &Bindings, source: Source, actor: &str) -> Vec<String> {
     let who = match source {
         Source::Status | Source::Claim => claimant(actor),
         Source::Workflow | Source::Review => principal(actor),
-        Source::Session => Who::Session(actor.to_owned()),
+        Source::Session | Source::Exec | Source::Prompt => Who::Session(actor.to_owned()),
     };
     bindings.speaks_for(&who)
 }
@@ -323,8 +360,13 @@ enum Rows<'a> {
         after: Option<Key>,
         limit: i64,
     },
-    /// A session's newest rows first, at most `limit`: where its newest event is found.
-    Newest { session: &'a str, limit: i64 },
+    /// A session's rows newest first, before `before` when it is set, at most `limit`: where its
+    /// newest event is found, and what a newest-first page reads.
+    Newest {
+        session: &'a str,
+        before: Option<Key>,
+        limit: i64,
+    },
 }
 
 impl Rows<'_> {
@@ -339,7 +381,9 @@ impl Rows<'_> {
                  ORDER BY {at}, {id} LIMIT ?6"
             ),
             Self::Newest { .. } => format!(
-                "WHERE ({mine}) AND {at} IS NOT NULL ORDER BY {at} DESC, {id} DESC LIMIT ?2"
+                "WHERE ({mine}) AND {at} IS NOT NULL
+                   AND (NOT ?3 OR {at} < ?4 OR ({at} = ?4 AND (?7 < ?5 OR (?7 = ?5 AND {id} < ?6))))
+                 ORDER BY {at} DESC, {id} DESC LIMIT ?2"
             ),
         }
     }
@@ -365,8 +409,21 @@ impl Rows<'_> {
                     Value::Integer(source.rank()),
                 ]
             }
-            Self::Newest { session, limit } => {
-                vec![Value::Text(session.to_owned()), Value::Integer(limit)]
+            Self::Newest {
+                session,
+                before,
+                limit,
+            } => {
+                let (at, rank, id) = before.map_or((0, 0, 0), |(a, s, i)| (a, s.rank(), i));
+                vec![
+                    Value::Text(session.to_owned()),
+                    Value::Integer(limit),
+                    Value::Integer(i64::from(before.is_some())),
+                    Value::Integer(at),
+                    Value::Integer(rank),
+                    Value::Integer(id),
+                    Value::Integer(source.rank()),
+                ]
             }
         }
     }
@@ -656,6 +713,7 @@ fn newest_of(
     const NEWEST_PROBE: i64 = 64;
     let rows = Rows::Newest {
         session,
+        before: None,
         limit: NEWEST_PROBE,
     };
     let ours = |source: Source, e: &Event| {
@@ -730,6 +788,150 @@ fn session_page(
     sort(&mut merged);
     if let Some(b) = bound {
         merged.retain(|e| e.key() <= b);
+    }
+    let more = bound.is_some() || merged.len() > PAGE_CAP;
+    merged.truncate(PAGE_CAP);
+    let next = if more {
+        merged
+            .last()
+            .map(cursor_of)
+            .or_else(|| bound.map(|(a, s, i)| format!("{a}.{}.{i}", s.as_str())))
+    } else {
+        None
+    };
+    Ok((merged, next))
+}
+
+/// A session's run requests as events, newest first ([`Rows::Newest`] only): each at the time it was
+/// asked — a key that never moves, so a page's cursor holds while a run is waiting or running — with
+/// its state as the event and how it ended as its outcome and exit.
+fn exec_rows(conn: &Connection, rows: Rows<'_>) -> Result<Vec<Event>> {
+    debug_assert!(matches!(rows, Rows::Newest { .. }));
+    let sql = format!(
+        "SELECT e.id, e.created_at, i.uid, e.state, e.session, e.agent_type, e.role, e.reason,
+                e.target, e.dir, e.argv, e.outcome, e.refuse_reason, e.exit_status, e.note
+           FROM exec_requests e LEFT JOIN items i ON i.id = e.task_id
+         {window}",
+        window = rows.window("e.created_at", "e.id", "e.task_id", "e.session = ?1")
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let read = stmt
+        .query_map(rusqlite::params_from_iter(rows.bind(Source::Exec)), |r| {
+            let mut e = Event::bare(r.get(1)?, Source::Exec, r.get(0)?, r.get::<_, String>(3)?);
+            e.task = r.get(2)?;
+            // The subagent that asked, by its type; the session itself when the main agent did.
+            e.actor = Some(
+                r.get::<_, Option<String>>(5)?
+                    .unwrap_or(r.get::<_, String>(4)?),
+            );
+            e.role = Some(r.get(6)?);
+            e.reason = Some(r.get(7)?);
+            let target: String = r.get(8)?;
+            let dir: String = r.get(9)?;
+            let note: Option<String> = r.get(14)?;
+            e.detail = Some(match note {
+                Some(n) => format!("{target} · {dir} · {n}"),
+                None => format!("{target} · {dir}"),
+            });
+            let refuse: Option<String> = r.get(12)?;
+            e.refused = refuse.is_some();
+            e.outcome = r.get::<_, Option<String>>(11)?.or(refuse);
+            e.exit = r.get(13)?;
+            Ok((e, r.get::<_, String>(10)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    read.into_iter()
+        .map(|(mut e, argv)| {
+            let parsed: Vec<String> = serde_json::from_str(&argv).map_err(|err| {
+                invalid(format!(
+                    "run request {} has an unreadable argv: {err}",
+                    e.id
+                ))
+            })?;
+            e.argv = Some(parsed);
+            Ok(e)
+        })
+        .collect()
+}
+
+/// The design prompt `session` was started with, as an event at the time it was recorded: what
+/// launched it (`discuss`, `play`, `task` or `new`), its title, its design, and what it was started
+/// on. `None` for a session no launch recorded.
+fn prompt_event(conn: &Connection, session: &str) -> Result<Option<Event>> {
+    let Some(p) = design::prompts::of_session(conn, session)? else {
+        return Ok(None);
+    };
+    let Some(id) = item::id_for_uid(conn, &p.uid)? else {
+        return Ok(None);
+    };
+    let Some(at) = at_ms(conn, &p.created_at)? else {
+        return Ok(None);
+    };
+    let mut e = Event::bare(at, Source::Prompt, id.get(), p.launch.as_str());
+    e.actor = Some(p.session);
+    e.detail = Some(p.title);
+    e.design = Some(p.design);
+    e.subject = p.subject;
+    e.quote = p.quote;
+    Ok(Some(e))
+}
+
+/// One page of `session`'s events before `before`, newest first: [`session_page`] mirrored, with
+/// the session's run requests and its design prompt added. Each logged source is read to at most a
+/// page before the cursor; a source that filled its read bounds the page at its oldest row, before
+/// which it may hold more, so nothing is skipped.
+fn session_newest_page(
+    conn: &Connection,
+    bindings: &Bindings,
+    held: &[Held],
+    session: &str,
+    before: Option<Key>,
+) -> Result<(Vec<Event>, Option<String>)> {
+    let cap = PAGE_CAP + 1;
+    let rows = Rows::Newest {
+        session,
+        before,
+        limit: i64::try_from(cap).unwrap_or(i64::MAX),
+    };
+    let ours = |source: Source, e: &Event| {
+        e.actor
+            .as_deref()
+            .is_some_and(|a| speaks_for(bindings, source, a).iter().any(|s| s == session))
+    };
+    let mut merged = Vec::new();
+    let mut bound: Option<Key> = None;
+    for (source, read) in [
+        (Source::Status, status_rows(conn, rows)?),
+        (Source::Workflow, workflow_rows(conn, rows)?),
+        (Source::Review, review_rows(conn, rows)?),
+        (Source::Exec, exec_rows(conn, rows)?),
+    ] {
+        if read.len() >= cap {
+            if let Some(last) = read.last() {
+                bound = Some(bound.map_or(last.key(), |b| b.max(last.key())));
+            }
+        }
+        // A run request names its session outright; the logs name an actor attribution decides.
+        merged.extend(
+            read.into_iter()
+                .filter(|e| source == Source::Exec || ours(source, e)),
+        );
+    }
+    let past = |e: &Event| before.is_none_or(|c| e.key() < c);
+    merged.extend(
+        held.iter()
+            .filter_map(claim_event)
+            .filter(|e| ours(Source::Claim, e) && past(e)),
+    );
+    merged.extend(
+        registry_events(&claude_session::holders(conn, session)?)
+            .into_iter()
+            .filter(|e| past(e)),
+    );
+    merged.extend(prompt_event(conn, session)?.filter(|e| past(e)));
+    merged.sort_by_key(|e| std::cmp::Reverse(e.key()));
+    if let Some(b) = bound {
+        merged.retain(|e| e.key() >= b);
     }
     let more = bound.is_some() || merged.len() > PAGE_CAP;
     merged.truncate(PAGE_CAP);
@@ -823,9 +1025,10 @@ pub struct SessionTimeline {
     /// The tasks it holds, acted on in this page, or is bound to: held first, then by first event,
     /// then bound. A client showing several pages unions them.
     pub tasks: Vec<SessionTask>,
-    /// One page of its events, oldest first.
+    /// One page of its events: oldest first, or newest first from [`session_newest`].
     pub events: Vec<Event>,
-    /// The cursor for the next page, when there is one.
+    /// The cursor for the next page in the same direction (`after`, or `before` for a newest-first
+    /// page), when there is one.
     pub next: Option<String>,
 }
 
@@ -981,14 +1184,51 @@ pub fn session(
             "`{session}` is not a Claude Code session id"
         )));
     }
-    let bindings = Bindings::read(conn)?;
     let after = after.map(parse_cursor).transpose()?;
+    session_timeline(conn, session, now_ms, |bindings, held| {
+        session_page(conn, bindings, held, session, after)
+    })
+}
+
+/// `timeline.session` newest first: one page of `session`'s events before `before` (the newest when
+/// it is `None`), newest first, with its run requests ([`Source::Exec`]) and the design prompt it
+/// was started with ([`Source::Prompt`]) among them — so the newest events never wait behind older
+/// pages. The page's `next` is passed back as `before`.
+///
+/// # Errors
+/// [`Error::Types`] (validation) for a malformed session id or cursor, or a run request whose argv
+/// does not read; a database error.
+pub fn session_newest(
+    conn: &Connection,
+    session: &str,
+    before: Option<&str>,
+    now_ms: i64,
+) -> Result<SessionTimeline> {
+    if !is_session_id(session) {
+        return Err(invalid(format!(
+            "`{session}` is not a Claude Code session id"
+        )));
+    }
+    let before = before.map(parse_cursor).transpose()?;
+    session_timeline(conn, session, now_ms, |bindings, held| {
+        session_newest_page(conn, bindings, held, session, before)
+    })
+}
+
+/// A session's summary and lanes around one page of its events, which `page` reads.
+fn session_timeline(
+    conn: &Connection,
+    session: &str,
+    now_ms: i64,
+    page: impl FnOnce(&Bindings, &[Held]) -> Result<(Vec<Event>, Option<String>)>,
+) -> Result<SessionTimeline> {
+    let bindings = Bindings::read(conn)?;
     let held = held_claims(conn, None)?;
     let last = newest_of(conn, &bindings, &held, session)?;
     let (claims, _) = split_claims(&bindings, &held);
     let my_claims = claims.get(session).cloned().unwrap_or_default();
     let summary = summarize(conn, session, my_claims.len(), last, now_ms)?;
-    let (mine, next) = session_page(conn, &bindings, &held, session, after)?;
+    let (mine, next) = page(&bindings, &held)?;
 
     // The swimlanes: held claims first, then tasks this page acted on by first event, then bound
     // tasks.
@@ -1128,7 +1368,9 @@ fn tables(source: Source) -> Vec<jkb_fsm::Table> {
             .iter()
             .map(|g| g.machine().table())
             .collect(),
-        Source::Session | Source::Claim | Source::Review => Vec::new(),
+        Source::Session | Source::Claim | Source::Review | Source::Exec | Source::Prompt => {
+            Vec::new()
+        }
     }
 }
 

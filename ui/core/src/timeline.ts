@@ -16,7 +16,7 @@ import { failed } from "./daemon.js";
 import { decodeWorkflowGraph, type WorkflowGraph } from "./workflows.js";
 
 /** `jkb_core::timeline::Source`s this app knows how to draw; any other is drawn neutrally. */
-export const TIMELINE_SOURCES = ["session", "claim", "status", "workflow", "review"] as const;
+export const TIMELINE_SOURCES = ["session", "claim", "status", "workflow", "review", "exec", "prompt"] as const;
 
 /** Which record an event came from: one of [`TIMELINE_SOURCES`], or a newer one kept by name. */
 export type TimelineSource = string;
@@ -39,8 +39,23 @@ export interface TimelineEvent {
   readonly role: string | null;
   readonly reason: string | null;
   readonly detail: string | null;
-  /** A status row recording an event a guard refused: it happened, and the task did not move. */
+  /**
+   * A status row recording an event a guard refused: it happened, and the task did not move; or a
+   * run request the runner refused.
+   */
   readonly refused: boolean;
+  /** A run request's argv (`exec`); null elsewhere, and from an older daemon. */
+  readonly argv: readonly string[] | null;
+  /** How a run ended (`exited`, `signalled`, `timed_out`, `interrupted`), or why it was refused. */
+  readonly outcome: string | null;
+  /** A finished run's exit status (the signal number for `signalled`). */
+  readonly exit: number | null;
+  /** The design a prompt worked (`prompt`). */
+  readonly design: string | null;
+  /** The plan or task a prompt's *Play* was started on. */
+  readonly subject: string | null;
+  /** The start of the passage a *Discuss* was started on. */
+  readonly quote: string | null;
 }
 
 /** `jkb_core::timeline::SessionSummary`. */
@@ -162,6 +177,12 @@ export const timelineOps = {
   sessions: () => ({ op: "timeline.sessions" }),
   session: (session: string, after?: string) =>
     after === undefined ? { op: "timeline.session", session } : { op: "timeline.session", session, after },
+  /**
+   * A session's events newest first, with its run requests and design prompt among them: the newest
+   * page, or the page before `before` (the previous page's `next`).
+   */
+  sessionNewest: (session: string, before?: string) =>
+    before === undefined ? { op: "timeline.session", session, newest: true } : { op: "timeline.session", session, before },
   task: (uid: string, after?: string) => (after === undefined ? { op: "timeline.task", uid } : { op: "timeline.task", uid, after }),
   plan: (uid: string) => ({ op: "timeline.plan", uid }),
 } as const;
@@ -187,7 +208,9 @@ function event(v: unknown): TimelineEvent | undefined {
     !isString(v["source"]) ||
     !isNumber(v["id"]) ||
     !isString(v["event"]) ||
-    !["task", "from", "to", "actor", "role", "reason", "detail"].every((k) => optString(v[k]))
+    !["task", "from", "to", "actor", "role", "reason", "detail", "outcome", "design", "subject", "quote"].every((k) => optString(v[k])) ||
+    !optNumber(v["exit"]) ||
+    !(v["argv"] === undefined || v["argv"] === null || (Array.isArray(v["argv"]) && v["argv"].every(isString)))
   ) {
     return undefined;
   }
@@ -205,6 +228,13 @@ function event(v: unknown): TimelineEvent | undefined {
     detail: nul(v["detail"] as string | null | undefined),
     // Absent from an older daemon: not refused.
     refused: v["refused"] === true,
+    // Each absent where it does not apply, and from an older daemon.
+    argv: Array.isArray(v["argv"]) ? (v["argv"] as string[]) : null,
+    outcome: nul(v["outcome"] as string | null | undefined),
+    exit: nul(v["exit"] as number | null | undefined),
+    design: nul(v["design"] as string | null | undefined),
+    subject: nul(v["subject"] as string | null | undefined),
+    quote: nul(v["quote"] as string | null | undefined),
   };
 }
 

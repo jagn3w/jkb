@@ -128,7 +128,12 @@ fn sessions(ops: &Ops<'_>) -> Result<()> {
 }
 
 fn session_of(ops: &Ops<'_>, session: String, after: Option<String>) -> Result<()> {
-    let timeline = match ops.call(Request::TimelineSession { session, after })? {
+    let timeline = match ops.call(Request::TimelineSession {
+        session,
+        after,
+        before: None,
+        newest: false,
+    })? {
         Response::TimelineSession { timeline } => timeline,
         other => return unexpected("timeline.session", &other),
     };

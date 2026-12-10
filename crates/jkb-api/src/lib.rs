@@ -1337,9 +1337,16 @@ pub enum Request {
     TimelineSession {
         /// The Claude Code session id.
         session: String,
-        /// The previous page's `next`.
+        /// The previous page's `next`, paging oldest first.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<String>,
+        /// The previous newest-first page's `next`: the page before it, newest first. Implies
+        /// `newest`; refused with `after`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+        /// Page newest first, with the session's run requests and design prompt among its events.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        newest: bool,
     },
     /// One task's path through its strategy, its claim, review rounds and landing, one page, with
     /// the strategy's graph ([`timeline::task`]).
@@ -5231,10 +5238,17 @@ impl LocalBackend {
             Request::TimelineSessions {} => Response::TimelineSessions {
                 overview: Box::new(db.read_with(move |c| timeline::sessions(c, now))?),
             },
-            Request::TimelineSession { session, after } => Response::TimelineSession {
-                timeline: Box::new(
-                    db.read_with(move |c| timeline::session(c, &session, after.as_deref(), now))?,
-                ),
+            Request::TimelineSession {
+                session,
+                after,
+                before,
+                newest,
+            } => Response::TimelineSession {
+                timeline: Box::new(db.read_with(move |c| {
+                    let page =
+                        timeline::SessionPage::of(after.as_deref(), before.as_deref(), newest)?;
+                    timeline::session(c, &session, page, now)
+                })?),
             },
             Request::TimelineTask { uid, after } => Response::TimelineTask {
                 task: Box::new(db.read_with(move |c| timeline::task(c, &uid, after.as_deref()))?),
