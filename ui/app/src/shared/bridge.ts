@@ -55,6 +55,8 @@ export const BRIDGE_CHANNELS = {
   sessionsSwept: "jkb:sessions:swept",
   execRun: "jkb:exec:run",
   execPreview: "jkb:exec:preview",
+  execPrefetched: "jkb:exec:prefetched",
+  execRecheck: "jkb:exec:recheck",
   execLog: "jkb:exec:log",
   execSubscribe: "jkb:exec:subscribe",
   execUnsubscribe: "jkb:exec:unsubscribe",
@@ -227,7 +229,23 @@ export interface ExecPreview {
    * cannot act on another request's preview, or on one *Check again* has replaced.
    */
   readonly nonce?: string;
+  /**
+   * When main last checked this preview (ms since the epoch): computed in full, or re-checked — the
+   * tree still the one it showed, the program file unchanged.
+   */
+  readonly checkedAt?: number;
+  /** When its base, diff and program file were computed in full; `checkedAt` when it was not re-checked since. */
+  readonly computedAt?: number;
 }
+
+/**
+ * The cheap re-check of a prefetched preview (main's `ExecRunner.recheck`): it `holds` (the same
+ * preview, checked now), or what changed and the preview computed again. Either way `preview` carries
+ * the request's latest nonce, which Run must name.
+ */
+export type ExecRecheck =
+  | { readonly holds: true; readonly preview: ExecPreview }
+  | { readonly holds: false; readonly changed: readonly string[]; readonly preview: ExecPreview };
 
 /** A program file as the queue shows it: read without following a link, capped. */
 export type ProgramFile = (
@@ -281,6 +299,13 @@ export interface ExecLog {
 export interface ExecBridge {
   /** What Run would do now. Changes nothing. */
   preview(id: string): Promise<TerminalResult<ExecPreview>>;
+  /**
+   * The preview main computed ahead of *Review & run* (it prefetches each pending request's), or
+   * `null`. Shown at once, but Run waits for `recheck` to confirm it.
+   */
+  prefetched(id: string): Promise<TerminalResult<ExecPreview | null>>;
+  /** Re-check the preview on screen (`nonce`): the tree and the program file; recomputed if either moved. */
+  recheck(id: string, nonce: string): Promise<TerminalResult<ExecRecheck>>;
   /**
    * Run request `id`, headless in main: what started, or why nothing did (refused, expired, already
    * run, a spawn that failed).

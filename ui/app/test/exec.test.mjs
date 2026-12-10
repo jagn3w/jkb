@@ -31,6 +31,8 @@ const terminals = await load(path.join(src, "main", "terminals.ts"));
 const update = await load(path.join(src, "main", "update.ts"));
 const queue = await load(path.join(src, "renderer", "src", "executions", "queue.ts"));
 const feed = await load(path.join(src, "main", "execFeed.ts"));
+const prefetch = await load(path.join(src, "main", "execPrefetch.ts"));
+const review = await load(path.join(src, "renderer", "src", "executions", "review.ts"));
 const pty = require("node-pty");
 
 const PIN = { head: "a".repeat(40), changes: "b".repeat(64) };
@@ -1203,4 +1205,269 @@ test("Open full log reads main's own log path from a valid id, never through a l
   } catch (e) {
     if (e?.code !== "ENOENT") throw e;
   }
+});
+
+// ---- the prefetched preview: ready before Review & run opens ----------------------------------
+
+/** A gate a stand-in holds closed until a test opens it. */
+function gate() {
+  let open;
+  const shut = new Promise((r) => (open = r));
+  return { shut, open: () => open() };
+}
+
+const finished = (d, id) => until(() => d.rows.get(id).state === "finished", `${id} to finish`);
+
+test("the latest preview is the one asked last: an earlier one that finishes later runs nothing", async () => {
+  const h = home();
+  const held = gate();
+  let diffs = 0;
+  const { d, runner } = rig({
+    h,
+    deps: {
+      base: verified,
+      diff: async (dir) => {
+        if (diffs++ === 0) await held.shut;
+        return shownDiff(PIN, dir);
+      },
+    },
+  });
+  const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  const first = runner.preview(row.id);
+  await until(() => diffs === 1, "the first preview to reach its diff");
+  // Check again while the first still loads: the window keeps this one, the last it asked for.
+  const second = await runner.preview(row.id);
+  held.open();
+  const one = (await first).value;
+  const shown = (p) => ({ hostDir: p.hostDir, program: p.program, preview: p.nonce });
+  const stale = await runner.run(row.id, shown(one));
+  assert.equal(stale.ok, false);
+  assert.match(stale.error, /not its latest/);
+  const ran = await runner.run(row.id, shown(second.value));
+  assert.equal(ran.ok, true, ran.error);
+  await finished(d, row.id);
+});
+
+test("main prefetches pending previews one at a time, newest first, the newest 20 only; one that leaves pending is dropped", async () => {
+  const d = daemon();
+  for (let i = 0; i < 25; i++) d.add();
+  d.rows.get("exec-24").state = "declined";
+  const started = [];
+  const forgot = [];
+  const kept = new Set();
+  let release;
+  let running = 0;
+  let most = 0;
+  const runner = {
+    async prefetch(id) {
+      started.push(id);
+      running++;
+      most = Math.max(most, running);
+      await new Promise((r) => (release = r));
+      running--;
+      kept.add(id);
+    },
+    forget: (id) => {
+      forgot.push(id);
+      kept.delete(id);
+    },
+    keptIds: () => [...kept],
+  };
+  const p = new prefetch.PreviewPrefetcher({ op: (r) => d.op(r), runner, log: () => {} });
+  const drain = async () => {
+    for (let i = 0; i < 200; i++) {
+      if (release !== undefined) {
+        const r = release;
+        release = undefined;
+        r();
+      }
+      await new Promise((r) => setTimeout(r, 2));
+      if (running === 0 && p.queued().length === 0) return;
+    }
+    throw new Error("the prefetch queue did not drain");
+  };
+  await p.sync();
+  await until(() => started.length === 1, "the first prefetch");
+  assert.deepEqual(started, ["exec-25"], "the newest first; a declined one never");
+  // While the first runs: one leaves pending before its turn, and a newer one arrives.
+  d.rows.get("exec-23").state = "running";
+  p.learn("exec-23", "running");
+  assert.ok(forgot.includes("exec-23"), "dropped");
+  d.add();
+  p.learn("exec-26", "pending");
+  await drain();
+  const newest20 = ["exec-25", "exec-26", ...Array.from({ length: 18 }, (_, i) => `exec-${22 - i}`)];
+  assert.deepEqual(started, newest20, "one at a time, newest first, the newest 20 pending");
+  assert.equal(most, 1, "never two at once");
+  assert.equal(exec.PREFETCHED_KEPT, 20);
+  // The newest leaves pending: its kept preview goes, and the next older request comes into the 20.
+  d.rows.get("exec-26").state = "running";
+  p.learn("exec-26", "running");
+  assert.ok(!kept.has("exec-26"), "its kept preview is dropped");
+  await drain();
+  assert.deepEqual(started.slice(20), ["exec-4"]);
+  // A sync drops whatever is no longer pending, kept or queued.
+  d.rows.get("exec-25").state = "expired";
+  await p.sync();
+  assert.ok(forgot.includes("exec-25"));
+  assert.ok(!kept.has("exec-25"));
+});
+
+test("the runner keeps the newest 20 requests' previews; one that leaves pending is not kept", async () => {
+  const h = home();
+  const { d, runner } = rig({ h, deps: { base: verified, diff: async (dir) => shownDiff(PIN, dir) } });
+  const rows = Array.from({ length: 21 }, () => d.add({ dir: h.repo, argv: ["/bin/true"] }));
+  for (const r of [...rows].reverse()) await runner.prefetch(r.id);
+  assert.equal((await runner.prefetched(rows[0].id)).value, null, "the oldest is not kept");
+  const newest = (await runner.prefetched(rows[20].id)).value;
+  assert.equal(newest.request.id, rows[20].id);
+  assert.equal(runner.keptIds().length, 20);
+  runner.forget(rows[20].id);
+  assert.equal((await runner.prefetched(rows[20].id)).value, null, "dropped when it left pending");
+  await runner.prefetch(rows[20].id);
+  assert.equal((await runner.prefetched(rows[20].id)).value, null, "and not prefetched again");
+  for (const id of ["x", "exec-0"]) assert.match((await runner.prefetched(id)).error, /not a run request id/);
+});
+
+test("Review & run opens on the prefetched preview at once; Run waits for the re-check, which pins once and diffs nothing", async () => {
+  const h = home();
+  fs.writeFileSync(path.join(h.repo, "go.sh"), "#!/bin/sh\necho prefetched\n", { mode: 0o755 });
+  let diffs = 0;
+  const { d, runner } = rig({
+    h,
+    deps: {
+      base: verified,
+      diff: async (dir) => {
+        diffs++;
+        return shownDiff(PIN, dir);
+      },
+      readProgram: exec.readProgramFile,
+    },
+  });
+  const row = d.add({ dir: h.repo, argv: ["./go.sh"] });
+  await runner.prefetch(row.id);
+  const pins = h.pinCalls().length;
+  const opened = (await runner.prefetched(row.id)).value;
+  assert.equal(h.pinCalls().length, pins, "opening computes nothing");
+  assert.equal(diffs, 1);
+  assert.equal(typeof opened.nonce, "string");
+  assert.equal(typeof opened.checkedAt, "number");
+  assert.equal(opened.programFile.kind, "file");
+  // On screen at once, Run disabled until the re-check confirms it.
+  assert.equal(queue.runBlocked(opened), undefined, "the preview itself would run");
+  assert.equal(review.reviewBlocked(opened, false), review.RECHECKING);
+  assert.match(review.checkedNote(opened, false).text, /^checked \d\d:\d\d, re-checking$/);
+  const re = (await runner.recheck(row.id, opened.nonce)).value;
+  assert.equal(re.holds, true);
+  assert.equal(h.pinCalls().length, pins + 1, "the re-check is one pin");
+  assert.equal(diffs, 1, "and no diff");
+  assert.notEqual(re.preview.nonce, opened.nonce);
+  assert.equal(re.preview.computedAt, opened.computedAt, "the diff shown is the prefetched one");
+  assert.equal(review.reviewBlocked(re.preview, true), undefined, "confirmed: Run is enabled");
+  assert.match(review.checkedNote(re.preview, true).explain, /checked to be still the one this preview shows/);
+  // Run names the preview on screen: the re-checked one, not the prefetched one it replaced.
+  const shown = (p) => ({ hostDir: p.hostDir, program: p.program, preview: p.nonce });
+  const stale = await runner.run(row.id, shown(opened));
+  assert.match(stale.error, /not its latest/);
+  assert.equal(row.state, "pending");
+  const ran = await runner.run(row.id, shown(re.preview));
+  assert.equal(ran.ok, true, ran.error);
+  await finished(d, row.id);
+  assert.equal((await runner.prefetched(row.id)).value, null, "a request that began keeps no preview");
+});
+
+test("a program file or tree that changed since the prefetch is recomputed, says so, and Run takes the new nonce", async () => {
+  // The program file.
+  const h = home();
+  const go = path.join(h.repo, "go.sh");
+  fs.writeFileSync(go, "#!/bin/sh\necho before\n", { mode: 0o755 });
+  let diffs = 0;
+  const { d, runner } = rig({
+    h,
+    deps: {
+      base: verified,
+      diff: async (dir) => {
+        diffs++;
+        return shownDiff(PIN, dir);
+      },
+      readProgram: exec.readProgramFile,
+    },
+  });
+  const row = d.add({ dir: h.repo, argv: ["./go.sh"] });
+  await runner.prefetch(row.id);
+  const opened = (await runner.prefetched(row.id)).value;
+  fs.writeFileSync(go, "#!/bin/sh\necho after\n", { mode: 0o755 });
+  const re = (await runner.recheck(row.id, opened.nonce)).value;
+  assert.equal(re.holds, false);
+  assert.deepEqual(re.changed, ["the program file changed since it was checked"]);
+  assert.equal(diffs, 2, "computed again in full");
+  assert.match(re.preview.programFile.text, /after/);
+  assert.equal(re.preview.computedAt, re.preview.checkedAt);
+  const shown = (p) => ({ hostDir: p.hostDir, program: p.program, preview: p.nonce });
+  assert.match((await runner.run(row.id, shown(opened))).error, /not its latest/);
+  const ran = await runner.run(row.id, shown(re.preview));
+  assert.equal(ran.ok, true, ran.error);
+  await finished(d, row.id);
+
+  // The tree.
+  const h2 = home();
+  let pinNow = PIN;
+  const t = rig({
+    h: h2,
+    deps: { base: verified, diff: async (dir) => shownDiff(pinNow, dir), pin: async () => ({ kind: "pinned", pin: pinNow, dir: h2.repo }) },
+  });
+  const row2 = t.d.add({ dir: h2.repo, argv: ["/bin/true"] });
+  await t.runner.prefetch(row2.id);
+  const opened2 = (await t.runner.prefetched(row2.id)).value;
+  assert.equal(opened2.verdict.state, "match");
+  pinNow = OTHER_PIN;
+  const re2 = (await t.runner.recheck(row2.id, opened2.nonce)).value;
+  assert.equal(re2.holds, false);
+  assert.deepEqual(re2.changed, ["the tree changed since it was checked"]);
+  assert.equal(re2.preview.verdict.state, "changed");
+  assert.ok(review.reviewBlocked(re2.preview, true), "the recomputed preview blocks Run");
+  assert.match((await t.runner.run(row2.id, shown(opened2))).error, /not its latest/);
+  assert.equal(row2.state, "pending", "a stale nonce is refused before anything is asked of the record");
+  const refused = await t.runner.run(row2.id, shown(re2.preview));
+  assert.equal(refused.ok, false);
+  assert.equal(row2.state, "refused", "the new nonce reaches the record, which refuses the moved tree");
+});
+
+test("a prefetch never replaces a preview a window asked for meanwhile, and a re-check of a replaced preview recomputes", async () => {
+  const h = home();
+  const held = gate();
+  let diffs = 0;
+  const { d, runner } = rig({
+    h,
+    deps: {
+      base: verified,
+      diff: async (dir) => {
+        if (diffs++ === 0) await held.shut;
+        return shownDiff(PIN, dir);
+      },
+    },
+  });
+  const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  const prefetching = runner.prefetch(row.id);
+  await until(() => diffs === 1, "the prefetch to reach its diff");
+  // The window opened meanwhile, with nothing kept, and computed its own.
+  const asked = (await runner.preview(row.id)).value;
+  // A window waiting on a running prefetch waits; it does not start another.
+  const waiting = runner.prefetched(row.id);
+  held.open();
+  await prefetching;
+  const kept = (await waiting).value;
+  assert.equal(kept.nonce, asked.nonce, "the window's preview is kept, not the prefetch's");
+  assert.equal(diffs, 2);
+  const ran = await runner.run(row.id, { hostDir: asked.hostDir, program: asked.program, preview: asked.nonce });
+  assert.equal(ran.ok, true, ran.error);
+  await finished(d, row.id);
+
+  // A re-check naming a preview that is not the kept one computes it again.
+  const row2 = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  await runner.prefetch(row2.id);
+  const re = (await runner.recheck(row2.id, "not-the-kept-nonce")).value;
+  assert.equal(re.holds, false);
+  assert.deepEqual(re.changed, ["a newer preview replaced the one shown"]);
+  assert.equal((await runner.recheck(row2.id, 7)).ok, false);
 });

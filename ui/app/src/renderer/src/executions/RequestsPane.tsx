@@ -27,9 +27,10 @@ import { useJump } from "../sessions/jump";
 import type { Rail } from "../sessions/work";
 import { commandLine, dirTailShown, historyStatus, runDuration } from "./command";
 import { DiffPre, EscapedPre, Segments } from "./Escaped";
-import { ClickGate, declineOp, runBlocked } from "./queue";
+import { Explained } from "./historyExplain";
+import { ClickGate, declineOp } from "./queue";
 import { useRequests } from "./RequestsProvider";
-import { argvFreshness } from "./review";
+import { argvFreshness, checkedNote, reviewBlocked } from "./review";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
@@ -257,7 +258,9 @@ function RunRow({ request, onOpen, unseen = false }: { readonly request: ExecVie
 /**
  * *Review & run*: everything Run would run — the full escaped argv, the reason, the expiry, and the
  * whole preview (the verdict, the base, the program file and whether the pin covers it, the glyph
- * warnings, the timeout and the diff). Run is here only, enabled once the preview has loaded, and
+ * warnings, the timeout and the diff). It opens on the preview main prefetched, marked with when it
+ * was checked, and re-checks it (the tree, the program file); with none kept, it computes one. Run is
+ * here only, enabled once the preview on screen is confirmed — computed now, or re-checked — and
  * pressed by pointer only: it takes no keyboard focus, and a keyboard press of it does nothing.
  * Nothing advances to the next request on its own. Decline needs a note.
  *
@@ -288,23 +291,56 @@ export function ReviewRun({
   const [said, setSaid] = useState<string | undefined>(undefined);
   const [started, setStarted] = useState<ExecStarted | undefined>(undefined);
   const [declined, setDeclined] = useState(false);
+  // Whether the preview on screen is confirmed current: computed in full now, or a prefetched one the
+  // re-check found still holds. Run waits until it is.
+  const [confirmed, setConfirmed] = useState(false);
+  // What the re-check found changed in the prefetched preview, which was then computed again.
+  const [changed, setChanged] = useState<readonly string[] | undefined>(undefined);
   const asks = useRef(0);
 
   const check = useCallback(async () => {
     const mine = ++asks.current;
     setPreview(undefined);
     setPreviewError(undefined);
+    setConfirmed(false);
+    setChanged(undefined);
     const p = await window.jkb.exec.preview(request.id);
     if (mine !== asks.current) return;
-    if (p.ok) setPreview(p.value);
-    else setPreviewError(p.error);
+    if (p.ok) {
+      setPreview(p.value);
+      setConfirmed(true);
+    } else setPreviewError(p.error);
   }, [request.id]);
 
-  useEffect(() => {
-    if (request.state === "pending") void check();
-  }, [check, request.state]);
+  // Opening: the preview main prefetched, shown at once, then re-checked — or, with none, computed.
+  const open = useCallback(async () => {
+    const mine = ++asks.current;
+    const kept = await window.jkb.exec.prefetched(request.id);
+    if (mine !== asks.current) return;
+    if (!kept.ok || kept.value === null || kept.value.nonce === undefined) {
+      void check();
+      return;
+    }
+    setPreview(kept.value);
+    setConfirmed(false);
+    const r = await window.jkb.exec.recheck(request.id, kept.value.nonce);
+    if (mine !== asks.current) return;
+    if (!r.ok) {
+      setPreview(undefined);
+      setPreviewError(r.error);
+      return;
+    }
+    setPreview(r.value.preview);
+    setChanged(r.value.holds ? undefined : r.value.changed);
+    setConfirmed(true);
+  }, [request.id, check]);
 
-  const blocked = request.state === "pending" ? runBlocked(preview) : `${request.id} is ${request.state}`;
+  useEffect(() => {
+    if (request.state === "pending") void open();
+  }, [open, request.state]);
+
+  const blocked = request.state === "pending" ? reviewBlocked(preview, confirmed) : `${request.id} is ${request.state}`;
+  const checked = checkedNote(preview, confirmed);
 
   const run = (): void => {
     // Only this request's own preview: never one still on screen from another.
@@ -409,6 +445,21 @@ export function ReviewRun({
             )}
           </dd>
         </dl>
+        {request.state === "pending" && checked !== undefined && (
+          <p className="muted request-checked">
+            <Explained text={checked.explain}>{checked.text}</Explained>
+          </p>
+        )}
+        {request.state === "pending" && changed !== undefined && (
+          <div className="request-verdict" role="alert">
+            Changed since it was checked, so it was computed again:
+            <ul>
+              {changed.map((c, i) => (
+                <li key={i}>{escapeArg(c)}</li>
+              ))}
+            </ul>
+          </div>
+        )}
         {request.state === "pending" && <Preview preview={preview} error={previewError} />}
         {started !== undefined && (
           <p className="request-started" role="status">

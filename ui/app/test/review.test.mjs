@@ -56,6 +56,33 @@ test("an open request's facts are read again on every announced change; an ended
   for (const s of ["finished", "declined", "refused", "expired"]) assert.equal(review.argvFreshness(s, 9), 0, s);
 });
 
+test("a prefetched preview is shown at once with Run disabled until its re-check confirms it", () => {
+  const preview = { request: { id: "exec-1", state: "pending" }, hostDir: "/r", nonce: "n", checkedAt: Date.UTC(2026, 11, 10, 14, 2), computedAt: Date.UTC(2026, 11, 10, 14, 2) };
+  assert.equal(review.reviewBlocked(preview, false), review.RECHECKING);
+  assert.equal(review.reviewBlocked(preview, true), undefined);
+  assert.equal(review.reviewBlocked(undefined, false), "Reading what would run…", "nothing shown yet: runBlocked's reason");
+  assert.equal(review.reviewBlocked({ ...preview, problem: "moved" }, true), "moved");
+  const clock = review.clock(preview.checkedAt);
+  assert.match(clock, /^\d\d:\d\d$/);
+  assert.equal(review.checkedNote(preview, false).text, `checked ${clock}, re-checking`);
+  assert.equal(review.checkedNote(preview, true).text, `checked ${clock}`);
+  assert.match(review.checkedNote(preview, true).explain, /pinned and compared with the request's pin, the program file read, and the diff/);
+  const rechecked = { ...preview, checkedAt: preview.checkedAt + 5 * 60_000 };
+  assert.match(review.checkedNote(rechecked, true).explain, new RegExp(`computed at ${clock}`), "a re-check says when the diff shown was taken");
+  assert.equal(review.checkedNote({ ...preview, checkedAt: undefined }, true), undefined);
+});
+
+test("the overlay opens on main's prefetched preview, re-checks it, and says it as an explanation", () => {
+  const pane = read("executions", "RequestsPane.tsx");
+  assert.match(pane, /const kept = await window\.jkb\.exec\.prefetched\(request\.id\);/);
+  assert.match(pane, /const r = await window\.jkb\.exec\.recheck\(request\.id, kept\.value\.nonce\);/, "the re-check names the preview on screen");
+  assert.match(pane, /setPreview\(kept\.value\);\n\s+setConfirmed\(false\);/, "shown at once, unconfirmed");
+  assert.match(pane, /setPreview\(r\.value\.preview\);\n\s+setChanged\(r\.value\.holds \? undefined : r\.value\.changed\);\n\s+setConfirmed\(true\);/);
+  assert.match(pane, /const blocked = request\.state === "pending" \? reviewBlocked\(preview, confirmed\) :/);
+  assert.match(pane, /<Explained text=\{checked\.explain\}>\{checked\.text\}<\/Explained>/, "dotted, help cursor, says what was checked");
+  assert.match(pane, /if \(request\.state === "pending"\) void open\(\);/);
+});
+
 test("the overlay mounts each review and output by its request, and moves on after a run or a decline", () => {
   const tab = read("tabs", "SessionsTab.tsx");
   assert.match(tab, /<ReviewRun\s+key=\{reviewKey\(overlay\)\}/, "a review is keyed by its request");

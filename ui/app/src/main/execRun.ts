@@ -53,7 +53,7 @@ import {
   type Outcome,
 } from "@jkb/core";
 
-import type { ExecLog, ExecPreview, ExecStarted, ProgramFile } from "../shared/bridge";
+import type { ExecLog, ExecPreview, ExecRecheck, ExecStarted, ProgramFile } from "../shared/bridge";
 import { containerPathOf, hostPathOf, parseSpec, type TerminalResult, type TerminalRoots, type TerminalSpec } from "../shared/terminal";
 import type { RunFile } from "./update";
 import { dockerSearchPath, PATH_KEEP_IN_HOME, type OnceHandle, type OnceRun } from "./terminals";
@@ -100,6 +100,13 @@ export function noDiffProblem(diff: DiffAnswer | undefined): string {
 export const PREVIEWS_AT_ONCE = 2;
 /** How many requests' latest preview nonces are kept; the oldest go first. */
 export const PREVIEWS_KEPT = 500;
+/** How many finished previews are kept for *Review & run* to open on: the newest requests'. */
+export const PREFETCHED_KEPT = 20;
+
+/** A request's number, which orders requests by when they were made: `exec-<n>`. */
+export function execNumber(id: string): number {
+  return Number(id.slice("exec-".length));
+}
 
 /** A counting semaphore: `acquire` waits, first come first served, while `limit` are held. */
 export class Semaphore {
@@ -297,6 +304,34 @@ interface Prepared {
 /** A preparation that stopped: the request is refused for `refuse`, or nothing is refused and `error` is said. */
 type Stopped = { readonly refuse?: string; readonly error: string; readonly request?: ExecView; readonly partial?: Partial<Prepared> };
 
+/** A finished preview main keeps, for *Review & run* to open on before anything is recomputed. */
+interface Kept {
+  readonly preview: ExecPreview;
+  /**
+   * The pin of the tree the preview showed: the diff's, or the first pin's when there was no diff.
+   * A re-check holds only while the tree still pins to it.
+   */
+  readonly shownPin: ExecPin | null | undefined;
+}
+
+/** A preview as `previewNow` computed it, before it is stamped with its nonce and time. */
+interface Computed {
+  readonly preview: ExecPreview;
+  readonly shownPin: ExecPin | null | undefined;
+}
+
+/**
+ * Whether two reads of a program file show the same thing (`pinned` aside: the diff says that). Only
+ * what the queue shows is compared — a file's first `PROGRAM_SHOWN_BYTES` — and a file the pin covers
+ * is covered whole by the tree check besides.
+ */
+function sameProgramFile(a: ProgramFile, b: ProgramFile): boolean {
+  if (a.path !== b.path || a.kind !== b.kind) return false;
+  if (a.kind === "file" && b.kind === "file") return a.text === b.text && a.truncated === b.truncated;
+  if (a.kind === "link" && b.kind === "link") return a.target === b.target;
+  return true;
+}
+
 export class ExecRunner {
   /** Requests this app has begun, or is between the click and `exec.begin` for. */
   private readonly taken = new Set<string>();
@@ -308,6 +343,12 @@ export class ExecRunner {
    * window still showed for a frame, nor one replaced since by *Check again*.
    */
   private readonly previewed = new Map<string, string>();
+  /** Finished previews, by request: the newest [`PREFETCHED_KEPT`] requests' latest. */
+  private readonly kept = new Map<string, Kept>();
+  /** The prefetches running now, by request: *Review & run* waits on one rather than starting another. */
+  private readonly prefetching = new Map<string, Promise<void>>();
+  /** Requests that left `pending`: a preview finishing after that is not kept. */
+  private readonly left = new Set<string>();
   readonly runner: string;
 
   constructor(private readonly deps: ExecRunnerDeps) {
@@ -429,26 +470,160 @@ export class ExecRunner {
   async preview(rawId: unknown): Promise<TerminalResult<ExecPreview>> {
     const id = execId(rawId);
     if (id === undefined) return { ok: false, error: `not a run request id: ${JSON.stringify(rawId)}` };
+    // The latest preview is the one ASKED last, not the one that finished last: the window keeps the
+    // answer to its last ask, so main's latest must be that one too, or two overlapping previews of
+    // one request (Check again while one loads) would refuse the preview on screen.
+    const nonce = this.ask(id);
     // At most `PREVIEWS_AT_ONCE` previews run together, the rest wait their turn: each spawns host
     // jkb and git over a whole tree, and how many requests are pending is up to the sessions.
     await this.previews.acquire();
     try {
       const shown = await this.previewNow(id);
       if (!shown.ok) return shown;
-      const nonce = randomUUID();
-      this.previewed.set(id, nonce);
-      // Kept for the requests previewed lately only: a nonce is good until the next preview anyway.
-      if (this.previewed.size > PREVIEWS_KEPT) this.previewed.delete(this.previewed.keys().next().value as string);
-      return { ok: true, value: { ...shown.value, nonce } };
+      return { ok: true, value: this.stamp(id, nonce, shown.value) };
     } finally {
       this.previews.release();
     }
   }
 
-  private async previewNow(id: string): Promise<TerminalResult<ExecPreview>> {
-    const shown = await this.previewOnce(id);
-    if (!shown.ok) return shown;
-    const v = shown.value;
+  /** A new nonce for request `id`, its latest from now: any earlier one is refused by Run. */
+  private ask(id: string): string {
+    const nonce = randomUUID();
+    this.previewed.delete(id);
+    this.previewed.set(id, nonce);
+    // Kept for the requests previewed lately only: a nonce is good until the next preview anyway.
+    if (this.previewed.size > PREVIEWS_KEPT) this.previewed.delete(this.previewed.keys().next().value as string);
+    return nonce;
+  }
+
+  /**
+   * `computed` as the window is given it: with its nonce and the time it was checked — and kept, for
+   * *Review & run* to open on, while it is the request's latest and the request still waits.
+   */
+  private stamp(id: string, nonce: string, computed: Computed, computedAt?: number): ExecPreview {
+    const now = Date.now();
+    const preview: ExecPreview = { ...computed.preview, nonce, checkedAt: now, computedAt: computedAt ?? now };
+    this.keep(id, nonce, { preview, shownPin: computed.shownPin });
+    return preview;
+  }
+
+  private keep(id: string, nonce: string, kept: Kept): void {
+    if (this.previewed.get(id) !== nonce || this.left.has(id) || kept.preview.request.state !== "pending") return;
+    this.kept.set(id, kept);
+    // The newest requests' only: the request made longest ago goes first.
+    while (this.kept.size > PREFETCHED_KEPT) {
+      let oldest: string | undefined;
+      for (const k of this.kept.keys()) if (oldest === undefined || execNumber(k) < execNumber(oldest)) oldest = k;
+      this.kept.delete(oldest as string);
+    }
+  }
+
+  /** Request `id` left `pending` (begun, declined, refused, expired): its kept preview goes. */
+  forget(id: string): void {
+    this.kept.delete(id);
+    this.left.add(id);
+    if (this.left.size > PREVIEWS_KEPT) this.left.delete(this.left.values().next().value as string);
+  }
+
+  /** The requests whose preview is kept now. */
+  keptIds(): string[] {
+    return [...this.kept.keys()];
+  }
+
+  /**
+   * Compute request `id`'s preview ahead of *Review & run*, and keep it (the prefetch: the Executions
+   * design, "A request's preview is ready before the operator opens it"). It never replaces what a
+   * window asked for: if any preview of `id` was asked for since this one started, this one is
+   * dropped, so the nonce on a window's screen stays the latest. Nothing is done for a request whose
+   * preview is kept already, or is being computed.
+   */
+  async prefetch(id: string): Promise<void> {
+    if (this.kept.has(id) || this.prefetching.has(id) || this.left.has(id)) return;
+    const before = this.previewed.get(id);
+    const job = (async () => {
+      await this.previews.acquire();
+      try {
+        if (this.previewed.get(id) !== before) return;
+        const shown = await this.previewNow(id);
+        if (!shown.ok || this.previewed.get(id) !== before) return;
+        this.stamp(id, this.ask(id), shown.value);
+      } finally {
+        this.previews.release();
+      }
+    })();
+    this.prefetching.set(id, job);
+    try {
+      await job;
+    } finally {
+      this.prefetching.delete(id);
+    }
+  }
+
+  /**
+   * Request `id`'s kept preview, for *Review & run* to open on at once — or `null`: none was kept,
+   * and the window computes one. A prefetch of it still running is waited for, not started again.
+   * Changes nothing; Run stays the window's to enable only once `recheck` confirmed it.
+   */
+  async prefetched(rawId: unknown): Promise<TerminalResult<ExecPreview | null>> {
+    const id = execId(rawId);
+    if (id === undefined) return { ok: false, error: `not a run request id: ${JSON.stringify(rawId)}` };
+    const running = this.prefetching.get(id);
+    if (running !== undefined) await running;
+    return { ok: true, value: this.kept.get(id)?.preview ?? null };
+  }
+
+  /**
+   * The cheap re-check of the preview on screen (nonce `rawNonce`): is the tree still the one it
+   * showed, and is its program file unchanged. Both hold: the same preview, checked now, under a new
+   * nonce. Anything else: the preview computed again in full, and `changed` saying what moved. Either
+   * way the answer's nonce is the request's latest, and Run must name it.
+   */
+  async recheck(rawId: unknown, rawNonce: unknown): Promise<TerminalResult<ExecRecheck>> {
+    const id = execId(rawId);
+    if (id === undefined) return { ok: false, error: `not a run request id: ${JSON.stringify(rawId)}` };
+    if (typeof rawNonce !== "string") return { ok: false, error: "a re-check names the preview on screen by its nonce" };
+    const nonce = this.ask(id);
+    const kept = this.kept.get(id);
+    await this.previews.acquire();
+    try {
+      const changed = kept === undefined || kept.preview.nonce !== rawNonce ? ["a newer preview replaced the one shown"] : await this.changedSince(id, kept);
+      if (changed.length === 0 && kept !== undefined) {
+        const holds = this.stamp(id, nonce, kept, kept.preview.computedAt);
+        return { ok: true, value: { holds: true, preview: holds } };
+      }
+      const shown = await this.previewNow(id);
+      if (!shown.ok) return shown;
+      return { ok: true, value: { holds: false, changed, preview: this.stamp(id, nonce, shown.value) } };
+    } finally {
+      this.previews.release();
+    }
+  }
+
+  /** What moved since `kept` was computed: nothing, or each change in the operator's words. */
+  private async changedSince(id: string, kept: Kept): Promise<string[]> {
+    const was = kept.preview;
+    // A preview Run could not take is computed again in full: whatever stopped it may have cleared.
+    if (was.problem !== undefined || was.verdict?.state === "changed") return ["it could not be run when it was last checked, so it was checked again in full"];
+    const p = await this.prepare(id);
+    if (!p.ok) return [p.stopped.error];
+    const changed: string[] = [];
+    const now = p.value;
+    if (now.hostDir !== was.hostDir) changed.push(`the directory now resolves to ${escapeArg(now.hostDir)}`);
+    if (now.program !== was.program) changed.push(`the program now resolves to ${now.program === undefined ? "nothing" : escapeArg(now.program)}`);
+    const pin = now.pin.kind === "pinned" ? now.pin.pin : undefined;
+    if (pin === undefined || !samePin(pin, kept.shownPin)) changed.push("the tree changed since it was checked");
+    if (was.programFile !== undefined && this.deps.readProgram !== undefined && !sameProgramFile(this.deps.readProgram(was.programFile.path), was.programFile)) {
+      changed.push("the program file changed since it was checked");
+    }
+    return changed;
+  }
+
+  private async previewNow(id: string): Promise<TerminalResult<Computed>> {
+    const once = await this.previewOnce(id);
+    if (!once.ok) return once;
+    const v = once.value;
+    const firstPin = v.pin.state === "match" ? (v.request.pin ?? null) : v.pin.state === "differs" ? v.pin.now : undefined;
+    const shown = { ok: true as const, value: { preview: v, shownPin: firstPin } };
     if (v.request.state !== "pending" || v.hostDir === undefined || v.pin.state === "refused" || v.pin.state === "error") return shown;
     const pin1 = v.pin.state === "match" ? (v.request.pin ?? null) : v.pin.now;
     const extra = await this.reviewTree(v.request, v.hostDir, v.program);
@@ -468,7 +643,10 @@ export class ExecRunner {
     const problem = v.problem ?? (verdict.state === "changed" ? verdict.message : noDiff);
     return {
       ok: true,
-      value: { ...v, ...extra, verdict, ...(problem === undefined ? {} : { problem }) },
+      value: {
+        preview: { ...v, ...extra, verdict, ...(problem === undefined ? {} : { problem }) },
+        shownPin: diffPin ?? firstPin,
+      },
     };
   }
 
@@ -565,6 +743,7 @@ export class ExecRunner {
         if (p.stopped.refuse !== undefined) {
           const r = await this.deps.op({ op: "exec.refuse", id, reason: p.stopped.refuse });
           if (!r.ok) return { ok: false, error: `${p.stopped.error}; and refusing ${id} failed: ${r.error.message}` };
+          this.forget(id);
           return { ok: false, error: `${id} was refused (${p.stopped.refuse}): ${p.stopped.error}` };
         }
         return { ok: false, error: p.stopped.error };
@@ -576,6 +755,7 @@ export class ExecRunner {
         const why = `it now resolves to ${p.value.hostDir}${p.value.program === undefined ? "" : ` running ${escapeArg(p.value.program)}`}, not what the preview showed`;
         const r = await this.deps.op({ op: "exec.refuse", id, reason: "tree_changed" });
         if (!r.ok) return { ok: false, error: `${why}; and refusing ${id} failed: ${r.error.message}` };
+        this.forget(id);
         return { ok: false, error: `${id} was refused (tree_changed): ${why}` };
       }
       const pin = p.value.pin.kind === "pinned" ? p.value.pin.pin : null;
@@ -585,6 +765,7 @@ export class ExecRunner {
         return { ok: false, error: started.error };
       }
       begun = true;
+      this.forget(id);
       const notStarted = await this.start(p.value);
       if (notStarted !== undefined) return { ok: false, error: `${id} began, but nothing started: ${notStarted}; it ends interrupted` };
       const shownArgv = p.value.program === undefined ? [...request.argv] : [p.value.program, ...request.argv.slice(1)];

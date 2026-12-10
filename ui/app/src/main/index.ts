@@ -52,6 +52,7 @@ import { ContainerKit, machineKit } from "./container";
 import { DaemonClient } from "./daemon";
 import { DesignFeeds } from "./designFeeds";
 import { ExecFeed } from "./execFeed";
+import { PreviewPrefetcher } from "./execPrefetch";
 import { ExecRunner, bootId, machineBase, machineDiff, machineFindProgram, machinePin, readFullLog, readProgramFile } from "./execRun";
 import { SessionSweeper } from "./sessionSweep";
 import { rendererSource } from "./devRenderer";
@@ -217,10 +218,23 @@ const notifyFeed = new NotifyFeed(
   { log: (message) => process.stderr.write(`code-factory: ${message}\n`) },
 );
 
+/**
+ * Each pending request's preview, computed ahead of *Review & run* (the Executions design): main
+ * learns of requests from the feed below, and reads the pending list at startup and when a window
+ * starts listening or the feed had a gap.
+ */
+const prefetcher = new PreviewPrefetcher({
+  op: (request) => daemon.op(request),
+  runner: execRunner,
+  log: (message) => process.stderr.write(`code-factory: ${message}\n`),
+});
+
 /** The run-request feed: the app's own (operator) group on `exec/requests`, one for every window. */
 const execFeed = new ExecFeed(
   (request, options) => daemon.op(request, options),
   (owner, event) => {
+    if (event.kind === "changed") prefetcher.learn(event.id, event.state);
+    else if (event.kind === "gap") void prefetcher.sync();
     const contents = webContents.fromId(owner);
     if (contents !== undefined && !contents.isDestroyed()) contents.send(BRIDGE_CHANNELS.execEvent, event);
   },
@@ -376,6 +390,14 @@ function registerBridge(): void {
     assertTrusted(event);
     return execRunner.preview(id);
   });
+  ipcMain.handle(BRIDGE_CHANNELS.execPrefetched, (event, id: unknown) => {
+    assertTrusted(event);
+    return execRunner.prefetched(id);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.execRecheck, (event, id: unknown, nonce: unknown) => {
+    assertTrusted(event);
+    return execRunner.recheck(id, nonce);
+  });
   ipcMain.handle(BRIDGE_CHANNELS.execRun, (event, id: unknown, shown: unknown) => {
     assertTrusted(event);
     return execRunner.run(id, shown);
@@ -385,9 +407,12 @@ function registerBridge(): void {
     // The path is main's own (`logPathFor`), from a validated id: the renderer names a request only.
     return readFullLog(accountHome(), id);
   });
-  ipcMain.handle(BRIDGE_CHANNELS.execSubscribe, (event) => {
+  ipcMain.handle(BRIDGE_CHANNELS.execSubscribe, async (event) => {
     assertTrusted(event);
-    return execFeed.join(event.sender.id);
+    const joined = await execFeed.join(event.sender.id);
+    // Main hears every change from here on: read what is pending now, and prefetch it.
+    if (joined.ok) void prefetcher.sync();
+    return joined;
   });
   ipcMain.on(BRIDGE_CHANNELS.execUnsubscribe, (event) => {
     if (isTrusted(event)) execFeed.leave(event.sender.id);
@@ -576,6 +601,8 @@ if (refusal !== undefined) {
     void notePendingInstall();
     // Runs a quit or a crash left `running`: their PTYs died with that app.
     void execRunner.reconcile();
+    // Each pending request's preview, ready before the operator opens it.
+    void prefetcher.sync();
     // ...and the sessions their terminals ran: a killed `claude` sends no `SessionEnd`, so the
     // container's sweep proves them ended once it is up (now, or later), and Resume appears at once.
     sessionSweeper.watch();
