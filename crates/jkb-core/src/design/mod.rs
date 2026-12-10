@@ -531,7 +531,7 @@ pub(crate) fn create_as(
             Ok(())
         })?;
         if let Some(update) = update {
-            seq = append_row(conn, meta, id, &uid, &update)?;
+            seq = append_row(conn, meta, id, &uid, &update)?.seq();
         }
     }
     Ok(DesignRow {
@@ -917,6 +917,53 @@ fn store_row(
     Ok((rowid, seq))
 }
 
+/// A design update row stored **and logged** as an insert, so `jkb undo` reverts it — the proof
+/// [`finish`] and [`settle`] take before splitting a span. Its one constructor, [`logged::log`],
+/// writes that changelog entry, so the only way to hold one is to have logged a row; the rows a split
+/// writes are then taken back by the same undo as the row that made it. [`revert_update`]'s row is
+/// stored unlogged (the `undo` marker is its record) and so can never split: a split logged in an
+/// undo's own transaction was what a bare `jkb undo` took back next, instead of the change before it,
+/// and an approval undone after it left the split-off piece reading APPROVED (review round 1).
+mod logged {
+    use rusqlite::Connection;
+    use serde_json::Value;
+
+    use crate::changelog::{self, Entity};
+    use crate::store::WriteMeta;
+    use crate::Result;
+
+    /// See the module.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Logged(i64);
+
+    impl Logged {
+        /// The row's seq.
+        pub(super) const fn seq(self) -> i64 {
+            self.0
+        }
+    }
+
+    /// Log the insert of update row `rowid` (seq `seq`, described by `after`).
+    pub(super) fn log(
+        conn: &Connection,
+        meta: &WriteMeta,
+        rowid: i64,
+        seq: i64,
+        after: &Value,
+    ) -> Result<Logged> {
+        changelog::upsert(
+            conn,
+            meta,
+            Entity::DesignUpdates,
+            &rowid.to_string(),
+            None,
+            Some(after),
+        )?;
+        Ok(Logged(seq))
+    }
+}
+use logged::Logged;
+
 /// Store `update` as the design's next row, logged so `jkb undo` reverts it.
 fn append_row(
     conn: &Connection,
@@ -924,7 +971,7 @@ fn append_row(
     design: ItemId,
     uid: &str,
     update: &[u8],
-) -> Result<i64> {
+) -> Result<Logged> {
     append_row_as(conn, meta, design, uid, update, false)
 }
 
@@ -937,22 +984,15 @@ fn append_row_as(
     uid: &str,
     update: &[u8],
     split: bool,
-) -> Result<i64> {
+) -> Result<Logged> {
     let (rowid, seq) = store_row(conn, meta, design, uid, update)?;
     let mut after = json!({ "design": uid, "seq": seq, "bytes": update.len() });
     if split {
         after["split"] = json!(true);
     }
-    changelog::upsert(
-        conn,
-        meta,
-        Entity::DesignUpdates,
-        &rowid.to_string(),
-        None,
-        Some(&after),
-    )?;
+    let row = logged::log(conn, meta, rowid, seq, &after)?;
     compact_if_due(conn, meta, design)?;
-    Ok(seq)
+    Ok(row)
 }
 
 /// Make sure the design's live-update topic exists, and answer its name. Every design has one from
@@ -1115,8 +1155,8 @@ pub fn apply(conn: &Connection, meta: &WriteMeta, uid: &str, update: &[u8]) -> R
             split: Vec::new(),
         });
     };
-    let seq = append_row(conn, meta, id, uid, &delta)?;
-    finish(conn, meta, (id, uid), &doc, &before, Some(seq), None)
+    let row = append_row(conn, meta, id, uid, &delta)?;
+    finish(conn, meta, (id, uid), &doc, &before, row, None)
 }
 
 /// What a write is checked against afterwards ([`finish`]): the span pairs that already overlapped,
@@ -1193,18 +1233,19 @@ fn before_write(conn: &Connection, design: ItemId, doc: &Crdt) -> Result<Before>
 /// did not before refuses the write (the transaction rolls back, row and announcement with it),
 /// through [`refuse_new_overlaps`] — which [`revert_update`] asks too, for `jkb undo`.
 ///
-/// **An insertion splits an approved span** ([`settle`], which [`revert_update`] runs too), in
-/// this same write, so an edit, a peer's `design.apply` and an undo all split alike.
+/// **An insertion splits an approved span** ([`settle`]), in this same write, so an edit and a
+/// peer's `design.apply` split alike. `row` is the [`Logged`] row the write stored: a split needs
+/// one, which is why `jkb undo` (whose row is not logged) never splits.
 fn finish(
     conn: &Connection,
     meta: &WriteMeta,
     (id, uid): (ItemId, &str),
     doc: &Crdt,
     before: &Before,
-    seq: Option<i64>,
+    row: Logged,
     span: Option<String>,
 ) -> Result<Written> {
-    let (items, split) = settle(conn, meta, (id, uid), doc, before, refuse_new_overlaps)?;
+    let (items, split) = settle(conn, meta, (id, uid), doc, before, row)?;
     let text = doc.text();
     let mut demoted = Vec::new();
     for span in items.iter().filter(|s| before.held.contains(&s.uid)) {
@@ -1213,7 +1254,7 @@ fn finish(
         }
     }
     Ok(Written {
-        seq,
+        seq: Some(row.seq()),
         version: Version {
             seq: newest_seq(conn, id)?,
             state_vector: doc.state_vector(),
@@ -1224,27 +1265,31 @@ fn finish(
     })
 }
 
-/// What every writer of a row that can move an anchor asks once the row is in `doc`: refuse a new
-/// overlap (through `refuse`, [`refuse_new_overlaps`] or a caller's wrapping of it), then split each
-/// approved span the write inserted text strictly inside ([`split_insertions`]), and ask the overlap
-/// rule again over the spans the split made. Answers the design's span items after it, and the
-/// splits.
+/// What a write that stored the logged row `row` asks once the row is in `doc`: refuse a new overlap
+/// ([`refuse_new_overlaps`]), then split each approved span the write inserted text strictly inside
+/// ([`split_insertions`]), and ask the overlap rule again over the spans the split made. Answers the
+/// design's span items after it, and the splits.
+///
+/// `row` is what makes the split's rows belong to an undoable write: they are logged in the same
+/// transaction as it, so `jkb undo` of the write takes them back with it. [`revert_update`] holds no
+/// [`Logged`] row and cannot call this — `jkb undo` never splits; the words it puts back are new
+/// characters and demote the span holding them.
 fn settle(
     conn: &Connection,
     meta: &WriteMeta,
     (id, uid): (ItemId, &str),
     doc: &Crdt,
     before: &Before,
-    refuse: impl Fn(&Crdt, &[SpanItem], &BTreeSet<(String, String)>) -> Result<()>,
+    _row: Logged,
 ) -> Result<(Vec<SpanItem>, Vec<SpanSplit>)> {
     let items = span_items(conn, id)?;
-    refuse(doc, &items, &before.overlaps)?;
+    refuse_new_overlaps(doc, &items, &before.overlaps)?;
     let split = split_insertions(conn, meta, (id, uid), doc, &items, &before.held)?;
     if split.is_empty() {
         return Ok((items, split));
     }
     let items = span_items(conn, id)?;
-    refuse(doc, &items, &before.overlaps)?;
+    refuse_new_overlaps(doc, &items, &before.overlaps)?;
     Ok((items, split))
 }
 
@@ -1553,8 +1598,8 @@ pub fn edit(
         });
     };
     now.apply(&update)?;
-    let seq = append_row(conn, meta, id, uid, &update)?;
-    finish(conn, meta, (id, uid), &now, &before, Some(seq), None)
+    let row = append_row(conn, meta, id, uid, &update)?;
+    finish(conn, meta, (id, uid), &now, &before, row, None)
 }
 
 /// Make a span over the quote (matched in `base`), to be approved by `reviewer`.
@@ -1624,8 +1669,8 @@ fn span_over(
     )?;
     let position = i64::try_from(containment::children(conn, id)?.len()).unwrap_or(i64::MAX);
     containment::contain(conn, meta, span_id, id, position)?;
-    let seq = append_row(conn, meta, id, uid, &update)?;
-    finish(conn, meta, (id, uid), &now, &before, Some(seq), Some(span))
+    let row = append_row(conn, meta, id, uid, &update)?;
+    finish(conn, meta, (id, uid), &now, &before, row, Some(span))
 }
 
 /// Replace an item's `metadata`, logged so `jkb undo` puts the old one back.
@@ -2331,9 +2376,13 @@ pub(crate) fn unrevertable(conn: &Connection, rowid: i64) -> Result<Option<Strin
 
 /// `jkb undo` of a design update: append a forward update that reverts it — deletes what it
 /// inserted, puts back what it deleted — and delete nothing (D53.4). Returns 1 when it wrote one,
-/// 0 when the update's effect was already gone. Words it puts back strictly inside an approved span
-/// are an insertion there, and split it as an edit's would ([`settle`]); the split's rows are logged
-/// in the undo's own transaction.
+/// 0 when the update's effect was already gone.
+///
+/// **An undo never splits a span.** The words it puts back are new characters, so inside an
+/// approved span they demote it like any other change, and the operator re-approves. Its row is
+/// stored unlogged (the `undo` marker is its record), so it holds no [`Logged`] row and cannot reach
+/// [`settle`]: a split logged in the undo's own transaction was what the next bare `jkb undo` took
+/// back, and an approval undone after it left the split-off piece reading APPROVED (review round 1).
 ///
 /// # Errors
 /// A compacted update ([`unrevertable`]), or a database error.
@@ -2349,23 +2398,18 @@ pub(crate) fn revert_update(conn: &Connection, meta: &WriteMeta, rowid: i64) -> 
         .prepare_cached("SELECT uid FROM items WHERE id = ?1")?
         .query_row([design.get()], |r| r.get(0))?;
     let (doc, _) = load(conn, design)?;
-    let before = before_write(conn, design, &doc)?;
+    let items = span_items(conn, design)?;
+    let before = overlaps(&doc, &items);
     let Some(revert) = doc.revert(&bytes)? else {
         return Ok(0);
     };
-    let refuse = |doc: &Crdt, items: &[SpanItem], before: &BTreeSet<(String, String)>| {
-        refuse_new_overlaps(doc, items, before).map_err(|e| {
-            invalid(format!(
-                "reverting design update {rowid} would put a span back over another written since \
-                 ({e}) — move or remove that span first"
-            ))
-        })
-    };
-    // The overlap rule first, before the row is stored; then `settle` asks it again and splits an
-    // approved span the revert put text back inside, as an edit's write does (`finish`).
-    refuse(&doc, &span_items(conn, design)?, &before.overlaps)?;
+    refuse_new_overlaps(&doc, &items, &before).map_err(|e| {
+        invalid(format!(
+            "reverting design update {rowid} would put a span back over another written since \
+             ({e}) — move or remove that span first"
+        ))
+    })?;
     store_row(conn, meta, design, &uid, &revert)?;
-    settle(conn, meta, (design, &uid), &doc, &before, refuse)?;
     Ok(1)
 }
 

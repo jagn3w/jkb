@@ -76,7 +76,8 @@ fn print_written(ops: &Ops<'_>, w: &Written) -> Result<()> {
         }
         for span in &s.approved {
             println!(
-                "  new:   {span} — the approved words after it, approved and staged as before"
+                "  new:   {span} — the approved words after it, carrying its approval (and its \
+                 staging, if it had any)"
             );
         }
     }

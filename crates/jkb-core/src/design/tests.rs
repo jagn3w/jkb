@@ -809,41 +809,77 @@ fn two_insertions_in_one_write_split_the_span_at_each() {
     );
 }
 
-/// `jkb undo` writes through the same rule: undoing a deletion puts the words back as new text,
-/// and inside an approved span that is an insertion, which splits it rather than demoting it.
-#[test]
-fn an_undo_that_puts_text_back_inside_an_approved_span_splits_it() {
-    let db = db();
-    let uid = create(&db, "one two three");
-    edit_at(&db, &uid, &token(&db, &uid), replace("two ", "")).unwrap();
-    let deleted: i64 = db
-        .read(|c| {
-            Ok(c.query_row(
-                "SELECT MAX(txn_id) FROM changelog WHERE entity_type = 'design_updates'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    let s = span(&db, &uid, "one three", Reviewer::Operator).unwrap();
-    approve_as(&db, &s, Approver::Operator).unwrap();
+/// The review-round-1 setup: "one two three" with "two " deleted (its transaction answered), a span
+/// over "one three" approved, then `jkb undo` of the deletion putting "two " back inside it.
+/// Answers (design, span, the approval's transaction).
+fn undo_puts_text_back_inside_an_approved_span(db: &Db) -> (String, String, i64) {
+    let uid = create(db, "one two three");
+    edit_at(db, &uid, &token(db, &uid), replace("two ", "")).unwrap();
+    let last_txn = |db: &Db| -> i64 {
+        db.read(|c| Ok(c.query_row("SELECT MAX(txn_id) FROM changelog", [], |r| r.get(0))?))
+            .unwrap()
+    };
+    let deleted = last_txn(db);
+    let s = span(db, &uid, "one three", Reviewer::Operator).unwrap();
+    approve_as(db, &s, Approver::Operator).unwrap();
+    let approved = last_txn(db);
     db.write_txn("t", move |c, m| crate::undo::undo(c, m, deleted))
         .unwrap();
-    assert_eq!(text(&db, &uid), "one two three");
-    let views = {
-        let uid = uid.clone();
-        db.read(move |c| spans(c, &uid)).unwrap()
-    };
-    let read: Vec<(&str, SpanState)> = views.iter().map(|v| (v.text.as_str(), v.state)).collect();
-    assert_eq!(
-        read,
-        [
-            ("one ", SpanState::Approved),
-            ("two ", SpanState::Proposed),
-            ("three", SpanState::Approved),
-        ]
+    assert_eq!(text(db, &uid), "one two three");
+    (uid, s, approved)
+}
+
+/// No span reads approved — nothing is left APPROVED on an approval that no longer holds.
+fn nothing_approved(db: &Db, uid: &str) -> Vec<SpanView> {
+    let u = uid.to_owned();
+    let views = db.read(move |c| spans(c, &u)).unwrap();
+    assert!(
+        views.iter().all(|v| v.state == SpanState::Proposed),
+        "{views:?}"
+    );
+    views
+}
+
+/// `jkb undo` never splits (D53.5): undoing a deletion puts the words back as new characters, and
+/// inside an approved span they demote it like any other change — one span, PROPOSED.
+#[test]
+fn an_undo_that_puts_text_back_inside_an_approved_span_demotes_it_and_does_not_split_it() {
+    let db = db();
+    let (uid, s, _) = undo_puts_text_back_inside_an_approved_span(&db);
+    let views = nothing_approved(&db, &uid);
+    assert_eq!(views.len(), 1, "{views:?}");
+    assert_eq!(views[0].uid, s);
+    assert_eq!(views[0].text, "one two three");
+    assert!(views[0].demoted);
+}
+
+/// Review round 1: an undo's split was logged in the undo's own transaction, so a bare `jkb undo`
+/// after it took back that split instead of the approval before it. With no split there, the bare
+/// undo walks past the undo to the approval and revokes it.
+#[test]
+fn a_bare_undo_after_an_undo_that_put_text_back_revokes_the_approval_before_it() {
+    let db = db();
+    let (uid, s, _) = undo_puts_text_back_inside_an_approved_span(&db);
+    undo_last(&db);
+    let views = nothing_approved(&db, &uid);
+    assert_eq!(views.len(), 1, "{views:?}");
+    assert!(
+        views[0].approved_by.is_none(),
+        "the approval stands: {views:?}"
     );
     assert_eq!(views[0].uid, s);
+}
+
+/// Review round 1: undoing the approval after such an undo left the split-off piece reading
+/// APPROVED on the revoked approval. With no split, nothing reads approved.
+#[test]
+fn undoing_the_approval_after_an_undo_that_put_text_back_leaves_nothing_approved() {
+    let db = db();
+    let (uid, _, approved) = undo_puts_text_back_inside_an_approved_span(&db);
+    db.write_txn("t", move |c, m| crate::undo::undo(c, m, approved))
+        .unwrap();
+    let views = nothing_approved(&db, &uid);
+    assert!(views.iter().all(|v| v.approved_by.is_none()), "{views:?}");
 }
 
 #[test]
@@ -2563,9 +2599,9 @@ proptest::proptest! {
     /// reads approved**, while the approved words either side of an insertion stay approved.
     ///
     /// Every body character is distinct and every inserted one is upper case (the body has none),
-    /// so a span's text names its words: a span reads approved only over a run of the approved
-    /// quote, never over an inserted character, never over a word another approved span holds, and
-    /// never over more than it (or the span it was split from) read approved the step before.
+    /// so a span's text names its words: each span reads approved exactly when its text is its
+    /// approved words (the quote, until a split gives each piece its own) — anchors moved back onto
+    /// them included — and a span with no approved words, the inserted text, never does.
     #[test]
     fn a_span_reads_approved_only_while_its_text_is_the_approved_words(
         len in 6usize..24,
@@ -2586,8 +2622,8 @@ proptest::proptest! {
             let u = uid.clone();
             db.read(move |c| spans(c, &u)).unwrap()
         };
-        // Each span reading approved, and its text, after the last step.
-        let mut approved: std::collections::BTreeMap<String, String> =
+        // Each approved span's approved words: the quote, until a split hands each piece its own.
+        let mut words: std::collections::BTreeMap<String, String> =
             [(s.clone(), quote.clone())].into();
         for o in ops {
             let now = text(&db, &uid);
@@ -2631,59 +2667,49 @@ proptest::proptest! {
                 Op::Delete(..) | Op::Reanchor(..) => {}
             }
             let views = all(&db);
-            let mut next = std::collections::BTreeMap::new();
-            let mut held = String::new();
-            for v in views.iter().filter(|v| v.state != SpanState::Proposed) {
-                proptest::prop_assert!(
-                    !v.text.chars().any(|c| c.is_ascii_uppercase()),
-                    "inserted text reads approved: {:?}", v
-                );
-                proptest::prop_assert!(
-                    !v.text.is_empty() && quote.contains(&v.text),
-                    "an approved span's text is not approved words: {:?}", v
-                );
-                let grew = match approved.get(&v.uid) {
-                    Some(before) => !before.contains(&v.text),
-                    None => !approved.values().any(|before| before.contains(&v.text)),
-                };
-                proptest::prop_assert!(!grew, "approval gained by a write: {:?} after {:?}", v, approved);
-                proptest::prop_assert!(
-                    !v.text.chars().any(|c| held.contains(c)),
-                    "a word approved twice: {:?}", views
-                );
-                held.push_str(&v.text);
-                next.insert(v.uid.clone(), v.text.clone());
-            }
-            // …and only if: a span whose approved words the write left as they were still reads
-            // approved.
-            for (u, before) in &approved {
-                let v = views.iter().find(|v| &v.uid == u).unwrap();
-                if v.anchored && &v.text == before {
-                    proptest::prop_assert_ne!(v.state, SpanState::Proposed, "{:?}", v);
-                }
-            }
             // An insertion strictly inside an approved span splits it: the words before stay in it,
-            // approved; the words after are another approved span; the inserted character is a span
-            // of its own, PROPOSED.
+            // approved; the words after are a new approved span; the inserted character is a span
+            // of its own, PROPOSED. The split hands each approved piece its own words.
             if let Some((p, c)) = inserted {
                 for w in was.iter().filter(|w| {
                     w.state != SpanState::Proposed && w.start < p && p < w.end
                 }) {
                     let (start, end, p) = (w.start as usize, w.end as usize, p as usize);
-                    let after = views.iter().find(|v| v.uid == w.uid).unwrap();
-                    proptest::prop_assert_eq!(&after.text, &now[start..p]);
-                    proptest::prop_assert_ne!(after.state, SpanState::Proposed);
+                    let kept = views.iter().find(|v| v.uid == w.uid).unwrap();
+                    proptest::prop_assert_eq!(&kept.text, &now[start..p]);
+                    proptest::prop_assert_ne!(kept.state, SpanState::Proposed);
+                    let after = views.iter().find(|v| {
+                        v.text == now[p..end] && !words.contains_key(&v.uid)
+                    });
                     proptest::prop_assert!(
-                        next.values().any(|t| t == &now[p..end]),
+                        after.is_some_and(|a| a.state != SpanState::Proposed),
                         "the words after the insertion lost their approval: {:?}", views
                     );
                     proptest::prop_assert!(
                         views.iter().any(|v| v.text == c.to_string() && v.state == SpanState::Proposed),
                         "the inserted text is not a PROPOSED span: {:?}", views
                     );
+                    words.insert(w.uid.clone(), now[start..p].to_owned());
+                    words.insert(after.unwrap().uid.clone(), now[p..end].to_owned());
                 }
             }
-            approved = next;
+            // Approved if and only if its text is exactly its approved words — a span with none
+            // (the inserted text) never reads approved.
+            for v in &views {
+                proptest::prop_assert!(
+                    v.state == SpanState::Proposed || !v.text.chars().any(|c| c.is_ascii_uppercase()),
+                    "inserted text reads approved: {:?}", v
+                );
+                match words.get(&v.uid) {
+                    Some(approved) if v.anchored => proptest::prop_assert_eq!(
+                        v.state != SpanState::Proposed,
+                        &v.text == approved,
+                        "approved words {:?}: {:?}", approved, v
+                    ),
+                    Some(_) => {}
+                    None => proptest::prop_assert_eq!(v.state, SpanState::Proposed, "{:?}", v),
+                }
+            }
         }
     }
 }

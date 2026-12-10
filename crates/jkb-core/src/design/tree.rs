@@ -417,7 +417,7 @@ pub fn split(
         Ok(())
     })?;
     let update = update.ok_or_else(|| invalid("the split removed nothing"))?;
-    let seq = append_row_as(conn, meta, id, uid, &update, true)?;
+    let row = append_row_as(conn, meta, id, uid, &update, true)?;
 
     let first = child_position(conn, id)?;
     let mut children = Vec::new();
@@ -450,7 +450,7 @@ pub fn split(
         }
         children.push(super::row(conn, &row.uid)?);
     }
-    finish(conn, meta, (id, uid), &now, &before, Some(seq), None)?;
+    finish(conn, meta, (id, uid), &now, &before, row, None)?;
     Ok(Split {
         parent: super::row(conn, uid)?,
         children,
@@ -481,9 +481,9 @@ fn carry(
         Ok(())
     })?;
     let update = update.ok_or_else(|| invalid("anchoring the moved spans wrote nothing"))?;
-    let seq = append_row(conn, meta, child, child_uid, &update)?;
+    let row = append_row(conn, meta, child, child_uid, &update)?;
     let version = Version {
-        seq,
+        seq: row.seq(),
         state_vector: doc.state_vector(),
     };
     let text = doc.text();
@@ -534,6 +534,6 @@ fn carry(
         overlaps: std::collections::BTreeSet::new(),
         held: Vec::new(),
     };
-    finish(conn, meta, (child, child_uid), &doc, &none, Some(seq), None)?;
+    finish(conn, meta, (child, child_uid), &doc, &none, row, None)?;
     Ok(())
 }

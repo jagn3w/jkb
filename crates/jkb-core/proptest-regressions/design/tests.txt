@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc ee2e4451e563e236de700c50daaf7929fed186652d9495d4ef9760470e46fa00 # shrinks to len = 6, lo = 6, width = 3, ops = [Insert(22, 'A')]
+cc fa44e2ce138999a2c3c09a786c6c0f6b939a302bc3cbedc99cc44be784350d1f # shrinks to len = 6, lo = 4, width = 2, ops = [Reanchor(0, 0), Insert(0, 'A'), Reanchor(33, 20)]
