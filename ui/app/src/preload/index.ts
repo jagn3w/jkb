@@ -57,6 +57,7 @@ const bridge: JkbBridge = {
   },
   sessions: {
     place: (cwd) => ipcRenderer.invoke(BRIDGE_CHANNELS.sessionsPlace, cwd),
+    sweep: (when) => ipcRenderer.invoke(BRIDGE_CHANNELS.sessionsSweep, when),
   },
   exec: {
     preview: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.execPreview, id),

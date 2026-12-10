@@ -105,24 +105,42 @@ export function byStart(a: Pick<SessionRow, "startedAt" | "session">, b: Pick<Se
 }
 
 /**
- * The strip's chips and the live sessions past them: the first `STRIP_SHOWN` live sessions in start
- * order (and the selected one, wherever it falls), then the ended ones the operator added from *More
- * sessions*, in the order they were added.
+ * Whether a live session has gone unseen too long to hold a place in the strip: last seen more than
+ * `STALE_AFTER_MS` ago. Such a session is NOT ended — nothing proves it (a process that died without
+ * a `SessionEnd`, with no pid or directory a sweep could judge) — so it stays live, picking it shows
+ * *Live elsewhere*, and *Resume here anyway* stays behind its confirm. A session never seen (one the
+ * app just launched) is not stale. A sweep-proved end still wins: an ended row is not live at all.
+ */
+export function isStale(row: Pick<SessionRow, "live" | "seenAt">, now: number): boolean {
+  return row.live && row.seenAt !== null && now - row.seenAt > STALE_AFTER_MS;
+}
+
+/** How long a live session may go unseen before it leaves the strip for *More sessions*' "Not seen since". */
+export const STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * The strip's chips and the sessions past them: the first `STRIP_SHOWN` live sessions seen in the
+ * last 7 days, in start order (and the selected one, wherever it falls), then the sessions the
+ * operator added from *More sessions* — ended, or live but not seen for 7 days (`isStale`) — in the
+ * order they were added. `more` is the recent live sessions past the strip; `stale` the live ones not
+ * seen for 7 days, most recently seen first, which *More sessions* lists under "Not seen since".
  */
 export function stripOf(
   rows: readonly SessionRow[],
   pinned: readonly string[],
   selected: string | undefined,
-): { readonly strip: readonly SessionRow[]; readonly more: readonly SessionRow[] } {
-  const live = rows.filter((r) => r.live).sort(byStart);
+  now: number,
+): { readonly strip: readonly SessionRow[]; readonly more: readonly SessionRow[]; readonly stale: readonly SessionRow[] } {
+  const live = rows.filter((r) => r.live && !isStale(r, now)).sort(byStart);
+  const stale = rows.filter((r) => isStale(r, now)).sort((a, b) => (b.seenAt ?? 0) - (a.seenAt ?? 0));
   const shown = live.slice(0, STRIP_SHOWN);
   const more = live.slice(STRIP_SHOWN);
-  const picked = more.find((r) => r.session === selected);
+  const picked = [...more, ...stale].find((r) => r.session === selected);
   const strip = picked === undefined ? shown : [...shown, picked];
-  const ended = pinned
+  const added = pinned
     .map((s) => rows.find((r) => r.session === s))
     .filter((r): r is SessionRow => r !== undefined && !strip.includes(r) && !live.includes(r));
-  return { strip: [...strip, ...ended], more: more.filter((r) => r !== picked) };
+  return { strip: [...strip, ...added], more: more.filter((r) => r !== picked), stale: stale.filter((r) => r !== picked) };
 }
 
 // ---- *More sessions* ---------------------------------------------------------------------------

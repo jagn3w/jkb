@@ -131,12 +131,47 @@ test("the strip: live sessions in start order, the selected one wherever it fall
   rows[4] = { ...rows[4], notify: { session: "s4", state: "awaiting_user", tool: "" }, needsInput: true };
   const ended = row("e1", { live: false, endedAt: NOW - MIN });
   const shuffled = [rows[8], ended, ...rows.slice(0, 8).reverse()];
-  const { strip, more } = ws.stripOf(shuffled, ["e1", "gone"], undefined);
+  const { strip, more } = ws.stripOf(shuffled, ["e1", "gone"], undefined, NOW);
   assert.deepEqual(strip.map((r) => r.session), ["s0", "s1", "s2", "s3", "s4", "s5", "e1"]);
   assert.deepEqual(more.map((r) => r.session), ["s6", "s7", "s8"]);
-  const picked = ws.stripOf(shuffled, [], "s8");
+  const picked = ws.stripOf(shuffled, [], "s8", NOW);
   assert.deepEqual(picked.strip.map((r) => r.session), ["s0", "s1", "s2", "s3", "s4", "s5", "s8"]);
   assert.deepEqual(picked.more.map((r) => r.session), ["s6", "s7"]);
+});
+
+test("a live session not seen for 7 days leaves the strip for Not seen since, still live, and Ended wins once proved", () => {
+  const DAY = 24 * 60 * MIN;
+  const edge = row("edge", { startedAt: NOW - 30 * DAY, seenAt: NOW - 7 * DAY });
+  const late = row("late", { startedAt: NOW - 40 * DAY, seenAt: NOW - 7 * DAY - 1 });
+  const older = row("older", { startedAt: NOW - 50 * DAY, seenAt: NOW - 70 * DAY });
+  const launched = row("launched", { startedAt: null, seenAt: null });
+  const recent = row("recent");
+  const proved = row("proved", { live: false, seenAt: NOW - 70 * DAY, endedAt: NOW - MIN, endReason: "gone" });
+  const rows = [older, late, edge, launched, recent, proved];
+
+  assert.equal(ws.isStale(edge, NOW), false, "seen exactly 7 days ago: still in the strip");
+  assert.equal(ws.isStale(late, NOW), true, "a millisecond past 7 days: out");
+  assert.equal(ws.isStale(launched, NOW), false, "never seen (just launched): not stale");
+  assert.equal(ws.isStale(proved, NOW), false, "a proved end is ended, not stale");
+
+  const { strip, more, stale } = ws.stripOf(rows, [], undefined, NOW);
+  assert.deepEqual(strip.map((r) => r.session), ["edge", "recent", "launched"]);
+  assert.deepEqual(more, []);
+  assert.deepEqual(stale.map((r) => r.session), ["late", "older"], "most recently seen first");
+  // It is not called ended: it stays out of the ended groups, and picking it shows Live elsewhere.
+  assert.deepEqual(ws.endedGroups(rows, NOW).groups.flatMap((g) => g.rows.map((r) => r.session)), ["proved"]);
+  assert.deepEqual(ws.areaOf(late, undefined, NOW), { kind: "elsewhere", quietMs: 7 * DAY + 1, resumable: true });
+  // Picked (or added from More sessions), it takes a chip and leaves the stale list.
+  const picked = ws.stripOf(rows, [], "late", NOW);
+  assert.deepEqual(picked.strip.map((r) => r.session), ["edge", "recent", "launched", "late"]);
+  assert.deepEqual(picked.stale.map((r) => r.session), ["older"]);
+  const added = ws.stripOf(rows, ["older"], undefined, NOW);
+  assert.deepEqual(added.strip.map((r) => r.session), ["edge", "recent", "launched", "older"]);
+  // A sweep proves it ended: it is Ended, in the ended groups, and no longer "not seen since".
+  const ended = { ...late, live: false, endedAt: NOW, endReason: "gone" };
+  const after = ws.stripOf([older, ended, edge], [], undefined, NOW);
+  assert.deepEqual(after.stale.map((r) => r.session), ["older"]);
+  assert.deepEqual(ws.areaOf(ended, undefined, NOW), { kind: "ended" });
 });
 
 test("the terminal area: Here when the app runs it, Live elsewhere with Resume only after 30 quiet minutes, else Ended", () => {

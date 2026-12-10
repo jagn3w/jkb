@@ -22,6 +22,7 @@ import { useJump } from "../sessions/jump";
 import { useNeedsInput } from "../sessions/NeedsInputProvider";
 import { owningTerminals } from "../sessions/resume";
 import { containerPathOf } from "../../../shared/terminal";
+import { checkAgain } from "../sessions/sweep";
 import { TerminalArea } from "../sessions/TerminalArea";
 import type { TerminalEntry } from "../terminal/state";
 import { TerminalPane } from "../terminal/TerminalPane";
@@ -138,9 +139,34 @@ export function SessionsTab(): React.JSX.Element {
     const mine = ++generation.current;
     setListing((l) => (l.kind === "loaded" ? l : { kind: "loading" }));
     const answer = await loadHolders(op, true, pages);
-    if (mine !== generation.current) return;
-    setListing(answer.ok ? { kind: "loaded", value: answer.value } : { kind: "failed", message: answer.error.message });
+    if (mine === generation.current) {
+      setListing(answer.ok ? { kind: "loaded", value: answer.value } : { kind: "failed", message: answer.error.message });
+    }
+    return answer;
   }, [pages]);
+  // The container's sweep main ran at app start (once the container was up): re-read once it is
+  // done, so a session it proved ended shows Ended with *Resume here* without anyone asking.
+  useEffect(() => {
+    let live = true;
+    void window.jkb.sessions.sweep("start").then((a) => {
+      if (live && (a.ok || (a.ended?.length ?? 0) > 0)) void load();
+    });
+    return () => {
+      live = false;
+    };
+  }, [load]);
+  /** *Check again*, from *Live elsewhere*: the sweep, then a re-read; what to say if it is still live. */
+  const checkSession = useCallback(
+    async (session: string): Promise<string | undefined> =>
+      (
+        await checkAgain(
+          () => window.jkb.sessions.sweep("again"),
+          load,
+          (a) => !a.ok || a.value.holders.some((h) => h.session === session && h.endedAt === null),
+        )
+      ).notice,
+    [load],
+  );
   const loadDesignPrompts = useCallback(async () => {
     const mine = ++promptGeneration.current;
     const answer = await loadPrompts(op);
@@ -163,7 +189,9 @@ export function SessionsTab(): React.JSX.Element {
     [listing, needs.records, prompts],
   );
   const now = Date.now();
-  const { strip, more: liveMore } = useMemo(() => stripOf(rows, pinned, selected), [rows, pinned, selected]);
+  // A live session not seen for 7 days leaves the strip for *More sessions*' "Not seen since" (`isStale`),
+  // judged as of the render that read the listing, like the ended groups below.
+  const { strip, more: liveMore, stale } = useMemo(() => stripOf(rows, pinned, selected, Date.now()), [rows, pinned, selected]);
   // A session the app just launched may not be in the registry yet: its terminal stands for it.
   const launched = selected === undefined ? undefined : paneTerminals.find((e) => e.spec.sessionUuid === selected);
   const row =
@@ -203,10 +231,10 @@ export function SessionsTab(): React.JSX.Element {
 
   // The sessions named: the strip's, and the ended ones *More sessions* lists for the last 7 days.
   const named = useMemo(() => {
-    const out: SessionRow[] = [...strip, ...liveMore, ...ended.groups.flatMap((g) => g.rows)];
+    const out: SessionRow[] = [...strip, ...liveMore, ...stale, ...ended.groups.flatMap((g) => g.rows)];
     if (row !== undefined && !out.includes(row)) out.push(row);
     return out;
-  }, [strip, liveMore, ended, row]);
+  }, [strip, liveMore, stale, ended, row]);
 
   // Each named session's checkout, read once per directory: its branch and repo for `session.summary`.
   useEffect(() => {
@@ -379,6 +407,7 @@ export function SessionsTab(): React.JSX.Element {
           {more && (
             <MoreSessions
               live={liveMore}
+              stale={stale}
               groups={ended.groups}
               older={ended.older}
               cards={cards}
@@ -387,7 +416,8 @@ export function SessionsTab(): React.JSX.Element {
               truncated={listing.kind === "loaded" && listing.value.truncated}
               onFurther={() => setPages((n) => n + MAX_PAGES)}
               onPick={(r) => {
-                if (!r.live) setPinned((p) => (p.includes(r.session) ? p : [...p, r.session]));
+                // An ended session, or a live one not seen for 7 days, takes a chip only once picked.
+                if (!r.live || stale.includes(r)) setPinned((p) => (p.includes(r.session) ? p : [...p, r.session]));
                 pick(r.session);
                 setMore(false);
               }}
@@ -457,6 +487,7 @@ export function SessionsTab(): React.JSX.Element {
                 shown={shown}
                 name={nameFor(row)}
                 onTask={(uid) => void openTask(uid)}
+                onCheckAgain={() => checkSession(row.session)}
               />
             )}
             {overlay !== undefined && overlay.kind !== "timeline" && (
@@ -708,12 +739,14 @@ function HoldsList({ card, onTask, onClose }: { readonly card: SessionCard; read
 
 /**
  * *More sessions*: floats over the terminal and never resizes it. A search box over task title,
- * design, branch and what the session did; the live sessions past the strip; the sessions that ended
- * in the last 7 days, by day; and *Older than 7 days*, which reads further back. A session whose
- * directory is gone is greyed: it cannot be resumed.
+ * design, branch and what the session did; the live sessions past the strip; the live ones not seen
+ * for 7 days, under *Not seen since* with the date each was last seen (not ended: nothing proves it);
+ * the sessions that ended in the last 7 days, by day; and *Older than 7 days*, which reads further
+ * back. A session whose directory is gone is greyed: it cannot be resumed.
  */
 export function MoreSessions({
   live,
+  stale,
   groups,
   older,
   cards,
@@ -725,6 +758,7 @@ export function MoreSessions({
   onClose,
 }: {
   readonly live: readonly SessionRow[];
+  readonly stale: readonly SessionRow[];
   readonly groups: readonly { readonly label: string; readonly rows: readonly SessionRow[] }[];
   readonly older: readonly SessionRow[];
   readonly cards: ReadonlyMap<string, SessionCard>;
@@ -761,7 +795,11 @@ export function MoreSessions({
         <button type="button" className="more-row" onClick={() => onPick(r)} title={r.session}>
           <span className="more-name">{name(r)}</span>
           <span className="muted">
-            {r.live ? "live" : `${r.endedAt === null ? "" : clock(r.endedAt)} ${endedWhy(r.endReason)}`}
+            {r.live
+              ? stale.includes(r) && r.seenAt !== null
+                ? `not seen since ${new Date(r.seenAt).toLocaleDateString()}`
+                : "live"
+              : `${r.endedAt === null ? "" : clock(r.endedAt)} ${endedWhy(r.endReason)}`}
             {c?.branch !== null && c?.branch !== undefined && ` · ${c.branch}`}
             {gone && " · directory gone: cannot be resumed"}
           </span>
@@ -786,6 +824,16 @@ export function MoreSessions({
             <h3>Live</h3>
             <ul>
               {live.filter(hit).map((r) => (
+                <Row key={r.session} r={r} />
+              ))}
+            </ul>
+          </>
+        )}
+        {stale.filter(hit).length > 0 && (
+          <>
+            <h3 title="The registry still holds these live, but they have not been seen for 7 days: nothing proves them ended">Not seen since…</h3>
+            <ul aria-label="Not seen for 7 days">
+              {stale.filter(hit).map((r) => (
                 <Row key={r.session} r={r} />
               ))}
             </ul>

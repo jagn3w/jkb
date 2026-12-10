@@ -36,7 +36,8 @@ function useDirectoryGone(cwd: string, ask: boolean): boolean | undefined {
  * unmounted, so its size, and every session it holds, is never touched by what is shown here.
  * - **Live elsewhere**: the registry holds it live and the app has no terminal for it. Its tasks,
  *   requests and agents' last events; Resume is not offered while it has been seen in the last 30
- *   minutes, and after that *Resume here anyway* sits behind a confirm naming its directory.
+ *   minutes, and after that *Resume here anyway* sits behind a confirm naming its directory. *Check
+ *   again* runs the container's session sweep and re-reads: a session it proves ended becomes Ended.
  * - **Ended**: *Resume here*, through `sessionResumeSpec` (`sessionAction`). A session whose directory
  *   is gone is greyed: `claude --resume` finds a session by its directory.
  */
@@ -48,6 +49,7 @@ export function TerminalArea({
   shown,
   name,
   onTask,
+  onCheckAgain,
 }: {
   readonly row: SessionRow;
   readonly card: SessionCard | undefined;
@@ -57,6 +59,11 @@ export function TerminalArea({
   readonly shown: boolean;
   readonly name: string;
   readonly onTask: (uid: string) => void;
+  /**
+   * *Check again*: the container's sweep, then a re-read of the registry (`checkAgain`). Answers what
+   * to say when the session is still live; a session it proved ended comes back Ended.
+   */
+  readonly onCheckAgain: () => Promise<string | undefined>;
 }): React.JSX.Element {
   const terminals = useTerminals();
   // The rule re-attach records by: only a terminal starting or running the session owns it.
@@ -76,7 +83,15 @@ export function TerminalArea({
   const misplaced = paneToShow(area, terminals.state.pane);
   const gone = useDirectoryGone(row.cwd, area.kind === "ended");
   const [notice, setNotice] = useState<string | undefined>(undefined);
+  const [checking, setChecking] = useState(false);
   useEffect(() => setNotice(undefined), [row.session]);
+  const check = (): void => {
+    setChecking(true);
+    setNotice(undefined);
+    void onCheckAgain()
+      .then((note) => setNotice(note))
+      .finally(() => setChecking(false));
+  };
 
   const resume = (anyway: boolean): void => {
     const roots = terminals.roots;
@@ -130,6 +145,15 @@ export function TerminalArea({
           <Holds card={card} onTask={onTask} />
           <Waiting requests={requests} />
           <LastEvents card={card} />
+          <button
+            type="button"
+            className="bar-button"
+            disabled={checking}
+            onClick={check}
+            title="Run the container's session sweep, which proves a session ended when its process is gone, then read the registry again"
+          >
+            {checking ? "Checking…" : "Check again"}
+          </button>
           {area.resumable ? (
             <button type="button" className="bar-button" disabled={!isSessionUuid(row.session)} onClick={() => resume(true)}>
               Resume here anyway…

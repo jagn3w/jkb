@@ -53,6 +53,7 @@ import { DaemonClient } from "./daemon";
 import { DesignFeeds } from "./designFeeds";
 import { ExecFeed } from "./execFeed";
 import { ExecRunner, bootId, machineBase, machineDiff, machineFindProgram, machinePin, readFullLog, readProgramFile } from "./execRun";
+import { SessionSweeper } from "./sessionSweep";
 import { rendererSource } from "./devRenderer";
 import { gitPlace } from "./gitPlace";
 import { NotifyFeed } from "./notifyFeed";
@@ -169,6 +170,20 @@ const execRunner = new ExecRunner({
   pid: process.pid,
   boot: bootId(),
   home: accountHome(),
+  log: (message) => process.stderr.write(`code-factory: ${message}\n`),
+});
+
+/**
+ * The container's session sweep (`jkb notify sweep`), run headless in the container on the run
+ * requests' path: at app start once the container is up, and on the Sessions tab's *Check again*.
+ */
+const sessionSweeper = new SessionSweeper({
+  roots: terminalRoots,
+  runHeadless: (spec, run) => terminals.runHeadless(spec, run),
+  containerRunning: async () => {
+    const s = await containerKit.status();
+    return s.ok && s.value.container?.state === "running";
+  },
   log: (message) => process.stderr.write(`code-factory: ${message}\n`),
 });
 
@@ -333,6 +348,11 @@ function registerBridge(): void {
   ipcMain.handle(BRIDGE_CHANNELS.sessionsPlace, (event, cwd: unknown) => {
     assertTrusted(event);
     return gitPlace(cwd, terminalRoots);
+  });
+  // The container's session sweep: the start's (run once, in `whenReady`), or one now (*Check again*).
+  ipcMain.handle(BRIDGE_CHANNELS.sessionsSweep, (event, when: unknown) => {
+    assertTrusted(event);
+    return when === "start" ? sessionSweeper.atStart() : sessionSweeper.sweep();
   });
 
   // Run requests: the renderer names an id; main does the rest (`execRun.ts`) and runs the program
@@ -541,6 +561,9 @@ if (refusal !== undefined) {
     void notePendingInstall();
     // Runs a quit or a crash left `running`: their PTYs died with that app.
     void execRunner.reconcile();
+    // ...and the sessions their terminals ran: a killed `claude` sends no `SessionEnd`, so the
+    // container's sweep proves them ended, and the Sessions tab offers Resume at once.
+    void sessionSweeper.atStart();
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });

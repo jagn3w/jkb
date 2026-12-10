@@ -50,6 +50,7 @@ export const BRIDGE_CHANNELS = {
   /** main → renderer: a session's notification moved, or the feed's standing changed. */
   notifyEvent: "jkb:notify:event",
   sessionsPlace: "jkb:sessions:place",
+  sessionsSweep: "jkb:sessions:sweep",
   execRun: "jkb:exec:run",
   execPreview: "jkb:exec:preview",
   execLog: "jkb:exec:log",
@@ -162,7 +163,22 @@ export interface SessionsBridge {
    * read from git's files by main. Only directories under the repos mount are looked at.
    */
   place(cwd: string): Promise<TerminalResult<GitPlace>>;
+  /**
+   * The container's session sweep (`jkb notify sweep`, run headless in the container by main): `start`
+   * answers the one main ran at app start, once the container was up; `again` (*Check again*) runs one
+   * now, or joins the one running. Re-read the registry after either: a session it proved ended is
+   * Ended.
+   */
+  sweep(when: SweepWhen): Promise<SweepAnswer>;
 }
+
+/** Which sweep `window.jkb.sessions.sweep` asks for. */
+export type SweepWhen = "start" | "again";
+
+/** What a sweep did: the sessions whose process it proved gone and ended, or why it did not finish. */
+export type SweepAnswer =
+  | { readonly ok: true; readonly ended: readonly string[] }
+  | { readonly ok: false; readonly error: string; readonly ended?: readonly string[] };
 
 /** What Run would do for a request now (main's `ExecRunner.preview`): shown before Run is clicked. */
 export interface ExecPreview {
