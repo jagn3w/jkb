@@ -484,10 +484,9 @@ fn card(
     let repo = hint.repo.clone().or_else(|| recorded(FACET_REPO));
 
     let prompt = prompts::of_session(conn, session)?;
-    let names = claude_session::names::get(conn, session)?;
     let name = name_of(
         conn,
-        &names,
+        session,
         &holds,
         prompt.as_ref(),
         branch.as_deref(),
@@ -538,13 +537,14 @@ fn waits_on(conn: &Connection, task: ItemId) -> Result<Vec<TaskRef>> {
 /// and start time. The one place a session's name is chosen.
 fn name_of(
     conn: &Connection,
-    names: &claude_session::names::Names,
+    session: &str,
     holds: &[Hold],
     prompt: Option<&prompts::PromptRecord>,
     branch: Option<&str>,
     repo: Option<&str>,
     started_at_ms: Option<i64>,
 ) -> Result<SessionName> {
+    let names = claude_session::names::get(conn, session)?;
     if let Some(name) = &names.operator {
         return Ok(SessionName::Operator { name: name.clone() });
     }
