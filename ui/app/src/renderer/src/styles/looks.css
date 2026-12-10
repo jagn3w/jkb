@@ -5,8 +5,9 @@
  *   .link       goes somewhere: full ink, a solid underline, the pointer. `data-leaves` (it leaves
  *               the tab) ends it in ↗. Clicking it is a jump, recorded for the app-wide Back.
  *   .explained  waits behind a dotted underline in the muted ink, with the help cursor. The only thing
- *               that opens a hover card (.explain-card): after the delay, and also on keyboard focus.
- *               Clicking it does nothing. `.explained-mark` is a glyph's dotted ring.
+ *               that opens the app's one hover card (.explain-card, drawn by `ExplainCard`): after the
+ *               delay on hover, and on keyboard focus. Clicking it does nothing of its own.
+ *               `.explained-mark` is a glyph's dotted ring.
  *   buttons     act here, in their own frame (--look-button-frame; .bar-button and the rest).
  * Plain text, rows and badges with none of these looks open no card and change no cursor.
  */
@@ -31,7 +32,6 @@
 }
 
 .explained {
-  position: relative;
   text-decoration-line: underline;
   text-decoration-style: var(--look-explain-line);
   text-decoration-color: var(--look-explain-ink);
@@ -49,36 +49,45 @@
   cursor: var(--look-explain-cursor);
 }
 
-.explain-card {
+/* An explained element's text, for `aria-describedby`: always in the page, never on screen. */
+.explain-text {
   position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  z-index: 3;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* The app's one hover card (`ExplainCard`), on the viewport: nothing scrolled or clipped can cut it
+ * off, and there is never a second. Until it is measured and placed it is not seen. */
+.explain-card {
+  position: fixed;
+  z-index: 100;
   width: max-content;
   max-width: 40ch;
   padding: var(--space-1) var(--space-2);
   font-family: var(--font-ui);
   font-size: var(--text-sm);
   font-weight: 400;
+  line-height: var(--leading);
   color: var(--ink);
   text-align: left;
-  text-transform: none;
-  letter-spacing: normal;
   white-space: normal;
+  overflow-wrap: anywhere;
   background: var(--bg);
   border: var(--hairline-width) solid var(--hairline-strong);
   border-radius: var(--radius);
-  visibility: hidden;
-  opacity: 0;
   pointer-events: none;
 }
 
-.explained:hover > .explain-card,
-.explained:focus > .explain-card,
-:focus-visible > .explained > .explain-card {
-  visibility: visible;
-  opacity: 1;
-  transition:
-    opacity 0s var(--look-explain-delay),
-    visibility 0s var(--look-explain-delay);
+.explain-card[hidden] {
+  display: none;
+}
+
+.explain-card:not([data-placed]) {
+  visibility: hidden;
 }

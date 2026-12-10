@@ -485,7 +485,9 @@ export function SessionsTab(): React.JSX.Element {
                   }
                 }}
               >
-                <span className="chip-name">{e.spec.title}</span>
+                <Explained text={EXPLAIN.full.name(e.spec.title)} focusable={false}>
+                  <span className="chip-name">{e.spec.title}</span>
+                </Explained>
               </button>
             </span>
           ))}
@@ -813,7 +815,7 @@ export function SessionHeader({
             {card === undefined ? (
               <span className="session-name">{name}</span>
             ) : (
-              <Explained text={EXPLAIN.sessions.name(card.name)}>
+              <Explained text={EXPLAIN.sessions.name(card.name, name)}>
                 <span className="session-name">{name}</span>
               </Explained>
             )}
@@ -943,7 +945,9 @@ export function TerminalHeader({ entry, onEnd }: { readonly entry: TerminalEntry
   return (
     <header className="session-header">
       <div className="session-header-line">
-        <h2>{entry.spec.title}</h2>
+        <h2>
+          <Explained text={EXPLAIN.full.name(entry.spec.title)}>{entry.spec.title}</Explained>
+        </h2>
         <span className="spacer" />
         <div className="session-menu-anchor">
           <button type="button" className="bar-button" aria-haspopup="menu" aria-expanded={menu} aria-label="Session menu" onClick={() => setMenu(!menu)}>
@@ -1008,7 +1012,9 @@ export function Chip({
             <span className="needs-dot" aria-label="needs you" />
           </Explained>
         )}
-        <span className="chip-name">{name}</span>
+        <Explained text={EXPLAIN.full.name(name)} focusable={false}>
+          <span className="chip-name">{name}</span>
+        </Explained>
         {ink.kind === "stalled" && (
           <Explained text={EXPLAIN.sessions.chipStalled} focusable={false}>
             <span className="chip-stalled">{ink.text}</span>
@@ -1086,7 +1092,14 @@ export function MoreSessions({
               ? stale.includes(r) && r.seenAt !== null
                 ? `not seen since ${new Date(r.seenAt).toLocaleDateString()}`
                 : "live"
-              : `${r.endedAt === null ? "" : clock(r.endedAt)} ${endedWhy(r.endReason)}`}
+              : (
+                <>
+                  {r.endedAt === null ? "" : clock(r.endedAt)}{" "}
+                  <Explained text={EXPLAIN.sessions.ended} focusable={false}>
+                    {endedWhy(r.endReason)}
+                  </Explained>
+                </>
+              )}
             {c?.branch !== null && c?.branch !== undefined && ` · ${c.branch}`}
             {gone && " · directory gone: cannot be resumed"}
           </span>

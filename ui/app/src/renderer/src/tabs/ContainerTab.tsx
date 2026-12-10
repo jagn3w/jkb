@@ -48,20 +48,24 @@ function Stamp({ image }: { readonly image: ImageStamp | null }): React.JSX.Elem
   return (
     <dl className="container-facts">
       <dt>
-        <Explained text={EXPLAIN.container.imageId}>Image</Explained>
+        <Explained text={EXPLAIN.container.imageId(image.id)}>Image</Explained>
       </dt>
       <dd>
-        <code>{shortId(image.id)}</code>
+        <Explained text={EXPLAIN.container.imageId(image.id)}>
+          <code>{shortId(image.id)}</code>
+        </Explained>
       </dd>
       <dt>Built</dt>
       <dd>
         <When at={image.builtAt} />
       </dd>
       <dt>
-        <Explained text={EXPLAIN.container.source}>Source</Explained>
+        <Explained text={EXPLAIN.container.source(image.sourceCommit)}>Source</Explained>
       </dt>
       <dd>
-        <code>{shortCommit(image.sourceCommit)}</code>
+        <Explained text={EXPLAIN.container.source(image.sourceCommit)}>
+          <code>{shortCommit(image.sourceCommit)}</code>
+        </Explained>
         {image.sourceBranch !== null && <span className="muted"> on {image.sourceBranch}</span>}
       </dd>
     </dl>
@@ -309,13 +313,17 @@ export function ContainerTab(): React.JSX.Element {
                         </dt>
                         <dd>{current.container.state}</dd>
                         <dt>
-                          <Explained text={EXPLAIN.container.args}>Start settings</Explained>
+                          <Explained text={EXPLAIN.container.args(current.container.argsHash, current.wantArgsHash)}>Start settings</Explained>
                         </dt>
                         <dd data-drift={current.drift.args ?? undefined}>
                           {DRIFT_TEXT[current.drift.args ?? "unknown"]}
                           <span className="muted">
                             {" "}
-                            (<code>{current.container.argsHash?.slice(0, 12) ?? "none"}</code> vs <code>{current.wantArgsHash.slice(0, 12)}</code>)
+                            (
+                            <Explained text={EXPLAIN.container.args(current.container.argsHash, current.wantArgsHash)}>
+                              <code>{current.container.argsHash?.slice(0, 12) ?? "none"}</code> vs <code>{current.wantArgsHash.slice(0, 12)}</code>
+                            </Explained>
+                            )
                           </span>
                         </dd>
                         <dt>

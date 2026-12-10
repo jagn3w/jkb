@@ -135,7 +135,9 @@ export function AgentPanel({
   return (
     <section className="agent-panel" aria-label={`Agent ${agent.name}`}>
       <header className="pane-bar">
-        <h2>{agent.name}</h2>
+        <h2>
+          <Explained text={EXPLAIN.full.name(agent.name)}>{agent.name}</Explained>
+        </h2>
         <Explained text={EXPLAIN.workflows.agentSource}>
           <span className="agent-source" data-source={agent.source}>
             {packaged ? "packaged" : agent.overrides_packaged ? "copy" : "operator's"} · v{agent.version}

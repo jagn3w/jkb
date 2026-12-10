@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { DaemonStatus } from "./DaemonStatus";
+import { ExplainCard } from "./ExplainCard";
 import { Explained } from "./Explained";
 import { EXPLAIN } from "./explain";
 import { RequestsProvider, useRequests } from "./executions/RequestsProvider";
@@ -82,14 +83,19 @@ export function App(): React.JSX.Element {
   // A launch or resume that brings the Sessions tab forward is a jump like any other, and so is a
   // shell opened from elsewhere (*Shell here*) bringing the Shells tab forward.
   const showTerminal = useCallback((placement: Placement) => jump(placement === "pane" ? "sessions" : "shells"), [jump]);
+  // The app's one hover card sits at the root, outside every pane: nothing scrolled or clipped can
+  // cut it off (the shell design, "A link and an explanation look different").
   return (
-    <TerminalProvider onShow={showTerminal}>
-      <NeedsInputProvider>
-        <RequestsProvider>
-          <Shell active={active} show={show} jump={jump} history={history} />
-        </RequestsProvider>
-      </NeedsInputProvider>
-    </TerminalProvider>
+    <>
+      <TerminalProvider onShow={showTerminal}>
+        <NeedsInputProvider>
+          <RequestsProvider>
+            <Shell active={active} show={show} jump={jump} history={history} />
+          </RequestsProvider>
+        </NeedsInputProvider>
+      </TerminalProvider>
+      <ExplainCard />
+    </>
   );
 }
 

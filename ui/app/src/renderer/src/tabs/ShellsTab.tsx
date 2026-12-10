@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ConfirmEnd } from "../ConfirmEnd";
+import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { closePlan, closeShellWords, shellEntries } from "../terminal/state";
 import { RestartButton, StatusNote, TargetBadge } from "../terminal/TerminalChrome";
@@ -72,7 +73,9 @@ export function ShellsTab(): React.JSX.Element {
                 }
               }}
             >
-              <span className="terminal-title">{e.spec.title}</span>
+              <Explained text={EXPLAIN.full.name(e.spec.title)} focusable={false}>
+                <span className="terminal-title">{e.spec.title}</span>
+              </Explained>
               <TargetBadge target={e.spec.target} />
               <StatusNote entry={e} />
               <button

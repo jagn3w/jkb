@@ -211,11 +211,13 @@ function RequestCard({ request, session, onReview }: { readonly request: ExecVie
   return (
     <article className="request-card" aria-label={`Run request ${request.id}`} data-state={request.state}>
       <p className="request-command">
-        <code>{commandLine(request.argv, summary)}</code>
+        <Explained text={EXPLAIN.full.command(view.argv.map((a) => a.text).join(" "))}>
+          <code>{commandLine(request.argv, summary)}</code>
+        </Explained>
       </p>
       <p className="request-where">
         <Target target={request.target} />{" "}
-        <Explained text={EXPLAIN.requests.dir}>
+        <Explained text={EXPLAIN.full.dir(escapeArg(request.dir))}>
           <span>{dirTailShown(request.dir)}</span>
         </Explained>
         {view.expiresIn !== undefined && (

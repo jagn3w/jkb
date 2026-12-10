@@ -691,7 +691,6 @@ function LanesView({
   const l = lanesOf(rows, timeline.tasks, nowMs, offsetMin);
   const span = l.end_ms - l.start_ms;
   const pct = (t: number): string => `${((t - l.start_ms) / span) * 100}%`;
-  const [hover, setHover] = useState<{ readonly text: string; readonly at: number } | undefined>(undefined);
   const [drag, setDrag] = useState<{ readonly from: number; readonly to: number } | undefined>(undefined);
   const [range, setRange] = useState<{ readonly from: number; readonly to: number } | undefined>(undefined);
   const timeAt = (e: React.MouseEvent<HTMLElement>): number => {
@@ -757,26 +756,17 @@ function LanesView({
                   style={{ left: pct(Math.min(shownRange.from, shownRange.to)), width: `${(Math.abs(shownRange.to - shownRange.from) / span) * 100}%` }}
                 />
               )}
+              {/* Each mark is explained by its event's sentence: the app's one card shows it. */}
               {lane.marks.map((m) => (
-                <span
+                <Explained
                   key={m.key}
-                  className="lane-mark explained-mark"
-                  data-kind={m.kind}
-                  data-alert={m.alert || undefined}
+                  text={EXPLAIN.history.event(m.text)}
+                  mark
+                  className="lane-mark"
                   style={{ left: pct(m.at_ms) }}
-                  aria-label={m.text}
-                  tabIndex={0}
-                  onMouseEnter={() => setHover({ text: m.text, at: m.at_ms })}
-                  onMouseLeave={() => setHover(undefined)}
-                  onFocus={() => setHover({ text: m.text, at: m.at_ms })}
-                  onBlur={() => setHover(undefined)}
+                  data={{ "data-kind": m.kind, "data-alert": m.alert ? "true" : undefined }}
                 />
               ))}
-              {hover !== undefined && lane.marks.some((m) => m.at_ms === hover.at && m.text === hover.text) && (
-                <span className="lanes-card" style={{ left: pct(hover.at) }}>
-                  {hover.text}
-                </span>
-              )}
             </div>
           </div>
         ))}

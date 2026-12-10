@@ -354,10 +354,10 @@ test("the Roles view lists every role, one with no agent as done by hand", () =>
   assert.doesNotMatch(row(html, "implementer"), /done by hand/);
   // A link to the template: its sentence is for a screen reader, and it opens no hover card (the link look).
   assert.match(row(html, "implementer"), /<button type="button" class="link" aria-description="task-swarm: Builds one piece of work\.">swarm-implementer<\/button>/);
-  assert.match(row(html, "reviewer"), /<code>jkb-reviewer<\/code> <span class="muted"><span class="explained" tabindex="0">\(agent type\)<span class="explain-card"/);
+  assert.match(row(html, "reviewer"), /<code>jkb-reviewer<\/code> <span class="muted"><span class="explained" tabindex="0" aria-describedby="[^"]+">\(agent type\)<span id="[^"]+" class="explain-text"/);
   assert.doesNotMatch(row(html, "reviewer"), /done by hand/);
   // A role with no template still shows its op classes, each with its sentence on hover.
-  assert.match(row(html, "systemic_reviewer"), /<li><span class="explained" tabindex="0">read<span class="explain-card" role="tooltip">Read the knowledge base[^<]*<\/span><\/span><\/li>/);
+  assert.match(row(html, "systemic_reviewer"), /<li><span class="explained" tabindex="0" aria-describedby="[^"]+">read<span id="[^"]+" class="explain-text">Read the knowledge base[^<]*<\/span><\/span><\/li>/);
   assert.match(row(html, "designer"), /submit_design/);
   assert.match(row(html, "designer"), /<td>design<\/td>/, "where it acts next");
 });
@@ -365,18 +365,18 @@ test("the Roles view lists every role, one with no agent as done by hand", () =>
 test("a toggle-controlled grant carries the toggle's name, and an unset one is off in this strategy", () => {
   const reviewed = strip(views.table(rolesFixture["design-reviewed"], loaded([])));
   const coordinator = row(reviewed, "coordinator");
-  const card = '<span class="explain-card" role="tooltip">[^<]*</span></span>';
-  assert.match(coordinator, new RegExp(`approve_design, reject_design<span class="explained" tabindex="0"><span class="role-toggle" data-on="false">approves_design \\(off in this strategy\\)</span>${card}`));
+  const card = '<span id="[^"]+" class="explain-text">[^<]*</span></span>';
+  assert.match(coordinator, new RegExp(`approve_design, reject_design<span class="explained" tabindex="0" aria-describedby="[^"]+"><span class="role-toggle" data-on="false">approves_design \\(off in this strategy\\)</span>${card}`));
   assert.match(coordinator, /Under this strategy, another role approves designs, not this one\./);
-  assert.match(coordinator, new RegExp(`land<span class="explained" tabindex="0"><span class="role-toggle" data-on="false">lands \\(off in this strategy\\)</span>${card}`));
+  assert.match(coordinator, new RegExp(`land<span class="explained" tabindex="0" aria-describedby="[^"]+"><span class="role-toggle" data-on="false">lands \\(off in this strategy\\)</span>${card}`));
   // A role no toggle can name carries no mark.
   assert.doesNotMatch(row(reviewed, "designer"), /role-toggle/);
 
   const coordinated = row(strip(views.table(rolesFixture.coordinated, loaded([]))), "coordinator");
-  assert.match(coordinated, new RegExp(`<li>approve_design<span class="explained" tabindex="0"><span class="role-toggle" data-on="true">approves_design</span>${card}</li>`));
+  assert.match(coordinated, new RegExp(`<li>approve_design<span class="explained" tabindex="0" aria-describedby="[^"]+"><span class="role-toggle" data-on="true">approves_design</span>${card}</li>`));
   assert.match(coordinated, /lands \(off in this strategy\)/);
   const autonomous = row(strip(views.table(rolesFixture.autonomous, loaded([]))), "coordinator");
-  assert.match(autonomous, new RegExp(`<li>land<span class="explained" tabindex="0"><span class="role-toggle" data-on="true">lands</span>${card}</li>`));
+  assert.match(autonomous, new RegExp(`<li>land<span class="explained" tabindex="0" aria-describedby="[^"]+"><span class="role-toggle" data-on="true">lands</span>${card}</li>`));
   assert.match(autonomous, /approves_design \(off in this strategy\)/);
 });
 

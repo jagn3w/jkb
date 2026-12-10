@@ -413,8 +413,8 @@ button.lanes-label:disabled {
   background: var(--surface-active);
 }
 
-/* A mark in a lane has an explanation (its event's sentence), so it carries the explanation look
- * (`explained-mark`, looks.css); the legend's marks open nothing and take no cursor. */
+/* A mark in a lane has an explanation (its event's sentence), so it is an explained element with the
+ * explanation look (`explained-mark`, looks.css); the legend's marks open nothing and take no cursor. */
 .lane-mark {
   position: absolute;
   top: 4px;
@@ -456,30 +456,6 @@ button.lanes-label:disabled {
   top: 0;
   margin: 0 2px 0 0;
   vertical-align: middle;
-}
-
-.lanes-card {
-  position: absolute;
-  top: 20px;
-  z-index: 2;
-  max-width: 48ch;
-  padding: 2px var(--space-1);
-  font-size: var(--text-sm);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  background: var(--bg);
-  border: var(--hairline-width) solid var(--hairline-strong);
-  border-radius: var(--radius);
-  pointer-events: none;
-  opacity: 0;
-  animation: lanes-card-in 0s 400ms forwards;
-}
-
-@keyframes lanes-card-in {
-  to {
-    opacity: 1;
-  }
 }
 
 .lanes-selection {

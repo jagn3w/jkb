@@ -48,6 +48,7 @@ const css = fs
   .filter((f) => f.endsWith(".css"))
   .map((f) => ({ file: f, text: fs.readFileSync(path.join(renderer, "styles", f), "utf8") }));
 const { EXPLAIN, FACTS, explainFact, nameSource } = await load(path.join(renderer, "explain.ts"));
+const hover = await load(path.join(renderer, "hoverCard.ts"));
 
 /** The JSX expression in braces that starts at `open` (the index of its `{`), braces balanced. */
 function braced(text, open) {
@@ -150,7 +151,6 @@ test("every key the renderer asks explain.ts for exists", () => {
 
 /** Samples for the explanations that take facts; anything else is called with plain words. */
 const SAMPLES = {
-  "sessions.name": [[{ rung: "task", uid: "t", title: "x", more: 2 }], [{ rung: "operator", name: "n" }], [{ rung: "claude_title", title: "t" }], [{ rung: "first_message", text: "t" }], [{ rung: "branch", branch: "b" }], [{ rung: "prompt" }], [{ rung: "started" }], [{ rung: "other" }]],
   "sessions.badge": [["terminal", { kind: "count", n: 2, alert: true }], ["work", { kind: "count", n: 1, alert: true }], ["history", { kind: "dot" }]],
   "requests.checked": [[{ confirmed: false, checkedAt: 0, computedAt: 0 }], [{ confirmed: true, checkedAt: 60_000, computedAt: 0 }], [{ confirmed: true, checkedAt: 0, computedAt: 0 }]],
   "history.chipLabels": [[{ moves: "Moves", reviews: "Reviews", runs: "Runs", prompts: "Prompts", problems: "Problems" }, ["moves", "reviews", "runs", "prompts", "problems"]]],
@@ -167,6 +167,15 @@ const SAMPLES = {
   "work.phase": [["implement", "design-reviewed"], ["review", null]],
   "workflows.strategyGraph": [["A written design goes straight to implementation."]],
   "workflows.graphPath": [["design → implement → review"]],
+  "history.event": [["Ran ./scripts/check.sh — exit 1 in 2m"], ["Task A moved to review."]],
+  "sessions.name": [[{ rung: "task", uid: "t", title: "x", more: 2 }, "Write the parser"], [{ rung: "operator", name: "n" }, "n"]],
+  "container.imageId": [["sha256:0123456789abcdef"]],
+  "container.source": [["0123456789abcdef"], [null]],
+  "container.args": [["a1b2c3", "d4e5f6"], [null, "d4e5f6"]],
+  "full.name": [["Write the parser"]],
+  "full.command": [["git push origin task/parser"]],
+  "full.dir": [["/workspaces/jkb"]],
+  "full.where": [["task:a", "/workspaces/jkb"], [null, "/w"]],
 };
 
 /** Every explanation the module can say, by key. */
@@ -259,9 +268,17 @@ test("the three looks are design tokens, and each class takes its look from them
   const mark = rule(looks, ".explained-mark");
   assert.match(mark, /outline: var\(--hairline-width\) var\(--look-explain-line\) var\(--look-explain-ink\)/, "a glyph carries a dotted ring");
   assert.match(mark, /cursor: var\(--look-explain-cursor\)/);
-  // The card opens only on an explained element's hover or focus, after the delay.
-  assert.match(rule(looks, ".explain-card"), /visibility: hidden;[\s\S]*opacity: 0;/);
-  assert.match(looks, /\.explained:hover > \.explain-card,\n\.explained:focus > \.explain-card,\n:focus-visible > \.explained > \.explain-card \{[\s\S]*?var\(--look-explain-delay\)/);
+  // One card, on the viewport: nothing about it is placed relative to the element it explains, so no
+  // scrolling or clipping container can cut it off.
+  const card = rule(looks, ".explain-card");
+  assert.match(card, /position: fixed;/);
+  assert.doesNotMatch(explained, /position:/, "an explained element is not the card's frame");
+  assert.doesNotMatch(mark, /position:/);
+  assert.doesNotMatch(looks.replace(/\/\*[\s\S]*?\*\//g, ""), /\.explained[^{}]*\.explain-card/, "no selector puts the card inside an explained element");
+  assert.match(rule(looks, ".explain-text"), /clip-path: inset\(50%\)/, "the description a screen reader reads is in the page, not on screen");
+  assert.doesNotMatch(rule(looks, ".explain-text"), /visibility|display: none/, "and is never hidden from a screen reader");
+  // The delay the card waits is the token's.
+  assert.equal(`${hover.EXPLAIN_DELAY_MS}ms`, /--look-explain-delay: (\d+ms);/.exec(tokens)[1]);
   assert.match(rule(css.find((c) => c.file === "design.css").text, ".bar-button"), /border: var\(--look-button-frame\)/, "a button has its frame");
   // No other sheet makes its own link, help cursor or hover card.
   for (const { file, text } of css) {
@@ -270,27 +287,24 @@ test("the three looks are design tokens, and each class takes its look from them
     // A layout rule may place an explained element (`h2 > .explained`); its look and card are looks.css's.
     assert.doesNotMatch(text, /\.explain-card|\.explained(?:-mark)?:(?:hover|focus)|^\.explained(?:-mark)? \{/m, `${file}: the explanation look is looks.css's`);
     assert.doesNotMatch(text, /^(?:button\.link|\.link-button|\.work-link) \{/m, `${file}: a link of its own`);
+    // Nothing makes an explained element a frame for something positioned in it.
+    for (const m of text.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^}]*)\}/g)) {
+      if (/\.explained|\.explain-/.test(m[1])) assert.doesNotMatch(m[2], /position:/, `${file}: ${m[1].trim()} positions an explained element`);
+    }
   }
 });
 
-test("only the explanation look opens a hover card, and it opens on focus as well as hover", async () => {
-  // In the sources: the card is drawn by `Explained` alone; the one other card (a lane mark's
-  // event sentence, drawn where the mark stands) opens from an element with the explanation look.
+test("only the explanation look opens a hover card: one card, at the root, for every explained element", async () => {
+  // In the sources: `ExplainCard` draws the one card; nothing else draws a card or reacts to the
+  // pointer resting on it.
   for (const { file, text } of sources) {
-    // `Explained` draws it for React, and `explainedDom` the same element for the editor's own DOM.
-    if (file !== "Explained.tsx" && file !== "explainedDom.ts") {
-      assert.doesNotMatch(text, /explain-card|role="tooltip"|"tooltip"/, `${file} draws a hover card of its own`);
-    }
-    for (const m of text.matchAll(/onMouseEnter=/g)) {
-      const open = text.lastIndexOf("<", m.index);
-      const tag = text.slice(open, m.index);
-      assert.match(tag, /className="[^"]*\bexplained(?:-mark)?\b/, `${file}: an element that opens a card on hover has the explanation look`);
-      assert.match(text.slice(open, text.indexOf("/>", m.index)), /onFocus=/, `${file}: and opens it on focus too`);
-      assert.match(tag, /tabIndex=\{0\}/, `${file}: and can take the focus`);
-    }
+    if (file !== "ExplainCard.tsx") assert.doesNotMatch(text, /explain-card|role="tooltip"|"tooltip"/, `${file} draws a hover card of its own`);
+    assert.doesNotMatch(text, /onMouseEnter=|onMouseOver=|onPointerEnter=|onPointerOver=/, `${file}: only the app's one card reacts to the pointer resting`);
   }
-  // Rendered: the card is the explained element's own child, and the element takes the focus
-  // unless it sits in a control that takes it (then that control's focus shows it).
+  const app = sources.find((s) => s.file === "App.tsx").text;
+  assert.match(app, /<\/TerminalProvider>\s*<ExplainCard \/>\s*<\/>/, "the card is the root's last child, outside every pane");
+  // Rendered: an explained element carries the look and its text (for aria-describedby), no card;
+  // it takes the focus unless it sits in a control that takes it.
   const { html } = await load(
     path.join(renderer, "explain-render-entry.tsx"),
     `import { renderToString } from "react-dom/server";
@@ -304,16 +318,61 @@ test("only the explanation look opens a hover card, and it opens on focus as wel
        inBar: renderToString(<TargetBadge target="container" focusable />),
      };`,
   );
-  assert.match(html.text, /^<span class="explained" tabindex="0">landed<span class="explain-card" role="tooltip">Groups whose every task has landed/);
-  assert.match(html.mark, /^<span class="explained explained-mark" tabindex="0">●<span class="explain-card" role="tooltip">/);
-  assert.match(html.inTab, /^<span class="explained"><span class="target-badge" data-target="host">host<\/span><span class="explain-card" role="tooltip">[^<]*full access/);
-  assert.match(html.inBar, /^<span class="explained" tabindex="0">/);
-  for (const h of Object.values(html)) {
-    for (const m of h.matchAll(/<span class="explain-card"/g)) {
-      const before = h.slice(0, m.index);
-      assert.match(before, /<span class="explained[^"]*"[^>]*>(?:(?!<\/span>)[\s\S])*(?:<span[^>]*>[^<]*<\/span>)?$/, "a card sits in its explained element");
-    }
-  }
+  assert.match(html.text, /^<span class="explained" tabindex="0" aria-describedby="([^"]+)">landed<span id="\1" class="explain-text">Groups whose every task has landed/);
+  assert.match(html.mark, /^<span class="explained explained-mark" tabindex="0" aria-describedby="([^"]+)">●<span id="\1" class="explain-text">/);
+  assert.match(html.inTab, /^<span class="explained" aria-describedby="([^"]+)"><span class="target-badge" data-target="host">host<\/span><span id="\1" class="explain-text">[^<]*full access/);
+  assert.match(html.inBar, /^<span class="explained" tabindex="0" aria-describedby=/);
+  for (const h of Object.values(html)) assert.doesNotMatch(h, /explain-card/, "no element draws a card of its own");
+});
+
+/** A stand-in element: enough of the DOM for what the card reads (`hoverCard.ts`). */
+function el(classes, children = []) {
+  const node = {
+    classes: new Set(classes.split(" ").filter((c) => c !== "")),
+    children,
+    textContent: "",
+    parent: null,
+    classList: { contains: (c) => node.classes.has(c) },
+    matches: (sel) => sel === ".explained" && node.classes.has("explained"),
+    closest: (sel) => (node.matches(sel) ? node : (node.parent?.closest(sel) ?? null)),
+    querySelectorAll: (sel) => node.children.flatMap((c) => [...(c.matches(sel) ? [c] : []), ...c.querySelectorAll(sel)]),
+  };
+  for (const c of children) c.parent = node;
+  return node;
+}
+const said_ = (text) => Object.assign(el("explain-text"), { textContent: text });
+const explainedEl = (text, inner = []) => el("explained", [...inner, said_(text)]);
+
+test("the card says one explained element's text on hover, and one card with all of a control's parts on focus", () => {
+  const count = explainedEl("2 things wait on you.");
+  const dot = explainedEl("A run failed.");
+  const label = el("chip-name");
+  const button = el("subtab", [label, count, dot]);
+  // The pointer: the innermost explained element around what it is over, and only that one.
+  assert.equal(hover.explainedAt(count.children[0]), count);
+  assert.equal(hover.explainedAt(label), undefined, "plain text opens nothing");
+  assert.equal(hover.textOf(count), "2 things wait on you.");
+  const nested = explainedEl("inner.");
+  const outer = explainedEl("outer.", [nested]);
+  assert.equal(hover.explainedAt(nested.children[0]), nested, "the innermost wins, never two");
+  assert.equal(hover.textOf(outer), "outer.", "an element's own text, not its parts'");
+  // The keyboard: an explained element's own text; a control's focus, ONE card with each part, in order.
+  assert.equal(hover.focusText(count), "2 things wait on you.");
+  assert.equal(hover.focusText(button), "2 things wait on you. A run failed.");
+  assert.equal(hover.focusText(el("bar-button", [label])), undefined, "a control with nothing explained opens nothing");
+});
+
+test("the card stands under what it explains, above it when there is no room below, and inside the window", () => {
+  const view = { width: 1000, height: 800 };
+  const size = { width: 300, height: 60 };
+  const box = (left, top, height = 16) => ({ left, top, right: left + 50, bottom: top + height });
+  assert.deepEqual(hover.placeCard(box(100, 100), size, view), { left: 100, top: 116 + hover.CARD_GAP }, "under it");
+  assert.deepEqual(hover.placeCard(box(100, 760), size, view), { left: 100, top: 760 - hover.CARD_GAP - 60 }, "above it at the bottom");
+  assert.equal(hover.placeCard(box(900, 100), size, view).left, 1000 - hover.CARD_MARGIN - 300, "kept inside on the right");
+  assert.equal(hover.placeCard(box(-20, 100), size, view).left, hover.CARD_MARGIN, "and on the left");
+  const tall = { width: 300, height: 790 };
+  const t = hover.placeCard(box(10, 400), tall, view);
+  assert.ok(t.top >= 0 && t.top + 790 <= 800, "a card taller than either side still stays in the window");
 });
 
 // ---- no native tooltips ---------------------------------------------------------------------------------

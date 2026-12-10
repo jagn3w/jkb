@@ -172,15 +172,19 @@ export function PromptsPane({
                       {p.launch}
                     </span>
                   </Explained>
-                  <span className="prompt-title">{p.title}</span>
+                  <Explained text={EXPLAIN.full.name(p.title)}>
+                    <span className="prompt-title">{p.title}</span>
+                  </Explained>
                   <button type="button" className="bar-button" onClick={() => resume(p)} aria-description={EXPLAIN.design.resumePrompt}>
                     Resume
                   </button>
                 </div>
                 <div className="prompt-meta muted">
                   <time dateTime={p.created_at}>{when(p.created_at)}</time>
-                  {p.subject !== null && <span> · {p.subject}</span>}
-                  <span> · {p.cwd}</span>
+                  <Explained text={EXPLAIN.full.where(p.subject, p.cwd)}>
+                    {p.subject !== null && <span> · {p.subject}</span>}
+                    <span> · {p.cwd}</span>
+                  </Explained>
                 </div>
               </li>
             ))}

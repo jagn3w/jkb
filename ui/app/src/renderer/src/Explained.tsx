@@ -1,33 +1,54 @@
-//! The one element that opens a hover card (the shell design, "A link and an explanation look
-//! different, and nothing else reacts to the pointer"): text with an explanation from `explain.ts`
-//! gets a dotted underline in the muted ink and the help cursor, and its card opens after 400 ms on
-//! hover and also on keyboard focus. Clicking it does nothing. The look is `looks.css`'s `.explained`.
+//! The one look that opens a hover card (the shell design, "A link and an explanation look different,
+//! and nothing else reacts to the pointer"): text with an explanation from `explain.ts` gets a dotted
+//! underline in the muted ink and the help cursor. Clicking it does nothing of its own.
+//!
+//! An explained element carries only the look and its text; it draws no card. The app has ONE card
+//! (`ExplainCard`, rendered once at the app's root and positioned on the viewport), which shows the
+//! text of whichever explained element is hovered — after the delay — or has the keyboard's focus.
+//! So no scrolling or clipping container can cut a card off, two cards never overlap, and the text
+//! is in the page all along: each explained element is `aria-describedby` its own visually hidden
+//! description node, which a screen reader reads whether or not a card is open.
+
+import { useId } from "react";
+
+import { EXPLAIN_TEXT_CLASS } from "./hoverCard";
 
 /**
- * Text with an explanation: the dotted underline, and the card on hover or focus.
+ * Text with an explanation: the dotted underline, and the app's one card on hover or keyboard focus.
  *
- * - `text` is always an `EXPLAIN.…` entry (or jkb's own description of a role, an op or a strategy):
- *   the UI never writes an explanation inline.
+ * - `text` is always an `EXPLAIN.…` entry (or jkb's own sentence about a thing it defines): the UI
+ *   never writes an explanation inline.
  * - `mark` is for a glyph or badge with no text to underline (●, ○, a dot, a bar): it carries a dotted
  *   ring instead, so it is marked like text.
- * - Inside a control that takes the focus itself (a sub-tab, a chip), `focusable={false}` keeps it out
- *   of the tab order: the card still opens on hover, and the control's own focus shows it.
+ * - Inside a control that takes the focus itself (a sub-tab, a chip, a row's button),
+ *   `focusable={false}` keeps it out of the tab order: hovering it still opens its card, and the
+ *   control's own keyboard focus opens one card with all of its explained parts.
+ * - `className`, `style` and `data` (its `data-*` attributes) place and style an element that is
+ *   itself the explained thing (a lane's mark).
  */
 export function Explained({
   text,
   children,
   focusable = true,
   mark = false,
+  className,
+  style,
+  data,
 }: {
   readonly text: string;
-  readonly children: React.ReactNode;
+  readonly children?: React.ReactNode;
   readonly focusable?: boolean;
   readonly mark?: boolean;
+  readonly className?: string;
+  readonly style?: React.CSSProperties;
+  readonly data?: Readonly<Record<`data-${string}`, string | undefined>>;
 }): React.JSX.Element {
+  const id = useId();
+  const classes = ["explained", ...(mark ? ["explained-mark"] : []), ...(className === undefined ? [] : [className])].join(" ");
   return (
-    <span className={mark ? "explained explained-mark" : "explained"} tabIndex={focusable ? 0 : undefined}>
+    <span className={classes} style={style} {...data} tabIndex={focusable ? 0 : undefined} aria-describedby={id}>
       {children}
-      <span className="explain-card" role="tooltip">
+      <span id={id} className={EXPLAIN_TEXT_CLASS}>
         {text}
       </span>
     </span>

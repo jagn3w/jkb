@@ -32,6 +32,16 @@ const detail = (said: string | undefined): string => {
 const count = (n: number, one: string, many: string): string => (n === 1 ? `1 ${one}` : `${n} ${many}`);
 
 export const EXPLAIN = {
+  // ---- a value shown cut short ---------------------------------------------------------------------
+  /** A name, a command or a path the layout cuts off: the card has all of it. */
+  full: {
+    name: (value: string) => `The full name: ${value}${/[.!?)]$/.test(value) ? "" : "."}`,
+    command: (value: string) => `The whole command, as it will run: ${value}${/[.!?)]$/.test(value) ? "" : "."}`,
+    dir: (value: string) => `The directory it runs in, as the session named it: ${value}${/[.!?)]$/.test(value) ? "" : "."}`,
+    where: (subject: string | null, dir: string) =>
+      `${subject === null ? "" : `What it was started on: ${subject}. `}Where it ran: ${dir}${/[.!?)]$/.test(dir) ? "" : "."}`,
+  },
+
   // ---- the top bar -------------------------------------------------------------------------------
   app: {
     /** The red dot on the Sessions tab. */
@@ -55,7 +65,7 @@ export const EXPLAIN = {
     branch: "The git branch checked out where this session runs.",
     role: "Opens Agents & rules: the role this session acts as, how many helper agents it started, and the strategy its tasks follow.",
     /** Where a session's name came from (Rust picks the source; this only says which). */
-    name: (n: SessionName) => nameSource(n),
+    name: (n: SessionName, shown: string) => `${shown}${/[.!?)]$/.test(shown) ? "" : "."} ${nameSource(n)}`,
     needWords: "What Claude in this terminal is waiting for, as it reported it: your answer to a question, or your permission to use a tool.",
     lastStep:
       "The last time this session or its agents moved a task, recorded a review, or filed a run request. Typing and tool calls in the terminal don't count.",
@@ -77,6 +87,8 @@ export const EXPLAIN = {
     resume: "Starts claude --resume for this session in the container, in its own directory, here in this pane.",
     resumeNotUuid: "Only a session whose id is a lowercase uuid can be resumed.",
     taskDimmed: "Dimmed: one of this session's agents works on the task, but the session has not claimed it.",
+    ended:
+      "How the session ended, as jkb recorded it: exited or cleared from inside Claude, closed, its process gone (found by a check, often after a rebuild), or you ended it here with End session.",
   },
 
   // ---- Sessions: the Work sub-tab ------------------------------------------------------------------
@@ -138,6 +150,8 @@ export const EXPLAIN = {
     } satisfies Record<JournalChip, string>,
     chipLabels: (labels: Readonly<Record<JournalChip, string>>, chips: readonly JournalChip[]) =>
       chips.map((c) => `${labels[c]}: ${EXPLAIN.history.chips[c]}`).join(" "),
+    /** A lane's mark: the event's own sentence, as the history says it. */
+    event: (sentence: string) => `${sentence.trim()}${/[.!?)]$/.test(sentence.trim()) ? "" : "."}`,
     planChart:
       "Each bar is a stretch of time: how many of the plan's tasks were open, in progress and done then. Cancelled tasks are counted apart and not drawn.",
   },
@@ -262,9 +276,11 @@ export const EXPLAIN = {
   // ---- Container ------------------------------------------------------------------------------------------
   container: {
     stamped: "When the image was built, as the kit's build recorded it. Not stamped: the image was built some other way.",
-    imageId: "The image's own id, shortened. Two images with the same id are the same image.",
-    source: "The commit of the kit the image was built from, and its branch.",
-    args: "Whether the container was started with the settings the kit asks for now. If they differ, Build starts it again with them.",
+    imageId: (id: string) => `The image's own id, shortened here; in full, ${id}. Two images with the same id are the same image.`,
+    source: (commit: string | null) =>
+      commit === null ? "The image does not record the commit of the kit it was built from." : `The commit of the kit the image was built from: ${commit}.`,
+    args: (have: string | null, want: string) =>
+      `Whether the container was started with the settings the kit asks for now; each side is a fingerprint of those settings. It was started with ${have ?? "none recorded"}, and the kit asks for ${want}. If they differ, Build starts it again with them.`,
     image: "Whether the container runs the image the tag names now. If it differs, the image was rebuilt since, and Build starts the container on it.",
     state: "What Docker says the container is doing: running, exited, or paused.",
     kit: "The kit is the set of scripts that builds and starts the container, installed apart from this checkout so nothing an agent changes here runs outside its sandbox.",
@@ -272,7 +288,8 @@ export const EXPLAIN = {
     /** What each action in the bar does, and why one cannot run now. */
     actions: (all: readonly { readonly label: string; readonly summary: string; readonly why: string | undefined }[]) =>
       all.map((a) => `${a.label}: ${a.summary}${a.why === undefined ? "" : detail(`Not now: ${a.why}`)}`).join(" "),
-    runState: "How the action ended: its exit code, the signal that stopped it, or that it is still running.",
+    runState:
+      "How the action stands: running (or stopping, after you pressed Stop), then how it ended — its exit code, stopped by you, ended by a signal, or that it did not start. Exit 0 is success.",
     stop: "Stops it: asks it to end, then forces it after 10 s. The next action can run once it has ended.",
     action: (summary: string, why: string | undefined) => (why === undefined ? summary : `${summary}${detail(`Not now: ${why}`)}`),
   },
