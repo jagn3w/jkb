@@ -28,6 +28,11 @@ async function load(entry) {
 const src = path.join(here, "..", "src");
 const { ContainerKit, machineKit, plain } = await load(path.join(src, "main", "container.ts"));
 const { parseSpec } = await load(path.join(src, "shared", "terminal.ts"));
+// Every module is loaded before the first test: a load left between tests can finish after the
+// tests before it have, when `after` has already removed the scratch directory it writes into.
+const { ActionGate, runAction, withRunEvent, hasEnded } = await load(path.join(src, "renderer", "src", "tabs", "containerRun.ts"));
+const runs = await load(path.join(src, "main", "containerRuns.ts"));
+const shown = await load(path.join(src, "shared", "containerRun.ts"));
 
 const STATUS = {
   schema: 1,
@@ -168,9 +173,6 @@ test("the Container tab runs each action headless through main, and opens no ter
   assert.match(tab, /withRunEvent\(rows, event\)/, "its rows follow main's events");
 });
 
-const { ActionGate, runAction, withRunEvent, hasEnded } = await load(path.join(src, "renderer", "src", "tabs", "containerRun.ts"));
-const runs = await load(path.join(src, "main", "containerRuns.ts"));
-const shown = await load(path.join(src, "shared", "containerRun.ts"));
 
 const view = (over = {}) => ({ id: 7, action: "build", label: "Build", startedAt: 1000, endedAt: null, exitCode: null, signal: null, error: null, stopped: false, ...over });
 
