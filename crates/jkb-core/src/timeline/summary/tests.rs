@@ -415,10 +415,11 @@ fn an_idle_role_token_session_is_reported_as_assumed_not_observed() {
     assert!(!main.live);
 }
 
-/// Without the caller's reading, the branch and repo are the one value the claimed tasks record —
-/// never one picked from several.
+/// The branch is only ever the caller's reading: a coordinator's tasks land one after another, so
+/// "the one branch its tasks record" flipped as they did. The repo is the one value the claimed
+/// tasks record — never one picked from several. Each hold carries its own branch.
 #[test]
-fn a_branch_is_taken_from_the_tasks_only_when_they_agree() {
+fn the_branch_is_only_the_callers_reading_and_each_hold_carries_its_own() {
     let db = db();
     let a = new_task(&db, "task:a", "A");
     let b = new_task(&db, "task:b", "B");
@@ -428,15 +429,18 @@ fn a_branch_is_taken_from_the_tasks_only_when_they_agree() {
         set_facet(c, m, a, FACET_REPO, "jkb").unwrap();
     });
     let card = one(&db, hint(S1), Vec::new());
-    assert_eq!(card.branch.as_deref(), Some("feat/a"));
+    assert_eq!(card.branch, None, "one task's branch is not the session's");
     assert_eq!(card.repo.as_deref(), Some("jkb"));
+    assert_eq!(card.holds[0].branch.as_deref(), Some("feat/a"));
     with(&db, move |c, m| {
         claim(c, b, S1, T0);
         set_facet(c, m, b, FACET_BRANCH, "feat/b").unwrap();
     });
     let card = one(&db, hint(S1), Vec::new());
-    assert_eq!(card.branch, None, "two branches: neither is guessed");
+    assert_eq!(card.branch, None);
     assert_eq!(card.repo.as_deref(), Some("jkb"));
+    let branches: Vec<Option<&str>> = card.holds.iter().map(|h| h.branch.as_deref()).collect();
+    assert_eq!(branches, [Some("feat/a"), Some("feat/b")]);
     let card = one(
         &db,
         SessionHint {
@@ -449,8 +453,69 @@ fn a_branch_is_taken_from_the_tasks_only_when_they_agree() {
     assert_eq!(
         card.branch.as_deref(),
         Some("feat/read"),
-        "the caller's reading wins"
+        "the caller's reading is the branch"
     );
+}
+
+/// A hold says where its work lands, its swarm group, its newest pull request, what it waits on
+/// (only what is not yet settled) and how many review rounds it has had: what the Work view draws.
+#[test]
+fn a_hold_carries_its_landing_group_pr_and_what_it_waits_on() {
+    use crate::lifecycle::TaskFacts;
+    use crate::transition::{self, Labels};
+    let db = db();
+    let a = new_task(&db, "task:a", "A");
+    let _dep = new_task(&db, "task:dep", "The dependency");
+    let done = new_task(&db, "task:done", "Done already");
+    with(&db, move |c, m| {
+        claim(c, a, S1, T0);
+        set_facet(c, m, a, super::FACET_SWARM_LEAD, "task:lead").unwrap();
+        crate::task::add_dependency(c, m, a, "task:dep").unwrap();
+        crate::task::add_dependency(c, m, a, "task:done").unwrap();
+        crate::task::set_status(c, m, done, jkb_types::TaskStatus::Done).unwrap();
+        let facts = TaskFacts::default();
+        transition::note(
+            c,
+            m,
+            a,
+            &facts,
+            &Labels {
+                branch: Some("swarm-task/a".into()),
+                onto: Some("fleet/x".into()),
+                ..Labels::default()
+            },
+        )
+        .unwrap();
+        transition::note(
+            c,
+            m,
+            a,
+            &facts,
+            &Labels {
+                pr_number: Some(83),
+                ..Labels::default()
+            },
+        )
+        .unwrap();
+    });
+    let h = one(&db, hint(S1), Vec::new()).holds.remove(0);
+    assert_eq!(h.onto.as_deref(), Some("fleet/x"));
+    assert_eq!(h.lead.as_deref(), Some("task:lead"));
+    assert_eq!(h.pr, Some(83));
+    let waits: Vec<(&str, &str)> = h
+        .waits_on
+        .iter()
+        .map(|t| (t.uid.as_str(), t.title.as_str()))
+        .collect();
+    assert_eq!(
+        waits,
+        [("task:dep", "The dependency")],
+        "a settled dependency is not waited on"
+    );
+    assert_eq!(h.review_rounds, 0);
+    // Older clients read none of it: each field is left out when it says nothing.
+    let json = serde_json::to_value(one(&db, hint(S1), Vec::new()).holds.remove(0)).unwrap();
+    assert!(json.get("branch").is_none() && json.get("review_rounds").is_none());
 }
 
 /// No sessions named: every live session the registry holds. A malformed id, or too many, is

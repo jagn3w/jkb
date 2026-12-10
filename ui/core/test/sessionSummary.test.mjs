@@ -71,6 +71,23 @@ test("session.summary decodes holds, strategies and agents, ignoring a field it 
   assert.equal(c.agents[0].assumed, false, "a live ticket's minter is observed");
   assert.equal(c.agents[1].assumed, false);
 
+  // An older daemon carries no landing facts: each reads as none.
+  assert.deepEqual(
+    [c.holds[0].branch, c.holds[0].onto, c.holds[0].lead, c.holds[0].pr, c.holds[0].waits_on, c.holds[0].review_rounds],
+    [null, null, null, null, [], 0],
+  );
+  const landing = { branch: "swarm-task/a", onto: "fleet/x", lead: "task:lead", pr: 83, waits_on: [{ uid: "task:d", title: "Dep" }], review_rounds: 2 };
+  const withLanding = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ ...card.holds[0], ...landing }] }] }));
+  assert.ok(withLanding.ok);
+  assert.deepEqual(
+    Object.fromEntries(Object.keys(landing).map((k) => [k, withLanding.value[0].holds[0][k]])),
+    landing,
+  );
+  assert.equal(
+    decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ ...card.holds[0], waits_on: [{ uid: 1 }] }] }] })).ok,
+    false,
+    "a malformed dependency is refused",
+  );
   assert.equal(decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ uid: 1 }] }] })).ok, false);
   assert.equal(decodeSessionSummaries(ok({ result: "timeline_sessions", sessions: [] })).ok, false);
   const failedOutcome = { ok: false, error: { code: "invalid", message: "m" } };

@@ -17,8 +17,12 @@
 //!
 //! **What the database cannot know, the caller says** (as every session op's caller does): a
 //! session's branch and repo are read from its checkout, which an op never reads. A caller that read
-//! them passes them as a [`SessionHint`]; without one, the branch is the one branch the session's
-//! claimed tasks record (else its bound tasks'), when they record exactly one.
+//! them passes them as a [`SessionHint`]. **The branch is only ever the caller's reading**: a
+//! session's tasks each record their own branch ([`Hold::branch`]), and a coordinator's tasks land
+//! one after another, so "the one branch its tasks record" flipped as they did. Without a reading
+//! the card has no branch, and a client says how many its tasks name instead. The repo is the
+//! caller's reading, else the one repo the session's claimed tasks record (else its bound tasks'),
+//! when they record exactly one: a repo does not change as tasks land.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -28,12 +32,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{invalid, last_events, ms, split_claims, summarize, Bindings, Held, SessionSummary};
 use crate::claude_session;
-use crate::design::{self, prompts};
+use crate::design::{self, prompts, TaskRef};
 use crate::location::{FACET_BRANCH, FACET_REPO};
 use crate::roles::{self, Role};
 use crate::workflow::store as wf;
 use crate::workflow::strategy::TOGGLES;
-use crate::{item, tag, Result};
+use crate::{edge, item, tag, transition, Result};
 
 /// The most sessions one `session.summary` names.
 pub const MAX_SUMMARY_SESSIONS: usize = 64;
@@ -207,7 +211,38 @@ pub struct Hold {
     /// Why its strategy could not be read: a stored spec from a newer jkb, say. Refused, never
     /// replaced by a guess.
     pub unreadable: Option<String>,
+    /// The branch its work is on: its one `branch=` facet. Absent when it records none (or, never
+    /// guessed, several), and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Where that work lands, as most recently recorded ([`transition::land_target`]): a staging or
+    /// integration branch. Absent when none is, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onto: Option<String>,
+    /// The swarm group it belongs to: its one `swarm-lead=` facet, the group's lead task. Absent
+    /// when it has none, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    /// The newest pull request its history records. Absent when none is, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<i64>,
+    /// Its `depends_on` targets that are not yet settled ([`crate::task::is_blocked`]'s rule), in
+    /// id order: what it waits on. Absent when none, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits_on: Vec<TaskRef>,
+    /// How many review rounds are recorded for it. Absent when none, and from an older daemon.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub review_rounds: usize,
 }
+
+/// `serde`'s skip for a count of nothing.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// The facet naming a task's swarm group by its lead task (the coordinator's `swarm-lead=`).
+pub const FACET_SWARM_LEAD: &str = "swarm-lead";
 
 /// One agent acting in a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,7 +277,7 @@ pub struct SessionCard {
     pub summary: SessionSummary,
     /// What it is called.
     pub name: SessionName,
-    /// The branch it works on: its caller's reading, else the one its tasks record.
+    /// The branch its checkout is on, as its caller read it; never taken from its tasks.
     pub branch: Option<String>,
     /// The repo key: its caller's reading, else the one its tasks record.
     pub repo: Option<String>,
@@ -362,6 +397,7 @@ fn card(
     }
     let metas = item::get_many(conn, &order)?;
     let tags = tag::applications_for(conn, &order)?;
+    let reviews = crate::reviews::state_for(conn, &order)?;
     let mut holds = Vec::new();
     for id in &order {
         let Some(meta) = metas.get(id) else { continue };
@@ -388,11 +424,20 @@ fn card(
                 .collect(),
             strategy,
             unreadable,
+            branch: only(tags.get(id), FACET_BRANCH),
+            onto: transition::land_target(conn, *id)?,
+            lead: only(tags.get(id), FACET_SWARM_LEAD),
+            pr: transition::history(conn, *id)?
+                .into_iter()
+                .rev()
+                .find_map(|r| r.labels.pr_number),
+            waits_on: waits_on(conn, *id)?,
+            review_rounds: reviews.get(id).map_or(0, |r| r.namespaces.len()),
         });
     }
 
-    // What the tasks record, for a caller that read nothing: the one value the claimed tier records,
-    // else the one the bound tier does.
+    // The repo the tasks record, for a caller that read nothing: the one value the claimed tier
+    // records, else the one the bound tier does. Never the branch: see the module's doc.
     let recorded = |facet: &str| -> Option<String> {
         for claimed in [true, false] {
             let values: BTreeSet<&str> = order
@@ -411,7 +456,7 @@ fn card(
         }
         None
     };
-    let branch = hint.branch.clone().or_else(|| recorded(FACET_BRANCH));
+    let branch = hint.branch.clone();
     let repo = hint.repo.clone().or_else(|| recorded(FACET_REPO));
 
     let prompt = prompts::of_session(conn, session)?;
@@ -433,6 +478,33 @@ fn card(
         holds,
         agents,
     })
+}
+
+/// The one value `facet` carries in `tags`; `None` for none, and for several (never guessed).
+fn only(tags: Option<&Vec<(String, String)>>, facet: &str) -> Option<String> {
+    let mut values = tags
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|(f, _)| f == facet)
+        .map(|(_, v)| v);
+    let first = values.next()?;
+    values.all(|v| v == first).then(|| first.clone())
+}
+
+/// The `depends_on` targets of `task` that are not yet settled, as uid and title, in id order.
+fn waits_on(conn: &Connection, task: ItemId) -> Result<Vec<TaskRef>> {
+    let deps = edge::dependencies(conn, task)?;
+    let metas = item::get_many(conn, &deps)?;
+    Ok(deps
+        .iter()
+        .filter_map(|d| metas.get(d))
+        .filter(|m| !jkb_types::TaskStatus::is_terminal_str(m.status.as_deref()))
+        .map(|m| TaskRef {
+            uid: m.uid.clone(),
+            title: item::title_of(m),
+        })
+        .collect())
 }
 
 /// The ladder: the first claimed task (and how many others), the design prompt, the branch, the repo

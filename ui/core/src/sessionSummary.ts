@@ -81,6 +81,18 @@ export interface Hold {
   readonly strategy: StrategyFacts | null;
   /** Why its strategy could not be read; never replaced by a guess. */
   readonly unreadable: string | null;
+  /** The branch its work is on (its one `branch=` facet); `null` when none, and from an older daemon. */
+  readonly branch: string | null;
+  /** Where that work lands, as most recently recorded: a staging or integration branch. */
+  readonly onto: string | null;
+  /** Its swarm group's lead task (its `swarm-lead=` facet). */
+  readonly lead: string | null;
+  /** The newest pull request its history records. */
+  readonly pr: number | null;
+  /** The dependencies it waits on: those not yet settled, in id order. */
+  readonly waits_on: readonly { readonly uid: string; readonly title: string }[];
+  /** How many review rounds are recorded for it. */
+  readonly review_rounds: number;
 }
 
 /** `jkb_core::timeline::AgentFacts`. */
@@ -231,6 +243,22 @@ function hold(v: unknown): Hold | undefined {
   }
   const s = strategy(v["strategy"]);
   if (s === undefined) return undefined;
+  // Added later, each left out when it says nothing, and absent from an older daemon: read as none.
+  const waits = v["waits_on"] ?? [];
+  const refs =
+    Array.isArray(waits) && waits.every((w) => isObject(w) && isString(w["uid"]) && isString(w["title"]))
+      ? waits.map((w: Rec) => ({ uid: w["uid"] as string, title: w["title"] as string }))
+      : undefined;
+  if (
+    refs === undefined ||
+    !optString(v["branch"]) ||
+    !optString(v["onto"]) ||
+    !optString(v["lead"]) ||
+    !optNumber(v["pr"]) ||
+    !optNumber(v["review_rounds"])
+  ) {
+    return undefined;
+  }
   return {
     uid: v["uid"],
     title: v["title"],
@@ -241,6 +269,12 @@ function hold(v: unknown): Hold | undefined {
     bound_agents: v["bound_agents"],
     strategy: s,
     unreadable: nul(v["unreadable"]),
+    branch: nul(v["branch"]),
+    onto: nul(v["onto"]),
+    lead: nul(v["lead"]),
+    pr: nul(v["pr"]),
+    waits_on: refs,
+    review_rounds: v["review_rounds"] ?? 0,
   };
 }
 
