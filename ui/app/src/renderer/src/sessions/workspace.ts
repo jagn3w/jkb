@@ -224,14 +224,39 @@ export function areaOf(row: Pick<SessionRow, "live" | "seenAt">, owner: { readon
 }
 
 /**
- * The terminal the pane must bring forward for the Here state to show the session's own terminal:
- * the owner's key when the area is Here and the pane's selected terminal (`pane`) is another, else
- * `undefined`. A session can become Here without being picked again -- its ended terminal relaunched
- * by a re-attach (`focus: false`) while the pane shows another session -- and its header must never
- * sit over that other session's terminal, where keystrokes would go to it.
+ * The session's own terminal while the pane shows another: the owner's key when the area is Here
+ * and the pane's selected terminal (`pane`) is another, else `undefined`. A session can become Here
+ * without being picked again -- its ended terminal relaunched by a re-attach (`focus: false`) while
+ * the pane shows another session -- and its header must never sit over that other session's
+ * terminal, where keystrokes would go to it. While this is defined the area covers the pane; the
+ * Sessions tab brings the owner forward (`paneStep`), and nothing else does.
  */
 export function paneToShow(area: Area, pane: number | undefined): number | undefined {
   return area.kind === "here" && area.key !== pane ? area.key : undefined;
+}
+
+/** What the Sessions tab does about the pane and the selected session, after a render (`paneStep`). */
+export type PaneStep =
+  /** The pane moved: the strip follows it, to the session (or terminal) it now shows. */
+  | { readonly kind: "follow"; readonly pane: number | undefined }
+  /** The pane did not move and the selected session is Here in another terminal: bring that one forward, taking no focus. */
+  | { readonly kind: "bring"; readonly key: number }
+  | { readonly kind: "none" };
+
+/**
+ * THE one rule tying the pane and the selected session together, so they can never select each
+ * other back and forth: when the pane moved since the last step (`seen`), the strip follows it, and
+ * nothing else happens this step; only when it did not move, and the selected session's owning
+ * terminal (`owner`, `owningTerminals`) is not the pane's, is the owner brought forward. Following
+ * the pane makes the pane's session the selection, so the step after it is settled; bringing the
+ * owner forward moves the pane to the selected session's own terminal, so the follow after it
+ * selects the same session again. A batch that both relaunches the selected session and opens
+ * another (the Container tab's re-attach) therefore settles on the one the pane shows.
+ */
+export function paneStep(seen: number | undefined, pane: number | undefined, owner: number | undefined): PaneStep {
+  if (pane !== seen) return { kind: "follow", pane };
+  if (owner !== undefined && owner !== pane) return { kind: "bring", key: owner };
+  return { kind: "none" };
 }
 
 /**

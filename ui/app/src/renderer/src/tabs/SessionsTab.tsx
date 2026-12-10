@@ -19,6 +19,7 @@ import { AgentsRules } from "../sessions/AgentsRules";
 import { MAX_PAGES, loadHolders, loadPrompts, promptName, type Holders, type Prompts } from "../sessions/data";
 import { useJump } from "../sessions/jump";
 import { useNeedsInput } from "../sessions/NeedsInputProvider";
+import { owningTerminals } from "../sessions/resume";
 import { containerPathOf } from "../../../shared/terminal";
 import { TerminalArea } from "../sessions/TerminalArea";
 import type { TerminalEntry } from "../terminal/state";
@@ -36,6 +37,7 @@ import {
   nameOf,
   needOf,
   needWords,
+  paneStep,
   roleSummary,
   shortSpan,
   stripOf,
@@ -171,11 +173,19 @@ export function SessionsTab(): React.JSX.Element {
     (e) => e.spec.sessionUuid === undefined || (!strip.some((r) => r.session === e.spec.sessionUuid) && e.spec.sessionUuid !== row?.session),
   );
 
-  // A launch elsewhere (Play, Discuss, Contribute) selects its terminal in the pane: the strip follows.
+  // The pane and the selection, as ONE decision (`paneStep`): a launch elsewhere (Play, Discuss,
+  // Contribute) selects its terminal in the pane, and the strip follows; only when the pane did not
+  // move and the selected session is Here in another terminal (a re-attach relaunched it with
+  // `focus: false`) is its terminal brought forward, taking no focus. Two effects each deciding one
+  // half selected each other back and forth forever when one batch relaunched one session and opened
+  // another.
   const paneSeen = useRef<number | undefined>(undefined);
+  const ownerKey = row === undefined ? undefined : owningTerminals(terminals.state.entries).get(row.session)?.key;
   useEffect(() => {
     const key = terminals.state.pane;
-    if (key === paneSeen.current) return;
+    const step = paneStep(paneSeen.current, key, ownerKey);
+    if (step.kind === "bring") selectTerminal(step.key, { focus: false });
+    if (step.kind !== "follow") return;
     paneSeen.current = key;
     const entry = paneRef.current.find((e) => e.key === key);
     if (entry === undefined) return;
@@ -185,7 +195,7 @@ export function SessionsTab(): React.JSX.Element {
     }
     setTermPick(undefined);
     setSelected(entry.spec.sessionUuid);
-  }, [terminals.state.pane]);
+  }, [terminals.state.pane, ownerKey, selectTerminal]);
   // Grouped as of when the listing was read: a re-render does not regroup it.
   const ended = useMemo(() => endedGroups(rows, Date.now()), [rows]);
 

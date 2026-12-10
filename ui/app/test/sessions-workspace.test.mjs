@@ -152,6 +152,29 @@ test("the terminal area: Here when the app runs it, Live elsewhere with Resume o
   assert.equal(ws.directoryGone("", " does not exist"), false);
 });
 
+/**
+ * The Sessions tab's pane effect, render by render, as SessionsTab.tsx runs it: `paneStep` over the
+ * pane seen at the last step and the selected session's owning terminal, then the follow (the strip
+ * takes the pane's session) or the bring-forward (`select` with `focus: false`). Returns where it
+ * settled and how many renders that took; throws if it never does.
+ */
+function settle(tab, limit = 10) {
+  let { terminals, selected, seen } = tab;
+  for (let renders = 1; renders <= limit; renders++) {
+    const owner = resume.owningTerminals(terminals.entries).get(selected)?.key;
+    const step = ws.paneStep(seen, terminals.pane, owner);
+    if (step.kind === "none") return { terminals, selected, seen, renders };
+    if (step.kind === "bring") {
+      terminals = term.reduce(terminals, { type: "select", key: step.key, focus: false });
+      continue;
+    }
+    seen = step.pane;
+    const entry = terminals.entries.find((e) => e.key === step.pane && e.placement === "pane");
+    if (entry?.spec.sessionUuid !== undefined) selected = entry.spec.sessionUuid;
+  }
+  throw new Error(`the pane and the selection did not settle in ${limit} renders`);
+}
+
 test("Here shows the session's own terminal: a re-attach relaunching it with focus false brings it forward, taking no focus", () => {
   const A = "0f8fad5b-d9cb-469f-a165-70867728950e";
   const E = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
@@ -166,22 +189,51 @@ test("Here shows the session's own terminal: a re-attach relaunching it with foc
   const ended = row(E, { live: false, endedAt: NOW - MIN });
   assert.deepEqual(ws.areaOf(ended, resume.owningTerminals(s.entries).get(E), NOW), { kind: "ended" });
   // The Container tab's re-attach relaunches E in place, with focus false: the pane stays on A.
+  const before = s;
   s = term.reduce(s, { type: "restart", key: 2, spec: claude(E) });
   assert.equal(s.pane, 1);
   const area = ws.areaOf(ended, resume.owningTerminals(s.entries).get(E), NOW);
   assert.deepEqual(area, { kind: "here", key: 2 });
-  assert.equal(ws.paneToShow(area, s.pane), 2, "E's header must not sit over A's terminal");
-  s = term.reduce(s, { type: "select", key: ws.paneToShow(area, s.pane), focus: false });
-  assert.equal(s.pane, 2, "the pane now shows E");
-  assert.equal(s.focus, focused, "and the focus stayed where it was: nobody clicked");
-  assert.equal(ws.paneToShow(area, s.pane), undefined, "once the pane agrees, nothing more to bring forward");
+  assert.equal(ws.paneToShow(area, s.pane), 2, "E's header must not sit over A's terminal: the area covers the pane");
+  let tab = settle({ terminals: s, selected: E, seen: 1 });
+  assert.equal(tab.terminals.pane, 2, "the Sessions tab brought E's terminal forward");
+  assert.equal(tab.selected, E);
+  assert.equal(tab.terminals.focus, focused, "and the focus stayed where it was: nobody clicked");
+  assert.equal(ws.paneToShow(area, tab.terminals.pane), undefined, "once the pane agrees, the cover goes");
   assert.equal(ws.paneToShow({ kind: "ended" }, 1), undefined);
   assert.equal(ws.paneToShow({ kind: "elsewhere", quietMs: null, resumable: false }, 1), undefined);
-  // The area keeps its cover up until the pane shows the owner, and brings it forward without focus.
+
+  // One batch relaunches E in place AND opens F fresh (ContainerTab.tsx's re-attach loop): the pane
+  // moved to F while E became Here. The pane's move wins, the strip follows it, and nothing selects back.
+  const F = "16fd2706-8baf-433b-82eb-8c7fada847da";
+  s = term.reduce(before, { type: "restart", key: 2, spec: claude(E) });
+  s = term.reduce(s, { type: "open", key: 3, spec: claude(F), placement: "pane", focus: false });
+  assert.equal(s.pane, 3);
+  tab = settle({ terminals: s, selected: E, seen: 1 });
+  assert.equal(tab.terminals.pane, 3, "settled on the pane's terminal");
+  assert.equal(tab.selected, F, "with the strip on the session it runs");
+  assert.ok(tab.renders <= 3, `settled in ${tab.renders} renders`);
+  assert.equal(tab.terminals.focus, focused, "and no focus moved");
+  // The same batch in the other order (open, then relaunch) settles too.
+  s = term.reduce(before, { type: "open", key: 3, spec: claude(F), placement: "pane", focus: false });
+  s = term.reduce(s, { type: "restart", key: 2, spec: claude(E) });
+  tab = settle({ terminals: s, selected: E, seen: 1 });
+  assert.deepEqual([tab.terminals.pane, tab.selected], [3, F]);
+
+  // The rule itself: a moved pane is followed and nothing else; an unmoved one brings the owner forward.
+  assert.deepEqual(ws.paneStep(1, 3, 2), { kind: "follow", pane: 3 });
+  assert.deepEqual(ws.paneStep(1, 1, 2), { kind: "bring", key: 2 });
+  assert.deepEqual(ws.paneStep(2, 2, 2), { kind: "none" });
+  assert.deepEqual(ws.paneStep(2, 2, undefined), { kind: "none" });
+
+  // The area only draws: the one place that selects is the Sessions tab's effect, beside the follow.
   const drawn = fs.readFileSync(path.join(renderer, "sessions", "TerminalArea.tsx"), "utf8");
   assert.match(drawn, /hidden=\{area\.kind === "here" && misplaced === undefined && notice === undefined\}/);
   assert.match(drawn, /const misplaced = paneToShow\(area, terminals\.state\.pane\);/);
-  assert.match(drawn, /selectTerminal\(misplaced, \{ focus: false \}\)/);
+  assert.doesNotMatch(drawn, /\.select\b|selectTerminal/, "TerminalArea selects no terminal");
+  const sessionsTab = fs.readFileSync(path.join(renderer, "tabs", "SessionsTab.tsx"), "utf8");
+  assert.match(sessionsTab, /const step = paneStep\(paneSeen\.current, key, ownerKey\);/);
+  assert.match(sessionsTab, /if \(step\.kind === "bring"\) selectTerminal\(step\.key, \{ focus: false \}\);/);
   assert.match(drawn, /data-misplaced=\{misplaced !== undefined \|\| undefined\}/);
   const css = fs.readFileSync(path.join(renderer, "styles", "sessions.css"), "utf8");
   assert.match(css, /\.terminal-area\[data-area="here"\]\[data-misplaced\] \{\s*inset: 0;\s*background: var\(--bg\);/, "Here's see-through area covers the pane while misplaced");

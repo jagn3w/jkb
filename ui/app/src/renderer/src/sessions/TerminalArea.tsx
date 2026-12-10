@@ -29,7 +29,8 @@ function useDirectoryGone(cwd: string, ask: boolean): boolean | undefined {
  * The terminal area, in one of three states (the Sessions tab design):
  * - **Here**: the app runs the session's terminal. The Sessions pane (`TerminalPane`, mounted
  *   underneath for as long as the tab is) shows it, and this draws nothing over it -- only once the
- *   pane's selected terminal is that one (`paneToShow`).
+ *   pane's selected terminal is that one (`paneToShow`); until then it covers the pane, and the
+ *   Sessions tab brings that terminal forward (`paneStep`).
  *
  * The other two states are drawn as a cover over the pane, never in its place: the pane is never
  * unmounted, so its size, and every session it holds, is never touched by what is shown here.
@@ -69,16 +70,10 @@ export function TerminalArea({
     return () => clearInterval(t);
   }, [shown, row.session]);
   const area: Area = areaOf(row, owner, now);
-  // Here shows the session's own terminal, never another: when it becomes Here without the pane
-  // following (a re-attach relaunching it with `focus: false`), its terminal is brought forward in the
-  // pane, taking no focus, since nobody clicked. Run when the area is entered or its owner changes,
-  // not on every pane change: a launch elsewhere moves the pane, and the strip follows the pane.
-  // Until the pane agrees, the cover stays up.
+  // Here shows the session's own terminal, never another: while the pane shows another (a re-attach
+  // relaunched this one with `focus: false`), the area covers it. This only draws: the Sessions tab
+  // brings the owner forward (`paneStep`), in the one place that also follows the pane.
   const misplaced = paneToShow(area, terminals.state.pane);
-  const selectTerminal = terminals.select;
-  useEffect(() => {
-    if (misplaced !== undefined) selectTerminal(misplaced, { focus: false });
-  }, [area.kind, owner?.key, selectTerminal]);
   const gone = useDirectoryGone(row.cwd, area.kind === "ended");
   const [notice, setNotice] = useState<string | undefined>(undefined);
   useEffect(() => setNotice(undefined), [row.session]);
