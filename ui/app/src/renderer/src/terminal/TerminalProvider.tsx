@@ -47,8 +47,12 @@ export interface TerminalsApi {
    * forgets it.
    */
   close(key: number): void;
-  /** The person selects a terminal: it comes to the front of its placement and takes the focus. */
-  select(key: number): void;
+  /**
+   * The person selects a terminal: it comes to the front of its placement and takes the focus (and a
+   * pane terminal brings the Sessions tab forward). With `{ focus: false }`, which nobody clicked, it
+   * only comes to the front of its placement: the focus and the tab stay where they are.
+   */
+  select(key: number, options?: { readonly focus?: boolean }): void;
   /**
    * Watch `el`, the area `placement` draws its terminals in: its size, once settled, is every one
    * of their sizes (`geometry.ts`). Answers the function that stops watching.
@@ -181,11 +185,12 @@ export function TerminalProvider({
   }, []);
 
   /** The person selects `key`: to the front of its placement, focused, and a pane's tab shown. */
-  const select = useCallback((key: number): void => {
+  const select = useCallback((key: number, options: { readonly focus?: boolean } = {}): void => {
     const entry = stateRef.current.entries.find((e) => e.key === key);
     if (entry === undefined) return;
-    dispatch({ type: "select", key });
-    if (entry.placement === "pane") showPane.current?.();
+    const asked = options.focus !== false;
+    dispatch({ type: "select", key, focus: asked });
+    if (entry.placement === "pane" && asked) showPane.current?.();
   }, []);
 
   const open = useCallback((spec: TerminalSpec, placement: Placement, options: OpenOptions = {}): number => {

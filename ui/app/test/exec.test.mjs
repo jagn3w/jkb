@@ -822,6 +822,23 @@ test("at startup, a run another Code Factory left running is finished interrupte
   assert.equal(cli.state, "running", "another kind of runner's is not ours to end");
 });
 
+test("at startup, a log directory that is a link is not read: the run is finished interrupted with no tail", async () => {
+  const h = home();
+  const d = daemon();
+  const elsewhere = path.join(h.h, "elsewhere");
+  fs.mkdirSync(elsewhere);
+  fs.mkdirSync(path.join(h.h, ".jkb", "logs"), { recursive: true });
+  fs.symlinkSync(elsewhere, path.join(h.h, ".jkb", "logs", "exec"));
+  const dead = d.add({ state: "running", runner: `code-factory:${process.pid}@an-earlier-boot` });
+  fs.writeFileSync(path.join(elsewhere, `${dead.id}.log`), "another directory's file");
+  const { runner } = rig({ d, h, pid: process.pid + 7 });
+  assert.equal(await runner.reconcile(1), 1);
+  assert.equal(dead.outcome, "interrupted");
+  assert.equal(Buffer.from(dead.tail, "base64").toString(), "", "nothing was read through the link");
+  assert.equal(dead.total, 0);
+  assert.equal(dead.log_path, undefined);
+});
+
 test("jkb exec pin's output is read as pinned, refused, or an error", () => {
   assert.deepEqual(exec.parsePinOutput(0, `${JSON.stringify({ dir: "/r", pin: PIN, gitignores: [] })}\n`, ""), { kind: "pinned", pin: PIN, dir: "/r" });
   assert.deepEqual(exec.parsePinOutput(0, JSON.stringify({ dir: "/r", pin: null }), ""), { kind: "pinned", pin: null, dir: "/r" });
@@ -1132,6 +1149,23 @@ test("Open full log reads main's own log path from a valid id, never through a l
   const linked = exec.readFullLog(h.h, "exec-2");
   assert.equal(linked.ok, false);
   assert.match(linked.error, /ELOOP|no log at/);
+  // Nor is a link planted in place of a directory above it: the container can write ~/.jkb/logs.
+  for (const [planted, target] of [
+    [dir, path.join(h.h, "elsewhere-exec")],
+    [path.join(h.h, ".jkb", "logs"), path.join(h.h, "elsewhere-logs")],
+  ]) {
+    const real = fs.mkdtempSync(path.join(h.h, "real-"));
+    fs.renameSync(planted, real);
+    fs.mkdirSync(path.join(target, planted === dir ? "" : "exec"), { recursive: true });
+    fs.writeFileSync(path.join(target, planted === dir ? "" : "exec", "exec-1.log"), "another directory's file");
+    fs.symlinkSync(target, planted);
+    const through = exec.readFullLog(h.h, "exec-1");
+    assert.equal(through.ok, false, `${planted} as a link`);
+    assert.match(through.error, /not a plain directory \(a link\?\)/);
+    fs.rmSync(planted);
+    fs.renameSync(real, planted);
+  }
+  assert.equal(exec.readFullLog(h.h, "exec-1").ok, true, "the real directory back, the log reads again");
   // A FIFO is refused without blocking main.
   fs.rmSync(path.join(dir, "exec-2.log"));
   try {

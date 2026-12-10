@@ -29,6 +29,8 @@ const renderer = path.join(here, "..", "src", "renderer", "src");
 const ws = await load(path.join(renderer, "sessions", "workspace.ts"));
 const opened = await load(path.join(renderer, "executions", "opened.ts"));
 const command = await load(path.join(renderer, "executions", "command.ts"));
+const term = await load(path.join(renderer, "terminal", "state.ts"));
+const resume = await load(path.join(renderer, "sessions", "resume.ts"));
 
 const NOW = 1_800_000_000_000;
 const MIN = 60_000;
@@ -148,6 +150,41 @@ test("the terminal area: Here when the app runs it, Live elsewhere with Resume o
   assert.equal(ws.directoryGone("/r/wt/", "/r/wt does not exist"), true);
   assert.equal(ws.directoryGone("/r/wt", "/r/wt is not inside a git checkout"), false);
   assert.equal(ws.directoryGone("", " does not exist"), false);
+});
+
+test("Here shows the session's own terminal: a re-attach relaunching it with focus false brings it forward, taking no focus", () => {
+  const A = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  const E = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+  const claude = (uuid) => ({ target: "container", cwd: "/home/vscode/repos/jkb", argv: ["claude"], title: uuid, sessionUuid: uuid });
+  // E ran in the pane and ended; the operator went back to A, which runs.
+  let s = term.reduce(term.INITIAL_STATE, { type: "open", key: 1, spec: claude(A), placement: "pane" });
+  s = term.reduce(s, { type: "status", key: 1, status: { kind: "running" } });
+  s = term.reduce(s, { type: "open", key: 2, spec: claude(E), placement: "pane" });
+  s = term.reduce(s, { type: "status", key: 2, status: { kind: "exited", exitCode: 0 } });
+  s = term.reduce(s, { type: "select", key: 1 });
+  const focused = s.focus;
+  const ended = row(E, { live: false, endedAt: NOW - MIN });
+  assert.deepEqual(ws.areaOf(ended, resume.owningTerminals(s.entries).get(E), NOW), { kind: "ended" });
+  // The Container tab's re-attach relaunches E in place, with focus false: the pane stays on A.
+  s = term.reduce(s, { type: "restart", key: 2, spec: claude(E) });
+  assert.equal(s.pane, 1);
+  const area = ws.areaOf(ended, resume.owningTerminals(s.entries).get(E), NOW);
+  assert.deepEqual(area, { kind: "here", key: 2 });
+  assert.equal(ws.paneToShow(area, s.pane), 2, "E's header must not sit over A's terminal");
+  s = term.reduce(s, { type: "select", key: ws.paneToShow(area, s.pane), focus: false });
+  assert.equal(s.pane, 2, "the pane now shows E");
+  assert.equal(s.focus, focused, "and the focus stayed where it was: nobody clicked");
+  assert.equal(ws.paneToShow(area, s.pane), undefined, "once the pane agrees, nothing more to bring forward");
+  assert.equal(ws.paneToShow({ kind: "ended" }, 1), undefined);
+  assert.equal(ws.paneToShow({ kind: "elsewhere", quietMs: null, resumable: false }, 1), undefined);
+  // The area keeps its cover up until the pane shows the owner, and brings it forward without focus.
+  const drawn = fs.readFileSync(path.join(renderer, "sessions", "TerminalArea.tsx"), "utf8");
+  assert.match(drawn, /hidden=\{area\.kind === "here" && misplaced === undefined && notice === undefined\}/);
+  assert.match(drawn, /const misplaced = paneToShow\(area, terminals\.state\.pane\);/);
+  assert.match(drawn, /selectTerminal\(misplaced, \{ focus: false \}\)/);
+  assert.match(drawn, /data-misplaced=\{misplaced !== undefined \|\| undefined\}/);
+  const css = fs.readFileSync(path.join(renderer, "styles", "sessions.css"), "utf8");
+  assert.match(css, /\.terminal-area\[data-area="here"\]\[data-misplaced\] \{\s*inset: 0;\s*background: var\(--bg\);/, "Here's see-through area covers the pane while misplaced");
 });
 
 test("More sessions groups the last 7 days by day, newest first, and keeps the older apart; the search needs every word", () => {

@@ -769,27 +769,32 @@ export class ExecRunner {
 // ---- the log ---------------------------------------------------------------------------------
 
 /**
- * The run's log directory under `home`, made one component at a time and refused if any component
+ * The run's log directory under `home`, walked one component at a time and refused if any component
  * below `home` is a link: `~/.jkb/logs` is writable from the dev container, so a link planted there
- * would have main create the log wherever it points. The leaf is then opened `O_EXCL|O_NOFOLLOW`.
- * Between the check and the open is the residual race, as for the daemon token (`daemon.ts`).
+ * (`exec` pointed at another host directory, say) would have main create, or read, the log wherever it
+ * points. Every log access comes through here: `openLog` with `create` (a missing component is made),
+ * and both readers (`openLogForReading`) without it (a missing one means there is no log). The leaf
+ * is then opened `O_NOFOLLOW` (and `O_EXCL` to write). Between the check and the open is the residual
+ * race, as for the daemon token (`daemon.ts`).
  */
-function logDir(home: string): string | undefined {
+function logDir(home: string, create: boolean): { dir: string } | { error: string } {
+  const notPlain = { error: `${EXEC_LOG_DIR_IN_HOME} under the home is not a plain directory (a link?)` };
   let at = home;
   for (const part of EXEC_LOG_DIR_IN_HOME.split("/")) {
     at = join(at, part);
     try {
-      if (!lstatSync(at).isDirectory()) return undefined;
-    } catch {
+      if (!lstatSync(at).isDirectory()) return notPlain;
+    } catch (e) {
+      if (!create) return { error: `${at}: ${(e as { code?: string }).code ?? String(e)}` };
       try {
         mkdirSync(at, { mode: 0o700 });
       } catch {
-        return undefined;
+        return notPlain;
       }
-      if (!lstatSync(at).isDirectory()) return undefined;
+      if (!lstatSync(at).isDirectory()) return notPlain;
     }
   }
-  return at;
+  return { dir: at };
 }
 
 /** The log path a request's output goes to. */
@@ -799,9 +804,9 @@ export function logPathFor(home: string, id: string): string {
 
 /** Open request `id`'s log for this run: a new file, mode 0600, never through a link. */
 function openLog(home: string, id: string): { fd: number; path: string } | { error: string } {
-  const dir = logDir(home);
-  if (dir === undefined) return { error: `${EXEC_LOG_DIR_IN_HOME} under the home is not a plain directory (a link?)` };
-  const path = join(dir, `${id}.log`);
+  const dir = logDir(home, true);
+  if ("error" in dir) return dir;
+  const path = join(dir.dir, `${id}.log`);
   try {
     const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
     return { fd, path };
@@ -810,15 +815,26 @@ function openLog(home: string, id: string): { fd: number; path: string } | { err
   }
 }
 
+/**
+ * Open request `id`'s log to read it: through no link, neither in the directory (`logDir`) nor at the
+ * leaf, and without blocking on anything but a regular file (the caller `fstat`s the fd).
+ */
+function openLogForReading(home: string, id: string): { fd: number; path: string } | { error: string; path: string } {
+  const path = logPathFor(home, id);
+  const dir = logDir(home, false);
+  if ("error" in dir) return { error: dir.error, path };
+  try {
+    return { fd: openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)), path };
+  } catch (e) {
+    return { error: (e as { code?: string }).code ?? String(e), path };
+  }
+}
+
 /** The last `EXEC_MAX_TAIL_BYTES` of request `id`'s log and its size, read without following a link. */
 function readLogTail(home: string, id: string): { tail: Buffer; total: number; path: string } | undefined {
-  const path = logPathFor(home, id);
-  let fd: number;
-  try {
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-  } catch {
-    return undefined;
-  }
+  const opened = openLogForReading(home, id);
+  if ("error" in opened) return undefined;
+  const { fd, path } = opened;
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) return undefined;
@@ -848,13 +864,9 @@ export function readFullLog(
   max: number = FULL_LOG_MAX_BYTES,
 ): { ok: true; value: ExecLog } | { ok: false; error: string } {
   if (execId(id) === undefined) return { ok: false, error: "not a run request id" };
-  const path = logPathFor(home, id as string);
-  let fd: number;
-  try {
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-  } catch (e) {
-    return { ok: false, error: `no log at ${path}: ${(e as { code?: string }).code ?? String(e)}` };
-  }
+  const opened = openLogForReading(home, id as string);
+  if ("error" in opened) return { ok: false, error: `no log at ${opened.path}: ${opened.error}` };
+  const { fd, path } = opened;
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) return { ok: false, error: `${path} is not a regular file` };

@@ -365,6 +365,13 @@ button.link:hover {
   background: none;
 }
 
+/* Unless the pane shows another session's terminal: then it is covered until the pane follows
+ * (`paneToShow`), so this session's header never sits over that terminal. */
+.terminal-area[data-area="here"][data-misplaced] {
+  inset: 0;
+  background: var(--bg);
+}
+
 /* A refusal to resume floats too, for the same reason as the tab-wide notices. */
 .terminal-area > .design-notice {
   position: absolute;

@@ -6,7 +6,7 @@ import { titled } from "../design/launch";
 import { commandLine } from "../executions/command";
 import { useTerminals } from "../terminal/TerminalProvider";
 import { HOST_SESSION_NOTE, owningTerminals, sessionAction } from "./resume";
-import { areaOf, directoryGone, holdLine, shortSpan, type Area } from "./workspace";
+import { areaOf, directoryGone, holdLine, paneToShow, shortSpan, type Area } from "./workspace";
 
 /** Whether the session's directory is gone, read from git's files by main (`window.jkb.sessions.place`). */
 function useDirectoryGone(cwd: string, ask: boolean): boolean | undefined {
@@ -28,7 +28,8 @@ function useDirectoryGone(cwd: string, ask: boolean): boolean | undefined {
 /**
  * The terminal area, in one of three states (the Sessions tab design):
  * - **Here**: the app runs the session's terminal. The Sessions pane (`TerminalPane`, mounted
- *   underneath for as long as the tab is) shows it, and this draws nothing over it.
+ *   underneath for as long as the tab is) shows it, and this draws nothing over it -- only once the
+ *   pane's selected terminal is that one (`paneToShow`).
  *
  * The other two states are drawn as a cover over the pane, never in its place: the pane is never
  * unmounted, so its size, and every session it holds, is never touched by what is shown here.
@@ -68,6 +69,16 @@ export function TerminalArea({
     return () => clearInterval(t);
   }, [shown, row.session]);
   const area: Area = areaOf(row, owner, now);
+  // Here shows the session's own terminal, never another: when it becomes Here without the pane
+  // following (a re-attach relaunching it with `focus: false`), its terminal is brought forward in the
+  // pane, taking no focus, since nobody clicked. Run when the area is entered or its owner changes,
+  // not on every pane change: a launch elsewhere moves the pane, and the strip follows the pane.
+  // Until the pane agrees, the cover stays up.
+  const misplaced = paneToShow(area, terminals.state.pane);
+  const selectTerminal = terminals.select;
+  useEffect(() => {
+    if (misplaced !== undefined) selectTerminal(misplaced, { focus: false });
+  }, [area.kind, owner?.key, selectTerminal]);
   const gone = useDirectoryGone(row.cwd, area.kind === "ended");
   const [notice, setNotice] = useState<string | undefined>(undefined);
   useEffect(() => setNotice(undefined), [row.session]);
@@ -103,12 +114,18 @@ export function TerminalArea({
   };
 
   return (
-    <div className="terminal-area" data-area={area.kind} hidden={area.kind === "here" && notice === undefined}>
+    <div
+      className="terminal-area"
+      data-area={area.kind}
+      data-misplaced={misplaced !== undefined || undefined}
+      hidden={area.kind === "here" && misplaced === undefined && notice === undefined}
+    >
       {notice !== undefined && (
         <p className="design-notice" role="status">
           {notice}
         </p>
       )}
+      {misplaced !== undefined && <p className="muted plan-hint">Bringing this session's terminal forward…</p>}
       {area.kind === "elsewhere" && (
         <div className="area-elsewhere">
           <p>

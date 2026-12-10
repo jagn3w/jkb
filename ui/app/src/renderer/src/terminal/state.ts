@@ -82,8 +82,12 @@ export type TerminalAction =
   /** The terminal starts again from `spec` (a Restart, a relaunch, a re-attach). */
   | { readonly type: "restart"; readonly key: number; readonly spec: TerminalSpec }
   | { readonly type: "close"; readonly key: number }
-  /** The person selects a terminal: it comes to the front of its placement and takes the focus. */
-  | { readonly type: "select"; readonly key: number }
+  /**
+   * A terminal comes to the front of its placement. `focus` (default true): the person selected it,
+   * so it takes the focus. `false` (the Sessions tab keeping its Here state on the session's own
+   * terminal, which nobody clicked) leaves the focus where it is.
+   */
+  | { readonly type: "select"; readonly key: number; readonly focus?: boolean }
   | { readonly type: "drawer"; readonly open: boolean }
   | { readonly type: "toggleDrawer" };
 
@@ -152,7 +156,7 @@ export function reduce(state: TerminalsState, action: TerminalAction): Terminals
     case "select": {
       const entry = state.entries.find((e) => e.key === action.key);
       if (entry === undefined) return state;
-      const focus = focusOn(state, action.key);
+      const focus = action.focus === false ? state.focus : focusOn(state, action.key);
       if (entry.placement === "pane") return { ...state, pane: action.key, focus };
       return { ...state, active: action.key, drawerOpen: true, focus };
     }

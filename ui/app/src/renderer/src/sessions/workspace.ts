@@ -224,6 +224,17 @@ export function areaOf(row: Pick<SessionRow, "live" | "seenAt">, owner: { readon
 }
 
 /**
+ * The terminal the pane must bring forward for the Here state to show the session's own terminal:
+ * the owner's key when the area is Here and the pane's selected terminal (`pane`) is another, else
+ * `undefined`. A session can become Here without being picked again -- its ended terminal relaunched
+ * by a re-attach (`focus: false`) while the pane shows another session -- and its header must never
+ * sit over that other session's terminal, where keystrokes would go to it.
+ */
+export function paneToShow(area: Area, pane: number | undefined): number | undefined {
+  return area.kind === "here" && area.key !== pane ? area.key : undefined;
+}
+
+/**
  * Whether `gitPlace`'s refusal says the session's directory is gone — a task worktree removed after
  * landing — so `claude --resume`, which finds a session by its directory, cannot resume it.
  */
