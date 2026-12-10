@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
 use clap::{Subcommand, ValueEnum};
-use jkb_api::exec::{ExecAsk, ExecView, Pin};
+use jkb_api::exec::{ExecAsk, ExecDescription, ExecView, Pin};
 use jkb_api::{ApiError, Backend, ErrorCode, Request, Response};
 
 /// Exit status for a declined request.
@@ -101,6 +101,17 @@ pub enum ExecCmd {
         /// Only requests in this state (`pending`, `running`, `finished`, …).
         #[arg(long)]
         state: Option<String>,
+        /// Only this Claude Code session's requests.
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// What a request's command names, looked up now: each span (its design, its words in the
+    /// version the command names and now, and whether it is approved), design and task (its title,
+    /// status and phase) its arguments name, exactly as written. What Code Factory summarizes a
+    /// request's command from.
+    Describe {
+        /// `exec-<n>`.
+        id: String,
     },
     /// Push each run request's result into the inbox socket of the session that filed it: the dev
     /// container's forwarder, which its entrypoint starts and supervises as the pinned
@@ -345,7 +356,19 @@ pub fn run(backend: &dyn Backend, cmd: ExecCmd, json: bool) -> Result<()> {
             }
             Ok(())
         }
-        ExecCmd::List { state } => {
+        ExecCmd::Describe { id } => {
+            let d = match call(backend, Request::ExecDescribe { id })? {
+                Response::ExecDescribed { description } => description,
+                other => bail!("unexpected response: {other:?}"),
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&d)?);
+            } else {
+                print_description(&d, &mut std::io::stdout().lock())?;
+            }
+            Ok(())
+        }
+        ExecCmd::List { state, session } => {
             let mut after = None;
             let mut all = Vec::new();
             loop {
@@ -353,6 +376,7 @@ pub fn run(backend: &dyn Backend, cmd: ExecCmd, json: bool) -> Result<()> {
                     backend,
                     Request::ExecList {
                         state: state.clone(),
+                        session: session.clone(),
                         after,
                         newest_first: false,
                     },
@@ -390,6 +414,68 @@ pub fn run(backend: &dyn Backend, cmd: ExecCmd, json: bool) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `jkb exec describe`'s human form: the argv, then each reference it names.
+fn print_description(d: &ExecDescription, out: &mut dyn Write) -> Result<()> {
+    writeln!(
+        out,
+        "{}  {}",
+        d.id,
+        d.argv
+            .iter()
+            .map(|a| format!("{a:?}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )?;
+    for s in &d.spans {
+        writeln!(
+            out,
+            "  span {} {} in {} ({}){}",
+            s.uid,
+            s.state,
+            s.design,
+            s.design_title,
+            if s.anchored { "" } else { " [unanchored]" }
+        )?;
+        writeln!(out, "    now: {:?}", s.text)?;
+        for v in &s.at {
+            let words = v.text.as_deref().map_or_else(
+                || "(not anchored in it)".to_owned(),
+                |t| {
+                    if t == s.text {
+                        "unchanged since".to_owned()
+                    } else {
+                        format!("{t:?} (changed since)")
+                    }
+                },
+            );
+            writeln!(out, "    at {}: {words}", v.version)?;
+        }
+        if let Some(by) = &s.approved_by {
+            writeln!(
+                out,
+                "    approved by {by}{}",
+                s.approved_at
+                    .as_deref()
+                    .map_or_else(String::new, |at| format!(" at {at}"))
+            )?;
+        }
+    }
+    for g in &d.designs {
+        writeln!(out, "  design {}  {}", g.uid, g.title)?;
+    }
+    for t in &d.tasks {
+        writeln!(
+            out,
+            "  task {}  [{} / {}]  {}",
+            t.uid,
+            t.status.as_deref().unwrap_or("-"),
+            t.phase.as_deref().unwrap_or("-"),
+            t.title
+        )?;
+    }
+    Ok(())
 }
 
 /// `jkb exec status <id> --wait`: re-attach to request `id` — pending, running or ended — and follow

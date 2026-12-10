@@ -58,6 +58,8 @@ export interface SessionPage {
 /** `jkb_api::BranchTask`: a task recording a branch. */
 export interface BranchTask {
   readonly uid: string;
+  /** Its title; `null` from a daemon that predates the field (show the uid). */
+  readonly title: string | null;
   readonly status: string;
   readonly onto: string | null;
 }
@@ -148,8 +150,10 @@ export function decodeBranchTasks(o: Outcome<OpResponse>): Outcome<ReadonlyMap<s
     const decoded: BranchTask[] = [];
     for (const t of list) {
       const onto = isObject(t) ? optString(t["onto"]) : undefined;
-      if (!isObject(t) || !isString(t["uid"]) || !isString(t["status"]) || onto === undefined) return bad;
-      decoded.push({ uid: t["uid"], status: t["status"], onto });
+      // Empty, as an older daemon's default, reads as absent.
+      const title = isObject(t) ? optString(t["title"]) : undefined;
+      if (!isObject(t) || !isString(t["uid"]) || !isString(t["status"]) || onto === undefined || title === undefined) return bad;
+      decoded.push({ uid: t["uid"], title: title === "" ? null : title, status: t["status"], onto });
     }
     out.set(branch, decoded);
   }

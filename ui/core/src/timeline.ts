@@ -220,6 +220,11 @@ function all<T>(v: unknown, one: (x: unknown) => T | undefined): T[] | undefined
   return out;
 }
 
+/** A `jkb_core::timeline::SessionSummary` wherever an answer carries one (`session.summary` too). */
+export function decodeTimelineSummary(v: unknown): SessionSummary | undefined {
+  return summary(v);
+}
+
 function summary(v: unknown): SessionSummary | undefined {
   if (
     !isObject(v) ||

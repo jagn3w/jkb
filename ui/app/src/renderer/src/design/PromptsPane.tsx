@@ -98,7 +98,7 @@ export function PromptsPane({
         roots,
         crypto.randomUUID(),
       );
-      terminals.open(spec, "drawer");
+      terminals.open(spec, "pane");
       setText("");
     } finally {
       setBusy(false);
@@ -116,7 +116,7 @@ export function PromptsPane({
       onNotice(`${prompt.session} is not a session uuid, so it is not resumed.`);
       return;
     }
-    terminals.open(spec, "drawer");
+    terminals.open(spec, "pane");
   };
 
   return (

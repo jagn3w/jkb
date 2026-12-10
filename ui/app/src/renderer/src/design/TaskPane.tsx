@@ -161,7 +161,7 @@ export function TaskPane({
           type="button"
           className="bar-button"
           onClick={() => nav.openTimeline("task", task.uid)}
-          title="Its path through its strategy, in the Executions tab"
+          title="Its path through its strategy, in the Sessions tab's timeline"
         >
           Timeline
         </button>

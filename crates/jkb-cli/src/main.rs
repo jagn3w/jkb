@@ -478,6 +478,15 @@ enum TimelineCmd {
         /// The plan.
         uid: String,
     },
+    /// Sessions named by their work (the task they claim, their design prompt, their branch, or
+    /// their repo and start time), each with the tasks it holds — phase, and the strategy each runs
+    /// with who approves designs and who lands — and its agents with their roles and bound tasks.
+    /// Every live session when none is named. A session whose directory is on this machine has its
+    /// branch and repo read from its checkout.
+    Summary {
+        /// Claude Code session ids.
+        sessions: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -842,6 +851,10 @@ enum DesignPromptCmd {
         /// for `discuss` and `new`.
         #[arg(long)]
         subject: Option<String>,
+        /// The passage a `discuss` is started on; its start is recorded and names the session.
+        /// None for the other launches.
+        #[arg(long)]
+        quote: Option<String>,
         /// Its title, as the Prompts pane lists it.
         #[arg(long)]
         title: String,

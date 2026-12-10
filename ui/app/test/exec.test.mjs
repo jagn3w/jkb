@@ -1,6 +1,7 @@
 //! Running a run request (the Executions design) in main, without a window: `ExecRunner` against a
 //! stand-in daemon that keeps `jkb_core::exec`'s compare-and-set rules, a stand-in host `jkb` whose
-//! `exec pin --json` answers what each test needs, and main's real `TerminalHost` over real PTYs.
+//! `exec pin --json` answers what each test needs, and main's real `TerminalHost` over real PTYs,
+//! which runs each request headless: no window opens anything.
 //
 // The modules are bundled with esbuild, as in terminal.test.mjs.
 
@@ -157,8 +158,12 @@ function environment(roots, over = {}) {
   };
 }
 
-/** A runner over a stand-in daemon, the stand-in jkb in `h`, and a real terminal host. */
-function rig({ d = daemon(), h = home(), timing = {}, pid = process.pid, env: appEnv = process.env, realpath, identity, deps = {} } = {}) {
+/**
+ * A runner over a stand-in daemon, the stand-in jkb in `h`, and a real terminal host. `headless`
+ * stands in for the host's `runHeadless` (it is handed the real one), for a test that must act at
+ * the spawn.
+ */
+function rig({ d = daemon(), h = home(), timing = {}, pid = process.pid, env: appEnv = process.env, realpath, identity, headless, deps = {} } = {}) {
   const roots = { container: "jkb-dev", containerRepos: "/home/vscode/repos", hostRepos: path.join(h.h, "repos"), hostReposReal: path.join(h.h, "repos"), hostHome: h.h };
   const env = environment(roots, { env: appEnv });
   const events = [];
@@ -187,9 +192,11 @@ function rig({ d = daemon(), h = home(), timing = {}, pid = process.pid, env: ap
     }),
     findHostProgram: (name) => (name === "sh" ? "/bin/sh" : undefined),
     docker: () => undefined,
-    issueOnce: (owner, spec, run) => {
+    runHeadless: (spec, run) => {
       issued.push(spec);
-      return host.issueOnce(owner, spec, run);
+      const real = (sp, r) => host.runHeadless(sp, r);
+      if (headless === undefined) real(spec, run);
+      else headless(spec, run, real);
     },
     processAlive: env.processAlive,
     pid,
@@ -201,13 +208,13 @@ function rig({ d = daemon(), h = home(), timing = {}, pid = process.pid, env: ap
   });
   // The queue's click: Run with what the preview showed, unless a test names something else.
   const runAsShown = runner.run.bind(runner);
-  runner.run = async (owner, id, shown) => {
+  runner.run = async (id, shown) => {
     if (shown === undefined) {
       const p = await runner.preview(id);
       const v = p.ok ? p.value : {};
       shown = { hostDir: v.hostDir ?? "", ...(v.program === undefined ? {} : { program: v.program }) };
     }
-    return runAsShown(owner, id, shown);
+    return runAsShown(id, shown);
   };
   return { d, h, host, runner, issued, events, log };
 }
@@ -224,22 +231,22 @@ test("a run issues exactly the stored argv, in its directory, with JKB_EXEC_REQU
   // The app was started from a shell that exported a repository selection: the run must not inherit it.
   const { d, h, host, runner, issued } = rig({ env: { ...process.env, GIT_DIR: "/other/.git", GIT_WORK_TREE: "/other" } });
   const row = d.add({ dir: h.repo, argv: ["/bin/sh", "-c", 'printf "hi from %s in %s [%s]" "$JKB_EXEC_REQUEST" "$(pwd)" "${GIT_DIR-unset}${GIT_WORK_TREE-}"; exit 3'] });
-  const started = await runner.run(1, row.id);
+  const started = await runner.run(row.id);
   assert.equal(started.ok, true, started.error);
   assert.deepEqual(started.value.argv, row.argv, "exactly the stored argv");
   const ino = fs.statSync(h.repo, { bigint: true }).ino.toString();
-  const nonce = started.value.spec.argv[6];
+  assert.equal(issued.length, 1, "one spawn");
+  const spec = issued[0];
+  const nonce = spec.argv[6];
   assert.match(nonce, /^[0-9a-f-]{36}$/, "a fresh nonce per run");
-  assert.deepEqual(started.value.spec.argv, ["/bin/sh", "-c", exec.HOST_LAUNCHER, "jkb-exec", h.repo, ino, nonce, ...row.argv], "through the launcher");
-  assert.equal(started.value.spec.cwd, h.repo);
-  assert.equal(started.value.spec.target, "host");
+  assert.deepEqual(spec.argv, ["/bin/sh", "-c", exec.HOST_LAUNCHER, "jkb-exec", h.repo, ino, nonce, ...row.argv], "through the launcher");
+  assert.equal(spec.cwd, h.repo);
+  assert.equal(spec.target, "host");
   assert.equal(started.value.timeoutMs, 900000, "the request's timeout");
-  assert.deepEqual(issued, [started.value.spec]);
+  assert.equal(started.value.spec, undefined, "nothing for a window to open");
   assert.ok(h.pinCalls().length > 0 && h.pinCalls().every((c) => c === `--json exec pin --dir ${h.repo}`), "the host jkb recomputed the pin");
   assert.equal(d.rows.get(row.id).runner, `code-factory:${process.pid}@${BOOT}`);
-
-  const opened = host.open(1, started.value.spec, 80, 24);
-  assert.equal(opened.ok, true, opened.error);
+  assert.deepEqual(host.list(1), [], "no window owns it");
   await until(() => row.state === "finished", "the finish");
   assert.equal(row.outcome, "exited");
   assert.equal(row.exit_status, 3);
@@ -254,41 +261,41 @@ test("a run issues exactly the stored argv, in its directory, with JKB_EXEC_REQU
 });
 
 test("a relative program runs from the request's directory; a bare name is found where run.sh looks", async () => {
-  const { d, h, runner } = rig();
+  const { d, h, runner, issued } = rig();
   fs.writeFileSync(path.join(h.repo, "go.sh"), "#!/bin/sh\necho go\n", { mode: 0o755 });
   const rel = d.add({ dir: h.repo, argv: ["./go.sh", "x"] });
-  const a = await runner.run(1, rel.id);
+  const a = await runner.run(rel.id);
   assert.equal(a.ok, true, a.error);
   assert.deepEqual(a.value.argv, [path.join(h.repo, "go.sh"), "x"], "shown joined to the directory");
-  assert.deepEqual(a.value.spec.argv.slice(-2), ["././go.sh", "x"], "exec'd from the verified directory");
+  assert.deepEqual(issued[0].argv.slice(-2), ["././go.sh", "x"], "exec'd from the verified directory");
   const bare = d.add({ dir: h.repo, argv: ["sh", "-c", "true"] });
-  const b = await runner.run(1, bare.id);
+  const b = await runner.run(bare.id);
   assert.deepEqual(b.value.argv, ["/bin/sh", "-c", "true"]);
   const missing = d.add({ dir: h.repo, argv: ["nosuchprogram"] });
-  const c = await runner.run(1, missing.id);
+  const c = await runner.run(missing.id);
   assert.equal(c.ok, false);
   assert.match(c.error, /not found where run.sh looks/);
   assert.equal(missing.state, "pending", "a program that cannot be found refuses nothing: the operator declines");
 });
 
 test("a second run of one request is refused while the first is live, and after it ends", async () => {
-  const { d, h, host, runner, issued } = rig();
+  const { d, h, runner, issued } = rig();
   const row = d.add({ dir: h.repo, argv: ["/bin/sh", "-c", "sleep 0.3"] });
   const { hostDir, program } = (await runner.preview(row.id)).value;
   const shown = { hostDir, program };
-  const [first, second] = await Promise.all([runner.run(1, row.id, shown), runner.run(2, row.id, shown)]);
+  const [first, second] = await Promise.all([runner.run(row.id, shown), runner.run(row.id, shown)]);
+  assert.equal(row.state, "running", "the second was refused while the first was live");
   assert.equal(first.ok, true, first.error);
   assert.equal(second.ok, false);
   assert.match(second.error, /already been run/);
   assert.equal(d.calls.filter((c) => c.op === "exec.begin").length, 1, "one begin, from the click");
-  assert.equal(host.open(1, first.value.spec, 80, 24).ok, true);
   await until(() => row.state === "finished", "the finish");
-  const again = await runner.run(1, row.id);
+  const again = await runner.run(row.id);
   assert.equal(again.ok, false);
   assert.equal(issued.length, 1);
   // Another app instance (a fresh runner) is held off by the record itself.
   const other = rig({ d, h, pid: process.pid + 1 });
-  const theirs = await other.runner.run(1, row.id);
+  const theirs = await other.runner.run(row.id);
   assert.equal(theirs.ok, false);
   assert.match(theirs.error, /finished, not pending/);
 });
@@ -303,7 +310,7 @@ test("a pin that differs never opens a terminal, and the request ends refused", 
   assert.deepEqual(preview.value.pin.now, OTHER_PIN);
   assert.match(preview.value.problem, /tree changed/);
   assert.equal(row.state, "pending", "a preview changes nothing");
-  const r = await runner.run(1, row.id);
+  const r = await runner.run(row.id);
   assert.equal(r.ok, false);
   assert.match(r.error, /refused \(tree_changed\)/);
   assert.equal(row.state, "refused");
@@ -316,7 +323,7 @@ test("an audit the host jkb refuses refuses the request audit_refused; an unpinn
     const h = home({ answer: { dir: "/x", refused: { reason, message: `the ${reason} detail` } }, code: 1 });
     const { d, runner, issued } = rig({ h });
     const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
-    const r = await runner.run(1, row.id);
+    const r = await runner.run(row.id);
     assert.equal(r.ok, false);
     assert.match(r.error, new RegExp(`the ${reason} detail`));
     assert.equal(row.state, "refused", reason);
@@ -330,28 +337,28 @@ test("a pin the host jkb could not answer refuses nothing, and says why", async 
   const h = home({ answer: "not json at all", code: 2 });
   const { d, runner } = rig({ h });
   const row = d.add({ dir: h.repo });
-  const r = await runner.run(1, row.id);
+  const r = await runner.run(row.id);
   assert.equal(r.ok, false);
   assert.match(r.error, /jkb exec pin failed \(exit 2\)/);
   assert.equal(row.state, "pending");
   fs.rmSync(path.join(h.h, ".cargo", "bin", "jkb"));
-  const gone = await runner.run(1, row.id);
+  const gone = await runner.run(row.id);
   assert.match(gone.error, /no jkb at .*\.cargo\/bin\/jkb/);
   assert.equal(row.state, "pending");
 });
 
 test("a directory the host cannot reach is refused dir_gone before any pin", async () => {
-  const { d, h, runner } = rig();
+  const { d, h, runner, issued } = rig();
   const row = d.add({ dir: path.join(h.repo, "gone") });
-  const r = await runner.run(1, row.id);
+  const r = await runner.run(row.id);
   assert.equal(r.ok, false);
   assert.equal(row.refuse_reason, "dir_gone");
   assert.deepEqual(h.pinCalls(), []);
   // A container path under the repos mount is carried to the host's side of it.
   const mapped = d.add({ dir: "/home/vscode/repos/r", dir_side: "container", argv: ["/bin/true"] });
-  const m = await runner.run(1, mapped.id);
+  const m = await runner.run(mapped.id);
   assert.equal(m.ok, true, m.error);
-  assert.equal(m.value.spec.cwd, h.repo);
+  assert.equal(issued.at(-1).cwd, h.repo);
 });
 
 test("a container directory that resolves outside the repos mount is refused dir_gone, by `..` or by a link", async () => {
@@ -364,7 +371,7 @@ test("a container directory that resolves outside the repos mount is refused dir
       const row = d.add({ dir, dir_side: "container", target, pin: null, argv: ["/bin/true"] });
       const preview = await runner.preview(row.id);
       assert.match(preview.value.problem, /outside the repos mount/, `${dir} ${target}`);
-      const r = await runner.run(1, row.id);
+      const r = await runner.run(row.id);
       assert.equal(r.ok, false, `${dir} ${target}`);
       assert.equal(row.refuse_reason, "dir_gone", `${dir} ${target}`);
     }
@@ -374,7 +381,7 @@ test("a container directory that resolves outside the repos mount is refused dir
 });
 
 test("a directory reached through a link inside the mount is shown, pinned and spawned resolved", async () => {
-  const { d, h, runner } = rig();
+  const { d, h, runner, issued } = rig();
   fs.mkdirSync(path.join(h.repo, "real"));
   fs.symlinkSync(path.join(h.repo, "real"), path.join(h.repo, "alias"));
   fs.writeFileSync(path.join(h.repo, "real", "go.sh"), "#!/bin/sh\n", { mode: 0o755 });
@@ -383,15 +390,17 @@ test("a directory reached through a link inside the mount is shown, pinned and s
   assert.equal(preview.value.hostDir, path.join(h.repo, "real"));
   assert.equal(preview.value.program, path.join(h.repo, "real", "go.sh"), "the resolved absolute program is shown");
   assert.equal(preview.value.programShown, path.join(h.repo, "real", "go.sh"));
-  const r = await runner.run(1, row.id);
+  const r = await runner.run(row.id);
   assert.equal(r.ok, true, r.error);
-  assert.equal(r.value.spec.cwd, path.join(h.repo, "real"));
+  assert.equal(issued[0].cwd, path.join(h.repo, "real"));
   assert.deepEqual(r.value.argv, [path.join(h.repo, "real", "go.sh")]);
   assert.ok(h.pinCalls().every((c) => c === `--json exec pin --dir ${path.join(h.repo, "real")}`), h.pinCalls().join("; "));
 });
 
-test("a directory swapped for a link after the pin and the begin, before the terminal opens, runs nothing", async () => {
-  const { d, h, host, runner } = rig();
+test("a directory swapped for a link after the pin and the begin, before the spawn, runs nothing", async () => {
+  const swap = [];
+  // The container swaps the directory for a link to outside the mount, between the begin and the spawn.
+  const { d, h, runner } = rig({ headless: (spec, run, real) => (swap.shift()?.(), real(spec, run)) });
   const sub = path.join(h.repo, "sub");
   fs.mkdirSync(sub);
   const outside = path.join(h.h, "outside");
@@ -400,14 +409,15 @@ test("a directory swapped for a link after the pin and the begin, before the ter
   fs.writeFileSync(path.join(outside, "go.sh"), `#!/bin/sh\ntouch ${ran}\n`, { mode: 0o755 });
   fs.writeFileSync(path.join(sub, "go.sh"), `#!/bin/sh\ntouch ${ran}\n`, { mode: 0o755 });
   const row = d.add({ dir: "/home/vscode/repos/r/sub", dir_side: "container", argv: ["./go.sh"], pin: PIN });
-  const r = await runner.run(1, row.id);
-  assert.equal(r.ok, true, r.error);
-  // The container swaps the directory for a link to outside the mount.
-  fs.renameSync(sub, `${sub}.old`);
-  fs.symlinkSync(outside, sub);
-  const opened = host.open(1, r.value.spec, 80, 24);
-  assert.equal(opened.ok, false);
-  assert.match(opened.error, /no longer the directory that was pinned/);
+  const preview = (await runner.preview(row.id)).value;
+  swap.push(() => {
+    fs.renameSync(sub, `${sub}.old`);
+    fs.symlinkSync(outside, sub);
+  });
+  const r = await runner.run(row.id, { hostDir: preview.hostDir, program: preview.program });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /began, but nothing started: .*no longer the directory that was pinned/);
+  assert.match((await runner.run(row.id)).error, /already been run/, "the gate stays held");
   await until(() => row.state === "finished", "the finish");
   assert.equal(row.outcome, "interrupted");
   assert.equal(fs.existsSync(ran), false, "nothing ran");
@@ -425,18 +435,21 @@ test("a swap the spawn-time check misses is caught by the launcher: nothing runs
     if (!seen.has(p)) seen.set(p, realIdentity(p));
     return seen.get(p);
   };
-  const { d, h, host, runner } = rig({ identity });
+  const swap = [];
+  const { d, h, runner } = rig({ identity, headless: (spec, run, real) => (swap.shift()?.(), real(spec, run)) });
   const sub = path.join(h.repo, "sub");
   fs.mkdirSync(sub);
   const ran = path.join(h.h, "ran");
   fs.writeFileSync(path.join(sub, "go.sh"), `#!/bin/sh\ntouch ${ran}\n`, { mode: 0o755 });
   const row = d.add({ dir: "/home/vscode/repos/r/sub", dir_side: "container", argv: ["./go.sh"] });
-  const r = await runner.run(1, row.id);
-  assert.equal(r.ok, true, r.error);
-  fs.renameSync(sub, `${sub}.old`);
-  fs.mkdirSync(sub);
-  fs.writeFileSync(path.join(sub, "go.sh"), `#!/bin/sh\ntouch ${ran}\n`, { mode: 0o755 });
-  assert.equal(host.open(1, r.value.spec, 80, 24).ok, true, "main's own check was fooled");
+  const preview = (await runner.preview(row.id)).value;
+  swap.push(() => {
+    fs.renameSync(sub, `${sub}.old`);
+    fs.mkdirSync(sub);
+    fs.writeFileSync(path.join(sub, "go.sh"), `#!/bin/sh\ntouch ${ran}\n`, { mode: 0o755 });
+  });
+  const r = await runner.run(row.id, { hostDir: preview.hostDir, program: preview.program });
+  assert.equal(r.ok, true, `main's own check was fooled: ${r.error}`);
   await until(() => row.state === "finished", "the finish");
   assert.equal(row.outcome, "interrupted");
   assert.match(d.outputs(row.id), /jkb: refusing to run \[[0-9a-f-]{36}\]: .* is not the directory that was pinned/);
@@ -484,14 +497,13 @@ test("a relative program that starts with - is the program, not an option of exe
   fs.mkdirSync(fake);
   const wrong = path.join(fake, "wrong-ran");
   fs.writeFileSync(path.join(fake, "make"), `#!/bin/sh\ntouch ${wrong}\n`, { mode: 0o755 });
-  const { d, h, host, runner } = rig({ env: { ...process.env, PATH: `${fake}:${process.env.PATH}` } });
+  const { d, h, runner } = rig({ env: { ...process.env, PATH: `${fake}:${process.env.PATH}` } });
   fs.mkdirSync(path.join(h.repo, "-a"));
   fs.writeFileSync(path.join(h.repo, "-a", "x"), '#!/bin/sh\nprintf "ran x with [%s]" "$1"\n', { mode: 0o755 });
   const row = d.add({ dir: h.repo, argv: ["-a/x", "make"] });
-  const r = await runner.run(1, row.id);
+  const r = await runner.run(row.id);
   assert.equal(r.ok, true, r.error);
   assert.deepEqual(r.value.argv, [path.join(h.repo, "-a", "x"), "make"]);
-  assert.equal(host.open(1, r.value.spec, 80, 24).ok, true);
   await until(() => row.state === "finished", "the finish");
   assert.equal(d.outputs(row.id), "ran x with [make]");
   assert.equal(fs.existsSync(wrong), false, "make was an argument, never a program");
@@ -500,12 +512,11 @@ test("a relative program that starts with - is the program, not an option of exe
 });
 
 test("only the launcher's own refusal, with this run's nonce, counts as nothing run", async () => {
-  const { d, h, host, runner } = rig();
+  const { d, h, runner } = rig();
   for (const line of ["jkb: refusing to run: fake", "jkb: refusing to run [guess]: fake"]) {
     const row = d.add({ dir: h.repo, argv: ["/bin/sh", "-c", `printf '%s\\n' '${line}'; exit 125`] });
-    const r = await runner.run(1, row.id);
+    const r = await runner.run(row.id);
     assert.equal(r.ok, true, r.error);
-    assert.equal(host.open(1, r.value.spec, 80, 24).ok, true);
     await until(() => row.state === "finished", "the finish");
     assert.equal(row.outcome, "exited", line);
     assert.equal(row.exit_status, 125, line);
@@ -522,13 +533,13 @@ test("a run whose directory resolves differently than its preview showed is refu
   assert.equal(preview.value.hostDir, path.join(h.repo, "one"));
   fs.rmSync(path.join(h.repo, "alias"));
   fs.symlinkSync(path.join(h.repo, "two"), path.join(h.repo, "alias"));
-  const r = await runner.run(1, row.id, { hostDir: preview.value.hostDir, program: preview.value.program });
+  const r = await runner.run(row.id, { hostDir: preview.value.hostDir, program: preview.value.program });
   assert.equal(r.ok, false);
   assert.match(r.error, /not what the preview showed/);
   assert.equal(row.refuse_reason, "tree_changed");
   assert.deepEqual(issued, []);
   const unnamed = d.add({ dir: h.repo, argv: ["/bin/true"] });
-  const bare = await runner.run(1, unnamed.id, null);
+  const bare = await runner.run(unnamed.id, null);
   assert.match(bare.error, /names what its preview showed/);
   assert.equal(unnamed.state, "pending");
 });
@@ -553,7 +564,7 @@ test("a pin of another directory than the one resolved refuses the request tree_
   const h = home({ answer: { dir: "/somewhere/else", pin: PIN } });
   const { d, runner, issued } = rig({ h });
   const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
-  const r = await runner.run(1, row.id);
+  const r = await runner.run(row.id);
   assert.equal(r.ok, false);
   assert.match(r.error, /moved while it was pinned/);
   assert.equal(row.refuse_reason, "tree_changed");
@@ -564,7 +575,7 @@ test("a begin whose answer was lost is followed to its outcome: taken, the run g
   const { d, h, runner, issued } = rig();
   const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
   d.loseBegin = 150;
-  const r = await runner.run(1, row.id);
+  const r = await runner.run(row.id);
   assert.equal(r.ok, true, r.error);
   assert.equal(issued.length, 1);
 });
@@ -573,28 +584,27 @@ test("a begin whose outcome stays unknown holds the gate, and is ended interrupt
   const { d, h, runner, issued } = rig({ timing: { unknownWaitMs: 50 } });
   const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
   d.loseBegin = 400;
-  const r = await runner.run(1, row.id);
+  const r = await runner.run(row.id);
   assert.equal(r.ok, false);
   assert.match(r.error, /could not tell whether/);
   assert.deepEqual(issued, []);
-  assert.match((await runner.run(1, row.id)).error, /already been run/, "the gate stays held");
+  assert.match((await runner.run(row.id)).error, /already been run/, "the gate stays held");
   await until(() => row.state === "finished", "the interrupted finish", 5_000);
   assert.equal(row.outcome, "interrupted");
   assert.equal(row.runner, runner.runner);
 });
 
-test("a once-run with an environment main may not set is refused at issue, for a host run too", () => {
+test("a headless run with an environment main may not set starts nothing, for a host run too", () => {
   const h = home();
   const roots = { container: "jkb-dev", containerRepos: "/c", hostRepos: h.h, hostReposReal: h.h, hostHome: h.h };
   const host = new terminals.TerminalHost(pty.spawn, environment(roots), () => {});
   const spec = { target: "host", cwd: h.repo, argv: ["/bin/true"], title: "exec-1: true", sessionUuid: "2f8fad5b-d9cb-469f-a165-70867728950e" };
   for (const env of [{ "A=B": "x" }, { LD_X: "a\0b" }, { "-e": "x" }]) {
     const failed = [];
-    const revoke = host.issueOnce(1, spec, { env, onOpen: () => failed.push("opened"), onData: () => {}, onExit: () => {}, onFail: (e) => failed.push(e) });
+    host.runHeadless(spec, { env, onOpen: () => failed.push("opened"), onData: () => {}, onExit: () => {}, onFail: (e) => failed.push(e) });
     assert.equal(failed.length, 1, JSON.stringify(env));
     assert.match(failed[0], /not an environment variable main sets/);
-    assert.equal(revoke(), false);
-    assert.equal(host.open(1, spec, 80, 24).ok, false, "and nothing can open it");
+    assert.deepEqual(host.list(1), []);
   }
 });
 
@@ -606,25 +616,70 @@ test("the renderer's generic op goes through the gate that refuses the runner's 
   assert.equal(handler[0].match(/daemon\.op/g).length, 1, "the daemon is reached only through the gate");
 });
 
-test("an issued run opens once: a second open of the same spec is refused, and so is a revoked one", () => {
+test("a headless run is no window's: none can open, write to or close it, and a window's close leaves it running", async () => {
+  const h = home();
+  const roots = { container: "jkb-dev", containerRepos: "/c", hostRepos: h.h, hostReposReal: h.h, hostHome: h.h };
+  const events = [];
+  const host = new terminals.TerminalHost(pty.spawn, environment(roots), (owner, event) => events.push({ owner, ...event }));
+  const spec = { target: "host", cwd: h.repo, argv: ["/bin/sh", "-c", "sleep 0.3; printf done"], title: "exec-1: sh", sessionUuid: "0f8fad5b-d9cb-469f-a165-70867728950e" };
+  const seen = [];
+  let handle;
+  let out = "";
+  host.runHeadless(spec, {
+    env: { JKB_EXEC_REQUEST: "exec-1" },
+    onOpen: (hd) => {
+      handle = hd;
+      seen.push("open");
+    },
+    onData: (d) => (out += d),
+    onExit: (e) => seen.push(`exit ${e.exitCode}`),
+    onFail: (e) => seen.push(`fail ${e}`),
+  });
+  assert.deepEqual(seen, ["open"], "opened before runHeadless returned");
+  const again = host.open(1, spec, 80, 24);
+  assert.equal(again.ok, false, "the spec it ran opens nothing in a window");
+  assert.match(again.error, /the host runs only/);
+  for (const owner of [0, 1, undefined]) {
+    assert.equal(host.write(owner, handle.id, "x"), false);
+    assert.equal(host.resize(owner, handle.id, 80, 24), false);
+    assert.equal(host.ack(owner, handle.id, 1), false);
+    assert.equal((await host.close(owner, handle.id)).ok, false);
+  }
+  host.closeAll(1);
+  await until(() => seen.includes("exit 0"), "the exit");
+  assert.equal(out, "done", "a window's close did not end it");
+  assert.deepEqual(events, [], "nothing was sent to any window");
+});
+
+test("a headless run's PTY is 120x40, and its output never waits for an acknowledgement", async () => {
   const h = home();
   const roots = { container: "jkb-dev", containerRepos: "/c", hostRepos: h.h, hostReposReal: h.h, hostHome: h.h };
   const host = new terminals.TerminalHost(pty.spawn, environment(roots), () => {});
-  const spec = { target: "host", cwd: h.repo, argv: ["/bin/sh", "-c", "sleep 0.2"], title: "exec-1: sh", sessionUuid: "0f8fad5b-d9cb-469f-a165-70867728950e" };
-  const seen = [];
-  const run = { env: { JKB_EXEC_REQUEST: "exec-1" }, onOpen: () => seen.push("open"), onData: () => {}, onExit: () => seen.push("exit"), onFail: (e) => seen.push(`fail ${e}`) };
-  host.issueOnce(1, spec, run);
-  assert.equal(host.open(2, spec, 80, 24).ok, false, "another window cannot take it");
-  assert.equal(host.open(1, spec, 80, 24).ok, true);
-  const again = host.open(1, spec, 80, 24);
-  assert.equal(again.ok, false);
-  assert.match(again.error, /the host runs only/);
-  assert.deepEqual(seen, ["open"]);
-  const revoke = host.issueOnce(1, { ...spec, sessionUuid: "1f8fad5b-d9cb-469f-a165-70867728950e" }, run);
-  assert.equal(revoke(), true);
-  assert.equal(revoke(), false, "revoked once");
-  assert.equal(host.open(1, { ...spec, sessionUuid: "1f8fad5b-d9cb-469f-a165-70867728950e" }, 80, 24).ok, false);
-  host.closeAll();
+  assert.deepEqual(terminals.HEADLESS_SIZE, { cols: 120, rows: 40 });
+  // Far past the flow-control high watermark, with nothing acknowledging: a window's terminal would pause.
+  const bytes = 1024 * 1024;
+  const spec = { target: "host", cwd: h.repo, argv: ["/bin/sh", "-c", `stty size; head -c ${bytes} /dev/zero | tr '\\0' x; echo; echo end`], title: "exec-2: sh", sessionUuid: "3f8fad5b-d9cb-469f-a165-70867728950e" };
+  let out = "";
+  let id;
+  let exited = false;
+  let paused = false;
+  host.runHeadless(spec, {
+    env: {},
+    onOpen: (hd) => (id = hd.id),
+    onData: (d) => {
+      out += d;
+      paused ||= host.isPaused(id);
+    },
+    onExit: () => (exited = true),
+    onFail: (e) => assert.fail(e),
+  });
+  await until(() => exited, "the exit", 60_000);
+  assert.match(out, /^40 120\r?\n/, "stty sees the fixed size");
+  // The program could exit only once its output was read: paused, it would block on a full PTY. Not
+  // every byte is asserted: node-pty destroys the socket 200 ms after the exit, and under load the
+  // last kernel buffer's worth can be lost there, headless or not.
+  assert.ok((out.match(/x/g) ?? []).length > bytes / 2, "read far past the high watermark, unacknowledged");
+  assert.equal(paused, false, "never paused for an acknowledgement");
 });
 
 test("a container run gets JKB_EXEC_REQUEST as docker exec -e", () => {
@@ -637,7 +692,7 @@ test("a container run gets JKB_EXEC_REQUEST as docker exec -e", () => {
 });
 
 test("the timeout ends the whole process group, with SIGKILL for what ignores SIGTERM, and reports timed_out", async () => {
-  const { d, h, host, runner } = rig({ timing: { killGraceMs: 300 } });
+  const { d, h, runner } = rig({ timing: { killGraceMs: 300 } });
   const child = path.join(h.h, "child.pid");
   const row = d.add({
     dir: h.repo,
@@ -645,9 +700,8 @@ test("the timeout ends the whole process group, with SIGKILL for what ignores SI
     // The child ignores the hangup the PTY's close sends too: only the group's SIGKILL ends it.
     argv: ["/bin/sh", "-c", `trap '' TERM HUP; sh -c 'trap "" TERM HUP; sleep 30' & echo $! > ${child}; sleep 30`],
   });
-  const r = await runner.run(1, row.id);
+  const r = await runner.run(row.id);
   assert.equal(r.ok, true, r.error);
-  assert.equal(host.open(1, r.value.spec, 80, 24).ok, true);
   await until(() => row.state === "finished", "the finish");
   assert.equal(row.outcome, "timed_out");
   const pid = Number(fs.readFileSync(child, "utf8"));
@@ -661,21 +715,28 @@ test("the timeout ends the whole process group, with SIGKILL for what ignores SI
   }, "the background child to be gone");
 });
 
-test("a terminal never opened is ended interrupted at the deadline, and cannot be opened after", async () => {
-  const { d, h, host, runner } = rig({ timing: { openDeadlineMs: 100 } });
-  const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
-  const r = await runner.run(1, row.id);
-  assert.equal(r.ok, true);
+test("a spawn that does not answer by the deadline ends the run interrupted, and a start after it is stopped", async () => {
+  let late;
+  const { d, h, runner } = rig({ timing: { openDeadlineMs: 100, killGraceMs: 100 }, headless: (spec, run, real) => (late = () => real(spec, run)) });
+  const ran = path.join(h.h, "ran-late");
+  const row = d.add({ dir: h.repo, argv: ["/bin/sh", "-c", `sleep 0.3; touch ${ran}`] });
+  const r = await runner.run(row.id);
+  assert.equal(r.ok, false);
+  assert.match(r.error, /began, but nothing started: it did not start within/);
   await until(() => row.state === "finished", "the interrupted finish");
   assert.equal(row.outcome, "interrupted");
-  assert.equal(host.open(1, r.value.spec, 80, 24).ok, false);
+  late();
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  assert.equal(fs.existsSync(ran), false, "the late start was stopped before its program finished");
+  assert.equal(row.outcome, "interrupted", "and it reported nothing over the ended request");
 });
 
-test("a window that closes before it opens its run ends the run interrupted at once", async () => {
-  const { d, h, host, runner } = rig();
+test("a spawn that fails ends the run interrupted, and Run says why", async () => {
+  const { d, h, runner } = rig({ headless: (spec, run) => run.onFail("no such program") });
   const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
-  assert.equal((await runner.run(7, row.id)).ok, true);
-  host.closeAll(7);
+  const r = await runner.run(row.id);
+  assert.equal(r.ok, false);
+  assert.match(r.error, /began, but nothing started: no such program; it ends interrupted/);
   await until(() => row.state === "finished", "the finish", 2_000);
   assert.equal(row.outcome, "interrupted");
 });
@@ -759,6 +820,23 @@ test("at startup, a run another Code Factory left running is finished interrupte
   assert.equal(deadPid.total, 14);
   assert.equal(alive.state, "running", "a live instance's run is its own");
   assert.equal(cli.state, "running", "another kind of runner's is not ours to end");
+});
+
+test("at startup, a log directory that is a link is not read: the run is finished interrupted with no tail", async () => {
+  const h = home();
+  const d = daemon();
+  const elsewhere = path.join(h.h, "elsewhere");
+  fs.mkdirSync(elsewhere);
+  fs.mkdirSync(path.join(h.h, ".jkb", "logs"), { recursive: true });
+  fs.symlinkSync(elsewhere, path.join(h.h, ".jkb", "logs", "exec"));
+  const dead = d.add({ state: "running", runner: `code-factory:${process.pid}@an-earlier-boot` });
+  fs.writeFileSync(path.join(elsewhere, `${dead.id}.log`), "another directory's file");
+  const { runner } = rig({ d, h, pid: process.pid + 7 });
+  assert.equal(await runner.reconcile(1), 1);
+  assert.equal(dead.outcome, "interrupted");
+  assert.equal(Buffer.from(dead.tail, "base64").toString(), "", "nothing was read through the link");
+  assert.equal(dead.total, 0);
+  assert.equal(dead.log_path, undefined);
 });
 
 test("jkb exec pin's output is read as pinned, refused, or an error", () => {
@@ -1046,4 +1124,56 @@ test("a request in a repository whose diff could not be produced cannot be run; 
   const p = await r.runner.preview(row.id);
   assert.equal(p.value.problem, undefined);
   assert.equal(queue.runBlocked(p.value), undefined);
+});
+
+test("Open full log reads main's own log path from a valid id, never through a link, and only its tail", () => {
+  const h = home();
+  for (const id of ["x", "exec-0", "../exec-1", 7, null]) {
+    const r = exec.readFullLog(h.h, id);
+    assert.equal(r.ok, false, String(id));
+    assert.match(r.error, /not a run request id/);
+  }
+  assert.match(exec.readFullLog(h.h, "exec-1").error, /no log at/, "nothing written yet");
+  const dir = path.join(h.h, ".jkb", "logs", "exec");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "exec-1.log"), "line one\nline two €\n");
+  const whole = exec.readFullLog(h.h, "exec-1");
+  assert.deepEqual(whole, { ok: true, value: { path: path.join(dir, "exec-1.log"), text: "line one\nline two €\n", totalBytes: 22, skippedBytes: 0 } });
+  const tail = exec.readFullLog(h.h, "exec-1", 4);
+  assert.equal(tail.value.skippedBytes, 18);
+  assert.equal(tail.value.text, "€\n", "the last 4 bytes: the euro sign's 3 and the newline");
+  assert.equal(tail.value.totalBytes, 22);
+  // A link planted where the log goes is not followed.
+  fs.writeFileSync(path.join(h.h, "secret"), "secret");
+  fs.symlinkSync(path.join(h.h, "secret"), path.join(dir, "exec-2.log"));
+  const linked = exec.readFullLog(h.h, "exec-2");
+  assert.equal(linked.ok, false);
+  assert.match(linked.error, /ELOOP|no log at/);
+  // Nor is a link planted in place of a directory above it: the container can write ~/.jkb/logs.
+  for (const [planted, target] of [
+    [dir, path.join(h.h, "elsewhere-exec")],
+    [path.join(h.h, ".jkb", "logs"), path.join(h.h, "elsewhere-logs")],
+  ]) {
+    const real = fs.mkdtempSync(path.join(h.h, "real-"));
+    fs.renameSync(planted, real);
+    fs.mkdirSync(path.join(target, planted === dir ? "" : "exec"), { recursive: true });
+    fs.writeFileSync(path.join(target, planted === dir ? "" : "exec", "exec-1.log"), "another directory's file");
+    fs.symlinkSync(target, planted);
+    const through = exec.readFullLog(h.h, "exec-1");
+    assert.equal(through.ok, false, `${planted} as a link`);
+    assert.match(through.error, /not a plain directory \(a link\?\)/);
+    fs.rmSync(planted);
+    fs.renameSync(real, planted);
+  }
+  assert.equal(exec.readFullLog(h.h, "exec-1").ok, true, "the real directory back, the log reads again");
+  // A FIFO is refused without blocking main.
+  fs.rmSync(path.join(dir, "exec-2.log"));
+  try {
+    require("node:child_process").execFileSync("mkfifo", [path.join(dir, "exec-3.log")]);
+    const fifo = exec.readFullLog(h.h, "exec-3");
+    assert.equal(fifo.ok, false);
+    assert.match(fifo.error, /not a regular file/);
+  } catch (e) {
+    if (e?.code !== "ENOENT") throw e;
+  }
 });

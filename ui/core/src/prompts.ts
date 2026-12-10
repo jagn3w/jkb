@@ -26,6 +26,8 @@ export interface DesignPromptRecord {
   readonly launch: Launch;
   /** The plan or task a *Play* named; null for the design itself. */
   readonly subject: string | null;
+  /** The start of the passage a *Discuss* was started on; null for the rest (and older records). */
+  readonly quote: string | null;
   readonly title: string;
   readonly created_at: string;
 }
@@ -68,6 +70,7 @@ function isRecord(v: unknown): v is DesignPromptRecord {
     v["cwd"].startsWith("/") &&
     (LAUNCHES as readonly unknown[]).includes(v["launch"]) &&
     (v["subject"] === null || v["subject"] === undefined || isString(v["subject"])) &&
+    (v["quote"] === null || v["quote"] === undefined || isString(v["quote"])) &&
     isString(v["title"]) &&
     isString(v["created_at"])
   );
@@ -80,7 +83,7 @@ export function decodeDesignPrompts(o: Outcome<OpResponse>): Outcome<readonly De
   if (!Array.isArray(prompts) || !prompts.every(isRecord)) {
     return failed("internal", "jkb serve did not answer with a well-formed `design_prompts`");
   }
-  return { ok: true, value: prompts.map((p) => ({ ...p, subject: p.subject ?? null })) };
+  return { ok: true, value: prompts.map((p) => ({ ...p, subject: p.subject ?? null, quote: p.quote ?? null })) };
 }
 
 /**
@@ -95,7 +98,7 @@ export function decodeSessionPrompt(o: Outcome<OpResponse>): Outcome<DesignPromp
   const p = o.value["prompt"];
   if (p === undefined || p === null) return { ok: true, value: null };
   if (!isRecord(p)) return failed("internal", "jkb serve did not answer with a well-formed `design_prompt_of`");
-  return { ok: true, value: { ...p, subject: p.subject ?? null } };
+  return { ok: true, value: { ...p, subject: p.subject ?? null, quote: p.quote ?? null } };
 }
 
 /** `design.prompt`'s answer to a *New prompt*. */

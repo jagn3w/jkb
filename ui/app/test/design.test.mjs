@@ -781,7 +781,8 @@ test("Discuss runs Claude in the design's repo with the prompt as one argument, 
     target: "container",
     cwd: "/home/vscode/repos/jkb",
     // Recorded as one of the design's prompts (no subject: the design itself), then Claude.
-    argv: ["/bin/bash", "-lc", LAUNCH_SCRIPT, "claude", "design:x", uuid, "discuss", "", "Discuss · Code Factory", prompt.prompt],
+    // The selection rides last, so the record can name the session by its start.
+    argv: ["/bin/bash", "-lc", LAUNCH_SCRIPT, "claude", "design:x", uuid, "discuss", "", "Discuss · Code Factory", prompt.prompt, "text"],
     title: "Discuss · Code Factory",
     sessionUuid: uuid,
   });
@@ -789,6 +790,8 @@ test("Discuss runs Claude in the design's repo with the prompt as one argument, 
   assert.equal(repoDir(ROOTS, ".."), "/home/vscode/repos", "a repo name that is not one directory stays at the root");
   assert.equal(repoDir(ROOTS, "a/b"), "/home/vscode/repos");
   assert.equal(discussSpec({ ...prompt, title: "t".repeat(400) }, "jkb", ROOTS, uuid).title.length, 200);
+  assert.equal(discussSpec({ ...prompt, quote: "q".repeat(5000) }, "jkb", ROOTS, uuid).argv.at(-1).length, 200, "only the quote's start is carried");
+  assert.equal(discussSpec({ ...prompt, quote: "  " }, "jkb", ROOTS, uuid).argv.length, 10, "no quote, no argument");
 });
 
 // ---- New design ----------------------------------------------------------------------------------

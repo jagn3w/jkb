@@ -68,15 +68,16 @@ const drawn = (source: string): string => (knownSource(source) ? source : "other
 
 
 /**
- * The Timeline section of the Executions tab: the lifecycle being applied, read from facts jkb
+ * The timeline (the Sessions tab's *Timeline* overlay; the Executions tab until it folded into the
+ * Sessions tab): the lifecycle being applied, read from facts jkb
  * already records (`timeline.*`, the Executions design). Sessions at work (and which have stalled),
  * one session's swimlanes, one task's path drawn over its strategy's graph, one plan's progress.
  *
  * Re-read on demand — the refresh button, a change of scope, a link from the Sessions or Design tab
  * — never polled: no topic carries transitions.
  */
-export function TimelinePane(): React.JSX.Element {
-  const { timelineRequest, active } = useNavigation();
+export function TimelinePane({ shown }: { readonly shown: boolean }): React.JSX.Element {
+  const { timelineRequest } = useNavigation();
   const [scope, setScope] = useState<Picked>("sessions");
   const [session, setSession] = useState<string | undefined>(undefined);
   const [taskUid, setTaskUid] = useState("");
@@ -152,7 +153,7 @@ export function TimelinePane(): React.JSX.Element {
   // hours ago would show no session as stalled that has gone quiet since.
   const refreshNow = useRef(refresh);
   refreshNow.current = refresh;
-  const shown = active === "executions";
+
   useEffect(() => {
     const { reRead, next } = onShown(showing.current, shown);
     showing.current = next;

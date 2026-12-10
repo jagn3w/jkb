@@ -165,6 +165,214 @@ export function decodeExecRequests(r: OpResponse): Outcome<{ readonly requests: 
   return { ok: true, value: next === undefined ? { requests } : { requests, next } };
 }
 
+/** The read requests the Sessions workspace makes of run requests, as `jkb_api::Request` serializes them. */
+export const execOps = {
+  /** One session's requests, a page at a time (`after`: the previous page's `next`). */
+  listBySession: (session: string, opts: { readonly state?: string; readonly after?: number; readonly newestFirst?: boolean } = {}) => ({
+    op: "exec.list",
+    session,
+    ...(opts.state === undefined ? {} : { state: opts.state }),
+    ...(opts.after === undefined ? {} : { after: opts.after }),
+    ...(opts.newestFirst === true ? { newest_first: true } : {}),
+  }),
+  /** What a request's argv names, looked up now. */
+  describe: (id: string) => ({ op: "exec.describe", id }),
+  /** A request, now: its state, exit and stored tail. */
+  status: (id: string) => ({ op: "exec.status", id }),
+  /** A request's messages after seq `after` (its decision, output and end), at most `max`. */
+  follow: (id: string, after: number, max: number = EXEC_FOLLOW_MAX) => ({
+    op: "exec.follow",
+    id,
+    ...(after > 0 ? { after } : {}),
+    max,
+  }),
+} as const;
+
+/** `jkb_core::mq::MAX_BATCH`: the most messages one `exec.follow` returns. */
+export const EXEC_FOLLOW_MAX = 256;
+
+/** A message on a request's topic, as `exec.follow` answers it. */
+export interface FollowedMessage {
+  readonly seq: number;
+  readonly kind: string;
+  readonly payload: unknown;
+}
+
+/** `exec.follow`'s answer. */
+export function decodeFollowed(r: OpResponse): Outcome<readonly FollowedMessage[]> {
+  if (r.result !== "messages" || !Array.isArray(r["messages"])) return failed("unknown", `expected messages, got ${r.result}`);
+  const out: FollowedMessage[] = [];
+  for (const m of r["messages"] as unknown[]) {
+    const v = m as { seq?: unknown; kind?: unknown; payload?: unknown } | null;
+    if (typeof v !== "object" || v === null || !Number.isInteger(v.seq) || typeof v.kind !== "string") {
+      return failed("unknown", "a followed message is malformed");
+    }
+    out.push({ seq: v.seq as number, kind: v.kind, payload: v.payload });
+  }
+  return { ok: true, value: out };
+}
+
+/**
+ * A run's output as it is followed on its topic (`exec.follow`), the way `jkb exec request` follows
+ * it: the seq to continue after, the text so far, the chunks the topic dropped (a gap in their
+ * numbers: the log has them), and whether the request has ended. A chunk seen twice is skipped.
+ */
+export class OutputFollow {
+  /** The last seq read: the next `exec.follow`'s `after`. */
+  after = 0;
+  /** The chunks the topic did not carry (it was full), counted. */
+  missed = 0;
+  /** An `exec.end`, or a decision that ended it, has been read. */
+  ended = false;
+  private nextN = 0;
+  private readonly text = new OutputText();
+
+  /** Read `messages`; returns the text they add. */
+  push(messages: readonly FollowedMessage[]): string {
+    let added = "";
+    for (const m of messages) {
+      if (m.seq > this.after) this.after = m.seq;
+      if (m.kind === "exec.output") {
+        const frame = decodeOutputFrame(m.payload);
+        if (frame === undefined || frame.n < this.nextN) continue;
+        if (frame.n > this.nextN) this.missed += frame.n - this.nextN;
+        this.nextN = frame.n + 1;
+        added += this.text.push(frame.bytes);
+      } else if (m.kind === "exec.end") {
+        this.ended = true;
+      } else if (m.kind === "exec.decision") {
+        const state = (m.payload as { state?: unknown } | null)?.state;
+        if (state !== "running") this.ended = true;
+      }
+    }
+    if (this.ended) added += this.text.end();
+    return added;
+  }
+}
+
+/** `jkb_api::exec::SpanVersion`: a span's words in a version the argv names. */
+export interface ExecSpanVersion {
+  readonly version: string;
+  /** `null`: the span was not anchored in that version. */
+  readonly text: string | null;
+}
+
+/** `jkb_api::exec::SpanRef`: a span the argv names, with its words now and in the versions it names. */
+export interface ExecSpanRef {
+  readonly uid: string;
+  readonly design: string;
+  readonly design_title: string;
+  readonly reviewer: string;
+  readonly anchored: boolean;
+  /** `PROPOSED`, `APPROVED`, `STAGED` or `IMPLEMENTED`. */
+  readonly state: string;
+  readonly text: string;
+  readonly approved_by: string | null;
+  readonly approved_at: string | null;
+  readonly approved_version: string | null;
+  readonly at: readonly ExecSpanVersion[];
+}
+
+/** `jkb_api::exec::DesignRef`. */
+export interface ExecDesignRef {
+  readonly uid: string;
+  readonly title: string;
+}
+
+/** `jkb_api::exec::TaskRef`. */
+export interface ExecTaskRef {
+  readonly uid: string;
+  readonly title: string;
+  readonly status: string | null;
+  readonly phase: string | null;
+}
+
+/**
+ * `jkb_api::exec::ExecDescription`: what the references in a request's argv name now — lookups of
+ * each argument (and each `--flag=value`'s value) exactly as written, never a parse of the command.
+ * The grammar that turns an argv into a summary is `describeArgv`'s; a token naming nothing is absent.
+ */
+export interface ExecDescription {
+  readonly id: string;
+  readonly argv: readonly string[];
+  readonly spans: readonly ExecSpanRef[];
+  readonly designs: readonly ExecDesignRef[];
+  readonly tasks: readonly ExecTaskRef[];
+}
+
+type Rec = Record<string, unknown>;
+const isRec = (v: unknown): v is Rec => typeof v === "object" && v !== null && !Array.isArray(v);
+const isStr = (v: unknown): v is string => typeof v === "string";
+const optStr = (v: unknown): v is string | null | undefined => v === null || v === undefined || isStr(v);
+const orNull = <T>(v: T | null | undefined): T | null => (v === undefined ? null : v);
+
+function each<T>(v: unknown, one: (x: unknown) => T | undefined): T[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: T[] = [];
+  for (const x of v) {
+    const d = one(x);
+    if (d === undefined) return undefined;
+    out.push(d);
+  }
+  return out;
+}
+
+function spanVersion(v: unknown): ExecSpanVersion | undefined {
+  return isRec(v) && isStr(v["version"]) && optStr(v["text"]) ? { version: v["version"], text: orNull(v["text"]) } : undefined;
+}
+
+function spanRef(v: unknown): ExecSpanRef | undefined {
+  if (
+    !isRec(v) ||
+    !["uid", "design", "design_title", "reviewer", "state", "text"].every((k) => isStr(v[k])) ||
+    typeof v["anchored"] !== "boolean" ||
+    !["approved_by", "approved_at", "approved_version"].every((k) => optStr(v[k]))
+  ) {
+    return undefined;
+  }
+  const at = each(v["at"], spanVersion);
+  if (at === undefined) return undefined;
+  return {
+    uid: v["uid"] as string,
+    design: v["design"] as string,
+    design_title: v["design_title"] as string,
+    reviewer: v["reviewer"] as string,
+    anchored: v["anchored"],
+    state: v["state"] as string,
+    text: v["text"] as string,
+    approved_by: orNull(v["approved_by"] as string | null | undefined),
+    approved_at: orNull(v["approved_at"] as string | null | undefined),
+    approved_version: orNull(v["approved_version"] as string | null | undefined),
+    at,
+  };
+}
+
+function designRef(v: unknown): ExecDesignRef | undefined {
+  return isRec(v) && isStr(v["uid"]) && isStr(v["title"]) ? { uid: v["uid"], title: v["title"] } : undefined;
+}
+
+function taskRef(v: unknown): ExecTaskRef | undefined {
+  if (!isRec(v) || !isStr(v["uid"]) || !isStr(v["title"]) || !optStr(v["status"]) || !optStr(v["phase"])) return undefined;
+  return { uid: v["uid"], title: v["title"], status: orNull(v["status"]), phase: orNull(v["phase"]) };
+}
+
+/** `exec.describe`'s answer. */
+export function decodeExecDescription(r: OpResponse): Outcome<ExecDescription> {
+  const bad = (why: string): Outcome<ExecDescription> => failed("unknown", `not a run request's description: ${why}`);
+  if (r.result !== "exec_described") return bad(`expected exec_described, got ${r.result}`);
+  const d = r["description"];
+  if (!isRec(d)) return bad("no description");
+  if (execId(d["id"]) === undefined) return bad("no exec-<n> id");
+  if (!isStringArray(d["argv"])) return bad("argv is not a list of strings");
+  const spans = each(d["spans"], spanRef);
+  const designs = each(d["designs"], designRef);
+  const tasks = each(d["tasks"], taskRef);
+  if (spans === undefined) return bad("a span is malformed");
+  if (designs === undefined) return bad("a design is malformed");
+  if (tasks === undefined) return bad("a task is malformed");
+  return { ok: true, value: { id: d["id"] as string, argv: d["argv"], spans, designs, tasks } };
+}
+
 /**
  * The exit status `jkb exec request` ends with for a request in this state — `jkb_cli::exec_cli::
  * exit_code`'s map — or `undefined` while it has not ended.

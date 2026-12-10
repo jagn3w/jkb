@@ -8,14 +8,16 @@
 // wrapper recording the program's process group inside the container so that closing it can end it
 // there (`END_SCRIPT`), not only end the docker client. A host terminal is the login shell, which
 // runs nothing until it is typed into, or a spec main itself built and issued (`issueHost`, the
-// Container tab's `run.sh` actions; `issueOnce`, a run request's program, for one open only); a host
-// argv the renderer made up is refused. That refusal stops ACCIDENTAL host routing only: a host
-// login shell takes `write`, so the renderer is trusted
+// Container tab's `run.sh` actions); a host argv the renderer made up is refused. That refusal stops
+// ACCIDENTAL host routing only: a host login shell takes `write`, so the renderer is trusted
 // for host execution, and the defence is that the renderer is the app's own code (contextIsolation,
 // sandbox, the bridge's top-frame check, a `script-src 'self'` CSP; D53.1, D53.10). A terminal's
 // target is fixed when it opens. Every terminal belongs to the window that opened it: only that
 // window can write to it, resize it, acknowledge its output or close it, it hears only that
 // window's events, and it is ended when that window closes.
+//
+// A run request's program is not a window's terminal at all: main runs it headless (`runHeadless`),
+// in a fixed-size PTY no window owns, sees, writes to or acknowledges, and only the app quitting ends it.
 
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -196,7 +198,7 @@ const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
 
 /**
  * Why `extraEnv` is not an environment main may add to a program, or `undefined`: every name an
- * `ENV_NAME`, no value holding a NUL. Checked once, where a once-run is issued (`issueOnce`), for
+ * `ENV_NAME`, no value holding a NUL. Checked once, where a headless run starts (`runHeadless`), for
  * every target, and again by `commandFor` for the `docker exec -e` it builds.
  */
 export function envRefusal(extraEnv: Readonly<Record<string, string>>): string | undefined {
@@ -208,8 +210,8 @@ export function envRefusal(extraEnv: Readonly<Record<string, string>>): string |
  * The command a spec runs. A container spec's `cwd` is the container's and goes to `docker exec
  * -w`; the docker client itself starts in the host's home, which exists. `tag` names the
  * container program's record (`WRAPPER_SCRIPT`), unique per terminal. `extraEnv` — main's own, for a
- * run it issued (`issueOnce`) — reaches a container program as `docker exec -e`; a host program gets
- * it in its spawn environment instead (`TerminalHost.open`).
+ * headless run (`runHeadless`) — reaches a container program as `docker exec -e`; a host program gets
+ * it in its spawn environment instead (`TerminalHost.runHeadless`).
  */
 export function commandFor(
   spec: TerminalSpec,
@@ -409,9 +411,15 @@ export function runToEnd(env: Readonly<Record<string, string | undefined>>): Ter
 }
 
 /**
- * A run main issued to one window for one open (`TerminalHost.issueOnce`): what it adds to the
- * program's environment, and the hooks that hear it. The hooks hear the terminal whatever becomes of
- * its window — output and exit are reported after a close or a reload, when the window no longer is.
+ * The size of every headless run's PTY (`TerminalHost.runHeadless`): fixed, so a program's output
+ * wraps the same way on every run, whoever later reads it.
+ */
+export const HEADLESS_SIZE = { cols: 120, rows: 40 } as const;
+
+/**
+ * A run main starts headless, once (`TerminalHost.runHeadless`, a run request's program): what it
+ * adds to the program's environment, and the hooks that hear it. No window owns it, so no window's
+ * close or reload touches it; only the app quitting ends it.
  */
 export interface OnceRun {
   /**
@@ -424,17 +432,20 @@ export interface OnceRun {
    * was pinned, say), or `undefined`. A refusal is `onFail`, and nothing is spawned.
    */
   verify?(): string | undefined;
-  /** The terminal started. */
+  /** The program started. */
   onOpen(handle: OnceHandle): void;
-  /** Output, as it is sent to the window: gathered for `FLUSH_MS`, in order. */
+  /**
+   * Output, gathered for `FLUSH_MS`, in order. Main is its only reader, so it is acknowledged as it
+   * is handed over.
+   */
   onData(data: string): void;
   /** The program exited; every byte of its output was handed to `onData` first. */
   onExit(end: { readonly exitCode: number; readonly signal?: number }): void;
-  /** The open was taken but nothing started (no docker, a spawn that failed), or the window went first. */
+  /** Nothing started: an environment main may not set, a refused `verify`, no docker, a failed spawn. */
   onFail(error: string): void;
 }
 
-/** A started once-run, for the runner's timeout. */
+/** A started headless run, for the runner's timeout. */
 export interface OnceHandle {
   readonly id: number;
   /**
@@ -445,13 +456,9 @@ export interface OnceHandle {
   stop(graceMs: number): Promise<void>;
 }
 
-interface OnceIssue {
-  readonly key: string;
-  readonly run: OnceRun;
-}
-
 interface Running {
-  readonly owner: number;
+  /** The window that opened it; `undefined` for a headless run, which no window owns. */
+  readonly owner: number | undefined;
   readonly info: TerminalInfo;
   readonly pty: Pty;
   /** The second docker exec that ends a container program inside the container. */
@@ -472,7 +479,7 @@ interface Running {
    * sent — a reloaded page under the same id would hold its output and exit as a terminal opening.
    */
   disowned: boolean;
-  /** The run main issued it for (`issueOnce`), which hears its output and exit. */
+  /** The headless run it is (`runHeadless`), which hears its output and exit. */
   readonly once: OnceRun | undefined;
 }
 
@@ -485,16 +492,16 @@ export const FLUSH_MS = 4;
 /** Output gathered past this is sent at once rather than waiting for the timer. */
 export const FLUSH_BYTES = 256 * 1024;
 
-/** The PTYs main runs, keyed by id, each owned by the window (`webContents` id) that opened it. */
+/**
+ * The PTYs main runs, keyed by id: each owned by the window (`webContents` id) that opened it, or by
+ * main itself (a headless run).
+ */
 export class TerminalHost {
   private readonly running = new Map<number, Running>();
   private nextId = 1;
 
   /** Per window: the host programs (cwd and argv) main itself built and handed that window. */
   private readonly issued = new Map<number, Set<string>>();
-
-  /** Per window: the runs main issued for ONE open each (`issueOnce`), keyed by their whole spec. */
-  private readonly once = new Map<number, OnceIssue[]>();
 
   constructor(
     private readonly spawn: SpawnPty,
@@ -519,67 +526,44 @@ export class TerminalHost {
     this.issued.set(owner, set);
   }
 
-  /** A spec's whole identity, every field in a fixed order: what a once-run is matched by. */
-  private static onceKey(spec: TerminalSpec): string {
-    return JSON.stringify([spec.target, spec.cwd, spec.argv, spec.title, spec.sessionUuid ?? null]);
-  }
-
-  /**
-   * Let `owner` open `spec` ONCE, as one run main built (a run request's, `execRun.ts`): the first
-   * open of exactly this spec — every field, its fresh `sessionUuid` included — takes it, whatever its
-   * target, and gets `run`'s environment and hooks; it cannot be opened again. Unlike `issueHost` it
-   * lasts for one open. Returns the revoke: `true` when it was still unopened and is now gone.
-   */
-  issueOnce(owner: number, spec: TerminalSpec, run: OnceRun): () => boolean {
-    // Checked here, for every target: a host program gets `run.env` merged into its spawn environment.
-    const refused = envRefusal(run.env);
-    if (refused !== undefined) {
-      run.onFail(refused);
-      return () => false;
-    }
-    const issue: OnceIssue = { key: TerminalHost.onceKey(spec), run };
-    const list = this.once.get(owner) ?? [];
-    list.push(issue);
-    this.once.set(owner, list);
-    return () => this.takeOnce(owner, issue);
-  }
-
-  /** Remove `issue` from `owner`'s; whether it was there. */
-  private takeOnce(owner: number, issue: OnceIssue): boolean {
-    const list = this.once.get(owner);
-    if (list === undefined) return false;
-    const at = list.indexOf(issue);
-    if (at < 0) return false;
-    list.splice(at, 1);
-    if (list.length === 0) this.once.delete(owner);
-    return true;
-  }
-
-  /** The once-run `spec` opens for `owner`, taken so nothing opens it again; or `undefined`. */
-  private claimOnce(owner: number, spec: TerminalSpec): OnceRun | undefined {
-    const key = TerminalHost.onceKey(spec);
-    const issue = this.once.get(owner)?.find((i) => i.key === key);
-    if (issue === undefined) return undefined;
-    this.takeOnce(owner, issue);
-    return issue.run;
-  }
-
   /** Start a terminal for `owner` from an unvalidated spec, at an initial size. */
   open(owner: number, rawSpec: unknown, cols: unknown, rows: unknown): TerminalResult<TerminalInfo> {
     const parsed = parseSpec(rawSpec);
     if (!parsed.ok) return parsed;
     if (!isValidSize(cols, rows)) return { ok: false, error: "not a terminal size" };
     const spec = parsed.value;
-    const once = this.claimOnce(owner, spec);
     // The host runs the login shell, or a program main built; never argv the renderer chose.
-    if (
-      once === undefined &&
-      spec.target === "host" &&
-      spec.argv.length > 0 &&
-      !(this.issued.get(owner)?.has(TerminalHost.hostKey(spec)) ?? false)
-    ) {
+    if (spec.target === "host" && spec.argv.length > 0 && !(this.issued.get(owner)?.has(TerminalHost.hostKey(spec)) ?? false)) {
       return { ok: false, error: "the host runs only its login shell or what the app itself built; programs run in the container" };
     }
+    return this.start(owner, spec, cols as number, rows as number, undefined);
+  }
+
+  /**
+   * Run `spec` — one main built itself, a run request's (`execRun.ts`) — headless: in a PTY of
+   * `HEADLESS_SIZE` that no window owns, sees or can write to. Its output goes only to `run.onData`
+   * and is acknowledged as it is handed over, so the flow control meant for a window's drawing never
+   * pauses a program nobody watches. Exactly one of `run.onOpen` and `run.onFail` is called, before
+   * this returns.
+   */
+  runHeadless(spec: TerminalSpec, run: OnceRun): void {
+    // Checked here, for every target: a host program gets `run.env` merged into its spawn environment.
+    const refused = envRefusal(run.env);
+    if (refused !== undefined) {
+      run.onFail(refused);
+      return;
+    }
+    this.start(undefined, spec, HEADLESS_SIZE.cols, HEADLESS_SIZE.rows, run);
+  }
+
+  /** Spawn `spec`'s PTY: a window's terminal (`owner`), or a headless run (`once`, and no owner). */
+  private start(
+    owner: number | undefined,
+    spec: TerminalSpec,
+    cols: number,
+    rows: number,
+    once: OnceRun | undefined,
+  ): TerminalResult<TerminalInfo> {
     const failed = (error: string): TerminalResult<TerminalInfo> => {
       once?.onFail(error);
       return { ok: false, error };
@@ -598,8 +582,8 @@ export class TerminalHost {
     try {
       pty = this.spawn(command.value.file, [...command.value.args], {
         name: "xterm-256color",
-        cols: cols as number,
-        rows: rows as number,
+        cols,
+        rows,
         cwd: command.value.cwd,
         env,
       });
@@ -621,7 +605,8 @@ export class TerminalHost {
       paused: false,
       exitCheck: undefined,
       draining: false,
-      disowned: false,
+      // A headless run is never sent to a window.
+      disowned: owner === undefined,
       once,
     };
     this.running.set(id, entry);
@@ -637,7 +622,7 @@ export class TerminalHost {
       this.flush(entry);
       this.running.delete(id);
       markExited();
-      if (!entry.disowned) this.emit(owner, { id, kind: "exit", exitCode, ...(signal ? { signal } : {}) });
+      if (!entry.disowned && owner !== undefined) this.emit(owner, { id, kind: "exit", exitCode, ...(signal ? { signal } : {}) });
       entry.once?.onExit({ exitCode, ...(signal ? { signal } : {}) });
     });
     once?.onOpen({ id, stop: (graceMs) => this.stopOnce(entry, graceMs) });
@@ -666,7 +651,9 @@ export class TerminalHost {
     if (entry.pending === "") return;
     const data = entry.pending;
     entry.pending = "";
-    entry.unacked += data.length;
+    // A headless run's only reader is main (`once.onData`, below), which takes all of it as it comes:
+    // acknowledged here, its output never counts toward a pause.
+    if (entry.owner !== undefined) entry.unacked += data.length;
     // Past the high watermark the PTY is not read until the renderer catches up: the program
     // blocks on a full buffer instead of growing the IPC queue and xterm's write buffer.
     if (!entry.paused && !entry.draining && entry.unacked > FLOW.high && this.running.has(entry.info.id)) {
@@ -686,7 +673,7 @@ export class TerminalHost {
       entry.exitCheck.unref?.();
     }
     entry.once?.onData(data);
-    if (!entry.disowned) this.emit(entry.owner, { id: entry.info.id, kind: "data", data });
+    if (!entry.disowned && entry.owner !== undefined) this.emit(entry.owner, { id: entry.info.id, kind: "data", data });
   }
 
   /** The renderer drew `chars` of a terminal's output. Whether it was taken. */
@@ -715,11 +702,11 @@ export class TerminalHost {
     return this.running.get(id)?.paused ?? false;
   }
 
-  /** The terminal `id`, if `owner` owns it and it is still running. */
+  /** The terminal `id`, if `owner` owns it and it is still running. No window owns a headless run. */
   private owned(owner: number, id: unknown): Running | undefined {
     if (typeof id !== "number") return undefined;
     const entry = this.running.get(id);
-    return entry?.owner === owner ? entry : undefined;
+    return entry !== undefined && entry.owner !== undefined && entry.owner === owner ? entry : undefined;
   }
 
   /** Send keystrokes (or a paste) to a terminal. Whether it was taken. */
@@ -807,8 +794,9 @@ export class TerminalHost {
   }
 
   /**
-   * End every terminal `owner` runs (its window closed or reloaded), or every terminal (the app
-   * quits). The ends are sent, not awaited: there is no screen left to report them on.
+   * End every terminal `owner` runs (its window closed or reloaded), or every terminal, headless runs
+   * included (the app quits). The ends are sent, not awaited: there is no screen left to report them
+   * on. A headless run belongs to no window, so no window's close ends it.
    */
   closeAll(owner?: number): void {
     for (const entry of [...this.running.values()]) {
@@ -820,15 +808,9 @@ export class TerminalHost {
     }
     if (owner === undefined) this.issued.clear();
     else this.issued.delete(owner);
-    // A run issued to a window that is gone can never be opened: say so now, not at its deadline.
-    for (const [o, list] of [...this.once]) {
-      if (owner !== undefined && o !== owner) continue;
-      this.once.delete(o);
-      for (const issue of list) issue.run.onFail("its window closed before it opened");
-    }
   }
 
-  /** The terminals `owner` runs. */
+  /** The terminals `owner` runs (never a headless run). */
   list(owner: number): TerminalInfo[] {
     return [...this.running.values()].filter((e) => e.owner === owner).map((e) => e.info);
   }

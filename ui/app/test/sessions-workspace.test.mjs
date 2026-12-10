@@ -1,0 +1,336 @@
+//! The Sessions workspace's rules without a window (the Sessions tab design): the strip's order and
+//! what a chip says, the three terminal-area states, *More sessions*' grouping and search, the header's
+//! and *Agents & rules*' wording, a request's command line and a history row's status, and which
+//! failed runs keep their dot.
+//
+// Bundled with esbuild, as in shell.test.mjs.
+
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import { createRequire } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import test, { after } from "node:test";
+
+import * as esbuild from "esbuild";
+
+const here = import.meta.dirname;
+const work = fs.mkdtempSync(path.join(os.tmpdir(), "jkb-app-workspace-"));
+after(() => fs.rmSync(work, { recursive: true, force: true }));
+const require = createRequire(import.meta.url);
+
+async function load(entry) {
+  const outfile = path.join(work, `${path.basename(entry)}.cjs`);
+  await esbuild.build({ entryPoints: [entry], bundle: true, format: "cjs", platform: "node", outfile, logLevel: "silent" });
+  return require(outfile);
+}
+
+const renderer = path.join(here, "..", "src", "renderer", "src");
+const ws = await load(path.join(renderer, "sessions", "workspace.ts"));
+const opened = await load(path.join(renderer, "executions", "opened.ts"));
+const command = await load(path.join(renderer, "executions", "command.ts"));
+const term = await load(path.join(renderer, "terminal", "state.ts"));
+const resume = await load(path.join(renderer, "sessions", "resume.ts"));
+
+const NOW = 1_800_000_000_000;
+const MIN = 60_000;
+const row = (session, over = {}) => ({
+  session,
+  live: true,
+  holders: [],
+  cwd: `/home/vscode/repos/jkb/${session}`,
+  startedAt: NOW - 60 * MIN,
+  seenAt: NOW - MIN,
+  endedAt: null,
+  endReason: null,
+  notify: null,
+  needsInput: false,
+  prompt: null,
+  ...over,
+});
+const summary = (over = {}) => ({
+  session: "s",
+  state: "live",
+  cwd: "/w",
+  started_at_ms: null,
+  ended_at_ms: null,
+  claims: 1,
+  last_event_ms: NOW - 2 * MIN,
+  stalled: false,
+  stalled_for_ms: null,
+  ...over,
+});
+const strategy = (name, toggles) => ({
+  name,
+  pinned: true,
+  describe: "d",
+  graph: "design-gate",
+  phases: ["design", "design_review", "implement", "review", "landable", "landed"],
+  toggles,
+  repeated_rounds: 2,
+  repeated_scope: "file",
+});
+const hold = (uid, over = {}) => ({
+  uid,
+  title: `Task ${uid}`,
+  status: "in_progress",
+  phase: "implement",
+  claimed: true,
+  claimed_at_ms: 1,
+  bound_agents: [],
+  strategy: strategy("design-reviewed", [
+    { name: "approves_design", label: "approves designs", roles: ["operator"] },
+    { name: "lands", label: "lands", roles: ["operator"] },
+  ]),
+  unreadable: null,
+  ...over,
+});
+const agent = (over = {}) => ({
+  agent_id: null,
+  agent_type: null,
+  role: "coordinator",
+  role_from: "credential",
+  grant: null,
+  task: null,
+  task_title: null,
+  live: false,
+  last_event_ms: null,
+  ...over,
+});
+
+test("the dot: a run request first, then input, then a permission prompt — each said in words", () => {
+  assert.deepEqual(ws.needOf(null, 2), { kind: "requests", count: 2 });
+  assert.deepEqual(ws.needOf({ session: "a", state: "awaiting_user", tool: "" }, 0), { kind: "input" });
+  assert.deepEqual(ws.needOf({ session: "a", state: "awaiting_tool", tool: "Bash" }, 0), { kind: "permission", tool: "Bash" });
+  assert.deepEqual(ws.needOf({ session: "a", state: "awaiting_user", tool: "" }, 1), { kind: "requests", count: 1 }, "a request is named first");
+  assert.equal(ws.needOf(null, 0), undefined);
+  assert.equal(ws.needOf({ session: "a", state: null, tool: "" }, 0), undefined, "a record without a derived state is no dot");
+  assert.equal(ws.needWords({ kind: "requests", count: 1 }), "1 run request waiting");
+  assert.equal(ws.needWords({ kind: "requests", count: 3 }), "3 run requests waiting");
+  assert.equal(ws.needWords({ kind: "permission", tool: "Bash" }), "awaiting permission: Bash");
+  const dotted = ws.dottedSessions(
+    [{ session: "a", state: "awaiting_tool", tool: "x" }, { session: "b", state: null, tool: "" }],
+    new Map([["c", 1]]),
+    new Set(["d"]),
+  );
+  assert.deepEqual([...dotted].sort(), ["a", "c", "d"], "the tab counts every dotted chip and every unseen failure");
+});
+
+test("a chip's ink: working when seen lately, idle when not, stalled by Rust's rule with how long", () => {
+  assert.deepEqual(ws.inkOf(row("a"), undefined, NOW), { kind: "working" });
+  assert.deepEqual(ws.inkOf(row("a", { seenAt: NOW - 10 * MIN }), undefined, NOW), { kind: "idle" });
+  assert.deepEqual(ws.inkOf(row("a"), { summary: summary({ stalled: true, stalled_for_ms: 40 * MIN }) }, NOW), { kind: "stalled", text: "stalled 40m" });
+  assert.deepEqual(ws.inkOf(row("a", { live: false }), undefined, NOW), { kind: "ended" });
+  assert.equal(ws.shortSpan(3 * 3_600_000), "3h");
+  assert.equal(ws.shortSpan(3 * 86_400_000), "3d");
+});
+
+test("the strip: live sessions in start order, the selected one wherever it falls, then the ended chips added", () => {
+  const rows = Array.from({ length: 9 }, (_, i) => row(`s${i}`, { startedAt: NOW - (9 - i) * MIN }));
+  // A state change reorders nothing: the start time is the order.
+  rows[4] = { ...rows[4], notify: { session: "s4", state: "awaiting_user", tool: "" }, needsInput: true };
+  const ended = row("e1", { live: false, endedAt: NOW - MIN });
+  const shuffled = [rows[8], ended, ...rows.slice(0, 8).reverse()];
+  const { strip, more } = ws.stripOf(shuffled, ["e1", "gone"], undefined);
+  assert.deepEqual(strip.map((r) => r.session), ["s0", "s1", "s2", "s3", "s4", "s5", "e1"]);
+  assert.deepEqual(more.map((r) => r.session), ["s6", "s7", "s8"]);
+  const picked = ws.stripOf(shuffled, [], "s8");
+  assert.deepEqual(picked.strip.map((r) => r.session), ["s0", "s1", "s2", "s3", "s4", "s5", "s8"]);
+  assert.deepEqual(picked.more.map((r) => r.session), ["s6", "s7"]);
+});
+
+test("the terminal area: Here when the app runs it, Live elsewhere with Resume only after 30 quiet minutes, else Ended", () => {
+  assert.deepEqual(ws.areaOf(row("a"), { key: 4 }, NOW), { kind: "here", key: 4 });
+  assert.deepEqual(ws.areaOf(row("a", { live: false }), { key: 4 }, NOW), { kind: "here", key: 4 }, "a terminal running it is the app's own record");
+  assert.deepEqual(ws.areaOf(row("a", { seenAt: NOW - 29 * MIN }), undefined, NOW), { kind: "elsewhere", quietMs: 29 * MIN, resumable: false });
+  assert.deepEqual(ws.areaOf(row("a", { seenAt: NOW - 30 * MIN }), undefined, NOW), { kind: "elsewhere", quietMs: 30 * MIN, resumable: true });
+  assert.deepEqual(ws.areaOf(row("a", { seenAt: null }), undefined, NOW), { kind: "elsewhere", quietMs: null, resumable: false }, "never seen: not offered");
+  assert.deepEqual(ws.areaOf(row("a", { live: false }), undefined, NOW), { kind: "ended" });
+  assert.equal(ws.directoryGone("/r/wt", "/r/wt does not exist"), true);
+  assert.equal(ws.directoryGone("/r/wt/", "/r/wt does not exist"), true);
+  assert.equal(ws.directoryGone("/r/wt", "/r/wt is not inside a git checkout"), false);
+  assert.equal(ws.directoryGone("", " does not exist"), false);
+});
+
+/**
+ * The Sessions tab's pane effect, render by render, as SessionsTab.tsx runs it: `paneStep` over the
+ * pane seen at the last step and the selected session's owning terminal, then the follow (the strip
+ * takes the pane's session) or the bring-forward (`select` with `focus: false`). Returns where it
+ * settled and how many renders that took; throws if it never does.
+ */
+function settle(tab, limit = 10) {
+  let { terminals, selected, seen } = tab;
+  for (let renders = 1; renders <= limit; renders++) {
+    const owner = resume.owningTerminals(terminals.entries).get(selected)?.key;
+    const step = ws.paneStep(seen, terminals.pane, owner);
+    if (step.kind === "none") return { terminals, selected, seen, renders };
+    if (step.kind === "bring") {
+      terminals = term.reduce(terminals, { type: "select", key: step.key, focus: false });
+      continue;
+    }
+    seen = step.pane;
+    const entry = terminals.entries.find((e) => e.key === step.pane && e.placement === "pane");
+    if (entry?.spec.sessionUuid !== undefined) selected = entry.spec.sessionUuid;
+  }
+  throw new Error(`the pane and the selection did not settle in ${limit} renders`);
+}
+
+test("Here shows the session's own terminal: a re-attach relaunching it with focus false brings it forward, taking no focus", () => {
+  const A = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  const E = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+  const claude = (uuid) => ({ target: "container", cwd: "/home/vscode/repos/jkb", argv: ["claude"], title: uuid, sessionUuid: uuid });
+  // E ran in the pane and ended; the operator went back to A, which runs.
+  let s = term.reduce(term.INITIAL_STATE, { type: "open", key: 1, spec: claude(A), placement: "pane" });
+  s = term.reduce(s, { type: "status", key: 1, status: { kind: "running" } });
+  s = term.reduce(s, { type: "open", key: 2, spec: claude(E), placement: "pane" });
+  s = term.reduce(s, { type: "status", key: 2, status: { kind: "exited", exitCode: 0 } });
+  s = term.reduce(s, { type: "select", key: 1 });
+  const focused = s.focus;
+  const ended = row(E, { live: false, endedAt: NOW - MIN });
+  assert.deepEqual(ws.areaOf(ended, resume.owningTerminals(s.entries).get(E), NOW), { kind: "ended" });
+  // The Container tab's re-attach relaunches E in place, with focus false: the pane stays on A.
+  const before = s;
+  s = term.reduce(s, { type: "restart", key: 2, spec: claude(E) });
+  assert.equal(s.pane, 1);
+  const area = ws.areaOf(ended, resume.owningTerminals(s.entries).get(E), NOW);
+  assert.deepEqual(area, { kind: "here", key: 2 });
+  assert.equal(ws.paneToShow(area, s.pane), 2, "E's header must not sit over A's terminal: the area covers the pane");
+  let tab = settle({ terminals: s, selected: E, seen: 1 });
+  assert.equal(tab.terminals.pane, 2, "the Sessions tab brought E's terminal forward");
+  assert.equal(tab.selected, E);
+  assert.equal(tab.terminals.focus, focused, "and the focus stayed where it was: nobody clicked");
+  assert.equal(ws.paneToShow(area, tab.terminals.pane), undefined, "once the pane agrees, the cover goes");
+  assert.equal(ws.paneToShow({ kind: "ended" }, 1), undefined);
+  assert.equal(ws.paneToShow({ kind: "elsewhere", quietMs: null, resumable: false }, 1), undefined);
+
+  // One batch relaunches E in place AND opens F fresh (ContainerTab.tsx's re-attach loop): the pane
+  // moved to F while E became Here. The pane's move wins, the strip follows it, and nothing selects back.
+  const F = "16fd2706-8baf-433b-82eb-8c7fada847da";
+  s = term.reduce(before, { type: "restart", key: 2, spec: claude(E) });
+  s = term.reduce(s, { type: "open", key: 3, spec: claude(F), placement: "pane", focus: false });
+  assert.equal(s.pane, 3);
+  tab = settle({ terminals: s, selected: E, seen: 1 });
+  assert.equal(tab.terminals.pane, 3, "settled on the pane's terminal");
+  assert.equal(tab.selected, F, "with the strip on the session it runs");
+  assert.ok(tab.renders <= 3, `settled in ${tab.renders} renders`);
+  assert.equal(tab.terminals.focus, focused, "and no focus moved");
+  // The same batch in the other order (open, then relaunch) settles too.
+  s = term.reduce(before, { type: "open", key: 3, spec: claude(F), placement: "pane", focus: false });
+  s = term.reduce(s, { type: "restart", key: 2, spec: claude(E) });
+  tab = settle({ terminals: s, selected: E, seen: 1 });
+  assert.deepEqual([tab.terminals.pane, tab.selected], [3, F]);
+
+  // The rule itself: a moved pane is followed and nothing else; an unmoved one brings the owner forward.
+  assert.deepEqual(ws.paneStep(1, 3, 2), { kind: "follow", pane: 3 });
+  assert.deepEqual(ws.paneStep(1, 1, 2), { kind: "bring", key: 2 });
+  assert.deepEqual(ws.paneStep(2, 2, 2), { kind: "none" });
+  assert.deepEqual(ws.paneStep(2, 2, undefined), { kind: "none" });
+
+  // The area only draws: the one place that selects is the Sessions tab's effect, beside the follow.
+  const drawn = fs.readFileSync(path.join(renderer, "sessions", "TerminalArea.tsx"), "utf8");
+  assert.match(drawn, /hidden=\{area\.kind === "here" && misplaced === undefined && notice === undefined\}/);
+  assert.match(drawn, /const misplaced = paneToShow\(area, terminals\.state\.pane\);/);
+  assert.doesNotMatch(drawn, /\.select\b|selectTerminal/, "TerminalArea selects no terminal");
+  const sessionsTab = fs.readFileSync(path.join(renderer, "tabs", "SessionsTab.tsx"), "utf8");
+  assert.match(sessionsTab, /const step = paneStep\(paneSeen\.current, key, ownerKey\);/);
+  assert.match(sessionsTab, /if \(step\.kind === "bring"\) selectTerminal\(step\.key, \{ focus: false \}\);/);
+  assert.match(drawn, /data-misplaced=\{misplaced !== undefined \|\| undefined\}/);
+  const css = fs.readFileSync(path.join(renderer, "styles", "sessions.css"), "utf8");
+  assert.match(css, /\.terminal-area\[data-area="here"\]\[data-misplaced\] \{\s*inset: 0;\s*background: var\(--bg\);/, "Here's see-through area covers the pane while misplaced");
+});
+
+test("More sessions groups the last 7 days by day, newest first, and keeps the older apart; the search needs every word", () => {
+  const day = 86_400_000;
+  const date = (ms) => `D${Math.round((NOW - ms) / day)}`;
+  const rows = [
+    row("live"),
+    row("today", { live: false, endedAt: NOW - MIN }),
+    row("yesterday", { live: false, endedAt: NOW - day }),
+    row("three", { live: false, endedAt: NOW - 3 * day }),
+    row("old", { live: false, endedAt: NOW - 8 * day }),
+  ];
+  const { groups, older } = ws.endedGroups(rows, NOW, date);
+  assert.deepEqual(groups.map((g) => [g.label, g.rows.map((r) => r.session)]), [
+    ["Today", ["today"]],
+    ["Yesterday", ["yesterday"]],
+    ["D3", ["three"]],
+  ]);
+  assert.deepEqual(older.map((r) => r.session), ["old"]);
+  assert.equal(ws.matchesSearch("", ["x"]), true);
+  assert.equal(ws.matchesSearch("Parser feat", ["Write the parser", "feat/a"]), true);
+  assert.equal(ws.matchesSearch("parser main", ["Write the parser", "feat/a"]), false);
+  assert.equal(ws.endedWhy("prompt_input_exit"), "exited");
+  assert.equal(ws.endedWhy("gone"), "its process is gone (a rebuild?)");
+  assert.equal(ws.whatItDid([hold("a", { phase: "landed" }), hold("b")]), "landed: Task a; Task b — implement");
+});
+
+test("a session is named by its work, never its id; the same name is told apart by branch", () => {
+  const card = { name: { rung: "task", uid: "t", title: "Write the parser", more: 0 }, summary: summary() };
+  assert.equal(ws.nameOf(row("a"), card, () => ""), "Write the parser");
+  assert.equal(ws.nameOf(row("a", { prompt: { title: "Discuss X" } }), undefined, () => "", "Design · Discuss X"), "Design · Discuss X");
+  assert.equal(ws.nameOf(row("a", { cwd: "/home/vscode/repos/jkb/wt" }), undefined, () => ""), "…/jkb/wt");
+  assert.equal(ws.nameOf(row("a", { cwd: "" }), undefined, () => ""), "session");
+  const names = ws.distinctNames([
+    { session: "1", name: "Fix", branch: "a" },
+    { session: "2", name: "Fix", branch: "b" },
+    { session: "3", name: "Other", branch: "c" },
+  ]);
+  assert.deepEqual([...names.values()], ["Fix · a", "Fix · b", "Other"]);
+});
+
+test("the header and Agents & rules word the facts session.summary carries, the operator as you", () => {
+  const card = { agents: [agent(), agent({ agent_id: "x", agent_type: "implementer", role: "implementer", role_from: "agent_type" }), agent({ agent_id: "y" })], holds: [hold("a"), hold("b")] };
+  assert.equal(ws.roleSummary(card), "coordinator, 2 agents, design-reviewed");
+  assert.equal(ws.roleSummary({ agents: [], holds: [] }), "no role");
+  assert.equal(ws.holdLine({ title: "T", phase: null, status: "open" }), "T — open");
+  assert.deepEqual(ws.toggleWho({ roles: ["operator", "coordinator"] }), [{ name: "you", you: true }, { name: "coordinator", you: false }]);
+  assert.equal(ws.roleFromWords(agent()), "the container credential, attested per call");
+  assert.equal(ws.roleFromWords(agent({ grant: 7 })), "role token (grant 7)");
+  assert.match(ws.roleFromWords(agent({ role_from: "container_default", grant: 3 })), /^the container credential — assumed/);
+  assert.equal(ws.roleFromWords(agent({ role_from: "agent_type", agent_type: "reviewer" })), "agent type reviewer");
+  assert.deepEqual(ws.mustAsk(card), ["run anything outside its sandbox (run requests)", "approve designs", "land", "grant reviewers"]);
+  // Under `autonomous` the coordinator lands, so landing is not something it must ask for.
+  const autonomous = hold("c", {
+    strategy: strategy("autonomous", [
+      { name: "approves_design", label: "approves designs", roles: ["operator"] },
+      { name: "lands", label: "lands", roles: ["operator", "coordinator"] },
+    ]),
+  });
+  assert.deepEqual(ws.mustAsk({ agents: [agent()], holds: [autonomous] }), ["run anything outside its sandbox (run requests)", "approve designs", "grant reviewers"]);
+  // One held task that still needs the operator keeps it on the list.
+  assert.deepEqual(ws.mustAsk({ agents: [agent()], holds: [autonomous, hold("d")] }), ["run anything outside its sandbox (run requests)", "approve designs", "land", "grant reviewers"]);
+});
+
+test("a request's command: the summary when there is one, else the argv shown escaped and ellipsized", () => {
+  assert.equal(command.commandLine(["git", "push", "origin", "main"], { text: "Push main → origin" }), "Push main → origin");
+  assert.equal(command.commandLine(["rm", "-rf‮", "x "], undefined), "rm -rf\\u{202e} x␠");
+  assert.equal(command.commandLine(["a".repeat(200)], undefined, 10), `${"a".repeat(10)}…`);
+  assert.equal(command.dirTailShown("/home/vscode/repos/jkb/wt"), "…/jkb/wt");
+  assert.deepEqual(command.historyStatus({ state: "finished", outcome: "exited", exit_status: 0 }), { text: "exit 0", alert: false });
+  assert.deepEqual(command.historyStatus({ state: "finished", outcome: "exited", exit_status: 2 }), { text: "exit 2", alert: true });
+  assert.deepEqual(command.historyStatus({ state: "finished", outcome: "timed_out" }), { text: "timed out", alert: true });
+  assert.deepEqual(command.historyStatus({ state: "declined" }), { text: "declined", alert: false });
+  assert.equal(command.runDuration({ started_at: NOW - 90_000, ended_at: NOW }, NOW), "90s");
+  assert.equal(command.runDuration({}, NOW), undefined);
+});
+
+test("a failed run keeps its dot until opened; the first start dots nothing older than itself", () => {
+  const fresh = opened.parseOpened(null, NOW);
+  assert.deepEqual(fresh, { since: NOW, ids: [] });
+  assert.deepEqual(opened.parseOpened("not json", NOW), fresh);
+  assert.deepEqual(opened.parseOpened(JSON.stringify({ since: 5, ids: [1] }), NOW), fresh, "a malformed record starts again");
+  const failure = { id: "exec-2", state: "finished", outcome: "exited", exit_status: 1, ended_at: NOW + 1 };
+  assert.equal(opened.isFailure(failure), true);
+  assert.equal(opened.isFailure({ ...failure, exit_status: 0 }), false);
+  assert.equal(opened.isFailure({ ...failure, state: "declined" }), false);
+  assert.equal(opened.unseenFailure(fresh, failure), true);
+  assert.equal(opened.unseenFailure(fresh, { ...failure, ended_at: NOW - 1 }), false, "older than the record");
+  const seen = opened.withOpened(fresh, "exec-2");
+  assert.equal(opened.unseenFailure(seen, failure), false);
+  assert.equal(opened.withOpened(seen, "exec-2"), seen, "added once");
+  let many = fresh;
+  for (let i = 0; i < opened.OPENED_MAX + 5; i++) many = opened.withOpened(many, `exec-${i + 1}`);
+  assert.equal(many.ids.length, opened.OPENED_MAX);
+  assert.equal(many.ids[0], "exec-6", "the oldest go first");
+  assert.deepEqual(opened.parseOpened(JSON.stringify(seen), NOW + 99), seen, "kept across a restart");
+});

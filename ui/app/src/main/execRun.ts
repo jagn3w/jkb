@@ -1,8 +1,8 @@
 //! Running an approved run request (the Executions design), in main: the renderer names a request
 //! id, and everything else is here — read the request, recompute its tree pin with the host's own
 //! jkb (which runs the hooks-off git audit first), move it to running with `exec.begin`, build the
-//! terminal spec, issue it to the window for ONE open, and stream what the terminal shows to the
-//! request's topic and a log until it ends.
+//! terminal spec, run it ONCE headless (a PTY no window owns or sees), and stream what it prints to
+//! the request's topic and a log until it ends.
 //
 // Plain Node (no Electron), so it is tested against a stand-in daemon and a stand-in `jkb exec pin`.
 // Everything outside it is injected for the same reason.
@@ -53,7 +53,7 @@ import {
   type Outcome,
 } from "@jkb/core";
 
-import type { ExecPreview, ExecStarted, ProgramFile } from "../shared/bridge";
+import type { ExecLog, ExecPreview, ExecStarted, ProgramFile } from "../shared/bridge";
 import { containerPathOf, hostPathOf, parseSpec, type TerminalResult, type TerminalRoots, type TerminalSpec } from "../shared/terminal";
 import type { RunFile } from "./update";
 import { dockerSearchPath, PATH_KEEP_IN_HOME, type OnceHandle, type OnceRun } from "./terminals";
@@ -64,7 +64,7 @@ export const HOST_JKB_IN_HOME = ".cargo/bin/jkb";
 /** Where a run's full output goes, under the account's home: `exec-<n>.log`. */
 export const EXEC_LOG_DIR_IN_HOME = ".jkb/logs/exec";
 
-/** How long the issued terminal may wait to be opened before the run is ended as interrupted. */
+/** How long the headless spawn may take before the run is ended as interrupted. */
 export const OPEN_DEADLINE_MS = 30_000;
 
 /** How long a timed-out host program's group gets after SIGTERM before SIGKILL. */
@@ -248,7 +248,11 @@ export interface ExecRunnerDeps {
   findHostProgram(name: string): string | undefined;
   /** The docker client, as a container terminal finds it, or `undefined`. */
   docker(): string | undefined;
-  issueOnce(owner: number, spec: TerminalSpec, run: OnceRun): () => boolean;
+  /**
+   * Run `spec` headless, once (`TerminalHost.runHeadless`): a PTY no window owns, whose output only
+   * `run` hears. Calls `run.onOpen` or `run.onFail`.
+   */
+  runHeadless(spec: TerminalSpec, run: OnceRun): void;
   processAlive(pid: number): boolean;
   /** This process, and the boot it runs in: its runner name, and how a stale one is recognised. */
   readonly pid: number;
@@ -516,11 +520,12 @@ export class ExecRunner {
   }
 
   /**
-   * Run request `rawId` for window `owner`: the spec it opens once, or why nothing was started. The
-   * per-id gate is taken before the first await (`ActionGate`'s rule), and is never released once
-   * `exec.begin` moved the request to running: one run per request from this app, whatever happens.
+   * Run request `rawId`, headless: what started, or why nothing did. The per-id gate is taken before
+   * the first await (`ActionGate`'s rule), and is never released once `exec.begin` moved the request
+   * to running: one run per request from this app, whatever happens. No window opens anything: main
+   * spawns the program itself, and its status and output are read from the request.
    */
-  async run(owner: number, rawId: unknown, rawShown: unknown): Promise<TerminalResult<ExecStarted>> {
+  async run(rawId: unknown, rawShown: unknown): Promise<TerminalResult<ExecStarted>> {
     const id = execId(rawId);
     if (id === undefined) return { ok: false, error: `not a run request id: ${JSON.stringify(rawId)}` };
     const shown = rawShown as { hostDir?: unknown; program?: unknown } | null;
@@ -545,7 +550,7 @@ export class ExecRunner {
         }
         return { ok: false, error: p.stopped.error };
       }
-      const { request, spec } = p.value;
+      const { request } = p.value;
       // What runs must be what the operator was shown: a directory or program that resolves
       // differently now — a link retargeted inside the mount, say — refuses the request.
       if (p.value.hostDir !== shown.hostDir || p.value.program !== shown.program) {
@@ -561,9 +566,10 @@ export class ExecRunner {
         return { ok: false, error: started.error };
       }
       begun = true;
-      this.issue(owner, p.value);
+      const notStarted = await this.start(p.value);
+      if (notStarted !== undefined) return { ok: false, error: `${id} began, but nothing started: ${notStarted}; it ends interrupted` };
       const shownArgv = p.value.program === undefined ? [...request.argv] : [p.value.program, ...request.argv.slice(1)];
-      return { ok: true, value: { id, spec, argv: shownArgv, timeoutMs: request.timeout_ms } };
+      return { ok: true, value: { id, argv: shownArgv, timeoutMs: request.timeout_ms } };
     } finally {
       if (!begun) this.taken.delete(id);
     }
@@ -614,7 +620,7 @@ export class ExecRunner {
       const now = await this.status(id);
       if (now.ok) {
         if (now.value.state === "running" && now.value.runner === this.runner) {
-          this.deps.log(`${id}: its begin took after all, with no terminal; ending it as interrupted`);
+          this.deps.log(`${id}: its begin took after all, with nothing started; ending it as interrupted`);
           await new ExecStream(id, this.runner, this.deps, t, false).finish("interrupted", undefined);
         } else {
           this.taken.delete(id);
@@ -626,8 +632,12 @@ export class ExecRunner {
     }
   }
 
-  /** Issue `spec` to `owner` for one open, and own what follows: the deadline, the timeout, the stream. */
-  private issue(owner: number, prepared: Prepared): void {
+  /**
+   * Spawn `prepared` headless, and own what follows: the timeout and the stream. Resolves once it
+   * started (`undefined`) or did not (why; the run is then ended interrupted). The spawn is bounded by
+   * the open deadline: one that has not answered by then ends the run, and a start after it is stopped.
+   */
+  private start(prepared: Prepared): Promise<string | undefined> {
     const { request, spec, hostDir, identity, nonce } = prepared;
     const id = request.id;
     let refusedByLauncher: boolean | undefined;
@@ -636,6 +646,8 @@ export class ExecRunner {
     let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let settled = false;
+    let answer: (notStarted: string | undefined) => void = () => undefined;
+    const answered = new Promise<string | undefined>((resolve) => (answer = resolve));
     const end = (outcome: string, exitStatus: number | undefined): void => {
       if (settled) return;
       settled = true;
@@ -657,6 +669,12 @@ export class ExecRunner {
         : {}),
       onOpen: (handle: OnceHandle) => {
         clearTimeout(deadline);
+        // Started after the deadline ended the run: nothing may run for a request already ended.
+        if (settled) {
+          void handle.stop(t.killGraceMs);
+          return;
+        }
+        answer(undefined);
         stream = new ExecStream(id, this.runner, this.deps, t, true);
         timer = setTimeout(() => {
           timedOut = true;
@@ -675,16 +693,23 @@ export class ExecRunner {
         else end("exited", exitCode);
       },
       onFail: (error) => {
-        this.deps.log(`${id}: the terminal did not start: ${error}`);
+        this.deps.log(`${id}: the program did not start: ${error}`);
+        answer(error);
         end("interrupted", undefined);
       },
     };
-    const revoke = this.deps.issueOnce(owner, spec, run);
     const deadline = setTimeout(() => {
-      if (!revoke()) return;
-      this.deps.log(`${id}: the window did not open its terminal within ${Math.round(t.openDeadlineMs / 1000)}s`);
+      const why = `it did not start within ${Math.round(t.openDeadlineMs / 1000)}s`;
+      this.deps.log(`${id}: ${why}`);
+      answer(why);
       end("interrupted", undefined);
     }, t.openDeadlineMs);
+    try {
+      this.deps.runHeadless(spec, run);
+    } catch (e) {
+      run.onFail(e instanceof Error ? e.message : String(e));
+    }
+    return answered;
   }
 
   /**
@@ -744,27 +769,32 @@ export class ExecRunner {
 // ---- the log ---------------------------------------------------------------------------------
 
 /**
- * The run's log directory under `home`, made one component at a time and refused if any component
+ * The run's log directory under `home`, walked one component at a time and refused if any component
  * below `home` is a link: `~/.jkb/logs` is writable from the dev container, so a link planted there
- * would have main create the log wherever it points. The leaf is then opened `O_EXCL|O_NOFOLLOW`.
- * Between the check and the open is the residual race, as for the daemon token (`daemon.ts`).
+ * (`exec` pointed at another host directory, say) would have main create, or read, the log wherever it
+ * points. Every log access comes through here: `openLog` with `create` (a missing component is made),
+ * and both readers (`openLogForReading`) without it (a missing one means there is no log). The leaf
+ * is then opened `O_NOFOLLOW` (and `O_EXCL` to write). Between the check and the open is the residual
+ * race, as for the daemon token (`daemon.ts`).
  */
-function logDir(home: string): string | undefined {
+function logDir(home: string, create: boolean): { dir: string } | { error: string } {
+  const notPlain = { error: `${EXEC_LOG_DIR_IN_HOME} under the home is not a plain directory (a link?)` };
   let at = home;
   for (const part of EXEC_LOG_DIR_IN_HOME.split("/")) {
     at = join(at, part);
     try {
-      if (!lstatSync(at).isDirectory()) return undefined;
-    } catch {
+      if (!lstatSync(at).isDirectory()) return notPlain;
+    } catch (e) {
+      if (!create) return { error: `${at}: ${(e as { code?: string }).code ?? String(e)}` };
       try {
         mkdirSync(at, { mode: 0o700 });
       } catch {
-        return undefined;
+        return notPlain;
       }
-      if (!lstatSync(at).isDirectory()) return undefined;
+      if (!lstatSync(at).isDirectory()) return notPlain;
     }
   }
-  return at;
+  return { dir: at };
 }
 
 /** The log path a request's output goes to. */
@@ -774,9 +804,9 @@ export function logPathFor(home: string, id: string): string {
 
 /** Open request `id`'s log for this run: a new file, mode 0600, never through a link. */
 function openLog(home: string, id: string): { fd: number; path: string } | { error: string } {
-  const dir = logDir(home);
-  if (dir === undefined) return { error: `${EXEC_LOG_DIR_IN_HOME} under the home is not a plain directory (a link?)` };
-  const path = join(dir, `${id}.log`);
+  const dir = logDir(home, true);
+  if ("error" in dir) return dir;
+  const path = join(dir.dir, `${id}.log`);
   try {
     const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o600);
     return { fd, path };
@@ -785,15 +815,26 @@ function openLog(home: string, id: string): { fd: number; path: string } | { err
   }
 }
 
+/**
+ * Open request `id`'s log to read it: through no link, neither in the directory (`logDir`) nor at the
+ * leaf, and without blocking on anything but a regular file (the caller `fstat`s the fd).
+ */
+function openLogForReading(home: string, id: string): { fd: number; path: string } | { error: string; path: string } {
+  const path = logPathFor(home, id);
+  const dir = logDir(home, false);
+  if ("error" in dir) return { error: dir.error, path };
+  try {
+    return { fd: openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)), path };
+  } catch (e) {
+    return { error: (e as { code?: string }).code ?? String(e), path };
+  }
+}
+
 /** The last `EXEC_MAX_TAIL_BYTES` of request `id`'s log and its size, read without following a link. */
 function readLogTail(home: string, id: string): { tail: Buffer; total: number; path: string } | undefined {
-  const path = logPathFor(home, id);
-  let fd: number;
-  try {
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-  } catch {
-    return undefined;
-  }
+  const opened = openLogForReading(home, id);
+  if ("error" in opened) return undefined;
+  const { fd, path } = opened;
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) return undefined;
@@ -803,6 +844,38 @@ function readLogTail(home: string, id: string): { tail: Buffer; total: number; p
     return { tail, total: st.size, path };
   } catch {
     return undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The most of a log *Open full log* reads: its last 8 MiB. */
+export const FULL_LOG_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Request `id`'s whole log (its last `max` bytes) for the Output overlay's *Open full log*: read by
+ * main, from the path main names itself (never one the renderer sent), without following a link and
+ * without blocking on anything but a regular file. Its bytes decoded as UTF-8; the renderer escapes
+ * them as it does every run's output.
+ */
+export function readFullLog(
+  home: string,
+  id: unknown,
+  max: number = FULL_LOG_MAX_BYTES,
+): { ok: true; value: ExecLog } | { ok: false; error: string } {
+  if (execId(id) === undefined) return { ok: false, error: "not a run request id" };
+  const opened = openLogForReading(home, id as string);
+  if ("error" in opened) return { ok: false, error: `no log at ${opened.path}: ${opened.error}` };
+  const { fd, path } = opened;
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { ok: false, error: `${path} is not a regular file` };
+    const len = Math.min(st.size, max);
+    const buf = Buffer.alloc(len);
+    readSync(fd, buf, 0, len, st.size - len);
+    return { ok: true, value: { path, text: buf.toString("utf8"), totalBytes: st.size, skippedBytes: st.size - len } };
+  } catch (e) {
+    return { ok: false, error: `reading ${path}: ${String(e)}` };
   } finally {
     closeSync(fd);
   }

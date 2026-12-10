@@ -36,6 +36,9 @@ pub struct DesignPrompt {
     pub launch: String,
     /// The plan or task it was started on.
     pub subject: Option<String>,
+    /// The start of the passage a *Discuss* was started on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
     /// Its title.
     pub title: String,
     /// When it was first recorded.
@@ -51,6 +54,7 @@ impl From<PromptRecord> for DesignPrompt {
             cwd: p.cwd,
             launch: p.launch.as_str().to_owned(),
             subject: p.subject,
+            quote: p.quote,
             title: p.title,
             created_at: p.created_at,
         }
@@ -70,6 +74,8 @@ pub struct RecordAsk {
     pub launch: String,
     /// The plan or task it is started on.
     pub subject: Option<String>,
+    /// The passage a *Discuss* is started on.
+    pub quote: Option<String>,
     /// Its title.
     pub title: String,
 }
@@ -94,6 +100,7 @@ pub fn record(
             cwd: ask.cwd,
             launch,
             subject: ask.subject,
+            quote: ask.quote,
             title: ask.title,
         },
     )?;

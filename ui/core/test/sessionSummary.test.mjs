@@ -1,0 +1,161 @@
+//! The Sessions workspace's reads as `@jkb/core` decodes them: `session.summary` (the name rung Rust
+//! chose, each hold's phase and strategy, each agent's role) and `exec.describe` (what a request's
+//! argv names), and the requests that ask for them. Runs against `dist/`.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { decodeExecDescription, decodeSessionSummaries, execOps, ROLE_FROM_CONTAINER_DEFAULT, sessionLabel, sessionSummaryOp } from "../dist/index.js";
+
+const ok = (value) => ({ ok: true, value });
+const S1 = "11111111-aaaa-4bbb-8ccc-000000000001";
+
+const summary = {
+  session: S1,
+  state: "live",
+  cwd: "/home/vscode/repos/jkb",
+  started_at_ms: 1_800_000_000_000,
+  ended_at_ms: null,
+  claims: 1,
+  last_event_ms: 1_800_000_060_000,
+  stalled: false,
+  stalled_for_ms: null,
+};
+
+const strategy = {
+  name: "design-reviewed",
+  pinned: false,
+  describe: "The operator approves each design and lands each task.",
+  graph: "design-gate",
+  phases: ["design", "design_review", "implement", "review", "landable", "landed"],
+  toggles: [
+    { name: "approves_design", label: "approves designs", roles: ["operator"] },
+    { name: "lands", label: "lands", roles: ["operator"] },
+  ],
+  repeated_rounds: 2,
+  repeated_scope: "file",
+};
+
+const card = {
+  summary,
+  name: { rung: "task", uid: "task:a", title: "Write the parser", more: 1 },
+  branch: "feat/a",
+  repo: "jkb",
+  prompt: null,
+  holds: [
+    { uid: "task:a", title: "Write the parser", status: "in_progress", phase: "implement", claimed: true, claimed_at_ms: 1, bound_agents: [], strategy, unreadable: null },
+    { uid: "task:b", title: "Bound only", status: "open", phase: null, claimed: false, claimed_at_ms: null, bound_agents: ["ag1"], strategy: null, unreadable: "a newer spec" },
+  ],
+  agents: [
+    { agent_id: null, agent_type: null, role: "coordinator", role_from: "credential", grant: 3, task: null, task_title: null, live: false, last_event_ms: null },
+    { agent_id: "ag1", agent_type: "implementer", role: "implementer", role_from: "agent_type", grant: null, task: "task:b", task_title: "Bound only", live: true, last_event_ms: 5, from_the_future: 1 },
+  ],
+};
+
+test("session.summary is asked for the sessions named, or every live one", () => {
+  assert.deepEqual(sessionSummaryOp([]), { op: "session.summary" });
+  assert.deepEqual(sessionSummaryOp([{ session: S1, branch: "feat/a" }]), { op: "session.summary", sessions: [{ session: S1, branch: "feat/a" }] });
+});
+
+test("session.summary decodes holds, strategies and agents, ignoring a field it does not know", () => {
+  const d = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [card] }));
+  assert.ok(d.ok, JSON.stringify(d));
+  const c = d.value[0];
+  assert.deepEqual(c.name, { rung: "task", uid: "task:a", title: "Write the parser", more: 1 });
+  assert.equal(c.holds[0].strategy.toggles[1].name, "lands");
+  assert.equal(c.holds[1].strategy, null);
+  assert.equal(c.holds[1].unreadable, "a newer spec");
+  assert.equal(c.agents[1].role, "implementer");
+  assert.equal(c.agents[1].live, true);
+  assert.equal("from_the_future" in c.agents[1], false);
+  assert.equal(c.agents[0].assumed, false, "a live ticket's minter is observed");
+  assert.equal(c.agents[1].assumed, false);
+
+  assert.equal(decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ uid: 1 }] }] })).ok, false);
+  assert.equal(decodeSessionSummaries(ok({ result: "timeline_sessions", sessions: [] })).ok, false);
+  const failedOutcome = { ok: false, error: { code: "invalid", message: "m" } };
+  assert.deepEqual(decodeSessionSummaries(failedOutcome), failedOutcome);
+});
+
+test("an idle main agent's role is decoded as assumed, never as observed", () => {
+  // jkb_core::timeline::ROLE_FROM_CONTAINER_DEFAULT: no live ticket names the minter.
+  assert.equal(ROLE_FROM_CONTAINER_DEFAULT, "container_default");
+  const idle = { ...card.agents[0], role_from: "container_default" };
+  const d = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, agents: [idle] }] }));
+  assert.ok(d.ok, JSON.stringify(d));
+  assert.equal(d.value[0].agents[0].role, "coordinator");
+  assert.equal(d.value[0].agents[0].role_from, "container_default");
+  assert.equal(d.value[0].agents[0].assumed, true);
+});
+
+test("a Discuss prompt's quote is decoded and names the session; an older daemon's has none", () => {
+  const prompt = { rung: "prompt", launch: "discuss", design: "d", design_title: "Sessions", title: "Sessions", subject: null };
+  const quoted = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, name: { ...prompt, quote: "A session is named" } }] }));
+  assert.ok(quoted.ok, JSON.stringify(quoted));
+  assert.equal(quoted.value[0].name.quote, "A session is named");
+  assert.equal(sessionLabel(quoted.value[0], () => ""), 'Discuss: Sessions — "A session is named"');
+  const older = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, name: prompt }] }));
+  assert.ok(older.ok, JSON.stringify(older));
+  assert.equal(older.value[0].name.quote, null);
+  assert.equal(sessionLabel(older.value[0], () => ""), "Discuss: Sessions");
+  assert.equal(decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, name: { ...prompt, quote: 7 } }] })).ok, false);
+});
+
+test("a session's label spells the rung Rust chose, and a rung it does not know reads as the directory", () => {
+  const label = (name) => sessionLabel({ name, summary }, () => "14:02");
+  assert.equal(label({ rung: "task", uid: "t", title: "Write the parser", more: 2 }), "Write the parser +2");
+  assert.equal(label({ rung: "task", uid: "t", title: "Write the parser", more: 0 }), "Write the parser");
+  assert.equal(label({ rung: "prompt", launch: "discuss", design: "d", design_title: "Sessions", title: "Sessions", subject: null, quote: null }), "Discuss: Sessions");
+  assert.equal(
+    label({ rung: "prompt", launch: "discuss", design: "d", design_title: "Sessions", title: "Sessions", subject: null, quote: "A session is" }),
+    'Discuss: Sessions — "A session is"',
+  );
+  assert.equal(label({ rung: "prompt", launch: "play", design: "d", design_title: "Sessions", title: "Read ops", subject: "plan:x", quote: null }), "Play: Read ops");
+  assert.equal(label({ rung: "branch", branch: "feat/a" }), "feat/a");
+  assert.equal(label({ rung: "started", repo: "jkb", started_at_ms: 1 }), "jkb session, started 14:02");
+  assert.equal(label({ rung: "started", repo: null, started_at_ms: null }), "session");
+  const decoded = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, name: { rung: "newer" } }] }));
+  assert.ok(decoded.ok);
+  assert.equal(sessionLabel(decoded.value[0], () => ""), summary.cwd);
+});
+
+test("exec.list by session and exec.describe are asked as the wire spells them", () => {
+  assert.deepEqual(execOps.listBySession(S1), { op: "exec.list", session: S1 });
+  assert.deepEqual(execOps.listBySession(S1, { state: "pending", after: 7, newestFirst: true }), {
+    op: "exec.list",
+    session: S1,
+    state: "pending",
+    after: 7,
+    newest_first: true,
+  });
+  assert.deepEqual(execOps.describe("exec-4"), { op: "exec.describe", id: "exec-4" });
+});
+
+test("exec.describe decodes each reference, and refuses a malformed one", () => {
+  const description = {
+    id: "exec-4",
+    argv: ["jkb", "design", "approve", "span:a", "--base=3.xyz"],
+    spans: [
+      {
+        uid: "span:a",
+        design: "design:d",
+        design_title: "Sessions",
+        reviewer: "operator",
+        anchored: true,
+        state: "PROPOSED",
+        text: "Keep it very strict.",
+        at: [{ version: "3.xyz", text: "Keep it strict." }, { version: "1.abc" }],
+      },
+    ],
+    designs: [],
+    tasks: [{ uid: "task:a", title: "Write the parser", status: "open" }],
+  };
+  const d = decodeExecDescription({ result: "exec_described", description });
+  assert.ok(d.ok, JSON.stringify(d));
+  assert.equal(d.value.spans[0].approved_by, null);
+  assert.deepEqual(d.value.spans[0].at[1], { version: "1.abc", text: null });
+  assert.deepEqual(d.value.tasks[0], { uid: "task:a", title: "Write the parser", status: "open", phase: null });
+  assert.equal(decodeExecDescription({ result: "exec_described", description: { ...description, tasks: [{ uid: "task:a" }] } }).ok, false);
+  assert.equal(decodeExecDescription({ result: "exec_described", description: { ...description, id: "4" } }).ok, false);
+  assert.equal(decodeExecDescription({ result: "exec_request", request: {} }).ok, false);
+});

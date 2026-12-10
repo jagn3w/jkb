@@ -1,13 +1,21 @@
 //! The integrated terminal's window state, as a reducer: which terminals are open, where each is
-//! shown (the drawer, or the popover), which one is in front, and how each one stands.
+//! shown (the drawer, or the Sessions pane), which one is in front in each, which one the person
+//! last selected, and how each one stands.
 //
-// Pure (no React, no DOM, no bridge), so the drawer's rules are tested without a window. The
+// Pure (no React, no DOM, no bridge), so the placement rules are tested without a window. The
 // PTYs are main's and the xterm instances are `session.ts`'s; this only says what to draw.
 
 import type { TerminalSpec } from "../../../shared/terminal";
 
-/** Where a terminal is shown: the bottom drawer, or the floating popover (D53.10, *Discuss*). */
-export type Placement = "drawer" | "popover";
+/**
+ * Where a terminal is shown, fixed when it opens. The Sessions tab's **pane** holds every session
+ * the app launches (*Play*, *Discuss*, *Resume*, *New prompt*, *Contribute*, re-attach); the bottom
+ * **drawer** holds the login shells (*New terminal*, *Shell here*) and the Container tab's `run.sh`
+ * actions (the integrated terminal design, "Claude sessions live in the Sessions pane; the drawer
+ * is for shells"). Nothing moves a terminal between the two, so its host element is never
+ * re-parented once placed.
+ */
+export type Placement = "drawer" | "pane";
 
 /** How a terminal stands. */
 export type TerminalStatus =
@@ -39,26 +47,63 @@ export interface TerminalsState {
   readonly entries: readonly TerminalEntry[];
   /** The drawer's front terminal. */
   readonly active: number | undefined;
-  /** The terminal in the popover, if it is open. */
-  readonly popover: number | undefined;
+  /** The Sessions pane's selected terminal. */
+  readonly pane: number | undefined;
+  /**
+   * Opened only by the person: a drawer terminal they asked for (its "+", *Shell here*, a Container
+   * action), a click on a drawer tab, the toggle. Nothing that opens in the pane opens it.
+   */
   readonly drawerOpen: boolean;
+  /**
+   * The terminal the person last selected, with a count that moves on every selection, so selecting
+   * the same one again focuses it again. Focus moves only on this: a terminal never takes it on its
+   * own (by opening, attaching or being shown), and nothing a session does moves it.
+   */
+  readonly focus: { readonly key: number; readonly seq: number } | undefined;
 }
 
-export const INITIAL_STATE: TerminalsState = { entries: [], active: undefined, popover: undefined, drawerOpen: false };
+export const INITIAL_STATE: TerminalsState = { entries: [], active: undefined, pane: undefined, drawerOpen: false, focus: undefined };
 
 export type TerminalAction =
-  | { readonly type: "open"; readonly key: number; readonly spec: TerminalSpec; readonly placement: Placement; readonly once?: boolean }
+  /**
+   * `focus` (default true): the person asked for it, so it is selected and takes the focus. `false`
+   * (a re-attach after a rebuild, which nobody clicked) selects it in its placement and leaves the
+   * focus where it is.
+   */
+  | {
+      readonly type: "open";
+      readonly key: number;
+      readonly spec: TerminalSpec;
+      readonly placement: Placement;
+      readonly once?: boolean;
+      readonly focus?: boolean;
+    }
   | { readonly type: "status"; readonly key: number; readonly status: TerminalStatus }
   /** The terminal starts again from `spec` (a Restart, a relaunch, a re-attach). */
   | { readonly type: "restart"; readonly key: number; readonly spec: TerminalSpec }
   | { readonly type: "close"; readonly key: number }
-  | { readonly type: "select"; readonly key: number }
-  | { readonly type: "toDrawer"; readonly key: number }
+  /**
+   * A terminal comes to the front of its placement. `focus` (default true): the person selected it,
+   * so it takes the focus. `false` (the Sessions tab keeping its Here state on the session's own
+   * terminal, which nobody clicked) leaves the focus where it is.
+   */
+  | { readonly type: "select"; readonly key: number; readonly focus?: boolean }
   | { readonly type: "drawer"; readonly open: boolean }
   | { readonly type: "toggleDrawer" };
 
-function drawerKeys(entries: readonly TerminalEntry[]): number[] {
-  return entries.filter((e) => e.placement === "drawer").map((e) => e.key);
+function keysIn(entries: readonly TerminalEntry[], placement: Placement): number[] {
+  return entries.filter((e) => e.placement === placement).map((e) => e.key);
+}
+
+/** Who takes the front when `key` closes, as closing an editor tab does: the one after, else before. */
+function neighbour(before: readonly TerminalEntry[], after: readonly TerminalEntry[], placement: Placement, key: number): number | undefined {
+  const index = keysIn(before, placement).indexOf(key);
+  const remaining = keysIn(after, placement);
+  return remaining[Math.min(index, remaining.length - 1)] ?? undefined;
+}
+
+function focusOn(state: TerminalsState, key: number): TerminalsState["focus"] {
+  return { key, seq: (state.focus?.seq ?? 0) + 1 };
 }
 
 export function reduce(state: TerminalsState, action: TerminalAction): TerminalsState {
@@ -72,18 +117,10 @@ export function reduce(state: TerminalsState, action: TerminalAction): Terminals
         ...(action.once === true ? { once: true } : {}),
       };
       const entries = [...state.entries, entry];
-      if (action.placement === "popover") {
-        // One popover at a time: the one it replaces moves to the drawer rather than vanishing
-        // with its process still running.
-        const moved = entries.map((e) => (e.key === state.popover ? { ...e, placement: "drawer" as const } : e));
-        return {
-          ...state,
-          entries: moved,
-          popover: action.key,
-          active: state.active ?? state.popover,
-        };
-      }
-      return { ...state, entries, active: action.key, drawerOpen: true };
+      const focus = action.focus === false ? state.focus : focusOn(state, action.key);
+      if (action.placement === "pane") return { ...state, entries, pane: action.key, focus };
+      // A drawer terminal opens only on the person's own act, so the drawer shows it.
+      return { ...state, entries, active: action.key, drawerOpen: true, focus };
     }
     case "status":
       return { ...state, entries: state.entries.map((e) => (e.key === action.key ? { ...e, status: action.status } : e)) };
@@ -99,32 +136,30 @@ export function reduce(state: TerminalsState, action: TerminalAction): Terminals
       };
     }
     case "close": {
-      const index = drawerKeys(state.entries).indexOf(action.key);
+      const entry = state.entries.find((e) => e.key === action.key);
+      if (entry === undefined) return state;
       const entries = state.entries.filter((e) => e.key !== action.key);
-      const remaining = drawerKeys(entries);
-      // The neighbour takes the front, as closing an editor tab does: the one after, else before.
-      const active =
-        state.active === action.key ? (remaining[Math.min(index, remaining.length - 1)] ?? undefined) : state.active;
+      const focus = state.focus?.key === action.key ? undefined : state.focus;
+      if (entry.placement === "pane") {
+        const pane = state.pane === action.key ? neighbour(state.entries, entries, "pane", action.key) : state.pane;
+        return { ...state, entries, pane, focus };
+      }
       return {
         ...state,
         entries,
-        active,
-        popover: state.popover === action.key ? undefined : state.popover,
-        drawerOpen: state.drawerOpen && remaining.length > 0,
+        focus,
+        active: state.active === action.key ? neighbour(state.entries, entries, "drawer", action.key) : state.active,
+        drawerOpen: state.drawerOpen && keysIn(entries, "drawer").length > 0,
       };
     }
 
-    case "select":
-      return drawerKeys(state.entries).includes(action.key) ? { ...state, active: action.key, drawerOpen: true } : state;
-    case "toDrawer":
-      if (state.popover !== action.key) return state;
-      return {
-        ...state,
-        entries: state.entries.map((e) => (e.key === action.key ? { ...e, placement: "drawer" as const } : e)),
-        popover: undefined,
-        active: action.key,
-        drawerOpen: true,
-      };
+    case "select": {
+      const entry = state.entries.find((e) => e.key === action.key);
+      if (entry === undefined) return state;
+      const focus = action.focus === false ? state.focus : focusOn(state, action.key);
+      if (entry.placement === "pane") return { ...state, pane: action.key, focus };
+      return { ...state, active: action.key, drawerOpen: true, focus };
+    }
     case "drawer":
       return { ...state, drawerOpen: action.open };
     case "toggleDrawer":
@@ -186,6 +221,17 @@ export function planOpen(state: TerminalsState, spec: TerminalSpec): OpenPlan {
 /** The drawer's terminals, in tab order. */
 export function drawerEntries(state: TerminalsState): TerminalEntry[] {
   return state.entries.filter((e) => e.placement === "drawer");
+}
+
+/** The Sessions pane's terminals, in the order they opened. */
+export function paneEntries(state: TerminalsState): TerminalEntry[] {
+  return state.entries.filter((e) => e.placement === "pane");
+}
+
+/** The terminal on screen in `placement`: the pane's selected one, or the drawer's front one while it is open. */
+export function visibleIn(state: TerminalsState, placement: Placement): number | undefined {
+  if (placement === "pane") return state.pane;
+  return state.drawerOpen ? state.active : undefined;
 }
 
 /** A tab's status suffix: nothing while it runs, else why it stopped. */

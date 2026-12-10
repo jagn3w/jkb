@@ -1,4 +1,4 @@
-//! The small pieces the drawer and the popover share: where a terminal runs (fixed when it opens,
+//! The small pieces the drawer and the Sessions pane share: where a terminal runs (fixed when it opens,
 //! D53.10), how it stands, and its Restart.
 
 import { targetLabel, type TerminalTarget } from "../../../shared/terminal";

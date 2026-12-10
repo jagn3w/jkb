@@ -1,0 +1,327 @@
+//! The Sessions workspace's header and *Agents & rules* view as `session.summary` answers them, minus
+//! the window: the request, the decoder, and the name as one line.
+//
+// The Rust side is the source of truth: `crates/jkb-core/src/timeline/summary.rs` decides every rung
+// of the name ladder, every hold's phase and strategy, and every agent's role, from the facts that
+// enforce them; `crates/jkb-api/src/lib.rs` carries it (`Request::SessionSummary`,
+// `Response::SessionSummaries`). Nothing here re-decides any of it: `sessionLabel` only spells the
+// rung Rust chose, with a start time in the reader's own time zone, which only the client knows.
+//
+// The decoders follow the wire's version-skew rule: response fields are only ever added, so a field
+// this app does not know is ignored. A name rung this app does not know is kept by its rung and
+// shown as the session's directory.
+
+import type { OpResponse, Outcome } from "./daemon.js";
+import { failed } from "./daemon.js";
+import type { SessionSummary } from "./timeline.js";
+import { decodeTimelineSummary } from "./timeline.js";
+
+/** `jkb_core::timeline::ROLE_FROM_CONTAINER_DEFAULT`: a main agent's role assumed, not observed. */
+export const ROLE_FROM_CONTAINER_DEFAULT = "container_default";
+
+/** What the caller read from a session's checkout (`jkb_core::timeline::SessionHint`). */
+export interface SessionHint {
+  readonly session: string;
+  readonly branch?: string;
+  readonly repo?: string;
+}
+
+/** `jkb_core::timeline::SessionName`: the first rung of the ladder that exists. */
+export type SessionName =
+  | { readonly rung: "task"; readonly uid: string; readonly title: string; readonly more: number }
+  | {
+      readonly rung: "prompt";
+      /** `discuss`, `play`, `task` or `new`. */
+      readonly launch: string;
+      readonly design: string;
+      readonly design_title: string;
+      readonly title: string;
+      readonly subject: string | null;
+      /** The start of the passage a *Discuss* was started on; null when none was recorded. */
+      readonly quote: string | null;
+    }
+  | { readonly rung: "branch"; readonly branch: string }
+  | { readonly rung: "started"; readonly repo: string | null; readonly started_at_ms: number | null }
+  /** A rung a newer daemon added. */
+  | { readonly rung: "other"; readonly name: string };
+
+/** `jkb_core::timeline::ToggleFacts`. */
+export interface ToggleFacts {
+  readonly name: string;
+  readonly label: string;
+  /** Who holds it; `operator` always does, first. */
+  readonly roles: readonly string[];
+}
+
+/** `jkb_core::timeline::StrategyFacts`. */
+export interface StrategyFacts {
+  readonly name: string;
+  /** Pinned at the task's first move; `false` while it runs the current default. */
+  readonly pinned: boolean;
+  readonly describe: string;
+  readonly graph: string;
+  /** The phases the graph passes through when nothing goes back, in order. */
+  readonly phases: readonly string[];
+  readonly toggles: readonly ToggleFacts[];
+  readonly repeated_rounds: number;
+  /** `file` or `directory`. */
+  readonly repeated_scope: string;
+}
+
+/** `jkb_core::timeline::Hold`: a task a session holds, or one only its subagents are bound to. */
+export interface Hold {
+  readonly uid: string;
+  readonly title: string;
+  readonly status: string | null;
+  readonly phase: string | null;
+  /** The session holds its claim; else it is bound-only (dimmed). */
+  readonly claimed: boolean;
+  readonly claimed_at_ms: number | null;
+  readonly bound_agents: readonly string[];
+  readonly strategy: StrategyFacts | null;
+  /** Why its strategy could not be read; never replaced by a guess. */
+  readonly unreadable: string | null;
+}
+
+/** `jkb_core::timeline::AgentFacts`. */
+export interface AgentFacts {
+  /** `null` for the session's main agent. */
+  readonly agent_id: string | null;
+  readonly agent_type: string | null;
+  /** `null`: an untyped or unmapped subagent, which holds no role. */
+  readonly role: string | null;
+  /**
+   * `credential` (a live ticket's minter: observed), `container_default` (no live ticket names the
+   * minter, so the container credential's role: assumed), `agent_type` or `none`.
+   */
+  readonly role_from: string;
+  /**
+   * The role is assumed, not observed: `role_from` is `container_default`. A session started with a
+   * role token acts as that token's role on its next call, which no read between calls can see.
+   */
+  readonly assumed: boolean;
+  readonly grant: number | null;
+  readonly task: string | null;
+  readonly task_title: string | null;
+  /** A ticket of its is live: it is making a tool call. */
+  readonly live: boolean;
+  readonly last_event_ms: number | null;
+}
+
+/** `jkb_core::timeline::SessionCard`. */
+export interface SessionCard {
+  readonly summary: SessionSummary;
+  readonly name: SessionName;
+  readonly branch: string | null;
+  readonly repo: string | null;
+  readonly prompt: string | null;
+  readonly holds: readonly Hold[];
+  readonly agents: readonly AgentFacts[];
+}
+
+/** The request, as `jkb_api::Request` serializes it: the sessions named, or every live one. */
+export function sessionSummaryOp(sessions: readonly SessionHint[]): { readonly op: "session.summary"; readonly sessions?: readonly SessionHint[] } {
+  return sessions.length === 0 ? { op: "session.summary" } : { op: "session.summary", sessions };
+}
+
+// ---- decoding ---------------------------------------------------------------------------------
+
+type Rec = Record<string, unknown>;
+const isObject = (v: unknown): v is Rec => typeof v === "object" && v !== null && !Array.isArray(v);
+const isString = (v: unknown): v is string => typeof v === "string";
+const isNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const isBool = (v: unknown): v is boolean => typeof v === "boolean";
+const optString = (v: unknown): v is string | null | undefined => v === null || v === undefined || isString(v);
+const optNumber = (v: unknown): v is number | null | undefined => v === null || v === undefined || isNumber(v);
+const nul = <T>(v: T | null | undefined): T | null => (v === undefined ? null : v);
+const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every(isString);
+
+function all<T>(v: unknown, one: (x: unknown) => T | undefined): T[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: T[] = [];
+  for (const x of v) {
+    const d = one(x);
+    if (d === undefined) return undefined;
+    out.push(d);
+  }
+  return out;
+}
+
+function name(v: unknown): SessionName | undefined {
+  if (!isObject(v) || !isString(v["rung"])) return undefined;
+  switch (v["rung"]) {
+    case "task":
+      return isString(v["uid"]) && isString(v["title"]) && isNumber(v["more"])
+        ? { rung: "task", uid: v["uid"], title: v["title"], more: v["more"] }
+        : undefined;
+    case "prompt":
+      return isString(v["launch"]) &&
+        isString(v["design"]) &&
+        isString(v["design_title"]) &&
+        isString(v["title"]) &&
+        optString(v["subject"]) &&
+        optString(v["quote"])
+        ? {
+            rung: "prompt",
+            launch: v["launch"],
+            design: v["design"],
+            design_title: v["design_title"],
+            title: v["title"],
+            subject: nul(v["subject"]),
+            quote: nul(v["quote"]),
+          }
+        : undefined;
+    case "branch":
+      return isString(v["branch"]) ? { rung: "branch", branch: v["branch"] } : undefined;
+    case "started":
+      return optString(v["repo"]) && optNumber(v["started_at_ms"])
+        ? { rung: "started", repo: nul(v["repo"]), started_at_ms: nul(v["started_at_ms"]) }
+        : undefined;
+    default:
+      return { rung: "other", name: v["rung"] };
+  }
+}
+
+function toggle(v: unknown): ToggleFacts | undefined {
+  if (!isObject(v) || !isString(v["name"]) || !isString(v["label"]) || !strings(v["roles"])) return undefined;
+  return { name: v["name"], label: v["label"], roles: v["roles"] };
+}
+
+function strategy(v: unknown): StrategyFacts | null | undefined {
+  if (v === null || v === undefined) return null;
+  if (
+    !isObject(v) ||
+    !isString(v["name"]) ||
+    !isBool(v["pinned"]) ||
+    !isString(v["describe"]) ||
+    !isString(v["graph"]) ||
+    !strings(v["phases"]) ||
+    !isNumber(v["repeated_rounds"]) ||
+    !isString(v["repeated_scope"])
+  ) {
+    return undefined;
+  }
+  const toggles = all(v["toggles"], toggle);
+  if (toggles === undefined) return undefined;
+  return {
+    name: v["name"],
+    pinned: v["pinned"],
+    describe: v["describe"],
+    graph: v["graph"],
+    phases: v["phases"],
+    toggles,
+    repeated_rounds: v["repeated_rounds"],
+    repeated_scope: v["repeated_scope"],
+  };
+}
+
+function hold(v: unknown): Hold | undefined {
+  if (
+    !isObject(v) ||
+    !isString(v["uid"]) ||
+    !isString(v["title"]) ||
+    !optString(v["status"]) ||
+    !optString(v["phase"]) ||
+    !isBool(v["claimed"]) ||
+    !optNumber(v["claimed_at_ms"]) ||
+    !strings(v["bound_agents"]) ||
+    !optString(v["unreadable"])
+  ) {
+    return undefined;
+  }
+  const s = strategy(v["strategy"]);
+  if (s === undefined) return undefined;
+  return {
+    uid: v["uid"],
+    title: v["title"],
+    status: nul(v["status"]),
+    phase: nul(v["phase"]),
+    claimed: v["claimed"],
+    claimed_at_ms: nul(v["claimed_at_ms"]),
+    bound_agents: v["bound_agents"],
+    strategy: s,
+    unreadable: nul(v["unreadable"]),
+  };
+}
+
+function agent(v: unknown): AgentFacts | undefined {
+  if (
+    !isObject(v) ||
+    !optString(v["agent_id"]) ||
+    !optString(v["agent_type"]) ||
+    !optString(v["role"]) ||
+    !isString(v["role_from"]) ||
+    !optNumber(v["grant"]) ||
+    !optString(v["task"]) ||
+    !optString(v["task_title"]) ||
+    !isBool(v["live"]) ||
+    !optNumber(v["last_event_ms"])
+  ) {
+    return undefined;
+  }
+  return {
+    agent_id: nul(v["agent_id"]),
+    agent_type: nul(v["agent_type"]),
+    role: nul(v["role"]),
+    role_from: v["role_from"],
+    assumed: v["role_from"] === ROLE_FROM_CONTAINER_DEFAULT,
+    grant: nul(v["grant"]),
+    task: nul(v["task"]),
+    task_title: nul(v["task_title"]),
+    live: v["live"],
+    last_event_ms: nul(v["last_event_ms"]),
+  };
+}
+
+function card(v: unknown): SessionCard | undefined {
+  if (!isObject(v) || !optString(v["branch"]) || !optString(v["repo"]) || !optString(v["prompt"])) return undefined;
+  const summary = decodeTimelineSummary(v["summary"]);
+  const n = name(v["name"]);
+  const holds = all(v["holds"], hold);
+  const agents = all(v["agents"], agent);
+  if (summary === undefined || n === undefined || holds === undefined || agents === undefined) return undefined;
+  return { summary, name: n, branch: nul(v["branch"]), repo: nul(v["repo"]), prompt: nul(v["prompt"]), holds, agents };
+}
+
+/** `session.summary`'s answer. */
+export function decodeSessionSummaries(o: Outcome<OpResponse>): Outcome<readonly SessionCard[]> {
+  if (!o.ok) return o;
+  const bad = failed<readonly SessionCard[]>("internal", "jkb serve did not answer with well-formed `session_summaries`");
+  if (o.value.result !== "session_summaries") return bad;
+  const cards = all(o.value["sessions"], card);
+  return cards === undefined ? bad : { ok: true, value: cards };
+}
+
+// ---- the name as one line ---------------------------------------------------------------------
+
+/**
+ * A session's name as one line: the rung Rust chose, spelled as `SessionName::label` spells it, with
+ * a start time as `time` spells it (the reader's own time zone). A rung this app does not know reads
+ * as the session's directory, else its id.
+ */
+export function sessionLabel(c: Pick<SessionCard, "name" | "summary">, time: (ms: number) => string): string {
+  const n = c.name;
+  switch (n.rung) {
+    case "task":
+      return n.more > 0 ? `${n.title} +${n.more}` : n.title;
+    case "prompt":
+      switch (n.launch) {
+        case "discuss":
+          return n.quote === null ? `Discuss: ${n.design_title}` : `Discuss: ${n.design_title} — "${n.quote}"`;
+        case "play":
+          return `Play: ${n.title}`;
+        case "task":
+          return `Task: ${n.title}`;
+        default:
+          return `New: ${n.title}`;
+      }
+    case "branch":
+      return n.branch;
+    case "started": {
+      const who = n.repo === null ? "session" : `${n.repo} session`;
+      return n.started_at_ms === null ? who : `${who}, started ${time(n.started_at_ms)}`;
+    }
+    default:
+      return c.summary.cwd ?? c.summary.session;
+  }
+}

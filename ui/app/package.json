@@ -10,6 +10,7 @@
     "dev": "JKB_APP_DEV_RENDERER=1 electron-vite dev",
     "start": "electron-vite preview",
     "test": "node --test --test-timeout=120000 \"test/*.test.mjs\"",
+    "measure:reflow": "node test/claude-reflow.measure.mjs",
     "package": "node ../scripts/pty-helper-exec.mjs && electron-builder --dir --config electron-builder.yml"
   },
   "dependencies": {
@@ -31,6 +32,7 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^5.2.0",
     "@xterm/addon-fit": "^0.11.0",
+    "@xterm/headless": "^6.0.0",
     "@xterm/xterm": "^6.0.0",
     "electron": "^44.5.1",
     "electron-builder": "^26.17.0",

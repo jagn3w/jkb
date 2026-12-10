@@ -563,6 +563,9 @@ pub enum Request {
         /// Only requests in this state.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         state: Option<String>,
+        /// Only this session's requests.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
         /// Continue from this: the `next` of the previous page.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<i64>,
@@ -570,6 +573,13 @@ pub enum Request {
         /// below.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         newest_first: bool,
+    },
+    /// What the references in a run request's argv name now: its spans (design, words now and in
+    /// the versions it names, approval), designs and tasks ([`exec::describe`]).
+    #[serde(rename = "exec.describe")]
+    ExecDescribe {
+        /// `exec-<n>`.
+        id: String,
     },
     /// A run request's messages after seq `after` — how its requester follows it. The topic is
     /// reserved: no `mq.*` op reads it ([`exec::follow`]).
@@ -1292,6 +1302,9 @@ pub enum Request {
         /// The plan or task it is started on.
         #[serde(default)]
         subject: Option<String>,
+        /// The passage a *Discuss* is started on; its start is recorded, and names the session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quote: Option<String>,
         /// Its title.
         title: String,
     },
@@ -1343,6 +1356,14 @@ pub enum Request {
     TimelinePlan {
         /// The plan.
         uid: String,
+    },
+    /// Sessions named by their work, with the tasks each holds (phase and strategy) and its agents
+    /// (role and bound task) — every live session when none is named ([`timeline::summary`]).
+    #[serde(rename = "session.summary")]
+    SessionSummary {
+        /// The sessions, each with the branch and repo its caller read from its checkout.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sessions: Vec<jkb_core::timeline::SessionHint>,
     },
     /// Fold a design's updates into its snapshot (operator; [`jkb_core::design::compact`]).
     #[serde(rename = "design.compact")]
@@ -1979,6 +2000,7 @@ impl Request {
         "exec.request",
         "exec.status",
         "exec.list",
+        "exec.describe",
         "exec.follow",
         "exec.inbox.take",
         "exec.inbox.ack",
@@ -2061,6 +2083,7 @@ impl Request {
         "timeline.session",
         "timeline.task",
         "timeline.plan",
+        "session.summary",
         "design.compact",
         "attest.mint",
         "attest.park",
@@ -2215,6 +2238,7 @@ impl Request {
             Self::TimelineSession { .. } => "timeline.session",
             Self::TimelineTask { .. } => "timeline.task",
             Self::TimelinePlan { .. } => "timeline.plan",
+            Self::SessionSummary { .. } => "session.summary",
             Self::DesignCompact { .. } => "design.compact",
             Self::DesignRetire { .. } => "design.retire",
             Self::DesignRestore { .. } => "design.restore",
@@ -2248,6 +2272,7 @@ impl Request {
             Self::ExecRequest(_) => "exec.request",
             Self::ExecStatus { .. } => "exec.status",
             Self::ExecList { .. } => "exec.list",
+            Self::ExecDescribe { .. } => "exec.describe",
             Self::ExecFollow { .. } => "exec.follow",
             Self::ExecInboxTake { .. } => "exec.inbox.take",
             Self::ExecInboxAck { .. } => "exec.inbox.ack",
@@ -2331,6 +2356,9 @@ impl Request {
             | Self::TimelineSession { .. }
             | Self::TimelineTask { .. }
             | Self::TimelinePlan { .. }
+            | Self::SessionSummary { .. }
+            // A plain read of the request's own row and the items its argv names.
+            | Self::ExecDescribe { .. }
             // A plain read of the request's own topic, with no group to touch.
             | Self::ExecFollow { .. } => true,
             Self::MqTopicCreate { .. }
@@ -3227,6 +3255,16 @@ pub enum Response {
         /// The plan's change points.
         plan: Box<jkb_core::timeline::PlanTimeline>,
     },
+    /// A `session.summary`.
+    SessionSummaries {
+        /// Each session, in the order asked (or by id, for every live one).
+        sessions: Vec<jkb_core::timeline::SessionCard>,
+    },
+    /// An `exec.describe`.
+    ExecDescribed {
+        /// What the request's argv names.
+        description: Box<exec::ExecDescription>,
+    },
     /// A `design.plan`, `design.plan_create` or `design.plan_step`.
     DesignPlan {
         /// The plan after it.
@@ -3359,6 +3397,8 @@ impl Response {
             | Self::TimelineSession { .. }
             | Self::TimelineTask { .. }
             | Self::TimelinePlan { .. }
+            | Self::SessionSummaries { .. }
+            | Self::ExecDescribed { .. }
             | Self::DesignPlan { .. }
             | Self::DesignPlans { .. }
             | Self::DesignCompacted { .. }
@@ -3515,6 +3555,8 @@ impl Response {
             | Self::TimelineSession { .. }
             | Self::TimelineTask { .. }
             | Self::TimelinePlan { .. }
+            | Self::SessionSummaries { .. }
+            | Self::ExecDescribed { .. }
             | Self::DesignPlan { .. }
             | Self::DesignPlans { .. }
             | Self::DesignCompacted { .. }
@@ -3821,7 +3863,7 @@ impl LocalBackend {
                         ErrorCode::Forbidden,
                         format!(
                             "`{}` refused: {} binds to a task only, and this names a plan, step, \
-                             design or other item — run `jkb role bind <task uid>` for the task it \
+                             design or other item — run `jkb role attach <task uid>` for the task it \
                              works on",
                             request.op(),
                             principal.label
@@ -4563,6 +4605,7 @@ impl LocalBackend {
             },
             Request::ExecList {
                 state,
+                session,
                 after,
                 newest_first,
             } => {
@@ -4571,6 +4614,7 @@ impl LocalBackend {
                     actor,
                     principal,
                     state.as_deref(),
+                    session.as_deref(),
                     after,
                     newest_first,
                     now,
@@ -4595,6 +4639,9 @@ impl LocalBackend {
             } => exec::inbox_claim(db, actor, &id, &instance, lease_ms, now)?,
             Request::ExecInboxReport { id, ok, error } => Response::ExecInboxReported {
                 reported: exec::inbox_report(db, actor, &id, ok, error.as_deref(), now)?,
+            },
+            Request::ExecDescribe { id } => Response::ExecDescribed {
+                description: Box::new(exec::describe(db, principal, &id)?),
             },
             Request::ExecFollow { id, after, max } => Response::Messages {
                 messages: exec::follow(db, principal, &id, after.unwrap_or(0), max, now)?
@@ -5133,6 +5180,7 @@ impl LocalBackend {
                 cwd,
                 launch,
                 subject,
+                quote,
                 title,
             } => {
                 let (prompt, wrote) = db.write_txn_with(actor, move |c, m| {
@@ -5145,6 +5193,7 @@ impl LocalBackend {
                             cwd,
                             launch,
                             subject,
+                            quote,
                             title,
                         },
                     )
@@ -5193,6 +5242,15 @@ impl LocalBackend {
             Request::TimelinePlan { uid } => Response::TimelinePlan {
                 plan: Box::new(db.read_with(move |c| timeline::plan(c, &uid))?),
             },
+            Request::SessionSummary { sessions } => {
+                let live = match &self.tickets {
+                    Some(t) => t.acting()?,
+                    None => Vec::new(),
+                };
+                Response::SessionSummaries {
+                    sessions: db.read_with(move |c| timeline::summary(c, &sessions, &live, now))?,
+                }
+            }
             Request::DesignCompact { uid } => {
                 let done = db.write_txn_with(actor, move |c, m| {
                     jkb_core::design::compact(c, m, &uid).map_err(ApiError::from)

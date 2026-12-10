@@ -52,7 +52,7 @@ import { ContainerKit, machineKit } from "./container";
 import { DaemonClient } from "./daemon";
 import { DesignFeeds } from "./designFeeds";
 import { ExecFeed } from "./execFeed";
-import { ExecRunner, bootId, machineBase, machineDiff, machineFindProgram, machinePin, readProgramFile } from "./execRun";
+import { ExecRunner, bootId, machineBase, machineDiff, machineFindProgram, machinePin, readFullLog, readProgramFile } from "./execRun";
 import { rendererSource } from "./devRenderer";
 import { gitPlace } from "./gitPlace";
 import { NotifyFeed } from "./notifyFeed";
@@ -135,7 +135,7 @@ const updater = new AppUpdater(accountHome(), machineRunner(accountHome(), proce
 /**
  * Run requests (the Executions design): main reads the request, recomputes its pin with the host's
  * own jkb (`~/.cargo/bin/jkb` under the ACCOUNT's home, run with git's repository selection scrubbed),
- * begins it, and issues the terminal to the window for one open. The renderer only names an id.
+ * begins it, and runs it headless, once. The renderer only names an id.
  */
 const execRunner = new ExecRunner({
   op: (request) => daemon.op(request),
@@ -164,7 +164,7 @@ const execRunner = new ExecRunner({
   },
   findHostProgram: machineFindProgram(accountHome()),
   docker: () => terminalEnvironment.docker(),
-  issueOnce: (owner, spec, run) => terminals.issueOnce(owner, spec, run),
+  runHeadless: (spec, run) => terminals.runHeadless(spec, run),
   processAlive: (pid) => terminalEnvironment.processAlive(pid),
   pid: process.pid,
   boot: bootId(),
@@ -335,15 +335,20 @@ function registerBridge(): void {
     return gitPlace(cwd, terminalRoots);
   });
 
-  // Run requests: the renderer names an id; main does the rest (`execRun.ts`) and issues the terminal
-  // spec to this window for ONE open.
+  // Run requests: the renderer names an id; main does the rest (`execRun.ts`) and runs the program
+  // headless, in a PTY no window owns.
   ipcMain.handle(BRIDGE_CHANNELS.execPreview, (event, id: unknown) => {
     assertTrusted(event);
     return execRunner.preview(id);
   });
   ipcMain.handle(BRIDGE_CHANNELS.execRun, (event, id: unknown, shown: unknown) => {
     assertTrusted(event);
-    return execRunner.run(event.sender.id, id, shown);
+    return execRunner.run(id, shown);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.execLog, (event, id: unknown) => {
+    assertTrusted(event);
+    // The path is main's own (`logPathFor`), from a validated id: the renderer names a request only.
+    return readFullLog(accountHome(), id);
   });
   ipcMain.handle(BRIDGE_CHANNELS.execSubscribe, (event) => {
     assertTrusted(event);

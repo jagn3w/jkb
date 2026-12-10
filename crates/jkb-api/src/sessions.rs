@@ -163,6 +163,9 @@ fn state_refusal(observed: &lifecycle::TaskFacts, event: TaskEvent) -> Option<St
 pub struct BranchTask {
     /// The task's uid.
     pub uid: String,
+    /// Its title ([`item::title_of`]). Empty from a daemon that predates the field.
+    #[serde(default)]
+    pub title: String,
     /// Its status.
     pub status: String,
     /// Where its work lands.
@@ -196,6 +199,7 @@ pub fn by_branch(
             }
             out.entry(branch).or_default().push(BranchTask {
                 uid: meta.uid.clone(),
+                title: item::title_of(meta),
                 status: meta.status.clone().unwrap_or_default(),
                 onto: onto.clone(),
             });

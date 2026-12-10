@@ -1,12 +1,17 @@
 //! `timeline.*`: the Executions tab's lifecycle timeline, read from facts jkb already records
 //! ([`jkb_core::timeline`] does every join).
 //!
-//! Four reads, all [`crate::rbac::OpPermission::Read`] and in the agent read set, so they are served
+//! Five reads, all [`crate::rbac::OpPermission::Read`] and in the agent read set, so they are served
 //! on the reader: the sessions at work (`timeline.sessions`), one session's tasks and events
-//! (`timeline.session`), one task's path with its strategy's graph (`timeline.task`), and a plan's
-//! progress over time (`timeline.plan`). No topic carries transitions: an app re-reads on demand.
+//! (`timeline.session`), one task's path with its strategy's graph (`timeline.task`), a plan's
+//! progress over time (`timeline.plan`), and sessions named by their work with their holds and agents
+//! (`session.summary`, the Sessions workspace's header and *Agents & rules*). No topic carries
+//! transitions: an app re-reads on demand.
 
-use jkb_core::timeline::{self as core, Overview, PlanTimeline, SessionTimeline, TaskTimeline};
+use jkb_core::timeline::{
+    self as core, LiveAgent, Overview, PlanTimeline, SessionCard, SessionHint, SessionTimeline,
+    TaskTimeline,
+};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -62,4 +67,19 @@ pub fn task(conn: &Connection, uid: &str, after: Option<&str>) -> Result<TaskVie
 /// error.
 pub fn plan(conn: &Connection, uid: &str) -> Result<PlanTimeline, ApiError> {
     Ok(core::plan(conn, uid)?)
+}
+
+/// `session.summary`: each named session — every live one for none — called by its work, with the
+/// tasks it holds (phase and strategy) and its agents (role and bound task), judged at `now_ms`.
+/// `live` is the harness tickets live now ([`crate::rbac::Tickets::acting`]).
+///
+/// # Errors
+/// [`crate::ErrorCode::Invalid`] for a malformed session id or too many sessions; a database error.
+pub fn summary(
+    conn: &Connection,
+    sessions: &[SessionHint],
+    live: &[LiveAgent],
+    now_ms: i64,
+) -> Result<Vec<SessionCard>, ApiError> {
+    Ok(core::summaries(conn, sessions, live, now_ms)?)
 }

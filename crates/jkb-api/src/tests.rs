@@ -579,6 +579,7 @@ fn samples() -> Vec<Request> {
             cwd: "/r".into(),
             launch: "new".into(),
             subject: None,
+            quote: None,
             title: "t".into(),
         },
         Request::DesignPrompts {
@@ -599,6 +600,9 @@ fn samples() -> Vec<Request> {
         },
         Request::TimelinePlan {
             uid: "plan:x".into(),
+        },
+        Request::SessionSummary {
+            sessions: Vec::new(),
         },
         Request::DesignCompact {
             uid: "design:x".into(),
@@ -714,8 +718,12 @@ fn samples() -> Vec<Request> {
         },
         Request::ExecList {
             state: None,
+            session: None,
             after: None,
             newest_first: false,
+        },
+        Request::ExecDescribe {
+            id: "exec-1".into(),
         },
         Request::ExecFollow {
             id: "exec-1".into(),
@@ -2092,6 +2100,8 @@ const READS: &[&str] = &[
     "timeline.session",
     "timeline.task",
     "timeline.plan",
+    "session.summary",
+    "exec.describe",
     "exec.follow",
 ];
 
@@ -4024,6 +4034,89 @@ fn the_timeline_ops_are_reads_anyone_may_ask_and_answer_through_the_wire() {
     );
 }
 
+/// `session.summary` is a read anyone may ask, served on the reader, and answers through the wire with
+/// each session's agents as the live tickets and the records say.
+#[test]
+fn a_session_summary_is_a_read_and_names_its_live_agents() {
+    use crate::rbac::{OpPermission, Target, Tickets};
+    use std::sync::Arc;
+    let request: Request = serde_json::from_value(
+        json!({"op": "session.summary", "sessions": [{"session": "s-1", "branch": "feat"}]}),
+    )
+    .unwrap();
+    assert_eq!(request.permission(), OpPermission::Read);
+    assert!(request.is_agent_read() && !request.mutates());
+    assert!(matches!(request.target(), Target::Free));
+    assert!(
+        serde_json::from_value::<Request>(
+            json!({"op": "session.summary", "sessions": [{"session": "s-1", "extra": 1}]})
+        )
+        .is_err(),
+        "an unknown field of a session is refused"
+    );
+
+    let db = Db::open_in_memory().unwrap();
+    let tickets = Arc::new(Tickets::default());
+    let op = LocalBackend::new(db.clone()).with_tickets(Arc::clone(&tickets));
+    let container = match call(&op, json!({ "op": "role.rotate_container" })).unwrap() {
+        Response::Granted { token, .. } => token,
+        other => panic!("{other:?}"),
+    };
+    call(
+        &op,
+        json!({ "op": "role.map", "agent_type": "implementer", "role": "implementer" }),
+    )
+    .unwrap();
+    let hook = LocalBackend::new(db.clone())
+        .with_tickets(Arc::clone(&tickets))
+        .with_caller(crate::rbac::Caller::Token(container));
+    call(
+        &hook,
+        json!({ "op": "attest.mint", "session": "s-1", "agent_id": "ag1",
+                "agent_type": "implementer", "tool_use_id": "t1" }),
+    )
+    .unwrap();
+    let Response::SessionSummaries { sessions } = call(
+        &op,
+        json!({"op": "session.summary", "sessions": [{"session": "s-1", "branch": "feat"}]}),
+    )
+    .unwrap() else {
+        panic!("not session_summaries");
+    };
+    assert_eq!(sessions.len(), 1);
+    let card = &sessions[0];
+    assert_eq!(
+        card.name,
+        jkb_core::timeline::SessionName::Branch {
+            branch: "feat".into()
+        }
+    );
+    let roles: Vec<(Option<&str>, Option<&str>, bool)> = card
+        .agents
+        .iter()
+        .map(|a| (a.agent_id.as_deref(), a.role.as_deref(), a.live))
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            (None, Some("coordinator"), false),
+            (Some("ag1"), Some("implementer"), true)
+        ]
+    );
+    let wire = serde_json::to_value(Response::SessionSummaries { sessions }).unwrap();
+    assert_eq!(wire["result"], "session_summaries");
+    assert_eq!(wire["sessions"][0]["name"]["rung"], "branch");
+    assert_eq!(
+        call(
+            &op,
+            json!({"op": "session.summary", "sessions": [{"session": "not a session"}]})
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::Invalid
+    );
+}
+
 /// What each op's class sentence must say for that op: the family of ops it belongs to, in the words
 /// `OpPermission::describe` uses. One entry per op, so a new op must be worded before this passes.
 const OP_WORDS: &[(&str, &str)] = &[
@@ -4101,8 +4194,10 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("timeline.session", "timelines"),
     ("timeline.task", "timelines"),
     ("timeline.plan", "timelines"),
+    ("session.summary", "timelines"),
     ("exec.status", "run requests"),
     ("exec.list", "run requests"),
+    ("exec.describe", "run requests"),
     ("exec.follow", "run requests"),
     ("exec.inbox.take", "hand a session the results"),
     ("exec.inbox.ack", "hand a session the results"),

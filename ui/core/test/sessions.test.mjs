@@ -178,7 +178,7 @@ test("a claude/notify message says which session moved; anything else on the top
 
 test("jump to context: a session's prompt, a worktree's git files, and the tasks on its branch", () => {
   const prompt = { uid: `prompt:${S1}`, design: "design:x", session: S1, cwd: "/r/jkb", launch: "play", subject: null, title: "Play · x", created_at: "2026-10-08T00:00:00Z" };
-  assert.deepEqual(decodeSessionPrompt(ok({ result: "design_prompt_of", session: S1, prompt })), ok(prompt));
+  assert.deepEqual(decodeSessionPrompt(ok({ result: "design_prompt_of", session: S1, prompt })), ok({ ...prompt, quote: null }));
   assert.deepEqual(decodeSessionPrompt(ok({ result: "design_prompt_of", session: "abc" })), ok(null), "no launch recorded it");
   assert.equal(decodeSessionPrompt(ok({ result: "design_prompt_of", prompt: { uid: "x" } })).ok, false);
   assert.equal(decodeSessionPrompt(ok({ result: "design_prompts", prompts: [] })).ok, false);
@@ -196,14 +196,26 @@ test("jump to context: a session's prompt, a worktree's git files, and the tasks
   const by = decodeBranchTasks(
     ok({
       result: "branch_tasks",
-      tasks: { "task/a": [{ uid: "task:a", status: "in_progress", onto: "main" }, { uid: "task:b", status: "done" }] },
+      tasks: {
+        "task/a": [
+          { uid: "task:a", title: "Write the parser", status: "in_progress", onto: "main" },
+          { uid: "task:b", status: "done" },
+          { uid: "task:c", title: "", status: "open", onto: null },
+        ],
+      },
     }),
   );
   assert.ok(by.ok);
   assert.deepEqual(tasksOn(by.value, "task/a"), [
-    { uid: "task:a", status: "in_progress", onto: "main" },
-    { uid: "task:b", status: "done", onto: null },
+    { uid: "task:a", title: "Write the parser", status: "in_progress", onto: "main" },
+    { uid: "task:b", title: null, status: "done", onto: null },
+    { uid: "task:c", title: null, status: "open", onto: null },
   ]);
+  assert.equal(
+    decodeBranchTasks(ok({ result: "branch_tasks", tasks: { a: [{ uid: "task:a", title: 1, status: "open" }] } })).ok,
+    false,
+    "a title that is not a string is refused",
+  );
   assert.deepEqual(tasksOn(by.value, "main"), []);
   assert.deepEqual(tasksOn(by.value, null), [], "a detached HEAD records no branch");
   assert.equal(decodeBranchTasks(ok({ result: "branch_tasks", tasks: { a: [{ uid: 1 }] } })).ok, false);

@@ -1023,3 +1023,173 @@ fn the_container_keeps_only_its_inbox_groups_on_the_request_index() {
         other => panic!("{other:?}"),
     }
 }
+
+/// `exec.list {session}`: the operator reads one session's requests; a session naming another reads
+/// nothing of it (an empty page, as `exec.status` answers another's request `not_found`); a
+/// malformed id is refused.
+#[test]
+fn a_list_by_session_holds_to_whose_requests_the_reader_may_read() {
+    let kb = Kb::new();
+    let s1 = kb.ticket("s1", None, "t1");
+    let s2 = kb.ticket("s2", None, "t2");
+    let (a, _) = requested(ok(&s1, &ask(&["a"])));
+    requested(ok(&s2, &ask(&["b"])));
+    let ids = |r: Response| match r {
+        Response::ExecRequests { requests, .. } => {
+            requests.into_iter().map(|v| v.id).collect::<Vec<_>>()
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        ids(ok(&kb.op, &json!({ "op": "exec.list", "session": "s1" }))),
+        vec![a.id.clone()]
+    );
+    assert_eq!(
+        ids(ok(&s1, &json!({ "op": "exec.list", "session": "s1" }))),
+        vec![a.id.clone()]
+    );
+    assert!(
+        ids(ok(&s2, &json!({ "op": "exec.list", "session": "s1" }))).is_empty(),
+        "another session's requests do not exist for it"
+    );
+    assert_eq!(
+        code(
+            &kb.op,
+            &json!({ "op": "exec.list", "session": "not a session" })
+        ),
+        ErrorCode::Invalid
+    );
+}
+
+/// A design with a span over "Keep it strict.", edited to "very strict" after the version returned:
+/// (design, span, the version before the edit).
+fn design_with_an_edited_span(db: &Db) -> (String, String, String) {
+    db.write_txn("t", |c, m| {
+        use jkb_core::design;
+        let d = design::create(c, m, "jkb", "The parser", "Keep it strict. Never guess.")?;
+        let base = design::read(c, &d.uid)?.version.token();
+        let w = design::add_span(
+            c,
+            m,
+            &d.uid,
+            &base,
+            "Keep it strict.",
+            None,
+            design::Reviewer::Operator,
+        )?;
+        let read_at = design::read(c, &d.uid)?.version.token();
+        design::edit(
+            c,
+            m,
+            &d.uid,
+            &read_at,
+            &design::Edit::Replace {
+                find: "strict".into(),
+                occurrence: None,
+                with: "very strict".into(),
+            },
+        )?;
+        Ok((d.uid, w.span.unwrap_or_default(), read_at))
+    })
+    .unwrap()
+}
+
+/// `exec.describe`: each span, design and task uid the argv names — as an argument or a
+/// `--flag=value` — resolved exactly as written: the span's design, its words in the version the
+/// command names and now, its state; a task's title and phase. A token naming nothing is absent. Held
+/// to whose requests the reader may read.
+#[test]
+fn a_description_resolves_the_references_an_argv_names() {
+    let kb = Kb::new();
+    let task = match ok(
+        &kb.op,
+        &json!({ "op": "task.add", "text": "Land the parser" }),
+    ) {
+        Response::Added { added } => added.uid,
+        other => panic!("{other:?}"),
+    };
+    let (design, span, read_at) = design_with_an_edited_span(&kb.db);
+    let s1 = kb.ticket("s1", None, "t1");
+    let (approve, _) = requested(ok(
+        &s1,
+        &ask(&[
+            "jkb",
+            "design",
+            "approve",
+            &span,
+            &format!("--base={read_at}"),
+        ]),
+    ));
+    let (land, _) = requested(ok(
+        &s1,
+        &ask(&[
+            "jkb",
+            "task",
+            "land",
+            &task,
+            "--onto",
+            "fleet/x",
+            "task:nope",
+            &design,
+        ]),
+    ));
+    let describe =
+        |b: &LocalBackend, id: &str| match ok(b, &json!({ "op": "exec.describe", "id": id })) {
+            Response::ExecDescribed { description } => description,
+            other => panic!("{other:?}"),
+        };
+
+    let d = describe(&kb.op, &approve.id);
+    assert_eq!(d.id, approve.id);
+    assert_eq!(d.spans.len(), 1);
+    let s = &d.spans[0];
+    assert_eq!(
+        (s.uid.as_str(), s.design.as_str(), s.design_title.as_str()),
+        (span.as_str(), design.as_str(), "The parser")
+    );
+    assert_eq!(s.state, "PROPOSED");
+    assert_eq!(s.text, "Keep it very strict.");
+    assert_eq!(s.at.len(), 1);
+    assert_eq!(s.at[0].version, read_at);
+    assert_eq!(
+        s.at[0].text.as_deref(),
+        Some("Keep it strict."),
+        "the words at the request's version, which changed since"
+    );
+    assert!(d.tasks.is_empty() && d.designs.is_empty());
+
+    let wire = serde_json::to_value(ok(
+        &kb.op,
+        &json!({ "op": "exec.describe", "id": approve.id }),
+    ))
+    .unwrap();
+    assert_eq!(wire["result"], "exec_described", "what @jkb/core decodes");
+    assert_eq!(wire["description"]["spans"][0]["at"][0]["version"], read_at);
+
+    let d = describe(&s1, &land.id);
+    assert!(d.spans.is_empty());
+    assert_eq!(d.tasks.len(), 1, "task:nope names nothing: {:?}", d.tasks);
+    assert_eq!(d.tasks[0].uid, task);
+    assert_eq!(d.tasks[0].title, "Land the parser");
+    assert_eq!(d.tasks[0].status.as_deref(), Some("open"));
+    assert_eq!(d.tasks[0].phase.as_deref(), Some("design"));
+    assert_eq!(d.designs.len(), 1);
+    assert_eq!(d.designs[0].title, "The parser");
+
+    let s2 = kb.ticket("s2", None, "t2");
+    assert_eq!(
+        code(&s2, &json!({ "op": "exec.describe", "id": land.id })),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(
+            &kb.as_token(&kb.container),
+            &json!({ "op": "exec.describe", "id": land.id })
+        ),
+        ErrorCode::Forbidden
+    );
+    assert_eq!(
+        code(&kb.op, &json!({ "op": "exec.describe", "id": "exec-999" })),
+        ErrorCode::NotFound
+    );
+}

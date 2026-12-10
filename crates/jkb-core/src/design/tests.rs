@@ -1203,6 +1203,7 @@ fn ask(design: &str, session: &str, cwd: &str) -> prompts::RecordPrompt {
         cwd: cwd.to_owned(),
         launch: Launch::Discuss,
         subject: None,
+        quote: None,
         title: "Discuss · Code Factory".to_owned(),
     }
 }
@@ -1271,6 +1272,51 @@ fn a_prompt_is_recorded_under_its_design_by_its_session_uuid() {
             .len(),
         2
     );
+}
+
+/// A *Discuss* records the start of the passage it was started on — whitespace folded, cut to
+/// `MAX_QUOTE_START_CHARS` — so the session can be named by it; it stays as first recorded, and no
+/// other launch names a quote.
+#[test]
+fn a_discuss_records_the_start_of_its_quote() {
+    let db = db();
+    let uid = create(&db, "x");
+    let mut a = ask(&uid, SESSION, "/repos/jkb");
+    let long = format!("  The  parser\n reads {}", "a".repeat(100));
+    a.quote = Some(long);
+    let p = record(&db, a).unwrap();
+    let q = p.quote.clone().unwrap();
+    assert!(q.starts_with("The parser reads aaa"), "{q}");
+    assert!(q.ends_with('…'), "{q}");
+    assert_eq!(q.chars().count(), prompts::MAX_QUOTE_START_CHARS);
+    assert_eq!(
+        prompts_of(&db, &uid),
+        vec![p.clone()],
+        "read back as recorded"
+    );
+
+    // Recorded again (a terminal restarted elsewhere): the quote stays as first recorded.
+    let mut again = ask(&uid, SESSION, "/elsewhere");
+    again.quote = Some("Another passage".to_owned());
+    assert_eq!(record(&db, again).unwrap().quote, p.quote);
+
+    // A short quote is kept whole; a blank one is no quote.
+    let s2 = "1f8fad5b-d9cb-469f-a165-70867728950e";
+    let mut short = ask(&uid, s2, "/repos/jkb");
+    short.quote = Some("Short".to_owned());
+    assert_eq!(record(&db, short).unwrap().quote.as_deref(), Some("Short"));
+    let s3 = "2f8fad5b-d9cb-469f-a165-70867728950e";
+    let mut blank = ask(&uid, s3, "/repos/jkb");
+    blank.quote = Some(" \n ".to_owned());
+    assert_eq!(record(&db, blank).unwrap().quote, None);
+
+    // Only a Discuss is started on a quote.
+    let s4 = "3f8fad5b-d9cb-469f-a165-70867728950e";
+    let mut new = ask(&uid, s4, "/repos/jkb");
+    new.launch = Launch::New;
+    new.quote = Some("Text".to_owned());
+    let err = record(&db, new).unwrap_err();
+    assert!(err.to_string().contains("only a `discuss`"), "{err}");
 }
 
 #[test]
@@ -3783,4 +3829,73 @@ fn unplanned_page_and_count_agree_with_the_full_read() {
         .map(|t| t.uid)
         .collect();
     assert_eq!(uncapped, all);
+}
+
+/// A span looked up by name: its design and its words now, its words in each named version of its
+/// design (a token of another design, or no token at all, is left out), and its approval — so a
+/// request to approve it can be shown as the words it would approve, flagged when they changed.
+#[test]
+fn a_span_looked_up_carries_its_words_now_and_in_each_version_named() {
+    let db = db();
+    let uid = create(&db, "Keep the parser strict. Never guess.");
+    let other = create(&db, "Another design.");
+    let s = span(&db, &uid, "Keep the parser strict.", Reviewer::Operator).unwrap();
+    let read_at = token(&db, &uid);
+    edit_at(&db, &uid, &read_at, replace("strict", "very strict")).unwrap();
+    let foreign = token(&db, &other);
+
+    let look = |versions: Vec<String>| {
+        let s = s.clone();
+        db.read(move |c| {
+            let v: Vec<&str> = versions.iter().map(String::as_str).collect();
+            lookup::span_lookup(c, &s, &v)
+        })
+        .unwrap()
+        .unwrap()
+    };
+    let l = look(vec![read_at.clone(), foreign, "not-a-token".into()]);
+    assert_eq!(l.design, uid);
+    assert_eq!(l.design_title, "Code Factory");
+    assert_eq!(l.state, "PROPOSED");
+    assert_eq!(l.text, "Keep the parser very strict.");
+    assert_eq!(
+        l.at.len(),
+        1,
+        "only the token of its own design: {:?}",
+        l.at
+    );
+    assert_eq!(l.at[0].version, read_at);
+    assert_eq!(l.at[0].text.as_deref(), Some("Keep the parser strict."));
+    assert_eq!(l.approved_by, None);
+
+    approve_as(&db, &s, Approver::Operator).unwrap();
+    let l = look(Vec::new());
+    assert_eq!(l.state, "APPROVED");
+    assert_eq!(l.approved_by.as_deref(), Some("operator"));
+    assert_eq!(
+        l.approved_version.as_deref(),
+        Some(token(&db, &uid).as_str())
+    );
+
+    // Not a span, or nothing at all: no lookup, and no error.
+    let (u, missing) = (uid.clone(), "span:nope".to_owned());
+    assert!(db
+        .read(move |c| lookup::span_lookup(c, &u, &[]))
+        .unwrap()
+        .is_none());
+    assert!(db
+        .read(move |c| lookup::span_lookup(c, &missing, &[]))
+        .unwrap()
+        .is_none());
+    let (u, s2) = (uid.clone(), s.clone());
+    assert_eq!(
+        db.read(move |c| lookup::design_title(c, &u))
+            .unwrap()
+            .as_deref(),
+        Some("Code Factory")
+    );
+    assert_eq!(
+        db.read(move |c| lookup::design_title(c, &s2)).unwrap(),
+        None
+    );
 }

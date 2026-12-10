@@ -23,7 +23,11 @@ export interface RunBridge {
 
 /** What a run tells its screen. */
 export interface RunScreen {
-  size(): { cols: number; rows: number };
+  /**
+   * The size the program starts at: its placement's, which may not be known until the placement is
+   * first measured (`geometry.ts`, "Open at size"), so it may be awaited.
+   */
+  size(): { cols: number; rows: number } | Promise<{ cols: number; rows: number }>;
   note(text: string): void;
   status(status: TerminalStatus): void;
   /** Start showing PTY `id`'s output (it is now this terminal's). */
@@ -66,7 +70,7 @@ export class TerminalRun {
   async start(spec: TerminalSpec, options: { readonly override?: boolean } = {}): Promise<void> {
     const generation = ++this.generation;
     this.screen.status({ kind: "starting" });
-    const ended = await this.stop();
+    const ended = await this.endCurrent();
     if (this.disposed || generation !== this.generation) return;
     if (ended !== undefined && !ended.confirmed) {
       if (options.override !== true) {
@@ -77,7 +81,10 @@ export class TerminalRun {
       }
       this.lastEnd = Promise.resolve(undefined);
     }
-    const { cols, rows } = this.screen.size();
+    // A stop (the tab's close) or another start while this waits for its size supersedes it: nothing
+    // is in flight yet for that stop to end, so this start must not open one after it.
+    const { cols, rows } = await this.screen.size();
+    if (this.disposed || generation !== this.generation) return;
     const opening = this.bridge.open(spec, cols, rows).catch((e: unknown) => ({ ok: false as const, error: failure(e) }));
     // Recorded whatever happens to this start, so a stop that comes meanwhile ends it.
     this.inflight = opening.then((result) => {
@@ -102,9 +109,16 @@ export class TerminalRun {
 
   /**
    * End what runs (after any open in flight), and answer the last end: this one, or — when
-   * nothing runs — the one before, so an unconfirmed end keeps answering until overridden.
+   * nothing runs — the one before, so an unconfirmed end keeps answering until overridden. A start
+   * not yet opening (waiting for its size) is cancelled: it opens nothing after this.
    */
   stop(): Promise<TerminalEnd | undefined> {
+    this.generation++;
+    return this.endCurrent();
+  }
+
+  /** `stop` without cancelling a start: what a start runs first, to end the program before it. */
+  private endCurrent(): Promise<TerminalEnd | undefined> {
     const before = this.lastEnd;
     const end = this.inflight.then(() => {
       const id = this.ptyId;

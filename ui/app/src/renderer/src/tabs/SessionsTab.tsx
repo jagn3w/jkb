@@ -1,474 +1,785 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
-  decodeBranchTasks,
-  decodeSessionPrompt,
-  decodeTaskDetail,
-  isSessionUuid,
+  decodeSessionSummaries,
   joinSessions,
-  notifyLabel,
-  planOps,
-  promptOps,
-  sessionOps,
-  tasksOn,
-  type BranchTask,
-  type DesignPromptRecord,
+  sessionSummaryOp,
+  type ExecView,
   type GitPlace,
+  type SessionCard,
+  type SessionHint,
   type SessionRow,
-  type TaskDetail,
 } from "@jkb/core";
 
-import { containerPathOf } from "../../../shared/terminal";
-import { titled } from "../design/launch";
+import { RequestsPanel, OutputView, ReviewRun } from "../executions/RequestsPane";
+import { useRequests } from "../executions/RequestsProvider";
+import { TimelinePane } from "../executions/TimelinePane";
 import { useNavigation } from "../navigation";
-import { loadHolders, loadPrompts, promptName, type Holders, type Prompts } from "../sessions/data";
+import { AgentsRules } from "../sessions/AgentsRules";
+import { MAX_PAGES, loadHolders, loadPrompts, promptName, type Holders, type Prompts } from "../sessions/data";
+import { useJump } from "../sessions/jump";
 import { useNeedsInput } from "../sessions/NeedsInputProvider";
-import { HOST_SESSION_NOTE, owningTerminals, sessionAction } from "../sessions/resume";
+import { owningTerminals } from "../sessions/resume";
+import { containerPathOf } from "../../../shared/terminal";
+import { TerminalArea } from "../sessions/TerminalArea";
 import type { TerminalEntry } from "../terminal/state";
+import { TerminalPane } from "../terminal/TerminalPane";
 import { useTerminals } from "../terminal/TerminalProvider";
+import {
+  HOLDS_SHOWN,
+  directoryGone,
+  distinctNames,
+  endedGroups,
+  endedWhy,
+  holdLine,
+  inkOf,
+  matchesSearch,
+  nameOf,
+  needOf,
+  needWords,
+  paneStep,
+  roleSummary,
+  shortSpan,
+  stripOf,
+  whatItDid,
+} from "../sessions/workspace";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
-type Listing =
-  | { readonly kind: "loading" }
-  | { readonly kind: "loaded"; readonly value: Holders }
-  | { readonly kind: "failed"; readonly message: string };
+type Loaded<T> = { readonly kind: "loading" } | { readonly kind: "loaded"; readonly value: T } | { readonly kind: "failed"; readonly message: string };
 
-/** Unix ms, as the operator's locale reads it, with the ISO form in the title. */
-function At({ ms }: { readonly ms: number | null }): React.JSX.Element {
-  if (ms === null) return <span className="muted">unknown</span>;
-  const d = new Date(ms);
-  return (
-    <time dateTime={d.toISOString()} title={d.toISOString()}>
-      {d.toLocaleString()}
-    </time>
-  );
-}
+/** The session last picked, a per-window convenience (D53.1). */
+const SELECTED_KEY = "jkb.app.sessions.selected";
 
-/** The last two segments of a directory: enough to tell worktrees apart in a list. */
-function shortDir(cwd: string): string {
-  if (cwd === "") return "(directory unknown)";
-  const parts = cwd.split("/").filter((p) => p !== "");
-  return parts.length <= 2 ? cwd : `…/${parts.slice(-2).join("/")}`;
-}
+/** What a session's directory says, read from git's files by main: its checkout, or why not. */
+type PlaceRead = { readonly ok: true; readonly place: GitPlace } | { readonly ok: false; readonly gone: boolean };
 
-const shortId = (session: string): string => session.slice(0, 8);
+/** What floats over the terminal: never resizing it. */
+type Overlay =
+  | { readonly kind: "review"; readonly id: string }
+  | { readonly kind: "output"; readonly id: string }
+  | { readonly kind: "timeline" }
+  | { readonly kind: "holds" };
+
+const clock = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 /**
- * The Sessions tab (D53.9): every Claude Code session the registry knows (`session.list`) joined with
- * its notification (`notify.open_sessions`), the ones that need the operator first, each with a red
- * dot — the same dot the tab carries. The dot is `awaiting_user`, kept current by the app's own
- * consumer group on `claude/notify` (`sessions/watch.ts`). Selecting a session previews it and
- * resolves *Jump to context*: the design prompt it was launched as, and the task(s) recording its
- * worktree's branch. A session the app started runs in one of its terminals and is shown there; any
- * other that ran in the container can be resumed there (`claude --resume=<id>` in its directory),
- * never re-attached; of one that ran on the host the tab says only that — the app runs no program on
- * the host, and offers none to run (`sessions/resume.ts`).
+ * The Sessions tab: the session workspace (the Sessions tab design; the Executions tab folded in here
+ * on 2026-12-09). A one-row **strip** of chips picks the session, live ones in start order, each
+ * named by its work, with the red dot when it needs the operator; *More sessions* floats over the
+ * terminal with every other session, ended ones of the last 7 days grouped by day. The main area is
+ * the session's terminal, in one of three states (`TerminalArea`), under one fixed header line naming
+ * it, its role, its branch and its last event, and its holds. Beside it a fixed side panel holds its
+ * run requests (**Requests**) and who it is and what it may do (**Agents & rules**). Overlays — a
+ * request's review, a run's output, the timeline — float over the terminal and never resize it.
+ * Nothing takes keyboard focus on its own: a new request or a state change only moves a dot.
  *
- * Every design's prompts are joined in by session id (`design.prompts` by repo): a session launched
- * from a design is named by it, and one the registry no longer lists is still an ended row, resumed
- * where its prompt was recorded — shown, like the registry's ended rows, with *Ended too*.
- *
- * The registry is re-read on demand — Refresh, the *Ended too* toggle, and whenever a notification
- * moves (which the feed already announces). Nothing announces a session starting or ending, and
- * D53.1 rules out a poll loop.
+ * The registry is re-read on Refresh and whenever a notification moves, as before; the requests are
+ * live by `exec/requests` (`RequestsProvider`).
  */
 export function SessionsTab(): React.JSX.Element {
   const needs = useNeedsInput();
+  const requests = useRequests();
+  const nav = useNavigation();
   const terminals = useTerminals();
-  const [all, setAll] = useState(false);
-  const [listing, setListing] = useState<Listing>({ kind: "loading" });
-  const [selected, setSelected] = useState<string | undefined>(undefined);
+  const shown = nav.active === "sessions";
+  /** A pane terminal no registry row names (*Contribute*), picked from its own chip. */
+  const [termPick, setTermPick] = useState<number | undefined>(undefined);
+  const [pages, setPages] = useState(MAX_PAGES);
+  const [listing, setListing] = useState<Loaded<Holders>>({ kind: "loading" });
   const [prompts, setPrompts] = useState<Loaded<Prompts>>({ kind: "loading" });
+  const [places, setPlaces] = useState<ReadonlyMap<string, PlaceRead>>(new Map());
+  const [cards, setCards] = useState<ReadonlyMap<string, SessionCard>>(new Map());
+  const [selected, setSelected] = useState<string | undefined>(undefined);
+  const [pinned, setPinned] = useState<readonly string[]>([]);
+  const [side, setSide] = useState<"requests" | "agents">("requests");
+  const [overlay, setOverlay] = useState<Overlay | undefined>(undefined);
+  const [more, setMore] = useState(false);
   const generation = useRef(0);
   const promptGeneration = useRef(0);
+  const summaryGeneration = useRef(0);
 
+  useEffect(() => {
+    try {
+      const s = window.localStorage.getItem(SELECTED_KEY);
+      if (s !== null) setSelected(s);
+    } catch {
+      // Storage unavailable: the first live session is picked.
+    }
+  }, []);
+  // The pane's terminals, as the strip offers them.
+  const paneTerminals = useMemo(() => terminals.state.entries.filter((e) => e.placement === "pane"), [terminals.state.entries]);
+  const paneRef = useRef(paneTerminals);
+  paneRef.current = paneTerminals;
+  const selectTerminal = terminals.select;
+  /**
+   * The person picks a session: it is shown, and the pane terminal running it (if the app runs it)
+   * comes forward in the pane and takes the focus. Nothing else moves the focus.
+   */
+  const pick = useCallback(
+    (session: string) => {
+      setSelected(session);
+      setTermPick(undefined);
+      const owner = paneRef.current.find((e) => e.spec.sessionUuid === session && (e.status.kind === "starting" || e.status.kind === "running"));
+      if (owner !== undefined) selectTerminal(owner.key);
+      setOverlay((o) => (o?.kind === "timeline" ? o : undefined));
+      try {
+        window.localStorage.setItem(SELECTED_KEY, session);
+      } catch {
+        // Storage unavailable: kept for this window only.
+      }
+    },
+    [selectTerminal],
+  );
+
+  const load = useCallback(async () => {
+    const mine = ++generation.current;
+    setListing((l) => (l.kind === "loaded" ? l : { kind: "loading" }));
+    const answer = await loadHolders(op, true, pages);
+    if (mine !== generation.current) return;
+    setListing(answer.ok ? { kind: "loaded", value: answer.value } : { kind: "failed", message: answer.error.message });
+  }, [pages]);
   const loadDesignPrompts = useCallback(async () => {
     const mine = ++promptGeneration.current;
     const answer = await loadPrompts(op);
     if (mine !== promptGeneration.current) return;
     setPrompts(answer.ok ? { kind: "loaded", value: answer.value } : { kind: "failed", message: answer.error.message });
   }, []);
-  // On the registry's own triggers (opening, *Ended too*, a notification moving), so a session a
-  // design launch just started is named by its design as soon as it is listed, not at Refresh.
+  // Read again when a notification moves: a session that just asked for something, or was answered,
+  // has news in the registry too.
   useEffect(() => {
+    void load();
     void loadDesignPrompts();
-  }, [all, needs.records, loadDesignPrompts]);
-
-  const load = useCallback(async (withEnded: boolean) => {
-    const mine = ++generation.current;
-    setListing((l) => (l.kind === "loaded" ? l : { kind: "loading" }));
-    const answer = await loadHolders(op, withEnded);
-    if (mine !== generation.current) return;
-    setListing(answer.ok ? { kind: "loaded", value: answer.value } : { kind: "failed", message: answer.error.message });
-  }, []);
-
-  // Read again when the toggle moves, and when a notification does: a session that just asked for
-  // something, or was answered, has news in the registry too.
-  useEffect(() => {
-    void load(all);
-  }, [all, needs.records, load]);
+  }, [needs.records, load, loadDesignPrompts]);
 
   const rows = useMemo(
     () =>
       joinSessions(listing.kind === "loaded" ? listing.value.holders : [], needs.records, {
         prompts: prompts.kind === "loaded" ? prompts.value.prompts : [],
-        ended: all,
+        ended: true,
       }),
-    [listing, needs.records, prompts, all],
+    [listing, needs.records, prompts],
   );
-  const titles = prompts.kind === "loaded" ? prompts.value.titles : new Map<string, string>();
-  // Only a terminal starting or running a session owns it — the rule re-attach records by — so one
-  // whose program ended neither hides Resume nor claims a re-attach the next Build will not do.
-  const owned = useMemo(() => owningTerminals(terminals.state.entries), [terminals.state.entries]);
-  const row = rows.find((r) => r.session === selected) ?? rows[0];
-
-  const refresh = (): void => {
-    needs.refresh();
-    void load(all);
-    void loadDesignPrompts();
-  };
-
-  return (
-    <div className="sessions-tab">
-      <header className="design-bar">
-        <h1>Sessions</h1>
-        <span className="muted">
-          {needs.needing.size === 0 ? "none need input" : `${needs.needing.size} need${needs.needing.size === 1 ? "s" : ""} input`}
-        </span>
-        <span className="spacer" />
-        <label className="picker">
-          <input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} />
-          <span>Ended too</span>
-        </label>
-        <button type="button" className="bar-button" onClick={refresh}>
-          Refresh
-        </button>
-      </header>
-      {needs.problem !== undefined && (
-        <p className="design-notice" role="status">
-          {needs.problem}
-        </p>
-      )}
-      {prompts.kind === "failed" && (
-        <p className="design-notice" role="status">
-          Cannot list the designs' prompts: {prompts.message}
-        </p>
-      )}
-      <div className="sessions-body">
-        <section className="sessions-list" aria-label="Sessions">
-          {listing.kind === "failed" ? (
-            <p className="muted plan-hint">Cannot list sessions: {listing.message}</p>
-          ) : listing.kind === "loading" && rows.length === 0 ? (
-            <p className="muted plan-hint">Loading sessions…</p>
-          ) : rows.length === 0 ? (
-            <p className="muted plan-hint">{all ? "No sessions recorded." : "No live sessions. Tick Ended too to see past ones."}</p>
-          ) : (
-            <ul role="listbox" aria-label="Sessions">
-              {rows.map((r) => (
-                <li
-                  key={r.session}
-                  role="option"
-                  aria-selected={r.session === row?.session}
-                  className="session-row"
-                  data-live={r.live ? "true" : "false"}
-                  tabIndex={0}
-                  onClick={() => setSelected(r.session)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      setSelected(r.session);
-                    }
-                  }}
-                >
-                  <span className="session-mark" aria-hidden="true">
-                    {r.needsInput ? <span className="needs-dot" /> : <span className="live-dot" data-live={r.live ? "true" : "false"} />}
-                  </span>
-                  <span className="session-dir" title={r.cwd}>
-                    {r.prompt !== null ? promptName(r.prompt, titles) : shortDir(r.cwd)}
-                  </span>
-                  <code className="session-id" title={r.session}>
-                    {shortId(r.session)}
-                  </code>
-                  <span className="session-meta muted">
-                    {r.needsInput ? <span className="needs-text">needs input</span> : (notifyLabel(r.notify) ?? (r.live ? "live" : "ended"))}
-                    {owned.has(r.session) && <span className="session-badge">app</span>}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-          {listing.kind === "loaded" && listing.value.truncated && (
-            <p className="muted plan-hint">Showing the first {listing.value.holders.length} processes the registry lists.</p>
-          )}
-        </section>
-        <section className="sessions-preview" aria-label="Session">
-          {row === undefined ? <p className="muted plan-hint">Select a session.</p> : <SessionPreview key={row.session} row={row} owner={owned.get(row.session)} />}
-        </section>
-      </div>
-    </div>
+  const now = Date.now();
+  const { strip, more: liveMore } = useMemo(() => stripOf(rows, pinned, selected), [rows, pinned, selected]);
+  // A session the app just launched may not be in the registry yet: its terminal stands for it.
+  const launched = selected === undefined ? undefined : paneTerminals.find((e) => e.spec.sessionUuid === selected);
+  const row =
+    termPick !== undefined
+      ? undefined
+      : (rows.find((r) => r.session === selected) ?? (launched === undefined ? undefined : launchedRow(launched)) ?? strip[0]);
+  // A pane terminal the strip has no session chip for: a Contribute, or a launch not yet listed.
+  const terminalChips = paneTerminals.filter(
+    (e) => e.spec.sessionUuid === undefined || (!strip.some((r) => r.session === e.spec.sessionUuid) && e.spec.sessionUuid !== row?.session),
   );
-}
 
-type Loaded<T> = { readonly kind: "loading" } | { readonly kind: "loaded"; readonly value: T } | { readonly kind: "failed"; readonly message: string };
-
-/** *Jump to context*: the session's design prompt, and the tasks on its worktree's branch. */
-interface Context {
-  readonly prompt: Loaded<DesignPromptRecord | null>;
-  readonly place: Loaded<{ readonly place: GitPlace; readonly tasks: readonly BranchTask[] }>;
-}
-
-function useSessionContext(row: SessionRow): Context {
-  const [prompt, setPrompt] = useState<Context["prompt"]>({ kind: "loading" });
-  const [place, setPlace] = useState<Context["place"]>({ kind: "loading" });
+  // The pane and the selection, as ONE decision (`paneStep`): a launch elsewhere (Play, Discuss,
+  // Contribute) selects its terminal in the pane, and the strip follows; only when the pane did not
+  // move and the selected session is Here in another terminal (a re-attach relaunched it with
+  // `focus: false`) is its terminal brought forward, taking no focus. Two effects each deciding one
+  // half selected each other back and forth forever when one batch relaunched one session and opened
+  // another.
+  const paneSeen = useRef<number | undefined>(undefined);
+  const ownerKey = row === undefined ? undefined : owningTerminals(terminals.state.entries).get(row.session)?.key;
   useEffect(() => {
+    const key = terminals.state.pane;
+    const step = paneStep(paneSeen.current, key, ownerKey);
+    if (step.kind === "bring") selectTerminal(step.key, { focus: false });
+    if (step.kind !== "follow") return;
+    paneSeen.current = key;
+    const entry = paneRef.current.find((e) => e.key === key);
+    if (entry === undefined) return;
+    if (entry.spec.sessionUuid === undefined) {
+      setTermPick(entry.key);
+      return;
+    }
+    setTermPick(undefined);
+    setSelected(entry.spec.sessionUuid);
+  }, [terminals.state.pane, ownerKey, selectTerminal]);
+  // Grouped as of when the listing was read: a re-render does not regroup it.
+  const ended = useMemo(() => endedGroups(rows, Date.now()), [rows]);
+
+  // The sessions named: the strip's, and the ended ones *More sessions* lists for the last 7 days.
+  const named = useMemo(() => {
+    const out: SessionRow[] = [...strip, ...liveMore, ...ended.groups.flatMap((g) => g.rows)];
+    if (row !== undefined && !out.includes(row)) out.push(row);
+    return out;
+  }, [strip, liveMore, ended, row]);
+
+  // Each named session's checkout, read once per directory: its branch and repo for `session.summary`.
+  useEffect(() => {
+    const dirs = [...new Set(named.map((r) => r.cwd).filter((c) => c !== "" && !places.has(c)))];
+    if (dirs.length === 0) return;
     let live = true;
-    void (async () => {
-      const answer = decodeSessionPrompt(await op(promptOps.of(row.session)));
-      if (live) setPrompt(answer.ok ? { kind: "loaded", value: answer.value } : { kind: "failed", message: answer.error.message });
-    })();
-    void (async () => {
-      if (row.cwd === "") {
-        if (live) setPlace({ kind: "failed", message: "the registry has no directory for this session" });
-        return;
-      }
-      const where = await window.jkb.sessions.place(row.cwd);
+    void Promise.all(dirs.map(async (cwd) => [cwd, await window.jkb.sessions.place(cwd)] as const)).then((read) => {
       if (!live) return;
-      if (!where.ok) {
-        setPlace({ kind: "failed", message: where.error });
-        return;
-      }
-      const tasks = decodeBranchTasks(await op(sessionOps.byBranch(where.value.repo)));
-      if (!live) return;
-      setPlace(
-        tasks.ok
-          ? { kind: "loaded", value: { place: where.value, tasks: tasksOn(tasks.value, where.value.branch) } }
-          : { kind: "failed", message: tasks.error.message },
-      );
-    })();
+      setPlaces((was) => {
+        const next = new Map(was);
+        for (const [cwd, p] of read) next.set(cwd, p.ok ? { ok: true, place: p.value } : { ok: false, gone: directoryGone(cwd, p.error) });
+        return next;
+      });
+    });
     return () => {
       live = false;
     };
-  }, [row.session, row.cwd]);
-  return { prompt, place };
-}
+  }, [named, places]);
 
-function SessionPreview({ row, owner }: { readonly row: SessionRow; readonly owner: TerminalEntry | undefined }): React.JSX.Element {
-  const terminals = useTerminals();
-  const nav = useNavigation();
-  const context = useSessionContext(row);
-  const [task, setTask] = useState<Loaded<TaskDetail> | undefined>(undefined);
-  const taskAsked = useRef(0);
-  const [notice, setNotice] = useState<string | undefined>(undefined);
-  const prompt = context.prompt.kind === "loaded" ? context.prompt.value : null;
+  // Their names, holds and agents, in one read.
+  const summarize = useCallback(async () => {
+    const mine = ++summaryGeneration.current;
+    const hints: SessionHint[] = named.map((r) => {
+      const p = places.get(r.cwd);
+      return p?.ok === true
+        ? { session: r.session, repo: p.place.repo, ...(p.place.branch === null ? {} : { branch: p.place.branch }) }
+        : { session: r.session };
+    });
+    if (hints.length === 0) return;
+    const answer = decodeSessionSummaries(await op(sessionSummaryOp(hints)));
+    if (mine !== summaryGeneration.current || !answer.ok) return;
+    setCards(new Map(answer.value.map((c) => [c.summary.session, c])));
+  }, [named, places]);
+  useEffect(() => {
+    void summarize();
+  }, [summarize, requests.version]);
 
-  const showTerminal = (key: number): void => {
-    const entry = terminals.state.entries.find((e) => e.key === key);
-    if (entry?.placement === "popover") terminals.toDrawer(key);
-    else terminals.select(key);
-    terminals.session(key)?.focus();
+  const titles = prompts.kind === "loaded" ? prompts.value.titles : new Map<string, string>();
+  const names = useMemo(
+    () =>
+      distinctNames(
+        named.map((r) => ({
+          session: r.session,
+          name: nameOf(r, cards.get(r.session), clock, r.prompt === null ? undefined : promptName(r.prompt, titles)),
+          branch: cards.get(r.session)?.branch ?? null,
+        })),
+      ),
+    [named, cards, titles],
+  );
+  const nameFor = (r: SessionRow): string => names.get(r.session) ?? nameOf(r, cards.get(r.session), clock);
+
+  // *← Back to session*, and a session another tab asked for.
+  const sessionAsked = useRef(0);
+  useEffect(() => {
+    const req = nav.sessionRequest;
+    if (req === undefined || req.seq === sessionAsked.current) return;
+    sessionAsked.current = req.seq;
+    pick(req.session);
+    setPinned((p) => (p.includes(req.session) ? p : [...p, req.session]));
+  }, [nav.sessionRequest, pick]);
+  // A timeline link opens the Timeline overlay.
+  const timelineAsked = useRef(0);
+  useEffect(() => {
+    const req = nav.timelineRequest;
+    if (req === undefined || req.seq === timelineAsked.current) return;
+    timelineAsked.current = req.seq;
+    setOverlay({ kind: "timeline" });
+  }, [nav.timelineRequest]);
+
+  useEffect(() => {
+    if (overlay === undefined) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === "Escape" && shown) setOverlay(undefined);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [overlay, shown]);
+
+  const refresh = (): void => {
+    needs.refresh();
+    requests.reload();
+    setPlaces(new Map());
+    void load();
+    void loadDesignPrompts();
   };
 
-  const resume = (): void => {
-    const roots = terminals.roots;
-    if (roots === undefined) {
-      setNotice("The terminal is not ready yet.");
-      return;
-    }
-    const title = titled("Resume", prompt?.title ?? shortId(row.session));
-    const action = sessionAction(row, prompt, terminals.state.entries, roots, title);
-    if (action.kind === "refused") {
-      setNotice(`Cannot resume: ${action.why}`);
-      return;
-    }
-    if (action.kind === "show") {
-      showTerminal(action.key);
-      return;
-    }
-    if (action.kind === "host") {
-      // Said, and nothing more: the app runs no program on the host, and offers none to run (D53.9).
-      setNotice(HOST_SESSION_NOTE);
-      return;
-    }
-    if (row.live && !window.confirm("This session is still running in another process. Resume it here as well? Two processes on one session both write its transcript.")) {
-      return;
-    }
-    setNotice(undefined);
-    // An ended terminal of this session is started again in place by `open` (`planOpen`).
-    terminals.open(action.spec, "drawer");
-  };
-
+  const pendingOf = (session: string): number => requests.pendingSessions.get(session) ?? 0;
+  const card = row === undefined ? undefined : cards.get(row.session);
+  const sessionRequests: readonly ExecView[] = row === undefined ? [] : (requests.open ?? []).filter((v) => v.session === row.session);
+  const { openTask } = useJump(row?.session);
+  // The session's checkout, as main read it from git's files: where *Shell here* opens.
+  const place = row === undefined ? undefined : places.get(row.cwd);
+  const shellRoot = place?.ok === true ? place.place.root : undefined;
   const shellAt = (root: string): void => {
     const roots = terminals.roots;
     if (roots === undefined) return;
     // `root` is the host's spelling (main read git there); the shell runs in the container.
     terminals.open({ target: "container", cwd: containerPathOf(root, roots) ?? roots.containerRepos, argv: [], title: "shell" }, "drawer");
   };
-
-  // Each ask is numbered and only the latest answer is shown, so a slower earlier one cannot
-  // overwrite the task clicked last; the preview's unmount bumps it too.
-  useEffect(() => {
-    const asked = taskAsked;
-    return () => {
-      asked.current++;
-    };
-  }, []);
-  const showTask = async (uid: string): Promise<void> => {
-    const mine = ++taskAsked.current;
-    setTask({ kind: "loading" });
-    const answer = decodeTaskDetail(await op(planOps.show(uid)));
-    if (mine !== taskAsked.current) return;
-    setTask(answer.ok ? { kind: "loaded", value: answer.value } : { kind: "failed", message: answer.error.message });
-  };
+  const reviewed = overlay?.kind === "review" ? (requests.open ?? []).find((v) => v.id === overlay.id) : undefined;
 
   return (
-    <div className="session-preview">
-      <header className="pane-bar">
-        <h2>
-          {row.needsInput && <span className="needs-dot" role="img" aria-label="needs input" />}
-          {prompt?.title ?? shortDir(row.cwd)}
-        </h2>
+    <div className="sessions-tab">
+      <header className="design-bar session-strip">
+        <h1 className="sr-only">Sessions</h1>
+        <div className="session-chips" role="tablist" aria-label="Sessions">
+          {strip.map((r) => (
+            <Chip
+              key={r.session}
+              row={r}
+              name={nameFor(r)}
+              selected={r.session === row?.session}
+              ink={inkOf(r, cards.get(r.session), now)}
+              dot={needOf(r.notify, pendingOf(r.session)) !== undefined || requests.unseenSessions.has(r.session)}
+              onPick={() => pick(r.session)}
+              onDrop={r.live ? undefined : () => setPinned((p) => p.filter((s) => s !== r.session))}
+            />
+          ))}
+          {terminalChips.map((e) => (
+            <span key={`t${e.key}`} className="session-chip" data-ink="working" data-selected={termPick === e.key || undefined}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={termPick === e.key}
+                className="chip-pick"
+                title={e.spec.title}
+                onClick={() => {
+                  if (e.spec.sessionUuid !== undefined) pick(e.spec.sessionUuid);
+                  else {
+                    setTermPick(e.key);
+                    terminals.select(e.key);
+                  }
+                }}
+              >
+                <span className="chip-name">{e.spec.title}</span>
+              </button>
+            </span>
+          ))}
+        </div>
+        <div className="more-sessions-anchor">
+          <button type="button" className="bar-button" aria-expanded={more} aria-haspopup="dialog" onClick={() => setMore(!more)}>
+            More sessions{liveMore.length > 0 ? ` (${liveMore.length} live)` : ""} ▾
+          </button>
+          {more && (
+            <MoreSessions
+              live={liveMore}
+              groups={ended.groups}
+              older={ended.older}
+              cards={cards}
+              places={places}
+              name={nameFor}
+              truncated={listing.kind === "loaded" && listing.value.truncated}
+              onFurther={() => setPages((n) => n + MAX_PAGES)}
+              onPick={(r) => {
+                if (!r.live) setPinned((p) => (p.includes(r.session) ? p : [...p, r.session]));
+                pick(r.session);
+                setMore(false);
+              }}
+              onClose={() => setMore(false)}
+            />
+          )}
+        </div>
         <span className="spacer" />
+        <button type="button" className="bar-button" onClick={refresh}>
+          Refresh
+        </button>
+      </header>
+      {(needs.problem !== undefined || prompts.kind === "failed") && (
+        <div className="sessions-notices">
+          {needs.problem !== undefined && (
+            <p className="design-notice" role="status">
+              {needs.problem}
+            </p>
+          )}
+          {prompts.kind === "failed" && (
+            <p className="design-notice" role="status">
+              Cannot list the designs' prompts: {prompts.message}
+            </p>
+          )}
+        </div>
+      )}
+      <div className="sessions-work">
+        <section className="session-main" aria-label="Session">
+          {/* The header's slot is there whether or not a session is: the stage's height never changes. */}
+          <div className="session-header-slot">
+            {row !== undefined && (
+              <SessionHeader
+                row={row}
+                card={card}
+                name={nameFor(row)}
+                need={needOf(row.notify, pendingOf(row.session))}
+                onRole={() => setSide("agents")}
+                onTimeline={() => nav.openTimeline("session", row.session)}
+                onHolds={() => setOverlay({ kind: "holds" })}
+                {...(shellRoot === undefined ? {} : { onShell: () => shellAt(shellRoot) })}
+                onTask={(uid) => void openTask(uid)}
+              />
+            )}
+          </div>
+          <div className="session-stage">
+            {/* Always mounted while the tab is: each session's screen is put in it once and never moved.
+                Everything else in this area covers it, and nothing here unmounts it. */}
+            <TerminalPane />
+            {row === undefined && termPick === undefined && (
+              <div className="sessions-list stage-cover">
+                {listing.kind === "failed" ? (
+                  <p className="muted plan-hint">Cannot list sessions: {listing.message}</p>
+                ) : listing.kind === "loading" ? (
+                  <p className="muted plan-hint">Loading sessions…</p>
+                ) : (
+                  <p className="muted plan-hint">No live sessions. More sessions lists the ended ones.</p>
+                )}
+              </div>
+            )}
+            {row !== undefined && (
+              <TerminalArea
+                key={row.session}
+                row={row}
+                card={card}
+                prompt={row.prompt}
+                requests={sessionRequests}
+                shown={shown}
+                name={nameFor(row)}
+                onTask={(uid) => void openTask(uid)}
+              />
+            )}
+            {overlay !== undefined && overlay.kind !== "timeline" && (
+              <div className="session-overlay" role="dialog" aria-label={overlay.kind === "review" ? "Review & run" : overlay.kind === "output" ? "Output" : "Holds"}>
+                {overlay.kind === "review" &&
+                  (reviewed === undefined ? (
+                    <div className="overlay-body">
+                      <p className="muted">That request is no longer waiting.</p>
+                      <button type="button" className="bar-button" onClick={() => setOverlay(undefined)}>
+                        Close
+                      </button>
+                    </div>
+                  ) : (
+                    <ReviewRun request={reviewed} onClose={() => setOverlay(undefined)} />
+                  ))}
+                {overlay.kind === "output" && <OutputView id={overlay.id} onClose={() => setOverlay(undefined)} />}
+                {overlay.kind === "holds" && card !== undefined && (
+                  <HoldsList card={card} onTask={(uid) => void openTask(uid)} onClose={() => setOverlay(undefined)} />
+                )}
+              </div>
+            )}
+            <div className="session-overlay" role="dialog" aria-label="Timeline" hidden={overlay?.kind !== "timeline"}>
+              <div className="overlay-head">
+                <span className="spacer" />
+                <button type="button" className="bar-button" onClick={() => setOverlay(undefined)} aria-label="Close the timeline">
+                  ×
+                </button>
+              </div>
+              <div className="overlay-body">
+                <TimelinePane shown={shown && overlay?.kind === "timeline"} />
+              </div>
+            </div>
+          </div>
+        </section>
+        <aside className="session-side" aria-label="Session panel">
+          <div className="segmented session-side-switch" role="radiogroup" aria-label="Panel">
+            {(
+              [
+                ["requests", "Requests"],
+                ["agents", "Agents & rules"],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                role="radio"
+                aria-checked={side === id}
+                className="bar-button"
+                data-active={side === id ? "true" : undefined}
+                onClick={() => setSide(id)}
+              >
+                {label}
+                {id === "requests" && row !== undefined && pendingOf(row.session) > 0 && <span className="needs-dot" aria-label="waiting" />}
+              </button>
+            ))}
+          </div>
+          {row === undefined ? (
+            <p className="muted plan-hint">Pick a session.</p>
+          ) : side === "requests" ? (
+            <RequestsPanel
+              session={row.session}
+              onReview={(id) => setOverlay({ kind: "review", id })}
+              onOutput={(id) => setOverlay({ kind: "output", id })}
+              onSession={(s) => {
+                pick(s);
+                setPinned((p) => (p.includes(s) ? p : [...p, s]));
+              }}
+            />
+          ) : (
+            <div className="session-side-body">
+              <AgentsRules card={card} onTask={(uid) => void openTask(uid)} />
+            </div>
+          )}
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * A session the app launched that the registry does not list yet, from the terminal running it: live,
+ * where its terminal started, and nothing else known.
+ */
+function launchedRow(e: TerminalEntry): SessionRow | undefined {
+  const session = e.spec.sessionUuid;
+  if (session === undefined) return undefined;
+  return { session, live: true, holders: [], cwd: e.spec.cwd, startedAt: null, seenAt: null, endedAt: null, endReason: null, notify: null, needsInput: false, prompt: null };
+}
+
+/** One chip: the session's name and, when it needs the operator, the red dot; its state as ink weight. */
+export function Chip({
+  row,
+  name,
+  selected,
+  ink,
+  dot,
+  onPick,
+  onDrop,
+}: {
+  readonly row: SessionRow;
+  readonly name: string;
+  readonly selected: boolean;
+  readonly ink: ReturnType<typeof inkOf>;
+  readonly dot: boolean;
+  readonly onPick: () => void;
+  /** An ended chip's ×: drops the chip, and does nothing to its session. */
+  readonly onDrop: (() => void) | undefined;
+}): React.JSX.Element {
+  return (
+    <span className="session-chip" data-ink={ink.kind} data-selected={selected || undefined}>
+      <button type="button" role="tab" aria-selected={selected} className="chip-pick" onClick={onPick} title={`${name}\n${row.session}`}>
+        {dot && <span className="needs-dot" aria-label="needs you" />}
+        <span className="chip-name">{name}</span>
+        {ink.kind === "stalled" && <span className="chip-stalled">{ink.text}</span>}
+      </button>
+      {onDrop !== undefined && (
+        <button type="button" className="chip-drop" aria-label={`Drop ${name} from the strip`} title="Drop the chip; the session is left as it is" onClick={onDrop}>
+          ×
+        </button>
+      )}
+    </span>
+  );
+}
+
+/**
+ * The one fixed header line: name · role summary · branch · last event, then the holds, each "title
+ * — phase" (bound-only ones dimmed) with "+N" for the rest. Its height never changes, so it can never
+ * change the terminal's rows from one session to the next.
+ */
+export function SessionHeader({
+  row,
+  card,
+  name,
+  need,
+  onRole,
+  onTimeline,
+  onHolds,
+  onShell,
+  onTask,
+}: {
+  readonly row: SessionRow;
+  readonly card: SessionCard | undefined;
+  readonly name: string;
+  readonly need: ReturnType<typeof needOf>;
+  readonly onRole: () => void;
+  readonly onTimeline: () => void;
+  readonly onHolds: () => void;
+  /** *Shell here*: a login shell in the drawer, in the session's checkout; absent until it is read. */
+  readonly onShell?: () => void;
+  readonly onTask: (uid: string) => void;
+}): React.JSX.Element {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => setCopied(false), [row.session]);
+  const holds = card === undefined ? [] : [...card.holds].sort((a, b) => Number(b.claimed) - Number(a.claimed));
+  const shownHolds = holds.slice(0, HOLDS_SHOWN);
+  const last = card?.summary.last_event_ms ?? null;
+  return (
+    <header className="session-header">
+      <div className="session-header-line">
+        <h2 title={row.session}>{name}</h2>
+        <span className="sep">·</span>
+        <button type="button" className="link" onClick={onRole} title="Agents & rules">
+          {card === undefined ? "…" : roleSummary(card)}
+        </button>
+        {card?.branch !== null && card?.branch !== undefined && (
+          <>
+            <span className="sep">·</span>
+            <code className="session-branch">{card.branch}</code>
+          </>
+        )}
+        <span className="sep">·</span>
+        <span className="muted">{last === null ? "no event yet" : `last event ${shortSpan(Date.now() - last)} ago`}</span>
+        {need !== undefined && <span className="needs-text">{needWords(need)}</span>}
+        <span className="spacer" />
+        {onShell !== undefined && (
+          <button type="button" className="bar-button" onClick={onShell} title="A shell in the container, in this session's checkout (the drawer)">
+            Shell here
+          </button>
+        )}
+        <button type="button" className="bar-button" onClick={onTimeline} title="The tasks this session holds and the events it fired">
+          Timeline
+        </button>
         <button
           type="button"
           className="bar-button"
-          onClick={() => nav.openTimeline("session", row.session)}
-          title="The tasks this session holds and the events it fired, in the Executions tab"
+          title={row.session}
+          onClick={() =>
+            void navigator.clipboard.writeText(row.session).then(
+              () => setCopied(true),
+              () => undefined,
+            )
+          }
         >
-          Timeline
+          {copied ? "Copied" : "Copy id"}
         </button>
-        {owner !== undefined ? (
-          <button type="button" className="bar-button" onClick={() => showTerminal(owner.key)} title="The app's terminal running this session">
-            Show terminal
+      </div>
+      <div className="session-holds" aria-label="Holds">
+        <span className="muted">holds</span>
+        {holds.length === 0 && <span className="muted">nothing</span>}
+        {shownHolds.map((h) => (
+          <button key={h.uid} type="button" className="link hold" data-claimed={h.claimed ? "true" : "false"} title={h.uid} onClick={() => onTask(h.uid)}>
+            {holdLine(h)}
           </button>
-        ) : (
-          <button
-            type="button"
-            className="bar-button"
-            disabled={!isSessionUuid(row.session)}
-            onClick={resume}
-            title={isSessionUuid(row.session) ? `claude --resume=${row.session}, in the container` : "Only a session with a lowercase uuid can be resumed"}
-          >
-            Resume
+        ))}
+        {holds.length > HOLDS_SHOWN && (
+          <button type="button" className="link" onClick={onHolds}>
+            {`+${holds.length - HOLDS_SHOWN}`}
           </button>
         )}
-      </header>
-      {notice !== undefined && (
-        <p className="design-notice" role="status">
-          {notice}
-        </p>
-      )}
-      <div className="pane-body">
-        <dl className="container-facts">
-          <dt>Session</dt>
-          <dd>
-            <code>{row.session}</code>
-          </dd>
-          <dt>State</dt>
-          <dd data-needs={row.needsInput ? "true" : undefined}>
-            {notifyLabel(row.notify) ?? (row.live ? "live" : `ended${row.endReason !== null ? ` (${row.endReason})` : ""}`)}
-          </dd>
-          <dt>Directory</dt>
-          <dd>
-            <code>{row.cwd || "unknown"}</code>
-          </dd>
-          <dt>Started</dt>
-          <dd>
-            <At ms={row.startedAt} />
-          </dd>
-          <dt>Last seen</dt>
-          <dd>
-            <At ms={row.seenAt} />
-          </dd>
-          {row.endedAt !== null && (
-            <>
-              <dt>Ended</dt>
-              <dd>
-                <At ms={row.endedAt} />
-              </dd>
-            </>
-          )}
-          <dt>Owner</dt>
-          <dd>
-            {owner === undefined
-              ? "no terminal of this app runs it (viewable and resumable, not re-attached)"
-              : owner.spec.target === "container"
-                ? "this app — re-attached if the container is rebuilt"
-                : "this app, on the host — a rebuild does not end it"}
-          </dd>
-        </dl>
+      </div>
+    </header>
+  );
+}
 
-        <h3>Context</h3>
-        {context.prompt.kind === "loading" ? (
-          <p className="muted plan-hint">Looking up its design…</p>
-        ) : context.prompt.kind === "failed" ? (
-          <p className="muted plan-hint">Cannot look up its design: {context.prompt.message}</p>
-        ) : prompt !== null ? (
-          <div className="session-context">
-            <span className="prompt-launch" data-launch={prompt.launch}>
-              {prompt.launch}
-            </span>
-            <span title={prompt.design}>{prompt.title}</span>
-            <button type="button" className="bar-button" onClick={() => nav.openDesign(prompt.design)}>
-              Open design
+function HoldsList({ card, onTask, onClose }: { readonly card: SessionCard; readonly onTask: (uid: string) => void; readonly onClose: () => void }): React.JSX.Element {
+  return (
+    <>
+      <div className="overlay-head">
+        <strong>Holds</strong>
+        <span className="spacer" />
+        <button type="button" className="bar-button" onClick={onClose} aria-label="Close">
+          ×
+        </button>
+      </div>
+      <ul className="overlay-body area-holds">
+        {card.holds.map((h) => (
+          <li key={h.uid} data-claimed={h.claimed ? "true" : "false"}>
+            <button type="button" className="link" onClick={() => onTask(h.uid)} title={h.uid}>
+              {holdLine(h)}
             </button>
-          </div>
-        ) : (
-          <p className="muted plan-hint">Not launched from a design.</p>
-        )}
-        {context.place.kind === "loading" ? (
-          <p className="muted plan-hint">Reading its worktree…</p>
-        ) : context.place.kind === "failed" ? (
-          <p className="muted plan-hint">No worktree: {context.place.message}</p>
-        ) : (
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+/**
+ * *More sessions*: floats over the terminal and never resizes it. A search box over task title,
+ * design, branch and what the session did; the live sessions past the strip; the sessions that ended
+ * in the last 7 days, by day; and *Older than 7 days*, which reads further back. A session whose
+ * directory is gone is greyed: it cannot be resumed.
+ */
+export function MoreSessions({
+  live,
+  groups,
+  older,
+  cards,
+  places,
+  name,
+  truncated,
+  onFurther,
+  onPick,
+  onClose,
+}: {
+  readonly live: readonly SessionRow[];
+  readonly groups: readonly { readonly label: string; readonly rows: readonly SessionRow[] }[];
+  readonly older: readonly SessionRow[];
+  readonly cards: ReadonlyMap<string, SessionCard>;
+  readonly places: ReadonlyMap<string, PlaceRead>;
+  readonly name: (r: SessionRow) => string;
+  readonly truncated: boolean;
+  readonly onFurther: () => void;
+  readonly onPick: (r: SessionRow) => void;
+  readonly onClose: () => void;
+}): React.JSX.Element {
+  const [query, setQuery] = useState("");
+  const [showOlder, setShowOlder] = useState(false);
+  const fields = (r: SessionRow): (string | null | undefined)[] => {
+    const c = cards.get(r.session);
+    return [
+      name(r),
+      c?.branch,
+      c?.prompt,
+      r.prompt?.title,
+      r.prompt?.design,
+      c?.name.rung === "prompt" ? c.name.design_title : undefined,
+      ...(c?.holds.map((h) => h.title) ?? []),
+      whatItDid(c?.holds ?? []),
+    ];
+  };
+  const hit = (r: SessionRow): boolean => matchesSearch(query, fields(r));
+  const Row = ({ r }: { readonly r: SessionRow }): React.JSX.Element => {
+    const c = cards.get(r.session);
+    const place = places.get(r.cwd);
+    const gone = place !== undefined && !place.ok && place.gone;
+    const did = whatItDid(c?.holds ?? []);
+    return (
+      <li data-gone={gone || undefined}>
+        <button type="button" className="more-row" onClick={() => onPick(r)} title={r.session}>
+          <span className="more-name">{name(r)}</span>
+          <span className="muted">
+            {r.live ? "live" : `${r.endedAt === null ? "" : clock(r.endedAt)} ${endedWhy(r.endReason)}`}
+            {c?.branch !== null && c?.branch !== undefined && ` · ${c.branch}`}
+            {gone && " · directory gone: cannot be resumed"}
+          </span>
+          {did !== undefined && <span className="more-did">{did}</span>}
+        </button>
+      </li>
+    );
+  };
+  return (
+    <div className="more-sessions" role="dialog" aria-label="More sessions" onKeyDown={(e) => e.key === "Escape" && onClose()}>
+      <input
+        className="more-search"
+        type="search"
+        placeholder="Search task, design, branch, what it did"
+        aria-label="Search sessions"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+      />
+      <div className="more-body">
+        {live.filter(hit).length > 0 && (
           <>
-            <div className="session-context">
-              <span>
-                <code>{context.place.value.place.repo}</code>
-                {context.place.value.place.branch !== null ? (
-                  <>
-                    {" "}
-                    on <code>{context.place.value.place.branch}</code>
-                  </>
-                ) : (
-                  <span className="muted"> (detached)</span>
-                )}
-              </span>
-              <button type="button" className="bar-button" onClick={() => shellAt(context.place.kind === "loaded" ? context.place.value.place.root : "")}>
-                Shell here
-              </button>
-            </div>
-            {context.place.value.tasks.length === 0 ? (
-              <p className="muted plan-hint">No task records this branch.</p>
-            ) : (
-              <ul className="session-tasks">
-                {context.place.value.tasks.map((t) => (
-                  <li key={t.uid}>
-                    <code>{t.uid}</code> <span className="muted">{t.status}</span>
-                    <button type="button" className="bar-button" onClick={() => void showTask(t.uid)}>
-                      Show task
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
+            <h3>Live</h3>
+            <ul>
+              {live.filter(hit).map((r) => (
+                <Row key={r.session} r={r} />
+              ))}
+            </ul>
           </>
         )}
-        {task !== undefined && (
-          <div className="session-task">
-            {task.kind === "loading" ? (
-              <p className="muted plan-hint">Reading the task…</p>
-            ) : task.kind === "failed" ? (
-              <p className="muted plan-hint">Cannot read the task: {task.message}</p>
-            ) : (
-              <>
-                <p>
-                  <code>{task.value.uid}</code> <span className="muted">{task.value.status ?? ""}</span>
-                </p>
-                <pre className="session-task-text">{task.value.content}</pre>
-              </>
+        {groups.map((g) => {
+          const rows = g.rows.filter(hit);
+          return rows.length === 0 ? null : (
+            <div key={g.label}>
+              <h3>{g.label}</h3>
+              <ul>
+                {rows.map((r) => (
+                  <Row key={r.session} r={r} />
+                ))}
+              </ul>
+            </div>
+          );
+        })}
+        <button type="button" className="bar-button" aria-expanded={showOlder} onClick={() => setShowOlder(!showOlder)}>
+          Older than 7 days
+        </button>
+        {showOlder && (
+          <>
+            <ul>
+              {older.filter(hit).map((r) => (
+                <Row key={r.session} r={r} />
+              ))}
+            </ul>
+            {truncated && (
+              <button type="button" className="bar-button" onClick={onFurther}>
+                Read further back
+              </button>
             )}
-          </div>
+          </>
         )}
       </div>
     </div>

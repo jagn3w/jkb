@@ -240,12 +240,18 @@ fn the_swarm_templates_drive_the_workflow() {
     assert_eq!(rev.def.role, Role::Reviewer);
     assert_eq!(rev.def.permissions.writes, Writes::Kb);
     for call in [
-        "jkb role bind {{lead_uid}}",
+        "jkb role attach {{lead_uid}}",
         "jkb task review file --findings {{findings_ns}}",
         "jkb task review record --branch {{branch}} --findings {{findings_ns}}",
     ] {
         assert!(rev.def.template.contains(call), "swarm-reviewer: {call}");
     }
+    // A worktree-isolated reviewer's Bash refuses heredocs, so its findings go through a file.
+    assert!(
+        !rev.def.template.contains("<<"),
+        "swarm-reviewer uses no heredoc"
+    );
+    assert!(rev.def.template.contains("--from \"$TMPDIR/<the file>\""));
     let coord = &get("swarm-coordinator").def.template;
     for call in [
         "jkb workflow fire <lead uid> submit_work",
@@ -312,7 +318,7 @@ fn the_swarm_designs_what_the_gate_holds_back_and_leaves_it_to_the_operator() {
     // Bound first, the design written into the task, then submitted; the result line the
     // coordinator reads.
     for call in [
-        "jkb role bind {{task_uid}}",
+        "jkb role attach {{task_uid}}",
         "jkb task edit {{task_uid}} --append --stdin",
         "jkb workflow fire {{task_uid}} submit_design",
         "RESULT: submitted {{task_uid}}",
@@ -320,7 +326,7 @@ fn the_swarm_designs_what_the_gate_holds_back_and_leaves_it_to_the_operator() {
     ] {
         assert!(des.contains(call), "swarm-designer: {call}");
     }
-    assert!(at_in(des, "jkb role bind") < at_in(des, "jkb task edit"));
+    assert!(at_in(des, "jkb role attach") < at_in(des, "jkb task edit"));
     assert!(at_in(des, "jkb task edit") < at_in(des, "submit_design`"));
     assert!(
         des.contains("OPEN QUESTIONS"),
@@ -522,7 +528,7 @@ fn the_swarm_sends_a_repeated_area_to_a_systemic_reviewer() {
     // Bound first, on the branch, the cause recorded in the task, then exactly one exit with a
     // reason; the result and cause lines the coordinator reads.
     for call in [
-        "jkb role bind {{task_uid}}",
+        "jkb role attach {{task_uid}}",
         "git switch {{branch}}",
         "jkb task edit {{task_uid}} --append --stdin",
         "Systemic cause: ",
@@ -535,7 +541,7 @@ fn the_swarm_sends_a_repeated_area_to_a_systemic_reviewer() {
     ] {
         assert!(sys.contains(call), "swarm-systemic-reviewer: {call}");
     }
-    assert!(at_in(sys, "jkb role bind") < at_in(sys, "git switch"));
+    assert!(at_in(sys, "jkb role attach") < at_in(sys, "git switch"));
     assert!(at_in(sys, "jkb task edit") < at_in(sys, "submit_systemic --reason"));
     assert!(sys.contains("Fire exactly one exit"));
 
@@ -682,7 +688,7 @@ fn a_failed_designer_leaves_a_tag_the_rebuild_reads() {
     let tag = des
         .find("`jkb task tag set {{task_uid}}\ndesign-failed={{owner}}`")
         .expect("the designer tags its failure");
-    assert!(tag > des.find("jkb role bind {{task_uid}}").unwrap());
+    assert!(tag > des.find("jkb role attach {{task_uid}}").unwrap());
     assert!(tag < des.find("RESULT: failed <reason>").unwrap());
     let coord = &get("swarm-coordinator").def.template;
     assert!(coord.contains("--var owner={{owner}} --var feedback_block="));

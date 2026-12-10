@@ -1,23 +1,8 @@
-/* The Executions tab: the lifecycle timeline. Colour is meaning only: the one alert is a stalled
- * session; a plan's bands and the swimlanes are ink at three weights, and a task's path over its
- * strategy's graph is drawn in ink over the hairline table. */
-
-.executions-tab {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  min-height: 0;
-}
-
-/* The scrolling region under the bar. Its sections stack: the timeline now, the request queue
- * beside it later. */
-.executions-body {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  overflow: auto;
-}
+/* Run requests and the lifecycle timeline, as the Sessions tab shows them: a session's requests in
+ * its side panel, a review and a run's output over its terminal, and the timeline in its *Timeline*
+ * overlay (the Executions tab until 2026-12-09). Colour is meaning only: the one alert is a stalled
+ * session, a non-zero exit, or what stops a run; a plan's bands and the swimlanes are ink at three
+ * weights, and a task's path over its strategy's graph is drawn in ink over the hairline table. */
 
 .timeline-pane .pane-body {
   padding: var(--space-3);
@@ -209,9 +194,160 @@
 /* The request queue. The one alert colour is for what stops a run (the tree moved, the base is
  * unverified); everything a session wrote is monospace, and an escape is drawn inverted so it is
  * never read as the text around it. */
-.requests-pane .pane-body {
-  padding: var(--space-3);
-  font-size: var(--text-md);
+.requests-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.requests-panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--space-2) var(--space-3);
+}
+
+/* What waits in other sessions: one line at the bottom of the panel. */
+.requests-elsewhere {
+  flex: none;
+  appearance: none;
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface);
+  border: none;
+  border-top: var(--hairline-width) solid var(--hairline);
+  font: inherit;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.requests-elsewhere:hover {
+  background: var(--surface-hover);
+}
+
+.requests-history-title {
+  margin: var(--space-3) 0 var(--space-1);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ink-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+/* A card is two lines: the command, and where it runs. */
+.request-command,
+.request-where {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.request-command code {
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.request-where .spacer {
+  flex: 1;
+}
+
+.request-where > span:not(.spacer):not(.target-badge) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.request-peek {
+  margin-top: var(--space-2);
+}
+
+.request-peek-flags {
+  margin: 0 0 var(--space-1);
+}
+
+.request-peek-text {
+  white-space: pre-wrap;
+  max-height: 12em;
+}
+
+.span-state[data-state="PROPOSED"] {
+  color: var(--accent-proposed);
+}
+
+.span-state[data-state="APPROVED"] {
+  color: var(--accent-approved);
+}
+
+.span-state[data-state="STAGED"] {
+  color: var(--accent-staged);
+}
+
+.span-state[data-state="IMPLEMENTED"] {
+  color: var(--accent-implemented);
+}
+
+.review-summary {
+  margin: 0 0 var(--space-2);
+  font-weight: 600;
+}
+
+.history-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.history-open {
+  appearance: none;
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-1) 0;
+  background: none;
+  border: none;
+  font: inherit;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.history-open:hover {
+  background: var(--surface-hover);
+}
+
+.history-mark {
+  display: flex;
+  align-items: center;
+}
+
+.history-command {
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-status {
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.history-status[data-alert] {
+  color: var(--alert);
+}
+
+.history-took {
+  white-space: nowrap;
+}
+
+.output-view .exec-pre {
+  max-height: none;
 }
 
 .request-card {
@@ -322,15 +458,6 @@
 .history-row {
   border-top: var(--hairline-width) solid var(--hairline);
   padding: var(--space-1) 0;
-}
-
-.request-card button.link {
-  background: none;
-  border: none;
-  padding: 0;
-  font: inherit;
-  text-decoration: underline;
-  cursor: pointer;
 }
 
 .history-argv {

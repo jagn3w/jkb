@@ -16,14 +16,42 @@ import { isSessionUuid, type DesignPromptRecord, type Launch } from "@jkb/core";
 import { containerPathOf, type TerminalRoots, type TerminalSpec } from "../../../shared/terminal";
 
 /**
+ * Every Claude the app starts draws with its fullscreen renderer (the integrated terminal design,
+ * "Measured: any resize corrupts the classic renderer, and the fullscreen renderer does not", and
+ * the operator's decision under it). The classic renderer redraws over what it last drew and cannot
+ * reach what xterm has already scrolled off, so any resize, rows-only included, left duplicated or
+ * lost lines (`ui/app/test/claude-reflow.measure.mjs`); the fullscreen one clears and repaints one
+ * screen. Exported before `exec`, so it is in Claude's environment and nothing else's.
+ */
+export const FULLSCREEN_CLAUDE = "export CLAUDE_CODE_NO_FLICKER=1";
+
+/**
  * Record the prompt, then become Claude. Positional parameters: `$1` design, `$2` session uuid,
- * `$3` launch, `$4` subject (empty for the design itself), `$5` title, `$6` the prompt. The record
- * takes the cwd it runs in (no `--cwd`): where `claude` is about to start, and so where
+ * `$3` launch, `$4` subject (empty for the design itself), `$5` title, `$6` the prompt, and `$7`,
+ * only for a *Discuss*, the passage it was started on: its start is recorded and names the session.
+ * `--quote=` is passed only when there is one, so every other launch runs the record it always did,
+ * and as one `--quote=<value>` word so a passage starting with `-` (a list item) is never read as a
+ * flag.
+ *
+ * A quoted record that fails is tried once more without the quote, and only a failure of that one
+ * stops the launch. The app updates from main while the container keeps the `jkb` it started with,
+ * so an older container `jkb` refuses `--quote` (an unknown flag), and an older host `jkb serve`
+ * refuses the field: Discuss must still start Claude, its session named by its design alone, as an
+ * older record is. Anything the unquoted record would also hit (an unreachable daemon) still stops
+ * the launch before Claude starts. A launch with no quote is recorded once, as it always was. Every
+ * exit in the fallback is spelled out: `set -e` does not fire for a failure inside a `||` branch's
+ * `&&` list, so a fallback written as one would let a refused record fall through to Claude (the
+ * "a refused record stops the launch" test caught exactly that).
+ *
+ * The record takes the cwd it runs in (no `--cwd`): where `claude` is about to start, and so where
  * `claude --resume` must. `claude` and `jkb` are found on the login `PATH` (a `docker exec` has the
  * image's environment, not a login's).
  */
+const RECORD = `jkb design prompt record "$1" --session "$2" --launch "$3" --subject "$4" --title "$5"`;
 const RECORD_THEN_CLAUDE =
-  'jkb design prompt record "$1" --session "$2" --launch "$3" --subject "$4" --title "$5" >/dev/null; exec claude --session-id "$2" "$6"';
+  `${RECORD} \${7:+"--quote=$7"} >/dev/null || { s=$?; [ -n "\${7:-}" ] || exit "$s"; ` +
+  `echo "jkb: recording the quote failed; recording this session without it" >&2; ${RECORD} >/dev/null || exit $?; }; ` +
+  `${FULLSCREEN_CLAUDE}; exec claude --session-id "$2" "$6"`;
 
 /** A launch in the design's repo: record, then Claude. */
 export const LAUNCH_SCRIPT = `set -euo pipefail; ${RECORD_THEN_CLAUDE}`;
@@ -48,7 +76,7 @@ export const PLAY_TASK_SCRIPT = `set -euo pipefail; dir=$(jkb --json task work "
 export const RESUME_SCRIPT =
   'cd -- "$2" 2>/dev/null || { case $2 in /*) d=$2 ;; *) d=${PWD%/}/${2#./} ;; esac; ' +
   'printf "jkb: %s no longer exists (a task removes its worktree when it lands), so this session cannot be resumed.\\n" "$d" >&2; exit 1; }; ' +
-  'exec claude --resume="$1"';
+  `${FULLSCREEN_CLAUDE}; exec claude --resume="$1"`;
 
 /** Where a design's repo is in the container: its directory under the repos mount. */
 export function repoDir(roots: TerminalRoots, repo: string): string {
@@ -77,7 +105,12 @@ export interface LaunchAsk {
   readonly title: string;
   /** The prompt `design.prompt` built. */
   readonly prompt: string;
+  /** The passage a *Discuss* was started on; its start names the session. */
+  readonly quote?: string;
 }
+
+/** The most of a quote a launch carries: the record keeps only its start, so the rest is argv bloat. */
+export const QUOTE_CARRIED_CHARS = 200;
 
 /**
  * The terminal a launch opens: in the container, in the design's repo, recording the session and
@@ -91,7 +124,19 @@ export function launchSpec(ask: LaunchAsk, repo: string, roots: TerminalRoots, s
   return {
     target: "container",
     cwd: repoDir(roots, repo),
-    argv: ["/bin/bash", "-lc", script, "claude", ask.design, sessionUuid, ask.launch, ask.subject ?? "", title, ask.prompt],
+    argv: [
+      "/bin/bash",
+      "-lc",
+      script,
+      "claude",
+      ask.design,
+      sessionUuid,
+      ask.launch,
+      ask.subject ?? "",
+      title,
+      ask.prompt,
+      ...(ask.quote === undefined || ask.quote.trim() === "" ? [] : [Array.from(ask.quote).slice(0, QUOTE_CARRIED_CHARS).join("")]),
+    ],
     title,
     sessionUuid,
   };

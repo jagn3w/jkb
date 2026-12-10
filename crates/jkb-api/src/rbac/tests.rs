@@ -610,19 +610,22 @@ fn a_scoped_caller_adds_only_under_its_task_and_records_only_its_own_review() {
     let record = json!({ "op": "task.review_record", "repo": "r", "branch": "b",
                          "findings": "reviews/x" });
     let e = refused(&rev, record);
-    assert!(e.message.contains("jkb role bind"), "{e:?}");
+    assert!(e.message.contains("jkb role attach <uid>"), "{e:?}");
     let e = refused(
         &rev,
         json!({ "op": "task.review_file", "run": { "reviewers": 1, "returned": 1 },
                 "ns": "repos/r/codereviews/x", "findings": [] }),
     );
-    assert!(e.message.contains("jkb role bind"), "a filing too: {e:?}");
+    assert!(
+        e.message.contains("jkb role attach <uid>"),
+        "a filing too: {e:?}"
+    );
     ok(&rev, json!({ "op": "role.bind", "uid": a }));
     match ok(&rev, json!({ "op": "role.whoami" })) {
         Response::WhoAmI { whoami } => assert_eq!(whoami.task.as_deref(), Some(a.as_str())),
         other => panic!("{other:?}"),
     }
-    // ...and once bound it files the round, as `/jkb-review`'s reviewer does after `jkb role bind`.
+    // ...and once bound it files the round, as `/jkb-review`'s reviewer does after `jkb role attach`.
     // Under its repository's codereviews, which the task names: `jkb task start` records `repo=`.
     ok(
         &kb.op,
@@ -1267,7 +1270,7 @@ fn an_attested_subagent_s_first_write_cannot_be_a_move() {
         &ticket("tool-1"),
         json!({ "op": "task.move", "uid": sub, "under": sibling }),
     );
-    assert!(e.message.contains("jkb role bind"), "{e:?}");
+    assert!(e.message.contains("jkb role attach <uid>"), "{e:?}");
     // Still unbound: it binds to `a` and then moves within it.
     ok(&ticket("tool-2"), json!({ "op": "role.bind", "uid": a }));
     match ok(

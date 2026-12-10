@@ -61,6 +61,7 @@ const bridge: JkbBridge = {
   exec: {
     preview: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.execPreview, id),
     run: (id, shown) => ipcRenderer.invoke(BRIDGE_CHANNELS.execRun, id, shown),
+    log: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.execLog, id),
     subscribe: () => ipcRenderer.invoke(BRIDGE_CHANNELS.execSubscribe),
     unsubscribe: () => ipcRenderer.send(BRIDGE_CHANNELS.execUnsubscribe),
     onEvent: (listener) => {

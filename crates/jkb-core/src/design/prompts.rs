@@ -31,6 +31,9 @@ pub const PROMPT_KIND: &str = "design_prompt";
 pub const MAX_TITLE_CHARS: usize = 200;
 /// The longest recorded cwd, in bytes — what a terminal's cwd may be.
 pub const MAX_CWD_BYTES: usize = 4096;
+/// The longest quote start a *Discuss* records, in characters: enough to tell two passages of one
+/// design apart in a session's name.
+pub const MAX_QUOTE_START_CHARS: usize = 60;
 
 /// What started the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +92,10 @@ pub struct PromptRecord {
     pub launch: Launch,
     /// What it was started on: the plan or task a *Play* named; `None` for the design itself.
     pub subject: Option<String>,
+    /// The start of the passage a *Discuss* was started on, its whitespace folded and cut to
+    /// [`MAX_QUOTE_START_CHARS`]; `None` for the other launches, and for a *Discuss* recorded before
+    /// the quote was.
+    pub quote: Option<String>,
     /// Its title.
     pub title: String,
     /// When it was first recorded.
@@ -118,6 +125,9 @@ pub struct RecordPrompt {
     pub launch: Launch,
     /// The plan a *Play* or the task a task's *Play* was started on; `None` for the others.
     pub subject: Option<String>,
+    /// The selected passage a *Discuss* was started on (its start is recorded); `None` for the
+    /// others.
+    pub quote: Option<String>,
     /// Its title.
     pub title: String,
 }
@@ -205,6 +215,28 @@ fn clean_cwd(cwd: &str) -> Result<&str> {
     Ok(cwd)
 }
 
+/// The start of a *Discuss*'s quote as recorded: its whitespace (line breaks included) folded to
+/// single spaces, cut to [`MAX_QUOTE_START_CHARS`] with an ellipsis; `None` when nothing is left.
+/// Any other launch names no quote.
+fn clean_quote(launch: Launch, quote: Option<&str>) -> Result<Option<String>> {
+    let folded = quote
+        .map(|q| q.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|q| !q.is_empty());
+    match (launch, folded) {
+        (_, None) => Ok(None),
+        (Launch::Discuss, Some(q)) => Ok(Some(if q.chars().count() > MAX_QUOTE_START_CHARS {
+            let cut: String = q.chars().take(MAX_QUOTE_START_CHARS - 1).collect();
+            format!("{}…", cut.trim_end())
+        } else {
+            q
+        })),
+        (other, Some(_)) => Err(invalid(format!(
+            "only a `discuss` prompt is started on a quote, not a `{}` one",
+            other.as_str()
+        ))),
+    }
+}
+
 fn clean_title(title: &str) -> Result<String> {
     let line = title.lines().next().unwrap_or("").trim();
     if line.is_empty() {
@@ -240,6 +272,7 @@ fn from_row(
         cwd: text("cwd").ok_or_else(|| missing("cwd"))?,
         launch: Launch::parse(&text("launch").ok_or_else(|| missing("launch"))?)?,
         subject: text("subject"),
+        quote: text("quote"),
         uid,
         title,
         created_at,
@@ -272,12 +305,12 @@ fn existing(conn: &Connection, uid: &str) -> Result<Option<(ItemId, Value, Promp
 
 /// Record the prompt a session is started with, before it starts. Recording a session already
 /// recorded for the same design is that prompt again, its cwd moved to `ask.cwd` (a terminal
-/// restarted on the other target); its launch, subject and title stay as first recorded.
+/// restarted on the other target); its launch, subject, quote and title stay as first recorded.
 ///
 /// # Errors
 /// An unknown design; on a first record, a missing subject or one that is not one of the design's
 /// plans (for a *Play*) or tasks (for a task's *Play*), or any subject on a *Discuss* or *New
-/// prompt*; a session that is not a lowercase
+/// prompt*, or a quote on anything but a *Discuss*; a session that is not a lowercase
 /// uuid, a relative cwd, an empty title, a session already recorded for another design, or a
 /// database error.
 pub fn record(conn: &Connection, meta: &WriteMeta, ask: &RecordPrompt) -> Result<Recorded> {
@@ -312,6 +345,7 @@ pub fn record(conn: &Connection, meta: &WriteMeta, ask: &RecordPrompt) -> Result
         return recorded(conn, meta, &ask.design, &uid);
     }
     check_subject(conn, design, ask.launch, subject)?;
+    let quote = clean_quote(ask.launch, ask.quote.as_deref())?;
     let id = item::upsert(
         conn,
         meta,
@@ -331,6 +365,9 @@ pub fn record(conn: &Connection, meta: &WriteMeta, ask: &RecordPrompt) -> Result
     });
     if let Some(s) = subject {
         value["subject"] = json!(s);
+    }
+    if let Some(q) = quote {
+        value["quote"] = json!(q);
     }
     set_metadata(conn, meta, id, &value)?;
     let position = i64::try_from(containment::children(conn, design)?.len()).unwrap_or(i64::MAX);
