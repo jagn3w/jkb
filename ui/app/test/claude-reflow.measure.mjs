@@ -38,55 +38,33 @@
 //! markers with every space and line break removed, so text re-wrapped at another width counts the
 //! same: the banner, the auto-mode notice, the `row-NNN` rows, the wrapped line's last word, the
 //! prompt and footer, and repeated lines. In the main screen (classic) a clean run adds or loses no
-//! copy of anything; in the alternate screen (fullscreen) there is no scrollback, so a clean run is
-//! one screen with no repeated line and one prompt and footer. Every before/after buffer and the
-//! raw bytes Claude wrote are kept under `$TMPDIR/claude-reflow-<time>/` to be read by eye.
+//! copy of anything. In the alternate screen (fullscreen) there is no scrollback and a smaller screen
+//! legitimately shows less, so a clean run is one screen with no repeated line, one prompt and
+//! footer, and the fill's visible end intact: the `row-NNN` and `wNNN` words it shows, in order, are
+//! the fill's last ones with none missing or repeated. Every before/after buffer and the raw bytes
+//! Claude wrote are kept under `$TMPDIR/claude-reflow-<time>/` to be read by eye.
 //!
-//! The control is a program that does what Claude's tracker reports: on SIGWINCH it re-prints its
-//! whole transcript below the cursor. It must be judged DIRTY.
+//! The controls (`CONTROLS`) are programs that do what a broken renderer would, and each must be
+//! judged DIRTY after `rows-shrink` (and CLEAN before it, so the DIRTY is the resize's doing):
+//! - `main-reprint`, in the main screen, does what Claude's tracker reports: on SIGWINCH it
+//!   re-prints its whole transcript below the cursor.
+//! - `alt-blank`, in the alternate screen, answers SIGWINCH with a clear and a repaint of only the
+//!   prompt and footer, losing the transcript.
+//! - `alt-gap`, in the alternate screen, repaints the transcript with one row missing.
 //!
-//! # Findings (claude 2.1.332, in the dev container, 2026-12-09)
+//! # The findings are recorded in the design
 //!
-//! Every classic run was made three times and every fullscreen run twice; the verdicts below held
-//! in each, except where a ratio says otherwise.
-//!
-//! Classic renderer: it re-flows on ANY resize, not only on a width change, once the transcript is
-//! taller than the screen. It never clears (no `CSI 2J` or `CSI 3J` in any run): it moves the cursor
-//! up over what it last drew, erases and redraws. Whatever xterm has meanwhile moved into
-//! scrollback is out of its reach, so a resize leaves a stale copy behind or loses lines.
-//! - `none` (nothing scrolled off yet): growing rows, every width change and the width drag were
-//!   clean. Shrinking rows below the start screen's height lost the banner's first line (Claude
-//!   redraws only the bottom 20 lines of its 21-line frame, and the cut line goes nowhere, not even
-//!   to scrollback); the rows drag was clean in 2 of 3 runs and duplicated the banner in 1.
-//! - `short` and `tall` (a real session): every resize was dirty, rows-only included. Rows 30->40
-//!   duplicated 11 rows (tall) or the banner (short); rows 30->20 lost 5 rows (tall) or the notice
-//!   (short); a width change duplicated lines; a width drag left 46-59 repeated lines. The rows
-//!   drag was dirty in 5 of 6 runs.
-//! - With no resize at all, the next command collapsing a tall output left the 22 rows that had
-//!   scrolled off, and a second copy of the notice, in scrollback (`tall next-command`, 3 of 3).
-//!   So duplication is not only a resize fault: any redraw of a frame taller than the screen does it.
-//! - So "only the width matters" is false here: a fixed column count with rows-only resizes does
-//!   NOT remove the bug in the classic renderer. Fewer SIGWINCHes (fit on settle) make it rarer
-//!   (a drag is one chance per step), but one rows-only resize is enough.
-//!
-//! Fullscreen renderer (both ways of turning it on behave alike): all 21 runs clean in both passes,
-//! except two runs of the first `/tui` pass that could not be set up (the typed `!` was dropped
-//! while the renderer was switching; `bash()` now waits) and were measured clean in the second.
-//! Claude draws in the alternate screen and answers each resize step with one `CSI 2J` and a
-//! repaint of one screen, 1.5-3 KB a step (a drag repaints once per step: 14-57 KB for 10-20
-//! steps). The transcript re-wraps at the new width, and nothing reaches xterm's scrollback, so
-//! nothing can be left behind in it. The price: xterm's own scrollback, find and selection see one
-//! screen (Claude scrolls its transcript itself and turns on mouse reporting, `CSI ?1000h`/`1002h`/
-//! `1003h`/`1006h`, so the mouse goes to Claude; it notes "Hold Shift while selecting to use your
-//! terminal's native copy instead").
+//! What this measured (claude 2.1.332, 2026-12-09) and the decision taken on it are recorded in the
+//! integrated terminal design, in the passage "Measured: any resize corrupts the classic renderer,
+//! and the fullscreen renderer does not" (`jkb design cat design:the-integrated-terminal-18ddcbc58cce88f8e1f712`).
+//! That passage is the record: after a `claude` upgrade, rerun this and correct it there.
 //!
 //! What this does NOT measure: a model's reply (markdown, tool calls, a streaming answer), only
 //! bash-mode output through the same transcript; a resize during streaming output; Electron's DOM
 //! renderer and `fit()` (the headless core parses and reflows the same buffer, but nothing is
 //! painted, so a stale cell visible only in the DOM is not seen); `docker exec`, which the app puts
 //! between the PTY and Claude (it forwards the size; not exercised); and a logged-in session, whose
-//! start screen differs. The renderer is Claude Code's and changes between versions: run this again
-//! after a `claude` upgrade before relying on these numbers.
+//! start screen differs.
 
 import { createRequire } from "node:module";
 import * as fs from "node:fs";
@@ -188,11 +166,26 @@ const MARKERS = {
   footer: /automodeon/g,
 };
 
+/** A word of a fill: a `row-NNN` row or a `wNNN` word of the wide line. */
+const FILL_WORD = /row-\d{3}|w\d{3}/g;
+const WIDE_WORDS = 40;
+const pad = (n) => String(n).padStart(3, "0");
+
+/** Every word a fill of `rows` rows prints, in order: its rows, then the wide line's words. */
+function fillWords(rows) {
+  return [
+    ...Array.from({ length: rows }, (_, i) => `row-${pad(i + 1)}`),
+    ...Array.from({ length: WIDE_WORDS }, (_, i) => `w${pad(i + 1)}`),
+  ];
+}
+
 function measure(s) {
   const lines = s.lines();
   const flat = lines.join("").replace(/\s+/g, "");
   const out = { buffer: s.term.buffer.active.type, lines: lines.length };
   for (const [k, re] of Object.entries(MARKERS)) out[k] = (flat.match(re) ?? []).length;
+  // The fill's words in the order they show, for the alternate screen's content check.
+  out.words = flat.match(FILL_WORD) ?? [];
   // Extra copies of a line, ignoring blanks, the prompt box's rules and the answer to each bash
   // command, which repeat by design.
   const seen = new Set();
@@ -206,26 +199,50 @@ function measure(s) {
 }
 
 /**
- * Whether the scenario left the buffer clean. In the alternate screen (fullscreen) there is no
- * scrollback and a smaller screen legitimately shows less, so the test is that the one screen holds
- * no repeated line and exactly one prompt and footer. In the main screen (classic) xterm keeps the
- * scrollback, so the test is that no copy was added or lost: no repeated line, the banner, notice
- * and wide line as often as before, one prompt and footer, and the 40 rows either all still there
- * or collapsed to Claude's three-line preview (the `next-command` baseline collapses them).
+ * Whether the scenario left the buffer clean, given the fill's `rows` (0 for no fill).
+ *
+ * In the main screen (classic) xterm keeps the scrollback, so the test is that no copy was added or
+ * lost: no repeated line, the banner, notice and wide line as often as before, one prompt and
+ * footer, and the rows either all still there or collapsed to Claude's three-line preview (the
+ * `next-command` baseline collapses them).
+ *
+ * In the alternate screen (fullscreen) there is no scrollback and a smaller screen legitimately
+ * shows less, so the counts may change; the test is that the one screen holds no repeated line,
+ * exactly one prompt and footer, and the fill's visible end intact. Its words (`row-NNN`, then the
+ * wide line's `wNNN`) must be exactly the last ones of the fill, in order: the wide line's last word
+ * is present, no row or word is missing between the first shown and the end, none is repeated, and
+ * at least one row shows (every scenario's screen has room for one). Collapsed to the preview, the
+ * words are the first three rows and nothing else. A repaint that kept the prompt and footer and
+ * lost or scrambled the transcript fails here.
  */
-function verdict(before, after) {
+function verdict(before, after, fillRows) {
   const faults = [];
   if (after.dupLines > 0) faults.push(`${after.dupLines} repeated lines`);
   if (after.prompt !== 1 || after.footer !== 1) faults.push(`prompt ${after.prompt}, footer ${after.footer}`);
+  // Collapsed to the preview, the output keeps its first three rows and hides the wide line.
+  const collapsed = after.rows === 3 && before.rows > 3;
   if (after.buffer === "normal") {
-    // Collapsed to the preview, the output keeps its first three rows and hides the wide line.
-    const collapsed = after.rows === 3 && before.rows > 3;
     for (const k of ["banner", "notice", ...(collapsed ? [] : ["tail"])]) {
       if (after[k] !== before[k]) faults.push(`${k} ${before[k]}->${after[k]}`);
     }
     if (after.rows !== before.rows && !collapsed) faults.push(`rows ${before.rows}->${after.rows}`);
+  } else if (fillRows > 0) {
+    const all = fillWords(fillRows);
+    const want = collapsed ? all.slice(0, 3) : all.slice(all.length - after.words.length);
+    const shown = after.words.join(" ");
+    if (!collapsed && after.tail !== 1) faults.push(`the wide line's last word shows ${after.tail} times`);
+    if (shown !== want.join(" ")) {
+      faults.push(`fill shows ${summarize(after.words)}, not ${collapsed ? "the preview" : "the fill's end"} ${summarize(want)}`);
+    } else if (!collapsed && after.rows === 0) {
+      faults.push(`no row of the fill shows (${summarize(after.words)})`);
+    }
   }
   return faults.length === 0 ? "CLEAN" : `DIRTY (${faults.join("; ")})`;
+}
+
+/** A word list short enough for one line: its length, first and last. */
+function summarize(words) {
+  return words.length === 0 ? "nothing" : `${words.length} words ${words[0]}..${words.at(-1)}`;
 }
 
 /** Which clears, screen switches and how many bytes a stretch of output holds. */
@@ -290,11 +307,8 @@ async function bash(s, command) {
  * just overflows the screen by a few lines) or tall (41 lines, so most of the transcript is in
  * scrollback). How much has scrolled off is what decides how much a redraw can no longer reach.
  */
-const FILLS = {
-  none: "",
-  short: "seq -f row-%03g 1 5; seq -s ' ' -f w%03g 1 40",
-  tall: "seq -f row-%03g 1 40; seq -s ' ' -f w%03g 1 40",
-};
+const FILLS = { none: 0, short: 5, tall: 40 };
+const fillCommand = (rows) => `seq -f row-%03g 1 ${rows}; seq -s ' ' -f w%03g 1 ${WIDE_WORDS}`;
 
 async function runClaude(work, renderer, fill, scenario) {
   const env = { PATH: process.env.PATH, HOME: freshHome(work), TERM: "xterm-256color", COLORTERM: "truecolor", ...RENDERERS[renderer].env };
@@ -308,7 +322,7 @@ async function runClaude(work, renderer, fill, scenario) {
     }
     // One command, so nothing is collapsed (and re-rendered) before the scenario runs.
     if (FILLS[fill]) {
-      await bash(s, FILLS[fill]);
+      await bash(s, fillCommand(FILLS[fill]));
       await s.waitFor(/w040/);
       await s.settle();
     }
@@ -331,16 +345,53 @@ async function resizeAndMeasure(s, { steps = [], command }) {
   return { before, after, emitted: emitted(s.raw.slice(mark)), output: s.raw.slice(mark) };
 }
 
-/** The control: a program that, like the reports against Claude, re-prints its transcript on SIGWINCH. */
-const CONTROL = `
-const out = () => { for (let n = 1; n <= 40; n++) process.stdout.write("row-" + String(n).padStart(3, "0") + "\\r\\n"); process.stdout.write("\\u276f \\r\\n"); };
-process.on("SIGWINCH", out); out(); setInterval(() => {}, 1000);
+/**
+ * What every control prints: a tall fill's 40 rows and wide line, then a prompt and a footer that
+ * the markers count as Claude's.
+ */
+const CONTROL_LIB = `
+const pad = (n) => String(n).padStart(3, "0");
+const rows = Array.from({ length: ${FILLS.tall} }, (_, i) => "row-" + pad(i + 1));
+const wide = Array.from({ length: ${WIDE_WORDS} }, (_, i) => "w" + pad(i + 1)).join(" ");
+const end = ["\\u276f ", "auto mode on"];
+const keepAlive = () => setInterval(() => {}, 1000);
+// One screen of the transcript's end, as the fullscreen renderer draws it in the alternate screen.
+const paint = (rs) => {
+  const { columns, rows: height } = process.stdout;
+  const shown = rs.slice(-(height - Math.ceil(wide.length / columns) - end.length));
+  process.stdout.write("\\x1b[2J\\x1b[H" + [...shown, wide, ...end].join("\\r\\n"));
+};
 `;
 
-async function runControl(scenario) {
-  const s = new Session(process.execPath, ["-e", CONTROL], { PATH: process.env.PATH, TERM: "xterm-256color" });
+/**
+ * Each control is a program that renders the way a broken renderer would, run like Claude: filled,
+ * then `rows-shrink`. Each must read CLEAN before the resize (so the instrument accepts its screen)
+ * and DIRTY after it.
+ */
+const CONTROLS = {
+  // Main screen, as the reports against Claude describe: on SIGWINCH it re-prints its transcript
+  // below the cursor, leaving the first copy in scrollback.
+  "main-reprint": `${CONTROL_LIB}
+const out = () => process.stdout.write([...rows, wide, ...end].join("\\r\\n") + "\\r\\n");
+process.on("SIGWINCH", out); out(); keepAlive();
+`,
+  // Alternate screen: one screen of the transcript's end, like the fullscreen renderer; a resize
+  // clears and repaints only the prompt and footer, losing the transcript.
+  "alt-blank": `${CONTROL_LIB}
+process.stdout.write("\\x1b[?1049h"); paint(rows);
+process.stdout.on("resize", () => process.stdout.write("\\x1b[2J\\x1b[H" + end.join("\\r\\n"))); keepAlive();
+`,
+  // Alternate screen: a resize repaints the transcript's end with one row missing.
+  "alt-gap": `${CONTROL_LIB}
+process.stdout.write("\\x1b[?1049h"); paint(rows);
+process.stdout.on("resize", () => paint(rows.filter((r) => r !== "row-035"))); keepAlive();
+`,
+};
+
+async function runControl(program, scenario) {
+  const s = new Session(process.execPath, ["-e", program], { PATH: process.env.PATH, TERM: "xterm-256color" });
   try {
-    await s.waitFor(/❯/);
+    await s.waitFor(/auto mode on/);
     await s.settle();
     return await resizeAndMeasure(s, scenario);
   } finally {
@@ -351,19 +402,39 @@ async function runControl(scenario) {
 const KEYS = ["buffer", "lines", ...Object.keys(MARKERS), "dupLines"];
 const row = (r) => KEYS.map((k) => `${k}=${r[k]}`).join(" ");
 
+/**
+ * Runs every control and says whether the instrument passed: each must read CLEAN before its
+ * resize and DIRTY after it. One that does not means the instrument cannot see the fault it
+ * measures, so nothing it says about Claude can be trusted.
+ */
+async function checkControls() {
+  let ok = true;
+  for (const [name, program] of Object.entries(CONTROLS)) {
+    const r = await runControl(program, SCENARIOS["rows-shrink"]);
+    const before = verdict(r.before, r.before, FILLS.tall);
+    const after = verdict(r.before, r.after, FILLS.tall);
+    console.log(`${`control ${name} rows-shrink`.padEnd(34)} ${after}`);
+    console.log(`    before: ${row(r.before)} (${before})`);
+    console.log(`    after:  ${row(r.after)}`);
+    if (before !== "CLEAN") {
+      console.error(`control ${name}: its screen before the resize reads ${before}, so its DIRTY would prove nothing: the measurement is broken`);
+      ok = false;
+    }
+    if (!after.startsWith("DIRTY")) {
+      console.error(`control ${name}: the instrument judged a broken repaint CLEAN: the measurement is broken`);
+      ok = false;
+    }
+  }
+  return ok;
+}
+
 async function main() {
   const filter = process.argv[2] ?? "";
   const repeat = Number(process.argv[3] ?? "1");
   const work = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), `claude-reflow-${Date.now()}-`));
   console.log(`buffers under ${work}`);
 
-  const control = await runControl(SCENARIOS["rows-shrink"]);
-  const controlVerdict = verdict(control.before, control.after);
-  console.log(`control rows-shrink             ${controlVerdict}`);
-  console.log(`    before: ${row(control.before)}`);
-  console.log(`    after:  ${row(control.after)}`);
-  if (!controlVerdict.startsWith("DIRTY")) {
-    console.error("the control re-printed its transcript and the instrument saw no duplicate: the measurement is broken");
+  if (!(await checkControls())) {
     process.exitCode = 1;
     return;
   }
@@ -387,7 +458,7 @@ async function main() {
           fs.writeFileSync(`${base}.before.txt`, r.before.text);
           fs.writeFileSync(`${base}.after.txt`, r.after.text);
           fs.writeFileSync(`${base}.output.json`, JSON.stringify(r.output));
-          console.log(`${label.padEnd(34)} ${verdict(r.before, r.after)}`);
+          console.log(`${label.padEnd(34)} ${verdict(r.before, r.after, FILLS[fill])}`);
           console.log(`    before: ${row(r.before)}`);
           console.log(`    after:  ${row(r.after)}`);
           console.log(`    emitted: ${JSON.stringify(r.emitted)}`);
