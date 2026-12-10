@@ -1725,12 +1725,34 @@ fn span_now(conn: &Connection, span: &SpanItem, design: ItemId) -> Result<SpanVi
 /// read. Only the reviewer the span names approves it: a span naming the operator is the operator's
 /// alone; one naming Claude is a Claude session's, or the operator's, who holds every permission.
 ///
-/// A span whose approval already holds is answered as it is, writing nothing.
+/// A span whose approval already holds is answered as it is, writing nothing to it.
+///
+/// **An operator's approval ends the requests it answers.** Once the span holds an approval —
+/// signed here, or already — an operator's approval declines every pending run request that is
+/// exactly `jkb design approve <span> --base …` ([`crate::exec::decline_approved`]), in this
+/// transaction at `now`: running one could only fail on a stale base or approve nothing. A Claude
+/// approver ends none, since declining is the operator's alone.
 ///
 /// # Errors
 /// An unknown span, an approver it does not name, a malformed or foreign token, a span unanchored
 /// or covering no words (now or in `base`), one changed since `base`, or a database error.
 pub fn approve(
+    conn: &Connection,
+    meta: &WriteMeta,
+    span_uid: &str,
+    base: &str,
+    approver: &Approver,
+    now: i64,
+) -> Result<SpanView> {
+    let signed = sign(conn, meta, span_uid, base, approver)?;
+    if *approver == Approver::Operator {
+        crate::exec::decline_approved(conn, meta, span_uid, now)?;
+    }
+    Ok(signed)
+}
+
+/// [`approve`]'s approval of the span itself.
+fn sign(
     conn: &Connection,
     meta: &WriteMeta,
     span_uid: &str,
@@ -1804,7 +1826,8 @@ pub fn approve(
 /// Approve exactly the words `words` names in design `uid` as read at `base` — the operator's
 /// alone. A selection that is exactly one span's text in `base` approves that span; any other makes
 /// a span over it (naming the operator) and approves it in the same write. A selection crossing an
-/// existing span's edge is refused rather than split: spans do not overlap.
+/// existing span's edge is refused rather than split: spans do not overlap. The approval ends the requests
+/// it answers at `now_ms`, as [`approve`] does.
 ///
 /// # Errors
 /// A non-operator approver, an unknown design, a token that is not one of its versions, words not in
@@ -1816,6 +1839,7 @@ pub fn approve_selection(
     base: &str,
     words: &threads::Words,
     approver: &Approver,
+    now_ms: i64,
 ) -> Result<SpanView> {
     if *approver != Approver::Operator {
         return Err(invalid(
@@ -1832,7 +1856,7 @@ pub fn approve_selection(
             continue;
         };
         if (a, b) == (s, e) {
-            return approve(conn, meta, &span.uid, base, approver);
+            return approve(conn, meta, &span.uid, base, approver, now_ms);
         }
         if a < e && s < b {
             return Err(invalid(format!(
@@ -1861,7 +1885,14 @@ pub fn approve_selection(
             "the selected words changed after the version you read — re-read and select them again",
         ));
     }
-    approve(conn, meta, &span, &written.version.token(), approver)
+    approve(
+        conn,
+        meta,
+        &span,
+        &written.version.token(),
+        approver,
+        now_ms,
+    )
 }
 
 /// Stage an approved span into a plan step: a `stages` edge (D53.6). STAGED is derived from it.
@@ -2209,3 +2240,6 @@ mod finding_tests;
 
 #[cfg(test)]
 mod found_in_tests;
+
+#[cfg(test)]
+mod approve_requests_tests;

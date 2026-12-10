@@ -510,10 +510,12 @@ pub struct TaskRef {
 
 /// `exec.describe`'s answer: what the references in a request's argv name now.
 ///
-/// **Lookups, not a parse.** Every argument (and the value of every `--flag=value`) that is a span,
-/// design or task uid is resolved exactly as written; nothing here decides what the command does with
-/// it. The grammar that turns an argv into a summary is the client's (`describeArgv`), which shows the
-/// raw argv for anything it does not know; a token this does not resolve is simply absent.
+/// **Lookups, and one parse.** Every argument (and the value of every `--flag=value`) that is a span,
+/// design or task uid is resolved exactly as written; a token this does not resolve is simply absent.
+/// The one parse is [`Self::approve`]: the server's strict `jkb design approve` grammar, because a
+/// pending request of that shape is ended by the server when the operator approves its span in
+/// Design. Otherwise the grammar that turns an argv into a summary is the client's
+/// (`describeArgv`), which shows the raw argv for anything it does not know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecDescription {
     /// `exec-<n>`.
@@ -526,6 +528,20 @@ pub struct ExecDescription {
     pub designs: Vec<DesignRef>,
     /// The tasks it names.
     pub tasks: Vec<TaskRef>,
+    /// The argv as `jkb design approve <span> --base <version>`, when it is exactly that command —
+    /// the one grammar that also ends the request when the operator approves the span in Design
+    /// ([`jkb_core::design::lookup::approve_command`]); absent for any other argv.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approve: Option<ApproveRef>,
+}
+
+/// A request's argv understood as `jkb design approve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApproveRef {
+    /// The span it approves.
+    pub span: String,
+    /// The version it read the span in.
+    pub base: String,
 }
 
 /// The tokens of `argv` a reference may be: each argument, and the value of each `--flag=value`,
@@ -597,12 +613,17 @@ pub fn describe_argv(
             }
         }
     }
+    let approve = lookup::approve_command(&argv).map(|c| ApproveRef {
+        span: c.span,
+        base: c.base,
+    });
     Ok(ExecDescription {
         id,
         argv,
         spans,
         designs,
         tasks,
+        approve,
     })
 }
 

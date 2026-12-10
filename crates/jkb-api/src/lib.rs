@@ -5106,7 +5106,7 @@ impl LocalBackend {
                 let who = principal.clone();
                 Response::DesignSpan {
                     span: Box::new(db.write_txn_with(actor, move |c, m| {
-                        designs::approve_selection(c, m, &uid, &base, &words, &who)
+                        designs::approve_selection(c, m, &uid, &base, &words, &who, now)
                     })?),
                 }
             }
@@ -5143,7 +5143,7 @@ impl LocalBackend {
                 let who = principal.clone();
                 Response::DesignSpan {
                     span: Box::new(db.write_txn_with(actor, move |c, m| {
-                        designs::approve(c, m, &span, &base, &who)
+                        designs::approve(c, m, &span, &base, &who, now)
                     })?),
                 }
             }

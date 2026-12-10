@@ -15,7 +15,7 @@
 //! |---|---|
 //! | (new) → `pending` | [`request`]; an identical pending request from the same session folds into the existing one |
 //! | `pending` → `running` | [`begin`], which refuses the row (`tree_changed`) instead when the pin differs |
-//! | `pending` → `declined` | [`decline`] |
+//! | `pending` → `declined` | [`decline`]; [`decline_approved`] when the operator approves the span a `jkb design approve` request names |
 //! | `pending` → `refused` | [`refuse`] |
 //! | `pending` → `expired` | every function here, lazily, once `expires_at` has passed; [`expire_session`] when the requester's session ended |
 //! | `running` → `finished` | [`finish`], idempotent for identical values, refused to another runner |
@@ -1135,6 +1135,46 @@ pub fn decline(
         now,
     )?
     .ok_or_else(|| not_pending(&row, "decline"))
+}
+
+/// The note on a request [`decline_approved`] ends.
+pub const APPROVED_IN_DESIGN: &str = "already approved in Design";
+
+/// Decline every pending request that is exactly `jkb design approve <span_uid> --base …`
+/// ([`crate::design::lookup::approve_command`]) with [`APPROVED_IN_DESIGN`], returning their ids:
+/// the operator has approved the passage in Design, so running the request could only fail on a
+/// stale base or approve nothing. Called by [`crate::design::approve`], as the operator, once
+/// `span_uid` holds an approval, in the same transaction — and only for the operator, since
+/// declining is the operator's alone. Each is an ordinary [`decline`]: its notification is withdrawn
+/// and its requester told through its result. A `running` request is left to finish; an argv the
+/// grammar does not fully understand is never matched.
+///
+/// # Errors
+/// A database error.
+pub fn decline_approved(
+    conn: &Connection,
+    meta: &WriteMeta,
+    span_uid: &str,
+    now: i64,
+) -> Result<Vec<i64>> {
+    settle(conn, meta, now)?;
+    let pending: Vec<(i64, String)> = conn
+        .prepare_cached("SELECT id, argv FROM exec_requests WHERE state = 'pending' ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut declined = Vec::new();
+    for (id, argv) in pending {
+        // An argv this jkb cannot read is not one it understands: left alone, never matched, and
+        // never a reason to refuse the operator's approval.
+        let names = serde_json::from_str::<Vec<String>>(&argv).is_ok_and(|argv| {
+            crate::design::lookup::approve_command(&argv).is_some_and(|c| c.span == span_uid)
+        });
+        if names {
+            decline(conn, meta, id, APPROVED_IN_DESIGN, now)?;
+            declined.push(id);
+        }
+    }
+    Ok(declined)
 }
 
 /// Refuse `id`: it cannot run as approved.

@@ -616,7 +616,8 @@ pub struct SpanAsk {
 
 /// `design.approve`, as `principal`: the operator, or a Claude session recorded by its label, at the
 /// version `base` the reviewer read. The engine refuses an approver the span does not name, and a
-/// span whose words changed since `base` (D53.4–5).
+/// span whose words changed since `base` (D53.4–5). An operator's approval declines, at `now`, the
+/// pending `jkb design approve` requests for the span ([`jkb_core::exec::decline_approved`]).
 ///
 /// # Errors
 /// The engine's refusal.
@@ -626,13 +627,14 @@ pub fn approve(
     span: &str,
     base: &str,
     principal: &Principal,
+    now: i64,
 ) -> Result<Span, ApiError> {
     let approver = if principal.is_operator() {
         Approver::Operator
     } else {
         Approver::Claude(principal.label.clone())
     };
-    Ok(design::approve(conn, meta, span, base, &approver)?.into())
+    Ok(design::approve(conn, meta, span, base, &approver, now)?.into())
 }
 
 /// One comment in a thread.
@@ -793,13 +795,14 @@ pub fn approve_selection(
     base: &str,
     words: &design::threads::Words,
     principal: &Principal,
+    now: i64,
 ) -> Result<Span, ApiError> {
     let approver = if principal.is_operator() {
         Approver::Operator
     } else {
         Approver::Claude(principal.label.clone())
     };
-    Ok(design::approve_selection(conn, meta, uid, base, words, &approver)?.into())
+    Ok(design::approve_selection(conn, meta, uid, base, words, &approver, now)?.into())
 }
 
 /// `design.stage`.

@@ -289,8 +289,10 @@ export interface ExecTaskRef {
 
 /**
  * `jkb_api::exec::ExecDescription`: what the references in a request's argv name now — lookups of
- * each argument (and each `--flag=value`'s value) exactly as written, never a parse of the command.
- * The grammar that turns an argv into a summary is `describeArgv`'s; a token naming nothing is absent.
+ * each argument (and each `--flag=value`'s value) exactly as written. The grammar that turns an argv
+ * into a summary is `describeArgv`'s; a token naming nothing is absent. (The server also reports, as
+ * `approve`, what its own strict `jkb design approve` grammar reads — the one that ends a pending
+ * request when the operator approves its span in Design. Not decoded here yet.)
  */
 export interface ExecDescription {
   readonly id: string;

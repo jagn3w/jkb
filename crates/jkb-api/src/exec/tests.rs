@@ -1157,6 +1157,14 @@ fn a_description_resolves_the_references_an_argv_names() {
         "the words at the request's version, which changed since"
     );
     assert!(d.tasks.is_empty() && d.designs.is_empty());
+    assert_eq!(
+        d.approve,
+        Some(crate::exec::ApproveRef {
+            span: span.clone(),
+            base: read_at.clone(),
+        }),
+        "the server's strict `jkb design approve` grammar"
+    );
 
     let wire = serde_json::to_value(ok(
         &kb.op,
@@ -1165,9 +1173,11 @@ fn a_description_resolves_the_references_an_argv_names() {
     .unwrap();
     assert_eq!(wire["result"], "exec_described", "what @jkb/core decodes");
     assert_eq!(wire["description"]["spans"][0]["at"][0]["version"], read_at);
+    assert_eq!(wire["description"]["approve"]["span"], span);
 
     let d = describe(&s1, &land.id);
     assert!(d.spans.is_empty());
+    assert_eq!(d.approve, None);
     assert_eq!(d.tasks.len(), 1, "task:nope names nothing: {:?}", d.tasks);
     assert_eq!(d.tasks[0].uid, task);
     assert_eq!(d.tasks[0].title, "Land the parser");
@@ -1192,4 +1202,40 @@ fn a_description_resolves_the_references_an_argv_names() {
         code(&kb.op, &json!({ "op": "exec.describe", "id": "exec-999" })),
         ErrorCode::NotFound
     );
+}
+
+/// `design.approve` by the operator ends the pending `jkb design approve` request for the span, in
+/// its own transaction: the requester reads it declined with the note. A request still pending for
+/// another span is not touched.
+#[test]
+fn approving_in_design_declines_the_pending_request_for_the_span() {
+    let kb = Kb::new();
+    let (design, span, read_at) = design_with_an_edited_span(&kb.db);
+    let s1 = kb.ticket("s1", None, "t1");
+    let (approve, _) = requested(ok(
+        &s1,
+        &ask(&["jkb", "design", "approve", &span, "--base", &read_at]),
+    ));
+    let (other, _) = requested(ok(
+        &s1,
+        &ask(&["jkb", "design", "approve", "span:0", "--base", &read_at]),
+    ));
+    let now = kb
+        .db
+        .read(move |c| jkb_core::design::read(c, &design))
+        .unwrap()
+        .version
+        .token();
+    ok(
+        &kb.op,
+        &json!({ "op": "design.approve", "span": span, "base": now }),
+    );
+    let ended = view(ok(&s1, &json!({ "op": "exec.status", "id": approve.id })));
+    assert_eq!(ended.state, "declined");
+    assert_eq!(
+        ended.note.as_deref(),
+        Some(jkb_core::exec::APPROVED_IN_DESIGN)
+    );
+    let left = view(ok(&s1, &json!({ "op": "exec.status", "id": other.id })));
+    assert_eq!(left.state, "pending");
 }
