@@ -22,7 +22,7 @@ import { Explained } from "../executions/historyExplain";
 import { useNavigation } from "../navigation";
 import { ConfirmEnd } from "../ConfirmEnd";
 import { AgentsRules } from "../sessions/AgentsRules";
-import { activityWords, appHolds, endConfirm, recordEnd, withAppEnded, type AppEnded } from "../sessions/end";
+import { activityWords, endConfirm, withAppEnded, type AppEnded } from "../sessions/end";
 import { MAX_PAGES, loadHolders, loadPrompts, promptName, type Holders, type Prompts } from "../sessions/data";
 import { useJump } from "../sessions/jump";
 import { useNeedsInput } from "../sessions/NeedsInputProvider";
@@ -434,23 +434,18 @@ export function SessionsTab(): React.JSX.Element {
     setEnding({ session: r.session, key, ...endConfirm(nameFor(r), activityWords(r, cards.get(r.session), Date.now())) });
   };
   /**
-   * The confirm said end: the app's terminal ends the program, and once that is confirmed the end is
-   * recorded in the registry (`session.gone` for the holds that terminal ran), so the session shows
+   * The confirm said end: the app's terminal ends the program through main's one exit path, which
+   * records the hold that terminal ran as ended here (`main/sessionEnds.ts`), so the session shows
    * *Ended* with *Resume here* at once — before the re-read, too (`withAppEnded`).
    */
   const endSession = async (session: string, key: number): Promise<void> => {
-    const startedAt = terminals.state.entries.find((e) => e.key === key)?.startedAt ?? Date.now();
     if (!(await terminals.close(key))) {
       setEndNotice("The session's end was not confirmed: it may still be running. Its terminal says why.");
       return;
     }
-    // A terminal no registry row names (*Contribute*) has nothing to record.
+    // A terminal no registry row names (*Contribute*) has nothing to show ended.
     if (session === "") return;
     setAppEnded((was) => new Map(was).set(session, Date.now()));
-    // Read now, not from the listing on screen: a process registers when it starts, after any read.
-    const fresh = await loadHolders(op, true, pages);
-    const recorded = fresh.ok ? await recordEnd(op, appHolds(fresh.value.holders, session, startedAt)) : fresh;
-    if (!recorded.ok) setEndNotice(`The session ended, but the registry was not told (${recorded.error.message}); it shows ended here only.`);
     void load();
   };
   const reviewed = overlay?.kind === "review" ? reviewTarget(requests.open, overlay) : undefined;

@@ -1,28 +1,19 @@
 //! Ending a Claude session from the app (the integrated terminal design, "Ending a working session is
-//! never one click"): what the confirm says, and how the end is recorded so the session shows *Ended*
-//! with *Resume here* at once.
+//! never one click"): what the confirm says, and how the session shows *Ended* with *Resume here* at
+//! once.
 //
-// Pure apart from the op call, which is injected, so every rule is tested directly.
+// Pure, so every rule is tested directly.
 //
 // The only way to end one is *End session…* in the session header's `⋯` menu, behind a confirm that
-// names the session and says what it is doing; its default is to keep it running. Once the app's
-// terminal confirms its program ended, the app records the end in the registry itself
-// (`session.gone`, the op a sweep uses for a process it proved gone: the app ended the process, so the
-// end is proved). Without that, a killed `claude` sends no `SessionEnd`, and the registry kept the
-// session live: it showed *Live elsewhere*, with no Resume.
+// names the session and says what it is doing; its default is to keep it running. The end itself goes
+// through main's one exit path (`main/sessionEnds.ts`), which records the registry hold the terminal
+// ran as ended here, matched by the pid the container's end proved. Without that, a killed `claude`
+// sends no `SessionEnd`, and the registry kept the session live: it showed *Live elsewhere*, with no
+// Resume. `withAppEnded` shows the end before the registry is read again.
 
-import { failed, type OpRequest, type OpResponse, type Outcome, type SessionCard, type SessionHolder, type SessionRow } from "@jkb/core";
+import type { SessionCard, SessionRow } from "@jkb/core";
 
 import { shortSpan, WORKING_WITHIN_MS } from "./workspace";
-
-export type Op = (request: OpRequest) => Promise<Outcome<OpResponse>>;
-
-/**
- * How far before its terminal's start a registry hold may say it started and still be the process
- * that terminal ran: the renderer's clock and the daemon's are the same machine's, and this covers
- * the time between the spawn and the renderer's stamp.
- */
-export const START_SLACK_MS = 5_000;
 
 /** A span as the confirm says it: "12s", "4m", "2h". */
 export function agoWords(ms: number): string {
@@ -61,32 +52,6 @@ export function endConfirm(name: string, activity: string): { readonly title: st
     keep: "Keep it running",
     end: "End session",
   };
-}
-
-/**
- * The registry holds the app's terminal ran: the session's live holds that started at or after the
- * terminal's program did (less `START_SLACK_MS`). A hold that started before it is another process's
- * (a VS Code window on the same session), and is never ended here; nor is one with no start recorded.
- */
-export function appHolds(holders: readonly SessionHolder[], session: string, startedAt: number): SessionHolder[] {
-  return holders.filter((h) => h.session === session && h.endedAt === null && h.pid !== "" && h.startedAt !== null && h.startedAt >= startedAt - START_SLACK_MS);
-}
-
-/** `session.gone` for one hold: its process is proved gone. */
-export function goneOp(h: Pick<SessionHolder, "session" | "pid" | "instance">): OpRequest {
-  return { op: "session.gone", session: h.session, pid: h.pid, instance: h.instance };
-}
-
-/** Record the end of every hold in `holds`; answers the first failure, if any. */
-export async function recordEnd(op: Op, holds: readonly SessionHolder[]): Promise<Outcome<number>> {
-  let ended = 0;
-  for (const h of holds) {
-    const answer = await op(goneOp(h));
-    if (!answer.ok) return answer;
-    if (answer.value.result !== "session_gone") return failed("internal", "jkb serve did not answer session.gone with `session_gone`");
-    if (answer.value["ended"] === true) ended++;
-  }
-  return { ok: true, value: ended };
 }
 
 /**

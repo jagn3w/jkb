@@ -360,6 +360,17 @@ function RunRows({ runs, onOutput }: { readonly runs: readonly ContainerRunView[
               {new Date(r.startedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
             </time>
             <span className="spacer" />
+            {r.endedAt === null && (
+              <button
+                type="button"
+                className="bar-button"
+                disabled={r.stopped}
+                title="Stop it: TERM, then KILL after 10 s. The next action can run once it has ended."
+                onClick={() => void window.jkb.container.stop(r.id)}
+              >
+                {r.stopped ? "Stopping…" : "Stop"}
+              </button>
+            )}
             {r.error === null && (
               <button type="button" className="bar-button" onClick={() => onOutput(r.id)}>
                 Output

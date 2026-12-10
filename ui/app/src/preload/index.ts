@@ -46,6 +46,7 @@ const bridge: JkbBridge = {
     status: () => ipcRenderer.invoke(BRIDGE_CHANNELS.containerStatus),
     run: (action) => ipcRenderer.invoke(BRIDGE_CHANNELS.containerRun, action),
     runs: () => ipcRenderer.invoke(BRIDGE_CHANNELS.containerRuns),
+    stop: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.containerStop, id),
     output: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.containerOutput, id),
     onEvent: (listener) => {
       const handler = (_event: IpcRendererEvent, payload: ContainerRunEvent): void => listener(payload);

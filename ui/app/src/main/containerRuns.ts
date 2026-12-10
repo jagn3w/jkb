@@ -14,10 +14,13 @@ import { CONTAINER_ACTIONS, isContainerAction, type ContainerAction, type Contai
 
 import { NO_OUTPUT, appendOutput, type ContainerOutput, type ContainerRunEvent, type ContainerRunView } from "../shared/containerRun";
 import type { TerminalSpec } from "../shared/terminal";
-import type { OnceRun } from "./terminals";
+import type { OnceHandle, OnceRun } from "./terminals";
 
 /** How many runs the tab's rows show: the newest, finished or not. */
 export const KEEP_RUNS = 10;
+
+/** How long a stopped run's process group has after SIGTERM before SIGKILL. */
+export const STOP_GRACE_MS = 10_000;
 
 export interface ContainerRunsDeps {
   /** The kit's spec for `action` (`ContainerKit.spec`), which checks the action. */
@@ -34,6 +37,8 @@ export interface ContainerRunsDeps {
 interface Run {
   view: ContainerRunView;
   output: ContainerOutput;
+  /** The started program, for *Stop*; `undefined` until it opens. */
+  handle?: OnceHandle;
 }
 
 /**
@@ -73,7 +78,7 @@ export class ContainerRuns {
     }
     this.deps.changing();
     const run: Run = {
-      view: { id: this.nextId++, action, label: labelOf(action), startedAt: this.now(), endedAt: null, exitCode: null, signal: null, error: null },
+      view: { id: this.nextId++, action, label: labelOf(action), startedAt: this.now(), endedAt: null, exitCode: null, signal: null, error: null, stopped: false },
       output: NO_OUTPUT,
     };
     this.runs.unshift(run);
@@ -85,7 +90,10 @@ export class ContainerRuns {
     };
     const once: OnceRun = {
       env: {},
-      onOpen: () => this.deps.emit({ kind: "run", run: run.view }),
+      onOpen: (handle) => {
+        run.handle = handle;
+        this.deps.emit({ kind: "run", run: run.view });
+      },
       onData: (data) => {
         const from = run.output.end;
         run.output = appendOutput(run.output, from, data);
@@ -98,6 +106,22 @@ export class ContainerRuns {
       this.deps.runHeadless(spec.value, once);
     } catch (e) {
       once.onFail(e instanceof Error ? e.message : String(e));
+    }
+    return { ok: true, value: run.view };
+  }
+
+  /**
+   * *Stop* on a running row: its process group gets SIGTERM, then SIGKILL after `STOP_GRACE_MS`
+   * (`OnceHandle.stop`). Its row says it was stopped, and its exit ends it as any exit does — which is
+   * what releases the one-at-a-time gate, here and in the tab. An error for a run that is not running.
+   */
+  stop(id: unknown): ContainerResult<ContainerRunView> {
+    const run = this.runs.find((r) => r.view.id === id);
+    if (run === undefined || run.view.endedAt !== null || run.handle === undefined) return { ok: false, error: "that run is not running" };
+    if (!run.view.stopped) {
+      run.view = { ...run.view, stopped: true };
+      this.deps.emit({ kind: "run", run: run.view });
+      void run.handle.stop(STOP_GRACE_MS);
     }
     return { ok: true, value: run.view };
   }

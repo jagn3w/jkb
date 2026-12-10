@@ -200,9 +200,10 @@ export function endedWhy(reason: string | null): string {
       return "was closed";
     case "gone":
       return "its process is gone (a rebuild?)";
-    // The app ended it (*End session…*), shown before the registry is read again (`withAppEnded`).
+    // The app ended it (*End session…*, a window's close, a quit): what main records
+    // (`main/sessionEnds.ts`), and what `withAppEnded` shows before the registry is read again.
     case "ended_here":
-      return "ended here";
+      return "you ended it here";
     default:
       return reason;
   }

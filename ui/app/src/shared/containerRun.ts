@@ -22,6 +22,8 @@ export interface ContainerRunView {
   readonly signal: number | null;
   /** Why it did not start; `null` when it did. */
   readonly error: string | null;
+  /** *Stop* was pressed: it is being, or was, stopped. */
+  readonly stopped: boolean;
 }
 
 /**
@@ -97,8 +99,9 @@ export interface RunRow {
 
 export function runRow(run: ContainerRunView, now: number): RunRow {
   if (run.error !== null) return { state: "failed", text: `did not start: ${run.error}` };
-  if (run.endedAt === null) return { state: "running", text: `running · ${duration(now - run.startedAt)}` };
+  if (run.endedAt === null) return { state: "running", text: `${run.stopped ? "stopping" : "running"} · ${duration(now - run.startedAt)}` };
   const took = duration(run.endedAt - run.startedAt);
+  if (run.stopped) return { state: "failed", text: `stopped · ${took}` };
   if (run.signal !== null) return { state: "failed", text: `ended by signal ${run.signal} · ${took}` };
   return { state: run.exitCode === 0 ? "ok" : "failed", text: `exit ${run.exitCode ?? "?"} · ${took}` };
 }

@@ -172,7 +172,7 @@ const { ActionGate, runAction, withRunEvent, hasEnded } = await load(path.join(s
 const runs = await load(path.join(src, "main", "containerRuns.ts"));
 const shown = await load(path.join(src, "shared", "containerRun.ts"));
 
-const view = (over = {}) => ({ id: 7, action: "build", label: "Build", startedAt: 1000, endedAt: null, exitCode: null, signal: null, error: null, ...over });
+const view = (over = {}) => ({ id: 7, action: "build", label: "Build", startedAt: 1000, endedAt: null, exitCode: null, signal: null, error: null, stopped: false, ...over });
 
 /** Deps whose start answers only when `answer()` is called, so a second click lands mid-run. */
 function deps({ confirm = true, ok = true } = {}) {
@@ -330,6 +330,39 @@ test("a run that cannot start is a row that says why; an unknown action or a mis
   assert.match((await r.start("--rm")).error, /not a container action/);
   assert.equal(asked, 1, "only the action main could build ran");
   assert.deepEqual(r.output(99).ok, false, "a run not kept has no output");
+});
+
+test("Stop ends a running action: TERM then KILL, its row says stopped, and the next action may run once it exits", async () => {
+  const stops = [];
+  const started = [];
+  const events = [];
+  const r = new runs.ContainerRuns({
+    spec: async () => ({ ok: true, value: { target: "host", cwd: "/h", argv: ["/k/run.sh", "--build"], title: "b" } }),
+    runHeadless: (_spec, run) => {
+      started.push(run);
+      run.onOpen({ id: 1, stop: async (grace) => void stops.push(grace) });
+    },
+    emit: (e) => events.push(e),
+    changing: () => undefined,
+    now: () => 5000,
+  });
+  await r.start("build");
+  assert.equal((await r.start("verify")).ok, false, "held while the hung build runs");
+  const stopped = r.stop(1);
+  assert.equal(stopped.ok, true);
+  assert.equal(stopped.value.stopped, true);
+  assert.deepEqual(stops, [runs.STOP_GRACE_MS], "its process group is stopped, with the grace before KILL");
+  r.stop(1);
+  assert.equal(stops.length, 1, "a second Stop sends nothing more");
+  assert.deepEqual(shown.runRow(r.list()[0], 6000).text, "stopping · 1s");
+  started[0].onExit({ exitCode: 143 });
+  assert.equal(shown.runRow(r.list()[0], 0).text, "stopped · 0s");
+  assert.equal(hasEnded(r.list(), 1), true, "the tab's gate is released by the end");
+  assert.equal((await r.start("verify")).ok, true, "and main's");
+  assert.equal(r.stop(1).ok, false, "an ended run cannot be stopped");
+  assert.equal(r.stop(99).ok, false);
+  const tab = fs.readFileSync(path.join(src, "renderer", "src", "tabs", "ContainerTab.tsx"), "utf8");
+  assert.match(tab, /\{r\.endedAt === null && \([\s\S]*?onClick=\{\(\) => void window\.jkb\.container\.stop\(r\.id\)\}/, "a running row offers Stop");
 });
 
 test("main keeps only the newest runs", async () => {

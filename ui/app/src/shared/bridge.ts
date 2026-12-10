@@ -48,6 +48,7 @@ export const BRIDGE_CHANNELS = {
   containerStatus: "jkb:container:status",
   containerRun: "jkb:container:run",
   containerRuns: "jkb:container:runs",
+  containerStop: "jkb:container:stop",
   containerOutput: "jkb:container:output",
   /** main → renderer: a Container action's run started, wrote output, or ended. */
   containerEvent: "jkb:container:event",
@@ -146,6 +147,8 @@ export interface ContainerBridge {
    * started, or why it was not run (no kit, another action running).
    */
   run(action: ContainerAction): Promise<ContainerResult<ContainerRunView>>;
+  /** *Stop* a running action: SIGTERM, then SIGKILL; its exit ends its row and frees the next action. */
+  stop(id: number): Promise<ContainerResult<ContainerRunView>>;
   /** The kept runs' rows, newest first. */
   runs(): Promise<readonly ContainerRunView[]>;
   /** A run's output as main keeps it, for *Output*. */

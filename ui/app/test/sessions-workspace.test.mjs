@@ -269,8 +269,8 @@ test("Here shows the session's own terminal: a re-attach relaunching it with foc
 
   // *End session…* on A, with F beside it in the pane: A's terminal closes and the pane moves to F by
   // itself. The strip stays on A, which now shows Ended with Resume here, instead of jumping to F.
-  let ending = term.reduce(term.INITIAL_STATE, { type: "open", key: 1, spec: claude(F), placement: "pane", at: 0 });
-  ending = term.reduce(ending, { type: "open", key: 2, spec: claude(A), placement: "pane", at: 0 });
+  let ending = term.reduce(term.INITIAL_STATE, { type: "open", key: 1, spec: claude(F), placement: "pane" });
+  ending = term.reduce(ending, { type: "open", key: 2, spec: claude(A), placement: "pane" });
   ending = term.reduce(ending, { type: "status", key: 2, status: { kind: "running" } });
   ending = term.reduce(ending, { type: "close", key: 2 });
   assert.equal(ending.pane, 1, "the pane shows F now");

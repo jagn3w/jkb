@@ -121,6 +121,9 @@ export const WRAPPER_SCRIPT =
 export const END_SCRIPT = [
   'p=$(cat "$1" 2>/dev/null) || { echo "nothing recorded at $1" >&2; exit 3; }',
   'case $p in ""|*[!0-9]*) echo "not a process id in $1" >&2; exit 3;; esac',
+  // Which process this is, for the session registry (`parseEndProof`): its pid and pid namespace,
+  // what a registry hold's pid and instance name. Said before it is ended, while /proc still has it.
+  'printf \'jkb-end %s %s\\n\' "$p" "$(readlink "/proc/$p/ns/pid" 2>/dev/null)"',
   // Gone, or a zombie its parent has not reaped yet (it has ended either way).
   'running() { kill -0 "$p" 2>/dev/null || return 1; s=$(cat "/proc/$p/stat" 2>/dev/null) || return 0; case ${s##*") "} in Z*) return 1;; esac; return 0; }',
   'kill -s HUP -- "-$p" 2>/dev/null',
@@ -137,6 +140,41 @@ export const END_SCRIPT = [
 
 /** How long main waits for the in-container end, and for a host program to exit after its hangup. */
 export const END_TIMEOUT_MS = 10_000;
+
+/**
+ * The process an end ended, as `END_SCRIPT` names it: its pid, and the pid namespace that pid means
+ * something in. A session registry hold names the same two (`pid`, and its instance's `/pidns` part),
+ * so this is what says which hold the app's terminal ran (`sessionEnds.ts`).
+ */
+export interface EndProof {
+  readonly pid: string;
+  readonly pidns: string;
+}
+
+const PROOF_LINE = /^jkb-end ([0-9]+) ?(\S*)\s*$/m;
+
+/** The proof line `END_SCRIPT` printed, if it printed one. */
+export function parseEndProof(output: string): EndProof | undefined {
+  const m = PROOF_LINE.exec(output);
+  return m === null ? undefined : { pid: m[1] as string, pidns: m[2] ?? "" };
+}
+
+/** `output` without the proof line: what is shown when an end fails. */
+function withoutProof(output: string): string {
+  return output
+    .split("\n")
+    .filter((l) => !PROOF_LINE.test(l))
+    .join("\n")
+    .trim();
+}
+
+/** One ended terminal: what it ran, how its end went, and — confirmed in the container — which process it was. */
+export interface Ended {
+  readonly owner: number | undefined;
+  readonly spec: TerminalSpec;
+  readonly end: TerminalEnd;
+  readonly proof?: EndProof;
+}
 
 /**
  * Says what runs in the foreground of a container terminal, from a second `docker exec`: `$1` is the
@@ -772,18 +810,33 @@ export class TerminalHost {
    * success: killing the `docker exec` client is not taken to end what it runs.
    */
   async close(owner: number, id: unknown): Promise<TerminalResult<TerminalEnd>> {
+    const ended = await this.closeOne(owner, id);
+    return ended.ok ? { ok: true, value: ended.value.end } : ended;
+  }
+
+  /** `close`, answering what ended and which process it was (`Ended`): what `sessionEnds.ts` records. */
+  async closeOne(owner: number, id: unknown): Promise<TerminalResult<Ended>> {
     const entry = this.owned(owner, id);
     if (entry === undefined) return { ok: false, error: "no such terminal" };
-    return { ok: true, value: await this.end(entry) };
+    return { ok: true, value: await this.ended(entry) };
+  }
+
+  private async ended(entry: Running): Promise<Ended> {
+    const { end, proof } = await this.endProved(entry);
+    return { owner: entry.owner, spec: entry.info.spec, end, ...(proof === undefined ? {} : { proof }) };
   }
 
   private async end(entry: Running): Promise<TerminalEnd> {
+    return (await this.endProved(entry)).end;
+  }
+
+  private async endProved(entry: Running): Promise<{ end: TerminalEnd; proof?: EndProof }> {
     // Read through from now on: a program that writes as it handles its hangup (`make`'s
     // "*** Hangup", a cleanup message) would otherwise block on a full buffer nobody will
     // acknowledge — the renderer stopped listening when it asked for the end — and never exit.
     entry.draining = true;
     this.unpause(entry);
-    if (entry.end === undefined) return this.endHost(entry);
+    if (entry.end === undefined) return { end: await this.endHost(entry) };
     try {
       entry.pty.kill();
     } catch {
@@ -795,13 +848,19 @@ export class TerminalHost {
     } catch (e) {
       result = { code: null, output: e instanceof Error ? e.message : String(e) };
     }
-    return result.code === 0
-      ? { target: "container", confirmed: true, detail: "the program in the container ended" }
-      : {
-          target: "container",
-          confirmed: false,
-          detail: `could not confirm the program in the container ended (${result.code === null ? "the end command did not finish" : `exit ${result.code}`}${result.output ? `: ${result.output}` : ""}); it may still be running`,
-        };
+    if (result.code === 0) {
+      // Only a confirmed end proves its process gone; an unconfirmed one proves nothing.
+      const proof = parseEndProof(result.output);
+      return { end: { target: "container", confirmed: true, detail: "the program in the container ended" }, ...(proof === undefined ? {} : { proof }) };
+    }
+    const said = withoutProof(result.output);
+    return {
+      end: {
+        target: "container",
+        confirmed: false,
+        detail: `could not confirm the program in the container ended (${result.code === null ? "the end command did not finish" : `exit ${result.code}`}${said ? `: ${said}` : ""}); it may still be running`,
+      },
+    };
   }
 
   /** A host program: hangup, then TERM, then KILL (`HOST_END_MS`), confirmed by its exit. */
@@ -831,19 +890,23 @@ export class TerminalHost {
 
   /**
    * End every terminal `owner` runs (its window closed or reloaded), or every terminal, headless runs
-   * included (the app quits). The ends are sent, not awaited: there is no screen left to report them
-   * on. A headless run belongs to no window, so no window's close ends it.
+   * included (the app quits). Each is disowned at once — nothing more is sent to a window that is
+   * going — and the answer resolves once every end has answered, with what each ended
+   * (`sessionEnds.ts` records the sessions among them). Its one caller is `TerminalExits.exit`. A
+   * headless run belongs to no window, so no window's close ends it.
    */
-  closeAll(owner?: number): void {
+  closeAll(owner?: number): Promise<Ended[]> {
+    const ends: Promise<Ended>[] = [];
     for (const entry of [...this.running.values()]) {
       if (owner !== undefined && entry.owner !== owner) continue;
       if (entry.timer !== undefined) clearTimeout(entry.timer);
       entry.disowned = true;
       this.running.delete(entry.info.id);
-      void this.end(entry);
+      ends.push(this.ended(entry));
     }
     if (owner === undefined) this.issued.clear();
     else this.issued.delete(owner);
+    return Promise.all(ends);
   }
 
   /** The terminals `owner` runs (never a headless run). */

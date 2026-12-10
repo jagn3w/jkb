@@ -170,7 +170,7 @@ export function TerminalProvider({
    */
   const rerun = useCallback((key: number, spec: TerminalSpec, override = false): boolean => {
     const session = sessions.current.get(key);
-    const action = { type: "restart", key, spec, at: Date.now() } as const;
+    const action = { type: "restart", key, spec } as const;
     if (session === undefined || reduce(stateRef.current, action) === stateRef.current) return false;
     dispatch(action);
     void session.start(spec, override ? { override: true } : undefined);
@@ -207,7 +207,7 @@ export function TerminalProvider({
     if (bay.current !== undefined) session.resize(bay.current);
     sessions.current.set(key, session);
     placements.current.set(key, placement);
-    dispatch({ type: "open", key, spec, placement, at: Date.now(), focus: asked });
+    dispatch({ type: "open", key, spec, placement, focus: asked });
     if (asked) show.current?.(placement);
     void session.start(spec);
     return key;

@@ -497,12 +497,27 @@ test("closing a window sends every container program its end", { skip: !hasSetsi
   const { docker, log } = fakeDocker("docker-closeall");
   const runDir = path.join(work, "run-closeall");
   const { h, events, until } = host({ docker: () => docker, roots: { ...ROOTS, hostHome: work }, containerRunDir: runDir });
-  const id = h.open(6, spec({ argv: ["/bin/sh", "-c", "echo UP; exec sleep 300"] }), 80, 24).value.id;
+  const uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  const id = h.open(6, spec({ argv: ["/bin/sh", "-c", "echo UP; exec sleep 300"], sessionUuid: uuid }), 80, 24).value.id;
   await until((ev) => output(ev, id).includes("UP"), "the program");
   const leader = Number(fs.readFileSync(path.join(runDir, fs.readdirSync(runDir)[0]), "utf8"));
-  h.closeAll(6);
+  const pidns = fs.readlinkSync(`/proc/${leader}/ns/pid`);
+  const ended = await h.closeAll(6);
   await poll(() => !alive(leader), "the program to end");
   assert.match(log(), /<jkb-terminal-end>/);
+  // What the end proved: the process it ended, by the pid the wrapper recorded and its pid namespace —
+  // what the session registry's hold names, so the exit path records exactly that hold.
+  assert.equal(ended.length, 1);
+  assert.equal(ended[0].spec.sessionUuid, uuid);
+  assert.equal(ended[0].end.confirmed, true);
+  assert.deepEqual(ended[0].proof, { pid: String(leader), pidns });
+});
+
+test("an end proves its process only by END_SCRIPT's line, and an unconfirmed end proves nothing", () => {
+  assert.deepEqual(main.parseEndProof("jkb-end 4242 pid:[4026531836]\n"), { pid: "4242", pidns: "pid:[4026531836]" });
+  assert.deepEqual(main.parseEndProof("noise\njkb-end 7 pid:[1]\n"), { pid: "7", pidns: "pid:[1]" });
+  assert.equal(main.parseEndProof("process 7 is still running"), undefined);
+  assert.equal(main.parseEndProof("jkb-end x y"), undefined, "a pid is digits");
 });
 
 // ---- what runs in a shell (a shell's × asks only when a program runs) -------------------------
@@ -737,24 +752,22 @@ test("a container terminal enters the container run.sh names: its own ${JKB_CONT
 
 const S = state;
 
-test("opening a terminal puts it in front of its placement, with when its program started", () => {
-  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec(), placement: "shells", at: 10 });
-  s = S.reduce(s, { type: "open", key: 2, spec: spec({ title: "two" }), placement: "shells", at: 20 });
+test("opening a terminal puts it in front of its placement", () => {
+  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec(), placement: "shells" });
+  s = S.reduce(s, { type: "open", key: 2, spec: spec({ title: "two" }), placement: "shells" });
   assert.equal(s.shell, 2);
   assert.deepEqual(s.entries.map((e) => e.status.kind), ["starting", "starting"]);
-  assert.deepEqual(s.entries.map((e) => e.startedAt), [10, 20]);
   s = S.reduce(s, { type: "status", key: 1, status: { kind: "exited", exitCode: 1 } });
   assert.equal(S.statusLabel(s.entries[0].status), "exit 1");
   assert.equal(S.statusLabel({ kind: "running" }), "");
-  s = S.reduce(s, { type: "restart", key: 1, spec: spec(), at: 30 });
-  assert.equal(s.entries[0].startedAt, 30, "a restart is a new program, started now");
+  s = S.reduce(s, { type: "restart", key: 1, spec: spec() });
   const before = s;
-  assert.equal(S.reduce(s, { type: "restart", key: 99, spec: spec(), at: 40 }), before, "a restart of a terminal that is gone changes nothing");
+  assert.equal(S.reduce(s, { type: "restart", key: 99, spec: spec() }), before, "a restart of a terminal that is gone changes nothing");
 });
 
 test("closing the front shell brings its neighbour forward", () => {
   let s = S.INITIAL_STATE;
-  for (const key of [1, 2, 3]) s = S.reduce(s, { type: "open", key, spec: spec(), placement: "shells", at: 0 });
+  for (const key of [1, 2, 3]) s = S.reduce(s, { type: "open", key, spec: spec(), placement: "shells" });
   s = S.reduce(s, { type: "select", key: 2 });
   s = S.reduce(s, { type: "close", key: 2 });
   assert.equal(s.shell, 3, "the one after");
@@ -765,20 +778,20 @@ test("closing the front shell brings its neighbour forward", () => {
 });
 
 test("a session opens in the pane and a shell in the Shells tab, each selected in its own, and neither moves", () => {
-  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec(), placement: "pane", at: 0 });
+  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec(), placement: "pane" });
   assert.equal(s.pane, 1, "selected in the pane");
   assert.deepEqual(S.shellEntries(s), []);
   assert.deepEqual(S.paneEntries(s).map((e) => e.key), [1]);
   assert.equal(S.visibleIn(s, "pane"), 1);
   assert.equal(S.visibleIn(s, "shells"), undefined);
-  s = S.reduce(s, { type: "open", key: 2, spec: spec(), placement: "pane", at: 0 });
+  s = S.reduce(s, { type: "open", key: 2, spec: spec(), placement: "pane" });
   assert.equal(s.pane, 2, "the newest is selected");
   assert.deepEqual(S.paneEntries(s).map((e) => e.key), [1, 2], "the first is kept, hidden");
   s = S.reduce(s, { type: "select", key: 1 });
   assert.equal(s.pane, 1);
   assert.equal(s.shell, undefined, "a pane terminal is not a shell tab");
   // A shell beside them: the pane keeps its selection.
-  s = S.reduce(s, { type: "open", key: 3, spec: spec(), placement: "shells", at: 0 });
+  s = S.reduce(s, { type: "open", key: 3, spec: spec(), placement: "shells" });
   assert.equal(s.pane, 1);
   assert.equal(s.shell, 3);
   assert.equal(S.visibleIn(s, "shells"), 3);
@@ -841,14 +854,14 @@ test("opening a terminal the person asked for brings its tab forward, and that i
 });
 
 test("focus moves only when the person selects a terminal, and again on each selection", () => {
-  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec(), placement: "pane", at: 0 });
+  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec(), placement: "pane" });
   assert.equal(s.focus.key, 1, "Play (an open the person asked for) selects and focuses");
   const first = s.focus;
-  s = S.reduce(s, { type: "open", key: 2, spec: spec(), placement: "pane", at: 0, focus: false });
+  s = S.reduce(s, { type: "open", key: 2, spec: spec(), placement: "pane", focus: false });
   assert.equal(s.pane, 2, "a re-attach is selected in the pane");
   assert.equal(s.focus, first, "but takes no focus");
   s = S.reduce(s, { type: "status", key: 1, status: { kind: "running" } });
-  s = S.reduce(s, { type: "restart", key: 1, spec: spec(), at: 0 });
+  s = S.reduce(s, { type: "restart", key: 1, spec: spec() });
   assert.equal(s.focus, first, "a status change or a relaunch never moves it");
   s = S.reduce(s, { type: "select", key: 1 });
   assert.equal(s.focus.key, 1);
@@ -885,7 +898,7 @@ test("opening a session that is still running shows it; one whose program ended 
   const uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
   const launch = spec({ argv: ["claude", "--session-id", uuid], title: "Play", sessionUuid: uuid });
   const resume = spec({ argv: ["/bin/bash", "-lc", "resume", "claude", uuid], title: "Resume", sessionUuid: uuid });
-  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: launch, placement: "shells", at: 0 });
+  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: launch, placement: "shells" });
   assert.equal(S.planOpen(s, resume).kind, "show", "starting");
   s = S.reduce(s, { type: "status", key: 1, status: { kind: "running" } });
   assert.equal(S.planOpen(s, resume).kind, "show", "running");
@@ -894,7 +907,7 @@ test("opening a session that is still running shows it; one whose program ended 
   assert.equal(plan.kind, "relaunch", "an exited launch does not swallow the resume");
   assert.equal(plan.entry.key, 1);
   // What the provider does with a relaunch: the tab takes the resume spec, and that is what restarts.
-  s = S.reduce(s, { type: "restart", key: plan.entry.key, spec: resume, at: 0 });
+  s = S.reduce(s, { type: "restart", key: plan.entry.key, spec: resume });
   assert.deepEqual(s.entries[0].spec.argv, resume.argv, "the resume argv runs");
   assert.equal(s.entries.length, 1);
   s = S.reduce(s, { type: "status", key: 1, status: { kind: "failed", error: "x" } });
@@ -904,9 +917,9 @@ test("opening a session that is still running shows it; one whose program ended 
 
 test("a restart keeps the tab and takes the new spec; a session uuid finds its terminal", () => {
   const uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
-  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec({ sessionUuid: uuid }), placement: "shells", at: 0 });
+  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec({ sessionUuid: uuid }), placement: "shells" });
   s = S.reduce(s, { type: "status", key: 1, status: { kind: "running" } });
-  s = S.reduce(s, { type: "restart", key: 1, spec: spec({ target: "host", cwd: "/Users/me", sessionUuid: uuid }), at: 0 });
+  s = S.reduce(s, { type: "restart", key: 1, spec: spec({ target: "host", cwd: "/Users/me", sessionUuid: uuid }) });
   assert.equal(s.entries[0].spec.target, "host");
   assert.equal(s.entries[0].status.kind, "starting");
   assert.equal(S.findSession(s, uuid)?.key, 1);
@@ -1221,7 +1234,7 @@ test("a size main would refuse is never given to a terminal", () => {
 test("a tab being closed, or whose end was unconfirmed, is shown rather than started beside", () => {
   const uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
   const resume = spec({ argv: ["claude", "--resume", uuid], title: "Resume", sessionUuid: uuid });
-  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: resume, placement: "shells", at: 0 });
+  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: resume, placement: "shells" });
   s = S.reduce(s, { type: "status", key: 1, status: { kind: "closing" } });
   assert.equal(S.planOpen(s, resume).kind, "show", "its end is on its way");
   assert.equal(S.statusLabel(s.entries[0].status), "ending");

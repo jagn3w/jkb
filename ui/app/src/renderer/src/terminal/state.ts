@@ -36,12 +36,6 @@ export interface TerminalEntry {
   readonly spec: TerminalSpec;
   readonly placement: Placement;
   readonly status: TerminalStatus;
-  /**
-   * When its current program was started (Unix ms, the renderer's clock): the open, or the last
-   * restart. Ending a session from the app records the end of the registry holds that started since
-   * (`sessions/end.ts`), and no other process's.
-   */
-  readonly startedAt: number;
 }
 
 export interface TerminalsState {
@@ -64,19 +58,18 @@ export type TerminalAction =
   /**
    * `focus` (default true): the person asked for it, so it is selected and takes the focus. `false`
    * (a re-attach after a rebuild, which nobody clicked) selects it in its placement and leaves the
-   * focus where it is. `at`: when its program starts.
+   * focus where it is.
    */
   | {
       readonly type: "open";
       readonly key: number;
       readonly spec: TerminalSpec;
       readonly placement: Placement;
-      readonly at: number;
       readonly focus?: boolean;
     }
   | { readonly type: "status"; readonly key: number; readonly status: TerminalStatus }
-  /** The terminal starts again from `spec` (a Restart, a relaunch, a re-attach), at `at`. */
-  | { readonly type: "restart"; readonly key: number; readonly spec: TerminalSpec; readonly at: number }
+  /** The terminal starts again from `spec` (a Restart, a relaunch, a re-attach). */
+  | { readonly type: "restart"; readonly key: number; readonly spec: TerminalSpec }
   | { readonly type: "close"; readonly key: number }
   /**
    * A terminal comes to the front of its placement. `focus` (default true): the person selected it,
@@ -111,7 +104,6 @@ export function reduce(state: TerminalsState, action: TerminalAction): Terminals
         spec: action.spec,
         placement: action.placement,
         status: { kind: "starting" },
-        startedAt: action.at,
       };
       const focus = action.focus === false ? state.focus : focusOn(state, action.key);
       return { ...state, entries: [...state.entries, entry], [FRONT[action.placement]]: action.key, focus };
@@ -125,7 +117,7 @@ export function reduce(state: TerminalsState, action: TerminalAction): Terminals
       return {
         ...state,
         entries: state.entries.map((e) =>
-          e.key === action.key ? { ...e, spec: action.spec, status: { kind: "starting" }, startedAt: action.at } : e,
+          e.key === action.key ? { ...e, spec: action.spec, status: { kind: "starting" } } : e,
         ),
       };
     }
