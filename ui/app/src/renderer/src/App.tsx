@@ -1,8 +1,19 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { DaemonStatus } from "./DaemonStatus";
 import { RequestsProvider, useRequests } from "./executions/RequestsProvider";
-import { NavigationContext, type DesignRequest, type Navigation, type SessionRequest, type TimelineRequest } from "./navigation";
+import {
+  BackHistory,
+  NavigationContext,
+  backTitle,
+  isBackKey,
+  type DesignAt,
+  type DesignRequest,
+  type Navigation,
+  type SessionRequest,
+  type TimelineRequest,
+  type TimelineScope,
+} from "./navigation";
 import { NeedsInputProvider, useNeedsInput } from "./sessions/NeedsInputProvider";
 import { dottedSessions } from "./sessions/workspace";
 import { DEFAULT_TAB, TABS, isTabId, tabForKey, type TabId } from "./tabs";
@@ -45,19 +56,51 @@ export function App(): React.JSX.Element {
   // the Sessions pane brings that tab forward from wherever it was asked for (*Play* in the Design
   // tab, *Contribute* in Workflows), with no caller having to remember it.
   const [active, setActive] = useState<TabId>(loadLastTab);
+  // Read by the jumps, which may run before a render has passed the new tab down.
+  const activeNow = useRef(active);
   const show = useCallback((tab: TabId) => {
+    activeNow.current = tab;
     setActive(tab);
     saveLastTab(tab);
   }, []);
-  const showPane = useCallback(() => show("sessions"), [show]);
+  // *Back*'s history, the window's only: every jump below goes through `jump`, which records where
+  // the operator was when it leaves their tab (navigation.ts).
+  const [history] = useState(() => new BackHistory());
+  const jump = useCallback(
+    (tab: TabId) => {
+      history.jump(activeNow.current, tab);
+      show(tab);
+    },
+    [history, show],
+  );
+  // A launch or resume that brings the Sessions tab forward is a jump like any other.
+  const showPane = useCallback(() => jump("sessions"), [jump]);
   return (
     <TerminalProvider onShowPane={showPane}>
       <NeedsInputProvider>
         <RequestsProvider>
-          <Shell active={active} show={show} />
+          <Shell active={active} show={show} jump={jump} history={history} />
         </RequestsProvider>
       </NeedsInputProvider>
     </TerminalProvider>
+  );
+}
+
+/** *Back*, in the top bar beside the daemon's status: disabled with nothing to go back to. */
+function BackButton({ history, onBack }: { readonly history: BackHistory; readonly onBack: () => void }): React.JSX.Element {
+  // The tooltip, or "" with nothing to go back to: a string, so it re-renders only when it changes.
+  const title = useSyncExternalStore(history.subscribe, history.snapshot, history.snapshot);
+  return (
+    <button
+      type="button"
+      className="back-button"
+      onClick={onBack}
+      disabled={title === ""}
+      title={title === "" ? backTitle(undefined) : title}
+      aria-label={title === "" ? "Back" : title}
+    >
+      ← Back
+    </button>
   );
 }
 
@@ -75,7 +118,19 @@ function TabDot({ tab, dotted }: { readonly tab: TabId; readonly dotted: Readonl
   return <span id={dotId(tab)} className="needs-dot" aria-hidden="true" aria-label={said} title={said} />;
 }
 
-function Shell({ active, show }: { readonly active: TabId; readonly show: (tab: TabId) => void }): React.JSX.Element {
+function Shell({
+  active,
+  show,
+  jump,
+  history,
+}: {
+  readonly active: TabId;
+  /** Show a tab, recording nothing: a tab click, ⌘1…4, and *Back* itself. */
+  readonly show: (tab: TabId) => void;
+  /** Show a tab as a jump: recorded for *Back* when it leaves the tab on screen. */
+  readonly jump: (tab: TabId) => void;
+  readonly history: BackHistory;
+}): React.JSX.Element {
   const [designRequest, setDesignRequest] = useState<DesignRequest | undefined>(undefined);
   const [timelineRequest, setTimelineRequest] = useState<TimelineRequest | undefined>(undefined);
   const [sessionRequest, setSessionRequest] = useState<SessionRequest | undefined>(undefined);
@@ -95,28 +150,64 @@ function Shell({ active, show }: { readonly active: TabId; readonly show: (tab: 
     [show],
   );
 
+  // The three requests a jump (or *Back*) makes of a tab; showing the tab is the caller's.
+  const askDesign = useCallback((uid: string, at: DesignAt | undefined) => {
+    const where = { ...(at?.span === undefined ? {} : { span: at.span }), ...(at?.task === undefined ? {} : { task: at.task }) };
+    setDesignRequest((r) => ({ uid, seq: (r?.seq ?? 0) + 1, ...where }));
+  }, []);
+  const askTimeline = useCallback((scope: TimelineScope, id: string) => {
+    setTimelineRequest((r) => ({ scope, id, seq: (r?.seq ?? 0) + 1 }));
+  }, []);
+  const askSession = useCallback((session: string) => {
+    setSessionRequest((r) => ({ session, seq: (r?.seq ?? 0) + 1 }));
+  }, []);
+
+  /** *Back*: the place the last jump left, restored as it was, recording nothing. */
+  const back = useCallback(() => {
+    const place = history.back();
+    if (place === undefined) return;
+    if (place.tab === "design" && place.design !== undefined) askDesign(place.design, place);
+    if (place.tab === "sessions" && place.session !== undefined) askSession(place.session);
+    if (place.tab === "sessions" && place.timeline !== undefined) askTimeline(place.timeline.scope, place.timeline.id);
+    show(place.tab);
+  }, [history, askDesign, askSession, askTimeline, show]);
+
   const navigation = useMemo<Navigation>(
     () => ({
       active,
-      goTo: (tab) => select(tab, false),
+      goTo: jump,
       openDesign: (uid, at) => {
-        setDesignRequest((r) => ({ uid, seq: (r?.seq ?? 0) + 1, ...at }));
-        select("design", false);
+        askDesign(uid, at);
+        jump("design");
       },
       designRequest,
       openTimeline: (scope, id) => {
-        setTimelineRequest((r) => ({ scope, id, seq: (r?.seq ?? 0) + 1 }));
-        select("sessions", false);
+        askTimeline(scope, id);
+        jump("sessions");
       },
       timelineRequest,
       openSession: (session) => {
-        setSessionRequest((r) => ({ session, seq: (r?.seq ?? 0) + 1 }));
-        select("sessions", false);
+        askSession(session);
+        jump("sessions");
       },
       sessionRequest,
+      here: (place, exists) => history.report(place, exists),
+      back,
     }),
-    [active, select, designRequest, timelineRequest, sessionRequest],
+    [active, jump, askDesign, askTimeline, askSession, designRequest, timelineRequest, sessionRequest, history, back],
   );
+
+  // ⌘[ from anywhere in the window, ahead of any field or terminal that would take the key.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (!isBackKey(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      back();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [back]);
 
   // Cmd/Ctrl+1…4 from anywhere in the window.
   useEffect(() => {
@@ -168,6 +259,7 @@ function Shell({ active, show }: { readonly active: TabId; readonly show: (tab: 
               </button>
             ))}
           </div>
+          <BackButton history={history} onBack={back} />
           <DaemonStatus />
         </header>
         <main className="panes">

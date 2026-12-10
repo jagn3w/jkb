@@ -536,11 +536,10 @@ export function DesignTab(): React.JSX.Element {
 
   // A design another tab asked for (*Jump to context*, D53.9): opened once the listing has it. A
   // design newer than the listing is read again once, then said to be missing.
-  const { designRequest, openSession } = useNavigation();
+  const { designRequest, here } = useNavigation();
   const [handled, setHandled] = useState<{ readonly seq: number; readonly reloaded: boolean }>({ seq: 0, reloaded: false });
-  // A jump from a session: where it lands, and the session *← Back to session* returns to.
+  // A jump from another place: where it lands. The way back is the top bar's *Back*.
   const [reveal, setReveal] = useState<Reveal | undefined>(undefined);
-  const [backTo, setBackTo] = useState<string | undefined>(undefined);
   useEffect(() => {
     if (designRequest === undefined || designRequest.seq === handled.seq) return;
     const jump = jumpTo(listing, designRequest.uid, handled.reloaded);
@@ -559,7 +558,6 @@ export function DesignTab(): React.JSX.Element {
                 ...(designRequest.task === undefined ? {} : { task: designRequest.task }),
               },
         );
-        setBackTo(designRequest.back);
         break;
       case "reload":
         setHandled({ seq: handled.seq, reloaded: true });
@@ -579,6 +577,25 @@ export function DesignTab(): React.JSX.Element {
   // sidebar switch.
   const design = unplannedPick === undefined ? listed : undefined;
   const at = design === undefined ? -1 : order.indexOf(design);
+  // Where the tab is, for the top bar's *Back*: the design open, and the passage or task a jump
+  // revealed in it. A design no longer listed (retired since) is a place that is gone.
+  const shownReveal = design !== undefined && reveal?.design === design.uid ? reveal : undefined;
+  const designs = listing.designs;
+  useEffect(() => {
+    const exists = (p: { readonly design?: string }): boolean => p.design === undefined || designs === undefined || designs.some((d) => d.uid === p.design);
+    here(
+      design === undefined
+        ? { tab: "design" }
+        : {
+            tab: "design",
+            design: design.uid,
+            label: design.title,
+            ...(shownReveal?.span === undefined ? {} : { span: shownReveal.span }),
+            ...(shownReveal?.task === undefined ? {} : { task: shownReveal.task }),
+          },
+      exists,
+    );
+  }, [here, design?.uid, design?.title, shownReveal?.span, shownReveal?.task, designs]);
   // *Next* past the last passage skips designs with nothing left to review.
   const nextDesign = at >= 0 ? order.slice(at + 1).find(hasUnreviewed) : undefined;
   const repo = repoOf(design?.namespace);
@@ -718,23 +735,6 @@ export function DesignTab(): React.JSX.Element {
         onPickUnplanned={setUnplannedPick}
       />
       <div className="design-main">
-        {backTo !== undefined && (
-          <p className="design-notice design-back" role="status">
-            <button
-              type="button"
-              className="bar-button"
-              onClick={() => {
-                setBackTo(undefined);
-                openSession(backTo);
-              }}
-            >
-              ← Back to session
-            </button>
-            <button type="button" className="bar-button" onClick={() => setBackTo(undefined)} aria-label="Dismiss">
-              ×
-            </button>
-          </p>
-        )}
         {notice !== undefined && (
           <p className="design-notice" role="status">
             {notice}

@@ -87,6 +87,29 @@ pre {
   font-weight: 500;
 }
 
+/* *Back*: one for the whole app, beside the daemon's status, so no jump scrolls it out of view. */
+.back-button {
+  appearance: none;
+  border: var(--hairline-width) solid var(--hairline);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-sm);
+  padding: 2px var(--space-2);
+  border-radius: var(--radius);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.back-button:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.back-button:disabled {
+  color: var(--ink-faint);
+  cursor: default;
+}
+
 .daemon-status {
   appearance: none;
   display: inline-flex;

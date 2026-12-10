@@ -5,7 +5,6 @@ import {
   OutputFollow,
   decodeExecDescription,
   decodeExecRequest,
-  decodeExecRequests,
   decodeFollowed,
   decodeWorkflowGraph,
   escapeArg,
@@ -27,16 +26,14 @@ import type { ExecLog, ExecPreview, ExecStarted } from "../../../shared/bridge";
 import { useJump } from "../sessions/jump";
 import { commandLine, dirTailShown, historyStatus, runDuration } from "./command";
 import { DiffPre, EscapedPre, Segments } from "./Escaped";
-import { ClickGate, declineOp, runBlocked } from "./queue";
+import { ClickGate, declineOp, listAll, runBlocked } from "./queue";
 import { useRequests } from "./RequestsProvider";
+import { FINISHED_SHOWN, enoughFinished, requestsShown, showMore } from "./shown";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
 /** One gate for the window: a request is run or declined once, whichever view the click came from. */
 const GATE = new ClickGate();
-
-/** The most of a session's history the panel lists. */
-export const SESSION_HISTORY = 50;
 
 // ---- the summary -----------------------------------------------------------------------------
 
@@ -125,9 +122,10 @@ export function Peek({ peek }: { readonly peek: ApprovalPeek }): React.JSX.Eleme
 // ---- the side panel --------------------------------------------------------------------------
 
 /**
- * A session's run requests, in its side panel: each waiting one as two lines (its command, and where
- * it runs), *Review & run* opening the full review over the terminal; the runs still going; and its
- * history, each row with its exit code and duration and a dot on a failure not yet opened. A line at
+ * A session's run requests, in its side panel, in `shown.ts`'s order: each waiting one as two lines
+ * (its command, and where it runs), *Review & run* opening the full review over the terminal; the
+ * runs still going; every failure not yet opened, with its dot; then the five most recent other
+ * finished, each with its exit code and duration, *Show N more* adding twenty at a time. A line at
  * the bottom counts requests waiting in other sessions.
  */
 export function RequestsPanel({
@@ -142,29 +140,43 @@ export function RequestsPanel({
   readonly onSession: (session: string) => void;
 }): React.JSX.Element {
   const requests = useRequests();
-  const [history, setHistory] = useState<readonly ExecView[] | undefined>(undefined);
+  const [read, setRead] = useState<{ readonly session: string; readonly rows: readonly ExecView[]; readonly unread: boolean } | undefined>(undefined);
   const [historyFailed, setHistoryFailed] = useState<string | undefined>(undefined);
+  // How many other finished requests are shown: back to five whenever the session changes.
+  const [asked, setAsked] = useState<{ readonly session: string; readonly limit: number }>({ session, limit: FINISHED_SHOWN });
+  const limit = asked.session === session ? asked.limit : FINISHED_SHOWN;
   const reads = useRef(0);
+  const unseenNow = useRef(requests.unseen);
+  unseenNow.current = requests.unseen;
 
-  // The session's own history, re-read on every announced change: `exec.list {session}`.
+  // The session's own history, re-read on every announced change: `exec.list {session}`, newest
+  // first, page by page until it holds a full step beyond what is shown.
   useEffect(() => {
     const mine = ++reads.current;
     void (async () => {
-      const r = await op(execOps.listBySession(session, { newestFirst: true }));
+      const r = await listAll(op, undefined, { session, newest: true, enough: (rows) => enoughFinished(rows, limit, unseenNow.current) });
       if (mine !== reads.current) return;
-      const d = r.ok ? decodeExecRequests(r.value) : r;
-      if (!d.ok) {
-        setHistoryFailed(d.error.message);
+      if (!r.ok) {
+        setHistoryFailed(r.error.message);
         return;
       }
       setHistoryFailed(undefined);
-      setHistory(d.value.requests.filter((v) => v.state !== "pending" && v.state !== "running").slice(0, SESSION_HISTORY));
+      setRead({ session, rows: r.value.requests, unread: r.value.unread });
     })();
-  }, [session, requests.version]);
+  }, [session, limit, requests.version]);
 
-  const mine = (requests.open ?? []).filter((v) => v.session === session);
-  const waiting = mine.filter((v) => v.state === "pending");
-  const running = mine.filter((v) => v.state === "running");
+  const history = read?.session === session ? read : undefined;
+  const shown = requestsShown({
+    open: (requests.open ?? []).filter((v) => v.session === session),
+    finished: history?.rows ?? [],
+    // The window's newest read knows unseen failures this session's read may stop short of.
+    known: requests.ended.filter((v) => v.session === session),
+    unseen: requests.unseen,
+    limit,
+    unread: history?.unread ?? false,
+  });
+  const { waiting, running } = shown;
+  const nothingRan = history !== undefined && shown.unseen.length === 0 && shown.recent.length === 0;
   const elsewhere = (requests.open ?? []).filter((v) => v.state === "pending" && v.session !== session);
 
   return (
@@ -189,12 +201,20 @@ export function RequestsPanel({
         ))}
         <h3 className="requests-history-title">History</h3>
         {historyFailed !== undefined && <p className="requests-failed plan-hint">Cannot read this session's history: {escapeArg(historyFailed)}</p>}
-        {history !== undefined && history.length === 0 && <p className="muted plan-hint">Nothing has run for this session.</p>}
+        {nothingRan && <p className="muted plan-hint">Nothing has run for this session.</p>}
         <ul className="history-rows" aria-label="History">
-          {(history ?? []).map((v) => (
-            <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} unseen={requests.unseen(v)} />
+          {shown.unseen.map((v) => (
+            <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} unseen />
+          ))}
+          {shown.recent.map((v) => (
+            <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} />
           ))}
         </ul>
+        {shown.more > 0 && (
+          <button type="button" className="bar-button requests-more" onClick={() => setAsked({ session, limit: showMore(limit) })}>
+            Show {shown.more} more
+          </button>
+        )}
       </div>
       {elsewhere.length > 0 && (
         <button type="button" className="requests-elsewhere" onClick={() => onSession((elsewhere[0] as ExecView).session)}>

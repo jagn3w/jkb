@@ -34,7 +34,7 @@ function useDirectoryGone(cwd: string, ask: boolean): boolean | undefined {
  *
  * The other two states are drawn as a cover over the pane, never in its place: the pane is never
  * unmounted, so its size, and every session it holds, is never touched by what is shown here.
- * - **Live elsewhere**: the registry holds it live and the app has no terminal for it. Its holds,
+ * - **Live elsewhere**: the registry holds it live and the app has no terminal for it. Its tasks,
  *   requests and agents' last events; Resume is not offered while it has been seen in the last 30
  *   minutes, and after that *Resume here anyway* sits behind a confirm naming its directory.
  * - **Ended**: *Resume here*, through `sessionResumeSpec` (`sessionAction`). A session whose directory
@@ -174,7 +174,7 @@ export function TerminalArea({
 function Holds({ card, onTask }: { readonly card: SessionCard | undefined; readonly onTask: (uid: string) => void }): React.JSX.Element | null {
   if (card === undefined || card.holds.length === 0) return null;
   return (
-    <ul className="area-holds" aria-label="Holds">
+    <ul className="area-holds" aria-label="Its tasks">
       {card.holds.map((h) => (
         <li key={h.uid} data-claimed={h.claimed ? "true" : "false"}>
           <button type="button" className="link" onClick={() => onTask(h.uid)} title={h.uid}>

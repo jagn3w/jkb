@@ -256,7 +256,33 @@ export function SessionsTab(): React.JSX.Element {
   );
   const nameFor = (r: SessionRow): string => names.get(r.session) ?? nameOf(r, cards.get(r.session), clock);
 
-  // *← Back to session*, and a session another tab asked for.
+  // Where the tab is, for the top bar's *Back*: the session shown, and the Timeline overlay when it
+  // is open. A session the tab can no longer show (gone from the registry, no terminal running it)
+  // is a place that is gone.
+  const shownSession = row?.session;
+  const shownName = row === undefined ? undefined : nameFor(row);
+  const timelineOpen = overlay?.kind === "timeline" ? nav.timelineRequest : undefined;
+  const { here } = nav;
+  // Until the registry has been read, nothing is known to be gone.
+  const listed = listing.kind === "loaded";
+  useEffect(() => {
+    const exists = (p: { readonly session?: string }): boolean =>
+      p.session === undefined ||
+      !listed ||
+      rows.some((r) => r.session === p.session) ||
+      paneRef.current.some((e) => e.spec.sessionUuid === p.session);
+    here(
+      {
+        tab: "sessions",
+        ...(shownSession === undefined ? {} : { session: shownSession }),
+        ...(timelineOpen === undefined ? {} : { timeline: { scope: timelineOpen.scope, id: timelineOpen.id } }),
+        ...(timelineOpen !== undefined ? { label: "the Timeline" } : shownName === undefined ? {} : { label: shownName }),
+      },
+      exists,
+    );
+  }, [here, shownSession, shownName, timelineOpen, rows, listed]);
+
+  // *Back*, and a session another tab asked for.
   const sessionAsked = useRef(0);
   useEffect(() => {
     const req = nav.sessionRequest;
@@ -432,7 +458,7 @@ export function SessionsTab(): React.JSX.Element {
               />
             )}
             {overlay !== undefined && overlay.kind !== "timeline" && (
-              <div className="session-overlay" role="dialog" aria-label={overlay.kind === "review" ? "Review & run" : overlay.kind === "output" ? "Output" : "Holds"}>
+              <div className="session-overlay" role="dialog" aria-label={overlay.kind === "review" ? "Review & run" : overlay.kind === "output" ? "Output" : "Tasks"}>
                 {overlay.kind === "review" &&
                   (reviewed === undefined ? (
                     <div className="overlay-body">
@@ -625,8 +651,8 @@ export function SessionHeader({
           {copied ? "Copied" : "Copy id"}
         </button>
       </div>
-      <div className="session-holds" aria-label="Holds">
-        <span className="muted">holds</span>
+      <div className="session-holds" aria-label="Tasks">
+        <span className="muted">Tasks</span>
         {holds.length === 0 && <span className="muted">nothing</span>}
         {shownHolds.map((h) => (
           <button key={h.uid} type="button" className="link hold" data-claimed={h.claimed ? "true" : "false"} title={h.uid} onClick={() => onTask(h.uid)}>
@@ -647,7 +673,7 @@ function HoldsList({ card, onTask, onClose }: { readonly card: SessionCard; read
   return (
     <>
       <div className="overlay-head">
-        <strong>Holds</strong>
+        <strong>Tasks</strong>
         <span className="spacer" />
         <button type="button" className="bar-button" onClick={onClose} aria-label="Close">
           ×

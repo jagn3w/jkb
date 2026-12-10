@@ -114,6 +114,8 @@ test("the shell renders every tab and pane, with only the active pane shown", as
     assert.match(html, /id="pane-container"(?![^>]*hidden)[^>]*>/, "its pane is shown");
     assert.match(html, /id="pane-design"[^>]*hidden/, "the others are hidden");
     assert.match(html, /data-state="checking"/, "the daemon's status starts unknown");
+    // *Back*, beside it in the top bar: nothing to go back to when the window opens.
+    assert.match(html, /<button type="button" class="back-button" disabled="" title="Nothing to go back to" aria-label="Back">← Back<\/button><button type="button" class="daemon-status"/);
     // The terminal drawer (D53.10): present and folded, with nothing to start a terminal in until
     // main has said where terminals run.
     assert.match(html, /class="drawer-toggle"[^>]*aria-expanded="false"/, "the drawer starts folded");
@@ -460,6 +462,9 @@ test("the workspace renders a chip, the fixed header with its holds, Agents & ru
     assert.match(out.header, /1 run request waiting/);
     assert.match(out.header, /Write the parser — implement[\s\S]*Third — implement[\s\S]*\+1/);
     assert.doesNotMatch(out.header, /Bound only/, "the bound-only hold is past the two shown");
+    // The session's claimed work is labelled as its Tasks, never jkb's word "holds".
+    assert.match(out.header, /<div class="session-holds" aria-label="Tasks"><span class="muted">Tasks<\/span>/);
+    assert.doesNotMatch(out.header, />holds</);
     // Agents & rules: the operator read as you; the coordinator lands under this strategy.
     assert.match(out.rules, /the container credential, attested per call/);
     assert.match(out.rules, /approves designs: <span><strong class="you">you<\/strong><\/span>/);

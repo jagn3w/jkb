@@ -48,26 +48,32 @@ export class ClickGate {
 /** The most pages of `exec.list` the queue reads at once (up to 100 requests a page). */
 export const MAX_PAGES = 20;
 
-/** Requests listed, and whether the read stopped at `MAX_PAGES` with more left unread. */
+/**
+ * Requests listed, whether the read stopped at `MAX_PAGES` with more left unread (`cut`), and whether
+ * any were left unread at all (`unread`: `cut`, or `enough` stopped the read early).
+ */
 export interface Listed {
   readonly requests: readonly ExecView[];
   readonly cut: boolean;
+  readonly unread: boolean;
 }
 
 /**
- * Every request in `state` (or all), page by page, up to `MAX_PAGES` — oldest first, or newest first
- * when `newest` — stopping early once `enough` says the rows read so far suffice.
+ * Every request in `state` (or all), of one `session` when it names one, page by page, up to
+ * `MAX_PAGES` — oldest first, or newest first when `newest` — stopping early once `enough` says the
+ * rows read so far suffice.
  */
 export async function listAll(
   op: (request: OpRequest) => Promise<Outcome<OpResponse>>,
   state: string | undefined,
-  options: { readonly newest?: boolean; readonly enough?: (rows: readonly ExecView[]) => boolean } = {},
+  options: { readonly newest?: boolean; readonly session?: string; readonly enough?: (rows: readonly ExecView[]) => boolean } = {},
 ): Promise<Outcome<Listed>> {
   const out: ExecView[] = [];
   let after: number | undefined;
   for (let page = 0; page < MAX_PAGES; page++) {
     const r = await op({
       op: "exec.list",
+      ...(options.session === undefined ? {} : { session: options.session }),
       ...(state === undefined ? {} : { state }),
       ...(after === undefined ? {} : { after }),
       ...(options.newest === true ? { newest_first: true } : {}),
@@ -76,11 +82,11 @@ export async function listAll(
     const d = decodeExecRequests(r.value);
     if (!d.ok) return d;
     out.push(...d.value.requests);
-    if (d.value.next === undefined) return { ok: true, value: { requests: out, cut: false } };
-    if (options.enough?.(out) === true) return { ok: true, value: { requests: out, cut: false } };
+    if (d.value.next === undefined) return { ok: true, value: { requests: out, cut: false, unread: false } };
+    if (options.enough?.(out) === true) return { ok: true, value: { requests: out, cut: false, unread: true } };
     after = d.value.next;
   }
-  return { ok: true, value: { requests: out, cut: true } };
+  return { ok: true, value: { requests: out, cut: true, unread: true } };
 }
 
 /** How many requests the history shows. */
