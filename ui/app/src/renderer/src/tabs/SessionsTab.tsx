@@ -27,7 +27,7 @@ import { containerPathOf } from "../../../shared/terminal";
 import { checkAgain, registryReread } from "../sessions/sweep";
 import { TerminalArea } from "../sessions/TerminalArea";
 import { WorkPage } from "../sessions/WorkPage";
-import { SUB_TABS, SUB_TAB_LABEL, branchWords, railOf, subTabBadges, subTabFor, subTabOf, withSubTab, workTree, type Badge, type Rail, type SubTab } from "../sessions/work";
+import { SUB_TABS, SUB_TAB_LABEL, branchWords, railOf, subTabBadges, subTabFor, subTabOf, withSubTab, type Badge, type Rail, type SubTab } from "../sessions/work";
 import type { TerminalEntry } from "../terminal/state";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { useTerminals } from "../terminal/TerminalProvider";
@@ -389,7 +389,7 @@ export function SessionsTab(): React.JSX.Element {
   const reviewed = overlay?.kind === "review" ? reviewTarget(requests.open, overlay) : undefined;
   const rail: Rail | undefined =
     row === undefined ? undefined : railOf({ session: row.session, open: requests.open ?? [], ended: requests.ended, unseen: requests.unseen, card });
-  const badges = rail === undefined ? {} : subTabBadges(rail, card === undefined ? [] : workTree(card));
+  const badges = rail === undefined ? {} : subTabBadges(rail);
   // A jump to one of this session's tasks: the Work sub-tab with its detail open, recorded for *Back*.
   const openWorkTask = (uid: string): void => {
     if (row !== undefined) nav.openSession(row.session, { sub: subTabFor("task"), task: uid });

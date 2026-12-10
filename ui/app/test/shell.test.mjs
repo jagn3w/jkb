@@ -535,6 +535,7 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     assert.match(out.rules, /lands: you, coordinator</);
     assert.doesNotMatch(out.rules, /class="you"/, "red is only for waiting on you");
     assert.match(out.rules, /designing<\/li><li>awaiting design approval<\/li><li>implementing/, "the phase path in plain words");
+    assert.match(out.rules, /<strong>coordinator<\/strong><span class="muted"> · container credential<\/span> <span class="explained" tabindex="0">ⓘ<span class="explain-card" role="tooltip">the container credential, attested per call\./, "the credential on the line, its provenance behind the ⓘ");
     assert.match(out.rules, /class="agents-grid" role="table"/);
     assert.match(out.rules, /implementer<span class="agent-live"> ←<\/span>/);
     assert.match(out.rules, /<p class="must-ask">run requests · approve designs · grant reviewers<\/p>/, "it may land, so it need not ask");

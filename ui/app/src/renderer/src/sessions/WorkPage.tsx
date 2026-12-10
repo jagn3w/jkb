@@ -10,7 +10,7 @@ const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(reque
 /** What the Work page's derived words mean, said once. */
 const EXPLAIN = {
   landing:
-    "The branch this work lands on: a staging or integration branch, merged to main by one pull request. How many commits it is ahead of main is not shown: jkb serve does not read git.",
+    "The branch this work lands on, as its tasks last recorded: usually a staging or integration branch, which reaches main by a pull request. How many commits it is ahead of main is not shown: jkb serve does not read git.",
   noLanding: "These tasks record no branch to land on yet: no session has started their work with a target.",
   glyph: "● this session holds the task's claim. ○ one of its agents works on it, and the session holds no claim.",
   you: "Its current step is a decision only you can make under its strategy: approving its design, or landing it.",

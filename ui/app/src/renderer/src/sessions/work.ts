@@ -348,15 +348,13 @@ export function railOf(input: {
 export type Badge = { readonly kind: "count"; readonly n: number; readonly alert: boolean } | { readonly kind: "dot" };
 
 /**
- * The badges: Terminal counts what the rail holds; Work, its tasks waiting on the operator (else how
- * many are in flight, in ink); History, a dot for an unseen failure; Agents & rules, nothing.
+ * The badges, only where something is new or waiting: Terminal counts what the rail holds; Work, its
+ * tasks waiting on the operator; History, a dot for an unseen failure; Agents & rules, nothing.
  */
-export function subTabBadges(rail: Rail, tree: readonly WorkLanding[]): Partial<Record<SubTab, Badge>> {
+export function subTabBadges(rail: Rail): Partial<Record<SubTab, Badge>> {
   const out: Partial<Record<SubTab, Badge>> = {};
   if (rail.count > 0) out.terminal = { kind: "count", n: rail.count, alert: true };
-  const inFlight = tree.reduce((n, l) => n + l.groups.reduce((m, g) => m + g.rows.length, 0), 0);
   if (rail.tasks.length > 0) out.work = { kind: "count", n: rail.tasks.length, alert: true };
-  else if (inFlight > 0) out.work = { kind: "count", n: inFlight, alert: false };
   if (rail.failures.length > 0) out.history = { kind: "dot" };
   return out;
 }
@@ -396,6 +394,25 @@ export function rulesLine(b: RulesBlock): string {
 /** Who holds a toggle, in words, the operator read as "you" (plain ink: red is only for "waiting on you"). */
 export function whoWords(roles: readonly string[]): string {
   return roles.length === 0 ? "nobody" : roles.map((r) => (r === "operator" ? "you" : r)).join(", ");
+}
+
+/**
+ * The credential an agent acts through, in a few words for *Acts as*' one line; where that came from
+ * (observed or assumed, and why) is the explanation behind its ⓘ (`roleFromWords`).
+ */
+export function credentialWords(a: Pick<AgentFacts, "role_from" | "grant" | "agent_type">): string {
+  switch (a.role_from) {
+    case "credential":
+      return a.grant === null ? "container credential" : `role token (grant ${a.grant})`;
+    case "container_default":
+      return "container credential (assumed)";
+    case "agent_type":
+      return a.agent_type === null ? "its agent type" : `agent type ${a.agent_type}`;
+    case "none":
+      return "no credential";
+    default:
+      return a.role_from;
+  }
 }
 
 /** *Must ask you* as one line: "run requests · approve designs · land · grant reviewers". */

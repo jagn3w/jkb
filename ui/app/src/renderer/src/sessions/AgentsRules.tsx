@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { decodeRoles, workflowOps, type RolesView, type SessionCard } from "@jkb/core";
 
 import { Explained } from "../executions/historyExplain";
-import { PHASE_WORDS, agentName, mustAskLine, rulesLine, rulesOf, whoWords } from "./work";
+import { PHASE_WORDS, agentName, credentialWords, mustAskLine, rulesLine, rulesOf, whoWords } from "./work";
 import { mainAgent, mustAsk, reviewGateWords, roleFromWords, shortSpan } from "./workspace";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
@@ -64,8 +64,7 @@ export function AgentsRules({ card, onTask }: { readonly card: SessionCard | und
         ) : (
           <p className="acts-as">
             <strong>{main.role ?? "no role"}</strong>
-            {main.assumed && " (assumed)"}
-            {main.grant !== null && <span className="muted"> · grant {main.grant}</span>}{" "}
+            <span className="muted"> · {credentialWords(main)}</span>{" "}
             <Explained
               text={`${roleFromWords(main)}.${grants === undefined ? "" : grants.length === 0 ? " It may grant no role." : ` It may start ${grants.join(" and ")} agents inside its own scope${grants.includes("reviewer") ? "" : ", never a reviewer"}.`}`}
             >

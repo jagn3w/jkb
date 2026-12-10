@@ -217,16 +217,14 @@ test("the rail holds pending requests, tasks waiting on you and unseen failures 
   assert.equal(w.railOf({ session: S, open, ended: [], unseen: () => false, card: undefined }).tasks.length, 0, "no card yet: no tasks");
 });
 
-test("the sub-tab row's badges: the rail's count on Terminal, waiting tasks (or work in flight) on Work, a dot on History", () => {
+test("the sub-tab row's badges, only where something waits: the rail's count on Terminal, waiting tasks on Work, a dot on History", () => {
   const rail = { requests: [{}], tasks: [{}], failures: [{}], count: 3 };
-  const tree = w.workTree({ agents: [MAIN], holds: [hold("a"), hold("b")] });
-  assert.deepEqual(w.subTabBadges(rail, tree), {
+  assert.deepEqual(w.subTabBadges(rail), {
     terminal: { kind: "count", n: 3, alert: true },
     work: { kind: "count", n: 1, alert: true },
     history: { kind: "dot" },
   });
-  assert.deepEqual(w.subTabBadges({ requests: [], tasks: [], failures: [], count: 0 }, tree), { work: { kind: "count", n: 2, alert: false } });
-  assert.deepEqual(w.subTabBadges({ requests: [], tasks: [], failures: [], count: 0 }, []), {});
+  assert.deepEqual(w.subTabBadges({ requests: [], tasks: [], failures: [], count: 0 }), {}, "work merely in flight is not news");
 });
 
 // ---- the sub-tabs -------------------------------------------------------------------------------
@@ -260,6 +258,11 @@ test("Agents & rules: each strategy once with its task count, the unreadable apa
   assert.deepEqual(unreadable.map((h) => h.uid), ["d"]);
   assert.equal(w.whoWords(["operator", "coordinator"]), "you, coordinator");
   assert.equal(w.whoWords([]), "nobody");
+  // Acts as: the credential on the line, its provenance behind the ⓘ.
+  assert.equal(w.credentialWords(agent()), "container credential");
+  assert.equal(w.credentialWords(agent({ grant: 7 })), "role token (grant 7)");
+  assert.equal(w.credentialWords(agent({ role_from: "container_default", grant: 3 })), "container credential (assumed)");
+  assert.equal(w.credentialWords(agent({ role_from: "agent_type", agent_type: "reviewer" })), "agent type reviewer");
   assert.equal(
     w.mustAskLine(["run anything outside its sandbox (run requests)", "approve designs", "land", "grant reviewers"]),
     "run requests · approve designs · land · grant reviewers",
