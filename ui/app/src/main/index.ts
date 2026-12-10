@@ -53,7 +53,7 @@ import { DaemonClient } from "./daemon";
 import { DesignFeeds } from "./designFeeds";
 import { ExecFeed } from "./execFeed";
 import { PreviewPrefetcher } from "./execPrefetch";
-import { ExecRunner, bootId, machineBase, machineDiff, machineFindProgram, machinePin, readFullLog, readProgramFile } from "./execRun";
+import { ExecRunner, backgroundGitEnv, bootId, machineBase, machineDiff, machineFindProgram, machinePin, readFullLog, readProgramFile } from "./execRun";
 import { SessionSweeper } from "./sessionSweep";
 import { rendererSource } from "./devRenderer";
 import { gitPlace } from "./gitPlace";
@@ -144,7 +144,13 @@ const execRunner = new ExecRunner({
   pin: machinePin(accountHome(), machineRunner(accountHome(), process.env)),
   // The base is verified on the host: `git ls-remote` on the audited remote URL, else Code Factory's
   // own clean clone — never the request repository's `origin/main`, which the container can write.
-  base: machineBase(accountHome(), machineRunner(accountHome(), process.env), join(accountHome(), APP_SRC_IN_HOME)),
+  // The prefetch asks it without any prompt (`backgroundGitEnv`); opening the review asks as before.
+  base: machineBase(
+    accountHome(),
+    machineRunner(accountHome(), process.env),
+    join(accountHome(), APP_SRC_IN_HOME),
+    machineRunner(accountHome(), backgroundGitEnv(process.env)),
+  ),
   diff: machineDiff(accountHome(), machineRunner(accountHome(), process.env), join(accountHome(), APP_SRC_IN_HOME)),
   readProgram: readProgramFile,
   roots: terminalRoots,

@@ -234,9 +234,10 @@ export interface ExecRunnerDeps {
   /**
    * `jkb exec base --dir <hostDir> --json` by the host jkb: the base verified on the host (`git
    * ls-remote` on the audited remote URL, else the clean clone). Absent: every preview says the base
-   * is unverified.
+   * is unverified. `background`: asked by the prefetch, which nobody is watching, so nothing may
+   * prompt — no ssh passphrase, host-key or askpass dialog, no credential prompt (`backgroundGitEnv`).
    */
-  base?(hostDir: string): Promise<BaseAnswer>;
+  base?(hostDir: string, options?: { readonly background?: boolean }): Promise<BaseAnswer>;
   /**
    * `jkb exec diff --dir <hostDir> --base <sha> [--program <path>] --json` by the host jkb. Absent:
    * no diff is shown.
@@ -312,6 +313,8 @@ interface Kept {
    * A re-check holds only while the tree still pins to it.
    */
   readonly shownPin: ExecPin | null | undefined;
+  /** Computed by the prefetch, whose base was asked without any prompt. */
+  readonly background: boolean;
 }
 
 /** A preview as `previewNow` computed it, before it is stamped with its nonce and time. */
@@ -340,9 +343,11 @@ export class ExecRunner {
   /**
    * Each request's latest preview, by its nonce: Run must name it, so a click can only run the
    * request whose preview is on screen, and only that preview — never another request's that a
-   * window still showed for a frame, nor one replaced since by *Check again*.
+   * window still showed for a frame, nor one replaced since by *Check again*. `window`: a window
+   * has asked about the request (a preview, a re-check, or the prefetched preview handed to it), so
+   * no prefetch may issue it a nonce again — that would refuse the preview on its screen.
    */
-  private readonly previewed = new Map<string, string>();
+  private readonly previewed = new Map<string, { readonly nonce: string; readonly window: boolean }>();
   /** Finished previews, by request: the newest [`PREFETCHED_KEPT`] requests' latest. */
   private readonly kept = new Map<string, Kept>();
   /** The prefetches running now, by request: *Review & run* waits on one rather than starting another. */
@@ -473,42 +478,67 @@ export class ExecRunner {
     // The latest preview is the one ASKED last, not the one that finished last: the window keeps the
     // answer to its last ask, so main's latest must be that one too, or two overlapping previews of
     // one request (Check again while one loads) would refuse the preview on screen.
-    const nonce = this.ask(id);
+    const nonce = this.windowAsks(id);
     // At most `PREVIEWS_AT_ONCE` previews run together, the rest wait their turn: each spawns host
     // jkb and git over a whole tree, and how many requests are pending is up to the sessions.
     await this.previews.acquire();
     try {
-      const shown = await this.previewNow(id);
+      const shown = await this.previewNow(id, false);
       if (!shown.ok) return shown;
-      return { ok: true, value: this.stamp(id, nonce, shown.value) };
+      return { ok: true, value: this.stamp(id, nonce, shown.value, false) };
     } finally {
       this.previews.release();
     }
   }
 
-  /** A new nonce for request `id`, its latest from now: any earlier one is refused by Run. */
-  private ask(id: string): string {
+  /**
+   * A window asks about request `id`: a new nonce, its latest from now — any earlier one is refused
+   * by Run — and the request is the window's from here on: no prefetch issues it a nonce again.
+   */
+  private windowAsks(id: string): string {
+    return this.issue(id, true);
+  }
+
+  /** Whether a window has asked about request `id` (its latest nonce is a window's). */
+  private windowAsked(id: string): boolean {
+    return this.previewed.get(id)?.window === true;
+  }
+
+  /**
+   * The prefetch's nonce for request `id`, or `undefined` once a window has asked about it: the
+   * one place a prefetch gets a nonce, so none can replace the preview on a window's screen.
+   */
+  private prefetchIssues(id: string): string | undefined {
+    return this.windowAsked(id) ? undefined : this.issue(id, false);
+  }
+
+  private issue(id: string, window: boolean): string {
     const nonce = randomUUID();
     this.previewed.delete(id);
-    this.previewed.set(id, nonce);
+    this.previewed.set(id, { nonce, window });
     // Kept for the requests previewed lately only: a nonce is good until the next preview anyway.
     if (this.previewed.size > PREVIEWS_KEPT) this.previewed.delete(this.previewed.keys().next().value as string);
     return nonce;
+  }
+
+  /** Whether `nonce` is request `id`'s latest: the one preview Run may act on. */
+  private isLatest(id: string, nonce: string): boolean {
+    return this.previewed.get(id)?.nonce === nonce;
   }
 
   /**
    * `computed` as the window is given it: with its nonce and the time it was checked — and kept, for
    * *Review & run* to open on, while it is the request's latest and the request still waits.
    */
-  private stamp(id: string, nonce: string, computed: Computed, computedAt?: number): ExecPreview {
+  private stamp(id: string, nonce: string, computed: Computed, background: boolean, computedAt?: number): ExecPreview {
     const now = Date.now();
     const preview: ExecPreview = { ...computed.preview, nonce, checkedAt: now, computedAt: computedAt ?? now };
-    this.keep(id, nonce, { preview, shownPin: computed.shownPin });
+    this.keep(id, nonce, { preview, shownPin: computed.shownPin, background });
     return preview;
   }
 
   private keep(id: string, nonce: string, kept: Kept): void {
-    if (this.previewed.get(id) !== nonce || this.left.has(id) || kept.preview.request.state !== "pending") return;
+    if (!this.isLatest(id, nonce) || this.left.has(id) || kept.preview.request.state !== "pending") return;
     this.kept.set(id, kept);
     // The newest requests' only: the request made longest ago goes first.
     while (this.kept.size > PREFETCHED_KEPT) {
@@ -532,21 +562,22 @@ export class ExecRunner {
 
   /**
    * Compute request `id`'s preview ahead of *Review & run*, and keep it (the prefetch: the Executions
-   * design, "A request's preview is ready before the operator opens it"). It never replaces what a
-   * window asked for: if any preview of `id` was asked for since this one started, this one is
-   * dropped, so the nonce on a window's screen stays the latest. Nothing is done for a request whose
-   * preview is kept already, or is being computed.
+   * design, "A request's preview is ready before the operator opens it"). It never touches a request
+   * a window has asked about — before it starts, or by the time it finished — so the nonce on a
+   * window's screen stays the latest: `prefetchIssues` refuses it one. Nothing is done for a request
+   * whose preview is kept already, or is being computed. Its base is asked without any prompt
+   * (`base`'s `background`): background work never asks the operator anything.
    */
   async prefetch(id: string): Promise<void> {
-    if (this.kept.has(id) || this.prefetching.has(id) || this.left.has(id)) return;
-    const before = this.previewed.get(id);
+    if (this.kept.has(id) || this.prefetching.has(id) || this.left.has(id) || this.windowAsked(id)) return;
     const job = (async () => {
       await this.previews.acquire();
       try {
-        if (this.previewed.get(id) !== before) return;
-        const shown = await this.previewNow(id);
-        if (!shown.ok || this.previewed.get(id) !== before) return;
-        this.stamp(id, this.ask(id), shown.value);
+        if (this.windowAsked(id) || this.left.has(id)) return;
+        const shown = await this.previewNow(id, true);
+        if (!shown.ok) return;
+        const nonce = this.prefetchIssues(id);
+        if (nonce !== undefined) this.stamp(id, nonce, shown.value, true);
       } finally {
         this.previews.release();
       }
@@ -569,7 +600,10 @@ export class ExecRunner {
     if (id === undefined) return { ok: false, error: `not a run request id: ${JSON.stringify(rawId)}` };
     const running = this.prefetching.get(id);
     if (running !== undefined) await running;
-    return { ok: true, value: this.kept.get(id)?.preview ?? null };
+    const kept = this.kept.get(id)?.preview ?? null;
+    // On a window's screen from now: its nonce stays the latest until the window asks again.
+    if (kept?.nonce !== undefined && this.isLatest(id, kept.nonce)) this.previewed.set(id, { nonce: kept.nonce, window: true });
+    return { ok: true, value: kept };
   }
 
   /**
@@ -582,18 +616,19 @@ export class ExecRunner {
     const id = execId(rawId);
     if (id === undefined) return { ok: false, error: `not a run request id: ${JSON.stringify(rawId)}` };
     if (typeof rawNonce !== "string") return { ok: false, error: "a re-check names the preview on screen by its nonce" };
-    const nonce = this.ask(id);
+    const nonce = this.windowAsks(id);
     const kept = this.kept.get(id);
     await this.previews.acquire();
     try {
       const changed = kept === undefined || kept.preview.nonce !== rawNonce ? ["a newer preview replaced the one shown"] : await this.changedSince(id, kept);
       if (changed.length === 0 && kept !== undefined) {
-        const holds = this.stamp(id, nonce, kept, kept.preview.computedAt);
+        // Held with this window's asking: a base the prefetch could not verify was asked again.
+        const holds = this.stamp(id, nonce, kept, false, kept.preview.computedAt);
         return { ok: true, value: { holds: true, preview: holds } };
       }
-      const shown = await this.previewNow(id);
+      const shown = await this.previewNow(id, false);
       if (!shown.ok) return shown;
-      return { ok: true, value: { holds: false, changed, preview: this.stamp(id, nonce, shown.value) } };
+      return { ok: true, value: { holds: false, changed, preview: this.stamp(id, nonce, shown.value, false) } };
     } finally {
       this.previews.release();
     }
@@ -612,13 +647,40 @@ export class ExecRunner {
     if (now.program !== was.program) changed.push(`the program now resolves to ${now.program === undefined ? "nothing" : escapeArg(now.program)}`);
     const pin = now.pin.kind === "pinned" ? now.pin.pin : undefined;
     if (pin === undefined || !samePin(pin, kept.shownPin)) changed.push("the tree changed since it was checked");
-    if (was.programFile !== undefined && this.deps.readProgram !== undefined && !sameProgramFile(this.deps.readProgram(was.programFile.path), was.programFile)) {
+    // The program file as `reviewTree` finds it, resolved again: a directory on its path retargeted
+    // since (an ignored link, say) makes it another file, whatever the old path still holds.
+    const top = was.diff?.state === "shown" ? was.diff.top : undefined;
+    const file = this.programFileOf(now.request, now.hostDir, now.program, top);
+    if (file?.path !== was.programFile?.path) {
+      changed.push(file === undefined ? "the program file is no longer in the repository" : `the program file now resolves to ${escapeArg(file.path)}`);
+    } else if (file !== undefined && was.programFile !== undefined && !sameProgramFile(file, was.programFile)) {
       changed.push("the program file changed since it was checked");
+    }
+    // The prefetch asks for the base without prompting; one it could not verify is asked again now,
+    // as opening the review always asked it, and a base that verifies now is a new diff.
+    if (kept.background && was.base?.state === "unverified" && this.deps.base !== undefined) {
+      const base = await this.deps.base(now.hostDir, { background: false });
+      if (base.state === "verified") changed.push("the base was verified on opening, so the diff was taken against it");
     }
     return changed;
   }
 
-  private async previewNow(id: string): Promise<TerminalResult<Computed>> {
+  /** The resolved path of the program `argv[0]` names (a path), its last component never followed. */
+  private programPathOf(request: ExecView, hostDir: string, program: string | undefined): string | undefined {
+    const argv0 = request.argv[0] ?? "";
+    const file = program ?? (argv0.includes("/") ? (argv0.startsWith("/") ? hostPathOf(argv0, this.deps.roots) : join(hostDir, argv0)) : undefined);
+    const fileDir = file === undefined ? undefined : this.deps.realpath(dirname(file));
+    return file === undefined || fileDir === undefined ? undefined : join(fileDir, basename(file));
+  }
+
+  /** The program file as the queue shows it: read when its resolved path lies in the repository at `top`. */
+  private programFileOf(request: ExecView, hostDir: string, program: string | undefined, top: string | undefined): ProgramFile | undefined {
+    const real = this.programPathOf(request, hostDir, program);
+    if (real === undefined || top === undefined || !real.startsWith(`${top}/`) || this.deps.readProgram === undefined) return undefined;
+    return this.deps.readProgram(real);
+  }
+
+  private async previewNow(id: string, background: boolean): Promise<TerminalResult<Computed>> {
     const once = await this.previewOnce(id);
     if (!once.ok) return once;
     const v = once.value;
@@ -626,7 +688,7 @@ export class ExecRunner {
     const shown = { ok: true as const, value: { preview: v, shownPin: firstPin } };
     if (v.request.state !== "pending" || v.hostDir === undefined || v.pin.state === "refused" || v.pin.state === "error") return shown;
     const pin1 = v.pin.state === "match" ? (v.request.pin ?? null) : v.pin.now;
-    const extra = await this.reviewTree(v.request, v.hostDir, v.program);
+    const extra = await this.reviewTree(v.request, v.hostDir, v.program, background);
     const pin2 = await this.deps.pin(v.hostDir);
     const pinAfter = pin2.kind === "pinned" ? pin2.pin : undefined;
     const diffPin = extra.diff?.state === "shown" ? extra.diff.pin : undefined;
@@ -655,22 +717,18 @@ export class ExecRunner {
     request: ExecView,
     hostDir: string,
     program: string | undefined,
+    background: boolean,
   ): Promise<Pick<ExecPreview, "base" | "diff" | "programFile">> {
     if (request.pin === undefined) return {};
-    const base: BaseAnswer = this.deps.base === undefined ? { state: "unverified", message: "this app cannot verify a base" } : await this.deps.base(hostDir);
+    const base: BaseAnswer = this.deps.base === undefined ? { state: "unverified", message: "this app cannot verify a base" } : await this.deps.base(hostDir, { background });
     const against = base.state === "verified" ? base.sha : request.pin.head;
     // The program file: argv[0] as a path, its directory resolved, its last component never followed.
-    const argv0 = request.argv[0] ?? "";
-    const file = program ?? (argv0.includes("/") ? (argv0.startsWith("/") ? hostPathOf(argv0, this.deps.roots) : join(hostDir, argv0)) : undefined);
-    const fileDir = file === undefined ? undefined : this.deps.realpath(dirname(file));
-    const real = file === undefined || fileDir === undefined ? undefined : join(fileDir, basename(file));
+    const real = this.programPathOf(request, hostDir, program);
     const diff: DiffAnswer | undefined = this.deps.diff === undefined ? undefined : await this.deps.diff(hostDir, against, real);
     const top = diff?.state === "shown" ? diff.top : undefined;
     // Shown when it lies in the repository, marked with whether the pin covers it.
-    let programFile: ProgramFile | undefined;
-    if (real !== undefined && top !== undefined && real.startsWith(`${top}/`) && this.deps.readProgram !== undefined) {
-      programFile = { ...this.deps.readProgram(real), pinned: diff?.state === "shown" && diff.programPinned === true };
-    }
+    const read = this.programFileOf(request, hostDir, program, top);
+    const programFile: ProgramFile | undefined = read === undefined ? undefined : { ...read, pinned: diff?.state === "shown" && diff.programPinned === true };
     return {
       base,
       ...(diff === undefined ? {} : { diff: { ...diff, against } }),
@@ -732,7 +790,7 @@ export class ExecRunner {
     }
     if (this.taken.has(id)) return { ok: false, error: `${id} has already been run from this app` };
     // Only the request's latest preview: nothing is refused, the window just shows it again.
-    if (this.previewed.get(id) !== shown.preview) {
+    if (!this.isLatest(id, shown.preview)) {
       return { ok: false, error: `${id}'s preview on screen is not its latest: check it again before Run` };
     }
     this.taken.add(id);
@@ -1255,13 +1313,41 @@ export function machinePin(home: string, run: RunFile): (hostDir: string) => Pro
   };
 }
 
-/** `jkb exec base` by the host jkb, the clean clone (`cloneDir`) consulted when the remote cannot be asked. */
-export function machineBase(home: string, run: RunFile, cloneDir: string): (hostDir: string) => Promise<BaseAnswer> {
+/**
+ * The environment the prefetch's `jkb exec base` runs in, so its `git ls-remote` can never prompt:
+ * git asks for no credential (`GIT_TERMINAL_PROMPT=0`; jkb's `ls_remote` also sets it, with
+ * `GCM_INTERACTIVE=never` and no stdin), and ssh runs in batch mode (`BatchMode=yes`: no passphrase,
+ * password or host-key question) and never opens an askpass dialog (`SSH_ASKPASS_REQUIRE=never`).
+ * jkb's git keeps these: it scrubs only the repository-selection variables. A base that needs a
+ * prompt comes back unverified, and opening the review asks it again as before.
+ */
+export function backgroundGitEnv(env: Readonly<Record<string, string | undefined>>): Record<string, string | undefined> {
+  return {
+    ...env,
+    GIT_TERMINAL_PROMPT: "0",
+    GCM_INTERACTIVE: "never",
+    GIT_SSH_COMMAND: `${env["GIT_SSH_COMMAND"] ?? "ssh"} -o BatchMode=yes`,
+    SSH_ASKPASS_REQUIRE: "never",
+  };
+}
+
+/**
+ * `jkb exec base` by the host jkb, the clean clone (`cloneDir`) consulted when the remote cannot be
+ * asked. A background ask (the prefetch) goes through `runBackground`, which runs with
+ * `backgroundGitEnv`.
+ */
+export function machineBase(
+  home: string,
+  run: RunFile,
+  cloneDir: string,
+  runBackground: RunFile = run,
+): (hostDir: string, options?: { readonly background?: boolean }) => Promise<BaseAnswer> {
   const jkb = join(home, HOST_JKB_IN_HOME);
-  return async (hostDir) => {
+  return async (hostDir, options) => {
     if (!hostJkbOk(jkb)) return { state: "unverified", message: `no jkb at ${jkb}` };
     const trust = trustedRemotes(home).flatMap((url) => ["--trust", url]);
-    const r = await run(jkb, ["--json", "exec", "base", "--dir", hostDir, ...(isDir(cloneDir) ? ["--clone", cloneDir] : []), ...trust], BASE_TIMEOUT_MS);
+    const runner = options?.background === true ? runBackground : run;
+    const r = await runner(jkb, ["--json", "exec", "base", "--dir", hostDir, ...(isDir(cloneDir) ? ["--clone", cloneDir] : []), ...trust], BASE_TIMEOUT_MS);
     return parseBaseOutput(r.code, r.stdout, r.stderr);
   };
 }

@@ -1471,3 +1471,157 @@ test("a prefetch never replaces a preview a window asked for meanwhile, and a re
   assert.deepEqual(re.changed, ["a newer preview replaced the one shown"]);
   assert.equal((await runner.recheck(row2.id, 7)).ok, false);
 });
+
+test("a prefetch never issues a nonce for a request a window has asked about: before it reached it, or after it was pushed out", async () => {
+  const h = home();
+  const { d, runner } = rig({ h, deps: { base: verified, diff: async (dir) => shownDiff(PIN, dir) } });
+  const shown = (p) => ({ hostDir: p.hostDir, program: p.program, preview: p.nonce });
+  // The window opens before the prefetcher reaches the request: nothing kept, so it computes its own.
+  const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  assert.equal((await runner.prefetched(row.id)).value, null);
+  const asked = (await runner.preview(row.id)).value;
+  // The prefetcher reaches it now: the request is the window's, and nothing is computed or issued.
+  const pins = h.pinCalls().length;
+  await runner.prefetch(row.id);
+  assert.equal(h.pinCalls().length, pins, "nothing computed");
+  assert.equal((await runner.prefetched(row.id)).value.nonce, asked.nonce, "the window's preview stays the latest");
+  const ran = await runner.run(row.id, shown(asked));
+  assert.equal(ran.ok, true, ran.error);
+  await finished(d, row.id);
+
+  // A request the window asked about, pushed out of the newest 20 and back in.
+  const first = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  const mine = (await runner.preview(first.id)).value;
+  const newer = Array.from({ length: 20 }, () => d.add({ dir: h.repo, argv: ["/bin/true"] }));
+  for (const r of newer) await runner.prefetch(r.id);
+  assert.ok(!runner.keptIds().includes(first.id), "pushed out by twenty newer");
+  runner.forget(newer[19].id);
+  const before = h.pinCalls().length;
+  await runner.prefetch(first.id);
+  assert.equal(h.pinCalls().length, before, "back among the newest 20, but the window's: not prefetched");
+  const again = await runner.run(first.id, shown(mine));
+  assert.equal(again.ok, true, again.error);
+  await finished(d, first.id);
+});
+
+test("the prefetched preview a window was handed stays its own: a later prefetch issues nothing", async () => {
+  const h = home();
+  const { d, runner } = rig({ h, deps: { base: verified, diff: async (dir) => shownDiff(PIN, dir) } });
+  const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  await runner.prefetch(row.id);
+  const opened = (await runner.prefetched(row.id)).value;
+  // Its kept preview gone (pushed out), a prefetch must not replace the nonce on the window's screen.
+  const newer = Array.from({ length: 20 }, () => d.add({ dir: h.repo, argv: ["/bin/true"] }));
+  for (const r of newer) await runner.prefetch(r.id);
+  runner.forget(newer[19].id);
+  const pins = h.pinCalls().length;
+  await runner.prefetch(row.id);
+  assert.equal(h.pinCalls().length, pins);
+  const re = (await runner.recheck(row.id, opened.nonce)).value;
+  assert.deepEqual(re.changed, ["a newer preview replaced the one shown"], "its kept preview is gone: computed again, not refused");
+  const ran = await runner.run(row.id, { hostDir: re.preview.hostDir, program: re.preview.program, preview: re.preview.nonce });
+  assert.equal(ran.ok, true, ran.error);
+  await finished(d, row.id);
+});
+
+test("the re-check resolves the program file again: a directory link retargeted since is another file", async () => {
+  const h = home();
+  fs.mkdirSync(path.join(h.repo, "a"));
+  fs.mkdirSync(path.join(h.repo, "b"));
+  fs.writeFileSync(path.join(h.repo, "a", "run.sh"), "#!/bin/sh\necho a\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(h.repo, "b", "run.sh"), "#!/bin/sh\necho b\n", { mode: 0o755 });
+  const link = path.join(h.repo, "build");
+  fs.symlinkSync("a", link);
+  const { d, runner } = rig({ h, deps: { base: verified, diff: async (dir) => shownDiff(PIN, dir), readProgram: exec.readProgramFile } });
+  const row = d.add({ dir: h.repo, argv: ["./build/run.sh"] });
+  await runner.prefetch(row.id);
+  const opened = (await runner.prefetched(row.id)).value;
+  assert.equal(opened.programFile.path, path.join(h.repo, "a", "run.sh"));
+  // Retargeted after the prefetch; the old path's file is untouched.
+  fs.rmSync(link);
+  fs.symlinkSync("b", link);
+  const re = (await runner.recheck(row.id, opened.nonce)).value;
+  assert.equal(re.holds, false);
+  assert.deepEqual(re.changed, [`the program file now resolves to ${path.join(h.repo, "b", "run.sh")}`]);
+  assert.match(re.preview.programFile.text, /echo b/);
+});
+
+test("a hint heard while a sync reads the pending list is not undone by that read", async () => {
+  const d = daemon();
+  d.add();
+  d.add();
+  const started = [];
+  const forgot = [];
+  const runner = {
+    async prefetch(id) {
+      started.push(id);
+    },
+    forget: (id) => forgot.push(id),
+    keptIds: () => [],
+  };
+  let p;
+  const op = async (r) => {
+    const answer = await d.op(r);
+    if (r.op === "exec.list") {
+      // After the page was read: a new request is made, and exec-1 is begun.
+      d.add();
+      p.learn("exec-3", "pending");
+      d.rows.get("exec-1").state = "running";
+      p.learn("exec-1", "running");
+    }
+    return answer;
+  };
+  p = new prefetch.PreviewPrefetcher({ op, runner, log: () => {} });
+  await p.sync();
+  await until(() => p.queued().length === 0, "the queue to drain");
+  assert.ok(!forgot.includes("exec-3"), "a request made after its page was read is not dropped");
+  assert.ok(started.includes("exec-3"), "and is prefetched");
+  assert.ok(!started.includes("exec-1"), "one heard leaving is not queued again by the read");
+  assert.ok(started.includes("exec-2"));
+});
+
+test("background work never prompts: the prefetch asks for the base non-interactively; opening asks as before", async () => {
+  const h = home();
+  const asked = [];
+  const { d, runner } = rig({
+    h,
+    deps: {
+      base: async (dir, o) => {
+        asked.push(o?.background === true);
+        return o?.background === true ? { state: "unverified", message: "ssh needs a passphrase" } : verified();
+      },
+      diff: async (dir) => shownDiff(PIN, dir),
+    },
+  });
+  const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  await runner.prefetch(row.id);
+  assert.deepEqual(asked, [true], "the prefetch's base is a background ask");
+  const opened = (await runner.prefetched(row.id)).value;
+  assert.equal(opened.base.state, "unverified");
+  const re = (await runner.recheck(row.id, opened.nonce)).value;
+  assert.deepEqual(re.changed, ["the base was verified on opening, so the diff was taken against it"]);
+  assert.equal(re.preview.base.state, "verified");
+  assert.deepEqual(asked, [true, false, false], "opening asks it as before");
+  await runner.preview(row.id);
+  assert.equal(asked.at(-1), false, "a window's preview is never a background ask");
+
+  // The machine's base: a background ask runs with the non-interactive environment.
+  const envFile = path.join(h.h, "env-seen");
+  const q = (s) => `'${s.replaceAll("'", "'\\''")}'`;
+  fs.writeFileSync(
+    path.join(h.h, ".cargo", "bin", "jkb"),
+    `#!/bin/sh\nprintf '%s|%s|%s|%s\\n' "$GIT_SSH_COMMAND" "$SSH_ASKPASS_REQUIRE" "$GIT_TERMINAL_PROMPT" "$GCM_INTERACTIVE" >> ${q(envFile)}\nprintf '%s\\n' '{"dir":"/r","unverified":{"message":"m"}}'\n`,
+    { mode: 0o755 },
+  );
+  const env = { ...process.env };
+  delete env.GIT_SSH_COMMAND;
+  delete env.SSH_ASKPASS_REQUIRE;
+  delete env.GCM_INTERACTIVE;
+  const base = exec.machineBase(h.h, update.machineRunner(h.h, env), path.join(h.h, "no-clone"), update.machineRunner(h.h, exec.backgroundGitEnv(env)));
+  await base(h.repo, { background: true });
+  await base(h.repo);
+  const seen = fs.readFileSync(envFile, "utf8").trim().split("\n");
+  assert.equal(seen[0], "ssh -o BatchMode=yes|never|0|never", "the prefetch's ls-remote cannot prompt");
+  assert.equal(seen[1], "||0|", "a window's ask is as before");
+  assert.equal(exec.backgroundGitEnv({ GIT_SSH_COMMAND: "ssh -i k" }).GIT_SSH_COMMAND, "ssh -i k -o BatchMode=yes", "an ssh command of the operator's own is kept");
+});

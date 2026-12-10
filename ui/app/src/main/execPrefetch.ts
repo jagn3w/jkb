@@ -42,6 +42,8 @@ export class PreviewPrefetcher {
   private current: string | undefined;
   private syncing: Promise<void> | undefined;
   private syncAgain = false;
+  /** The feed's hints while a sync reads the pending list, by request: the latest state heard. */
+  private heard: Map<string, string> | undefined;
 
   constructor(private readonly deps: PrefetchDeps) {}
 
@@ -49,6 +51,7 @@ export class PreviewPrefetcher {
   learn(rawId: unknown, state: string): void {
     const id = execId(rawId);
     if (id === undefined) return;
+    this.heard?.set(id, state);
     if (state === "pending") {
       this.pending.add(id);
       this.kick();
@@ -96,7 +99,23 @@ export class PreviewPrefetcher {
   }
 
   private async syncOnce(): Promise<void> {
+    // The hints heard while the list is read are newer than the pages they arrived after: a request
+    // made after its page was read is not dropped, and one that left is not queued again.
+    const heard = new Map<string, string>();
+    this.heard = heard;
+    try {
+      await this.readPending(heard);
+    } finally {
+      this.heard = undefined;
+    }
+  }
+
+  private async readPending(heard: ReadonlyMap<string, string>): Promise<void> {
     const seen = new Set<string>();
+    const add = (): void => {
+      for (const id of seen) if ((heard.get(id) ?? "pending") === "pending") this.pending.add(id);
+      this.kick();
+    };
     let after: number | undefined;
     for (let page = 0; ; page++) {
       const r = await this.deps.op({ op: "exec.list", state: "pending", ...(after === undefined ? {} : { after }) });
@@ -110,16 +129,15 @@ export class PreviewPrefetcher {
       if (read.value.next === undefined) break;
       // Cut: what was not read is not known to have left, so nothing is dropped.
       if (page + 1 >= SYNC_PAGES) {
-        for (const id of seen) this.pending.add(id);
-        this.kick();
+        add();
         return;
       }
       after = read.value.next;
     }
-    for (const id of [...this.pending]) if (!seen.has(id)) this.drop(id);
-    for (const id of this.deps.runner.keptIds()) if (!seen.has(id)) this.drop(id);
-    for (const id of seen) this.pending.add(id);
-    this.kick();
+    const gone = (id: string): boolean => !seen.has(id) && heard.get(id) !== "pending";
+    for (const id of [...this.pending]) if (gone(id)) this.drop(id);
+    for (const id of this.deps.runner.keptIds()) if (gone(id)) this.drop(id);
+    add();
   }
 
   private kick(): void {
