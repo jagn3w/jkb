@@ -439,7 +439,7 @@ test("the workspace renders a chip, the fixed header with its holds, Agents & ru
        ended: renderToString(<Chip row={{ ...f.row, live: false }} name="Old" selected={false} ink={{ kind: "ended" }} dot={false} onPick={() => {}} onDrop={() => {}} />),
        header: renderToString(<SessionHeader row={f.row} card={f.card} name="Write the parser" need={{ kind: "requests", count: 1 }} onRole={() => {}} onTimeline={() => {}} onHolds={() => {}} onTask={() => {}} />),
        rules: renderToString(<AgentsRules card={f.card} onTask={() => {}} />),
-       more: renderToString(<MoreSessions live={[]} groups={[{ label: "Today", rows: [{ ...f.row, session: "e", live: false, endedAt: 1, endReason: "gone", cwd: "/gone" }] }]} older={[]} cards={new Map()} places={new Map([["/gone", { ok: false, gone: true }]])} name={() => "Ended one"} truncated={false} onFurther={() => {}} onPick={() => {}} onClose={() => {}} />),
+       more: renderToString(<MoreSessions live={[]} stale={[{ ...f.row, session: "quiet", seenAt: Date.UTC(2026, 8, 28, 12) }]} groups={[{ label: "Today", rows: [{ ...f.row, session: "e", live: false, endedAt: 1, endReason: "gone", cwd: "/gone" }] }]} older={[]} cards={new Map()} places={new Map([["/gone", { ok: false, gone: true }]])} name={() => "Ended one"} truncated={false} onFurther={() => {}} onPick={() => {}} onClose={() => {}} />),
        review: renderToString(<ReviewRun request={f.request} onClose={() => {}} />),
      });`,
   );
@@ -507,6 +507,8 @@ test("the workspace renders a chip, the fixed header with its holds, Agents & ru
     // More sessions: a session whose directory is gone is greyed and says it cannot be resumed.
     assert.match(out.more, /data-gone="true"/);
     assert.match(out.more, /directory gone: cannot be resumed/);
+    assert.match(out.more, /Not seen since/, "a week-unseen live session is listed apart, not as ended");
+    assert.match(out.more, /not seen since /);
     // The review: the summary from the grammar, the full argv, and Run disabled until the preview
     // loads, out of the tab order.
     assert.match(out.review, /Push task\/parser → origin/);
