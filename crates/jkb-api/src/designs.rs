@@ -616,8 +616,7 @@ pub struct SpanAsk {
 
 /// `design.approve`, as `principal`: the operator, or a Claude session recorded by its label, at the
 /// version `base` the reviewer read. The engine refuses an approver the span does not name, and a
-/// span whose words changed since `base` (D53.4–5). An operator's approval declines, at `now`, the
-/// pending `jkb design approve` requests for the span ([`jkb_core::exec::decline_approved`]).
+/// span whose words changed since `base` (D53.4–5).
 ///
 /// # Errors
 /// The engine's refusal.
@@ -627,14 +626,53 @@ pub fn approve(
     span: &str,
     base: &str,
     principal: &Principal,
-    now: i64,
 ) -> Result<Span, ApiError> {
     let approver = if principal.is_operator() {
         Approver::Operator
     } else {
         Approver::Claude(principal.label.clone())
     };
-    Ok(design::approve(conn, meta, span, base, &approver, now)?.into())
+    Ok(design::approve(conn, meta, span, base, &approver)?.into())
+}
+
+/// An approval, committed, and then the run requests it answered ended: what `design.approve` and
+/// `design.approve_selection` both run, so neither arm can approve without ending them.
+///
+/// `approve` runs in its own write transaction. Once it has committed and the approver is the
+/// operator — declining is the operator's alone — every pending `jkb design approve` request for
+/// the span it approved is declined in a **second** transaction
+/// ([`jkb_core::exec::decline_approved`]), including when the span was already approved. Two
+/// transactions, so `jkb undo` can still take the approval back: a decline has no undo, and the
+/// bare undo reaches past it to the approval (the decline stays). A decline that fails does not
+/// fail the approval, which stands: it comes back as a warning.
+///
+/// # Errors
+/// The approval's refusal.
+pub fn approve_then_end_requests<F>(
+    db: &jkb_core::Db,
+    actor: &str,
+    principal: &Principal,
+    now: i64,
+    approve: F,
+) -> Result<(Span, Vec<String>), ApiError>
+where
+    F: FnOnce(&Connection, &WriteMeta) -> Result<Span, ApiError> + Send + 'static,
+{
+    let span = db.write_txn_with(actor, approve)?;
+    let mut warnings = Vec::new();
+    if principal.is_operator() {
+        let uid = span.uid.clone();
+        if let Err(e) = db.write_txn_with(actor, move |c, m| -> Result<_, ApiError> {
+            Ok(jkb_core::exec::decline_approved(c, m, &uid, now)?)
+        }) {
+            warnings.push(format!(
+                "{} is approved, but the pending `jkb design approve` requests for it could not \
+                 be declined: {}",
+                span.uid, e.message
+            ));
+        }
+    }
+    Ok((span, warnings))
 }
 
 /// One comment in a thread.
@@ -795,14 +833,13 @@ pub fn approve_selection(
     base: &str,
     words: &design::threads::Words,
     principal: &Principal,
-    now: i64,
 ) -> Result<Span, ApiError> {
     let approver = if principal.is_operator() {
         Approver::Operator
     } else {
         Approver::Claude(principal.label.clone())
     };
-    Ok(design::approve_selection(conn, meta, uid, base, words, &approver, now)?.into())
+    Ok(design::approve_selection(conn, meta, uid, base, words, &approver)?.into())
 }
 
 /// `design.stage`.

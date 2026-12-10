@@ -3199,6 +3199,10 @@ pub enum Response {
     DesignSpan {
         /// The span after it.
         span: Box<designs::Span>,
+        /// What went wrong after the write without undoing it: an approval that stands, whose
+        /// pending `jkb design approve` requests could not be declined.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
     },
     /// A `design.prompt` for *Discuss*.
     DesignPrompt {
@@ -5104,10 +5108,13 @@ impl LocalBackend {
             } => {
                 let words = designs::words(find, occurrence, start, end)?;
                 let who = principal.clone();
+                let (span, warnings) =
+                    designs::approve_then_end_requests(db, actor, principal, now, move |c, m| {
+                        designs::approve_selection(c, m, &uid, &base, &words, &who)
+                    })?;
                 Response::DesignSpan {
-                    span: Box::new(db.write_txn_with(actor, move |c, m| {
-                        designs::approve_selection(c, m, &uid, &base, &words, &who, now)
-                    })?),
+                    span: Box::new(span),
+                    warnings,
                 }
             }
             Request::DesignSpans { uid } => Response::DesignSpans {
@@ -5141,16 +5148,20 @@ impl LocalBackend {
             }
             Request::DesignApprove { span, base } => {
                 let who = principal.clone();
+                let (span, warnings) =
+                    designs::approve_then_end_requests(db, actor, principal, now, move |c, m| {
+                        designs::approve(c, m, &span, &base, &who)
+                    })?;
                 Response::DesignSpan {
-                    span: Box::new(db.write_txn_with(actor, move |c, m| {
-                        designs::approve(c, m, &span, &base, &who, now)
-                    })?),
+                    span: Box::new(span),
+                    warnings,
                 }
             }
             Request::DesignStage { span, step } => Response::DesignSpan {
                 span: Box::new(
                     db.write_txn_with(actor, move |c, m| designs::stage(c, m, &span, &step))?,
                 ),
+                warnings: Vec::new(),
             },
             Request::DesignPlanCreate { uid, title, steps } => Response::DesignPlan {
                 plan: Box::new(db.write_txn_with(actor, move |c, m| {

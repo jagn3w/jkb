@@ -42,7 +42,12 @@ fn written(ops: &Ops<'_>, op: &str, request: Request) -> Result<Written> {
 
 fn span_answer(ops: &Ops<'_>, op: &str, request: Request) -> Result<Span> {
     match ops.call(request)? {
-        Response::DesignSpan { span } => Ok(*span),
+        Response::DesignSpan { span, warnings } => {
+            for w in warnings {
+                eprintln!("warning: {w}");
+            }
+            Ok(*span)
+        }
         other => unexpected(op, &other),
     }
 }

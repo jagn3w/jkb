@@ -77,7 +77,7 @@ fn approve_as(db: &Db, span: &str, who: Approver) -> Result<SpanView> {
 
 fn approve_at(db: &Db, span: &str, base: &str, who: Approver) -> Result<SpanView> {
     let (span, base) = (span.to_owned(), base.to_owned());
-    db.write_txn("t", move |c, m| approve(c, m, &span, &base, &who, 0))
+    db.write_txn("t", move |c, m| approve(c, m, &span, &base, &who))
 }
 
 /// An app peer holding the design as it is now.
@@ -3201,7 +3201,7 @@ fn a_thread_on_deleted_words_reads_detached_and_undo_takes_a_thread_back() {
 fn approve_sel(db: &Db, uid: &str, words: threads::Words, who: Approver) -> Result<SpanView> {
     let (uid, base) = (uid.to_owned(), token(db, uid));
     db.write_txn("t", move |c, m| {
-        approve_selection(c, m, &uid, &base, &words, &who, 0)
+        approve_selection(c, m, &uid, &base, &words, &who)
     })
 }
 
@@ -3241,7 +3241,7 @@ fn approving_a_selection_refuses_words_inserted_inside_it_since_it_was_read() {
     let (u, r) = (uid.clone(), read.clone());
     let err = db
         .write_txn("t", move |c, m| {
-            approve_selection(c, m, &u, &r, &quote("beta gamma"), &Approver::Operator, 0)
+            approve_selection(c, m, &u, &r, &quote("beta gamma"), &Approver::Operator)
         })
         .unwrap_err();
     assert!(
@@ -3257,7 +3257,7 @@ fn approving_a_selection_refuses_words_inserted_inside_it_since_it_was_read() {
     let (u, r) = (uid.clone(), read);
     let v = db
         .write_txn("t", move |c, m| {
-            approve_selection(c, m, &u, &r, &quote("alpha"), &Approver::Operator, 0)
+            approve_selection(c, m, &u, &r, &quote("alpha"), &Approver::Operator)
         })
         .unwrap();
     assert_eq!((v.text.as_str(), v.state), ("alpha", SpanState::Approved));

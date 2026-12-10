@@ -185,7 +185,7 @@ fn a_span_is_approved_only_by_the_reviewer_it_names() {
         &designer,
         json!({ "op": "design.approve", "span": claudes, "base": cat(&kb.op, &uid).version }),
     ) {
-        Response::DesignSpan { span } => {
+        Response::DesignSpan { span, .. } => {
             assert_eq!(span.state, "APPROVED");
             assert!(span.approved_by.unwrap().starts_with("grant:"));
         }
@@ -195,7 +195,7 @@ fn a_span_is_approved_only_by_the_reviewer_it_names() {
         &kb.op,
         json!({ "op": "design.approve", "span": mine, "base": cat(&kb.op, &uid).version }),
     ) {
-        Response::DesignSpan { span } => {
+        Response::DesignSpan { span, .. } => {
             assert_eq!(span.approved_by.as_deref(), Some("operator"));
         }
         other => panic!("{other:?}"),
@@ -942,7 +942,7 @@ fn an_attested_reviewer_subagent_approves_a_span_naming_claude() {
         &reviewer,
         json!({ "op": "design.approve", "span": claudes, "base": base }),
     ) {
-        Response::DesignSpan { span } => assert_eq!(span.state, "APPROVED"),
+        Response::DesignSpan { span, .. } => assert_eq!(span.state, "APPROVED"),
         other => panic!("{other:?}"),
     }
     let e = call(
@@ -1009,7 +1009,7 @@ fn the_operator_starts_threads_and_approves_selections_and_a_designer_replies() 
         ErrorCode::Forbidden
     );
     match ok(&kb.op, approve) {
-        Response::DesignSpan { span } => assert_eq!(span.text, "Beta words."),
+        Response::DesignSpan { span, .. } => assert_eq!(span.text, "Beta words."),
         other => panic!("{other:?}"),
     }
     let both = json!({ "op": "design.approve_selection", "uid": uid, "base": base,
