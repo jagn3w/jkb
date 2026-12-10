@@ -49,6 +49,70 @@ export function withSubTab(memory: ReadonlyMap<string, SubTab>, session: string,
   return next;
 }
 
+/** A task's or a plan's timeline, which the History sub-tab shows in place of the session's own history. */
+export interface OtherTimeline {
+  readonly scope: "task" | "plan";
+  readonly id: string;
+}
+
+/** A timeline a request or a place names, kept only when it is a task's or a plan's. */
+export function otherOf(t: { readonly scope: string; readonly id: string } | undefined): OtherTimeline | undefined {
+  return t !== undefined && (t.scope === "task" || t.scope === "plan") ? { scope: t.scope, id: t.id } : undefined;
+}
+
+/**
+ * What a request to show a session (a jump, or *Back*) puts on screen: the sub-tab and task it names,
+ * and the timeline its History shows — **none unless the request names one**, so *Back* to a session's
+ * History shows the session's own history again, never a task's timeline left over from the jump.
+ */
+export function requestShows(req: {
+  readonly sub?: SubTab;
+  readonly task?: string;
+  readonly timeline?: { readonly scope: string; readonly id: string };
+}): { readonly sub: SubTab | undefined; readonly task: string | undefined; readonly other: OtherTimeline | undefined } {
+  return { sub: req.sub, task: req.task, other: otherOf(req.timeline) };
+}
+
+/**
+ * Which page covers the terminal: the session's sub-tab other than the Terminal; with no session
+ * selected, a task's or plan's timeline a link asked for (History), so it has somewhere to draw.
+ */
+export function pageOf(hasSession: boolean, sub: SubTab, other: OtherTimeline | undefined): SubTab | undefined {
+  if (!hasSession) return other === undefined ? undefined : "history";
+  return sub === "terminal" ? undefined : sub;
+}
+
+/**
+ * Where the Sessions tab is, for *Back*: the session and its sub-tab, the task Work shows, and the
+ * timeline History shows — whatever the page shows is in the place, so *Back* restores it exactly.
+ */
+export function sessionPlace(s: {
+  readonly session: string | undefined;
+  readonly sub: SubTab;
+  readonly page: SubTab | undefined;
+  readonly task: string | undefined;
+  readonly other: OtherTimeline | undefined;
+  readonly name: string | undefined;
+}): {
+  readonly tab: "sessions";
+  readonly session?: string;
+  readonly sub?: SubTab;
+  readonly task?: string;
+  readonly timeline?: OtherTimeline;
+  readonly label?: string;
+} {
+  const label = s.name === undefined ? undefined : s.sub === "terminal" ? s.name : `${s.name} · ${SUB_TAB_LABEL[s.sub]}`;
+  const task = s.page === "work" ? s.task : undefined;
+  const other = s.page === "history" ? s.other : undefined;
+  return {
+    tab: "sessions",
+    ...(s.session === undefined ? {} : { session: s.session, sub: s.sub }),
+    ...(task === undefined ? {} : { task }),
+    ...(other === undefined ? {} : { timeline: other }),
+    ...(label === undefined ? (other === undefined ? {} : { label: "a timeline" }) : { label }),
+  };
+}
+
 /** What a jump into a session shows. */
 export type JumpTarget = "task" | "run" | "event";
 
@@ -343,6 +407,26 @@ export function railOf(input: {
   const tasks = input.card === undefined ? [] : orderRows(input.card.holds.map((h) => taskRow(h, input.card?.agents ?? []))).filter((r) => r.right.kind === "you");
   return { requests, tasks, failures, count: requests.length + tasks.length + failures.length };
 }
+
+/** What a badge means, said on the badge itself: every derived count explains itself. */
+export function badgeWords(tab: SubTab, b: Badge): string {
+  if (b.kind === "dot") return "A run of this session failed and you have not opened its output. Its row in History, under Runs, has the same dot.";
+  const n = b.n;
+  switch (tab) {
+    case "terminal":
+      return `${n === 1 ? "1 thing waits" : `${n} things wait`} on you, listed in the rail beside the terminal: run requests to review, tasks whose next step only you can take, and failed runs you have not opened.`;
+    case "work":
+      return `${n === 1 ? "1 task waits" : `${n} tasks wait`} on a decision only you can make under its strategy: approving its design, or landing it.`;
+    default:
+      return `${n} new here.`;
+  }
+}
+
+/** What a group's state words mean: the explanation behind "implementer working ←", "no reviewer on it", "review round 2". */
+export const GROUP_STATE_EXPLAIN =
+  "Who is on this group's work: each agent bound to one of its tasks, by role, with ← while it is in a tool call. " +
+  "\"no implementer on it\" or \"no reviewer on it\": a task is implementing or in review, and no agent of this session is bound to it. " +
+  "\"review round N\": how many review rounds are recorded for its tasks.";
 
 /** A sub-tab's count, or a dot, on the sub-tab row: what is new or waiting there. */
 export type Badge = { readonly kind: "count"; readonly n: number; readonly alert: boolean } | { readonly kind: "dot" };

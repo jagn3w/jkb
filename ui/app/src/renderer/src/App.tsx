@@ -160,7 +160,11 @@ function Shell({
     setTimelineRequest((r) => ({ scope, id, seq: (r?.seq ?? 0) + 1 }));
   }, []);
   const askSession = useCallback((session: string, at: SessionAt | undefined) => {
-    const where = { ...(at?.sub === undefined ? {} : { sub: at.sub }), ...(at?.task === undefined ? {} : { task: at.task }) };
+    const where = {
+      ...(at?.sub === undefined ? {} : { sub: at.sub }),
+      ...(at?.task === undefined ? {} : { task: at.task }),
+      ...(at?.timeline === undefined ? {} : { timeline: at.timeline }),
+    };
     setSessionRequest((r) => ({ session, seq: (r?.seq ?? 0) + 1, ...where }));
   }, []);
 
@@ -169,8 +173,10 @@ function Shell({
     const place = history.back();
     if (place === undefined) return;
     if (place.tab === "design" && place.design !== undefined) askDesign(place.design, place);
+    // A session's place is restored as one request, its timeline included or not: what History
+    // showed when the jump left is what it shows again. With no session, the timeline alone.
     if (place.tab === "sessions" && place.session !== undefined) askSession(place.session, place);
-    if (place.tab === "sessions" && place.timeline !== undefined) askTimeline(place.timeline.scope, place.timeline.id);
+    else if (place.tab === "sessions" && place.timeline !== undefined) askTimeline(place.timeline.scope, place.timeline.id);
     show(place.tab);
   }, [history, askDesign, askSession, askTimeline, show]);
 

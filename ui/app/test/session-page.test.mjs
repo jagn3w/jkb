@@ -30,6 +30,7 @@ async function load(entry) {
 
 const renderer = path.join(here, "..", "src", "renderer", "src");
 const w = await load(path.join(renderer, "sessions", "work.ts"));
+const nav = await load(path.join(renderer, "navigation.ts"));
 const read = (...p) => fs.readFileSync(path.join(renderer, ...p), "utf8");
 
 const PHASES = ["design", "design_review", "implement", "review", "landable", "landed"];
@@ -282,7 +283,8 @@ test("no sub-tab switch unmounts the terminal pane: it is mounted once, uncondit
   // The pane's slot does not depend on the sub-tab: the page is a sibling drawn over the body.
   const stage = tab.slice(tab.indexOf('<div className="session-stage">'), tab.indexOf('<aside className="needs-rail"'));
   assert.doesNotMatch(stage, /\bsub [!=]==|\bsub\)|\{sub\}/, "nothing in the stage reads the sub-tab");
-  assert.match(tab, /\{row !== undefined && sub !== "terminal" && \(\s*<div className="subtab-page"/);
+  assert.match(tab, /const page = pageOf\(row !== undefined, sub, other\);/);
+  assert.match(tab, /\{page !== undefined && \(\s*<div className="subtab-page"/);
   const css = read("styles", "sessions.css");
   assert.match(css, /\.subtab-page \{\s*position: absolute;\s*inset: 0;/, "a page covers the body, taking no room from the stage");
   assert.match(css, /\.session-header-slot \{\s*flex: none;\s*height: 34px;/, "the header line's height is fixed");
@@ -307,4 +309,115 @@ test("a jump into a session's task goes through navigation.ts and opens the Work
   assert.match(tab, /link\.kind === "run" \? setOverlay\(\{ kind: "output", id: link\.id \}\) : historyJump\(link\)/);
   assert.match(tab, /<SessionHistoryPanel\s+key=\{row\.session\}\s+session=\{row\.session\}/, "the History sub-tab is the one-journal component");
   assert.doesNotMatch(tab, /aria-label="Timeline"|kind: "timeline"|kind: "holds"/, "no history overlay, no holds overlay");
+});
+
+// ---- Back through the History sub-tab --------------------------------------------------------------
+
+/**
+ * The Sessions tab's page state as the window holds it, and the two requests that move it — as
+ * SessionsTab.tsx's effects apply them: a session request (a jump, or *Back*, App.tsx's `back`
+ * sending the place's sub-tab, task and timeline in one request), and a task's or plan's timeline
+ * link. `here` is what the tab reports for *Back* (`sessionPlace`).
+ */
+function tab(session) {
+  const s = { session, subs: new Map(), other: undefined, task: undefined };
+  const sub = () => w.subTabOf(s.subs, s.session);
+  const page = () => w.pageOf(s.session !== undefined, sub(), s.other);
+  return {
+    s,
+    sub,
+    page,
+    here: () => w.sessionPlace({ session: s.session, sub: sub(), page: page(), task: s.task, other: s.other, name: s.session === undefined ? undefined : "S" }),
+    askSession(req) {
+      s.session = req.session;
+      s.other = undefined; // pick
+      const shows = w.requestShows(req);
+      if (shows.sub !== undefined) s.subs = w.withSubTab(s.subs, req.session, shows.sub);
+      if (shows.task !== undefined) s.task = shows.task;
+      s.other = shows.other;
+    },
+    askTimeline(req) {
+      const asked = w.otherOf(req);
+      if (asked === undefined) {
+        this.askSession({ session: req.id, sub: "history" });
+        return;
+      }
+      s.other = asked;
+      if (s.session !== undefined) s.subs = w.withSubTab(s.subs, s.session, "history");
+    },
+  };
+}
+/** App.tsx's `back`, as one request per place. */
+function back(t, h) {
+  const place = h.back();
+  if (place.session !== undefined) t.askSession({ ...place, session: place.session });
+  else if (place.timeline !== undefined) t.askTimeline(place.timeline);
+  return place;
+}
+
+test("History → a task's timeline link → Back shows the session's own history again", () => {
+  const h = new nav.BackHistory();
+  const t = tab("s1");
+  t.askSession({ session: "s1", sub: "history" });
+  h.report(t.here());
+  assert.equal(t.page(), "history");
+  assert.equal(t.s.other, undefined, "the session's own history");
+  // A task with no design: its link opens the task's timeline in History (openTimeline, a jump within the tab).
+  h.jump("sessions", "sessions", true);
+  t.askTimeline({ scope: "task", id: "task:a" });
+  h.report(t.here());
+  assert.deepEqual(t.s.other, { scope: "task", id: "task:a" });
+  assert.deepEqual(t.here().timeline, { scope: "task", id: "task:a" }, "the place carries what History shows");
+  const place = back(t, h);
+  assert.equal(place.timeline, undefined);
+  assert.equal(t.page(), "history");
+  assert.equal(t.s.other, undefined, "Back shows the session's history, not the task's timeline");
+  // Forward again through the link, then Back from another tab to the task's timeline: restored.
+  t.askTimeline({ scope: "task", id: "task:a" });
+  h.report(t.here());
+  h.jump("sessions", "design");
+  back(t, h);
+  assert.deepEqual(t.s.other, { scope: "task", id: "task:a" }, "a place that showed the timeline shows it again");
+});
+
+test("a session timeline link shows that session's own history, never a task's left over", () => {
+  const t = tab("s1");
+  t.askTimeline({ scope: "task", id: "task:a" });
+  t.askTimeline({ scope: "session", id: "s2" });
+  assert.equal(t.s.session, "s2");
+  assert.equal(t.page(), "history");
+  assert.equal(t.s.other, undefined);
+});
+
+test("a task's timeline asked for with no session selected has a page to draw on", () => {
+  const t = tab(undefined);
+  assert.equal(t.page(), undefined, "nothing asked: the empty state covers the terminal");
+  t.askTimeline({ scope: "task", id: "task:a" });
+  assert.equal(t.page(), "history");
+  assert.deepEqual(t.here(), { tab: "sessions", timeline: { scope: "task", id: "task:a" }, label: "a timeline" });
+  assert.equal(w.pageOf(true, "terminal", { scope: "task", id: "x" }), undefined, "with a session, the Terminal sub-tab is not covered");
+  assert.equal(w.pageOf(true, "work", undefined), "work");
+  const tabSrc = read("tabs", "SessionsTab.tsx");
+  assert.match(tabSrc, /\{page !== undefined && \(\s*<div className="subtab-page"/, "the page is drawn whenever there is one, session or not");
+  assert.match(tabSrc, /setOther\(shows\.other\);/, "a session request sets History's timeline to its own, none included");
+  const app = read("App.tsx");
+  assert.match(app, /askSession\(place\.session, place\);\s*else if \(place\.tab === "sessions" && place\.timeline !== undefined\) askTimeline/);
+});
+
+test("every derived count and state word on the page explains itself, and link-looking things record Back", () => {
+  assert.match(w.badgeWords("terminal", { kind: "count", n: 3, alert: true }), /^3 things wait on you/);
+  assert.match(w.badgeWords("work", { kind: "count", n: 1, alert: true }), /^1 task waits on a decision only you can make/);
+  assert.match(w.badgeWords("history", { kind: "dot" }), /failed and you have not opened its output/);
+  assert.match(w.GROUP_STATE_EXPLAIN, /no reviewer on it/);
+  assert.match(w.GROUP_STATE_EXPLAIN, /review round N/);
+  const tabSrc = read("tabs", "SessionsTab.tsx");
+  assert.match(tabSrc, /<Explained text=\{badgeWords\(t, b\)\} focusable=\{false\}>/);
+  const rules = read("sessions", "AgentsRules.tsx");
+  assert.match(rules, /Last recorded step/);
+  assert.doesNotMatch(rules, /Last event|title=\{/, "no native tooltip on a row: the explanations are the only hover cards");
+  const page = read("sessions", "WorkPage.tsx");
+  assert.match(page, /<Explained text=\{GROUP_STATE_EXPLAIN\}>\{group\.state\}<\/Explained>/);
+  assert.match(tabSrc, /onSelect=\{openWorkTask\}/);
+  assert.match(tabSrc, /onRole=\{\(\) => nav\.openSession\(row\.session, \{ sub: "agents" \}\)\}/);
+  assert.match(tabSrc, /onClick=\{\(\) => nav\.openSession\(row\.session, \{ sub: "history" \}\)\}/);
 });

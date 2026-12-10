@@ -516,6 +516,33 @@ fn a_hold_carries_its_landing_group_pr_and_what_it_waits_on() {
     // Older clients read none of it: each field is left out when it says nothing.
     let json = serde_json::to_value(one(&db, hint(S1), Vec::new()).holds.remove(0)).unwrap();
     assert!(json.get("branch").is_none() && json.get("review_rounds").is_none());
+
+    // Each recorded review round counts; the same round recorded twice is one.
+    for (ns, sha) in [
+        ("reviews/r1", "abc"),
+        ("reviews/r2", "def"),
+        ("reviews/r2", "def"),
+    ] {
+        with(&db, move |c, m| {
+            crate::reviews::record(
+                c,
+                m,
+                a,
+                ns,
+                sha,
+                "test",
+                crate::reviews::RoundSource::AnyNamespace,
+            )
+            .unwrap();
+        });
+    }
+    let h = one(&db, hint(S1), Vec::new()).holds.remove(0);
+    assert_eq!(h.review_rounds, 2);
+    let json = serde_json::to_value(&h).unwrap();
+    assert_eq!(
+        json["review_rounds"], 2,
+        "a count is carried once it says something"
+    );
 }
 
 /// No sessions named: every live session the registry holds. A malformed id, or too many, is

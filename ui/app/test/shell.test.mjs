@@ -516,13 +516,13 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     assert.doesNotMatch(out.unread, /need you/);
     // The sub-tab row, with a count or a dot.
     assert.match(out.subtabs, /role="tablist" aria-label="Session"/);
-    assert.match(out.subtabs, /Terminal<span class="subtab-count" data-alert="true">2<\/span>/);
+    assert.match(out.subtabs, /Terminal<span class="explained"><span class="subtab-count" data-alert="true">2<\/span><span class="explain-card" role="tooltip">2 things wait on you/, "a count explains itself");
     assert.match(out.subtabs, /aria-selected="true"[^>]*>Work</);
-    assert.match(out.subtabs, /History<span class="needs-dot"/);
+    assert.match(out.subtabs, /History<span class="explained"><span class="needs-dot"/);
     assert.match(out.subtabs, /Agents &amp; rules<\/button>/);
     // Work: the landing branch with its PR, the group's branch with its implementer, the task rows.
     assert.match(out.work, /Lands on<span class="explain-card"[^>]*>[^<]*<\/span><\/span> <code>fleet\/x<\/code><span class="muted"> · PR #83<\/span>/);
-    assert.match(out.work, /<code>swarm-task\/g<\/code><span class="muted"> · implementer working ←<\/span>/);
+    assert.match(out.work, /<code>swarm-task\/g<\/code><span class="muted"> · <span class="explained" tabindex="0">implementer working ←<span class="explain-card"/, "the group's state explains itself");
     assert.match(out.work, /●[\s\S]*Write the parser[\s\S]*implementing[\s\S]*implementer ←[\s\S]*waits on The lexer/);
     assert.match(out.work, /○[\s\S]*Bound only/);
     assert.match(out.work, /Not landing anywhere yet[\s\S]*Approve me[\s\S]*awaiting design approval[\s\S]*waiting on you: approve its design/);

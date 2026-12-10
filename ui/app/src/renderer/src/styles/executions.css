@@ -314,7 +314,8 @@
 }
 
 .explained:hover > .explain-card,
-.explained:focus > .explain-card {
+.explained:focus > .explain-card,
+:focus-visible > .explained > .explain-card {
   visibility: visible;
   opacity: 1;
   transition: opacity 0s 400ms, visibility 0s 400ms;

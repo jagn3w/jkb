@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { decodeTaskDetail, planOps, type Hold, type SessionCard, type TaskDetail } from "@jkb/core";
 
 import { Explained } from "../executions/historyExplain";
-import { PHASE_WORDS, landedLine, phaseBar, waitsOnWords, workTree, type PhaseBar, type TaskRow, type WorkGroup } from "./work";
+import { GROUP_STATE_EXPLAIN, PHASE_WORDS, landedLine, phaseBar, waitsOnWords, workTree, type PhaseBar, type TaskRow, type WorkGroup } from "./work";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
@@ -75,7 +75,12 @@ function Group({ group, selected, onOpen }: { readonly group: WorkGroup; readonl
     <div className="work-group">
       <p className="work-group-head">
         {group.branch === null ? <span className="muted">no branch recorded</span> : <code>{group.branch}</code>}
-        {group.state !== "" && <span className="muted"> · {group.state}</span>}
+        {group.state !== "" && (
+          <span className="muted">
+            {" · "}
+            <Explained text={GROUP_STATE_EXPLAIN}>{group.state}</Explained>
+          </span>
+        )}
       </p>
       <ul className="task-rows">
         {group.rows.map((r) => (
@@ -174,7 +179,8 @@ export function WorkPage({
   readonly card: SessionCard | undefined;
   /** The task whose detail is open. */
   readonly selected: string | undefined;
-  readonly onSelect: (uid: string | undefined) => void;
+  /** Open a task's detail: a jump through navigation.ts, recorded for *Back*. */
+  readonly onSelect: (uid: string) => void;
   /** Open a task in its design (a jump: it leaves the tab). */
   readonly onDesign: (uid: string) => void;
   /** Show a task's timeline in the History sub-tab. */

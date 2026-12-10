@@ -17,7 +17,7 @@ import { useRequests } from "../executions/RequestsProvider";
 import { afterDecline, afterRun, reviewKey, reviewTarget } from "../executions/review";
 import { SessionHistoryPanel, TimelinePane, useHistoryJump } from "../executions/TimelinePane";
 import { Explained } from "../executions/historyExplain";
-import { useNavigation, type TimelineScope } from "../navigation";
+import { useNavigation } from "../navigation";
 import { AgentsRules } from "../sessions/AgentsRules";
 import { MAX_PAGES, loadHolders, loadPrompts, promptName, type Holders, type Prompts } from "../sessions/data";
 import { useJump } from "../sessions/jump";
@@ -27,7 +27,25 @@ import { containerPathOf } from "../../../shared/terminal";
 import { checkAgain, registryReread } from "../sessions/sweep";
 import { TerminalArea } from "../sessions/TerminalArea";
 import { WorkPage } from "../sessions/WorkPage";
-import { SUB_TABS, SUB_TAB_LABEL, branchWords, railOf, subTabBadges, subTabFor, subTabOf, withSubTab, type Badge, type Rail, type SubTab } from "../sessions/work";
+import {
+  SUB_TABS,
+  SUB_TAB_LABEL,
+  badgeWords,
+  branchWords,
+  otherOf,
+  pageOf,
+  railOf,
+  requestShows,
+  sessionPlace,
+  subTabBadges,
+  subTabFor,
+  subTabOf,
+  withSubTab,
+  type Badge,
+  type OtherTimeline,
+  type Rail,
+  type SubTab,
+} from "../sessions/work";
 import type { TerminalEntry } from "../terminal/state";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { useTerminals } from "../terminal/TerminalProvider";
@@ -62,8 +80,6 @@ type Overlay =
   /** `held`: the request as the review last acted on it, shown once it has left the open list. */
   { readonly kind: "review"; readonly id: string; readonly held?: ExecView } | { readonly kind: "output"; readonly id: string };
 
-/** A task's or a plan's timeline, which the History sub-tab shows in place of the session's history until put back. */
-type OtherTimeline = { readonly scope: Exclude<TimelineScope, "session">; readonly id: string };
 
 const clock = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
@@ -302,8 +318,8 @@ export function SessionsTab(): React.JSX.Element {
   // timeline that sub-tab shows. A session the tab can no longer show (gone from the registry, no
   // terminal running it) is a place that is gone.
   const shownName = row === undefined ? undefined : nameFor(row);
-  const otherShown = sub === "history" ? other : undefined;
-  const taskShown = sub === "work" ? workTask : undefined;
+  // The page over the terminal: a sub-tab, or — with no session — a timeline a link asked for.
+  const page = pageOf(row !== undefined, sub, other);
   const { here } = nav;
   // Until the registry has been read, nothing is known to be gone.
   const listed = listing.kind === "loaded";
@@ -313,18 +329,8 @@ export function SessionsTab(): React.JSX.Element {
       !listed ||
       rows.some((r) => r.session === p.session) ||
       paneRef.current.some((e) => e.spec.sessionUuid === p.session);
-    const label = shownName === undefined ? undefined : sub === "terminal" ? shownName : `${shownName} · ${SUB_TAB_LABEL[sub]}`;
-    here(
-      {
-        tab: "sessions",
-        ...(shownSession === undefined ? {} : { session: shownSession, sub }),
-        ...(taskShown === undefined ? {} : { task: taskShown }),
-        ...(otherShown === undefined ? {} : { timeline: otherShown }),
-        ...(label === undefined ? {} : { label }),
-      },
-      exists,
-    );
-  }, [here, shownSession, shownName, sub, taskShown, otherShown, rows, listed]);
+    here(sessionPlace({ session: shownSession, sub, page, task: workTask, other, name: shownName }), exists);
+  }, [here, shownSession, shownName, sub, page, workTask, other, rows, listed]);
 
   // *Back*, and a session another tab (or this tab's rail) asked for: picked, on the sub-tab named.
   const sessionAsked = useRef(0);
@@ -334,9 +340,13 @@ export function SessionsTab(): React.JSX.Element {
     sessionAsked.current = req.seq;
     pick(req.session);
     setPinned((p) => (p.includes(req.session) ? p : [...p, req.session]));
-    if (req.sub !== undefined) showSub(req.session, req.sub);
-    const task = req.task;
+    const shows = requestShows(req);
+    if (shows.sub !== undefined) showSub(req.session, shows.sub);
+    const task = shows.task;
     if (task !== undefined) setWorkTasks((m) => new Map(m).set(req.session, task));
+    // The timeline History shows is the request's, and none when it names none: *Back* to a
+    // session's History shows its own history again.
+    setOther(shows.other);
   }, [nav.sessionRequest, pick, showSub]);
   // A timeline link opens the History sub-tab: a session's own history, or a task's or plan's.
   const timelineAsked = useRef(0);
@@ -344,13 +354,15 @@ export function SessionsTab(): React.JSX.Element {
     const req = nav.timelineRequest;
     if (req === undefined || req.seq === timelineAsked.current) return;
     timelineAsked.current = req.seq;
-    if (req.scope === "session") {
+    const asked = otherOf(req);
+    if (asked === undefined) {
       pick(req.id);
       setPinned((p) => (p.includes(req.id) ? p : [...p, req.id]));
       showSub(req.id, subTabFor("event"));
+      setOther(undefined);
       return;
     }
-    setOther({ scope: req.scope, id: req.id });
+    setOther(asked);
     if (shownSession !== undefined) showSub(shownSession, "history");
   }, [nav.timelineRequest, pick, showSub, shownSession]);
 
@@ -489,7 +501,7 @@ export function SessionsTab(): React.JSX.Element {
               name={nameFor(row)}
               need={needOf(row.notify, 0)}
               count={rail?.count ?? 0}
-              onRole={() => showSub(row.session, "agents")}
+              onRole={() => nav.openSession(row.session, { sub: "agents" })}
               {...(shellRoot === undefined ? {} : { onShell: () => shellAt(shellRoot) })}
               {...(owner === undefined ? {} : { onEnd: () => terminals.close(owner.key) })}
             />
@@ -547,26 +559,19 @@ export function SessionsTab(): React.JSX.Element {
               />
             )}
           </aside>
-          {row !== undefined && sub !== "terminal" && (
-            <div className="subtab-page" role="tabpanel" id={`session-sub-${sub}`} aria-label={SUB_TAB_LABEL[sub]}>
-              {sub === "work" && (
+          {page !== undefined && (
+            <div className="subtab-page" role="tabpanel" id={`session-sub-${page}`} aria-label={SUB_TAB_LABEL[page]}>
+              {row !== undefined && page === "work" && (
                 <WorkPage
                   card={card}
                   selected={workTask}
-                  onSelect={(uid) =>
-                    setWorkTasks((m) => {
-                      const next = new Map(m);
-                      if (uid === undefined) next.delete(row.session);
-                      else next.set(row.session, uid);
-                      return next;
-                    })
-                  }
+                  onSelect={openWorkTask}
                   onDesign={(uid) => void openTask(uid)}
                   onTimeline={(uid) => nav.openTimeline("task", uid)}
                 />
               )}
-              {sub === "history" &&
-                (other === undefined ? (
+              {page === "history" &&
+                (row !== undefined && other === undefined ? (
                   <SessionHistoryPanel
                     key={row.session}
                     session={row.session}
@@ -575,15 +580,17 @@ export function SessionsTab(): React.JSX.Element {
                   />
                 ) : (
                   <div className="history-other">
-                    <p className="history-other-bar">
-                      <button type="button" className="work-link" onClick={() => setOther(undefined)}>
-                        This session&apos;s history
-                      </button>
-                    </p>
+                    {row !== undefined && (
+                      <p className="history-other-bar">
+                        <button type="button" className="work-link" onClick={() => nav.openSession(row.session, { sub: "history" })}>
+                          This session&apos;s history
+                        </button>
+                      </p>
+                    )}
                     <TimelinePane shown={shown} naming={(s) => ({ name: names.get(s), card: cards.get(s) })} onRun={(id) => setOverlay({ kind: "output", id })} />
                   </div>
                 ))}
-              {sub === "agents" && (
+              {row !== undefined && page === "agents" && (
                 <div className="agents-page">
                   <AgentsRules card={card} onTask={openWorkTask} />
                 </div>
@@ -645,12 +652,17 @@ export function SubTabRow({
             onClick={() => onPick(t)}
           >
             {SUB_TAB_LABEL[t]}
-            {b?.kind === "count" && (
-              <span className="subtab-count" data-alert={b.alert || undefined}>
-                {b.n}
-              </span>
+            {b !== undefined && (
+              <Explained text={badgeWords(t, b)} focusable={false}>
+                {b.kind === "count" ? (
+                  <span className="subtab-count" data-alert={b.alert || undefined}>
+                    {b.n}
+                  </span>
+                ) : (
+                  <span className="needs-dot" aria-label="something new" />
+                )}
+              </Explained>
             )}
-            {b?.kind === "dot" && <span className="needs-dot" aria-label="something new" />}
           </button>
         );
       })}

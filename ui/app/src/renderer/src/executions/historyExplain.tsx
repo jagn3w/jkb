@@ -28,10 +28,22 @@ export const HISTORY_EXPLAIN = {
   } satisfies Record<JournalChip, string>,
 } as const;
 
-/** Text with an explanation: the dotted underline, and the card on hover or focus. */
-export function Explained({ text, children }: { readonly text: string; readonly children: React.ReactNode }): React.JSX.Element {
+/**
+ * Text with an explanation: the dotted underline, and the card on hover or focus. Inside a control
+ * that takes the focus itself (a sub-tab), `focusable={false}` keeps it out of the tab order: the
+ * card still opens on hover, and the control's own focus shows it.
+ */
+export function Explained({
+  text,
+  children,
+  focusable = true,
+}: {
+  readonly text: string;
+  readonly children: React.ReactNode;
+  readonly focusable?: boolean;
+}): React.JSX.Element {
   return (
-    <span className="explained" tabIndex={0}>
+    <span className="explained" tabIndex={focusable ? 0 : undefined}>
       {children}
       <span className="explain-card" role="tooltip">
         {text}

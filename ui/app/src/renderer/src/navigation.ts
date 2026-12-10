@@ -41,6 +41,8 @@ export interface TimelineRequest {
 export interface SessionAt {
   readonly sub?: SubTab;
   readonly task?: string;
+  /** The task's or plan's timeline its History shows; none means the session's own history. */
+  readonly timeline?: { readonly scope: TimelineScope; readonly id: string };
 }
 
 /** A request to show one session in the Sessions tab; `seq` as for a design. */

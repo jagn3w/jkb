@@ -22,6 +22,9 @@ function readRoles(): Promise<RolesView | undefined> {
 /** What the derived words on this page mean, said once. */
 const EXPLAIN = {
   toolCall: "← this agent is in a tool call right now.",
+  lastStep:
+    "When this agent last recorded a step in jkb: a task move, a claim, a review round, a run request. Typing and tool calls in its terminal don't count.",
+  role: "Where this role comes from",
   rules: "The strategy a task runs decides who approves its design, who lands it, and how its reviews gate it. Each strategy is shown once, with how many of this session's tasks run it.",
   mustAsk: "What this session cannot do itself and has to ask you for: a run request outside its sandbox, and each decision its strategies leave to you alone.",
 } as const;
@@ -80,15 +83,19 @@ export function AgentsRules({ card, onTask }: { readonly card: SessionCard | und
             <span role="columnheader">Agent</span>
             <span role="columnheader">Role</span>
             <span role="columnheader">Task</span>
-            <span role="columnheader">Last event</span>
+            <span role="columnheader">
+              <Explained text={EXPLAIN.lastStep}>Last recorded step</Explained>
+            </span>
           </div>
           {card.agents.map((a) => (
-            <div key={a.agent_id ?? "main"} className="agents-grid-row" role="row" title={roleFromWords(a)}>
+            <div key={a.agent_id ?? "main"} className="agents-grid-row" role="row">
               <span role="cell" className="agent-name">
                 {agentName(a)}
                 {a.live && <span className="agent-live"> ←</span>}
               </span>
-              <span role="cell">{a.role ?? <span className="muted">no role</span>}</span>
+              <span role="cell">
+                <Explained text={`${EXPLAIN.role}: ${roleFromWords(a)}.`}>{a.role ?? "no role"}</Explained>
+              </span>
               <span role="cell" className="agent-task">
                 {a.task === null ? (
                   <span className="muted">—</span>
@@ -99,7 +106,7 @@ export function AgentsRules({ card, onTask }: { readonly card: SessionCard | und
                 )}
               </span>
               <span role="cell" className="muted">
-                {a.last_event_ms === null ? "no event yet" : `${shortSpan(now - a.last_event_ms)} ago`}
+                {a.last_event_ms === null ? "none yet" : `${shortSpan(now - a.last_event_ms)} ago`}
               </span>
             </div>
           ))}

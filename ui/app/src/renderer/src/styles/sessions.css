@@ -264,13 +264,19 @@ button.link:hover {
 .session-header-slot {
   flex: none;
   height: 34px;
+  position: relative;
+  z-index: 12;
 }
 
 .session-subtabs-slot {
   flex: none;
   height: 30px;
+  position: relative;
+  z-index: 11;
   border-bottom: var(--hairline-width) solid var(--hairline);
 }
+
+/* Their explanations' cards and the ⋯ menu open downward over the page: the slots stack above it. */
 
 /*
  * The body: the stage and the needs-you rail side by side, the rail a fixed width whatever it holds
