@@ -1,8 +1,11 @@
 import { strategyLabel, type Strategy } from "@jkb/core";
 
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
+
 /**
  * One muted sentence per picker in the Workflows tab's bar: what the selected agent set is for, and
- * why to choose the selected strategy (its graph's sentence as the tooltip). Either is left out when
+ * why to choose the selected strategy (its graph's name behind its label). Either is left out when
  * the daemon did not send it — an older `jkb serve` has no agent-set sentences — and with neither,
  * nothing is drawn.
  */
@@ -24,8 +27,15 @@ export function PickerSentences({
         </p>
       )}
       {strategy !== undefined && (
-        <p className="muted" data-describes="strategy" title={strategy.graph ?? undefined}>
-          <span className="workflows-describe-label">{strategyLabel(strategy.name)}</span> {strategy.describe}
+        <p className="muted" data-describes="strategy">
+          {strategy.graph === undefined || strategy.graph === null ? (
+            <span className="workflows-describe-label">{strategyLabel(strategy.name)}</span>
+          ) : (
+            <Explained text={EXPLAIN.workflows.strategyGraph(strategy.graph)}>
+              <span className="workflows-describe-label">{strategyLabel(strategy.name)}</span>
+            </Explained>
+          )}{" "}
+          {strategy.describe}
         </p>
       )}
     </div>

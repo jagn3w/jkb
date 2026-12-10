@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 
 import { decodeRoles, workflowOps, type RolesView, type SessionCard } from "@jkb/core";
 
-import { Explained } from "../executions/historyExplain";
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { PHASE_WORDS, agentName, credentialWords, mustAskLine, rulesLine, rulesOf, whoWords } from "./work";
 import { mainAgent, mustAsk, reviewGateWords, roleFromWords, shortSpan } from "./workspace";
 
@@ -18,16 +19,6 @@ function readRoles(): Promise<RolesView | undefined> {
   });
   return rolesRead;
 }
-
-/** What the derived words on this page mean, said once. */
-const EXPLAIN = {
-  toolCall: "← this agent is in a tool call right now.",
-  lastStep:
-    "When this agent last recorded a step in jkb: a task move, a claim, a review round, a run request. Typing and tool calls in its terminal don't count.",
-  role: "Where this role comes from",
-  rules: "The strategy a task runs decides who approves its design, who lands it, and how its reviews gate it. Each strategy is shown once, with how many of this session's tasks run it.",
-  mustAsk: "What this session cannot do itself and has to ask you for: a run request outside its sandbox, and each decision its strategies leave to you alone.",
-} as const;
 
 /**
  * *Agents & rules*, the full page (the Sessions tab design, "Agents & rules shows each fact once"):
@@ -63,16 +54,12 @@ export function AgentsRules({ card, onTask }: { readonly card: SessionCard | und
       <section aria-label="Acts as">
         <h3>Acts as</h3>
         {main === undefined ? (
-          <p className="muted">No ticket or binding names this session&apos;s main agent yet.</p>
+          <p className="muted">No call this session made has named its main agent yet.</p>
         ) : (
           <p className="acts-as">
             <strong>{main.role ?? "no role"}</strong>
             <span className="muted"> · {credentialWords(main)}</span>{" "}
-            <Explained
-              text={`${roleFromWords(main)}.${grants === undefined ? "" : grants.length === 0 ? " It may grant no role." : ` It may start ${grants.join(" and ")} agents inside its own scope${grants.includes("reviewer") ? "" : ", never a reviewer"}.`}`}
-            >
-              ⓘ
-            </Explained>
+            <Explained text={EXPLAIN.agents.actsAs(roleFromWords(main), grants)}>ⓘ</Explained>
           </p>
         )}
       </section>
@@ -84,7 +71,7 @@ export function AgentsRules({ card, onTask }: { readonly card: SessionCard | und
             <span role="columnheader">Role</span>
             <span role="columnheader">Task</span>
             <span role="columnheader">
-              <Explained text={EXPLAIN.lastStep}>Last recorded step</Explained>
+              <Explained text={EXPLAIN.agents.lastStep}>Last recorded step</Explained>
             </span>
           </div>
           {card.agents.map((a) => (
@@ -94,13 +81,13 @@ export function AgentsRules({ card, onTask }: { readonly card: SessionCard | und
                 {a.live && <span className="agent-live"> ←</span>}
               </span>
               <span role="cell">
-                <Explained text={`${EXPLAIN.role}: ${roleFromWords(a)}.`}>{a.role ?? "no role"}</Explained>
+                <Explained text={EXPLAIN.agents.role(roleFromWords(a))}>{a.role ?? "no role"}</Explained>
               </span>
               <span role="cell" className="agent-task">
                 {a.task === null ? (
                   <span className="muted">—</span>
                 ) : (
-                  <button type="button" className="work-link" onClick={() => onTask(a.task as string)}>
+                  <button type="button" className="link" onClick={() => onTask(a.task as string)}>
                     {a.task_title ?? a.task}
                   </button>
                 )}
@@ -113,15 +100,15 @@ export function AgentsRules({ card, onTask }: { readonly card: SessionCard | und
         </div>
         {card.agents.some((a) => a.live) && (
           <p className="muted agents-legend">
-            <Explained text={EXPLAIN.toolCall}>← in a tool call</Explained>
+            <Explained text={EXPLAIN.agents.toolCall}>← in a tool call</Explained>
           </p>
         )}
       </section>
       <section aria-label="Rules">
         <h3>
-          <Explained text={EXPLAIN.rules}>Rules</Explained>
+          <Explained text={EXPLAIN.agents.rules}>Rules</Explained>
         </h3>
-        {blocks.length === 0 && unreadable.length === 0 && <p className="muted">It holds no task, so no strategy applies.</p>}
+        {blocks.length === 0 && unreadable.length === 0 && <p className="muted">It has claimed no task, so no strategy applies.</p>}
         {blocks.map((b) => (
           <details key={b.strategy.name} className="rules-block" open={blocks.length === 1}>
             <summary>{rulesLine(b)}</summary>
@@ -137,13 +124,15 @@ export function AgentsRules({ card, onTask }: { readonly card: SessionCard | und
                   {t.label}: {whoWords(t.roles)}
                 </li>
               ))}
-              <li>review gate: {reviewGateWords(b.strategy)}</li>
+              <li>
+                <Explained text={EXPLAIN.agents.reviewGate}>before it lands</Explained>: {reviewGateWords(b.strategy)}
+              </li>
             </ul>
           </details>
         ))}
         {unreadable.map((h) => (
           <p key={h.uid} className="rules-unreadable">
-            <button type="button" className="work-link" onClick={() => onTask(h.uid)}>
+            <button type="button" className="link" onClick={() => onTask(h.uid)}>
               {h.title}
             </button>
             <span className="muted">: {h.unreadable === null ? "no strategy recorded" : `its strategy cannot be read: ${h.unreadable}`}</span>
@@ -152,7 +141,7 @@ export function AgentsRules({ card, onTask }: { readonly card: SessionCard | und
       </section>
       <section aria-label="Must ask you">
         <h3>
-          <Explained text={EXPLAIN.mustAsk}>Must ask you</Explained>
+          <Explained text={EXPLAIN.agents.mustAsk}>Must ask you</Explained>
         </h3>
         <p className="must-ask">{mustAskLine(mustAsk(card))}</p>
       </section>

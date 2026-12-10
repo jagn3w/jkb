@@ -14,6 +14,8 @@ import {
   type WorkflowGraph,
 } from "@jkb/core";
 
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { estimate, machineGeometry, markerText, nodeMeta, type Font, type Measure, type Point } from "./machineGeometry";
 
 /**
@@ -196,8 +198,8 @@ export function LifecyclePane({
           ))}
         </div>
         <span className="spacer" />
-        <span className="muted lifecycle-note" title={graph.path ?? undefined} data-describes="graph">
-          {graph.describe}
+        <span className="muted lifecycle-note" data-describes="graph">
+          {graph.path === null ? graph.describe : <Explained text={EXPLAIN.workflows.graphPath(graph.path)}>{graph.describe}</Explained>}
         </span>
         <span className="muted lifecycle-note">{strategyLabel(graph.strategy)}</span>
       </header>
@@ -247,7 +249,6 @@ export function LifecyclePane({
                   <text x={l.x + l.w / 2} y={l.y + l.h / 2} textAnchor="middle" dominantBaseline="central" className="graph-edge-label">
                     {labelOf(t)}
                   </text>
-                  <title>{`${edgeLabel(t)}${t.fired_by ? ` (${t.fired_by})` : ""}${t.guarded ? ", guarded" : ""}`}</title>
                 </g>
               );
             })}
@@ -285,7 +286,6 @@ export function LifecyclePane({
                       {meta}
                     </text>
                   )}
-                  <title>{s?.next_step ?? (s?.settled ? "settled" : n.id)}</title>
                 </g>
               );
             })}
@@ -314,12 +314,6 @@ export function LifecyclePane({
                   <text x={b.x + b.w / 2} y={b.y + b.h / 2} textAnchor="middle" dominantBaseline="central" className="machine-marker-label">
                     {markerText(m)}
                   </text>
-                  <title>
-                    {m.groups
-                      .map((g) => `${g.event} ← ${[...new Set(g.rows.map((r) => r.from))].join(", ")}`)
-                      .concat(went > 0 ? [`taken ×${went}`] : [])
-                      .join("\n")}
-                  </title>
                 </g>
               );
             })}

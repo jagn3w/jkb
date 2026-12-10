@@ -386,30 +386,3 @@ export function sessionLabel(c: Pick<SessionCard, "name" | "summary">, time: (ms
       return c.summary.cwd ?? c.summary.session;
   }
 }
-
-/**
- * Where a session's name came from, in one plain sentence: what its hover explains. Only says which
- * rung Rust chose; never chooses one.
- */
-export function nameSource(n: SessionName): string {
-  switch (n.rung) {
-    case "operator":
-      return "The name you gave this session. Rename it from the ⋯ menu; an empty name goes back to the name it would have had.";
-    case "task":
-      return n.more > 0
-        ? `Named after the task it claims, with ${n.more} more it claims too. Rename it from the ⋯ menu to call it something else.`
-        : "Named after the task it claims. Rename it from the ⋯ menu to call it something else.";
-    case "prompt":
-      return "Named after the design prompt it was started from. Rename it from the ⋯ menu to call it something else.";
-    case "claude_title":
-      return "Claude Code's own title for this session: the one claude --resume lists, or a /rename inside Claude. Rename it from the ⋯ menu to call it something else.";
-    case "first_message":
-      return "The first line of your first message, until Claude gives the session a title. Rename it from the ⋯ menu to call it something else.";
-    case "branch":
-      return "Named after its branch: it claims no task and has no title yet. Rename it from the ⋯ menu to call it something else.";
-    case "started":
-      return "Named after its repo and when it started: nothing better is known yet. Rename it from the ⋯ menu to call it something else.";
-    default:
-      return "Named by a newer jkb than this app knows; shown as its directory.";
-  }
-}

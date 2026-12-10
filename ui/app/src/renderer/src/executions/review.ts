@@ -74,27 +74,16 @@ export function clock(ms: number): string {
 }
 
 /**
- * The preview's "checked 14:02", and what that check covered: the words, and their explanation (an
- * explained word, the shell design's dotted underline). `undefined` for a preview with no time.
+ * The preview's "checked 14:02", and what that check covered: the words, and the facts its
+ * explanation (`EXPLAIN.requests.checked`, an explained word) is said from. `undefined` for a preview
+ * with no time.
  */
-export function checkedNote(preview: ExecPreview | undefined, confirmed: boolean): { readonly text: string; readonly explain: string } | undefined {
+export function checkedNote(
+  preview: ExecPreview | undefined,
+  confirmed: boolean,
+): { readonly text: string; readonly facts: { readonly confirmed: boolean; readonly checkedAt: number; readonly computedAt: number } } | undefined {
   if (preview?.checkedAt === undefined) return undefined;
   const checked = clock(preview.checkedAt);
-  const computed = clock(preview.computedAt ?? preview.checkedAt);
-  if (!confirmed) {
-    return {
-      text: `checked ${checked}, re-checking`,
-      explain: `Computed ahead, at ${checked}: the tree pinned and compared with the request's pin, the program file read, and the diff taken. Run waits while it is checked again that the tree is still the pinned one and the program file is unchanged.`,
-    };
-  }
-  if (preview.computedAt !== undefined && preview.computedAt !== preview.checkedAt) {
-    return {
-      text: `checked ${checked}`,
-      explain: `At ${checked} the tree was checked to be still the one this preview shows, and the program file unchanged. The base, the diff and the program file shown were computed at ${computed}; Check again computes them anew.`,
-    };
-  }
-  return {
-    text: `checked ${checked}`,
-    explain: `At ${checked} the tree was pinned and compared with the request's pin, the program file read, and the diff shown taken. Check again computes them anew.`,
-  };
+  const facts = { confirmed, checkedAt: preview.checkedAt, computedAt: preview.computedAt ?? preview.checkedAt };
+  return { text: confirmed ? `checked ${checked}` : `checked ${checked}, re-checking`, facts };
 }

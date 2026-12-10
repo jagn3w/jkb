@@ -16,6 +16,8 @@ import {
   type Writes,
 } from "@jkb/core";
 
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { useTerminals } from "../terminal/TerminalProvider";
 import { contributeSpec } from "./contribute";
 
@@ -133,10 +135,12 @@ export function AgentPanel({
   return (
     <section className="agent-panel" aria-label={`Agent ${agent.name}`}>
       <header className="pane-bar">
-        <h2 title={agent.name}>{agent.name}</h2>
-        <span className="agent-source" data-source={agent.source}>
-          {packaged ? "packaged" : agent.overrides_packaged ? "copy" : "operator's"} · v{agent.version}
-        </span>
+        <h2>{agent.name}</h2>
+        <Explained text={EXPLAIN.workflows.agentSource}>
+          <span className="agent-source" data-source={agent.source}>
+            {packaged ? "packaged" : agent.overrides_packaged ? "copy" : "operator's"} · v{agent.version}
+          </span>
+        </Explained>
       </header>
       <div className="pane-body agent-fields">
         <p className="muted plan-hint">
@@ -207,7 +211,7 @@ export function AgentPanel({
         </div>
         <p className="muted plan-hint agent-role-link">
           What it may do in jkb is its role&apos;s:{" "}
-          <button type="button" className="link-button" title="Open this role in the Roles view" onClick={() => onOpenRole(agent.role)}>
+          <button type="button" className="link" aria-description={EXPLAIN.workflows.openRole} onClick={() => onOpenRole(agent.role)}>
             {agent.role}
           </button>
         </p>
@@ -247,13 +251,7 @@ export function AgentPanel({
               type="button"
               className="bar-button"
               disabled={busy || dirty || !canContribute(agent)}
-              title={
-                dirty
-                  ? "Save first: the contribution exports the saved copy"
-                  : !canContribute(agent)
-                    ? "This copy is the packaged text: there is nothing to contribute"
-                    : "Export to the packaged templates on a branch and open a pull request (in the container)"
-              }
+              aria-description={EXPLAIN.workflows.contribute(dirty ? "dirty" : !canContribute(agent) ? "same" : "ready")}
               onClick={contribute}
             >
               Contribute to jkb

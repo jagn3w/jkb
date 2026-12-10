@@ -12,6 +12,8 @@ import {
 
 import { NO_OUTPUT, appendOutput, plainOutput, runRow, type ContainerOutput, type ContainerRunView } from "../../../shared/containerRun";
 import { EscapedPre } from "../executions/Escaped";
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { liveCwds, loadHolders } from "../sessions/data";
 import { mergeRecords, reattachPlan, recordAttached, tearsDown, type Attached } from "../sessions/reattach";
 import { useTerminals } from "../terminal/TerminalProvider";
@@ -27,11 +29,17 @@ function shortId(id: string): string {
   return id.replace(/^sha256:/, "").slice(0, 12);
 }
 
-/** When, as the operator's locale reads it, with the stored value in the title. */
+/** When, as the operator's locale reads it; the stored value is the element's `dateTime`. */
 function When({ at }: { readonly at: string | null }): React.JSX.Element {
-  if (at === null) return <span className="muted">not stamped</span>;
+  if (at === null) {
+    return (
+      <Explained text={EXPLAIN.container.stamped}>
+        <span className="muted">not stamped</span>
+      </Explained>
+    );
+  }
   const t = new Date(at);
-  return <time dateTime={at} title={at}>{Number.isNaN(t.getTime()) ? at : t.toLocaleString()}</time>;
+  return <time dateTime={at}>{Number.isNaN(t.getTime()) ? at : t.toLocaleString()}</time>;
 }
 
 /** What an image says about itself: the labels the kit's build stamps (D53.8). */
@@ -39,17 +47,21 @@ function Stamp({ image }: { readonly image: ImageStamp | null }): React.JSX.Elem
   if (image === null) return <p className="muted plan-hint">none</p>;
   return (
     <dl className="container-facts">
-      <dt>Image</dt>
+      <dt>
+        <Explained text={EXPLAIN.container.imageId}>Image</Explained>
+      </dt>
       <dd>
-        <code title={image.id}>{shortId(image.id)}</code>
+        <code>{shortId(image.id)}</code>
       </dd>
       <dt>Built</dt>
       <dd>
         <When at={image.builtAt} />
       </dd>
-      <dt>Source</dt>
+      <dt>
+        <Explained text={EXPLAIN.container.source}>Source</Explained>
+      </dt>
       <dd>
-        <code title={image.sourceCommit ?? undefined}>{shortCommit(image.sourceCommit)}</code>
+        <code>{shortCommit(image.sourceCommit)}</code>
         {image.sourceBranch !== null && <span className="muted"> on {image.sourceBranch}</span>}
       </dd>
     </dl>
@@ -219,7 +231,7 @@ export function ContainerTab(): React.JSX.Element {
               className="bar-button"
               data-action={a.id}
               data-ends={a.ends ? "true" : undefined}
-              title={can.enabled ? a.summary : `${a.summary} Unavailable: ${can.why ?? ""}.`}
+              aria-description={EXPLAIN.container.action(a.summary, can.enabled ? undefined : (can.why ?? ""))}
               disabled={!can.enabled || running !== undefined || busy}
               onClick={() => void run(a.id)}
             >
@@ -227,6 +239,16 @@ export function ContainerTab(): React.JSX.Element {
             </button>
           );
         })}
+        <Explained
+          text={EXPLAIN.container.actions(
+            CONTAINER_ACTIONS.map((a) => {
+              const can = availability(a.id, current);
+              return { label: a.label, summary: a.summary, why: can.enabled ? undefined : (can.why ?? "") };
+            }),
+          )}
+        >
+          <span className="muted">what these do</span>
+        </Explained>
         <button type="button" className="bar-button" onClick={() => void load()} disabled={status.kind === "loading"}>
           Refresh
         </button>
@@ -282,18 +304,23 @@ export function ContainerTab(): React.JSX.Element {
                   ) : (
                     <>
                       <dl className="container-facts">
-                        <dt>State</dt>
+                        <dt>
+                          <Explained text={EXPLAIN.container.state}>State</Explained>
+                        </dt>
                         <dd>{current.container.state}</dd>
-                        <dt>Arguments</dt>
+                        <dt>
+                          <Explained text={EXPLAIN.container.args}>Start settings</Explained>
+                        </dt>
                         <dd data-drift={current.drift.args ?? undefined}>
                           {DRIFT_TEXT[current.drift.args ?? "unknown"]}
                           <span className="muted">
                             {" "}
-                            (<code title={current.container.argsHash ?? undefined}>{current.container.argsHash?.slice(0, 12) ?? "none"}</code> vs{" "}
-                            <code title={current.wantArgsHash}>{current.wantArgsHash.slice(0, 12)}</code>)
+                            (<code>{current.container.argsHash?.slice(0, 12) ?? "none"}</code> vs <code>{current.wantArgsHash.slice(0, 12)}</code>)
                           </span>
                         </dd>
-                        <dt>Image</dt>
+                        <dt>
+                          <Explained text={EXPLAIN.container.image}>Image</Explained>
+                        </dt>
                         <dd data-drift={current.drift.image ?? undefined}>{DRIFT_TEXT[current.drift.image ?? "unknown"]} the tag</dd>
                       </dl>
                       <h3>Its image</h3>
@@ -308,7 +335,9 @@ export function ContainerTab(): React.JSX.Element {
                   <Stamp image={current.imageOnDisk} />
                 </section>
                 <section aria-label="The kit">
-                  <h2>Kit</h2>
+                  <h2>
+                    <Explained text={EXPLAIN.container.kit}>Kit</Explained>
+                  </h2>
                   <dl className="container-facts">
                     <dt>Kit</dt>
                     <dd>
@@ -318,7 +347,9 @@ export function ContainerTab(): React.JSX.Element {
                     <dd>
                       <code>{current.checkout ?? "none"}</code>
                     </dd>
-                    <dt>Changed since</dt>
+                    <dt>
+                      <Explained text={EXPLAIN.container.kitChanged}>Changed since</Explained>
+                    </dt>
                     <dd>{current.kitChanged.length === 0 ? "nothing" : current.kitChanged.join(", ")}</dd>
                   </dl>
                 </section>
@@ -354,7 +385,7 @@ function RunRows({ runs, onOutput }: { readonly runs: readonly ContainerRunView[
           <li key={r.id} data-state={row.state}>
             <span className="run-label">{r.label}</span>
             <span className="run-state" data-alert={row.state === "failed" || undefined}>
-              {row.text}
+              <Explained text={EXPLAIN.container.runState}>{row.text}</Explained>
             </span>
             <time className="muted" dateTime={new Date(r.startedAt).toISOString()}>
               {new Date(r.startedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
@@ -365,7 +396,7 @@ function RunRows({ runs, onOutput }: { readonly runs: readonly ContainerRunView[
                 type="button"
                 className="bar-button"
                 disabled={r.stopped}
-                title="Stop it: TERM, then KILL after 10 s. The next action can run once it has ended."
+                aria-description={EXPLAIN.container.stop}
                 onClick={() => void window.jkb.container.stop(r.id)}
               >
                 {r.stopped ? "Stopping…" : "Stop"}

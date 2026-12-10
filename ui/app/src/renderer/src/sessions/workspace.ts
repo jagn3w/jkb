@@ -386,7 +386,7 @@ export function reviewGateWords(s: Pick<StrategyFacts, "repeated_rounds" | "repe
 export function roleFromWords(a: Pick<AgentFacts, "role_from" | "grant" | "agent_type">): string {
   switch (a.role_from) {
     case "credential":
-      return a.grant === null ? "the container credential, attested per call" : `role token (grant ${a.grant})`;
+      return a.grant === null ? "the container credential, checked on each call" : `role token (grant ${a.grant})`;
     case "container_default":
       return "the container credential — assumed: no tool call is in flight, and a session started with a role token acts as that token's role on its next call";
     case "agent_type":

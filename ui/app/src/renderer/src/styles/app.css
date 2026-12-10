@@ -90,7 +90,7 @@ pre {
 /* *Back*: one for the whole app, beside the daemon's status, so no jump scrolls it out of view. */
 .back-button {
   appearance: none;
-  border: var(--hairline-width) solid var(--hairline);
+  border: var(--look-button-frame);
   background: transparent;
   color: var(--ink);
   font: inherit;

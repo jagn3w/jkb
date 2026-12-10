@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ConfirmEnd } from "../ConfirmEnd";
+import { EXPLAIN } from "../explain";
 import { closePlan, closeShellWords, shellEntries } from "../terminal/state";
 import { RestartButton, StatusNote, TargetBadge } from "../terminal/TerminalChrome";
 import { useTerminals } from "../terminal/TerminalProvider";
@@ -78,7 +79,7 @@ export function ShellsTab(): React.JSX.Element {
                 type="button"
                 className="terminal-close"
                 aria-label={`Close ${e.spec.title}`}
-                title="Close: at once when the shell is idle at its prompt; it asks first when a program runs in it"
+                aria-description={EXPLAIN.terminals.closeShell}
                 onClick={(ev) => {
                   ev.stopPropagation();
                   void closeShell(e.key);
@@ -93,7 +94,7 @@ export function ShellsTab(): React.JSX.Element {
           type="button"
           className="terminal-action"
           aria-label="New terminal"
-          title={`New terminal in the container${terminals.roots === undefined ? "" : ` ${terminals.roots.container}`}`}
+          aria-description={EXPLAIN.terminals.newShell(terminals.roots?.container)}
           disabled={terminals.roots === undefined}
           onClick={() => terminals.openShell()}
         >
@@ -103,7 +104,7 @@ export function ShellsTab(): React.JSX.Element {
           type="button"
           className="terminal-action"
           aria-label="New host terminal"
-          title="New login shell on this machine, outside the container: whatever is typed into it runs with your account's full access"
+          aria-description={EXPLAIN.terminals.newHostShell}
           disabled={terminals.roots === undefined}
           onClick={() => terminals.openShell("host")}
         >

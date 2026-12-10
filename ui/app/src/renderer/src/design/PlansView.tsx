@@ -2,6 +2,8 @@ import { useState } from "react";
 
 import { strategyLabel, strategyName, strategyOption, type ExecPlan, type PlanTask } from "@jkb/core";
 
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { useNavigation } from "../navigation";
 import type { Plans } from "./usePlans";
 
@@ -10,8 +12,8 @@ function StepSpans({ spans }: { readonly spans: ExecPlan["steps"][number]["spans
   return (
     <ul className="step-spans" aria-label="Staged spans">
       {spans.map((s) => (
-        <li key={s.uid} data-state={s.state} title={`${s.uid} · ${s.state}`}>
-          {s.text.length > 80 ? `${s.text.slice(0, 79)}…` : s.text}
+        <li key={s.uid} data-state={s.state}>
+          <Explained text={EXPLAIN.design.spanState[s.state]}>{s.text.length > 80 ? `${s.text.slice(0, 79)}…` : s.text}</Explained>
         </li>
       ))}
     </ul>
@@ -49,20 +51,27 @@ export function TaskRow({
         aria-pressed={selected}
         style={{ paddingLeft: `calc(var(--space-2) + ${task.depth} * var(--space-3))` }}
         onClick={() => onSelect(task.uid)}
-        title={finding !== undefined ? `${task.uid} · a review finding of ${finding}` : task.uid}
         data-finding-of={finding}
       >
         {finding !== undefined && (
-          <span className="finding-marker" aria-label="review finding" title="A review finding of the task above">
-            review finding
-          </span>
+          <Explained text={EXPLAIN.design.finding} focusable={false}>
+            <span className="finding-marker" aria-label="review finding">
+              review finding
+            </span>
+          </Explained>
         )}
-        <span className="task-status" data-status={task.status ?? "unknown"}>
-          {task.status ?? "?"}
-        </span>
+        <Explained text={EXPLAIN.design.taskStatus} focusable={false}>
+          <span className="task-status" data-status={task.status ?? "unknown"}>
+            {task.status ?? "?"}
+          </span>
+        </Explained>
         <span className="task-title">{task.title}</span>
         {from !== undefined && <span className="task-from muted">from {from}</span>}
-        {task.claimed_by !== null && <span className="task-claim">claimed</span>}
+        {task.claimed_by !== null && (
+          <Explained text={EXPLAIN.design.claimed} focusable={false}>
+            <span className="task-claim">claimed</span>
+          </Explained>
+        )}
       </button>
     </li>
   );
@@ -85,13 +94,8 @@ function PlanCard({
   return (
     <article className="plan-card" data-archived={plan.archived}>
       <header>
-        <h3 title={plan.uid}>{plan.title}</h3>
-        <button
-          type="button"
-          className="bar-button"
-          onClick={() => nav.openTimeline("plan", plan.uid)}
-          title="Open, in progress and done over time, in the Sessions tab's timeline"
-        >
+        <h3>{plan.title}</h3>
+        <button type="button" className="link" data-leaves onClick={() => nav.openTimeline("plan", plan.uid)} aria-description={EXPLAIN.design.planTimeline}>
           Timeline
         </button>
         {onPlay !== undefined && (
@@ -108,7 +112,7 @@ function PlanCard({
         <ol className="plan-steps">
           {plan.steps.map((step) => (
             <li key={step.uid}>
-              <div className="step-text" title={step.uid}>
+              <div className="step-text">
                 {step.text}
               </div>
               <StepSpans spans={step.spans} />
@@ -133,19 +137,19 @@ function PlanCard({
 export function StrategyPicker({ plans }: { readonly plans: Plans }): React.JSX.Element {
   const { strategies, strategy, setStrategy } = plans;
   return (
-    <label className="picker" title="The workflow strategy a Play pins its tasks to">
-      <span>Strategy</span>
+    <label className="picker">
+      <Explained text={EXPLAIN.design.strategyPicker}>Strategy</Explained>
       <select
         value={strategy ?? ""}
         disabled={strategies === undefined}
         onChange={(e) => setStrategy(e.target.value === "" ? undefined : e.target.value)}
         aria-label="Strategy"
       >
-        <option value="" title="Pins nothing: each task keeps its own strategy, the default when unpinned">
+        <option value="">
           Each task's own{strategies === undefined ? "" : ` (default ${strategyLabel(strategies.default)})`}
         </option>
         {(strategies?.strategies ?? []).map((s) => (
-          <option key={s.name} value={strategyName(s.name)} title={s.describe}>
+          <option key={s.name} value={strategyName(s.name)}>
             {strategyOption(s, strategies?.default ?? "")}
           </option>
         ))}

@@ -36,7 +36,7 @@ export function WorkflowLegend({ graph }: { readonly graph: WorkflowGraph | unde
   };
   return (
     <section className="workflows-legend" aria-label="Legend">
-      <button type="button" className="link-button workflows-legend-toggle" aria-expanded={open} aria-controls="workflows-legend-body" onClick={toggle}>
+      <button type="button" className="bar-button workflows-legend-toggle" aria-expanded={open} aria-controls="workflows-legend-body" onClick={toggle}>
         <span aria-hidden="true">{open ? "▾ " : "▸ "}</span>
         Legend
       </button>

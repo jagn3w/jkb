@@ -475,26 +475,6 @@ export function railOf(input: {
   return { requests, tasks, failures, count: requests.length + tasks.length + failures.length };
 }
 
-/** What a badge means, said on the badge itself: every derived count explains itself. */
-export function badgeWords(tab: SubTab, b: Badge): string {
-  if (b.kind === "dot") return "A run of this session failed and you have not opened its output. Its row in History, under Runs, has the same dot.";
-  const n = b.n;
-  switch (tab) {
-    case "terminal":
-      return `${n === 1 ? "1 thing waits" : `${n} things wait`} on you, listed in the rail beside the terminal: run requests to review, tasks whose next step only you can take, and failed runs you have not opened.`;
-    case "work":
-      return `${n === 1 ? "1 task waits" : `${n} tasks wait`} on a decision only you can make under its strategy: approving its design, or landing it.`;
-    default:
-      return `${n} new here.`;
-  }
-}
-
-/** What a group's state words mean: the explanation behind "implementer working ←", "no reviewer on it", "review round 2". */
-export const GROUP_STATE_EXPLAIN =
-  "Who is on this group's work: each agent bound to one of its tasks, by role, with ← while it is in a tool call. " +
-  "\"no implementer on it\" or \"no reviewer on it\": a task is implementing or in review, and no agent of this session is bound to it. " +
-  "\"review round N\": how many review rounds are recorded for its tasks.";
-
 /** A sub-tab's count, or a dot, on the sub-tab row: what is new or waiting there. */
 export type Badge = { readonly kind: "count"; readonly n: number; readonly alert: boolean } | { readonly kind: "dot" };
 

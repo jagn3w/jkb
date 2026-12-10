@@ -31,6 +31,8 @@ import { UnplannedView } from "../design/UnplannedView";
 import { useUnplanned } from "../design/useUnplanned";
 import { ThreadMargin } from "../design/ThreadMargin";
 import { useSidebarWidth } from "../design/useSidebarWidth";
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { useThreads } from "../design/useThreads";
 import { usePlans } from "../design/usePlans";
 import type { DesignSession, SessionBridge, SyncStatus } from "../design/session";
@@ -282,39 +284,31 @@ function DesignView({
     tasks: plans.listing.kind === "loaded" ? plans.open : undefined,
     prompts,
   };
-  const countTitle: Record<View, string> = {
-    design: "unreviewed passages",
-    plans: "live plans",
-    tasks: "open tasks",
-    prompts: "prompts",
-  };
-
   return (
     <div className="design-view">
       <header className="design-head">
         <div className="design-title-row">
-          <h2 title={design.uid}>{design.title}</h2>
+          <h2>{design.title}</h2>
           <span className="spacer" />
           <ul className="state-legend" aria-label="Span states">
             {SPAN_STATES.map((s) => (
               <li key={s} data-state={s}>
-                {s.toLowerCase()}
+                <Explained text={EXPLAIN.design.spanState[s]}>{s.toLowerCase()}</Explained>
               </li>
             ))}
           </ul>
           {session !== undefined && (
-            <span
-              className="sync-status"
-              data-state={session.status.kind}
-              title={
-                session.status.kind === "retrying" || session.status.kind === "failed"
-                  ? session.status.message
-                  : (session.feedProblem ?? `${design.uid} · ${session.current?.version ?? ""}`)
-              }
+            <Explained
+              text={EXPLAIN.design.sync(
+                session.status.kind,
+                session.status.kind === "retrying" || session.status.kind === "failed" ? session.status.message : session.feedProblem,
+              )}
             >
-              {STATUS_LABEL[session.status.kind]}
-              {session.feedProblem !== undefined && session.status.kind !== "failed" ? " · not live" : ""}
-            </span>
+              <span className="sync-status" data-state={session.status.kind}>
+                {STATUS_LABEL[session.status.kind]}
+                {session.feedProblem !== undefined && session.status.kind !== "failed" ? " · not live" : ""}
+              </span>
+            </Explained>
           )}
           <button
             type="button"
@@ -324,7 +318,7 @@ function DesignView({
               setRetiring((r) => !r);
               setRefusal(undefined);
             }}
-            title="Retire this design: it leaves the list, and nothing is deleted"
+            aria-description={EXPLAIN.design.retire}
           >
             Retire…
           </button>
@@ -385,9 +379,11 @@ function DesignView({
             >
               {VIEW_LABEL[v]}
               {counts[v] !== undefined && (
-                <span className="view-count" data-zero={counts[v] === 0} title={`${counts[v]} ${countTitle[v]}`}>
-                  {counts[v]}
-                </span>
+                <Explained text={EXPLAIN.design.viewCount[v]} focusable={false}>
+                  <span className="view-count" data-zero={counts[v] === 0}>
+                    {counts[v]}
+                  </span>
+                </Explained>
               )}
             </button>
           ))}
@@ -711,7 +707,7 @@ export function DesignTab(): React.JSX.Element {
         aria-orientation="vertical"
         aria-label="Resize the design list"
         aria-valuenow={sidebar.width}
-        title="Drag to resize; double-click for the default width"
+        aria-description={EXPLAIN.design.resize}
         style={{ left: sidebar.width }}
         {...sidebar.handle}
       />

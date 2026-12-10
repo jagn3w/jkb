@@ -333,7 +333,7 @@
   font-size: var(--text-sm);
   color: var(--ink-muted);
   background: transparent;
-  border: var(--hairline-width) solid var(--hairline);
+  border: var(--look-button-frame);
   border-radius: var(--radius);
   padding: 2px var(--space-2);
   cursor: pointer;
@@ -520,6 +520,12 @@
   border-radius: 1px;
 }
 
+/* The bar is explained (`explainedDom`): its explained wrapper stands as tall as the line. */
+.cm-state-gutter .explained-mark {
+  display: block;
+  height: 100%;
+}
+
 .cm-state-bar-proposed { background: var(--accent-proposed); }
 .cm-state-bar-approved { background: var(--accent-approved); }
 .cm-state-bar-staged { background: var(--accent-staged); }
@@ -545,8 +551,10 @@
 
 .cm-selection-actions button {
   appearance: none;
-  width: 28px;
   height: 28px;
+  padding: 0 var(--space-2);
+  text-align: left;
+  white-space: nowrap;
   font-family: var(--font-ui);
   font-size: var(--text-md);
   line-height: 1;
@@ -566,7 +574,7 @@
   font-weight: 700;
 }
 
-/* Approve for a caller who is not the operator, or while an action is being sent: the title says why. */
+/* Approve for a caller who is not the operator, or while an action is being sent: the note under it says why. */
 .cm-selection-actions button:disabled {
   opacity: 0.4;
   cursor: not-allowed;
@@ -574,6 +582,15 @@
 
 .cm-selection-actions button:disabled:hover {
   background: transparent;
+}
+
+.cm-selection-note {
+  max-width: 24ch;
+  margin: 0;
+  padding: 0 var(--space-2) 2px;
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
 }
 
 /* ---- the thread margin ---------------------------------------------------------------------- */

@@ -33,6 +33,7 @@ const queue = await load(path.join(src, "renderer", "src", "executions", "queue.
 const feed = await load(path.join(src, "main", "execFeed.ts"));
 const prefetch = await load(path.join(src, "main", "execPrefetch.ts"));
 const review = await load(path.join(src, "renderer", "src", "executions", "review.ts"));
+const { EXPLAIN } = await load(path.join(src, "renderer", "src", "explain.ts"));
 const pty = require("node-pty");
 
 const PIN = { head: "a".repeat(40), changes: "b".repeat(64) };
@@ -1364,7 +1365,7 @@ test("Review & run opens on the prefetched preview at once; Run waits for the re
   assert.notEqual(re.preview.nonce, opened.nonce);
   assert.equal(re.preview.computedAt, opened.computedAt, "the diff shown is the prefetched one");
   assert.equal(review.reviewBlocked(re.preview, true), undefined, "confirmed: Run is enabled");
-  assert.match(review.checkedNote(re.preview, true).explain, /checked to be still the one this preview shows/);
+  assert.match(EXPLAIN.requests.checked(review.checkedNote(re.preview, true).facts), /checked to be still the one this preview shows/);
   // Run names the preview on screen: the re-checked one, not the prefetched one it replaced.
   const shown = (p) => ({ hostDir: p.hostDir, program: p.program, preview: p.nonce });
   const stale = await runner.run(row.id, shown(opened));

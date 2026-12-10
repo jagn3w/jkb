@@ -9,6 +9,8 @@ import {
   type DesignPromptRecord,
 } from "@jkb/core";
 
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { useTerminals } from "../terminal/TerminalProvider";
 import { launchSpec, resumeSpec } from "./launch";
 
@@ -165,25 +167,20 @@ export function PromptsPane({
             {listing.prompts.map((p) => (
               <li key={p.uid} className="prompt-row">
                 <div className="prompt-head">
-                  <span className="prompt-launch" data-launch={p.launch}>
-                    {p.launch}
-                  </span>
-                  <span className="prompt-title" title={p.title}>
-                    {p.title}
-                  </span>
-                  <button
-                    type="button"
-                    className="bar-button"
-                    onClick={() => resume(p)}
-                    title={`claude --resume ${p.session} in ${p.cwd}`}
-                  >
+                  <Explained text={EXPLAIN.design.launch}>
+                    <span className="prompt-launch" data-launch={p.launch}>
+                      {p.launch}
+                    </span>
+                  </Explained>
+                  <span className="prompt-title">{p.title}</span>
+                  <button type="button" className="bar-button" onClick={() => resume(p)} aria-description={EXPLAIN.design.resumePrompt}>
                     Resume
                   </button>
                 </div>
                 <div className="prompt-meta muted">
                   <time dateTime={p.created_at}>{when(p.created_at)}</time>
-                  {p.subject !== null && <span title={p.subject}> · {p.subject}</span>}
-                  <span title={p.cwd}> · {p.cwd}</span>
+                  {p.subject !== null && <span> · {p.subject}</span>}
+                  <span> · {p.cwd}</span>
                 </div>
               </li>
             ))}

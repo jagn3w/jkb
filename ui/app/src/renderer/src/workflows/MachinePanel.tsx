@@ -15,6 +15,8 @@ import {
   type WorkflowGraph,
 } from "@jkb/core";
 
+import { Explained } from "../Explained";
+import { EXPLAIN, explainFact } from "../explain";
 import { edgeLabel } from "./LifecyclePane";
 import { markerText } from "./machineGeometry";
 
@@ -54,7 +56,7 @@ function Row({
   return (
     <li className="machine-row" data-reconciled={t.reconciled ? "true" : undefined} data-taken={taken?.has(rowKey(t.from, t.event)) ? "true" : undefined}>
       {drawn ? (
-        <button type="button" className="link-button" onClick={() => onSelect({ kind: "edge", machine, from: t.from, event: t.event })}>
+        <button type="button" className="link" onClick={() => onSelect({ kind: "edge", machine, from: t.from, event: t.event })}>
           {words}
         </button>
       ) : (
@@ -86,7 +88,9 @@ function Rows({
 }): React.JSX.Element {
   return (
     <section className="machine-rows" aria-label={title}>
-      <h3>{title}</h3>
+      <h3>
+        <Explained text={EXPLAIN.workflows.rows(title)}>{title}</Explained>
+      </h3>
       {rows.length === 0 ? (
         <p className="muted plan-hint">{empty}</p>
       ) : (
@@ -100,11 +104,12 @@ function Rows({
   );
 }
 
-/** A labelled value in the panel's facts list. */
+/** A labelled value in the panel's facts list; its label explains itself (`explainFact`). */
 function Fact({ name, children }: { readonly name: string; readonly children: React.ReactNode }): React.JSX.Element {
+  const explained = explainFact(name);
   return (
     <>
-      <dt>{name}</dt>
+      <dt>{explained === undefined ? name : <Explained text={explained}>{name}</Explained>}</dt>
       <dd>{children}</dd>
     </>
   );
@@ -134,7 +139,7 @@ function Actor({
           {templates.length === 0
             ? `no agent template acts as ${role}`
             : templates.map((a) => (
-                <button key={a.name} type="button" className="link-button" onClick={() => onOpenAgent?.(a.name)}>
+                <button key={a.name} type="button" className="link" onClick={() => onOpenAgent?.(a.name)}>
                   {a.name}
                 </button>
               ))}
@@ -236,7 +241,7 @@ export function MachinePanel({
       ) : (
         <dl className="machine-facts">
           <Fact name="from">
-            <button type="button" className="link-button" onClick={() => select({ kind: "state", machine, name: t.from })}>
+            <button type="button" className="link" onClick={() => select({ kind: "state", machine, name: t.from })}>
               {t.from}
             </button>
           </Fact>
@@ -247,7 +252,7 @@ export function MachinePanel({
             {t.to === null ? (
               `${STATED}: the operator names the destination`
             ) : (
-              <button type="button" className="link-button" onClick={() => select({ kind: "state", machine, name: t.to as string })}>
+              <button type="button" className="link" onClick={() => select({ kind: "state", machine, name: t.to as string })}>
                 {t.to}
               </button>
             )}
@@ -275,7 +280,7 @@ export function MachinePanel({
         <>
           <dl className="machine-facts">
             <Fact name="to">
-              <button type="button" className="link-button" onClick={() => select({ kind: "state", machine, name: target })}>
+              <button type="button" className="link" onClick={() => select({ kind: "state", machine, name: target })}>
                 {target}
               </button>
             </Fact>
@@ -297,7 +302,7 @@ export function MachinePanel({
                 <ul>
                   {g.rows.map((r) => (
                     <li key={rowKey(r.from, r.event)} className="machine-row" data-taken={taken?.has(rowKey(r.from, r.event)) ? "true" : undefined}>
-                      <button type="button" className="link-button" onClick={() => select({ kind: "state", machine, name: r.from })}>
+                      <button type="button" className="link" onClick={() => select({ kind: "state", machine, name: r.from })}>
                         {r.from}
                       </button>
                       <span className="muted">
@@ -325,7 +330,7 @@ export function MachinePanel({
       }}
     >
       <header className="pane-bar">
-        <h2 title={title} ref={heading} tabIndex={-1}>
+        <h2 ref={heading} tabIndex={-1}>
           {title}
         </h2>
         <span className="spacer" />

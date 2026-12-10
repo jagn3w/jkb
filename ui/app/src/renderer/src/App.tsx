@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { DaemonStatus } from "./DaemonStatus";
+import { Explained } from "./Explained";
+import { EXPLAIN } from "./explain";
 import { RequestsProvider, useRequests } from "./executions/RequestsProvider";
 import {
   BackHistory,
@@ -120,7 +122,11 @@ const dotId = (tab: TabId): string => `tab-${tab}-needs`;
 function TabDot({ tab, dotted }: { readonly tab: TabId; readonly dotted: ReadonlySet<string> }): React.JSX.Element | null {
   if (tab !== "sessions" || dotted.size === 0) return null;
   const said = dotted.size === 1 ? "1 session needs you" : `${dotted.size} sessions need you`;
-  return <span id={dotId(tab)} className="needs-dot" aria-hidden="true" aria-label={said} title={said} />;
+  return (
+    <Explained text={EXPLAIN.app.tabDot(dotted.size)} focusable={false} mark>
+      <span id={dotId(tab)} className="needs-dot" aria-hidden="true" aria-label={said} />
+    </Explained>
+  );
 }
 
 function Shell({

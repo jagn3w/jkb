@@ -31,6 +31,8 @@ import {
 
 import { SPAN_STATES, type SpanState, type StateMap } from "@jkb/core";
 
+import { EXPLAIN } from "../explain";
+import { explainedDom } from "../explainedDom";
 import { APPROVE_BUSY } from "./approve";
 
 // ---- live preview -----------------------------------------------------------------------------
@@ -172,8 +174,7 @@ class RemovedWords extends WidgetType {
     const el = document.createElement("span");
     el.className = "cm-state-removed";
     el.textContent = this.text;
-    el.title = "Removed since the span was approved: it reads PROPOSED until re-approved";
-    return el;
+    return explainedDom(el, EXPLAIN.design.removed);
   }
   override ignoreEvent(): boolean {
     return true;
@@ -254,8 +255,7 @@ class StateMarker extends GutterMarker {
   override toDOM(): Node {
     const el = document.createElement("span");
     el.className = `cm-state-bar cm-state-bar-${this.state.toLowerCase()}`;
-    el.title = this.state;
-    return el;
+    return explainedDom(el, EXPLAIN.design.spanState[this.state], true);
   }
 }
 
@@ -299,7 +299,7 @@ export interface SelectionActions {
   readonly approve: (from: number, to: number) => void;
   /**
    * Why Approve cannot be pressed now — the caller is not the operator, or an action on this design
-   * is still being sent — shown as the disabled icon's title. `undefined` when it can.
+   * is still being sent — said under the actions while it is disabled. `undefined` when it can.
    */
   readonly approveBlocked?: string | undefined;
   readonly discuss: (from: number, to: number) => void;
@@ -310,10 +310,11 @@ export const refreshActions = StateEffect.define<null>();
 
 type Action = "comment" | "approve" | "discuss";
 
-const ICONS: Record<Action, { readonly glyph: string; readonly title: string }> = {
-  comment: { glyph: "💬", title: "Comment: start a thread on the selected words" },
-  approve: { glyph: "✓", title: "Approve exactly the selected words" },
-  discuss: { glyph: "✦", title: "Discuss the selected text with Claude" },
+/** Each action's glyph and its word: a button says what it does on its face, never in a hover. */
+const ICONS: Record<Action, { readonly glyph: string; readonly word: string }> = {
+  comment: { glyph: "💬", word: "Comment" },
+  approve: { glyph: "✓", word: "Approve" },
+  discuss: { glyph: "✦", word: "Discuss" },
 };
 
 /**
@@ -321,7 +322,7 @@ const ICONS: Record<Action, { readonly glyph: string; readonly title: string }> 
  * of the selection's first line, like Google Docs — *Comment*, *Approve* (the operator's) and
  * *Discuss*, which used to be a button floating over the selection. Not offered while `enabled()`
  * is false — before the design has loaded, and once its session has stopped. Approve is shown to
- * everyone, disabled with the reason as its title while `approveBlocked` says why; a
+ * everyone, disabled with the reason said under the actions while `approveBlocked` says why; a
  * [`refreshActions`] effect redraws it when that changes.
  */
 export function selectionActions(actions: () => SelectionActions, enabled: () => boolean = () => true): Extension {
@@ -341,9 +342,8 @@ export function selectionActions(actions: () => SelectionActions, enabled: () =>
           const button = document.createElement("button");
           button.type = "button";
           button.dataset["action"] = key;
-          button.textContent = ICONS[key].glyph;
-          button.title = blocked ?? ICONS[key].title;
-          button.setAttribute("aria-label", ICONS[key].title);
+          button.textContent = `${ICONS[key].glyph} ${ICONS[key].word}`;
+          button.setAttribute("aria-description", EXPLAIN.design.selection[key]);
           if (blocked !== undefined) {
             button.disabled = true;
             button.setAttribute("aria-disabled", "true");
@@ -357,6 +357,13 @@ export function selectionActions(actions: () => SelectionActions, enabled: () =>
             if (blocked === undefined) run(sel.from, sel.to);
           });
           dom.appendChild(button);
+          // Why Approve cannot be pressed, said where it is seen; a send in flight says nothing.
+          if (blocked !== undefined && blocked !== APPROVE_BUSY) {
+            const note = document.createElement("p");
+            note.className = "cm-selection-note";
+            note.textContent = blocked;
+            dom.appendChild(note);
+          }
         }
         return { dom };
       },

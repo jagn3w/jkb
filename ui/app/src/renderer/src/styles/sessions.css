@@ -37,23 +37,6 @@
   white-space: nowrap;
 }
 
-button.link {
-  appearance: none;
-  background: none;
-  border: none;
-  padding: 0;
-  font: inherit;
-  color: inherit;
-  text-decoration: underline;
-  text-decoration-color: var(--hairline-strong);
-  text-underline-offset: 2px;
-  cursor: pointer;
-}
-
-button.link:hover {
-  text-decoration-color: var(--ink);
-}
-
 .sessions-tab {
   --rail-width: 300px;
   position: relative;
@@ -503,21 +486,7 @@ button.link:hover {
   font-weight: 600;
 }
 
-/* A link goes somewhere: full ink, a solid underline, the pointer; ↗ when it leaves the tab. */
-.work-link {
-  appearance: none;
-  padding: 0;
-  font: inherit;
-  color: var(--ink);
-  background: none;
-  border: none;
-  text-align: left;
-  text-decoration: underline solid var(--ink);
-  text-underline-offset: 2px;
-  cursor: pointer;
-}
-
-.work-link.needs-text {
+.link.needs-text {
   color: var(--alert);
 }
 

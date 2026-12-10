@@ -2,20 +2,11 @@ import { useEffect, useState } from "react";
 
 import { decodeTaskDetail, planOps, type Hold, type SessionCard, type TaskDetail } from "@jkb/core";
 
-import { Explained } from "../executions/historyExplain";
-import { GROUP_STATE_EXPLAIN, PHASE_WORDS, landedLine, phaseBar, waitsOnWords, workTree, type PhaseBar, type TaskRow, type WorkGroup } from "./work";
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
+import { PHASE_WORDS, landedLine, phaseBar, waitsOnWords, workTree, type PhaseBar, type TaskRow, type WorkGroup } from "./work";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
-
-/** What the Work page's derived words mean, said once. */
-const EXPLAIN = {
-  landing:
-    "The branch this work lands on, as its tasks last recorded: usually a staging or integration branch, which reaches main by a pull request. How many commits it is ahead of main is not shown: jkb serve does not read git.",
-  noLanding: "These tasks record no branch to land on yet: no session has started their work with a target.",
-  glyph: "● this session holds the task's claim. ○ one of its agents works on it, and the session holds no claim.",
-  you: "Its current step is a decision only you can make under its strategy: approving its design, or landing it.",
-  landed: "Groups whose every task has landed, folded into one line.",
-} as const;
 
 /** The five-step progress bar, from the strategy's phases. */
 export function PhaseBarView({ bar }: { readonly bar: PhaseBar }): React.JSX.Element {
@@ -47,25 +38,37 @@ export function TaskRowView({
   return (
     <li className="task-row" data-claimed={row.claimed ? "true" : "false"} data-selected={selected || undefined}>
       <span className="task-glyph" aria-label={row.claimed ? "claimed" : "worked by an agent"}>
-        {row.glyph}
+        <Explained text={EXPLAIN.work.glyph} mark>
+          {row.glyph}
+        </Explained>
       </span>
-      <button type="button" className="work-link task-title" onClick={() => onOpen(row.uid)} aria-current={selected || undefined}>
+      <button type="button" className="link task-title" onClick={() => onOpen(row.uid)} aria-current={selected || undefined}>
         {row.title}
       </button>
       <PhaseBarView bar={row.bar} />
       <span className="task-phase">
-        <Explained text={`Phase: ${row.rawPhase}${row.strategy === null ? "" : `, under ${row.strategy}`}. ${row.uid}`}>{row.phase}</Explained>
+        <Explained text={EXPLAIN.work.phase(row.rawPhase, row.strategy)}>{row.phase}</Explained>
       </span>
       <span className="task-right">
-        {row.right.kind === "you" && <span className="needs-text">waiting on you: {row.right.what}</span>}
+        {row.right.kind === "you" && (
+          <span className="needs-text">
+            <Explained text={EXPLAIN.work.you}>waiting on you</Explained>: {row.right.what}
+          </span>
+        )}
         {row.right.kind === "agent" && (
           <span className="muted">
-            {row.right.name}
-            {row.right.live && " ←"}
+            <Explained text={EXPLAIN.work.agentOnIt}>
+              {row.right.name}
+              {row.right.live && " ←"}
+            </Explained>
           </span>
         )}
       </span>
-      {waits !== undefined && <span className="task-waits muted">{waits}</span>}
+      {waits !== undefined && (
+        <span className="task-waits muted">
+          <Explained text={EXPLAIN.work.waits}>{waits}</Explained>
+        </span>
+      )}
     </li>
   );
 }
@@ -74,11 +77,17 @@ function Group({ group, selected, onOpen }: { readonly group: WorkGroup; readonl
   return (
     <div className="work-group">
       <p className="work-group-head">
-        {group.branch === null ? <span className="muted">no branch recorded</span> : <code>{group.branch}</code>}
+        {group.branch === null ? (
+          <span className="muted">
+            <Explained text={EXPLAIN.work.noBranch}>no branch recorded</Explained>
+          </span>
+        ) : (
+          <code>{group.branch}</code>
+        )}
         {group.state !== "" && (
           <span className="muted">
             {" · "}
-            <Explained text={GROUP_STATE_EXPLAIN}>{group.state}</Explained>
+            <Explained text={EXPLAIN.work.groupState}>{group.state}</Explained>
           </span>
         )}
       </p>
@@ -125,10 +134,10 @@ function TaskDetailView({
         ))}
       </ol>
       <p className="work-detail-links">
-        <button type="button" className="work-link" onClick={() => onDesign(hold.uid)}>
-          Open in design ↗
+        <button type="button" className="link" data-leaves onClick={() => onDesign(hold.uid)}>
+          Open in design
         </button>
-        <button type="button" className="work-link" onClick={() => onTimeline(hold.uid)}>
+        <button type="button" className="link" onClick={() => onTimeline(hold.uid)}>
           Its timeline
         </button>
       </p>
@@ -143,8 +152,15 @@ function TaskDetailView({
         <ul className="work-findings">
           {shown.value.findings.map((f) => (
             <li key={f.uid} data-must-fix={f.must_fix || undefined}>
-              {f.must_fix && <strong>must-fix </strong>}
-              {f.title} <span className="muted">· {f.status ?? "open"}</span>
+              {f.must_fix && (
+                <strong>
+                  <Explained text={EXPLAIN.work.mustFix}>must-fix</Explained>{" "}
+                </strong>
+              )}
+              {f.title}{" "}
+              <span className="muted">
+                · <Explained text={EXPLAIN.work.findingStatus}>{f.status ?? "open"}</Explained>
+              </span>
             </li>
           ))}
         </ul>
@@ -192,33 +208,38 @@ export function WorkPage({
   return (
     <div className="work-page" data-detail={held !== undefined || undefined}>
       <div className="work-tree">
-        {tree.length === 0 && <p className="muted plan-hint">This session holds no task, and none of its agents works on one.</p>}
+        {tree.length === 0 && <p className="muted plan-hint">This session has claimed no task, and none of its agents works on one.</p>}
         {tree.map((l) => (
           <section key={l.onto ?? ""} className="work-landing" aria-label={l.onto === null ? "Not landing yet" : `Landing on ${l.onto}`}>
             <h3 className="work-landing-head">
               {l.onto === null ? (
-                <Explained text={EXPLAIN.noLanding}>Not landing anywhere yet</Explained>
+                <Explained text={EXPLAIN.work.noLanding}>Not landing anywhere yet</Explained>
               ) : (
                 <>
-                  <Explained text={EXPLAIN.landing}>Lands on</Explained> <code>{l.onto}</code>
+                  <Explained text={EXPLAIN.work.landing}>Lands on</Explained> <code>{l.onto}</code>
                 </>
               )}
-              {l.pr !== null && <span className="muted"> · PR #{l.pr}</span>}
+              {l.pr !== null && (
+                <span className="muted">
+                  {" · "}
+                  <Explained text={EXPLAIN.work.pr}>PR #{l.pr}</Explained>
+                </span>
+              )}
             </h3>
             {l.groups.map((g) => (
               <Group key={g.key} group={g} selected={selected} onOpen={onSelect} />
             ))}
             {l.landed.length > 0 && (
               <p className="work-landed muted">
-                <Explained text={EXPLAIN.landed}>{landedLine(l.landed)}</Explained>
+                <Explained text={EXPLAIN.work.landed}>{landedLine(l.landed)}</Explained>
               </p>
             )}
           </section>
         ))}
         {tree.length > 0 && (
           <p className="muted work-legend">
-            <Explained text={EXPLAIN.glyph}>● claimed · ○ an agent&apos;s</Explained> ·{" "}
-            <Explained text={EXPLAIN.you}>waiting on you</Explained>
+            <Explained text={EXPLAIN.work.glyph}>● claimed · ○ an agent&apos;s</Explained> ·{" "}
+            <Explained text={EXPLAIN.work.you}>waiting on you</Explained>
           </p>
         )}
       </div>

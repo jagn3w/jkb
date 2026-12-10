@@ -3,6 +3,9 @@ import { useEffect, useRef } from "react";
 
 import { passageAt, stepPassage, type Passage } from "@jkb/core";
 
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
+
 /** Whether a key press belongs to something the user is typing in, which `n` and `p` leave alone. */
 function typing(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -85,17 +88,17 @@ export function ReviewBar({
   return (
     <div className="review-bar" ref={bar} role="toolbar" aria-label="Unreviewed passages">
       {count === undefined ? (
-        <span className="muted">Reading spans…</span>
+        <span className="muted">Reading passages…</span>
       ) : count === 0 ? (
         <span className="review-count" data-clean="true">
           Nothing unreviewed
         </span>
       ) : (
-        <span className="review-count">
-          {current === undefined ? `${count} unreviewed` : `${current + 1} of ${count} unreviewed`}
-        </span>
+        <Explained text={EXPLAIN.design.unreviewed}>
+          <span className="review-count">{current === undefined ? `${count} unreviewed` : `${current + 1} of ${count} unreviewed`}</span>
+        </Explained>
       )}
-      <button type="button" className="bar-button" disabled={!count} onClick={() => go(-1)} title="Previous unreviewed passage (p)">
+      <button type="button" className="bar-button" disabled={!count} onClick={() => go(-1)} aria-keyshortcuts="p" aria-description={EXPLAIN.design.previous}>
         ‹ Previous
       </button>
       <button
@@ -103,7 +106,8 @@ export function ReviewBar({
         className="bar-button"
         disabled={count === undefined || (atEnd && nextDesign === undefined)}
         onClick={() => go(1)}
-        title={atEnd && nextDesign !== undefined ? `Open ${nextDesign} (n)` : "Next unreviewed passage (n)"}
+        aria-keyshortcuts="n"
+        aria-description={EXPLAIN.design.next(atEnd ? nextDesign : undefined)}
       >
         {atEnd && nextDesign !== undefined ? `Next design: ${nextDesign} ›` : "Next ›"}
       </button>

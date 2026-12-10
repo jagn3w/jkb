@@ -27,7 +27,8 @@ import { useJump } from "../sessions/jump";
 import type { Rail } from "../sessions/work";
 import { commandLine, dirTailShown, historyStatus, runDuration } from "./command";
 import { DiffPre, EscapedPre, Segments } from "./Escaped";
-import { Explained } from "./historyExplain";
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { ClickGate, declineOp } from "./queue";
 import { useRequests } from "./RequestsProvider";
 import { argvFreshness, checkedNote, reviewBlocked } from "./review";
@@ -98,9 +99,11 @@ function remember(key: string, facts: ArgvFacts): void {
 
 function Target({ target }: { readonly target: string }): React.JSX.Element {
   return (
-    <span className="target-badge" data-target={target === "host" ? "host" : "container"}>
-      {target === "host" ? "HOST" : "container"}
-    </span>
+    <Explained text={EXPLAIN.requests.target(target)}>
+      <span className="target-badge" data-target={target === "host" ? "host" : "container"}>
+        {target === "host" ? "HOST" : "container"}
+      </span>
+    </Explained>
   );
 }
 
@@ -173,7 +176,7 @@ export function NeedsRail({
         <ul className="rail-tasks" aria-label="Tasks waiting on you">
           {rail.tasks.map((t) => (
             <li key={t.uid}>
-              <button type="button" className="work-link" onClick={() => onTask(t.uid)}>
+              <button type="button" className="link" onClick={() => onTask(t.uid)}>
                 {t.title}
               </button>
               {t.right.kind === "you" && <span className="needs-text">waiting on you: {t.right.what}</span>}
@@ -189,9 +192,11 @@ export function NeedsRail({
         </ul>
       )}
       {elsewhere.length > 0 && (
-        <button type="button" className="requests-elsewhere" onClick={() => onSession((elsewhere[0] as ExecView).session)}>
-          {elsewhere.length === 1 ? "1 request waiting in another session" : `${elsewhere.length} requests waiting in other sessions`} →
-        </button>
+        <p className="requests-elsewhere">
+          <button type="button" className="link" aria-description={EXPLAIN.requests.elsewhere} onClick={() => onSession((elsewhere[0] as ExecView).session)}>
+            {elsewhere.length === 1 ? "1 request waiting in another session" : `${elsewhere.length} requests waiting in other sessions`}
+          </button>
+        </p>
       )}
     </div>
   );
@@ -203,15 +208,22 @@ function RequestCard({ request, session, onReview }: { readonly request: ExecVie
   const { jump } = useJump(session);
   const [peeking, setPeeking] = useState(false);
   const view = requestView(request, Date.now());
-  const full = view.argv.map((a) => a.text).join(" ");
   return (
     <article className="request-card" aria-label={`Run request ${request.id}`} data-state={request.state}>
-      <p className="request-command" title={full}>
+      <p className="request-command">
         <code>{commandLine(request.argv, summary)}</code>
       </p>
       <p className="request-where">
-        <Target target={request.target} /> <span title={escapeArg(request.dir)}>{dirTailShown(request.dir)}</span>
-        {view.expiresIn !== undefined && <span className="muted"> · {view.expiresIn}</span>}
+        <Target target={request.target} />{" "}
+        <Explained text={EXPLAIN.requests.dir}>
+          <span>{dirTailShown(request.dir)}</span>
+        </Explained>
+        {view.expiresIn !== undefined && (
+          <span className="muted">
+            {" · "}
+            <Explained text={EXPLAIN.requests.expires}>{view.expiresIn}</Explained>
+          </span>
+        )}
         <span className="spacer" />
         {summary?.peek !== undefined && (
           <button type="button" className="bar-button" aria-expanded={peeking} onClick={() => setPeeking(!peeking)}>
@@ -219,7 +231,7 @@ function RequestCard({ request, session, onReview }: { readonly request: ExecVie
           </button>
         )}
         {summary?.jump !== undefined && (
-          <button type="button" className="bar-button" onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
+          <button type="button" className="link" data-leaves onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
             Jump
           </button>
         )}
@@ -241,13 +253,25 @@ function RunRow({ request, onOpen, unseen = false }: { readonly request: ExecVie
     <li className="history-row" data-state={request.state}>
       <button type="button" className="history-open" onClick={onOpen} aria-label={`Output of ${request.id}`}>
         <span className="history-mark" aria-hidden="true">
-          {unseen && <span className="needs-dot" title="A failure you have not opened" />}
+          {unseen && (
+            <Explained text={EXPLAIN.requests.unseen} focusable={false} mark>
+              <span className="needs-dot" />
+            </Explained>
+          )}
         </span>
         <code className="history-command">{commandLine(request.argv, summary)}</code>
         <span className="history-status" data-alert={status.alert || undefined}>
-          {status.text}
+          <Explained text={EXPLAIN.requests.status} focusable={false}>
+            {status.text}
+          </Explained>
         </span>
-        {took !== undefined && <span className="muted history-took">{took}</span>}
+        {took !== undefined && (
+          <span className="muted history-took">
+            <Explained text={EXPLAIN.requests.took} focusable={false}>
+              {took}
+            </Explained>
+          </span>
+        )}
       </button>
     </li>
   );
@@ -392,11 +416,19 @@ export function ReviewRun({
   return (
     <div className="review-run" aria-label={`Review run request ${request.id}`}>
       <header className="overlay-head">
-        <strong>{view.id}</strong> <Target target={view.target} /> <span className="muted">{view.state}</span>
-        {view.expiresIn !== undefined && <span className="muted"> · expires in {view.expiresIn}</span>}
+        <strong>{view.id}</strong> <Target target={view.target} />{" "}
+        <span className="muted">
+          <Explained text={EXPLAIN.requests.state}>{view.state}</Explained>
+        </span>
+        {view.expiresIn !== undefined && (
+          <span className="muted">
+            {" · "}
+            <Explained text={EXPLAIN.requests.expires}>expires in {view.expiresIn}</Explained>
+          </span>
+        )}
         <span className="spacer" />
         {summary?.jump !== undefined && (
-          <button type="button" className="bar-button" onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
+          <button type="button" className="link" data-leaves onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
             Jump
           </button>
         )}
@@ -434,7 +466,12 @@ export function ReviewRun({
               {view.argv.map((a, i) => (
                 <li key={i}>
                   <code>{a.text}</code>
-                  {a.glyphs !== undefined && <span className="muted request-glyphs"> looks like: {a.glyphs}</span>}
+                  {a.glyphs !== undefined && (
+                    <span className="muted request-glyphs">
+                      {" "}
+                      <Explained text={EXPLAIN.requests.glyphs}>looks like</Explained>: {a.glyphs}
+                    </span>
+                  )}
                 </li>
               ))}
             </ol>
@@ -447,7 +484,7 @@ export function ReviewRun({
         </dl>
         {request.state === "pending" && checked !== undefined && (
           <p className="muted request-checked">
-            <Explained text={checked.explain}>{checked.text}</Explained>
+            <Explained text={EXPLAIN.requests.checked(checked.facts)}>{checked.text}</Explained>
           </p>
         )}
         {request.state === "pending" && changed !== undefined && (
@@ -480,7 +517,7 @@ export function ReviewRun({
             className="primary"
             tabIndex={-1}
             disabled={busy || blocked !== undefined}
-            title={blocked === undefined ? "Run it, on a click: the keyboard does not press Run" : escapeArg(blocked)}
+            aria-description={blocked === undefined ? EXPLAIN.requests.run : escapeArg(blocked)}
             // Pointer only: a click from the keyboard (Enter, Space) has no pointer detail.
             onClick={(e) => {
               if (e.detail > 0) run();
@@ -496,6 +533,11 @@ export function ReviewRun({
             Check again
           </button>
           {blocked !== undefined && preview !== undefined && <span className="request-blocked">{escapeArg(blocked)}</span>}
+          {blocked === undefined && (
+            <span className="muted">
+              <Explained text={EXPLAIN.requests.runByClick}>Run takes a click</Explained>
+            </span>
+          )}
           {declining && (
             <form
               className="request-decline"
@@ -530,13 +572,17 @@ function Preview({ preview, error }: { readonly preview: ExecPreview | undefined
       {preview.problem !== undefined && verdict?.state !== "changed" && <p className="request-verdict" role="alert">{escapeArg(preview.problem)}</p>}
       {base?.state === "unverified" && (
         <p className="request-unverified" role="alert">
-          <strong>base unverified</strong>: {escapeArg(base.message)}. The diff below is against the request's own HEAD label, which the
+          <strong>
+            <Explained text={EXPLAIN.requests.baseUnverified}>base unverified</Explained>
+          </strong>
+          : {escapeArg(base.message)}. The diff below is against the request's own HEAD label, which the
           container could have moved.
         </p>
       )}
       {base?.state === "verified" && (
         <p className="muted">
-          Base {base.sha.slice(0, 12)} ({escapeArg(base.ref)} of {escapeArg(base.url)}, verified by {base.source}).
+          <Explained text={EXPLAIN.requests.base}>Base</Explained> {base.sha.slice(0, 12)} ({escapeArg(base.ref)} of {escapeArg(base.url)}, verified by{" "}
+          {base.source}).
         </p>
       )}
       {programFile !== undefined && (
@@ -544,7 +590,10 @@ function Preview({ preview, error }: { readonly preview: ExecPreview | undefined
           <summary>
             Program file <code>{escapeArg(programFile.path)}</code>
             {programFile.pinned !== true && (
-              <strong className="request-unverified"> outside the pin: can change before Run, so this is not reviewed code</strong>
+              <strong className="request-unverified">
+                {" "}
+                <Explained text={EXPLAIN.requests.outsidePin}>outside the pin</Explained>: can change before Run, so this is not reviewed code
+              </strong>
             )}
           </summary>
           {programFile.kind === "file" && (
@@ -561,13 +610,16 @@ function Preview({ preview, error }: { readonly preview: ExecPreview | undefined
       {diff?.state === "shown" && (
         <details className="request-diff" open>
           <summary>
-            Diff of the pinned tree against {diff.against.slice(0, 12)}: {diff.files.length}
+            Diff of the <Explained text={EXPLAIN.requests.pin}>pinned tree</Explained> against {diff.against.slice(0, 12)}: {diff.files.length}
             {diff.filesTruncated ? "+" : ""} path{diff.files.length === 1 ? "" : "s"}
           </summary>
           <ul className="request-files">
             {diff.files.map((f, i) => (
               <li key={i}>
-                <code className="file-status">{f.status}</code> <code>{escapeArg(f.path)}</code>
+                <Explained text={EXPLAIN.requests.fileStatus}>
+                  <code className="file-status">{f.status}</code>
+                </Explained>{" "}
+                <code>{escapeArg(f.path)}</code>
                 {f.status === "I" && <span className="muted"> tracked on the base, ignored here: outside the pin, not shown</span>}
               </li>
             ))}

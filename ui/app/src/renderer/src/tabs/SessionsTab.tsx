@@ -3,7 +3,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   decodeSessionSummaries,
   joinSessions,
-  nameSource,
   sessionRenameOp,
   sessionSummaryOp,
   type ExecView,
@@ -18,7 +17,8 @@ import { NeedsRail, OutputView, ReviewRun } from "../executions/RequestsPane";
 import { useRequests } from "../executions/RequestsProvider";
 import { afterDecline, afterRun, reviewKey, reviewTarget } from "../executions/review";
 import { SessionHistoryPanel, TimelinePane, useHistoryJump } from "../executions/TimelinePane";
-import { Explained } from "../executions/historyExplain";
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { useNavigation } from "../navigation";
 import { ConfirmEnd } from "../ConfirmEnd";
 import { AgentsRules } from "../sessions/AgentsRules";
@@ -34,7 +34,6 @@ import { WorkPage } from "../sessions/WorkPage";
 import {
   SUB_TABS,
   SUB_TAB_LABEL,
-  badgeWords,
   branchWords,
   EMPTY_VIEW,
   afterSessionAsk,
@@ -87,12 +86,6 @@ type Overlay =
 
 
 const clock = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-
-/** What the page's derived words mean, said once. */
-const EXPLAIN = {
-  need: "How many things in this session wait on you now: run requests to review, tasks whose next step only you can take, and failed runs you have not opened. They are listed beside the terminal.",
-  branches: "This session's checkout was not read, and its tasks are on these branches. One of them is not the session's branch: a coordinator's tasks land one after another.",
-} as const;
 
 /**
  * The Sessions tab: the session workspace (the Sessions tab design; the Executions tab folded in here
@@ -484,7 +477,6 @@ export function SessionsTab(): React.JSX.Element {
                 role="tab"
                 aria-selected={termPick === e.key}
                 className="chip-pick"
-                title={e.spec.title}
                 onClick={() => {
                   if (e.spec.sessionUuid !== undefined) pick(e.spec.sessionUuid);
                   else {
@@ -663,7 +655,7 @@ export function SessionsTab(): React.JSX.Element {
                   <div className="history-other">
                     {row !== undefined && (
                       <p className="history-other-bar">
-                        <button type="button" className="work-link" onClick={() => nav.openSession(row.session, { sub: "history" })}>
+                        <button type="button" className="link" onClick={() => nav.openSession(row.session, { sub: "history" })}>
                           This session&apos;s history
                         </button>
                       </p>
@@ -742,7 +734,7 @@ export function SubTabRow({
           >
             {SUB_TAB_LABEL[t]}
             {b !== undefined && (
-              <Explained text={badgeWords(t, b)} focusable={false}>
+              <Explained text={EXPLAIN.sessions.badge(t, b)} focusable={false} mark={b.kind === "dot"}>
                 {b.kind === "count" ? (
                   <span className="subtab-count" data-alert={b.alert || undefined}>
                     {b.n}
@@ -821,7 +813,7 @@ export function SessionHeader({
             {card === undefined ? (
               <span className="session-name">{name}</span>
             ) : (
-              <Explained text={`${nameSource(card.name)} Session id: ${row.session}`}>
+              <Explained text={EXPLAIN.sessions.name(card.name)}>
                 <span className="session-name">{name}</span>
               </Explained>
             )}
@@ -832,7 +824,7 @@ export function SessionHeader({
             aria-label="Session name"
             value={draft}
             placeholder={name}
-            title={renameError ?? "Enter to keep this name, Escape to leave it as it was. An empty name goes back to the name it would have had."}
+            aria-description={EXPLAIN.sessions.renameField}
             aria-invalid={renameError !== undefined}
             autoFocus
             onChange={(e) => setDraft(e.target.value)}
@@ -847,24 +839,34 @@ export function SessionHeader({
         )}
         {renameError !== undefined && draft !== null && <span className="needs-text">{renameError}</span>}
         <span className="sep">·</span>
-        <button type="button" className="work-link" onClick={onRole}>
+        <button type="button" className="link" aria-description={EXPLAIN.sessions.role} onClick={onRole}>
           {card === undefined ? "…" : roleSummary(card)}
         </button>
         {branch !== undefined && card !== undefined && (
           <>
             <span className="sep">·</span>
-            {card.branch !== null ? <code className="session-branch">{branch}</code> : <Explained text={EXPLAIN.branches}>{branch}</Explained>}
+            {card.branch !== null ? (
+              <Explained text={EXPLAIN.sessions.branch}>
+                <code className="session-branch">{branch}</code>
+              </Explained>
+            ) : (
+              <Explained text={EXPLAIN.sessions.branches}>{branch}</Explained>
+            )}
           </>
         )}
         {count > 0 && (
           <>
             <span className="sep">·</span>
             <span className="needs-text">
-              <Explained text={EXPLAIN.need}>{count} need you</Explained>
+              <Explained text={EXPLAIN.sessions.need}>{count} need you</Explained>
             </span>
           </>
         )}
-        {need !== undefined && need.kind !== "requests" && <span className="needs-text">{needWords(need)}</span>}
+        {need !== undefined && need.kind !== "requests" && (
+          <span className="needs-text">
+            <Explained text={EXPLAIN.sessions.needWords}>{needWords(need)}</Explained>
+          </span>
+        )}
         <span className="spacer" />
         <div className="session-menu-anchor">
           <button type="button" className="bar-button" aria-haspopup="menu" aria-expanded={menu} aria-label="Session menu" onClick={() => setMenu(!menu)}>
@@ -876,7 +878,7 @@ export function SessionHeader({
                 type="button"
                 role="menuitem"
                 disabled={onRename === undefined || card === undefined}
-                title="Give this session a name of your own, over the one it is given"
+                aria-description={EXPLAIN.sessions.rename}
                 onClick={() => {
                   setMenu(false);
                   setRenameError(undefined);
@@ -889,7 +891,7 @@ export function SessionHeader({
                 type="button"
                 role="menuitem"
                 disabled={onShell === undefined}
-                title="A login shell in the container, in this session's checkout, in the Shells tab"
+                aria-description={EXPLAIN.sessions.shellHere}
                 onClick={() => {
                   setMenu(false);
                   onShell?.();
@@ -900,7 +902,7 @@ export function SessionHeader({
               <button
                 type="button"
                 role="menuitem"
-                title={row.session}
+                aria-description={EXPLAIN.sessions.copyId}
                 onClick={() =>
                   void navigator.clipboard.writeText(row.session).then(
                     () => setCopied(true),
@@ -914,7 +916,7 @@ export function SessionHeader({
                 type="button"
                 role="menuitem"
                 disabled={onEnd === undefined}
-                title={onEnd === undefined ? "This app runs no terminal for this session" : "Stop this session's Claude process, after asking"}
+                aria-description={onEnd === undefined ? EXPLAIN.sessions.endNoTerminal : EXPLAIN.sessions.endSession}
                 onClick={() => {
                   setMenu(false);
                   onEnd?.();
@@ -941,7 +943,7 @@ export function TerminalHeader({ entry, onEnd }: { readonly entry: TerminalEntry
   return (
     <header className="session-header">
       <div className="session-header-line">
-        <h2 title={entry.spec.title}>{entry.spec.title}</h2>
+        <h2>{entry.spec.title}</h2>
         <span className="spacer" />
         <div className="session-menu-anchor">
           <button type="button" className="bar-button" aria-haspopup="menu" aria-expanded={menu} aria-label="Session menu" onClick={() => setMenu(!menu)}>
@@ -953,7 +955,7 @@ export function TerminalHeader({ entry, onEnd }: { readonly entry: TerminalEntry
                 type="button"
                 role="menuitem"
                 disabled={!live}
-                title={live ? "Stop this session's Claude process, after asking" : "Its program has ended"}
+                aria-description={live ? EXPLAIN.sessions.endSession : EXPLAIN.sessions.endEnded}
                 onClick={() => {
                   setMenu(false);
                   onEnd();
@@ -1000,13 +1002,21 @@ export function Chip({
 }): React.JSX.Element {
   return (
     <span className="session-chip" data-ink={ink.kind} data-selected={selected || undefined}>
-      <button type="button" role="tab" aria-selected={selected} className="chip-pick" onClick={onPick} title={`${name}\n${row.session}`}>
-        {dot && <span className="needs-dot" aria-label="needs you" />}
+      <button type="button" role="tab" aria-selected={selected} className="chip-pick" onClick={onPick}>
+        {dot && (
+          <Explained text={EXPLAIN.sessions.chipDot} focusable={false} mark>
+            <span className="needs-dot" aria-label="needs you" />
+          </Explained>
+        )}
         <span className="chip-name">{name}</span>
-        {ink.kind === "stalled" && <span className="chip-stalled">{ink.text}</span>}
+        {ink.kind === "stalled" && (
+          <Explained text={EXPLAIN.sessions.chipStalled} focusable={false}>
+            <span className="chip-stalled">{ink.text}</span>
+          </Explained>
+        )}
       </button>
       {onDrop !== undefined && (
-        <button type="button" className="chip-drop" aria-label={`Drop ${name} from the strip`} title="Drop the chip; the session is left as it is" onClick={onDrop}>
+        <button type="button" className="chip-drop" aria-label={`Drop ${name} from the strip`} aria-description={EXPLAIN.sessions.chipDrop} onClick={onDrop}>
           ×
         </button>
       )}
@@ -1069,7 +1079,7 @@ export function MoreSessions({
     const did = whatItDid(c?.holds ?? []);
     return (
       <li data-gone={gone || undefined}>
-        <button type="button" className="more-row" onClick={() => onPick(r)} title={r.session}>
+        <button type="button" className="more-row" onClick={() => onPick(r)}>
           <span className="more-name">{name(r)}</span>
           <span className="muted">
             {r.live
@@ -1098,7 +1108,9 @@ export function MoreSessions({
       <div className="more-body">
         {live.filter(hit).length > 0 && (
           <>
-            <h3>Live</h3>
+            <h3>
+              <Explained text={EXPLAIN.sessions.moreLive}>Live</Explained>
+            </h3>
             <ul>
               {live.filter(hit).map((r) => (
                 <Row key={r.session} r={r} />
@@ -1108,7 +1120,9 @@ export function MoreSessions({
         )}
         {stale.filter(hit).length > 0 && (
           <>
-            <h3 title="The registry still holds these live, but they have not been seen for 7 days: nothing proves them ended">Not seen since…</h3>
+            <h3>
+              <Explained text={EXPLAIN.sessions.notSeenSince}>Not seen since…</Explained>
+            </h3>
             <ul aria-label="Not seen for 7 days">
               {stale.filter(hit).map((r) => (
                 <Row key={r.session} r={r} />

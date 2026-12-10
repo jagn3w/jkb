@@ -47,7 +47,8 @@ import { taskTarget } from "../sessions/jump";
 import { LifecyclePane, movesOn, type VisitedOverlay } from "../workflows/LifecyclePane";
 import { MachinePanel } from "../workflows/MachinePanel";
 import { ask, latest, newAsks, onLinked, onShown, pageApplies, type ShowState } from "./asks";
-import { Explained, HISTORY_EXPLAIN } from "./historyExplain";
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
@@ -230,7 +231,7 @@ function Bar({ title, asOf, onRefresh }: { readonly title: string; readonly asOf
       <h2>{title}</h2>
       <span className="spacer" />
       {asOf !== undefined && (
-        <Explained text={HISTORY_EXPLAIN.asOf}>
+        <Explained text={EXPLAIN.history.asOf}>
           <span className="muted timeline-asof">as of {hhmm(asOf, offsetAt(asOf))}</span>
         </Explained>
       )}
@@ -462,11 +463,13 @@ export function SessionHistory({
         <h2>{name}</h2>
         <span className="sep">·</span>
         {state.alert ? (
-          <Explained text={HISTORY_EXPLAIN.stalled}>
+          <Explained text={EXPLAIN.history.stalled}>
             <span className="journal-alert">{state.text}</span>
           </Explained>
         ) : (
-          <span className="muted">{state.text}</span>
+          <Explained text={EXPLAIN.history.state}>
+            <span className="muted">{state.text}</span>
+          </Explained>
         )}
         {card?.branch != null && (
           <>
@@ -475,18 +478,18 @@ export function SessionHistory({
           </>
         )}
         <span className="spacer" />
-        <Explained text={HISTORY_EXPLAIN.asOf}>
+        <Explained text={EXPLAIN.history.asOf}>
           <span className="muted timeline-asof">as of {hhmm(nowMs, offsetMin)}</span>
         </Explained>
         <button type="button" className="bar-button" onClick={onRefresh}>
           Refresh
         </button>
       </header>
-      <div className="journal-held" aria-label="Held tasks">
-        <Explained text={HISTORY_EXPLAIN.tasks}>
+      <div className="journal-held" aria-label="Its tasks">
+        <Explained text={EXPLAIN.history.tasks}>
           <span className="muted">Tasks</span>
         </Explained>
-        {held.length === 0 && <span className="muted">none held</span>}
+        {held.length === 0 && <span className="muted">none claimed</span>}
         {held.map((h) => (
           <button key={h.uid} type="button" className="journal-chip" aria-pressed={task === h.uid} onClick={() => pickTask(h.uid)}>
             {heldLine(h, offsetMin)}
@@ -499,7 +502,7 @@ export function SessionHistory({
         )}
       </div>
       <div className="journal-controls">
-        <Explained text={HISTORY_EXPLAIN.views}>
+        <Explained text={EXPLAIN.history.views}>
           <span className="muted">View</span>
         </Explained>
         <div className="segmented" role="radiogroup" aria-label="View">
@@ -510,7 +513,7 @@ export function SessionHistory({
           ))}
         </div>
         <div className="journal-chips" role="group" aria-label="Show">
-          <Explained text={JOURNAL_CHIPS.map((c) => `${CHIP_LABEL[c]}: ${HISTORY_EXPLAIN.chips[c]}`).join(" ")}>
+          <Explained text={EXPLAIN.history.chipLabels(CHIP_LABEL, JOURNAL_CHIPS)}>
             <span className="muted">Show</span>
           </Explained>
           {JOURNAL_CHIPS.map((c) => (
@@ -606,7 +609,7 @@ export function Journal({
         if (it.kind === "quiet") {
           return (
             <li key={it.key} className="journal-quiet">
-              <Explained text={HISTORY_EXPLAIN.quiet}>{it.label}</Explained>
+              <Explained text={EXPLAIN.history.quiet}>{it.label}</Explained>
             </li>
           );
         }
@@ -626,16 +629,15 @@ export function Journal({
               </button>
               <time className="journal-time">{hhmm(r.at_ms, offsetMin)}</time>
               {r.muted ? (
-                <Explained text={HISTORY_EXPLAIN.fold}>
+                <Explained text={EXPLAIN.history.fold}>
                   <Sentence parts={r.parts} />
                 </Explained>
               ) : (
                 <Sentence parts={r.parts} />
               )}
               {r.link !== null && (
-                <button type="button" className="journal-link" onClick={() => onOpen(r.link as RowLink)}>
+                <button type="button" className="link journal-link" data-leaves={LEAVES_TAB[r.link.kind] || undefined} onClick={() => onOpen(r.link as RowLink)}>
                   {LINK_WORDS[r.link.kind]}
-                  {LEAVES_TAB[r.link.kind] ? " ↗" : ""}
                 </button>
               )}
             </div>
@@ -706,7 +708,7 @@ function LanesView({
           </li>
         ))}
         <li>
-          <Explained text={HISTORY_EXPLAIN.lanes}>
+          <Explained text={EXPLAIN.history.lanes}>
             <span className="muted">drag to list a time range</span>
           </Explained>
         </li>
@@ -758,7 +760,7 @@ function LanesView({
               {lane.marks.map((m) => (
                 <span
                   key={m.key}
-                  className="lane-mark"
+                  className="lane-mark explained-mark"
                   data-kind={m.kind}
                   data-alert={m.alert || undefined}
                   style={{ left: pct(m.at_ms) }}
@@ -853,11 +855,11 @@ export function TaskTimelineView({ view }: { readonly view: TaskView }): React.J
   return (
     <div className="timeline-task">
       <p className="timeline-summary">
-        <strong>{t.title}</strong> · {t.status ?? "?"}
+        <strong>{t.title}</strong> · <Explained text={EXPLAIN.design.taskStatus}>{t.status ?? "?"}</Explained>
         {t.claim !== null && (
           <>
             {" "}
-            · held by {t.claim.owner}
+            · claimed by {t.claim.owner}
             {t.claim.claimed_at_ms !== null ? ` since ${clock(t.claim.claimed_at_ms)}` : ""}
           </>
         )}
@@ -938,7 +940,6 @@ export function PlanChart({
                   base += n;
                   return n === 0 ? null : <rect key={band} x={0} y={y} width={Math.max(1, w - 0.5)} height={h} className="plan-band" data-band={band} />;
                 })}
-                <title>{`${clock(b.start_ms)}: ${b.open} open, ${b.in_progress} in progress, ${b.done} done, ${b.cancelled} cancelled`}</title>
               </g>
             );
           })}
@@ -957,6 +958,11 @@ export function PlanChart({
           </li>
         ))}
         <li className="muted">cancelled is counted apart, not drawn</li>
+        <li>
+          <Explained text={EXPLAIN.history.planChart}>
+            <span className="muted">how to read it</span>
+          </Explained>
+        </li>
       </ul>
     </div>
   );

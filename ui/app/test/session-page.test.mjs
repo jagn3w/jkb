@@ -31,6 +31,7 @@ async function load(entry) {
 const renderer = path.join(here, "..", "src", "renderer", "src");
 const w = await load(path.join(renderer, "sessions", "work.ts"));
 const nav = await load(path.join(renderer, "navigation.ts"));
+const ex = await load(path.join(renderer, "explain.ts"));
 const read = (...p) => fs.readFileSync(path.join(renderer, ...p), "utf8");
 
 const PHASES = ["design", "design_review", "implement", "review", "landable", "landed"];
@@ -424,18 +425,19 @@ test("the real code calls these steps, and History's pane draws only what it is 
 });
 
 test("every derived count and state word on the page explains itself, and link-looking things record Back", () => {
-  assert.match(w.badgeWords("terminal", { kind: "count", n: 3, alert: true }), /^3 things wait on you/);
-  assert.match(w.badgeWords("work", { kind: "count", n: 1, alert: true }), /^1 task waits on a decision only you can make/);
-  assert.match(w.badgeWords("history", { kind: "dot" }), /failed and you have not opened its output/);
-  assert.match(w.GROUP_STATE_EXPLAIN, /no reviewer on it/);
-  assert.match(w.GROUP_STATE_EXPLAIN, /review round N/);
+  const E = ex.EXPLAIN;
+  assert.match(E.sessions.badge("terminal", { kind: "count", n: 3, alert: true }), /^3 things wait on you/);
+  assert.match(E.sessions.badge("work", { kind: "count", n: 1, alert: true }), /^1 task waits on a decision only you can make/);
+  assert.match(E.sessions.badge("history", { kind: "dot" }), /failed and you have not opened its output/);
+  assert.match(E.work.groupState, /no reviewer on it/);
+  assert.match(E.work.groupState, /review round N/);
   const tabSrc = read("tabs", "SessionsTab.tsx");
-  assert.match(tabSrc, /<Explained text=\{badgeWords\(t, b\)\} focusable=\{false\}>/);
+  assert.match(tabSrc, /<Explained text=\{EXPLAIN\.sessions\.badge\(t, b\)\} focusable=\{false\} mark=\{b\.kind === "dot"\}>/);
   const rules = read("sessions", "AgentsRules.tsx");
   assert.match(rules, /Last recorded step/);
   assert.doesNotMatch(rules, /Last event|title=\{/, "no native tooltip on a row: the explanations are the only hover cards");
   const page = read("sessions", "WorkPage.tsx");
-  assert.match(page, /<Explained text=\{GROUP_STATE_EXPLAIN\}>\{group\.state\}<\/Explained>/);
+  assert.match(page, /<Explained text=\{EXPLAIN\.work\.groupState\}>\{group\.state\}<\/Explained>/);
   assert.match(tabSrc, /onSelect=\{openWorkTask\}/);
   assert.match(tabSrc, /onRole=\{\(\) => nav\.openSession\(row\.session, \{ sub: "agents" \}\)\}/);
   assert.match(tabSrc, /onClick=\{\(\) => nav\.openSession\(row\.session, \{ sub: "history" \}\)\}/);

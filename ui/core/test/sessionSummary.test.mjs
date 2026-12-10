@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { decodeExecDescription, decodeSessionSummaries, execOps, nameSource, ROLE_FROM_CONTAINER_DEFAULT, sessionLabel, sessionRenameOp, sessionSummaryOp } from "../dist/index.js";
+import { decodeExecDescription, decodeSessionSummaries, execOps, ROLE_FROM_CONTAINER_DEFAULT, sessionLabel, sessionRenameOp, sessionSummaryOp } from "../dist/index.js";
 
 const ok = (value) => ({ ok: true, value });
 const S1 = "11111111-aaaa-4bbb-8ccc-000000000001";
@@ -177,22 +177,21 @@ test("exec.describe decodes each reference, and refuses a malformed one", () => 
   assert.equal(decodeExecDescription({ result: "exec_request", request: {} }).ok, false);
 });
 
-test("the operator's name, Claude's title and the first message are rungs of their own, each saying where it came from", () => {
+// Where each name came from is said by the app's `explain.ts` (`nameSource`), tested in the app's
+// explain.test.mjs against these same rungs.
+test("the operator's name, Claude's title and the first message are rungs of their own", () => {
   const label = (name) => sessionLabel({ name, summary }, () => "");
-  for (const [name, shown, source] of [
-    [{ rung: "operator", name: "Parser work" }, "Parser work", /The name you gave this session/],
-    [{ rung: "claude_title", title: "Fix the lexer" }, "Fix the lexer", /Claude Code's own title/],
-    [{ rung: "first_message", text: "please fix the lexer" }, "please fix the lexer", /first line of your first message/],
+  for (const [name, shown] of [
+    [{ rung: "operator", name: "Parser work" }, "Parser work"],
+    [{ rung: "claude_title", title: "Fix the lexer" }, "Fix the lexer"],
+    [{ rung: "first_message", text: "please fix the lexer" }, "please fix the lexer"],
   ]) {
     const d = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, name }] }));
     assert.ok(d.ok, JSON.stringify(d));
     assert.deepEqual(d.value[0].name, name);
     assert.equal(label(d.value[0].name), shown);
-    assert.match(nameSource(d.value[0].name), source);
   }
   assert.equal(decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, name: { rung: "operator" } }] })).ok, false);
-  assert.match(nameSource({ rung: "task", uid: "t", title: "x", more: 2 }), /with 2 more/);
-  assert.match(nameSource({ rung: "other", name: "newer" }), /newer jkb/);
   // A *New prompt*'s recorded title is never spelled "New: …" (Rust never chooses it now).
   assert.equal(label({ rung: "prompt", launch: "new", design: "d", design_title: "Sessions", title: "New", subject: null, quote: null }), "New");
 });

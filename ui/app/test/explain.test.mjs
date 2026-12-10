@@ -1,0 +1,347 @@
+//! The explanation pass's rules, checked across the whole renderer (the shell design, "Every derived
+//! word explains itself, for operators at every level" and "A link and an explanation look
+//! different, and nothing else reacts to the pointer"):
+//! - every plain hover explanation lives in `explain.ts`, and every key the UI asks it for exists;
+//! - the explanations read plainly: no jkb jargon a newcomer cannot read;
+//! - only the explanation look opens a hover card, and it has the dotted underline and help cursor,
+//!   from the `--look-*` tokens;
+//! - no native `title=` tooltip is left, but for a short allowlist with its reasons.
+//
+// The renderer's modules are bundled with esbuild, as in shell.test.mjs; its sources are read as text.
+
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import { createRequire } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import test, { after } from "node:test";
+
+import * as esbuild from "esbuild";
+
+const here = import.meta.dirname;
+const work = fs.mkdtempSync(path.join(os.tmpdir(), "jkb-app-explain-"));
+after(() => fs.rmSync(work, { recursive: true, force: true }));
+const require = createRequire(import.meta.url);
+
+async function load(entry, contents) {
+  const outfile = path.join(work, `${path.basename(entry)}.cjs`);
+  await esbuild.build({
+    ...(contents === undefined ? { entryPoints: [entry] } : { stdin: { contents, resolveDir: path.dirname(entry), loader: "tsx" } }),
+    bundle: true,
+    format: "cjs",
+    platform: "node",
+    jsx: "automatic",
+    outfile,
+    logLevel: "silent",
+  });
+  return require(outfile);
+}
+
+const renderer = path.join(here, "..", "src", "renderer", "src");
+const sources = fs
+  .readdirSync(renderer, { recursive: true })
+  .filter((f) => /\.tsx?$/.test(f))
+  .map((f) => ({ file: f, text: fs.readFileSync(path.join(renderer, f), "utf8") }));
+const tsx = sources.filter((s) => s.file.endsWith(".tsx"));
+const css = fs
+  .readdirSync(path.join(renderer, "styles"))
+  .filter((f) => f.endsWith(".css"))
+  .map((f) => ({ file: f, text: fs.readFileSync(path.join(renderer, "styles", f), "utf8") }));
+const { EXPLAIN, FACTS, explainFact, nameSource } = await load(path.join(renderer, "explain.ts"));
+
+/** The JSX expression in braces that starts at `open` (the index of its `{`), braces balanced. */
+function braced(text, open) {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === "{") depth++;
+    else if (text[i] === "}" && --depth === 0) return text.slice(open + 1, i);
+  }
+  throw new Error(`unbalanced braces at ${open}`);
+}
+
+/** Each `attr={…}` expression in the sources, with its file and the element or component it is on. */
+function attributeValues(attr) {
+  const out = [];
+  for (const { file, text } of tsx) {
+    for (const m of text.matchAll(new RegExp(`\\s${attr}=`, "g"))) {
+      const at = m.index + m[0].length;
+      const tag = /<([A-Za-z][\w.]*)[^<]*$/.exec(text.slice(0, m.index))?.[1];
+      out.push({ file, tag, value: text[at] === "{" ? braced(text, at) : text.slice(at, text.indexOf(text[at], at + 1) + 1) });
+    }
+  }
+  return out;
+}
+
+/** The string literals in a JS expression, in order (a template's text without its `${…}` holes). */
+function literals(expr) {
+  const out = [];
+  for (let i = 0; i < expr.length; i++) {
+    const q = expr[i];
+    if (q !== '"' && q !== "'" && q !== "`") continue;
+    let s = "";
+    for (i++; i < expr.length && expr[i] !== q; i++) {
+      if (expr[i] === "\\") s += expr[++i];
+      else if (q === "`" && expr[i] === "$" && expr[i + 1] === "{") i = expr.indexOf("}", i);
+      else s += expr[i];
+    }
+    out.push(s);
+  }
+  return out;
+}
+
+/** Whether a JSX expression writes prose itself: a string literal with a space in it. */
+function writesProse(expr) {
+  return literals(expr).some((s) => s.includes(" "));
+}
+
+// ---- every explanation is in explain.ts ---------------------------------------------------------
+
+/**
+ * Text that is jkb's own sentence about a thing it defines — an op class's, a role's or an agent
+ * template's `describe` — is said as jkb says it, beside the thing, never rewritten here.
+ */
+const JKB_SENTENCES = [/^o\.describe$/, /^r\.describe$/, /^`\$\{a\.workflow\}: \$\{a\.describe\}`$/];
+
+/** The side panel's fact labels are looked up by name (`explainFact`, in explain.ts). */
+const LOOKED_UP = new Set([`${path.join("workflows", "MachinePanel.tsx")}: explained`]);
+
+test("every hover explanation and button description is asked of explain.ts, never written inline", () => {
+  const texts = attributeValues("text").filter((v) => v.tag === "Explained");
+  assert.ok(texts.length > 60, `the pass covers the app: ${texts.length} explained terms`);
+  for (const { file, value } of texts) {
+    const ok = value.startsWith("EXPLAIN.") || JKB_SENTENCES.some((r) => r.test(value.trim())) || LOOKED_UP.has(`${file}: ${value}`);
+    assert.ok(ok, `${file}: <Explained text={${value}}> is not an EXPLAIN entry`);
+  }
+  for (const { file, value } of attributeValues("aria-description")) {
+    if (JKB_SENTENCES.some((r) => r.test(value.trim()))) continue;
+    assert.ok(!writesProse(value), `${file}: aria-description={${value}} writes its own words; put them in explain.ts`);
+    assert.ok(/EXPLAIN\.|describe|escapeArg\(blocked\)/.test(value), `${file}: aria-description={${value}} is not an EXPLAIN entry`);
+  }
+  // The old homes are gone: one module, so a term is explained once and the same everywhere.
+  assert.equal(fs.existsSync(path.join(renderer, "executions", "historyExplain.tsx")), false);
+  for (const { file, text } of sources) {
+    if (file === "explain.ts") continue;
+    assert.doesNotMatch(text, /\b(?:HISTORY_EXPLAIN|GROUP_STATE_EXPLAIN|badgeWords|nameSource)\b/, `${file} keeps an explanation of its own`);
+    assert.doesNotMatch(text, /^const EXPLAIN = /m, `${file} defines its own EXPLAIN`);
+  }
+});
+
+test("every key the renderer asks explain.ts for exists", () => {
+  const asked = new Set();
+  for (const { text } of sources) for (const m of text.matchAll(/\bEXPLAIN((?:\.[A-Za-z_][A-Za-z0-9_]*)+)/g)) asked.add(m[1].slice(1));
+  assert.ok(asked.size > 80, `${asked.size} keys asked for`);
+  for (const key of asked) {
+    let at = EXPLAIN;
+    for (const part of key.split(".")) {
+      assert.ok(at !== undefined && typeof at === "object" && Object.hasOwn(at, part), `EXPLAIN.${key} does not exist`);
+      at = at[part];
+    }
+    assert.ok(typeof at === "string" || typeof at === "function" || typeof at === "object", `EXPLAIN.${key} is not an explanation`);
+  }
+  // The side panel's facts are looked up by label: every label it draws has an explanation.
+  const panel = sources.find((s) => s.file === path.join("workflows", "MachinePanel.tsx")).text;
+  const labels = [...panel.matchAll(/<Fact name="([^"]+)"/g)].map((m) => m[1]).concat(["phase of", "status of"]);
+  assert.ok(labels.length > 10);
+  for (const l of labels) assert.equal(typeof explainFact(l), "string", `the fact "${l}" has no explanation`);
+  assert.equal(explainFact("toString"), undefined, "only its own labels");
+});
+
+// ---- the explanations read plainly ----------------------------------------------------------------
+
+/** Samples for the explanations that take facts; anything else is called with plain words. */
+const SAMPLES = {
+  "sessions.name": [[{ rung: "task", uid: "t", title: "x", more: 2 }], [{ rung: "operator", name: "n" }], [{ rung: "claude_title", title: "t" }], [{ rung: "first_message", text: "t" }], [{ rung: "branch", branch: "b" }], [{ rung: "prompt" }], [{ rung: "started" }], [{ rung: "other" }]],
+  "sessions.badge": [["terminal", { kind: "count", n: 2, alert: true }], ["work", { kind: "count", n: 1, alert: true }], ["history", { kind: "dot" }]],
+  "requests.checked": [[{ confirmed: false, checkedAt: 0, computedAt: 0 }], [{ confirmed: true, checkedAt: 60_000, computedAt: 0 }], [{ confirmed: true, checkedAt: 0, computedAt: 0 }]],
+  "history.chipLabels": [[{ moves: "Moves", reviews: "Reviews", runs: "Runs", prompts: "Prompts", problems: "Problems" }, ["moves", "reviews", "runs", "prompts", "problems"]]],
+  "container.actions": [[[{ label: "Build", summary: "Builds the image.", why: undefined }, { label: "Start", summary: "Starts it.", why: "it runs" }]]],
+  "agents.actsAs": [["the container credential", undefined], ["x", []], ["x", ["implementer"]]],
+  "terminals.status": [["exit 1", undefined], ["failed", "no such file"], ["may still run", undefined], ["ending", undefined], ["starting", undefined]],
+  "terminals.target": [["host"], ["container"]],
+  "requests.target": [["host"], ["container"]],
+  "design.sync": [["live", undefined], ["saving", undefined], ["retrying", "gone"], ["failed", "refused"], ["connecting", undefined]],
+  "design.next": [[undefined], ["Another design"]],
+  "design.restore": [[true], [false]],
+  "workflows.contribute": [["dirty"], ["same"], ["ready"]],
+  "workflows.rows": [["Leaves"], ["Arrives"], ["Not drawn"]],
+  "work.phase": [["implement", "design-reviewed"], ["review", null]],
+  "workflows.strategyGraph": [["A written design goes straight to implementation."]],
+  "workflows.graphPath": [["design → implement → review"]],
+};
+
+/** Every explanation the module can say, by key. */
+function said() {
+  const out = [];
+  const walk = (node, key) => {
+    if (typeof node === "string") out.push({ key, text: node });
+    else if (typeof node === "function") {
+      for (const args of SAMPLES[key] ?? [Array.from({ length: node.length }, (_, i) => (i === 0 ? "the thing" : 2))]) {
+        const text = node(...args);
+        assert.equal(typeof text, "string", `EXPLAIN.${key}(${JSON.stringify(args)})`);
+        out.push({ key, text });
+      }
+    } else for (const [k, v] of Object.entries(node)) walk(v, key === "" ? k : `${key}.${k}`);
+  };
+  walk(EXPLAIN, "");
+  for (const [label, text] of Object.entries(FACTS)) out.push({ key: `FACTS.${label}`, text });
+  return out;
+}
+
+/**
+ * jkb's own words that a newcomer cannot read, and that an explanation must say plainly instead: the
+ * store's (uid, rung, registry, namespace, binding, changelog), the daemon's (op, topic, notify, jkb
+ * serve), the workflow engine's (phase, toggle, attested, span, FSM) and the machine's (argv, hash,
+ * worktree, daemon).
+ */
+const JARGON = /\b(?:uid|uids|rung|registry|namespaces?|bindings?|bound|changelog|ops?|topic|notify|jkb serve|phases?|toggles?|attest(?:ed|ation)?|spans?|FSM|argv|hash(?:es)?|worktrees?|daemon|tombstone|CRDT|Yjs|upsert)\b/i;
+
+test("the explanations read plainly: no jkb jargon, a sentence or a few, and each one ends", () => {
+  const all = said();
+  assert.ok(all.length > 150, `${all.length} explanations said`);
+  for (const { key, text } of all) {
+    // A raw phase name is quoted when it is the thing explained ("jkb calls it \"implement\"").
+    const words = text.replace(/"[^"]*"/g, "");
+    assert.doesNotMatch(words, JARGON, `EXPLAIN.${key}: ${text}`);
+    assert.ok(text.length > 10, `EXPLAIN.${key} says almost nothing`);
+    if (key !== "container.actions" && key !== "history.chipLabels") assert.ok(text.length <= 420, `EXPLAIN.${key} is ${text.length} characters: keep it to a sentence or two`);
+    assert.match(text.trim(), /[.!?)]$/, `EXPLAIN.${key} ends mid-sentence: ${text}`);
+  }
+  // The first case the design names, word for word.
+  assert.equal(
+    EXPLAIN.sessions.lastStep,
+    "The last time this session or its agents moved a task, recorded a review, or filed a run request. Typing and tool calls in the terminal don't count.",
+  );
+  // Where a session's name came from (moved here from @jkb/core with the rest).
+  assert.match(nameSource({ rung: "operator", name: "Parser work" }), /The name you gave this session/);
+  assert.match(nameSource({ rung: "claude_title", title: "Fix the lexer" }), /Claude Code's own title/);
+  assert.match(nameSource({ rung: "first_message", text: "please fix" }), /first line of your first message/);
+  assert.match(nameSource({ rung: "task", uid: "t", title: "x", more: 2 }), /with 2 more/);
+  assert.match(nameSource({ rung: "other", name: "newer" }), /newer jkb/);
+});
+
+test("\"last event\" is \"last recorded step\" everywhere", () => {
+  for (const { file, text } of tsx) assert.doesNotMatch(text, /last events?\b/i, `${file} still says last event`);
+  const area = tsx.find((s) => s.file === path.join("sessions", "TerminalArea.tsx")).text;
+  assert.match(area, /<Explained text=\{EXPLAIN\.sessions\.lastStep\}>last recorded step<\/Explained>/);
+});
+
+// ---- the three looks ---------------------------------------------------------------------------------
+
+const tokens = css.find((c) => c.file === "tokens.css").text;
+const looks = css.find((c) => c.file === "looks.css").text;
+const rule = (sheet, selector) => {
+  const at = sheet.indexOf(`\n${selector} {`);
+  assert.notEqual(at, -1, `${selector} has a rule`);
+  return sheet.slice(at, sheet.indexOf("}", at));
+};
+
+test("the three looks are design tokens, and each class takes its look from them", () => {
+  for (const [token, value] of [
+    ["--look-link-line", "solid"],
+    ["--look-link-cursor", "pointer"],
+    ["--look-link-leaves", '" ↗"'],
+    ["--look-explain-ink", "var(--ink-muted)"],
+    ["--look-explain-line", "dotted"],
+    ["--look-explain-cursor", "help"],
+    ["--look-explain-delay", "400ms"],
+    ["--look-button-frame", "var(--hairline-width) solid var(--hairline)"],
+  ]) {
+    assert.match(tokens, new RegExp(`\\s${token}: ${value.replace(/[()|]/g, "\\$&")};`), token);
+  }
+  const link = rule(looks, ".link");
+  assert.match(link, /text-decoration-style: var\(--look-link-line\)/);
+  assert.match(link, /cursor: var\(--look-link-cursor\)/);
+  assert.match(rule(looks, ".link[data-leaves]::after"), /content: var\(--look-link-leaves\)/, "a link that leaves the tab ends in ↗");
+  const explained = rule(looks, ".explained");
+  assert.match(explained, /text-decoration-style: var\(--look-explain-line\)/);
+  assert.match(explained, /text-decoration-color: var\(--look-explain-ink\)/);
+  assert.match(explained, /cursor: var\(--look-explain-cursor\)/);
+  const mark = rule(looks, ".explained-mark");
+  assert.match(mark, /outline: var\(--hairline-width\) var\(--look-explain-line\) var\(--look-explain-ink\)/, "a glyph carries a dotted ring");
+  assert.match(mark, /cursor: var\(--look-explain-cursor\)/);
+  // The card opens only on an explained element's hover or focus, after the delay.
+  assert.match(rule(looks, ".explain-card"), /visibility: hidden;[\s\S]*opacity: 0;/);
+  assert.match(looks, /\.explained:hover > \.explain-card,\n\.explained:focus > \.explain-card,\n:focus-visible > \.explained > \.explain-card \{[\s\S]*?var\(--look-explain-delay\)/);
+  assert.match(rule(css.find((c) => c.file === "design.css").text, ".bar-button"), /border: var\(--look-button-frame\)/, "a button has its frame");
+  // No other sheet makes its own link, help cursor or hover card.
+  for (const { file, text } of css) {
+    if (file === "looks.css" || file === "tokens.css") continue;
+    assert.doesNotMatch(text, /cursor: help/, `${file}: the help cursor is the explanation look's alone`);
+    // A layout rule may place an explained element (`h2 > .explained`); its look and card are looks.css's.
+    assert.doesNotMatch(text, /\.explain-card|\.explained(?:-mark)?:(?:hover|focus)|^\.explained(?:-mark)? \{/m, `${file}: the explanation look is looks.css's`);
+    assert.doesNotMatch(text, /^(?:button\.link|\.link-button|\.work-link) \{/m, `${file}: a link of its own`);
+  }
+});
+
+test("only the explanation look opens a hover card, and it opens on focus as well as hover", async () => {
+  // In the sources: the card is drawn by `Explained` alone; the one other card (a lane mark's
+  // event sentence, drawn where the mark stands) opens from an element with the explanation look.
+  for (const { file, text } of sources) {
+    // `Explained` draws it for React, and `explainedDom` the same element for the editor's own DOM.
+    if (file !== "Explained.tsx" && file !== "explainedDom.ts") {
+      assert.doesNotMatch(text, /explain-card|role="tooltip"|"tooltip"/, `${file} draws a hover card of its own`);
+    }
+    for (const m of text.matchAll(/onMouseEnter=/g)) {
+      const open = text.lastIndexOf("<", m.index);
+      const tag = text.slice(open, m.index);
+      assert.match(tag, /className="[^"]*\bexplained(?:-mark)?\b/, `${file}: an element that opens a card on hover has the explanation look`);
+      assert.match(text.slice(open, text.indexOf("/>", m.index)), /onFocus=/, `${file}: and opens it on focus too`);
+      assert.match(tag, /tabIndex=\{0\}/, `${file}: and can take the focus`);
+    }
+  }
+  // Rendered: the card is the explained element's own child, and the element takes the focus
+  // unless it sits in a control that takes it (then that control's focus shows it).
+  const { html } = await load(
+    path.join(renderer, "explain-render-entry.tsx"),
+    `import { renderToString } from "react-dom/server";
+     import { Explained } from "./Explained";
+     import { EXPLAIN } from "./explain";
+     import { TargetBadge } from "./terminal/TerminalChrome";
+     export const html = {
+       text: renderToString(<Explained text={EXPLAIN.work.landed}>landed</Explained>),
+       mark: renderToString(<Explained text={EXPLAIN.work.glyph} mark>●</Explained>),
+       inTab: renderToString(<TargetBadge target="host" />),
+       inBar: renderToString(<TargetBadge target="container" focusable />),
+     };`,
+  );
+  assert.match(html.text, /^<span class="explained" tabindex="0">landed<span class="explain-card" role="tooltip">Groups whose every task has landed/);
+  assert.match(html.mark, /^<span class="explained explained-mark" tabindex="0">●<span class="explain-card" role="tooltip">/);
+  assert.match(html.inTab, /^<span class="explained"><span class="target-badge" data-target="host">host<\/span><span class="explain-card" role="tooltip">[^<]*full access/);
+  assert.match(html.inBar, /^<span class="explained" tabindex="0">/);
+  for (const h of Object.values(html)) {
+    for (const m of h.matchAll(/<span class="explain-card"/g)) {
+      const before = h.slice(0, m.index);
+      assert.match(before, /<span class="explained[^"]*"[^>]*>(?:(?!<\/span>)[\s\S])*(?:<span[^>]*>[^<]*<\/span>)?$/, "a card sits in its explained element");
+    }
+  }
+});
+
+// ---- no native tooltips ---------------------------------------------------------------------------------
+
+/**
+ * The native tooltips kept, each for a reason the design gives:
+ * - *Back*'s names where it returns ("Back to *Fix argv root*"): the shell design's Back section says
+ *   its tooltip names the place, and a button opens no hover card of ours;
+ * - the connection status's says where jkb was asked and why it failed: the only place that detail
+ *   is shown, read by the smoke test when jkb is unreachable.
+ */
+const TITLE_ALLOWED = new Set(["App.tsx: button", "DaemonStatus.tsx: button"]);
+
+test("no native title tooltip is left in the renderer, but the allowlisted two", () => {
+  const found = [];
+  for (const { file, text } of tsx) {
+    for (const m of text.matchAll(/\stitle=/g)) {
+      const tag = /<([A-Za-z][\w.]*)[^<]*$/.exec(text.slice(0, m.index))?.[1];
+      // A component's own `title` prop (ConfirmEnd's, a panel's heading) is not an HTML attribute.
+      if (tag === undefined || /^[A-Z]/.test(tag)) continue;
+      found.push(`${file}: ${tag}`);
+    }
+    assert.doesNotMatch(text, /<title>/, `${file}: an SVG <title> is a native tooltip too`);
+  }
+  // The editor builds some of its DOM itself: no title set there either.
+  for (const { file, text } of sources) {
+    assert.doesNotMatch(text, /\b(?:el|button|dom|node|span|div|marker)\.title\s*=|setAttribute\(\s*["']title["']/, `${file} sets a native tooltip`);
+  }
+  assert.deepEqual(found.filter((f) => !TITLE_ALLOWED.has(f)), [], "a native tooltip opens on hover with no explanation look");
+  assert.deepEqual(new Set(found), TITLE_ALLOWED, "the allowlist is exactly what is left");
+});

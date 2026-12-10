@@ -267,58 +267,10 @@
   color: var(--alert);
 }
 
-/* A link goes somewhere: full ink, a solid underline, the pointer; ↗ when it leaves the tab. */
+/* A row's link (the look is looks.css's `.link`). */
 .journal-link {
   flex: none;
-  appearance: none;
-  padding: 0;
-  font: inherit;
   font-size: var(--text-sm);
-  color: var(--ink);
-  background: none;
-  border: none;
-  text-decoration: underline solid var(--ink);
-  text-underline-offset: 2px;
-  cursor: pointer;
-}
-
-/* An explanation waits behind a dotted underline: the help cursor, and a card after 400 ms on hover
- * or keyboard focus. Clicking it does nothing. */
-.explained {
-  position: relative;
-  text-decoration: underline dotted var(--ink-muted);
-  text-underline-offset: 2px;
-  cursor: help;
-}
-
-.explain-card {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  z-index: 3;
-  width: max-content;
-  max-width: 40ch;
-  padding: var(--space-1) var(--space-2);
-  font-size: var(--text-sm);
-  font-weight: 400;
-  color: var(--ink);
-  text-transform: none;
-  letter-spacing: normal;
-  white-space: normal;
-  background: var(--bg);
-  border: var(--hairline-width) solid var(--hairline-strong);
-  border-radius: var(--radius);
-  visibility: hidden;
-  opacity: 0;
-  pointer-events: none;
-}
-
-.explained:hover > .explain-card,
-.explained:focus > .explain-card,
-:focus-visible > .explained > .explain-card {
-  visibility: visible;
-  opacity: 1;
-  transition: opacity 0s 400ms, visibility 0s 400ms;
 }
 
 .journal-raw {
@@ -461,7 +413,8 @@ button.lanes-label:disabled {
   background: var(--surface-active);
 }
 
-/* A mark has an explanation (its event's sentence), so it takes the help cursor like explained text. */
+/* A mark in a lane has an explanation (its event's sentence), so it carries the explanation look
+ * (`explained-mark`, looks.css); the legend's marks open nothing and take no cursor. */
 .lane-mark {
   position: absolute;
   top: 4px;
@@ -469,7 +422,6 @@ button.lanes-label:disabled {
   height: 12px;
   margin-left: -1px;
   background: var(--ink);
-  cursor: help;
 }
 
 .lane-mark[data-kind="reviews"] {
@@ -551,22 +503,13 @@ button.lanes-label:disabled {
   padding: var(--space-2) var(--space-3);
 }
 
-/* What waits in other sessions: one line at the bottom of the panel. */
+/* What waits in other sessions: one line at the bottom of the panel, a link to the oldest one's session. */
 .requests-elsewhere {
   flex: none;
-  appearance: none;
+  margin: 0;
   padding: var(--space-2) var(--space-3);
   background: var(--surface);
-  border: none;
   border-top: var(--hairline-width) solid var(--hairline);
-  font: inherit;
-  color: var(--ink);
-  text-align: left;
-  cursor: pointer;
-}
-
-.requests-elsewhere:hover {
-  background: var(--surface-hover);
 }
 
 .requests-history-title {

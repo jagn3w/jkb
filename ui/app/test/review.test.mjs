@@ -24,6 +24,9 @@ const read = (...p) => fs.readFileSync(path.join(renderer, ...p), "utf8");
 const outfile = path.join(work, "review.cjs");
 await esbuild.build({ entryPoints: [path.join(renderer, "executions", "review.ts")], bundle: true, format: "cjs", platform: "node", outfile, logLevel: "silent" });
 const review = require(outfile);
+const explainFile = path.join(work, "explain.cjs");
+await esbuild.build({ entryPoints: [path.join(renderer, "explain.ts")], bundle: true, format: "cjs", platform: "node", outfile: explainFile, logLevel: "silent" });
+const explain = require(explainFile);
 
 const A = { id: "exec-1", state: "pending", session: "s" };
 const B = { id: "exec-2", state: "pending", session: "s" };
@@ -66,9 +69,12 @@ test("a prefetched preview is shown at once with Run disabled until its re-check
   assert.match(clock, /^\d\d:\d\d$/);
   assert.equal(review.checkedNote(preview, false).text, `checked ${clock}, re-checking`);
   assert.equal(review.checkedNote(preview, true).text, `checked ${clock}`);
-  assert.match(review.checkedNote(preview, true).explain, /pinned and compared with the request's pin, the program file read, and the diff/);
+  // What the check covered is said by `explain.ts`, from the note's facts.
+  const said = (p, confirmed) => explain.EXPLAIN.requests.checked(review.checkedNote(p, confirmed).facts);
+  assert.match(said(preview, true), /pinned and compared with the request's pin, the program file read, and the diff/);
+  assert.match(said(preview, false), new RegExp(`^Computed ahead, at ${clock}`));
   const rechecked = { ...preview, checkedAt: preview.checkedAt + 5 * 60_000 };
-  assert.match(review.checkedNote(rechecked, true).explain, new RegExp(`computed at ${clock}`), "a re-check says when the diff shown was taken");
+  assert.match(said(rechecked, true), new RegExp(`computed at ${clock}`), "a re-check says when the diff shown was taken");
   assert.equal(review.checkedNote({ ...preview, checkedAt: undefined }, true), undefined);
 });
 
@@ -79,7 +85,7 @@ test("the overlay opens on main's prefetched preview, re-checks it, and says it 
   assert.match(pane, /setPreview\(kept\.value\);\n\s+setConfirmed\(false\);/, "shown at once, unconfirmed");
   assert.match(pane, /setPreview\(r\.value\.preview\);\n\s+setChanged\(r\.value\.holds \? undefined : r\.value\.changed\);\n\s+setConfirmed\(true\);/);
   assert.match(pane, /const blocked = request\.state === "pending" \? reviewBlocked\(preview, confirmed\) :/);
-  assert.match(pane, /<Explained text=\{checked\.explain\}>\{checked\.text\}<\/Explained>/, "dotted, help cursor, says what was checked");
+  assert.match(pane, /<Explained text=\{EXPLAIN\.requests\.checked\(checked\.facts\)\}>\{checked\.text\}<\/Explained>/, "dotted, help cursor, says what was checked");
   assert.match(pane, /if \(request\.state === "pending"\) void open\(\);/);
 });
 

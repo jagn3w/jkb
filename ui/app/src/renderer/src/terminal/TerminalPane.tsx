@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 
+import { EXPLAIN } from "../explain";
 import { mayBeLive, paneEntries } from "./state";
 import { RestartButton, StatusNote, TargetBadge } from "./TerminalChrome";
 import { useTerminals } from "./TerminalProvider";
@@ -40,11 +41,9 @@ export function TerminalPane(): React.JSX.Element {
           <>
             {/* The Sessions tab's chip strip selects what shows here (a Contribute terminal, which no
                 registry row names, has a chip of its own): the bar names it and nothing more. */}
-            <span className="terminal-title" title={selected.spec.title}>
-              {selected.spec.title}
-            </span>
-            <StatusNote entry={selected} />
-            <TargetBadge target={selected.spec.target} />
+            <span className="terminal-title">{selected.spec.title}</span>
+            <StatusNote entry={selected} focusable />
+            <TargetBadge target={selected.spec.target} focusable />
             <span className="spacer" />
             <RestartButton entry={selected} />
             {/* No × while its program may run: a Claude session ends only through *End session…* in
@@ -55,7 +54,7 @@ export function TerminalPane(): React.JSX.Element {
                 type="button"
                 className="terminal-close"
                 aria-label={`Close ${selected.spec.title}`}
-                title="Close this ended terminal (its program has already ended)"
+                aria-description={EXPLAIN.terminals.closeEnded}
                 onClick={() => void terminals.close(selected.key)}
               >
                 ×
