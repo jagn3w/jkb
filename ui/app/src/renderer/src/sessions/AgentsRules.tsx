@@ -24,7 +24,7 @@ function readRoles(): Promise<RolesView | undefined> {
  * *Agents & rules*, the full page (the Sessions tab design, "Agents & rules shows each fact once"):
  * - **Acts as**: the role and its credential on one line, the provenance behind an ⓘ;
  * - **Agents**: an aligned grid of agent, role, task and age, with ← on one in a tool call and the
- *   provenance in the row's tooltip;
+ *   provenance behind the role's explanation;
  * - **Rules**: one block per distinct strategy, collapsed to its name and how many tasks run it,
  *   opened by default when there is one; opened, its phase path in plain words, who approves designs
  *   and who lands, and the review gate. "you" is plain ink here: red is only for "waiting on you";
