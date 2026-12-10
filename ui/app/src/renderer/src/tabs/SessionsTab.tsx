@@ -3,6 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   decodeSessionSummaries,
   joinSessions,
+  nameSource,
+  sessionRenameOp,
   sessionSummaryOp,
   type ExecView,
   type GitPlace,
@@ -297,6 +299,17 @@ export function SessionsTab(): React.JSX.Element {
     void summarize();
   }, [summarize, requests.version]);
 
+  // *Rename…*: the operator's name for a session, then the names read again so every surface shows it.
+  const rename = useCallback(
+    async (session: string, name: string): Promise<string | undefined> => {
+      const done = await op(sessionRenameOp(session, name));
+      if (!done.ok) return done.error.message;
+      await summarize();
+      return undefined;
+    },
+    [summarize],
+  );
+
   const titles = prompts.kind === "loaded" ? prompts.value.titles : new Map<string, string>();
   const names = useMemo(
     () =>
@@ -501,6 +514,7 @@ export function SessionsTab(): React.JSX.Element {
               onRole={() => nav.openSession(row.session, { sub: "agents" })}
               {...(shellRoot === undefined ? {} : { onShell: () => shellAt(shellRoot) })}
               {...(owner === undefined ? {} : { onEnd: () => terminals.close(owner.key) })}
+              onRename={(name) => rename(row.session, name)}
             />
           )}
         </div>
@@ -690,6 +704,7 @@ export function SessionHeader({
   onRole,
   onShell,
   onEnd,
+  onRename,
 }: {
   readonly row: SessionRow;
   readonly card: SessionCard | undefined;
@@ -703,18 +718,61 @@ export function SessionHeader({
   readonly onShell?: () => void;
   /** *End session…*: close the app's terminal running it; absent when the app runs none. */
   readonly onEnd?: () => void;
+  /** *Rename…*: `session.rename`; resolves to why it was refused, or `undefined` once renamed. */
+  readonly onRename?: (name: string) => Promise<string | undefined>;
 }): React.JSX.Element {
   const [menu, setMenu] = useState(false);
   const [copied, setCopied] = useState(false);
+  // The inline editor: the operator's name so far, or null while the name is shown.
+  const [draft, setDraft] = useState<string | null>(null);
+  const [renameError, setRenameError] = useState<string | undefined>(undefined);
   useEffect(() => {
     setCopied(false);
     setMenu(false);
+    setDraft(null);
+    setRenameError(undefined);
   }, [row.session]);
   const branch = card === undefined ? undefined : branchWords(card);
+  const save = (text: string): void => {
+    if (onRename === undefined) return;
+    void onRename(text.trim()).then((refused) => {
+      setRenameError(refused);
+      if (refused === undefined) setDraft(null);
+    });
+  };
   return (
     <header className="session-header">
       <div className="session-header-line">
-        <h2 title={row.session}>{name}</h2>
+        {draft === null ? (
+          <h2>
+            {card === undefined ? (
+              <span className="session-name">{name}</span>
+            ) : (
+              <Explained text={`${nameSource(card.name)} Session id: ${row.session}`}>
+                <span className="session-name">{name}</span>
+              </Explained>
+            )}
+          </h2>
+        ) : (
+          <input
+            className="session-rename"
+            aria-label="Session name"
+            value={draft}
+            placeholder={name}
+            title={renameError ?? "Enter to keep this name, Escape to leave it as it was. An empty name goes back to the name it would have had."}
+            aria-invalid={renameError !== undefined}
+            autoFocus
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") save(draft);
+              if (e.key === "Escape") {
+                setDraft(null);
+                setRenameError(undefined);
+              }
+            }}
+          />
+        )}
+        {renameError !== undefined && draft !== null && <span className="needs-text">{renameError}</span>}
         <span className="sep">·</span>
         <button type="button" className="work-link" onClick={onRole}>
           {card === undefined ? "…" : roleSummary(card)}
@@ -741,7 +799,17 @@ export function SessionHeader({
           </button>
           {menu && (
             <div className="session-menu" role="menu" onKeyDown={(e) => e.key === "Escape" && setMenu(false)}>
-              <button type="button" role="menuitem" disabled title="jkb serve cannot rename a session yet">
+              <button
+                type="button"
+                role="menuitem"
+                disabled={onRename === undefined || card === undefined}
+                title="Give this session a name of your own, over the one it is given"
+                onClick={() => {
+                  setMenu(false);
+                  setRenameError(undefined);
+                  setDraft(card?.name.rung === "operator" ? card.name.name : "");
+                }}
+              >
                 Rename…
               </button>
               <button

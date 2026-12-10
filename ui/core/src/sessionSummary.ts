@@ -28,6 +28,8 @@ export interface SessionHint {
 
 /** `jkb_core::timeline::SessionName`: the first rung of the ladder that exists. */
 export type SessionName =
+  /** The name the operator gave it (`session.rename`). */
+  | { readonly rung: "operator"; readonly name: string }
   | { readonly rung: "task"; readonly uid: string; readonly title: string; readonly more: number }
   | {
       readonly rung: "prompt";
@@ -40,6 +42,10 @@ export type SessionName =
       /** The start of the passage a *Discuss* was started on; null when none was recorded. */
       readonly quote: string | null;
     }
+  /** Claude Code's own title: the operator's `/rename` inside Claude, else the one Claude generated. */
+  | { readonly rung: "claude_title"; readonly title: string }
+  /** The first line of the operator's first message. */
+  | { readonly rung: "first_message"; readonly text: string }
   | { readonly rung: "branch"; readonly branch: string }
   | { readonly rung: "started"; readonly repo: string | null; readonly started_at_ms: number | null }
   /** A rung a newer daemon added. */
@@ -131,6 +137,14 @@ export interface SessionCard {
   readonly agents: readonly AgentFacts[];
 }
 
+/**
+ * `session.rename`: the operator names a session, the first rung of its name, kept with the session.
+ * An empty name clears it, and the rung below names the session again.
+ */
+export function sessionRenameOp(session: string, name: string): { readonly op: "session.rename"; readonly session: string; readonly name: string } {
+  return { op: "session.rename", session, name };
+}
+
 /** The request, as `jkb_api::Request` serializes it: the sessions named, or every live one. */
 export function sessionSummaryOp(sessions: readonly SessionHint[]): { readonly op: "session.summary"; readonly sessions?: readonly SessionHint[] } {
   return sessions.length === 0 ? { op: "session.summary" } : { op: "session.summary", sessions };
@@ -162,6 +176,12 @@ function all<T>(v: unknown, one: (x: unknown) => T | undefined): T[] | undefined
 function name(v: unknown): SessionName | undefined {
   if (!isObject(v) || !isString(v["rung"])) return undefined;
   switch (v["rung"]) {
+    case "operator":
+      return isString(v["name"]) ? { rung: "operator", name: v["name"] } : undefined;
+    case "claude_title":
+      return isString(v["title"]) ? { rung: "claude_title", title: v["title"] } : undefined;
+    case "first_message":
+      return isString(v["text"]) ? { rung: "first_message", text: v["text"] } : undefined;
     case "task":
       return isString(v["uid"]) && isString(v["title"]) && isNumber(v["more"])
         ? { rung: "task", uid: v["uid"], title: v["title"], more: v["more"] }
@@ -336,6 +356,12 @@ export function decodeSessionSummaries(o: Outcome<OpResponse>): Outcome<readonly
 export function sessionLabel(c: Pick<SessionCard, "name" | "summary">, time: (ms: number) => string): string {
   const n = c.name;
   switch (n.rung) {
+    case "operator":
+      return n.name;
+    case "claude_title":
+      return n.title;
+    case "first_message":
+      return n.text;
     case "task":
       return n.more > 0 ? `${n.title} +${n.more}` : n.title;
     case "prompt":
@@ -347,7 +373,8 @@ export function sessionLabel(c: Pick<SessionCard, "name" | "summary">, time: (ms
         case "task":
           return `Task: ${n.title}`;
         default:
-          return `New: ${n.title}`;
+          // Never chosen now: a *New prompt*'s title is the button's word, not a name.
+          return n.title;
       }
     case "branch":
       return n.branch;
@@ -357,5 +384,32 @@ export function sessionLabel(c: Pick<SessionCard, "name" | "summary">, time: (ms
     }
     default:
       return c.summary.cwd ?? c.summary.session;
+  }
+}
+
+/**
+ * Where a session's name came from, in one plain sentence: what its hover explains. Only says which
+ * rung Rust chose; never chooses one.
+ */
+export function nameSource(n: SessionName): string {
+  switch (n.rung) {
+    case "operator":
+      return "The name you gave this session. Rename it from the ⋯ menu; an empty name goes back to the name it would have had.";
+    case "task":
+      return n.more > 0
+        ? `Named after the task it claims, with ${n.more} more it claims too. Rename it from the ⋯ menu to call it something else.`
+        : "Named after the task it claims. Rename it from the ⋯ menu to call it something else.";
+    case "prompt":
+      return "Named after the design prompt it was started from. Rename it from the ⋯ menu to call it something else.";
+    case "claude_title":
+      return "Claude Code's own title for this session: the one claude --resume lists, or a /rename inside Claude. Rename it from the ⋯ menu to call it something else.";
+    case "first_message":
+      return "The first line of your first message, until Claude gives the session a title. Rename it from the ⋯ menu to call it something else.";
+    case "branch":
+      return "Named after its branch: it claims no task and has no title yet. Rename it from the ⋯ menu to call it something else.";
+    case "started":
+      return "Named after its repo and when it started: nothing better is known yet. Rename it from the ⋯ menu to call it something else.";
+    default:
+      return "Named by a newer jkb than this app knows; shown as its directory.";
   }
 }

@@ -442,6 +442,7 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
        ended: renderToString(<Chip row={{ ...f.row, live: false }} name="Old" selected={false} ink={{ kind: "ended" }} dot={false} onPick={() => {}} onDrop={() => {}} />),
        header: renderToString(<SessionHeader row={f.row} card={f.card} name="Write the parser" need={{ kind: "input" }} count={2} onRole={() => {}} />),
        unread: renderToString(<SessionHeader row={f.row} card={{ ...f.card, branch: null }} name="Write the parser" need={undefined} count={0} onRole={() => {}} />),
+       named: renderToString(<SessionHeader row={f.row} card={{ ...f.card, name: { rung: "operator", name: "Parser work" } }} name="Parser work" need={undefined} count={0} onRole={() => {}} onRename={async () => undefined} />),
        subtabs: renderToString(<SubTabRow sub="work" badges={{ terminal: { kind: "count", n: 2, alert: true }, history: { kind: "dot" } }} onPick={() => {}} />),
        work: renderToString(<WorkPage card={f.card} selected={undefined} onSelect={() => {}} onDesign={() => {}} onTimeline={() => {}} />),
        rules: renderToString(<AgentsRules card={f.card} onTask={() => {}} />),
@@ -510,6 +511,11 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     assert.match(out.header, /needs your input/);
     assert.match(out.header, /aria-label="Session menu">⋯<\/button>/);
     assert.doesNotMatch(out.header, /session-holds|History/);
+    // The name says where it came from, on hover; the uuid is only in that card and under Copy id.
+    assert.match(out.header, /<h2><span class="explained" tabindex="0"><span class="session-name">Write the parser<\/span><span class="explain-card" role="tooltip">Named after the task it claims, with 2 more/);
+    assert.match(out.header, new RegExp(`Session id: ${S}`));
+    assert.match(out.named, /The name you gave this session/);
+    assert.doesNotMatch(out.named, /Named after/);
     // Without a reading of the checkout, never one task's branch: how many its claimed tasks are on.
     assert.match(out.unread, /2 branches/);
     assert.doesNotMatch(out.unread, /task\/c|swarm-task\/g/);

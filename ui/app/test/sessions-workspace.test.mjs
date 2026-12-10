@@ -304,6 +304,8 @@ test("a session is named by its work, never its id; the same name is told apart 
   assert.equal(ws.nameOf(row("a"), card, () => ""), "Write the parser");
   assert.equal(ws.nameOf(row("a", { prompt: { title: "Discuss X" } }), undefined, () => "", "Design · Discuss X"), "Design · Discuss X");
   assert.equal(ws.nameOf(row("a", { cwd: "/home/vscode/repos/jkb/wt" }), undefined, () => ""), "…/jkb/wt");
+  // A *New prompt*'s recorded title is the button's word, never a name, even before the summary answers.
+  assert.equal(ws.nameOf(row("a", { cwd: "/home/vscode/repos/jkb/wt", prompt: { launch: "new", title: "New" } }), undefined, () => "", "Design · New"), "…/jkb/wt");
   assert.equal(ws.nameOf(row("a", { cwd: "" }), undefined, () => ""), "session");
   const names = ws.distinctNames([
     { session: "1", name: "Fix", branch: "a" },

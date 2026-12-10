@@ -295,7 +295,8 @@ export function dirTail(dir: string): string {
 
 /**
  * A session's name: the rung `session.summary` chose, or — before it has answered, or for a session
- * it did not name — its design prompt's title, else its directory's tail. Never its id.
+ * it did not name — its design prompt's title, else its directory's tail. Never its id, and never a
+ * *New prompt*'s recorded title, which is the launch button's word (it named a session "New: New").
  */
 export function nameOf(
   row: Pick<SessionRow, "cwd" | "prompt">,
@@ -304,7 +305,7 @@ export function nameOf(
   promptTitle?: string,
 ): string {
   if (card !== undefined) return sessionLabel(card, time);
-  if (row.prompt !== null) return promptTitle ?? row.prompt.title;
+  if (row.prompt !== null && row.prompt.launch !== "new") return promptTitle ?? row.prompt.title;
   return row.cwd === "" ? "session" : dirTail(row.cwd);
 }
 

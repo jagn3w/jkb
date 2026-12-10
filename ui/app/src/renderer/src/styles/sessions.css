@@ -384,6 +384,8 @@ button.link:hover {
   white-space: nowrap;
 }
 
+/* The name keeps up to 40% of the line. It is cut inside its explanation rather than by the heading,
+ * so the card saying where the name came from is not clipped with it. */
 .session-header-line h2 {
   flex: 0 1 auto;
   max-width: 40%;
@@ -391,8 +393,27 @@ button.link:hover {
   font-size: var(--text-md);
   font-weight: 600;
   min-width: 0;
+}
+
+.session-header-line h2 > .explained {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: bottom;
+}
+
+.session-name {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* *Rename…*: the name, edited in place, at the width the name may take. */
+.session-rename {
+  flex: 0 1 40%;
+  min-width: 12ch;
+  font: inherit;
+  font-size: var(--text-md);
+  font-weight: 600;
 }
 
 .session-header-line .spacer {
