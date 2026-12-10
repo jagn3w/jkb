@@ -18,6 +18,9 @@ import {
   MAX_TICKS,
   QUIET_AFTER_MS,
   rawLines,
+  readOldestFirst,
+  readSessionHistory,
+  refusesNewest,
   rowShown,
   rowText,
   rowsBetween,
@@ -114,6 +117,29 @@ test("a workflow move and the status move it caused are one row, and nothing is 
   assert.match(raw[1], /^workflow · submit_work · implement → review · by swarm-implementer@agent-x/);
   // Too far apart: two rows.
   assert.equal(journalRows([w, { ...s, at_ms: NOW - H + 10_000 }], titles).length, 2);
+});
+
+test("a refused move is never paired with a move beside it: it stays its own alert row, in its own words", () => {
+  const w = ev({ at_ms: NOW - H, event: "submit_work", from: "implement", to: "review", role: null, actor: null });
+  const refused = ev({ source: "status", at_ms: NOW - H + 500, event: "land", from: "in_progress", to: "in_progress", refused: true, role: null, actor: null });
+  const rows = journalRows([w, refused], titles);
+  assert.deepEqual(
+    rows.map((r) => [rowText(r), r.alert, r.events.length]),
+    [
+      ["Refused: Landed — Fix argv root", true, 1],
+      ["Work submitted for review — Fix argv root", false, 1],
+    ],
+  );
+  // A refused workflow row is not paired with a status move either.
+  const wRefused = { ...w, refused: true };
+  const s = ev({ source: "status", at_ms: NOW - H + 1, event: "submit_for_review", from: "in_progress", to: "needs_review", role: null, actor: null });
+  assert.deepEqual(
+    journalRows([wRefused, s], titles).map((r) => [rowText(r), r.alert]),
+    [
+      ["Submitted for review — Fix argv root", false],
+      ["Refused: Work submitted for review — Fix argv root", true],
+    ],
+  );
 });
 
 test("a refused move and a failed run are problems; a clean run is not", () => {
@@ -282,4 +308,81 @@ test("the newest-first page is asked by newest and before, and its new fields de
   assert.deepEqual([run.value.events[0].argv, run.value.events[0].outcome, run.value.events[0].exit], [["a", "b"], "exited", 3]);
   assert.equal(wire({ ...older, argv: [1] }).ok, false, "a malformed argv is refused");
   assert.equal(wire({ ...older, exit: "1" }).ok, false);
+});
+
+// ---- an older jkb serve -----------------------------------------------------------------------
+
+/** What an older `jkb serve` answers to the newest-first page: serde's own words, as `bad_request`. */
+const REFUSED = { ok: false, error: { code: "bad_request", message: "unknown field `newest`, expected `session` or `after` at line 1 column 60" } };
+const summaryOf = (session) => ({ session, state: "live", cwd: null, started_at_ms: null, ended_at_ms: null, claims: 0, last_event_ms: null, stalled: false, stalled_for_ms: null });
+/** `n` oldest-first pages of two events each, page `i` holding ids 2i and 2i+1, task `task:p<i>`. */
+const oldPages = (n) =>
+  Array.from({ length: n }, (_, i) => ({
+    summary: summaryOf("s"),
+    tasks: [task(`task:p${i}`, false)],
+    events: [ev({ id: 2 * i, at_ms: NOW + 2 * i }), ev({ id: 2 * i + 1, at_ms: NOW + 2 * i + 1 })],
+    next: i + 1 < n ? `c${i + 1}` : null,
+  }));
+const asker = (pages) => {
+  const asked = [];
+  const ask = async (after) => {
+    asked.push(after);
+    return { ok: true, value: pages[after === undefined ? 0 : Number(after.slice(1))] };
+  };
+  return { ask, asked };
+};
+
+test("an older jkb serve refusing the newest-first page is told apart from every other refusal", () => {
+  assert.equal(refusesNewest(REFUSED.error), true);
+  assert.equal(refusesNewest({ code: "bad_request", message: "unknown field `before`, expected …" }), true);
+  assert.equal(refusesNewest({ code: "bad_request", message: "unknown field `extra`" }), false);
+  assert.equal(refusesNewest({ code: "invalid", message: "unknown field `newest`" }), false, "only the parse refusal");
+});
+
+test("the fallback walks the oldest-first pages to the end and shows them newest first", async () => {
+  const { ask, asked } = asker(oldPages(3));
+  const got = await readOldestFirst(ask);
+  assert.equal(got.ok, true);
+  assert.deepEqual(asked, [undefined, "c1", "c2"]);
+  assert.deepEqual(got.value.timeline.events.map((e) => e.id), [5, 4, 3, 2, 1, 0], "newest first");
+  assert.deepEqual(got.value.timeline.tasks.map((t) => t.uid), ["task:p0", "task:p1", "task:p2"]);
+  assert.equal(got.value.timeline.next, null);
+  assert.equal(got.value.cut, "none");
+  // Kept to the newest pages: the oldest are let go, and it says so.
+  const kept = await readOldestFirst(asker(oldPages(5)).ask, 2);
+  assert.deepEqual(kept.value.timeline.events.map((e) => e.id), [9, 8, 7, 6]);
+  assert.equal(kept.value.cut, "older");
+  // Stopped before the end: the newest are not shown, and it says so.
+  const stopped = await readOldestFirst(asker(oldPages(5)).ask, 20, 3);
+  assert.deepEqual(stopped.value.timeline.events.map((e) => e.id), [5, 4, 3, 2, 1, 0]);
+  assert.equal(stopped.value.cut, "newer");
+  // A failed page fails the read.
+  const failing = await readOldestFirst(async () => ({ ok: false, error: { code: "internal", message: "gone" } }));
+  assert.deepEqual(failing, { ok: false, error: { code: "internal", message: "gone" } });
+});
+
+test("a session's history falls back to the old pages only when the daemon refuses the newest-first page", async () => {
+  const pages = oldPages(2);
+  const answer = (timeline) => ({ ok: true, value: { result: "timeline_session", timeline } });
+  const calls = [];
+  const older = async (request) => {
+    calls.push(request);
+    if (request.newest === true || request.before !== undefined) return REFUSED;
+    return answer(pages[request.after === undefined ? 0 : 1]);
+  };
+  const got = await readSessionHistory(older, "s");
+  assert.equal(got.ok, true);
+  assert.deepEqual(got.value.older, { cut: "none" });
+  assert.deepEqual(got.value.timeline.events.map((e) => e.id), [3, 2, 1, 0]);
+  assert.deepEqual(calls, [
+    { op: "timeline.session", session: "s", newest: true },
+    { op: "timeline.session", session: "s" },
+    { op: "timeline.session", session: "s", after: "c1" },
+  ]);
+  // A current daemon: its newest page, and no fallback.
+  const current = await readSessionHistory(async () => answer(pages[1]), "s");
+  assert.equal(current.value.older, null);
+  // Any other refusal is the history's failure, not a fallback.
+  const denied = { ok: false, error: { code: "unauthorized", message: "no" } };
+  assert.deepEqual(await readSessionHistory(async () => denied, "s"), denied);
 });

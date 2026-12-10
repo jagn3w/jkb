@@ -20,6 +20,7 @@ import {
   machineDrawing,
   rawLines,
   rowShown,
+  readSessionHistory,
   rowsBetween,
   selectionIn,
   stateWords,
@@ -34,6 +35,7 @@ import {
   type PlanTimeline,
   type RowLink,
   type SessionCard,
+  type SessionHistoryRead,
   type SessionTimeline,
   type TaskView,
   type TimelineEvent,
@@ -283,6 +285,20 @@ export function useHistoryJump(): (link: RowLink) => void {
   );
 }
 
+/** The one line said when an older `jkb serve` served the history; `undefined` when a current one did. */
+export function olderNotice(older: SessionHistoryRead["older"]): string | undefined {
+  if (older === null) return undefined;
+  const base = "This jkb serve is older than the app: runs and prompts need a newer jkb serve.";
+  switch (older.cut) {
+    case "none":
+      return base;
+    case "older":
+      return `${base} Only its newest events are shown.`;
+    case "newer":
+      return `${base} Its history is too long to read to the end here: the newest events are not shown.`;
+  }
+}
+
 /**
  * A session's history, reading itself: the newest page of `session`'s events, older pages on demand,
  * and the view toggle remembered per window. Hosts mount it as they will (the Sessions tab's overlay
@@ -320,13 +336,20 @@ export function SessionHistoryPanel({
     }
   };
 
+  /** Served the old way by a `jkb serve` that predates the newest-first page. */
+  const [older, setOlder] = useState<SessionHistoryRead["older"]>(null);
+  /** Why the last *Load older events* failed. */
+  const [moreFailed, setMoreFailed] = useState<string | undefined>(undefined);
+
   const read = useCallback(async () => {
     const mine = ++asked.current;
     const now = Date.now();
     setLoaded({ kind: "loading" });
-    const a = decodeSessionTimeline(await op(timelineOps.sessionNewest(session)));
+    setMoreFailed(undefined);
+    const a = await readSessionHistory(op, session);
     if (mine !== asked.current) return;
-    setLoaded(a.ok ? { kind: "loaded", value: a.value, at: now } : { kind: "failed", message: a.error.message });
+    setOlder(a.ok ? a.value.older : null);
+    setLoaded(a.ok ? { kind: "loaded", value: a.value.timeline, at: now } : { kind: "failed", message: a.error.message });
   }, [session]);
   useEffect(() => {
     void read();
@@ -336,8 +359,13 @@ export function SessionHistoryPanel({
     if (loaded.kind !== "loaded" || loaded.value.next === null) return;
     const cursor = loaded.value.next;
     const mine = ++asked.current;
+    setMoreFailed(undefined);
     const a = decodeSessionTimeline(await op(timelineOps.sessionNewest(session, cursor)));
-    if (!a.ok || mine !== asked.current) return;
+    if (mine !== asked.current) return;
+    if (!a.ok) {
+      setMoreFailed(a.error.message);
+      return;
+    }
     setLoaded((was) =>
       was.kind === "loaded" && pageApplies({ id: was.value.summary.session, next: was.value.next }, session, cursor)
         ? { ...was, value: appendedSession(was.value, a.value) }
@@ -358,6 +386,8 @@ export function SessionHistoryPanel({
           onRefresh={() => void read()}
           onJump={onJump}
           onMore={t.next === null ? undefined : () => void more()}
+          notice={olderNotice(older)}
+          moreFailed={moreFailed}
         />
       )}
     </Shown>
@@ -365,7 +395,7 @@ export function SessionHistoryPanel({
 }
 
 /** The words of a row's link. */
-const LINK_WORDS: Readonly<Record<RowLink["kind"], string>> = { task: "Task", run: "Output", review: "Round", prompt: "Design" };
+const LINK_WORDS: Readonly<Record<RowLink["kind"], string>> = { task: "Task", run: "Output", review: "Task", prompt: "Design" };
 /** A link that leaves this tab ends in ↗: a task, a round and a prompt open in the Design tab. */
 const LEAVES_TAB: Readonly<Record<RowLink["kind"], boolean>> = { task: true, run: false, review: true, prompt: true };
 
@@ -383,6 +413,8 @@ export function SessionHistory({
   onRefresh,
   onJump: open,
   onMore,
+  notice,
+  moreFailed,
 }: {
   readonly timeline: SessionTimeline;
   readonly naming: SessionNaming;
@@ -395,6 +427,10 @@ export function SessionHistory({
   readonly onJump: (link: RowLink) => void;
   /** Read the page before the oldest shown; absent when there is none. */
   readonly onMore: (() => void) | undefined;
+  /** One line about how this history was read (an older `jkb serve`). */
+  readonly notice?: string | undefined;
+  /** Why the last *Load older events* failed. */
+  readonly moreFailed?: string | undefined;
 }): React.JSX.Element {
   const [filter, setFilter] = useState<JournalFilter>(ALL_CHIPS);
   const [task, setTask] = useState<string | undefined>(undefined);
@@ -479,6 +515,11 @@ export function SessionHistory({
         </div>
       </div>
       <div className="journal-body">
+        {notice !== undefined && (
+          <p className="muted journal-notice" role="status">
+            {notice}
+          </p>
+        )}
         {rows.length === 0 && <p className="muted plan-hint">Nothing recorded for this session yet.</p>}
         {view === "journal" && <Journal rows={rows} filter={filter} task={task} nowMs={nowMs} offsetMin={offsetMin} onOpen={open} />}
         {view === "tasks" &&
@@ -502,6 +543,11 @@ export function SessionHistory({
           <button type="button" className="bar-button timeline-more" onClick={onMore}>
             Load older events
           </button>
+        )}
+        {moreFailed !== undefined && (
+          <p className="journal-failed" role="status">
+            Cannot read older events: {moreFailed}
+          </p>
         )}
       </div>
     </div>

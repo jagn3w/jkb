@@ -176,7 +176,7 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
     path.join(src, "timeline-entry.tsx"),
     `import { renderToString } from "react-dom/server";
      import { takenByRow } from "@jkb/core";
-     import { PlanChart, SessionHistory, TaskTimelineView } from "./executions/TimelinePane";
+     import { PlanChart, SessionHistory, TaskTimelineView, olderNotice } from "./executions/TimelinePane";
      import { MachinePanel } from "./workflows/MachinePanel";
      const panel = (f, selection) =>
        renderToString(<MachinePanel graph={f.task.graph} selection={selection} taken={takenByRow(f.task.timeline.visited)} onSelect={() => {}} />);
@@ -186,6 +186,11 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
            onView={() => {}} onRefresh={() => {}} onJump={() => {}} onMore={() => {}} />,
        );
      export const render = (f) => ({
+       older: renderToString(
+         <SessionHistory timeline={f.session} naming={{ name: "Write the parser", card: undefined }} nowMs={f.now} offsetMin={0} view="journal"
+           onView={() => {}} onRefresh={() => {}} onJump={() => {}} onMore={() => {}}
+           notice={olderNotice({ cut: "none" })} moreFailed="the daemon went away" />,
+       ),
        journal: history(f, "journal"),
        tasks: history(f, "tasks"),
        lanes: history(f, "lanes"),
@@ -301,6 +306,12 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
   assert.match(html.lanes, /aria-label="Legend"/);
   assert.match(html.lanes, /class="lanes-tick"/);
   assert.match(html.lanes, /class="lanes-day"/);
+  // Served by an older jkb serve: the history still shows, with one line saying what it lacks; and a
+  // failed *Load older events* says why rather than doing nothing.
+  assert.match(html.older, /class="muted journal-notice" role="status">This jkb serve is older than the app: runs and prompts need a newer jkb serve\.<\/p>/);
+  assert.equal((html.older.match(/<li class="journal-row"/g) ?? []).length, 4);
+  assert.match(html.older, /class="journal-failed" role="status">Cannot read older events: the daemon went away<\/p>/);
+  assert.doesNotMatch(html.journal, /journal-notice|journal-failed/, "a current daemon says nothing");
   // A task: its path inked and counted over its strategy's machine, and the override it took listed.
   assert.match(html.task, /class="machine-edge"[^>]*data-visited="true"/);
   assert.match(html.task, /submit_work ×2/);

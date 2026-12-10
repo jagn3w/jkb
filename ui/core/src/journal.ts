@@ -329,11 +329,13 @@ export function journalRows(events: readonly TimelineEvent[], titles: Titles): J
   // Each workflow move takes the nearest unmerged status move of its task.
   const partner = new Map<TimelineEvent, TimelineEvent>();
   const taken = new Set<TimelineEvent>();
+  // A refused row is never paired: it did not cause, and was not caused by, a move beside it, and
+  // pairing it would word it as that move. It stays its own alert row, in its own words.
   for (const w of sorted) {
-    if (w.source !== "workflow" || w.task === null) continue;
+    if (w.source !== "workflow" || w.task === null || w.refused) continue;
     let best: TimelineEvent | undefined;
     for (const s of sorted) {
-      if (s.source !== "status" || s.task !== w.task || taken.has(s)) continue;
+      if (s.source !== "status" || s.task !== w.task || s.refused || taken.has(s)) continue;
       const d = Math.abs(s.at_ms - w.at_ms);
       if (d <= MERGE_WITHIN_MS && (best === undefined || d < Math.abs(best.at_ms - w.at_ms))) best = s;
     }

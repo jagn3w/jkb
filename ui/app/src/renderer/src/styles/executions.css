@@ -334,6 +334,17 @@
   white-space: pre-wrap;
 }
 
+.journal-notice {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.journal-failed {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  color: var(--alert);
+}
+
 .journal-block {
   margin-bottom: var(--space-2);
   border-top: var(--hairline-width) solid var(--hairline);

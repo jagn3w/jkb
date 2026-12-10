@@ -11,7 +11,7 @@
 // drawn neutrally. A newer `jkb serve` never blanks the timeline. The strategy's graph is
 // `workflow.graph`'s answer, decoded by its own decoder.
 
-import type { OpResponse, Outcome } from "./daemon.js";
+import type { ApiError, OpResponse, Outcome } from "./daemon.js";
 import { failed } from "./daemon.js";
 import { decodeWorkflowGraph, type WorkflowGraph } from "./workflows.js";
 
@@ -464,6 +464,96 @@ export function decodePlanTimeline(o: Outcome<OpResponse>): Outcome<PlanTimeline
   const points = all(v["points"], planPoint);
   if (points === undefined) return malformed("timeline_plan");
   return { ok: true, value: { uid: v["uid"], title: v["title"], tasks: v["tasks"], points } };
+}
+
+// ---- an older jkb serve -------------------------------------------------------------------------
+
+/**
+ * Whether `error` is an older `jkb serve` refusing the newest-first page: it predates `newest` and
+ * `before`, and its requests refuse a field they do not know (`deny_unknown_fields`).
+ */
+export function refusesNewest(error: ApiError): boolean {
+  return error.code === "bad_request" && /unknown field `(newest|before)`/.test(error.message);
+}
+
+/** How many oldest-first pages the fallback keeps (the newest ones): at 500 a page, 10 000 events. */
+export const FALLBACK_KEEP_PAGES = 20;
+/** How many oldest-first pages the fallback reads at most, walking to the newest. */
+export const FALLBACK_MAX_PAGES = 200;
+
+/** A session's history read the old way, oldest-first pages turned newest first. */
+export interface OldestFirst {
+  /** The pages kept, as one page, newest first, with no `next`. */
+  readonly timeline: SessionTimeline;
+  /**
+   * What is not shown: `older` — pages older than the kept ones were read and let go; `newer` — the
+   * read stopped at [`FALLBACK_MAX_PAGES`] before the newest events; `none` — the whole history.
+   */
+  readonly cut: "none" | "older" | "newer";
+}
+
+/**
+ * A session's history from a `jkb serve` that predates the newest-first page: its oldest-first
+ * pages, asked with `ask` (`timelineOps.session`), walked to the newest (at most `maxPages`), the last
+ * `keepPages` of them joined and turned newest first. Such a daemon carries no runs and no prompts.
+ */
+export async function readOldestFirst(
+  ask: (after: string | undefined) => Promise<Outcome<SessionTimeline>>,
+  keepPages: number = FALLBACK_KEEP_PAGES,
+  maxPages: number = FALLBACK_MAX_PAGES,
+): Promise<Outcome<OldestFirst>> {
+  let after: string | undefined;
+  const pages: SessionTimeline[] = [];
+  let dropped = false;
+  const done = (cut: OldestFirst["cut"]): Outcome<OldestFirst> => {
+    const tasks: SessionTask[] = [];
+    const known = new Set<string>();
+    for (const t of pages.flatMap((p) => p.tasks)) {
+      if (!known.has(t.uid)) {
+        known.add(t.uid);
+        tasks.push(t);
+      }
+    }
+    const end = pages[pages.length - 1] as SessionTimeline;
+    const events = pages.flatMap((p) => p.events).reverse();
+    return { ok: true, value: { timeline: { ...end, tasks, events, next: null }, cut } };
+  };
+  for (let page = 0; page < Math.max(1, maxPages); page += 1) {
+    const a = await ask(after);
+    if (!a.ok) return a;
+    pages.push(a.value);
+    if (pages.length > Math.max(1, keepPages)) {
+      pages.shift();
+      dropped = true;
+    }
+    // A cursor that does not move on would page forever.
+    if (a.value.next === null || a.value.next === after) return done(dropped ? "older" : "none");
+    after = a.value.next;
+  }
+  return done("newer");
+}
+
+/** A session's history as the app reads it: newest first, and whether an older daemon served it. */
+export interface SessionHistoryRead {
+  readonly timeline: SessionTimeline;
+  /** Read oldest first from a `jkb serve` that predates the newest-first page; `null` when not. */
+  readonly older: { readonly cut: OldestFirst["cut"] } | null;
+}
+
+/**
+ * A session's newest page, through `call` (the daemon's op). A `jkb serve` that refuses the
+ * newest-first page ([`refusesNewest`]) is read the old way instead ([`readOldestFirst`]), so the
+ * history still shows, without runs and prompts.
+ */
+export async function readSessionHistory(
+  call: (request: { readonly op: string; readonly [field: string]: unknown }) => Promise<Outcome<OpResponse>>,
+  session: string,
+): Promise<Outcome<SessionHistoryRead>> {
+  const a = decodeSessionTimeline(await call(timelineOps.sessionNewest(session)));
+  if (a.ok) return { ok: true, value: { timeline: a.value, older: null } };
+  if (!refusesNewest(a.error)) return a;
+  const old = await readOldestFirst(async (after) => decodeSessionTimeline(await call(timelineOps.session(session, after))));
+  return old.ok ? { ok: true, value: { timeline: old.value.timeline, older: { cut: old.value.cut } } } : old;
 }
 
 // ---- a session's swimlanes --------------------------------------------------------------------
