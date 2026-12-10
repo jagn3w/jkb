@@ -1,10 +1,11 @@
 //! A session's run requests in the built app, in Electron (the Sessions tab design, and the
 //! Executions design it carries): the session's chip carries the red dot while a request waits; its
-//! side panel shows the request as its command, escaped, and where it runs; *Review & run* opens the
-//! full review over the terminal, where Run stays disabled while main cannot say what would run (here:
-//! the directory is not on this machine) and Decline asks for a note before it sends anything; the
-//! history rows show each run's exit code, a failure not yet opened keeps a dot, and opening it shows
-//! its output and takes the dot away.
+//! needs-you rail shows the request as its command, escaped, and where it runs; *Review & run* opens
+//! the full review over the terminal, where Run stays disabled while main cannot say what would run
+//! (here: the directory is not on this machine) and Decline asks for a note before it sends anything;
+//! a failure not yet opened is in the rail with its exit code and dot, a run that succeeded is not
+//! (it is read in the History sub-tab), and opening the failure shows its output and takes it out of
+//! the rail.
 //
 // The app talks to a stand-in `jkb serve` on loopback (lifecycle-smoke.test.mjs's pattern) answering
 // `hello`, the registry (`session.list`, `notify.open_sessions`), `exec.list` (every session's, and one
@@ -167,19 +168,19 @@ test("Review & run shows the full argv; Run stays disabled; Decline needs a note
   await review.getByRole("button", { name: "Close the review" }).click();
 });
 
-test("history rows show the exit code; an unopened failure keeps its dot until its output is opened", { skip }, async () => {
+test("the rail holds an unopened failure, with its exit code and dot, until its output is opened; a success is not there", { skip }, async () => {
   const pane = page.locator("#pane-sessions");
-  const ok = pane.getByRole("button", { name: "Output of exec-2" });
-  await ok.waitFor();
-  assert.match(await ok.textContent(), /exit 0/);
   const failed = pane.getByRole("button", { name: "Output of exec-3" });
+  await failed.waitFor();
   assert.match(await failed.textContent(), /exit 2/);
   assert.equal(await failed.locator(".history-status").getAttribute("data-alert"), "true");
   assert.equal(await failed.locator(".needs-dot").count(), 1);
+  assert.equal(await pane.getByRole("button", { name: "Output of exec-2" }).count(), 0, "a run that succeeded needs nothing of you: it is read in History");
   await failed.click();
   const output = pane.getByRole("dialog", { name: "Output" });
   await output.locator(".exec-pre", { hasText: "the check failed" }).waitFor();
-  assert.equal(await failed.locator(".needs-dot").count(), 0, "opened: the dot goes");
+  await failed.waitFor({ state: "detached" });
   const kept = await page.evaluate(() => JSON.parse(window.localStorage.getItem("jkb.app.exec.opened") ?? "{}"));
   assert.deepEqual(kept.ids, ["exec-3"], "opened is the window's own record");
 });
+

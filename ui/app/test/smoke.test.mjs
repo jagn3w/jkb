@@ -251,11 +251,13 @@ test("the Sessions tab says why it lists nothing when the daemon is unreachable"
   // A notice coming or going never changes the work area's height: it floats over it.
   assert.equal(await pane.locator(".sessions-notices").evaluate((el) => getComputedStyle(el).position), "absolute");
   assert.equal(await page.locator(".tab .needs-dot").count(), 0, "no dot without a record of one");
-  // The Executions tab folded in here: there is no such tab, and its timeline is the Timeline
-  // overlay, mounted and hidden until a Timeline link opens it.
+  // The Executions tab folded in here: there is no such tab, and a session's history is its History
+  // sub-tab, not an overlay. Beside the terminal, the needs-you rail keeps its width with nothing in it.
   assert.equal(await page.getByRole("tab", { name: "Executions", exact: true }).count(), 0);
-  assert.equal(await pane.locator('[role="dialog"][aria-label="Timeline"]').isHidden(), true);
-  assert.equal(await pane.getByRole("radiogroup", { name: "Panel" }).count(), 1, "Requests and Agents & rules beside the session");
+  assert.equal(await pane.locator('[role="dialog"][aria-label="Timeline"]').count(), 0);
+  const rail = pane.getByRole("complementary", { name: "Needs you" });
+  assert.match(await rail.textContent(), /Nothing needs you/);
+  assert.equal(await rail.evaluate((el) => Math.round(el.getBoundingClientRect().width)), 300, "the rail's width is fixed, even empty");
 });
 
 // The Container tab (D53.8): a button per kit run.sh flag, and an answer from the kit -- on a CI

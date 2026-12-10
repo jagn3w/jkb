@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
 
+import type { SubTab } from "./sessions/work";
 import { TABS, type TabId } from "./tabs";
 
 /**
@@ -25,7 +26,7 @@ export interface DesignAt {
   readonly back?: string;
 }
 
-/** What the history overlay shows: one session's history, or a task's or a plan's (opened from links). */
+/** What a session's History sub-tab shows: its history, or a task's or a plan's (opened from links). */
 export type TimelineScope = "session" | "task" | "plan";
 
 /** A request to show the timeline of one thing, from another tab; `seq` as for a design. */
@@ -36,8 +37,14 @@ export interface TimelineRequest {
   readonly seq: number;
 }
 
+/** Where in a session a jump lands: the sub-tab that shows it, and the task it is about. */
+export interface SessionAt {
+  readonly sub?: SubTab;
+  readonly task?: string;
+}
+
 /** A request to show one session in the Sessions tab; `seq` as for a design. */
-export interface SessionRequest {
+export interface SessionRequest extends SessionAt {
   readonly session: string;
   readonly seq: number;
 }
@@ -46,7 +53,9 @@ export interface SessionRequest {
 //
 // The shell design, "Back is one button for the whole app, in the top bar": every jump to another
 // place records where the operator was — the tab and its selection — and *Back* returns there and
-// drops the record. Moving around within a tab records nothing. At most `BACK_MAX` places, in the
+// drops the record. Moving around within a tab records nothing, except a jump that opens a session's
+// sub-tab (the Sessions tab design: "A jump to a session's task, run or event opens the sub-tab that
+// shows it, and is recorded for the app-wide Back"). At most `BACK_MAX` places, in the
 // window's memory only; a place that no longer exists is skipped. Every jump goes through
 // `BackHistory.jump`, so the rule is here and nowhere else.
 
@@ -56,10 +65,13 @@ export interface Place {
   /** The Design tab's design, and the passage or task it was revealing. */
   readonly design?: string;
   readonly span?: string;
+  /** The Design tab's task, or the task a session's Work sub-tab shows. */
   readonly task?: string;
   /** The Sessions tab's session. */
   readonly session?: string;
-  /** The Sessions tab's Timeline overlay, when it was open. */
+  /** The session's sub-tab. */
+  readonly sub?: SubTab;
+  /** The task's or plan's timeline the History sub-tab shows, when it shows one. */
   readonly timeline?: { readonly scope: TimelineScope; readonly id: string };
   /** What *Back*'s tooltip calls it ("Back to *Fix argv root*"); the tab's name when unset. */
   readonly label?: string;
@@ -76,6 +88,7 @@ export function samePlace(a: Place, b: Place): boolean {
     a.span === b.span &&
     a.task === b.task &&
     a.session === b.session &&
+    a.sub === b.sub &&
     a.timeline?.scope === b.timeline?.scope &&
     a.timeline?.id === b.timeline?.id
   );
@@ -83,11 +96,12 @@ export function samePlace(a: Place, b: Place): boolean {
 
 /**
  * The history after a jump from `here` to tab `to`: `here` recorded when the jump leaves its tab, and
- * nothing when it stays in it (a move within a tab). The same place twice in a row is kept once, and
- * at most `max` are kept. Returns `stack` itself when nothing was recorded.
+ * nothing when it stays in it (a move within a tab) — unless it is a jump `within` the tab that opens
+ * another of its places (a session's sub-tab, from its rail). The same place twice in a row is kept
+ * once, and at most `max` are kept. Returns `stack` itself when nothing was recorded.
  */
-export function recordJump(stack: readonly Place[], here: Place, to: TabId, max: number = BACK_MAX): readonly Place[] {
-  if (here.tab === to) return stack;
+export function recordJump(stack: readonly Place[], here: Place, to: TabId, max: number = BACK_MAX, within = false): readonly Place[] {
+  if (here.tab === to && !within) return stack;
   const top = stack[stack.length - 1];
   const next = top !== undefined && samePlace(top, here) ? [...stack.slice(0, -1), here] : [...stack, here];
   return next.slice(-Math.max(1, max));
@@ -141,10 +155,13 @@ export class BackHistory {
     this.emit();
   }
 
-  /** The operator jumps from tab `from` to tab `to`: where they were in `from` is recorded if it leaves it. */
-  jump(from: TabId, to: TabId): void {
+  /**
+   * The operator jumps from tab `from` to tab `to`: where they were in `from` is recorded if it leaves
+   * it, or if the jump is `within` it to another of its places.
+   */
+  jump(from: TabId, to: TabId, within = false): void {
     const here = this.here.get(from)?.place ?? { tab: from };
-    const next = recordJump(this.stack, here, to, this.max);
+    const next = recordJump(this.stack, here, to, this.max, within);
     if (next === this.stack) return;
     this.stack = next;
     this.emit();
@@ -203,14 +220,17 @@ export interface Navigation {
   /** The last design asked for, which the Design tab opens once it can. */
   readonly designRequest: DesignRequest | undefined;
   /**
-   * Show the timeline of this session, task or plan: the Sessions tab's *Timeline* overlay (the
-   * Executions tab folded into the Sessions tab, and its timeline stays reachable by this link).
+   * Show the timeline of this session, task or plan: a session's History sub-tab (the Executions tab
+   * folded into the Sessions tab, and its timeline stays reachable by this link).
    */
   openTimeline(scope: TimelineScope, id: string): void;
-  /** The last timeline asked for, which the Sessions tab's Timeline overlay shows. */
+  /** The last timeline asked for, which the Sessions tab's History sub-tab shows. */
   readonly timelineRequest: TimelineRequest | undefined;
-  /** Show the Sessions tab with this session picked. */
-  openSession(session: string): void;
+  /**
+   * Show the Sessions tab with this session picked, on the sub-tab `at` names (with its task): a jump,
+   * recorded for *Back* even from inside the Sessions tab when it opens a sub-tab.
+   */
+  openSession(session: string, at?: SessionAt): void;
   /** The last session asked for, which the Sessions tab picks. */
   readonly sessionRequest: SessionRequest | undefined;
   /**

@@ -1,8 +1,9 @@
 /* The Sessions tab: the session workspace (the Sessions tab design). Black and white: a session's
  * state is ink weight, and the one colour is the alert — the red dot of a session that needs the
- * operator, a non-zero exit, and "you" where a rule names the operator. Every region has a fixed
- * size: the strip is one row, the header one line plus its holds, the side panel 340px, and the
- * overlays float over the terminal, so nothing here changes the terminal's rows or columns. */
+ * operator, a non-zero exit, "N need you" and "waiting on you". Every region has a fixed size: the
+ * strip is one row, the header one line, the sub-tab row one line, the needs-you rail
+ * `--rail-width` whatever it holds; the other sub-tabs and the overlays cover the terminal, so
+ * nothing here changes the terminal's rows or columns: its size depends on the window alone. */
 
 .sr-only {
   position: absolute;
@@ -54,6 +55,7 @@ button.link:hover {
 }
 
 .sessions-tab {
+  --rail-width: 300px;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -235,7 +237,7 @@ button.link:hover {
   position: absolute;
   top: 40px;
   left: 0;
-  right: 340px;
+  right: var(--rail-width);
   z-index: 15;
   pointer-events: none;
 }
@@ -247,37 +249,51 @@ button.link:hover {
   border-bottom: var(--hairline-width) solid var(--hairline-strong);
 }
 
-/* ---- the work area: the session, and its side panel ----------------------------------------- */
-
-.sessions-work {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 340px;
-}
+/* ---- the session: one header line, the sub-tab row, then the page ------------------------------ */
 
 .session-main {
   position: relative;
+  flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
 }
 
-/* The header's slot: its height is fixed whether or not a session is shown. */
+/* The header's and the sub-tab row's slots: their heights are fixed whether or not a session is shown. */
 .session-header-slot {
   flex: none;
-  height: 52px;
+  height: 34px;
+}
+
+.session-subtabs-slot {
+  flex: none;
+  height: 30px;
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+/*
+ * The body: the stage and the needs-you rail side by side, the rail a fixed width whatever it holds
+ * (even "Nothing needs you"), so the stage's width depends on the window alone. Every other sub-tab
+ * is a page drawn over the whole body, and the overlays over that: they cover the terminal, never
+ * unmount or resize it.
+ */
+.session-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--rail-width);
 }
 
 /*
  * The stage: the Sessions pane, always mounted and filling it, and everything else in the terminal
- * area drawn as a cover over it (Live elsewhere, Ended, the empty states, the overlays). Nothing here
- * changes the pane's size, so no session it holds is resized by what the tab shows.
+ * area drawn as a cover over it (Live elsewhere, Ended, the empty states). Nothing here changes the
+ * pane's size, so no session it holds is resized by what the tab shows.
  */
 .session-stage {
   position: relative;
-  flex: 1;
+  min-width: 0;
   min-height: 0;
   display: grid;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
@@ -295,28 +311,76 @@ button.link:hover {
   overflow: auto;
 }
 
-/* The header: one line, then the holds. Fixed height, so a session's header never changes the
- * terminal's rows. */
-.session-header {
-  flex: none;
-  height: 52px;
-  padding: var(--space-1) var(--space-3);
-  border-bottom: var(--hairline-width) solid var(--hairline);
+.needs-rail {
+  width: var(--rail-width);
+  min-height: 0;
+  overflow: auto;
+  border-left: var(--hairline-width) solid var(--hairline);
   font-size: var(--text-sm);
-  overflow: hidden;
 }
 
-.session-header-line,
-.session-holds {
+.needs-rail-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+}
+
+.rail-empty {
+  margin: var(--space-2) var(--space-3);
+}
+
+.rail-tasks {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rail-tasks li {
+  display: flex;
+  flex-direction: column;
+  padding: var(--space-1) 0;
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+/* A sub-tab other than the Terminal: a full page over the stage and the rail. */
+.subtab-page {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  overflow: auto;
+  background: var(--bg);
+  font-size: var(--text-md);
+}
+
+.agents-page,
+.history-other {
+  padding: var(--space-3) var(--space-4);
+}
+
+.history-other-bar {
+  margin: 0 0 var(--space-2);
+}
+
+/* The header: one line. Fixed height, so a session's header never changes the terminal's rows. */
+.session-header {
+  height: 34px;
+  padding: 0 var(--space-3);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+  font-size: var(--text-sm);
+}
+
+.session-header-line {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  height: 22px;
+  height: 100%;
   white-space: nowrap;
-  overflow: hidden;
 }
 
 .session-header-line h2 {
+  flex: 0 1 auto;
+  max-width: 40%;
   margin: 0;
   font-size: var(--text-md);
   font-weight: 600;
@@ -338,13 +402,98 @@ button.link:hover {
   font-size: var(--text-xs);
 }
 
-.session-holds .hold {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.session-menu-anchor {
+  position: relative;
+  flex: none;
 }
 
-.session-holds .hold[data-claimed="false"],
+.session-menu {
+  position: absolute;
+  top: calc(100% + var(--space-1));
+  right: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-width: 160px;
+  padding: var(--space-1) 0;
+  background: var(--bg);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+}
+
+.session-menu button {
+  appearance: none;
+  padding: var(--space-1) var(--space-3);
+  background: none;
+  border: none;
+  font: inherit;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-menu button:disabled {
+  color: var(--ink-faint);
+  cursor: default;
+}
+
+/* The sub-tab row. */
+.session-subtabs {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-1);
+  height: 100%;
+  padding: 0 var(--space-3);
+}
+
+.subtab {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0 var(--space-2);
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  font: inherit;
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.subtab[data-active] {
+  color: var(--ink);
+  border-bottom-color: var(--ink);
+}
+
+.subtab-count {
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+}
+
+.subtab-count[data-alert] {
+  color: var(--alert);
+  font-weight: 600;
+}
+
+/* A link goes somewhere: full ink, a solid underline, the pointer; ↗ when it leaves the tab. */
+.work-link {
+  appearance: none;
+  padding: 0;
+  font: inherit;
+  color: var(--ink);
+  background: none;
+  border: none;
+  text-align: left;
+  text-decoration: underline solid var(--ink);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.work-link.needs-text {
+  color: var(--alert);
+}
+
 .area-holds li[data-claimed="false"] {
   color: var(--ink-faint);
 }
@@ -463,31 +612,10 @@ button.link:hover {
   border-top: var(--hairline-width) solid var(--hairline);
 }
 
-/* ---- the side panel ---------------------------------------------------------------------------- */
+/* ---- Agents & rules, the full page ------------------------------------------------------------ */
 
-.session-side {
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  border-left: var(--hairline-width) solid var(--hairline);
-  font-size: var(--text-sm);
-}
-
-.session-side-switch {
-  flex: none;
-  padding: var(--space-2);
-  border-bottom: var(--hairline-width) solid var(--hairline);
-}
-
-.session-side-switch .needs-dot {
-  margin-left: var(--space-1);
-}
-
-.session-side-body {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: var(--space-2) var(--space-3);
+.agents-rules {
+  max-width: 900px;
 }
 
 .agents-rules h3 {
@@ -503,37 +631,57 @@ button.link:hover {
   margin: 0 0 var(--space-1);
 }
 
-.agents-list,
-.toggle-words,
-.must-ask {
-  margin: 0;
-  padding: 0;
-  list-style: none;
+/* An aligned grid: agent, role, task, age. */
+.agents-grid {
+  display: grid;
+  grid-template-columns: minmax(10ch, max-content) minmax(10ch, max-content) minmax(0, 1fr) max-content;
+  column-gap: var(--space-4);
+  font-size: var(--text-sm);
 }
 
-.agents-list li {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0 var(--space-2);
+.agents-grid-head,
+.agents-grid-row {
+  display: contents;
+}
+
+.agents-grid-head > span {
+  color: var(--ink-muted);
+  font-size: var(--text-xs);
+  padding-bottom: 2px;
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.agents-grid-row > span {
   padding: 2px 0;
   border-bottom: var(--hairline-width) solid var(--hairline);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .agent-name {
   font-weight: 600;
 }
 
-.agent-live {
-  color: var(--ink);
+.agents-legend {
+  margin-top: var(--space-1);
+  font-size: var(--text-xs);
 }
 
-.hold-rules {
+.rules-block {
   padding: var(--space-1) 0 var(--space-2);
   border-bottom: var(--hairline-width) solid var(--hairline);
 }
 
-.hold-rules[data-claimed="false"] {
-  color: var(--ink-muted);
+.rules-block > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.toggle-words {
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
 .phase-path {
@@ -543,11 +691,12 @@ button.link:hover {
   margin: var(--space-1) 0;
   padding: 0;
   list-style: none;
-  color: var(--ink-faint);
+  color: var(--ink-muted);
 }
 
 .phase-path li + li::before {
   content: "→ ";
+  color: var(--ink-faint);
 }
 
 .phase-path li[aria-current="step"] {
@@ -555,11 +704,135 @@ button.link:hover {
   font-weight: 600;
 }
 
-.you {
-  color: var(--alert);
+/* ---- Work, the full page ---------------------------------------------------------------------- */
+
+.work-page {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-height: 100%;
 }
 
-.must-ask li::before {
-  content: "• ";
-  color: var(--ink-faint);
+.work-page[data-detail] {
+  grid-template-columns: minmax(0, 1fr) 360px;
+}
+
+.work-tree {
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+}
+
+.work-landing {
+  margin-bottom: var(--space-4);
+}
+
+.work-landing-head {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+.work-group {
+  margin: 0 0 var(--space-3) var(--space-3);
+}
+
+.work-group-head {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+}
+
+.work-landed,
+.work-legend {
+  margin: 0 0 0 var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.task-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* A task row: glyph, title (cut at a fixed column), phase bar, phase, then the right slot. */
+.task-row {
+  display: grid;
+  grid-template-columns: 2ch minmax(0, 32ch) max-content 22ch minmax(0, 1fr);
+  align-items: center;
+  column-gap: var(--space-2);
+  padding: 2px 0;
+  font-size: var(--text-sm);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.task-row[data-selected] {
+  background: var(--surface-active);
+}
+
+.task-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-right {
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.task-waits {
+  grid-column: 2 / -1;
+  font-size: var(--text-xs);
+}
+
+.phase-bar {
+  display: inline-flex;
+  gap: 2px;
+}
+
+.phase-step {
+  width: 10px;
+  height: 6px;
+  border: var(--hairline-width) solid var(--ink-muted);
+  border-radius: 1px;
+}
+
+.phase-step[data-done] {
+  background: var(--ink);
+  border-color: var(--ink);
+}
+
+.phase-step[data-current] {
+  background: var(--ink-muted);
+}
+
+.work-detail {
+  padding: var(--space-3) var(--space-4);
+  border-left: var(--hairline-width) solid var(--hairline);
+  font-size: var(--text-sm);
+}
+
+.work-detail h3 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-md);
+}
+
+.work-detail h4 {
+  margin: var(--space-3) 0 var(--space-1);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ink-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.work-detail-links {
+  display: flex;
+  gap: var(--space-3);
+}
+
+.work-findings {
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }

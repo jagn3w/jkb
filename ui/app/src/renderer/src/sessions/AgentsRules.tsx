@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 
 import { decodeRoles, workflowOps, type RolesView, type SessionCard } from "@jkb/core";
 
-import { mainAgent, mustAsk, reviewGateWords, roleFromWords, toggleWho } from "./workspace";
+import { Explained } from "../executions/historyExplain";
+import { PHASE_WORDS, agentName, mustAskLine, rulesLine, rulesOf, whoWords } from "./work";
+import { mainAgent, mustAsk, reviewGateWords, roleFromWords, shortSpan } from "./workspace";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
@@ -17,17 +19,24 @@ function readRoles(): Promise<RolesView | undefined> {
   return rolesRead;
 }
 
-function Ago({ ms, now }: { readonly ms: number | null; readonly now: number }): React.JSX.Element {
-  if (ms === null) return <span className="muted">no event yet</span>;
-  const m = Math.max(0, Math.round((now - ms) / 60_000));
-  return <time title={new Date(ms).toISOString()}>{m < 1 ? "just now" : m < 120 ? `${m}m ago` : `${Math.round(m / 60)}h ago`}</time>;
-}
+/** What the derived words on this page mean, said once. */
+const EXPLAIN = {
+  toolCall: "← this agent is in a tool call right now.",
+  rules: "The strategy a task runs decides who approves its design, who lands it, and how its reviews gate it. Each strategy is shown once, with how many of this session's tasks run it.",
+  mustAsk: "What this session cannot do itself and has to ask you for: a run request outside its sandbox, and each decision its strategies leave to you alone.",
+} as const;
 
 /**
- * *Agents & rules*: who the session is and what it may do, from the facts that enforce it — the role
- * its credential acts as, each agent's role and where it came from, each held task's pinned strategy
- * with its phase path and toggles (the operator read as **you**), and what it must ask the operator.
- * Nothing here is guessed: `session.summary` carries the facts, and the role table is jkb's.
+ * *Agents & rules*, the full page (the Sessions tab design, "Agents & rules shows each fact once"):
+ * - **Acts as**: the role and its credential on one line, the provenance behind an ⓘ;
+ * - **Agents**: an aligned grid of agent, role, task and age, with ← on one in a tool call and the
+ *   provenance in the row's tooltip;
+ * - **Rules**: one block per distinct strategy, collapsed to its name and how many tasks run it,
+ *   opened by default when there is one; opened, its phase path in plain words, who approves designs
+ *   and who lands, and the review gate. "you" is plain ink here: red is only for "waiting on you";
+ * - **Must ask you**: one line.
+ * A task whose strategy cannot be read is its own line under Rules, with the reason. Nothing here is
+ * guessed: `session.summary` carries the facts, and the role table is jkb's.
  */
 export function AgentsRules({ card, onTask }: { readonly card: SessionCard | undefined; readonly onTask: (uid: string) => void }): React.JSX.Element {
   const [roles, setRoles] = useState<RolesView | undefined>(undefined);
@@ -45,99 +54,101 @@ export function AgentsRules({ card, onTask }: { readonly card: SessionCard | und
   const main = mainAgent(card.agents);
   const role = main?.role ?? null;
   const grants = role === null ? undefined : roles?.roles.find((r) => r.name === role)?.may_grant;
+  const { blocks, unreadable } = rulesOf(card.holds);
   return (
     <div className="agents-rules">
       <section aria-label="Acts as">
         <h3>Acts as</h3>
         {main === undefined ? (
-          <p className="muted">No ticket or binding names this session's main agent yet.</p>
+          <p className="muted">No ticket or binding names this session&apos;s main agent yet.</p>
         ) : (
-          <p>
+          <p className="acts-as">
             <strong>{main.role ?? "no role"}</strong>
-            {main.assumed && <span className="muted"> (assumed)</span>}, through {roleFromWords(main)}.
-            {grants !== undefined && (
-              <span className="muted">
-                {" "}
-                {grants.length === 0
-                  ? "It may grant no role."
-                  : `It may start ${grants.join(" and ")} agents inside its own scope${grants.includes("reviewer") ? "" : ", never a reviewer"}.`}
-              </span>
-            )}
+            {main.assumed && " (assumed)"}
+            {main.grant !== null && <span className="muted"> · grant {main.grant}</span>}{" "}
+            <Explained
+              text={`${roleFromWords(main)}.${grants === undefined ? "" : grants.length === 0 ? " It may grant no role." : ` It may start ${grants.join(" and ")} agents inside its own scope${grants.includes("reviewer") ? "" : ", never a reviewer"}.`}`}
+            >
+              ⓘ
+            </Explained>
           </p>
         )}
       </section>
       <section aria-label="Agents">
         <h3>Agents</h3>
-        <ul className="agents-list">
-          {card.agents.map((a) => (
-            <li key={a.agent_id ?? "main"}>
-              <span className="agent-name">{a.agent_id === null ? "main agent" : (a.agent_type ?? "subagent")}</span>
-              <span>{a.role ?? <span className="muted">no role</span>}</span>
-              <span className="muted">{roleFromWords(a)}</span>
-              {a.task !== null && (
-                <button type="button" className="link" onClick={() => onTask(a.task as string)} title={a.task}>
-                  {a.task_title ?? a.task}
-                </button>
-              )}
-              {a.live && <span className="agent-live">in a tool call</span>}
-              <Ago ms={a.last_event_ms} now={now} />
-            </li>
-          ))}
-        </ul>
-      </section>
-      <section aria-label="Tasks and their strategy">
-        <h3>Tasks and their strategy</h3>
-        {card.holds.length === 0 && <p className="muted">It holds no task.</p>}
-        {card.holds.map((h) => (
-          <div key={h.uid} className="hold-rules" data-claimed={h.claimed ? "true" : "false"}>
-            <p>
-              <button type="button" className="link" onClick={() => onTask(h.uid)} title={h.uid}>
-                {h.title}
-              </button>
-              {!h.claimed && <span className="muted"> (bound only)</span>}
-            </p>
-            {h.strategy === null ? (
-              <p className="muted">{h.unreadable === null ? "No strategy recorded." : `Its strategy cannot be read: ${h.unreadable}`}</p>
-            ) : (
-              <>
-                <p>
-                  <strong>{h.strategy.name}</strong>
-                  {h.strategy.pinned ? " (pinned at its first move)" : " (the default, not yet pinned)"}:{" "}
-                  <span className="muted">{h.strategy.describe}</span>
-                </p>
-                <ol className="phase-path" aria-label="Phase path">
-                  {h.strategy.phases.map((p) => (
-                    <li key={p} aria-current={p === h.phase ? "step" : undefined}>
-                      {p}
-                    </li>
-                  ))}
-                </ol>
-                <ul className="toggle-words">
-                  {h.strategy.toggles.map((t) => (
-                    <li key={t.name}>
-                      {t.label}:{" "}
-                      {toggleWho(t).map((w, i) => (
-                        <span key={w.name}>
-                          {i > 0 && ", "}
-                          {w.you ? <strong className="you">you</strong> : w.name}
-                        </span>
-                      ))}
-                    </li>
-                  ))}
-                  <li>review gate: {reviewGateWords(h.strategy)}</li>
-                </ul>
-              </>
-            )}
+        <div className="agents-grid" role="table" aria-label="Agents">
+          <div className="agents-grid-head" role="row">
+            <span role="columnheader">Agent</span>
+            <span role="columnheader">Role</span>
+            <span role="columnheader">Task</span>
+            <span role="columnheader">Last event</span>
           </div>
+          {card.agents.map((a) => (
+            <div key={a.agent_id ?? "main"} className="agents-grid-row" role="row" title={roleFromWords(a)}>
+              <span role="cell" className="agent-name">
+                {agentName(a)}
+                {a.live && <span className="agent-live"> ←</span>}
+              </span>
+              <span role="cell">{a.role ?? <span className="muted">no role</span>}</span>
+              <span role="cell" className="agent-task">
+                {a.task === null ? (
+                  <span className="muted">—</span>
+                ) : (
+                  <button type="button" className="work-link" onClick={() => onTask(a.task as string)}>
+                    {a.task_title ?? a.task}
+                  </button>
+                )}
+              </span>
+              <span role="cell" className="muted">
+                {a.last_event_ms === null ? "no event yet" : `${shortSpan(now - a.last_event_ms)} ago`}
+              </span>
+            </div>
+          ))}
+        </div>
+        {card.agents.some((a) => a.live) && (
+          <p className="muted agents-legend">
+            <Explained text={EXPLAIN.toolCall}>← in a tool call</Explained>
+          </p>
+        )}
+      </section>
+      <section aria-label="Rules">
+        <h3>
+          <Explained text={EXPLAIN.rules}>Rules</Explained>
+        </h3>
+        {blocks.length === 0 && unreadable.length === 0 && <p className="muted">It holds no task, so no strategy applies.</p>}
+        {blocks.map((b) => (
+          <details key={b.strategy.name} className="rules-block" open={blocks.length === 1}>
+            <summary>{rulesLine(b)}</summary>
+            <p className="muted">{b.strategy.describe}</p>
+            <ol className="phase-path" aria-label="Phase path">
+              {b.strategy.phases.map((p) => (
+                <li key={p}>{PHASE_WORDS[p] ?? p.replaceAll("_", " ")}</li>
+              ))}
+            </ol>
+            <ul className="toggle-words">
+              {b.strategy.toggles.map((t) => (
+                <li key={t.name}>
+                  {t.label}: {whoWords(t.roles)}
+                </li>
+              ))}
+              <li>review gate: {reviewGateWords(b.strategy)}</li>
+            </ul>
+          </details>
+        ))}
+        {unreadable.map((h) => (
+          <p key={h.uid} className="rules-unreadable">
+            <button type="button" className="work-link" onClick={() => onTask(h.uid)}>
+              {h.title}
+            </button>
+            <span className="muted">: {h.unreadable === null ? "no strategy recorded" : `its strategy cannot be read: ${h.unreadable}`}</span>
+          </p>
         ))}
       </section>
-      <section aria-label="Must ask you to">
-        <h3>Must ask you to</h3>
-        <ul className="must-ask">
-          {mustAsk(card).map((m) => (
-            <li key={m}>{m}</li>
-          ))}
-        </ul>
+      <section aria-label="Must ask you">
+        <h3>
+          <Explained text={EXPLAIN.mustAsk}>Must ask you</Explained>
+        </h3>
+        <p className="must-ask">{mustAskLine(mustAsk(card))}</p>
       </section>
     </div>
   );

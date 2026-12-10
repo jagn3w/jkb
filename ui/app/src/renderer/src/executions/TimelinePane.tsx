@@ -88,10 +88,10 @@ export interface SessionNaming {
 }
 
 /**
- * The Sessions tab's history overlay (the Sessions tab design, "A session's history is one journal,
- * drawn three ways"). It opens on the session it was opened from, newest first, with its run requests
- * and design prompt among its events; a task's path over its strategy and a plan's progress open here
- * only from links. Re-read on demand — *Refresh*, showing it again, a link — never polled.
+ * A timeline opened by a link, in a session's History sub-tab (the Sessions tab design, "A session's
+ * history is one journal, drawn three ways"): a task's path over its strategy, or a plan's progress.
+ * A session's own history is `SessionHistoryPanel`, which the sub-tab mounts directly. Re-read on
+ * demand — *Refresh*, showing it again, a link — never polled.
  */
 export function TimelinePane({
   shown,
@@ -187,7 +187,7 @@ export function TimelinePane({
 
   return (
     <section className="timeline-pane" aria-label="Timeline">
-      {scope === undefined && <p className="muted plan-hint">Open a session&apos;s history from its header.</p>}
+      {scope === undefined && <p className="muted plan-hint">Open a task&apos;s or a plan&apos;s timeline from its link.</p>}
       {scope === "session" && <SessionHistoryPanel session={id} naming={naming(id)} reload={reload} onJump={jump} />}
       {scope === "task" && (
         <>
@@ -301,8 +301,8 @@ export function olderNotice(older: SessionHistoryRead["older"]): string | undefi
 
 /**
  * A session's history, reading itself: the newest page of `session`'s events, older pages on demand,
- * and the view toggle remembered per window. Hosts mount it as they will (the Sessions tab's overlay
- * today); `onJump` is where a row's link goes, and `reload` changing reads it anew.
+ * and the view toggle remembered per window. Hosts mount it as they will (the Sessions tab's History
+ * sub-tab); `onJump` is where a row's link goes, and `reload` changing reads it anew.
  */
 export function SessionHistoryPanel({
   session,

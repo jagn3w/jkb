@@ -127,13 +127,15 @@ test("the shell renders every tab and pane, with only the active pane shown", as
     // The Sessions pane, where every session the app launches runs, is in the Sessions tab, empty.
     assert.match(html, /id="pane-sessions"[\s\S]*<section class="terminal-pane" aria-label="Session terminal">/, "the session terminal pane");
     assert.match(html, /No session terminal/);
-    // It is mounted on the stage under the header's fixed slot, with no session yet; what shows
-    // instead (Loading sessions…) covers it, and nothing unmounts it.
+    // It is mounted on the stage under the header's and the sub-tab row's fixed slots, with no
+    // session yet; what shows instead (Loading sessions…) covers it, and nothing unmounts it. Beside
+    // it the needs-you rail, which keeps its width when nothing needs the operator.
     assert.match(
       html,
-      /<div class="session-header-slot"><\/div><div class="session-stage"><section class="terminal-pane"[\s\S]*?<div class="sessions-list stage-cover">/,
+      /<div class="session-header-slot"><\/div><div class="session-subtabs-slot"><\/div><div class="session-body"><div class="session-stage"><section class="terminal-pane"[\s\S]*?<div class="sessions-list stage-cover">/,
       "the pane is on the stage, covered by the empty state",
     );
+    assert.match(html, /<aside class="needs-rail" aria-label="Needs you"><p class="muted rail-empty">Nothing needs you<\/p><\/aside>/);
     assert.doesNotMatch(html, /aria-label="Session terminals"/, "the chip strip selects; the pane has no tab row of its own");
     // The Design tab (D53.4): the design tree on the left, empty until the designs are listed —
     // which the bridge is asked for from an effect, never during render.
@@ -160,12 +162,10 @@ test("the shell renders every tab and pane, with only the active pane shown", as
     assert.doesNotMatch(html, /needs-dot/, "no dot before the records are read");
     assert.doesNotMatch(html, /id="tab-sessions"[^>]*aria-describedby/);
     assert.doesNotMatch(html, /id="tab-executions"/, "no Executions tab: it folded into Sessions");
-    // The Sessions tab's Timeline overlay (the Executions tab's timeline until it folded in): mounted
-    // and hidden, its overview asked for from an effect, never during render.
-    assert.match(html, /role="dialog" aria-label="Timeline" hidden/);
-    assert.match(html, /<section[^>]*class="timeline-pane"[^>]*aria-label="Timeline"/);
+    // A session's history is its History sub-tab now, not an overlay: nothing of it is mounted
+    // before a session is picked, and there is no overview of every session nor uid boxes.
+    assert.doesNotMatch(html, /aria-label="Timeline"/, "no history overlay");
     assert.doesNotMatch(html, /aria-label="Scope"/, "no overview of every session, and no uid boxes: a history opens from its session");
-    assert.match(html, /Open a session(?:&#x27;|')s history from its header\./);
   } finally {
     delete globalThis.window;
   }
@@ -428,18 +428,25 @@ test("asks are numbered per scope, a stale page is dropped, and showing the tab 
 
 // The Sessions workspace's pieces, rendered from fixtures of what `session.summary` and `exec.*`
 // answer (the decoders are ui/core's; the rules are sessions-workspace.test.mjs's).
-test("the workspace renders a chip, the fixed header with its holds, Agents & rules, and a review whose Run the keyboard cannot press", async () => {
+test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Agents & rules, the rail, and a review whose Run the keyboard cannot press", async () => {
   const { render } = await load(
     path.join(src, "workspace-entry.tsx"),
     `import { renderToString } from "react-dom/server";
-     import { Chip, MoreSessions, SessionHeader } from "./tabs/SessionsTab";
+     import { Chip, MoreSessions, SessionHeader, SubTabRow } from "./tabs/SessionsTab";
      import { AgentsRules } from "./sessions/AgentsRules";
-     import { ReviewRun } from "./executions/RequestsPane";
+     import { WorkPage } from "./sessions/WorkPage";
+     import { railOf } from "./sessions/work";
+     import { NeedsRail, ReviewRun } from "./executions/RequestsPane";
      export const render = (f) => ({
        chip: renderToString(<Chip row={f.row} name="Write the parser" selected ink={{ kind: "stalled", text: "stalled 40m" }} dot onPick={() => {}} onDrop={undefined} />),
        ended: renderToString(<Chip row={{ ...f.row, live: false }} name="Old" selected={false} ink={{ kind: "ended" }} dot={false} onPick={() => {}} onDrop={() => {}} />),
-       header: renderToString(<SessionHeader row={f.row} card={f.card} name="Write the parser" need={{ kind: "requests", count: 1 }} onRole={() => {}} onTimeline={() => {}} onHolds={() => {}} onTask={() => {}} />),
+       header: renderToString(<SessionHeader row={f.row} card={f.card} name="Write the parser" need={{ kind: "input" }} count={2} onRole={() => {}} />),
+       unread: renderToString(<SessionHeader row={f.row} card={{ ...f.card, branch: null }} name="Write the parser" need={undefined} count={0} onRole={() => {}} />),
+       subtabs: renderToString(<SubTabRow sub="work" badges={{ terminal: { kind: "count", n: 2, alert: true }, history: { kind: "dot" } }} onPick={() => {}} />),
+       work: renderToString(<WorkPage card={f.card} selected={undefined} onSelect={() => {}} onDesign={() => {}} onTimeline={() => {}} />),
        rules: renderToString(<AgentsRules card={f.card} onTask={() => {}} />),
+       rail: renderToString(<NeedsRail session={f.row.session} rail={railOf({ session: f.row.session, open: [], ended: [], unseen: () => false, card: f.card })} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
+       empty: renderToString(<NeedsRail session={f.row.session} rail={{ requests: [], tasks: [], failures: [], count: 0 }} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
        more: renderToString(<MoreSessions live={[]} stale={[{ ...f.row, session: "quiet", seenAt: Date.UTC(2026, 8, 28, 12) }]} groups={[{ label: "Today", rows: [{ ...f.row, session: "e", live: false, endedAt: 1, endReason: "gone", cwd: "/gone" }] }]} older={[]} cards={new Map()} places={new Map([["/gone", { ok: false, gone: true }]])} name={() => "Ended one"} truncated={false} onFurther={() => {}} onPick={() => {}} onClose={() => {}} />),
        review: renderToString(<ReviewRun request={f.request} onClose={() => {}} />),
      });`,
@@ -458,7 +465,10 @@ test("the workspace renders a chip, the fixed header with its holds, Agents & ru
     repeated_rounds: 2,
     repeated_scope: "file",
   };
-  const hold = (uid, title, claimed) => ({ uid, title, status: "in_progress", phase: "implement", claimed, claimed_at_ms: 1, bound_agents: [], strategy, unreadable: null });
+  const hold = (uid, title, claimed, over = {}) => ({
+    uid, title, status: "in_progress", phase: "implement", claimed, claimed_at_ms: 1, bound_agents: [], strategy, unreadable: null,
+    branch: null, onto: null, lead: null, pr: null, waits_on: [], review_rounds: 0, ...over,
+  });
   const f = {
     row: { session: S, live: true, holders: [], cwd: "/w", startedAt: 1, seenAt: 2, endedAt: null, endReason: null, notify: null, needsInput: false, prompt: null },
     card: {
@@ -467,7 +477,11 @@ test("the workspace renders a chip, the fixed header with its holds, Agents & ru
       branch: "task/parser",
       repo: "jkb",
       prompt: null,
-      holds: [hold("task:b", "Bound only", false), hold("task:a", "Write the parser", true), hold("task:c", "Third", true)],
+      holds: [
+        hold("task:b", "Bound only", false, { branch: "swarm-task/g", onto: "fleet/x", lead: "task:a" }),
+        hold("task:a", "Write the parser", true, { branch: "swarm-task/g", onto: "fleet/x", lead: "task:a", pr: 83, waits_on: [{ uid: "task:d", title: "The lexer" }] }),
+        hold("task:c", "Approve me", true, { phase: "design_review", branch: "task/c" }),
+      ],
       agents: [
         { agent_id: null, agent_type: null, role: "coordinator", role_from: "credential", grant: null, task: null, task_title: null, live: false, last_event_ms: null },
         { agent_id: "ag1", agent_type: "implementer", role: "implementer", role_from: "agent_type", grant: null, task: "task:a", task_title: "Write the parser", live: true, last_event_ms: null },
@@ -488,23 +502,47 @@ test("the workspace renders a chip, the fixed header with its holds, Agents & ru
     assert.match(out.chip, /title="Write the parser\n0f8fad5b/, "the uuid only in a tooltip");
     assert.doesNotMatch(out.chip, /chip-drop/, "a live chip has no ×");
     assert.match(out.ended, /aria-label="Drop Old from the strip"/, "an ended chip's × drops the chip");
-    // The header: claimed holds first, two shown, "+N" for the rest; the need said in words.
+    // The header: one line — name · role summary · branch · "N need you" — then the ⋯ menu. No task
+    // rows, no History button: those are sub-tabs now.
     assert.match(out.header, /coordinator, 1 agent, design-reviewed/);
-    assert.match(out.header, /task\/parser/);
-    assert.match(out.header, /1 run request waiting/);
-    assert.match(out.header, /Write the parser — implement[\s\S]*Third — implement[\s\S]*\+1/);
-    assert.doesNotMatch(out.header, /Bound only/, "the bound-only hold is past the two shown");
-    // The session's claimed work is labelled as its Tasks, never jkb's word "holds".
-    assert.match(out.header, /<div class="session-holds" aria-label="Tasks"><span class="muted">Tasks<\/span>/);
-    assert.doesNotMatch(out.header, />holds</);
-    // Agents & rules: the operator read as you; the coordinator lands under this strategy.
-    assert.match(out.rules, /the container credential, attested per call/);
-    assert.match(out.rules, /approves designs: <span><strong class="you">you<\/strong><\/span>/);
-    assert.match(out.rules, /lands: <span><strong class="you">you<\/strong><\/span><span>, coordinator<\/span>/);
-    assert.match(out.rules, /aria-current="step">implement</, "the phase path marks the current phase");
-    assert.match(out.rules, /\(bound only\)/);
-    assert.doesNotMatch(out.rules, /<li>land<\/li>/, "it may land, so it need not ask");
-    assert.match(out.rules, /<li>approve designs<\/li>/);
+    assert.match(out.header, /<code class="session-branch">task\/parser<\/code>/, "the checkout's own branch");
+    assert.match(out.header, /<span class="needs-text"><span class="explained" tabindex="0">2 need you/);
+    assert.match(out.header, /needs your input/);
+    assert.match(out.header, /aria-label="Session menu">⋯<\/button>/);
+    assert.doesNotMatch(out.header, /session-holds|History/);
+    // Without a reading of the checkout, never one task's branch: how many its claimed tasks are on.
+    assert.match(out.unread, /2 branches/);
+    assert.doesNotMatch(out.unread, /task\/c|swarm-task\/g/);
+    assert.doesNotMatch(out.unread, /need you/);
+    // The sub-tab row, with a count or a dot.
+    assert.match(out.subtabs, /role="tablist" aria-label="Session"/);
+    assert.match(out.subtabs, /Terminal<span class="subtab-count" data-alert="true">2<\/span>/);
+    assert.match(out.subtabs, /aria-selected="true"[^>]*>Work</);
+    assert.match(out.subtabs, /History<span class="needs-dot"/);
+    assert.match(out.subtabs, /Agents &amp; rules<\/button>/);
+    // Work: the landing branch with its PR, the group's branch with its implementer, the task rows.
+    assert.match(out.work, /Lands on<span class="explain-card"[^>]*>[^<]*<\/span><\/span> <code>fleet\/x<\/code><span class="muted"> · PR #83<\/span>/);
+    assert.match(out.work, /<code>swarm-task\/g<\/code><span class="muted"> · implementer working ←<\/span>/);
+    assert.match(out.work, /●[\s\S]*Write the parser[\s\S]*implementing[\s\S]*implementer ←[\s\S]*waits on The lexer/);
+    assert.match(out.work, /○[\s\S]*Bound only/);
+    assert.match(out.work, /Not landing anywhere yet[\s\S]*Approve me[\s\S]*awaiting design approval[\s\S]*waiting on you: approve its design/);
+    assert.match(out.work, /class="phase-bar"(?:(?!<\/span><\/span>)[\s\S])*data-done="true"/, "the bar marks the steps done");
+    // Agents & rules: each fact once. One strategy block for three tasks, "you" in plain ink.
+    assert.match(out.rules, /<summary>design-reviewed · 3 tasks<\/summary>/);
+    assert.equal((out.rules.match(/<details/g) ?? []).length, 1, "one block per strategy, not per task");
+    assert.match(out.rules, /<details class="rules-block" open="">/, "the only block opens by default");
+    assert.match(out.rules, /approves designs: you</);
+    assert.match(out.rules, /lands: you, coordinator</);
+    assert.doesNotMatch(out.rules, /class="you"/, "red is only for waiting on you");
+    assert.match(out.rules, /designing<\/li><li>awaiting design approval<\/li><li>implementing/, "the phase path in plain words");
+    assert.match(out.rules, /class="agents-grid" role="table"/);
+    assert.match(out.rules, /implementer<span class="agent-live"> ←<\/span>/);
+    assert.match(out.rules, /<p class="must-ask">run requests · approve designs · grant reviewers<\/p>/, "it may land, so it need not ask");
+    // The rail: the task waiting on you; with nothing, it says so.
+    assert.match(out.rail, /Approve me<\/button><span class="needs-text">waiting on you: approve its design/);
+    assert.doesNotMatch(out.rail, /Write the parser/, "nothing else");
+    assert.match(out.empty, /Reading run requests…/, "before the requests are read, it says so rather than that nothing waits");
+    assert.doesNotMatch(out.empty, /Nothing needs you/);
     // More sessions: a session whose directory is gone is greyed and says it cannot be resumed.
     assert.match(out.more, /data-gone="true"/);
     assert.match(out.more, /directory gone: cannot be resumed/);
@@ -519,3 +557,4 @@ test("the workspace renders a chip, the fixed header with its holds, Agents & ru
     delete globalThis.window;
   }
 });
+

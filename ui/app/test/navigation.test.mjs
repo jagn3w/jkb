@@ -50,6 +50,20 @@ test("a jump that leaves the tab records where the operator was; a move within t
   assert.equal(h.snapshot(), "Back to Fix argv root (⌘[)", "the tooltip names the place");
 });
 
+test("a jump that opens a session's sub-tab is recorded even within the Sessions tab, and Back restores the sub-tab", () => {
+  const h = new nav.BackHistory();
+  const terminal = { ...session("s1"), sub: "terminal" };
+  h.report(terminal);
+  // The rail opens a task in the Work sub-tab: a jump within the tab, recorded.
+  h.jump("sessions", "sessions", true);
+  assert.equal(h.size, 1);
+  h.report({ ...session("s1"), sub: "work", task: "task:a" });
+  assert.deepEqual(h.back(), terminal, "Back returns to the Terminal sub-tab");
+  assert.equal(nav.samePlace({ ...session("s1"), sub: "work" }, { ...session("s1"), sub: "history" }), false, "the sub-tab is part of the place");
+  assert.deepEqual(nav.recordJump([], terminal, "sessions", 50, true), [terminal]);
+  assert.deepEqual(nav.recordJump([], terminal, "sessions"), [], "a plain move within the tab still records nothing");
+});
+
 test("Back returns to the last place and drops it; a second Back goes one further", () => {
   const h = new nav.BackHistory();
   h.report(session("s1"));
@@ -169,10 +183,13 @@ test("every jump goes through the one rule: the shell's openers and the terminal
   const app = read("App.tsx");
   assert.match(app, /goTo: jump,/);
   for (const [opener, tab] of [["openDesign", "design"], ["openTimeline", "sessions"], ["openSession", "sessions"]]) {
-    assert.match(app, new RegExp(`${opener}: \\([^)]*\\) => \\{[^}]*\\n\\s*jump\\("${tab}"\\);`), `${opener} is a jump`);
+    assert.match(app, new RegExp(`${opener}: \\([^)]*\\) => \\{[^}]*\\n\\s*jump\\("${tab}"(, [^)]*)?\\);`), `${opener} is a jump`);
   }
+  // A link into a session's sub-tab is recorded even from inside the Sessions tab.
+  assert.match(app, /askTimeline\(scope, id\);\s*jump\("sessions", true\);/);
+  assert.match(app, /askSession\(session, at\);\s*jump\("sessions", at\?\.sub !== undefined\);/);
   assert.match(app, /const showPane = useCallback\(\(\) => jump\("sessions"\), \[jump\]\);/, "a launch, Discuss, Play or resume that brings the Sessions tab forward is a jump");
-  assert.match(app, /history\.jump\(activeNow\.current, tab\);/, "`jump` records through BackHistory");
+  assert.match(app, /history\.jump\(activeNow\.current, tab, within\);/, "`jump` records through BackHistory");
   // Outside the shell, no file moves between tabs except through useNavigation.
   for (const { file, text } of sources(renderer)) {
     if (file === "App.tsx" || file === "navigation.ts") continue;
@@ -257,10 +274,14 @@ test("the session's read pages until it holds a step beyond the limit, then says
   assert.equal(all.value.unread, false, "read to the end");
 });
 
-test("the panel draws in that order, and Show N more is the only way to the rest", () => {
+test("the rail draws pending requests, then tasks waiting on you, then unseen failures, and nothing finished besides", () => {
   const pane = read("executions", "RequestsPane.tsx");
-  assert.match(pane, /requestsShown\(/);
-  assert.match(pane, /\{waiting\.map[\s\S]*\{running\.map[\s\S]*\{shown\.unseen\.map[\s\S]*\{shown\.recent\.map[\s\S]*Show \{shown\.more\} more/);
-  assert.match(pane, /setAsked\(\{ session, limit: showMore\(limit\) \}\)/);
-  assert.doesNotMatch(pane, /SESSION_HISTORY/, "no fixed fifty-row history");
+  assert.match(pane, /\{rail\.requests\.map[\s\S]*\{rail\.tasks\.map[\s\S]*\{rail\.failures\.map/);
+  assert.doesNotMatch(pane, /RequestsPanel|showMore|FINISHED_SHOWN/, "finished runs are read in the History sub-tab, not here");
+  const work = read("sessions", "work.ts");
+  assert.match(
+    work,
+    /requestsShown\(\{ open: input\.open\.filter\(mine\), finished: \[\], known: input\.ended\.filter\(mine\), unseen: input\.unseen, limit: 0 \}\)/,
+    "the rail's requests are `requestsShown`'s, with no other finished request",
+  );
 });

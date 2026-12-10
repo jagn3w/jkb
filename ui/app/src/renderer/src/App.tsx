@@ -10,6 +10,7 @@ import {
   type DesignAt,
   type DesignRequest,
   type Navigation,
+  type SessionAt,
   type SessionRequest,
   type TimelineRequest,
   type TimelineScope,
@@ -67,8 +68,8 @@ export function App(): React.JSX.Element {
   // the operator was when it leaves their tab (navigation.ts).
   const [history] = useState(() => new BackHistory());
   const jump = useCallback(
-    (tab: TabId) => {
-      history.jump(activeNow.current, tab);
+    (tab: TabId, within = false) => {
+      history.jump(activeNow.current, tab, within);
       show(tab);
     },
     [history, show],
@@ -128,7 +129,7 @@ function Shell({
   /** Show a tab, recording nothing: a tab click, ⌘1…4, and *Back* itself. */
   readonly show: (tab: TabId) => void;
   /** Show a tab as a jump: recorded for *Back* when it leaves the tab on screen. */
-  readonly jump: (tab: TabId) => void;
+  readonly jump: (tab: TabId, within?: boolean) => void;
   readonly history: BackHistory;
 }): React.JSX.Element {
   const [designRequest, setDesignRequest] = useState<DesignRequest | undefined>(undefined);
@@ -158,8 +159,9 @@ function Shell({
   const askTimeline = useCallback((scope: TimelineScope, id: string) => {
     setTimelineRequest((r) => ({ scope, id, seq: (r?.seq ?? 0) + 1 }));
   }, []);
-  const askSession = useCallback((session: string) => {
-    setSessionRequest((r) => ({ session, seq: (r?.seq ?? 0) + 1 }));
+  const askSession = useCallback((session: string, at: SessionAt | undefined) => {
+    const where = { ...(at?.sub === undefined ? {} : { sub: at.sub }), ...(at?.task === undefined ? {} : { task: at.task }) };
+    setSessionRequest((r) => ({ session, seq: (r?.seq ?? 0) + 1, ...where }));
   }, []);
 
   /** *Back*: the place the last jump left, restored as it was, recording nothing. */
@@ -167,7 +169,7 @@ function Shell({
     const place = history.back();
     if (place === undefined) return;
     if (place.tab === "design" && place.design !== undefined) askDesign(place.design, place);
-    if (place.tab === "sessions" && place.session !== undefined) askSession(place.session);
+    if (place.tab === "sessions" && place.session !== undefined) askSession(place.session, place);
     if (place.tab === "sessions" && place.timeline !== undefined) askTimeline(place.timeline.scope, place.timeline.id);
     show(place.tab);
   }, [history, askDesign, askSession, askTimeline, show]);
@@ -183,12 +185,12 @@ function Shell({
       designRequest,
       openTimeline: (scope, id) => {
         askTimeline(scope, id);
-        jump("sessions");
+        jump("sessions", true);
       },
       timelineRequest,
-      openSession: (session) => {
-        askSession(session);
-        jump("sessions");
+      openSession: (session, at) => {
+        askSession(session, at);
+        jump("sessions", at?.sub !== undefined);
       },
       sessionRequest,
       here: (place, exists) => history.report(place, exists),

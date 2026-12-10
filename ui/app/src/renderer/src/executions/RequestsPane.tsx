@@ -24,12 +24,12 @@ import {
 
 import type { ExecLog, ExecPreview, ExecStarted } from "../../../shared/bridge";
 import { useJump } from "../sessions/jump";
+import type { Rail } from "../sessions/work";
 import { commandLine, dirTailShown, historyStatus, runDuration } from "./command";
 import { DiffPre, EscapedPre, Segments } from "./Escaped";
-import { ClickGate, declineOp, listAll, runBlocked } from "./queue";
+import { ClickGate, declineOp, runBlocked } from "./queue";
 import { useRequests } from "./RequestsProvider";
 import { argvFreshness } from "./review";
-import { FINISHED_SHOWN, enoughFinished, requestsShown, showMore } from "./shown";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
@@ -124,103 +124,69 @@ export function Peek({ peek }: { readonly peek: ApprovalPeek }): React.JSX.Eleme
   );
 }
 
-// ---- the side panel --------------------------------------------------------------------------
+// ---- the needs-you rail ------------------------------------------------------------------------
 
 /**
- * A session's run requests, in its side panel, in `shown.ts`'s order: each waiting one as two lines
- * (its command, and where it runs), *Review & run* opening the full review over the terminal; the
- * runs still going; every failure not yet opened, with its dot; then the five most recent other
- * finished, each with its exit code and duration, *Show N more* adding twenty at a time. A line at
- * the bottom counts requests waiting in other sessions.
+ * The needs-you rail beside a session's terminal (the Sessions tab design, "A session is a page of
+ * sub-tabs, and a rail keeps what needs you beside the terminal"): only what needs the operator now,
+ * in `railOf`'s order — each pending run request as two lines (its command, and where it runs) with
+ * *Review & run* opening the full review over the terminal; each task waiting on the operator, which
+ * opens in the Work sub-tab; and each failed run not yet opened, with its dot. Finished runs are read
+ * in the History sub-tab. With nothing, it says "Nothing needs you" and keeps its width. A line at the
+ * bottom counts requests waiting in other sessions.
  */
-export function RequestsPanel({
+export function NeedsRail({
   session,
+  rail,
   onReview,
   onOutput,
+  onTask,
   onSession,
 }: {
   readonly session: string;
+  readonly rail: Rail;
   readonly onReview: (id: string) => void;
   readonly onOutput: (id: string) => void;
+  readonly onTask: (uid: string) => void;
   readonly onSession: (session: string) => void;
 }): React.JSX.Element {
   const requests = useRequests();
-  const [read, setRead] = useState<{ readonly session: string; readonly rows: readonly ExecView[]; readonly unread: boolean } | undefined>(undefined);
-  const [historyFailed, setHistoryFailed] = useState<string | undefined>(undefined);
-  // How many other finished requests are shown: back to five whenever the session changes.
-  const [asked, setAsked] = useState<{ readonly session: string; readonly limit: number }>({ session, limit: FINISHED_SHOWN });
-  const limit = asked.session === session ? asked.limit : FINISHED_SHOWN;
-  const reads = useRef(0);
-  const unseenNow = useRef(requests.unseen);
-  unseenNow.current = requests.unseen;
-
-  // The session's own history, re-read on every announced change: `exec.list {session}`, newest
-  // first, page by page until it holds a full step beyond what is shown.
-  useEffect(() => {
-    const mine = ++reads.current;
-    void (async () => {
-      const r = await listAll(op, undefined, { session, newest: true, enough: (rows) => enoughFinished(rows, limit, unseenNow.current) });
-      if (mine !== reads.current) return;
-      if (!r.ok) {
-        setHistoryFailed(r.error.message);
-        return;
-      }
-      setHistoryFailed(undefined);
-      setRead({ session, rows: r.value.requests, unread: r.value.unread });
-    })();
-  }, [session, limit, requests.version]);
-
-  const history = read?.session === session ? read : undefined;
-  const shown = requestsShown({
-    open: (requests.open ?? []).filter((v) => v.session === session),
-    finished: history?.rows ?? [],
-    // The window's newest read knows unseen failures this session's read may stop short of.
-    known: requests.ended.filter((v) => v.session === session),
-    unseen: requests.unseen,
-    limit,
-    unread: history?.unread ?? false,
-  });
-  const { waiting, running } = shown;
-  const nothingRan = history !== undefined && shown.unseen.length === 0 && shown.recent.length === 0;
   const elsewhere = (requests.open ?? []).filter((v) => v.state === "pending" && v.session !== session);
-
   return (
-    <div className="requests-panel">
-      <div className="requests-panel-body">
-        {requests.feed !== undefined && <p className="muted plan-hint">{escapeArg(requests.feed)}</p>}
-        {requests.failed !== undefined && (
-          <p className="requests-failed plan-hint">Cannot read run requests: {escapeArg(requests.failed)}. Whether jkb serve answers is shown in the top bar.</p>
-        )}
-        {requests.openCut && (
-          <p className="request-banner" role="status">
-            More requests are waiting than one read takes; the oldest are shown.
-          </p>
-        )}
-        {requests.open === undefined && requests.failed === undefined && <p className="muted plan-hint">Reading run requests…</p>}
-        {requests.open !== undefined && waiting.length === 0 && running.length === 0 && <p className="muted plan-hint">No request is waiting.</p>}
-        {waiting.map((v) => (
-          <RequestCard key={v.id} request={v} session={session} onReview={() => onReview(v.id)} />
-        ))}
-        {running.map((v) => (
-          <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} />
-        ))}
-        <h3 className="requests-history-title">History</h3>
-        {historyFailed !== undefined && <p className="requests-failed plan-hint">Cannot read this session's history: {escapeArg(historyFailed)}</p>}
-        {nothingRan && <p className="muted plan-hint">Nothing has run for this session.</p>}
-        <ul className="history-rows" aria-label="History">
-          {shown.unseen.map((v) => (
-            <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} unseen />
-          ))}
-          {shown.recent.map((v) => (
-            <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} />
+    <div className="needs-rail-body">
+      {requests.feed !== undefined && <p className="muted plan-hint">{escapeArg(requests.feed)}</p>}
+      {requests.failed !== undefined && (
+        <p className="requests-failed plan-hint">Cannot read run requests: {escapeArg(requests.failed)}. Whether jkb serve answers is shown in the top bar.</p>
+      )}
+      {requests.openCut && (
+        <p className="request-banner" role="status">
+          More requests are waiting than one read takes; the oldest are shown.
+        </p>
+      )}
+      {requests.open === undefined && requests.failed === undefined && <p className="muted plan-hint">Reading run requests…</p>}
+      {requests.open !== undefined && rail.count === 0 && <p className="muted rail-empty">Nothing needs you</p>}
+      {rail.requests.map((v) => (
+        <RequestCard key={v.id} request={v} session={session} onReview={() => onReview(v.id)} />
+      ))}
+      {rail.tasks.length > 0 && (
+        <ul className="rail-tasks" aria-label="Tasks waiting on you">
+          {rail.tasks.map((t) => (
+            <li key={t.uid}>
+              <button type="button" className="work-link" onClick={() => onTask(t.uid)}>
+                {t.title}
+              </button>
+              {t.right.kind === "you" && <span className="needs-text">waiting on you: {t.right.what}</span>}
+            </li>
           ))}
         </ul>
-        {shown.more > 0 && (
-          <button type="button" className="bar-button requests-more" onClick={() => setAsked({ session, limit: showMore(limit) })}>
-            Show {shown.more} more
-          </button>
-        )}
-      </div>
+      )}
+      {rail.failures.length > 0 && (
+        <ul className="history-rows" aria-label="Failed runs you have not opened">
+          {rail.failures.map((v) => (
+            <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} unseen />
+          ))}
+        </ul>
+      )}
       {elsewhere.length > 0 && (
         <button type="button" className="requests-elsewhere" onClick={() => onSession((elsewhere[0] as ExecView).session)}>
           {elsewhere.length === 1 ? "1 request waiting in another session" : `${elsewhere.length} requests waiting in other sessions`} →
