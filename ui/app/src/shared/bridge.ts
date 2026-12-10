@@ -51,6 +51,8 @@ export const BRIDGE_CHANNELS = {
   notifyEvent: "jkb:notify:event",
   sessionsPlace: "jkb:sessions:place",
   sessionsSweep: "jkb:sessions:sweep",
+  /** main → renderer: a sweep main ran because the container came up has finished. */
+  sessionsSwept: "jkb:sessions:swept",
   execRun: "jkb:exec:run",
   execPreview: "jkb:exec:preview",
   execLog: "jkb:exec:log",
@@ -164,16 +166,17 @@ export interface SessionsBridge {
    */
   place(cwd: string): Promise<TerminalResult<GitPlace>>;
   /**
-   * The container's session sweep (`jkb notify sweep`, run headless in the container by main): `start`
-   * answers the one main ran at app start, once the container was up; `again` (*Check again*) runs one
-   * now, or joins the one running. Re-read the registry after either: a session it proved ended is
+   * The container's session sweep (`jkb notify sweep`, run headless in the container by main), now
+   * (*Check again*), or the one running. Re-read the registry after it: a session it proved ended is
    * Ended.
    */
-  sweep(when: SweepWhen): Promise<SweepAnswer>;
+  sweep(): Promise<SweepAnswer>;
+  /**
+   * Hear each sweep main runs by itself, when the container comes up (at app start, or later, or after
+   * a rebuild or restart): re-read the registry. Returns the unsubscribe.
+   */
+  onSwept(listener: (answer: SweepAnswer) => void): () => void;
 }
-
-/** Which sweep `window.jkb.sessions.sweep` asks for. */
-export type SweepWhen = "start" | "again";
 
 /** What a sweep did: the sessions whose process it proved gone and ended, or why it did not finish. */
 export type SweepAnswer =

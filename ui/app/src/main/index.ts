@@ -175,17 +175,25 @@ const execRunner = new ExecRunner({
 
 /**
  * The container's session sweep (`jkb notify sweep`), run headless in the container on the run
- * requests' path: at app start once the container is up, and on the Sessions tab's *Check again*.
+ * requests' path: each time the container is seen coming up (`SessionSweeper.watch`), and on the
+ * Sessions tab's *Check again*. Every window hears the first kind, and re-reads.
  */
 const sessionSweeper = new SessionSweeper({
   roots: terminalRoots,
   runHeadless: (spec, run) => terminals.runHeadless(spec, run),
-  containerRunning: async () => {
-    const s = await containerKit.status();
-    return s.ok && s.value.container?.state === "running";
+  containerRunning: async () => containerRunning(await containerKit.status()),
+  onSwept: (answer) => {
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (!w.webContents.isDestroyed()) w.webContents.send(BRIDGE_CHANNELS.sessionsSwept, answer);
+    }
   },
   log: (message) => process.stderr.write(`code-factory: ${message}\n`),
 });
+
+/** Whether a `--status` answer says the container runs. */
+function containerRunning(s: Awaited<ReturnType<ContainerKit["status"]>>): boolean {
+  return s.ok && s.value.container?.state === "running";
+}
 
 /** Set by an update that staged a build: install it as this process quits, relaunching or not. */
 let installOnQuit: { relaunch: boolean } | undefined;
@@ -323,16 +331,23 @@ function registerBridge(): void {
 
   // The dev container, through the kit's run.sh (D53.8). The renderer names an action; main finds
   // the kit, checks it, and builds the terminal spec that runs the action's one flag.
-  ipcMain.handle(BRIDGE_CHANNELS.containerStatus, (event) => {
+  ipcMain.handle(BRIDGE_CHANNELS.containerStatus, async (event) => {
     assertTrusted(event);
-    return containerKit.status();
+    const answer = await containerKit.status();
+    // Every answer is an observation: a container seen coming up is swept (`SessionSweeper`).
+    sessionSweeper.observe(containerRunning(answer));
+    return answer;
   });
   ipcMain.handle(BRIDGE_CHANNELS.containerSpec, async (event, action: unknown) => {
     assertTrusted(event);
     const answer = await containerKit.spec(action);
     // Main built this host spec from the kit it located and the action's one flag, not from
     // anything the renderer sent: the one kind of host program a window may open.
-    if (answer.ok) terminals.issueHost(event.sender.id, answer.value);
+    if (answer.ok) {
+      terminals.issueHost(event.sender.id, answer.value);
+      // A build, stop or restart may replace the container's boot: its next running answer is swept.
+      sessionSweeper.changing();
+    }
     return answer;
   });
 
@@ -349,10 +364,10 @@ function registerBridge(): void {
     assertTrusted(event);
     return gitPlace(cwd, terminalRoots);
   });
-  // The container's session sweep: the start's (run once, in `whenReady`), or one now (*Check again*).
-  ipcMain.handle(BRIDGE_CHANNELS.sessionsSweep, (event, when: unknown) => {
+  // The container's session sweep, now (*Check again*), or the one running.
+  ipcMain.handle(BRIDGE_CHANNELS.sessionsSweep, (event) => {
     assertTrusted(event);
-    return when === "start" ? sessionSweeper.atStart() : sessionSweeper.sweep();
+    return sessionSweeper.sweep();
   });
 
   // Run requests: the renderer names an id; main does the rest (`execRun.ts`) and runs the program
@@ -562,8 +577,8 @@ if (refusal !== undefined) {
     // Runs a quit or a crash left `running`: their PTYs died with that app.
     void execRunner.reconcile();
     // ...and the sessions their terminals ran: a killed `claude` sends no `SessionEnd`, so the
-    // container's sweep proves them ended, and the Sessions tab offers Resume at once.
-    void sessionSweeper.atStart();
+    // container's sweep proves them ended once it is up (now, or later), and Resume appears at once.
+    sessionSweeper.watch();
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
@@ -577,6 +592,7 @@ let installerStarted = false;
 
 app.on("will-quit", (event) => {
   terminals.closeAll();
+  sessionSweeper.stop();
   closeFeeds();
   // The staged build goes in once this process — and every other copy — has exited. Started on the
   // first pass, before the notify leave below holds the quit: it is a detached spawn that returns at

@@ -28,7 +28,7 @@ async function load(entry) {
 const src = path.join(here, "..", "src");
 const sw = await load(path.join(src, "main", "sessionSweep.ts"));
 const { parseSpec } = await load(path.join(src, "shared", "terminal.ts"));
-const { checkAgain, STILL_LIVE_NOTE } = await load(path.join(src, "renderer", "src", "sessions", "sweep.ts"));
+const { checkAgain, registryReread, STILL_LIVE_NOTE, ANOTHER_PROCESS_NOTE } = await load(path.join(src, "renderer", "src", "sessions", "sweep.ts"));
 const { loadHolders } = await load(path.join(src, "renderer", "src", "sessions", "data.ts"));
 const ws = await load(path.join(src, "renderer", "src", "sessions", "workspace.ts"));
 const { joinSessions } = await load(path.join(here, "..", "..", "core", "src", "index.ts"));
@@ -83,35 +83,120 @@ test("the sweep's output is read from its JSON line, through a PTY's line ends a
   assert.equal(sw.parseSwept('{"ended":[1]}'), undefined);
 });
 
-test("at app start: once the container is up, one sweep, the same answer for every window", async () => {
-  const h = headless(() => ({ output: `{"ended":["${S1}"]}\r\n` }));
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(cond, what, ms = 2000) {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
+    await pause(2);
+  }
+}
+
+test("the app starts with the container down; it comes up; one sweep; every window re-reads, and the area is Ended", async () => {
+  const NOW = 1_800_000_000_000;
+  // The registry, live until the sweep proves its process gone.
+  let ended = false;
+  const op = async () => ({
+    ok: true,
+    value: {
+      result: "claude_sessions",
+      sessions: [
+        {
+          session: S1,
+          pid: "42",
+          instance: "jkb-dev#pid:[1]/pid:[1]",
+          cwd: "/home/vscode/repos/jkb",
+          seen_at: NOW - 60_000,
+          ...(ended ? { ended_at: NOW, end_reason: "gone" } : {}),
+        },
+      ],
+    },
+  });
+  const rowOf = (answer) => joinSessions(answer.value.holders, [], { prompts: [], ended: true }).find((r) => r.session === S1);
+  let up = false;
   let asked = 0;
-  const logs = [];
+  const h = headless(() => {
+    ended = true;
+    return { output: `{"ended":["${S1}"]}\r\n` };
+  });
+  const swept = [];
+  const areas = [];
   const sweeper = new sw.SessionSweeper({
     roots: ROOTS,
     runHeadless: h.runHeadless,
     containerRunning: async () => {
       asked++;
-      return true;
+      return up;
     },
-    log: (m) => logs.push(m),
+    // What every window does on the event: re-read, and draw the area from it.
+    onSwept: (answer) => {
+      swept.push(answer);
+      void loadHolders(op, true).then((l) => areas.push(ws.areaOf(rowOf(l), undefined, NOW)));
+    },
+    log: () => undefined,
+    pollMs: 5,
   });
-  const [a, b] = await Promise.all([sweeper.atStart(), sweeper.atStart()]);
-  assert.deepEqual(a, { ok: true, ended: [S1] });
-  assert.equal(b, a);
-  assert.equal(await sweeper.atStart(), a, "a window opened later gets the same answer");
-  assert.equal(h.runs.length, 1, "the start's sweep runs once");
-  assert.equal(asked, 1);
-  assert.equal(h.runs[0].target, "container");
-  assert.ok(logs.some((l) => l.includes(S1)), "what it ended is logged");
+  assert.equal(ws.areaOf(rowOf(await loadHolders(op, true)), undefined, NOW).kind, "elsewhere");
 
-  // A container that is not running is answered as such, and nothing runs in it.
-  const down = headless(() => assert.fail("ran with the container down"));
-  const idle = new sw.SessionSweeper({ roots: ROOTS, runHeadless: down.runHeadless, containerRunning: async () => false, log: () => undefined });
-  const answer = await idle.atStart();
-  assert.equal(answer.ok, false);
-  assert.match(answer.error, /not running/);
-  assert.equal(down.runs.length, 0);
+  sweeper.watch();
+  await until(() => asked >= 3, "a few polls while it is down");
+  assert.equal(h.runs.length, 0, "nothing runs in a container that is down");
+
+  up = true;
+  await until(() => areas.length === 1, "the re-read after the sweep");
+  assert.equal(h.runs.length, 1);
+  assert.equal(h.runs[0].target, "container");
+  assert.deepEqual(swept, [{ ok: true, ended: [S1] }]);
+  assert.deepEqual(areas, [{ kind: "ended" }], "Live elsewhere → Ended, with Resume here");
+
+  // Up: the poll stops, and a window's own --status read of a running container sweeps nothing more.
+  const polls = asked;
+  await pause(30);
+  assert.equal(asked, polls, "no polling while it is known to be up");
+  sweeper.observe(true);
+  await pause(10);
+  assert.equal(h.runs.length, 1, "the same boot is swept once");
+  sweeper.stop();
+});
+
+test("a container already up at app start is swept at once; a rebuild or restart from the app is swept again", async () => {
+  let up = true;
+  let t = 0;
+  const h = headless(() => ({ output: '{"ended":[]}\r\n' }));
+  const swept = [];
+  const sweeper = new sw.SessionSweeper({
+    roots: ROOTS,
+    runHeadless: h.runHeadless,
+    containerRunning: async () => up,
+    onSwept: (a) => swept.push(a),
+    log: () => undefined,
+    pollMs: 5,
+    settleMs: 100,
+    now: () => t,
+  });
+  sweeper.watch();
+  await until(() => swept.length === 1, "the start's sweep");
+
+  // A Container action is handed out (a rebuild): the container goes down, then comes back.
+  sweeper.changing();
+  up = false;
+  await pause(20);
+  const before = h.runs.length;
+  up = true;
+  await until(() => h.runs.length > before, "a sweep of the boot that came back");
+  // Past the settle time, the first running answer is swept once more, and the poll then stops.
+  t = 1000;
+  const settled = h.runs.length;
+  await until(() => h.runs.length === settled + 1, "the sweep after the settle time");
+  await pause(30);
+  assert.equal(h.runs.length, settled + 1, "then up: no more sweeps");
+
+  // Stopped (the app quits): nothing more is asked.
+  sweeper.changing();
+  sweeper.stop();
+  const runs = h.runs.length;
+  await pause(30);
+  assert.equal(h.runs.length, runs);
 });
 
 test("Check again: a sweep now, one at a time; a failure says why; a hung one is stopped", async () => {
@@ -167,7 +252,7 @@ test("Check again moves a session the sweep proved ended from Live elsewhere to 
     return { ok: true, value: { result: "claude_sessions", sessions: [holder()] } };
   };
   const rowOf = (answer) => joinSessions(answer.value.holders, [], { prompts: [], ended: true }).find((r) => r.session === S1);
-  const stillLive = (a) => !a.ok || a.value.holders.some((h) => h.session === S1 && h.endedAt === null);
+  const stillLive = registryReread(S1);
 
   const before = rowOf(await loadHolders(op, true));
   assert.equal(ws.areaOf(before, undefined, NOW).kind, "elsewhere");
@@ -178,21 +263,42 @@ test("Check again moves a session the sweep proved ended from Live elsewhere to 
     ended = true;
     return { ok: true, ended: [S1] };
   };
-  const { reread, notice } = await checkAgain(sweep, () => loadHolders(op, true), stillLive);
+  const { reread, notice } = await checkAgain(S1, sweep, () => loadHolders(op, true), stillLive);
   assert.deepEqual(order, ["session.list", "sweep", "session.list"], "the sweep, THEN the re-read");
   assert.equal(notice, undefined);
   assert.deepEqual(ws.areaOf(rowOf(reread), undefined, NOW), { kind: "ended" }, "Ended, with Resume here");
 
   // One the sweep could not judge stays Live elsewhere, and says why; a failed sweep says so.
   ended = false;
-  const unjudged = await checkAgain(async () => ({ ok: true, ended: [] }), () => loadHolders(op, true), stillLive);
+  const unjudged = await checkAgain(S1, async () => ({ ok: true, ended: [] }), () => loadHolders(op, true), stillLive);
   assert.equal(unjudged.notice, STILL_LIVE_NOTE);
   assert.equal(ws.areaOf(rowOf(unjudged.reread), undefined, NOW).kind, "elsewhere");
-  const broken = await checkAgain(async () => ({ ok: false, error: "the container is not running" }), () => loadHolders(op, true), stillLive);
+  const broken = await checkAgain(S1, async () => ({ ok: false, error: "the container is not running" }), () => loadHolders(op, true), stillLive);
   assert.equal(broken.notice, "Could not check: the container is not running");
   // A sweep that threw is a failure, and the registry is still re-read.
   order.length = 0;
-  const threw = await checkAgain(async () => { throw new Error("ipc gone"); }, () => loadHolders(op, true), stillLive);
+  const threw = await checkAgain(S1, async () => { throw new Error("ipc gone"); }, () => loadHolders(op, true), stillLive);
   assert.equal(threw.notice, "Could not check: ipc gone");
   assert.deepEqual(order, ["session.list"]);
+});
+
+test("Check again never calls a session still live when the session list could not be re-read", async () => {
+  const unreadable = async () => ({ ok: false, error: { code: "unavailable", message: "jkb serve is not answering" } });
+  const reread = () => loadHolders(unreadable, true);
+  const stillLive = registryReread(S1);
+
+  // The sweep ended it, but nobody could read that back: say so, and that a refresh will show it.
+  const ended = await checkAgain(S1, async () => ({ ok: true, ended: [S1] }), reread, stillLive);
+  assert.equal(ended.notice, "The sweep ended this session, but the session list could not be re-read: jkb serve is not answering. Refresh to see it ended.");
+  // The sweep did not name it: the check ran, the read did not.
+  for (const answer of [{ ok: true, ended: [] }, { ok: false, error: "x" }]) {
+    const other = await checkAgain(S1, async () => answer, reread, stillLive);
+    assert.equal(other.notice, "Checked, but the session list could not be re-read: jkb serve is not answering");
+    assert.notEqual(other.notice, STILL_LIVE_NOTE);
+  }
+
+  // Read back live although the sweep ended one of its processes: another holds it.
+  const live = async () => ({ ok: true, value: { result: "claude_sessions", sessions: [{ session: S1, pid: "7", instance: "i", cwd: "/w", seen_at: 1 }] } });
+  const held = await checkAgain(S1, async () => ({ ok: true, ended: [S1] }), () => loadHolders(live, true), stillLive);
+  assert.equal(held.notice, ANOTHER_PROCESS_NOTE);
 });

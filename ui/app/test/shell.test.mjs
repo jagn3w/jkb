@@ -100,6 +100,7 @@ test("the shell renders every tab and pane, with only the active pane shown", as
       sessions: {
         place: () => assert.fail("sessions.place during render"),
         sweep: () => assert.fail("sessions.sweep during render"),
+        onSwept: () => assert.fail("sessions.onSwept during render"),
       },
     },
     innerHeight: 800,

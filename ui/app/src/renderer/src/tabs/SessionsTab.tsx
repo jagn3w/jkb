@@ -22,7 +22,7 @@ import { useJump } from "../sessions/jump";
 import { useNeedsInput } from "../sessions/NeedsInputProvider";
 import { owningTerminals } from "../sessions/resume";
 import { containerPathOf } from "../../../shared/terminal";
-import { checkAgain } from "../sessions/sweep";
+import { checkAgain, registryReread } from "../sessions/sweep";
 import { TerminalArea } from "../sessions/TerminalArea";
 import type { TerminalEntry } from "../terminal/state";
 import { TerminalPane } from "../terminal/TerminalPane";
@@ -144,27 +144,13 @@ export function SessionsTab(): React.JSX.Element {
     }
     return answer;
   }, [pages]);
-  // The container's sweep main ran at app start (once the container was up): re-read once it is
-  // done, so a session it proved ended shows Ended with *Resume here* without anyone asking.
-  useEffect(() => {
-    let live = true;
-    void window.jkb.sessions.sweep("start").then((a) => {
-      if (live && (a.ok || (a.ended?.length ?? 0) > 0)) void load();
-    });
-    return () => {
-      live = false;
-    };
-  }, [load]);
-  /** *Check again*, from *Live elsewhere*: the sweep, then a re-read; what to say if it is still live. */
+  // Each sweep main runs when the container comes up (at app start, later, or after a rebuild): re-read
+  // once it is done, so a session it proved ended shows Ended with *Resume here* without anyone asking.
+  useEffect(() => window.jkb.sessions.onSwept(() => void load()), [load]);
+  /** *Check again*, from *Live elsewhere*: the sweep, then a re-read; what to say if it is not Ended. */
   const checkSession = useCallback(
     async (session: string): Promise<string | undefined> =>
-      (
-        await checkAgain(
-          () => window.jkb.sessions.sweep("again"),
-          load,
-          (a) => !a.ok || a.value.holders.some((h) => h.session === session && h.endedAt === null),
-        )
-      ).notice,
+      (await checkAgain(session, () => window.jkb.sessions.sweep(), load, registryReread(session))).notice,
     [load],
   );
   const loadDesignPrompts = useCallback(async () => {
