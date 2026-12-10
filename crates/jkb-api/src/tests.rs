@@ -131,6 +131,15 @@ fn samples() -> Vec<Request> {
             all: false,
             after: None,
         },
+        Request::SessionObserve {
+            session: "s".into(),
+            first_message: Some("hello".into()),
+            claude_title: None,
+        },
+        Request::SessionRename {
+            session: "s".into(),
+            name: "Mine".into(),
+        },
         Request::KbAmbient {
             cwd: "/".into(),
             home: String::new(),
@@ -4182,6 +4191,8 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("session.gone", "session registry"),
     ("session.list", "session registry"),
     ("session.state", "session registry"),
+    ("session.observe", "session registry"),
+    ("session.rename", "rename sessions"),
     ("kb.ambient", "knowledge base"),
     ("kb.query", "items"),
     ("kb.ls", "items"),

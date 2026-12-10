@@ -461,7 +461,8 @@ pub struct Observation {
     pub finished_tool: String,
     /// The notification text (`Notification`'s `message`), or empty.
     pub message: String,
-    /// The session's working directory; its last component becomes the subtitle.
+    /// The session's working directory; its last component is the subtitle of a session the name
+    /// ladder names only by its repo and start time.
     pub cwd: String,
     /// The `claude` process's pid as the hook saw it, or empty when it had none it could trust.
     pub owner: String,
@@ -842,10 +843,22 @@ pub fn observe(
         session_alive: Fact::Unknown,
     };
     let out = machine().apply(&ctx, obs.event);
+    // A post is subtitled with the session's name, the one the Sessions tab shows: decided once, by
+    // the summary's ladder. Read only for a post, the rare effect, and never at the cost of the post:
+    // a name that cannot be read leaves the directory's.
+    let named = if out.effects().contains(&NotifEffect::Post) {
+        crate::timeline::name_for_notification(conn, &obs.session, now)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let target = Target {
         session: &obs.session,
         tool: prompted.unwrap_or_default(),
-        subtitle: obs.cwd.rsplit('/').next().unwrap_or_default(),
+        subtitle: named
+            .as_deref()
+            .unwrap_or_else(|| obs.cwd.rsplit('/').next().unwrap_or_default()),
         body: obs.message.chars().take(MAX_BODY_CHARS).collect(),
         owner: &obs.owner,
         instance: &obs.instance,

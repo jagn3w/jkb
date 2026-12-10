@@ -98,7 +98,7 @@
             "name": "exec_request"
           },
           {
-            "describe": "The operator's own: choose and define strategies, edit agent templates, map agent types, rotate the container credential, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, and approve, decline, refuse, run and finish run requests.",
+            "describe": "The operator's own: choose and define strategies, edit agent templates, map agent types, rotate the container credential, rename sessions, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, and approve, decline, refuse, run and finish run requests.",
             "name": "admin"
           }
         ],
@@ -517,7 +517,7 @@
             "name": "exec_request"
           },
           {
-            "describe": "The operator's own: choose and define strategies, edit agent templates, map agent types, rotate the container credential, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, and approve, decline, refuse, run and finish run requests.",
+            "describe": "The operator's own: choose and define strategies, edit agent templates, map agent types, rotate the container credential, rename sessions, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, and approve, decline, refuse, run and finish run requests.",
             "name": "admin"
           }
         ],
@@ -935,7 +935,7 @@
             "name": "exec_request"
           },
           {
-            "describe": "The operator's own: choose and define strategies, edit agent templates, map agent types, rotate the container credential, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, and approve, decline, refuse, run and finish run requests.",
+            "describe": "The operator's own: choose and define strategies, edit agent templates, map agent types, rotate the container credential, rename sessions, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, and approve, decline, refuse, run and finish run requests.",
             "name": "admin"
           }
         ],

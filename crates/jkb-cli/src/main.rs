@@ -493,6 +493,14 @@ enum TimelineCmd {
         /// Claude Code session ids.
         sessions: Vec<String>,
     },
+    /// Name a session: the first rung of its name, over the task it claims and Claude's own title,
+    /// kept with the session. With no name, clears it. The operator's alone.
+    Rename {
+        /// The Claude Code session id.
+        session: String,
+        /// The name, as words; none clears it.
+        name: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]

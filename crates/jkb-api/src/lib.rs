@@ -259,6 +259,31 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<String>,
     },
+    /// What the hook read of a session's name ([`jkb_core::claude_session::names::observe`]): the
+    /// first line of a prompt, kept only for the session's first, and Claude Code's own title for it,
+    /// which replaces the one recorded. Either may be absent. Honoured only from whoever may vouch for
+    /// the session (the operator, the container credential, or the session's own ticket).
+    #[serde(rename = "session.observe")]
+    SessionObserve {
+        /// The session id.
+        session: String,
+        /// The first line of the prompt the operator just sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_message: Option<String>,
+        /// Claude Code's title for the session, as the payload or the transcript gives it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claude_title: Option<String>,
+    },
+    /// The operator names a session ([`jkb_core::claude_session::names::rename`]): the first rung of
+    /// its name, kept with the session. An empty name clears it. The operator's alone.
+    #[serde(rename = "session.rename")]
+    SessionRename {
+        /// The session id.
+        session: String,
+        /// The name; empty clears it.
+        #[serde(default)]
+        name: String,
+    },
     /// The namespace of the mount holding a working directory — what an unscoped read defaults to.
     #[serde(rename = "kb.ambient")]
     KbAmbient {
@@ -1972,6 +1997,8 @@ impl Request {
         "session.ended",
         "session.gone",
         "session.list",
+        "session.observe",
+        "session.rename",
         "kb.ambient",
         "kb.query",
         "kb.ls",
@@ -2143,6 +2170,8 @@ impl Request {
             Self::SessionStarted { .. } => "session.started",
             Self::SessionEnded { .. } => "session.ended",
             Self::SessionGone { .. } => "session.gone",
+            Self::SessionObserve { .. } => "session.observe",
+            Self::SessionRename { .. } => "session.rename",
             Self::SessionList { .. } => "session.list",
             Self::KbAmbient { .. } => "kb.ambient",
             Self::KbQuery { .. } => "kb.query",
@@ -2384,6 +2413,8 @@ impl Request {
             | Self::SessionEnded { .. }
             | Self::SessionGone { .. }
             | Self::SessionList { .. }
+            | Self::SessionObserve { .. }
+            | Self::SessionRename { .. }
             | Self::TaskAdd(_)
             | Self::TaskSet { .. }
             | Self::TaskEdit { .. }
@@ -4271,6 +4302,40 @@ impl LocalBackend {
                         Ok(ended)
                     })?,
                 }
+            }
+            Request::SessionObserve {
+                session,
+                first_message,
+                claude_title,
+            } => {
+                // A first message is kept for ever, so only whoever may vouch for the session may
+                // say what it was — never another session's ticket.
+                if !exec::vouches_for_end(principal, &session) {
+                    return Err(ApiError::with_code(
+                        ErrorCode::Forbidden,
+                        format!(
+                            "`session.observe` refused: {} may not speak for session {session}",
+                            principal.label
+                        ),
+                    ));
+                }
+                db.write_txn(actor, move |c, m| {
+                    claude_session::names::observe(
+                        c,
+                        m,
+                        &session,
+                        first_message.as_deref(),
+                        claude_title.as_deref(),
+                        now,
+                    )
+                })?;
+                Response::Applied {}
+            }
+            Request::SessionRename { session, name } => {
+                db.write_txn(actor, move |c, m| {
+                    claude_session::names::rename(c, m, &session, &name, now)
+                })?;
+                Response::Applied {}
             }
             Request::SessionList { all, after } => {
                 let after = after.as_deref().map(SessionCursor::decode).transpose()?;

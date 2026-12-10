@@ -43,6 +43,8 @@ use jkb_fsm::Fact;
 
 use crate::NotifyCmd;
 
+mod title;
+
 /// How long the hook waits to connect to the daemon.
 pub const CONNECT: Duration = Duration::from_millis(200);
 
@@ -259,6 +261,37 @@ struct Ask {
     sweep: bool,
     /// The payload's session, sanitized, or empty.
     session: String,
+    /// What the payload says of the session's name, sent as `session.observe` once [`handle`] has
+    /// read Claude's title from the transcript (I/O, so not here).
+    naming: Option<Naming>,
+}
+
+/// What a payload tells of its session's name (the Sessions design's name ladder, rungs 4 and 5).
+#[derive(Debug, Default, PartialEq)]
+struct Naming {
+    /// `UserPromptSubmit`'s prompt, its first line only: the store keeps the session's first.
+    first_message: Option<String>,
+    /// The payload's `session_title`: the operator's `/rename` inside Claude.
+    title: Option<String>,
+    /// The transcript, where Claude's generated title is ([`title`]).
+    transcript: Option<PathBuf>,
+}
+
+impl Naming {
+    /// The `session.observe` this asks for, with Claude's title: the payload's, else the transcript's.
+    /// `None` when there is nothing to say.
+    fn request(self, session: &str) -> Option<Request> {
+        let claude_title = self.title.or_else(|| {
+            self.transcript
+                .as_deref()
+                .and_then(|p| title::from_transcript(p, session))
+        });
+        (self.first_message.is_some() || claude_title.is_some()).then(|| Request::SessionObserve {
+            session: session.to_owned(),
+            first_message: self.first_message,
+            claude_title,
+        })
+    }
 }
 
 /// The payload, read into what it asks for. `owner` and `instance` are handed in, resolved at the
@@ -296,9 +329,27 @@ fn ask(raw: &str, owner: &str, instance: &str, inbox: Option<&Inbox>) -> Result<
         requests: Vec::new(),
         sweep: event.is_none(),
         session: session.clone(),
+        naming: None,
     };
     if session.is_empty() {
         return Ok(out);
+    }
+    // The main agent's prompts, turns and starts carry what the session is called; a subagent's
+    // (`agent_id`) are its own work, never the session's name.
+    let names_session = matches!(
+        event,
+        None | Some(HookEvent::UserActed | HookEvent::TurnEnded)
+    ) && field("agent_id").is_empty();
+    if names_session {
+        let nonempty = |v: String| (!v.trim().is_empty()).then_some(v);
+        let naming = Naming {
+            first_message: (*event == Some(HookEvent::UserActed))
+                .then(|| field("prompt"))
+                .and_then(|p| jkb_core::claude_session::names::one_line(&p)),
+            title: nonempty(field("session_title")),
+            transcript: nonempty(field("transcript_path")).map(PathBuf::from),
+        };
+        out.naming = (naming != Naming::default()).then_some(naming);
     }
     match event {
         None => out.requests.extend(session_start_request(
@@ -547,10 +598,15 @@ struct Edge<'a> {
 /// return reaches anyone but the session it would disturb.
 fn handle(raw: &str, edge: &Edge<'_>) -> Vec<String> {
     let started = edge.began;
-    let ask = match ask(raw, &edge.owner, &edge.instance, edge.inbox.as_ref()) {
+    let mut ask = match ask(raw, &edge.owner, &edge.instance, edge.inbox.as_ref()) {
         Ok(ask) => ask,
         Err(e) => return vec![format!("{e:#}")],
     };
+    // Last, after the event and the registry's start: the name is the least urgent thing a hook
+    // sends, and an older daemon that refuses the op costs only a logged line.
+    if let Some(observe) = ask.naming.take().and_then(|n| n.request(&ask.session)) {
+        ask.requests.push(observe);
+    }
     // The first request always goes; a later one only while it can still finish inside the event's
     // budget.
     let last_start = if ask.sweep {

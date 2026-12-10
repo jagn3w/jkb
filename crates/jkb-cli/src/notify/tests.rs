@@ -55,6 +55,7 @@ fn a_session_start_and_end_feed_the_registry() {
             }],
             sweep: true,
             session: "s1".into(),
+            naming: None,
         }
     );
     let raw = json!({ "hook_event_name": "SessionEnd", "session_id": "s1", "reason": "clear" })
@@ -86,6 +87,7 @@ fn a_session_start_and_end_feed_the_registry() {
             requests: Vec::new(),
             sweep: true,
             session: String::new(),
+            naming: None,
         }
     );
 }
@@ -115,6 +117,7 @@ fn a_payload_becomes_one_notify_event() {
             }],
             sweep: false,
             session: "___s1".into(),
+            naming: None,
         }
     );
     let raw = json!({ "hook_event_name": "PostToolUse", "session_id": "s1", "tool_name": "Bash" })
@@ -1134,4 +1137,123 @@ fn the_asked_for_sweep_prints_each_session_it_ended_once() {
     let none = super::Swept::default();
     assert_eq!(super::swept_text(&none, false).unwrap(), "");
     assert_eq!(super::swept_text(&none, true).unwrap(), "{\"ended\":[]}\n");
+}
+
+/// **What a session is called.** The main agent's prompt sends its first line, and its title — the
+/// payload's `/rename` over the transcript's — after the event itself; a turn's end sends the title;
+/// a subagent's prompt names nothing, and neither does a payload with nothing to say.
+#[test]
+fn a_prompt_sends_its_first_line_and_claudes_title_after_the_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let transcript = dir.path().join("t.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"ai-title\",\"aiTitle\":\"Generated\",\"sessionId\":\"s1\"}\n",
+    )
+    .unwrap();
+    let edge = |b: &'static Recorder| Edge {
+        began: std::time::Instant::now(),
+        backend: b,
+        owner: String::new(),
+        instance: "host".into(),
+        probe: &|_| Fact::Unknown,
+        inbox: None,
+    };
+    let sent = |payload: serde_json::Value| {
+        let b: &'static Recorder = Box::leak(Box::default());
+        assert!(handle(&payload.to_string(), &edge(b)).is_empty());
+        b.0.take()
+    };
+    let path = transcript.to_string_lossy().into_owned();
+
+    let ops = sent(json!({
+        "hook_event_name": "UserPromptSubmit", "session_id": "s1",
+        "prompt": "\n  fix the lexer \nthen the parser", "transcript_path": path,
+    }));
+    assert_eq!(ops[0].op(), "notify.event", "the event goes first");
+    assert_eq!(
+        ops[1],
+        Request::SessionObserve {
+            session: "s1".into(),
+            first_message: Some("fix the lexer".into()),
+            claude_title: Some("Generated".into()),
+        }
+    );
+    let ops = sent(json!({
+        "hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt": "x",
+        "session_title": "Renamed", "transcript_path": path,
+    }));
+    assert!(
+        matches!(&ops[1], Request::SessionObserve { claude_title: Some(t), .. } if t == "Renamed"),
+        "the payload's /rename wins: {ops:?}"
+    );
+    let ops = sent(json!({
+        "hook_event_name": "Stop", "session_id": "s1", "transcript_path": path,
+    }));
+    assert!(
+        matches!(
+            &ops[1],
+            Request::SessionObserve {
+                first_message: None,
+                claude_title: Some(_),
+                ..
+            }
+        ),
+        "{ops:?}"
+    );
+    let ops = sent(json!({
+        "hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt": "sub work",
+        "agent_id": "ag1", "transcript_path": path,
+    }));
+    assert_eq!(ops.len(), 1, "a subagent's prompt names nothing: {ops:?}");
+    let ops = sent(json!({
+        "hook_event_name": "Stop", "session_id": "s1",
+        "transcript_path": dir.path().join("absent").to_string_lossy(),
+    }));
+    assert_eq!(ops.len(), 1, "nothing to say, nothing sent: {ops:?}");
+    let ops = sent(json!({
+        "hook_event_name": "PostToolUse", "session_id": "s1", "transcript_path": path,
+    }));
+    assert_eq!(ops.len(), 1, "a tool call is not about the name: {ops:?}");
+}
+
+/// The hook's naming reaches the store through the daemon's op: the first message once, the title
+/// replaced.
+#[test]
+fn the_hook_records_the_first_message_once() {
+    let db = Db::open_in_memory().unwrap();
+    let b = LocalBackend::new(db.clone());
+    let prompt = |text: &str| {
+        json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt": text })
+            .to_string()
+    };
+    for text in ["the first", "the second"] {
+        let failures = handle(
+            &prompt(text),
+            &Edge {
+                began: std::time::Instant::now(),
+                backend: &b,
+                owner: String::new(),
+                instance: "host".into(),
+                probe: &|_| Fact::Unknown,
+                inbox: None,
+            },
+        );
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+    let names = db
+        .read(|c| jkb_core::claude_session::names::get(c, "s1"))
+        .unwrap();
+    assert_eq!(names.first_message.as_deref(), Some("the first"));
+}
+
+/// Every request a hook sends, answered as an older daemon would answer anything: applied.
+#[derive(Default)]
+struct Recorder(std::cell::RefCell<Vec<Request>>);
+
+impl Backend for Recorder {
+    fn call(&self, request: Request) -> Result<Response, ApiError> {
+        self.0.borrow_mut().push(request);
+        Ok(Response::Applied {})
+    }
 }

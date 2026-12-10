@@ -28,8 +28,9 @@ use crate::{design, item, transition, Error, Result};
 
 mod summary;
 pub use summary::{
-    summaries, AgentFacts, Hold, LiveAgent, SessionCard, SessionHint, SessionName, StrategyFacts,
-    ToggleFacts, MAX_SUMMARY_SESSIONS, ROLE_FROM_CONTAINER_DEFAULT, ROLE_FROM_CREDENTIAL,
+    name_for_notification, summaries, AgentFacts, Hold, LiveAgent, SessionCard, SessionHint,
+    SessionName, StrategyFacts, ToggleFacts, MAX_SUMMARY_SESSIONS, ROLE_FROM_CONTAINER_DEFAULT,
+    ROLE_FROM_CREDENTIAL,
 };
 
 /// How long a session holding a claim may go without an event before it is shown as stalled

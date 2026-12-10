@@ -1,6 +1,10 @@
 use rusqlite::{params, Connection};
 
-use super::{summaries, LiveAgent, SessionCard, SessionHint, SessionName, MAX_SUMMARY_SESSIONS};
+use super::{
+    name_for_notification, summaries, LiveAgent, SessionCard, SessionHint, SessionName,
+    MAX_SUMMARY_SESSIONS,
+};
+use crate::claude_session::names;
 use crate::design::{self, prompts, Launch};
 use crate::location::{set_facet, FACET_BRANCH, FACET_REPO};
 use crate::roles::{self, Role};
@@ -562,4 +566,213 @@ fn every_live_session_when_none_is_named_and_bad_asks_are_refused() {
         .is_err());
     let many: Vec<SessionHint> = (0..=MAX_SUMMARY_SESSIONS).map(|_| hint(S1)).collect();
     assert!(db.read(move |c| summaries(c, &many, &[], T0)).is_err());
+}
+
+fn prompt(c: &Connection, m: &crate::WriteMeta, session: &str, launch: Launch, title: &str) {
+    let d = design::create(c, m, "jkb", "The parser", "Some text.").unwrap();
+    prompts::record(
+        c,
+        m,
+        &prompts::RecordPrompt {
+            design: d.uid,
+            session: session.to_owned(),
+            cwd: "/w".to_owned(),
+            launch,
+            subject: None,
+            quote: None,
+            title: title.to_owned(),
+        },
+    )
+    .unwrap();
+}
+
+fn rename(db: &Db, session: &'static str, name: &'static str) {
+    with(db, move |c, m| {
+        names::rename(c, m, session, name, T0).unwrap();
+    });
+}
+
+fn observe(
+    db: &Db,
+    session: &'static str,
+    first: Option<&'static str>,
+    title: Option<&'static str>,
+) {
+    with(db, move |c, m| {
+        names::observe(c, m, session, first, title, T0).unwrap();
+    });
+}
+
+/// The whole ladder, rung by rung from the top: each rung names the session over every rung below it,
+/// and removing it hands the name to the next. The operator's name, a claimed task, a *Discuss*,
+/// Claude's title, the first message, the branch, the repo and start time.
+#[test]
+fn each_rung_of_the_ladder_wins_over_the_ones_below_it() {
+    let db = db();
+    let a = new_task(&db, "task:a", "Write the parser");
+    with(&db, move |c, m| {
+        registry(c, S1, T0);
+        claim(c, a, S1, T0);
+        prompt(c, m, S1, Launch::Discuss, "The parser");
+    });
+    observe(
+        &db,
+        S1,
+        Some("please fix the lexer\nand then the parser"),
+        Some("Fix the lexer"),
+    );
+    rename(&db, S1, "  My parser session \n");
+    let named = |db: &Db, branch: Option<&str>| {
+        one(
+            db,
+            SessionHint {
+                session: S1.into(),
+                branch: branch.map(str::to_owned),
+                repo: Some("jkb".into()),
+            },
+            Vec::new(),
+        )
+        .name
+    };
+
+    assert_eq!(
+        named(&db, Some("feat/x")),
+        SessionName::Operator {
+            name: "My parser session".into()
+        },
+        "the operator's name wins over everything"
+    );
+    rename(&db, S1, "   ");
+    assert!(
+        matches!(named(&db, Some("feat/x")), SessionName::Task { ref title, .. } if title == "Write the parser"),
+        "an empty name clears it; the claimed task is next"
+    );
+    with(&db, |c, _| {
+        c.execute("UPDATE items SET claimant_id = NULL, claimed_at = NULL", [])
+            .unwrap();
+    });
+    assert!(
+        matches!(named(&db, Some("feat/x")), SessionName::Prompt { ref launch, .. } if launch == "discuss"),
+        "then the Discuss prompt"
+    );
+    with(&db, |c, _| {
+        c.execute("DELETE FROM items WHERE kind = 'design_prompt'", [])
+            .unwrap();
+    });
+    assert_eq!(
+        named(&db, Some("feat/x")),
+        SessionName::ClaudeTitle {
+            title: "Fix the lexer".into()
+        },
+        "then Claude's own title"
+    );
+    with(&db, |c, _| {
+        c.execute("UPDATE claude_session_names SET claude_title = NULL", [])
+            .unwrap();
+    });
+    let first = named(&db, Some("feat/x"));
+    assert_eq!(
+        first,
+        SessionName::FirstMessage {
+            text: "please fix the lexer".into()
+        },
+        "then the first line of the first message"
+    );
+    assert_eq!(first.label(|_| String::new()), "please fix the lexer");
+    with(&db, |c, _| {
+        c.execute("DELETE FROM claude_session_names", []).unwrap();
+    });
+    assert_eq!(
+        named(&db, Some("feat/x")),
+        SessionName::Branch {
+            branch: "feat/x".into()
+        },
+        "then the branch"
+    );
+    assert_eq!(
+        named(&db, None),
+        SessionName::Started {
+            repo: Some("jkb".into()),
+            started_at_ms: Some(T0)
+        },
+        "then the repo and start time"
+    );
+}
+
+/// A *New prompt* launch's recorded title is the button's own word ("New: New", operator feedback):
+/// never a name. The rung below names the session; a *Discuss* still does.
+#[test]
+fn a_new_prompt_launch_title_is_never_a_name() {
+    let db = db();
+    with(&db, |c, m| {
+        registry(c, S1, T0);
+        prompt(c, m, S1, Launch::New, "New");
+        registry(c, S2, T0);
+        prompt(c, m, S2, Launch::Discuss, "The parser");
+    });
+    assert_eq!(
+        one(&db, hint(S1), Vec::new()).name,
+        SessionName::Started {
+            repo: None,
+            started_at_ms: Some(T0)
+        }
+    );
+    observe(&db, S1, Some("tidy the docs"), None);
+    let card = one(&db, hint(S1), Vec::new());
+    assert_eq!(
+        card.name,
+        SessionName::FirstMessage {
+            text: "tidy the docs".into()
+        }
+    );
+    assert_eq!(
+        one(&db, hint(S2), Vec::new()).name.label(|_| String::new()),
+        "Discuss: The parser"
+    );
+}
+
+/// The new rungs travel as their own `rung`, with only their own field, so an older app reads an
+/// unknown rung (it shows the directory) rather than a malformed name.
+#[test]
+fn the_new_rungs_are_tagged_and_carry_one_field() {
+    for (name, rung, field) in [
+        (
+            SessionName::Operator { name: "x".into() },
+            "operator",
+            "name",
+        ),
+        (
+            SessionName::ClaudeTitle { title: "x".into() },
+            "claude_title",
+            "title",
+        ),
+        (
+            SessionName::FirstMessage { text: "x".into() },
+            "first_message",
+            "text",
+        ),
+    ] {
+        let v = serde_json::to_value(&name).unwrap();
+        assert_eq!(v, serde_json::json!({ "rung": rung, field: "x" }));
+        assert_eq!(serde_json::from_value::<SessionName>(v).unwrap(), name);
+    }
+}
+
+/// A notification is subtitled with the ladder's name; a session named only by its start time keeps
+/// the directory's, since the daemon cannot spell a time in the reader's zone.
+#[test]
+fn a_notification_is_named_by_the_same_ladder() {
+    let db = db();
+    with(&db, |c, _| registry(c, S1, T0));
+    assert_eq!(db.read(|c| name_for_notification(c, S1, T0)).unwrap(), None);
+    rename(&db, S1, "Parser work");
+    assert_eq!(
+        db.read(|c| name_for_notification(c, S1, T0)).unwrap(),
+        Some("Parser work".to_owned())
+    );
+    assert_eq!(
+        db.read(|c| name_for_notification(c, "not a session", T0))
+            .unwrap(),
+        None
+    );
 }

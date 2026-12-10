@@ -2,10 +2,14 @@
 //! strategy each runs, and who acts in it with which role — a batch form of the joins the rest of
 //! [`super`] does, so a client draws a session's header and its *Agents & rules* view from one read.
 //!
-//! **The name is decided here, once.** The first of these that exists: the title of the task it
-//! claims (with a count of the others), its design prompt, its branch, or its repo and start time.
+//! **The name is decided here, once** ([`name_of`]). The first of these that exists: the name the
+//! operator gave it, the title of the task it claims (with a count of the others), its *Discuss* or
+//! *Play* prompt, Claude Code's own title for it, the first line of the operator's first message, its
+//! branch, or its repo and start time. A *New prompt* launch's recorded title is never a name: it is
+//! the button's own word, and named a session "New: New" (operator feedback, 2026-12-10).
 //! [`SessionName`] carries the rung and its parts; a client formats them (a start time is shown in
-//! the reader's own time zone, which only the client knows), but never chooses another rung.
+//! the reader's own time zone, which only the client knows), but never chooses another rung. The
+//! notification a session posts is subtitled with the same name ([`name_for_notification`]).
 //!
 //! **Every role is derived from what enforces it**, never guessed: the main agent acts as the role of
 //! the credential that mints its tickets — a live ticket's minter, else the dev container's, which is
@@ -80,6 +84,11 @@ pub struct LiveAgent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "rung", rename_all = "snake_case")]
 pub enum SessionName {
+    /// The name the operator gave it (`session.rename`).
+    Operator {
+        /// The name.
+        name: String,
+    },
     /// The task it claims.
     Task {
         /// The task.
@@ -105,6 +114,17 @@ pub enum SessionName {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quote: Option<String>,
     },
+    /// Claude Code's own title for it: the operator's `/rename` inside Claude, else the title
+    /// Claude generated (the one `claude --resume` lists).
+    ClaudeTitle {
+        /// The title.
+        title: String,
+    },
+    /// The first line of the operator's first message, until Claude has a title.
+    FirstMessage {
+        /// That line, cut to fit.
+        text: String,
+    },
     /// The branch it works on.
     Branch {
         /// The branch.
@@ -125,7 +145,10 @@ impl SessionName {
     pub fn label(&self, fmt_time: impl Fn(i64) -> String) -> String {
         match self {
             Self::Task { title, more, .. } if *more > 0 => format!("{title} +{more}"),
-            Self::Task { title, .. } => title.clone(),
+            Self::Operator { name: line }
+            | Self::ClaudeTitle { title: line }
+            | Self::FirstMessage { text: line }
+            | Self::Task { title: line, .. } => line.clone(),
             Self::Prompt {
                 launch,
                 design_title,
@@ -137,7 +160,8 @@ impl SessionName {
                 ("discuss", None) => format!("Discuss: {design_title}"),
                 ("play", _) => format!("Play: {title}"),
                 ("task", _) => format!("Task: {title}"),
-                _ => format!("New: {title}"),
+                // Never chosen (a *New prompt* is not a name); an older answer's, spelled bare.
+                _ => title.clone(),
             },
             Self::Branch { branch } => branch.clone(),
             Self::Started {
@@ -460,8 +484,10 @@ fn card(
     let repo = hint.repo.clone().or_else(|| recorded(FACET_REPO));
 
     let prompt = prompts::of_session(conn, session)?;
+    let names = claude_session::names::get(conn, session)?;
     let name = name_of(
         conn,
+        &names,
         &holds,
         prompt.as_ref(),
         branch.as_deref(),
@@ -507,16 +533,21 @@ fn waits_on(conn: &Connection, task: ItemId) -> Result<Vec<TaskRef>> {
         .collect())
 }
 
-/// The ladder: the first claimed task (and how many others), the design prompt, the branch, the repo
-/// and start time — the first that exists.
+/// The ladder, first match wins: the operator's name, the first claimed task (and how many others),
+/// a *Discuss* or *Play* prompt, Claude's title, the first message's first line, the branch, the repo
+/// and start time. The one place a session's name is chosen.
 fn name_of(
     conn: &Connection,
+    names: &claude_session::names::Names,
     holds: &[Hold],
     prompt: Option<&prompts::PromptRecord>,
     branch: Option<&str>,
     repo: Option<&str>,
     started_at_ms: Option<i64>,
 ) -> Result<SessionName> {
+    if let Some(name) = &names.operator {
+        return Ok(SessionName::Operator { name: name.clone() });
+    }
     let mut claimed = holds.iter().filter(|h| h.claimed);
     if let Some(first) = claimed.next() {
         return Ok(SessionName::Task {
@@ -525,7 +556,8 @@ fn name_of(
             more: claimed.count(),
         });
     }
-    if let Some(p) = prompt {
+    // A *New prompt*'s recorded title is the launch button's word, never a name.
+    if let Some(p) = prompt.filter(|p| p.launch != prompts::Launch::New) {
         let design_title = match design::row(conn, &p.design) {
             Ok(d) => d.title,
             Err(crate::Error::Types(_)) => p.design.clone(),
@@ -540,6 +572,14 @@ fn name_of(
             quote: p.quote.clone(),
         });
     }
+    if let Some(title) = &names.claude_title {
+        return Ok(SessionName::ClaudeTitle {
+            title: title.clone(),
+        });
+    }
+    if let Some(text) = &names.first_message {
+        return Ok(SessionName::FirstMessage { text: text.clone() });
+    }
     Ok(match branch {
         Some(b) => SessionName::Branch {
             branch: b.to_owned(),
@@ -548,6 +588,36 @@ fn name_of(
             repo: repo.map(str::to_owned),
             started_at_ms,
         },
+    })
+}
+
+/// The name a notification from `session` is subtitled with: the ladder's, as [`summaries`] chooses
+/// it, so the banner and the Sessions tab call a session the same thing. `None` for a session named
+/// only by its repo and start time (a time the daemon would have to spell in a zone it does not know),
+/// or one that cannot be summarized: the caller keeps its own subtitle then.
+///
+/// # Errors
+/// A database error.
+pub fn name_for_notification(
+    conn: &Connection,
+    session: &str,
+    now_ms: i64,
+) -> Result<Option<String>> {
+    if !is_session_id(session) {
+        return Ok(None);
+    }
+    let hint = SessionHint {
+        session: session.to_owned(),
+        ..SessionHint::default()
+    };
+    let name = match summaries(conn, &[hint], &[], now_ms) {
+        Ok(mut cards) if !cards.is_empty() => cards.swap_remove(0).name,
+        Ok(_) | Err(crate::Error::Types(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(match name {
+        SessionName::Started { .. } => None,
+        named => Some(named.label(|_| String::new())),
     })
 }
 

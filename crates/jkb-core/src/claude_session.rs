@@ -26,11 +26,16 @@
 //!
 //! Like `notify_sessions`, this is observation rather than content: not changelogged, and never
 //! touched by `jkb undo`.
+//!
+//! What a session is called — the operator's name for it, Claude's title and the first message — is
+//! kept per session beside it, in [`names`], and pruned with it.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::notify::{check_owner_and_instance, check_session};
 use crate::{Result, WriteMeta};
+
+pub mod names;
 
 /// A session none of whose rows has been seen for this long is deleted, whole, when another session
 /// starts. Deleting it makes it unknown, which licenses nothing — the safe direction for a record nobody
@@ -356,6 +361,7 @@ pub fn started_with_inbox(
          ) AND session <> ?2",
     )?
     .execute(params![now.saturating_sub(PRUNE_AFTER_MS), p.session])?;
+    names::prune(conn, now.saturating_sub(PRUNE_AFTER_MS), p.session)?;
     let before = state(conn, p.session)?;
     conn.prepare_cached(
         "INSERT INTO claude_sessions \

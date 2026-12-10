@@ -2213,3 +2213,53 @@ fn the_task_less_cancel_keeps_its_shape_and_is_refused_to_a_worker() {
         other => panic!("{other:?}"),
     }
 }
+
+/// A session's name is the operator's to give: `session.rename` is refused to every other credential —
+/// the container's and a coordinator's included. What the hook observes is held to whoever may vouch
+/// for the session: the container credential for any, a session's own ticket for its own only.
+#[test]
+fn only_the_operator_renames_a_session_and_only_its_voucher_observes_it() {
+    let kb = Kb::new();
+    let container = match ok(&kb.op, json!({ "op": "role.rotate_container" })) {
+        Response::Granted { token, .. } => token,
+        other => panic!("{other:?}"),
+    };
+    let (_, coordinator) = grant(&kb.op, "coordinator", None, "c");
+    let rename = json!({ "op": "session.rename", "session": "s1", "name": "Mine" });
+    for token in [&container, &coordinator] {
+        let e = refused(&kb.as_token(token), rename.clone());
+        assert!(e.message.contains("session.rename"), "{e:?}");
+    }
+    assert!(matches!(ok(&kb.op, rename), Response::Applied {}));
+
+    let hook = kb.as_token(&container);
+    ok(
+        &hook,
+        json!({ "op": "session.observe", "session": "s1", "first_message": "hello" }),
+    );
+    let ticket = match ok(
+        &hook,
+        json!({ "op": "attest.mint", "session": "s2", "tool_use_id": "t1" }),
+    ) {
+        Response::Ticket { token } => token,
+        other => panic!("{other:?}"),
+    };
+    let s2 = kb.as_token(&ticket);
+    refused(
+        &s2,
+        json!({ "op": "session.observe", "session": "s1", "first_message": "forged" }),
+    );
+    ok(
+        &s2,
+        json!({ "op": "session.observe", "session": "s2", "claude_title": "Its own" }),
+    );
+    let names = |s: &'static str| {
+        kb.db
+            .read(move |c| jkb_core::claude_session::names::get(c, s))
+            .unwrap()
+    };
+    let s1 = names("s1");
+    assert_eq!(s1.operator.as_deref(), Some("Mine"));
+    assert_eq!(s1.first_message.as_deref(), Some("hello"));
+    assert_eq!(names("s2").claude_title.as_deref(), Some("Its own"));
+}
