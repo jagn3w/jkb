@@ -4156,14 +4156,15 @@ fn notify_sweep_ends_and_prints_the_sessions_whose_process_is_gone() {
     let db = dir.path().join("jkb.db");
     let token = dir.path().join("daemon/token");
     let (_serve, url) = Daemon::start(&db, &token);
-    // A process that has exited (its pid is free; reuse within this test is not a concern), and one
-    // that is running. Neither is the hook's parent, which the hook would refuse as an owner.
-    let mut dead = std::process::Command::new("true").spawn().expect("spawn");
-    dead.wait().expect("wait");
-    let mut alive = std::process::Command::new("sleep")
-        .arg("60")
-        .spawn()
-        .expect("spawn");
+    // A pid no process can hold — the kernel hands out pids below `pid_max`, never `pid_max` itself —
+    // and one that always runs, the pid namespace's init. Neither is the hook's parent, which the hook
+    // would refuse as an owner. Nothing is spawned for them.
+    let dead: u32 = std::fs::read_to_string("/proc/sys/kernel/pid_max")
+        .expect("pid_max")
+        .trim()
+        .parse()
+        .expect("a number");
+    let alive: u32 = 1;
     let client = |owner: Option<u32>| {
         let mut cmd = assert_cmd::Command::from_std(jkb_bare());
         cmd.env("HOME", dir.path())
@@ -4175,7 +4176,7 @@ fn notify_sweep_ends_and_prints_the_sessions_whose_process_is_gone() {
         }
         cmd
     };
-    for (session, pid) in [("s-dead", dead.id()), ("s-alive", alive.id())] {
+    for (session, pid) in [("s-dead", dead), ("s-alive", alive)] {
         client(Some(pid))
             .args(["notify", "hook"])
             .write_stdin(
@@ -4209,7 +4210,7 @@ fn notify_sweep_ends_and_prints_the_sessions_whose_process_is_gone() {
     // The second start's own sweep has already ended the dead one (it is not the session starting).
     // A start makes its row live again, and that start's sweep exempts it: so the dead row is live
     // for the asked-for sweep to judge.
-    client(Some(dead.id()))
+    client(Some(dead))
         .args(["notify", "hook"])
         .write_stdin(
             serde_json::json!({
@@ -4244,8 +4245,6 @@ fn notify_sweep_ends_and_prints_the_sessions_whose_process_is_gone() {
         serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
         serde_json::json!({ "ended": [] })
     );
-    let _ = alive.kill();
-    let _ = alive.wait();
 }
 
 /// `jkb notify sweep` is a command, not a hook: a daemon it cannot reach is an error on stderr and a
