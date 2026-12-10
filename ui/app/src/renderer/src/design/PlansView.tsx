@@ -65,7 +65,13 @@ export function TaskRow({
             {task.status ?? "?"}
           </span>
         </Explained>
-        <span className="task-title">{task.title}</span>
+        {muted ? (
+          <Explained text={EXPLAIN.design.dimmedParent} focusable={false}>
+            <span className="task-title">{task.title}</span>
+          </Explained>
+        ) : (
+          <span className="task-title">{task.title}</span>
+        )}
         {from !== undefined && <span className="task-from muted">from {from}</span>}
         {task.claimed_by !== null && (
           <Explained text={EXPLAIN.design.claimed} focusable={false}>

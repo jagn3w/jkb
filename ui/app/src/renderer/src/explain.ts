@@ -253,6 +253,8 @@ export const EXPLAIN = {
     round: "What reviews of this task found, each filed as a task of its own, grouped by the review round that found it.",
     launch: "How this Claude session was started from the design: Play builds a task, Discuss talks over a passage, a prompt asks anything.",
     resumePrompt: "Starts claude --resume for this session, in its own directory.",
+    detached: "The words this thread was started on were deleted, so it is no longer pinned to a place in the text.",
+    dimmedParent: "Dimmed: listed only as the parent of the task under it, which is the one that matches.",
     unreviewed:
       "Passages still proposed: written, and not yet approved. Previous and Next step through them, and so do the keys p and n.",
   },
@@ -297,6 +299,14 @@ export const EXPLAIN = {
     /** jkb's own sentence on the steps a strategy's tasks go through. */
     strategyGraph: (graph: string) => `How its tasks move: ${graph}`,
     fragments: "Shared pieces of text the agent templates include. They are not agents themselves.",
+    /** The Roles table's columns. */
+    columns: {
+      mayRun: "The kinds of jkb commands a role may run: reading, writing tasks, recording reviews and so on. Hover one for what it covers.",
+      mayFire: "The moves a role may make on a task's workflow under this strategy, such as submitting work or approving a design.",
+      lands: "Whether this role may land a task: merge its finished work onto its target branch.",
+      actsNext: "The steps of the workflow where this role makes the next move.",
+      agents: "The agent templates that act as this role, and the agent types you have set to act as it.",
+    },
     /** The headings of a step's moves in the side panel. */
     rows: (title: string) =>
       title === "Leaves"

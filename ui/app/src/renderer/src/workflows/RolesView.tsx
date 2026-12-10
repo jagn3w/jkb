@@ -137,11 +137,21 @@ export function RolesTable({
       <thead>
         <tr>
           <th scope="col">Role</th>
-          <th scope="col">May run in jkb</th>
-          <th scope="col">May fire</th>
-          <th scope="col">Lands</th>
-          <th scope="col">Acts next in</th>
-          <th scope="col">Agents</th>
+          <th scope="col">
+            <Explained text={EXPLAIN.workflows.columns.mayRun}>May run in jkb</Explained>
+          </th>
+          <th scope="col">
+            <Explained text={EXPLAIN.workflows.columns.mayFire}>May fire</Explained>
+          </th>
+          <th scope="col">
+            <Explained text={EXPLAIN.workflows.columns.lands}>Lands</Explained>
+          </th>
+          <th scope="col">
+            <Explained text={EXPLAIN.workflows.columns.actsNext}>Acts next in</Explained>
+          </th>
+          <th scope="col">
+            <Explained text={EXPLAIN.workflows.columns.agents}>Agents</Explained>
+          </th>
         </tr>
       </thead>
       <tbody>

@@ -3,6 +3,9 @@ import { useLayoutEffect, useRef, useState } from "react";
 
 import { orderThreads, stackCards, type Thread } from "@jkb/core";
 
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
+
 /** A comment being started: the selection it is on, until it is sent or dropped. */
 export interface Draft {
   readonly from: number;
@@ -205,7 +208,11 @@ export function ThreadMargin({
             style={{ top: topOf.get(t.uid) }}
             onClick={() => select(t)}
           >
-            {!t.anchored && <p className="thread-detached muted">Detached — its words were deleted: “{t.started_on}”</p>}
+            {!t.anchored && (
+              <p className="thread-detached muted">
+                <Explained text={EXPLAIN.design.detached}>Detached</Explained> — its words were deleted: “{t.started_on}”
+              </p>
+            )}
             <ol className="thread-comments">
               {t.comments.map((c) => (
                 <li key={c.uid}>
