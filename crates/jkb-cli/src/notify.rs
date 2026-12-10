@@ -32,6 +32,10 @@
 //! `claude` or a restarted container, which send no `SessionEnd` (measured), is ever recorded as ended.
 //! `jkb notify sweep` runs that same sweep on request, with no session starting (the app runs it in
 //! the container at its start and from the Sessions tab's *Check again*).
+//!
+//! **And what the session is called** (the Sessions design's name ladder): the main agent's prompt,
+//! turn end and start send `session.observe` last — the prompt's first line, and Claude Code's own
+//! title from the payload's `session_title` or the transcript ([`title`]).
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
