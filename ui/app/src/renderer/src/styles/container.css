@@ -98,3 +98,50 @@
   font-family: var(--font-mono);
   font-size: var(--text-sm);
 }
+
+/*
+ * A button's runs (headless, the integrated terminal design): one status row each, newest first, with
+ * *Output* on demand in an overlay over the tab.
+ */
+.container-tab {
+  position: relative;
+}
+
+.container-runs {
+  list-style: none;
+  margin: 0;
+  padding: var(--space-1) var(--space-3);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+  font-size: var(--text-sm);
+  max-height: 30%;
+  overflow: auto;
+  flex: none;
+}
+
+.container-runs li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 26px;
+}
+
+.container-runs .spacer {
+  flex: 1;
+}
+
+.container-runs .run-label {
+  font-weight: 500;
+}
+
+.container-runs .run-state[data-alert] {
+  color: var(--alert);
+}
+
+.container-output {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}

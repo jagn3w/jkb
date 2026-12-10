@@ -562,7 +562,7 @@ test("the registry is read a page at a time, to its end or a bound", async () =>
 // ---- re-attach after a rebuild -------------------------------------------------------------------
 
 const ROOTS = { container: "jkb-dev", containerRepos: "/home/vscode/repos", hostRepos: "/Users/me/repos", hostReposReal: "/Users/me/repos", hostHome: "/Users/me" };
-const entry = (key, spec, status = { kind: "running" }) => ({ key, spec, placement: "drawer", status });
+const entry = (key, spec, status = { kind: "running" }) => ({ key, spec, placement: "pane", status, startedAt: 0 });
 const claudeSpec = (session, over = {}) => ({ target: "container", cwd: "/home/vscode/repos/jkb", argv: ["/bin/bash", "-lc", "x"], title: `Play · ${session.slice(0, 4)}`, sessionUuid: session, ...over });
 
 test("a teardown records the app's live container sessions, where they really run", () => {

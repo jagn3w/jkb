@@ -48,7 +48,9 @@ import type * as NodePty from "node-pty";
 
 import { BRIDGE_CHANNELS, type AppInfo } from "../shared/bridge";
 import type { TerminalResult, TerminalRoots } from "../shared/terminal";
+import { closeQuestion } from "./closeGuard";
 import { ContainerKit, machineKit } from "./container";
+import { ContainerRuns } from "./containerRuns";
 import { DaemonClient } from "./daemon";
 import { DesignFeeds } from "./designFeeds";
 import { ExecFeed } from "./execFeed";
@@ -192,6 +194,19 @@ const sessionSweeper = new SessionSweeper({
   log: (message) => process.stderr.write(`code-factory: ${message}\n`),
 });
 
+/** The Container tab's actions, run headless on the run requests' path; every window hears them. */
+const containerRuns = new ContainerRuns({
+  spec: (action) => containerKit.spec(action),
+  runHeadless: (spec, run) => terminals.runHeadless(spec, run),
+  emit: (event) => {
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (!w.webContents.isDestroyed()) w.webContents.send(BRIDGE_CHANNELS.containerEvent, event);
+    }
+  },
+  // A build, stop or restart may replace the container's boot: its next running answer is swept.
+  changing: () => sessionSweeper.changing(),
+});
+
 /** Whether a `--status` answer says the container runs. */
 function containerRunning(s: Awaited<ReturnType<ContainerKit["status"]>>): boolean {
   return s.ok && s.value.container?.state === "running";
@@ -332,6 +347,10 @@ function registerBridge(): void {
     assertTrusted(event);
     return terminals.close(event.sender.id, id);
   });
+  ipcMain.handle(BRIDGE_CHANNELS.terminalForeground, (event, id: unknown) => {
+    assertTrusted(event);
+    return terminals.foreground(event.sender.id, id);
+  });
 
 
   // Live design updates. Only a design's own topic is subscribed to (`isDesignTopic`, checked in
@@ -353,17 +372,19 @@ function registerBridge(): void {
     sessionSweeper.observe(containerRunning(answer));
     return answer;
   });
-  ipcMain.handle(BRIDGE_CHANNELS.containerSpec, async (event, action: unknown) => {
+  // A button's action runs headless in main (`ContainerRuns`): the renderer names it, and hears its
+  // row and output; no window opens a terminal for it.
+  ipcMain.handle(BRIDGE_CHANNELS.containerRun, (event, action: unknown) => {
     assertTrusted(event);
-    const answer = await containerKit.spec(action);
-    // Main built this host spec from the kit it located and the action's one flag, not from
-    // anything the renderer sent: the one kind of host program a window may open.
-    if (answer.ok) {
-      terminals.issueHost(event.sender.id, answer.value);
-      // A build, stop or restart may replace the container's boot: its next running answer is swept.
-      sessionSweeper.changing();
-    }
-    return answer;
+    return containerRuns.start(action);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.containerRuns, (event) => {
+    assertTrusted(event);
+    return containerRuns.list();
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.containerOutput, (event, id: unknown) => {
+    assertTrusted(event);
+    return containerRuns.output(id);
   });
 
   // The Sessions tab (D53.9): the needs-input feed — `claude/notify` and nothing else, with the
@@ -441,6 +462,19 @@ function createWindow(): void {
   });
   const id = win.webContents.id;
   windows.add(id);
+  // Closing a window with Claude sessions running in it asks once, listing them; a quit already asked.
+  let closeAsked = false;
+  win.on("close", (event) => {
+    if (quitAsked || closeAsked) return;
+    const question = closeQuestion(terminals.sessions(id), "window");
+    if (question === undefined) return;
+    event.preventDefault();
+    void askToEnd(question, win).then((end) => {
+      if (!end) return;
+      closeAsked = true;
+      win.close();
+    });
+  });
   win.on("closed", () => {
     windows.delete(id);
     terminals.closeAll(id);
@@ -470,6 +504,24 @@ function createWindow(): void {
   } else {
     void win.loadFile(RENDERER_FILE);
   }
+}
+
+/** Set once a quit has asked about the running sessions and was told to end them: nothing asks again. */
+let quitAsked = false;
+
+/** Ask `question` (`closeQuestion`) over `win`: whether to end the sessions. Escape keeps them. */
+async function askToEnd(question: NonNullable<ReturnType<typeof closeQuestion>>, win: BrowserWindow | null): Promise<boolean> {
+  const options: MessageBoxOptions = {
+    type: "warning",
+    message: question.message,
+    detail: question.detail,
+    buttons: [...question.buttons],
+    defaultId: question.keep,
+    cancelId: question.keep,
+    noLink: true,
+  };
+  const { response } = win === null || win.isDestroyed() ? await dialog.showMessageBox(options) : await dialog.showMessageBox(win, options);
+  return response === question.end;
 }
 
 /** A message box, over the focused window when there is one. */
@@ -617,6 +669,20 @@ if (refusal !== undefined) {
 const LEAVE_WAIT_MS = 1500;
 let leftNotify = false;
 let installerStarted = false;
+
+// Quitting with Claude sessions running in any window asks once, listing them all; the windows'
+// own close then asks nothing.
+app.on("before-quit", (event) => {
+  if (quitAsked) return;
+  const question = closeQuestion(terminals.sessions(), "quit");
+  if (question === undefined) return;
+  event.preventDefault();
+  void askToEnd(question, BrowserWindow.getFocusedWindow()).then((end) => {
+    if (!end) return;
+    quitAsked = true;
+    app.quit();
+  });
+});
 
 app.on("will-quit", (event) => {
   terminals.closeAll();

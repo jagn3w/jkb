@@ -200,6 +200,9 @@ export function endedWhy(reason: string | null): string {
       return "was closed";
     case "gone":
       return "its process is gone (a rebuild?)";
+    // The app ended it (*End session…*), shown before the registry is read again (`withAppEnded`).
+    case "ended_here":
+      return "ended here";
     default:
       return reason;
   }
@@ -257,6 +260,11 @@ export function paneToShow(area: Area, pane: number | undefined): number | undef
 export type PaneStep =
   /** The pane moved: the strip follows it, to the session (or terminal) it now shows. */
   | { readonly kind: "follow"; readonly pane: number | undefined }
+  /**
+   * The pane moved only because the terminal it showed closed (*End session…*): the selection stays
+   * on the session that ended, which now shows Ended with *Resume here*, and the move is only noted.
+   */
+  | { readonly kind: "stay"; readonly pane: number | undefined }
   /** The pane did not move and the selected session is Here in another terminal: bring that one forward, taking no focus. */
   | { readonly kind: "bring"; readonly key: number }
   | { readonly kind: "none" };
@@ -270,9 +278,13 @@ export type PaneStep =
  * owner forward moves the pane to the selected session's own terminal, so the follow after it
  * selects the same session again. A batch that both relaunches the selected session and opens
  * another (the Container tab's re-attach) therefore settles on the one the pane shows.
+ *
+ * `seenGone`: the terminal the pane showed at the last step is closed. The pane then moved to a
+ * neighbour by itself, not because anyone opened or picked one, so the strip does not follow it:
+ * ending a session leaves it selected, showing *Ended*, rather than jumping to another session.
  */
-export function paneStep(seen: number | undefined, pane: number | undefined, owner: number | undefined): PaneStep {
-  if (pane !== seen) return { kind: "follow", pane };
+export function paneStep(seen: number | undefined, pane: number | undefined, owner: number | undefined, seenGone = false): PaneStep {
+  if (pane !== seen) return seen !== undefined && seenGone ? { kind: "stay", pane } : { kind: "follow", pane };
   if (owner !== undefined && owner !== pane) return { kind: "bring", key: owner };
   return { kind: "none" };
 }

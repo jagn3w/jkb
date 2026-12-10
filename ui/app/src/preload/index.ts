@@ -7,6 +7,7 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
 
 import { BRIDGE_CHANNELS, type DesignFeedEvent, type ExecFeedEvent, type JkbBridge, type NotifyFeedEvent, type SweepAnswer } from "../shared/bridge";
+import type { ContainerRunEvent } from "../shared/containerRun";
 import type { TerminalEvent } from "../shared/terminal";
 
 const bridge: JkbBridge = {
@@ -19,6 +20,7 @@ const bridge: JkbBridge = {
     resize: (id, cols, rows) => ipcRenderer.send(BRIDGE_CHANNELS.terminalResize, id, cols, rows),
     close: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.terminalClose, id),
     ack: (id, chars) => ipcRenderer.send(BRIDGE_CHANNELS.terminalAck, id, chars),
+    foreground: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.terminalForeground, id),
     onEvent: (listener) => {
       // Only the payload reaches the renderer, never the IPC event (whose `sender` is an
       // `ipcRenderer` that could send on any channel).
@@ -42,7 +44,16 @@ const bridge: JkbBridge = {
   },
   container: {
     status: () => ipcRenderer.invoke(BRIDGE_CHANNELS.containerStatus),
-    spec: (action) => ipcRenderer.invoke(BRIDGE_CHANNELS.containerSpec, action),
+    run: (action) => ipcRenderer.invoke(BRIDGE_CHANNELS.containerRun, action),
+    runs: () => ipcRenderer.invoke(BRIDGE_CHANNELS.containerRuns),
+    output: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.containerOutput, id),
+    onEvent: (listener) => {
+      const handler = (_event: IpcRendererEvent, payload: ContainerRunEvent): void => listener(payload);
+      ipcRenderer.on(BRIDGE_CHANNELS.containerEvent, handler);
+      return () => {
+        ipcRenderer.removeListener(BRIDGE_CHANNELS.containerEvent, handler);
+      };
+    },
   },
   notify: {
     subscribe: () => ipcRenderer.invoke(BRIDGE_CHANNELS.notifySubscribe),

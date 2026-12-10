@@ -1,8 +1,8 @@
-//! The small pieces the drawer and the Sessions pane share: where a terminal runs (fixed when it opens,
-//! D53.10), how it stands, and its Restart.
+//! The small pieces the Shells tab and the Sessions pane share: where a terminal runs (fixed when it
+//! opens, D53.10), how it stands, and its Restart.
 
 import { targetLabel, type TerminalTarget } from "../../../shared/terminal";
-import { canRerun, statusLabel, type TerminalEntry } from "./state";
+import { statusLabel, type TerminalEntry } from "./state";
 import { useTerminals } from "./TerminalProvider";
 
 /** Where the terminal's commands run, on its tab, so it is never ambiguous (D53.10). */
@@ -25,10 +25,10 @@ export function StatusNote({ entry }: { readonly entry: TerminalEntry }): React.
   );
 }
 
-/** Restart, shown once the program has ended, for a terminal that may run again. */
+/** Restart, shown once the program has ended. */
 export function RestartButton({ entry }: { readonly entry: TerminalEntry }): React.JSX.Element | null {
   const { restart } = useTerminals();
-  if (!canRerun(entry) || (entry.status.kind !== "exited" && entry.status.kind !== "failed")) return null;
+  if (entry.status.kind !== "exited" && entry.status.kind !== "failed") return null;
   return (
     <button type="button" className="terminal-action" onClick={() => restart(entry.key)}>
       Restart

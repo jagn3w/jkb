@@ -14,11 +14,9 @@ import { INITIAL_STATE, planOpen, reduce, visibleIn, type Placement, type Termin
 
 /** What opening a terminal may say beyond its spec and placement. */
 export interface OpenOptions {
-  /** It runs its program this one time, with no Restart (`canRerun`): the Container tab's actions. */
-  readonly once?: boolean;
   /**
-   * Default true: the person asked for it, so it is selected, shown (a pane terminal brings the
-   * Sessions tab forward) and focused. `false` (a re-attach, which nobody clicked) selects it in its
+   * Default true: the person asked for it, so it is selected, shown (its tab, Sessions or Shells, is
+   * brought forward) and focused. `false` (a re-attach, which nobody clicked) selects it in its
    * placement and leaves the tab and the focus where they are.
    */
   readonly focus?: boolean;
@@ -26,8 +24,8 @@ export interface OpenOptions {
 
 /**
  * The integrated terminal, as every tab sees it (D53.10). A caller builds a `TerminalSpec` (from
- * CLI output, usually) and opens it in the Sessions pane (a Claude session) or the drawer (a shell);
- * the terminal knows nothing of Claude or jkb.
+ * CLI output, usually) and opens it in the Sessions pane (a Claude session) or the Shells tab (a
+ * login shell); the terminal knows nothing of Claude or jkb.
  */
 export interface TerminalsApi {
   readonly state: TerminalsState;
@@ -39,18 +37,19 @@ export interface TerminalsApi {
    * runs `spec` in that terminal (`planOpen`). Returns the terminal's key.
    */
   open(spec: TerminalSpec, placement: Placement, options?: OpenOptions): number;
-  /** Open the target's login shell in its default directory (the drawer's "+"). */
+  /** Open the target's login shell in its default directory, in the Shells tab (its "+", *New terminal*). */
   openShell(target?: TerminalTarget): void;
   /**
    * Close the terminal. A running program is ended first and the tab goes once that is confirmed;
    * if it is not, the tab stays, saying the program may still be running, and closing it again
-   * forgets it.
+   * forgets it. Resolves `true` once the terminal is gone with nothing left running (its program's
+   * end confirmed, or nothing ran), `false` when its end was not confirmed.
    */
-  close(key: number): void;
+  close(key: number): Promise<boolean>;
   /**
-   * The person selects a terminal: it comes to the front of its placement and takes the focus (and a
-   * pane terminal brings the Sessions tab forward). With `{ focus: false }`, which nobody clicked, it
-   * only comes to the front of its placement: the focus and the tab stay where they are.
+   * The person selects a terminal: it comes to the front of its placement and takes the focus (and
+   * its tab is brought forward). With `{ focus: false }`, which nobody clicked, it only comes to the
+   * front of its placement: the focus and the tab stay where they are.
    */
   select(key: number, options?: { readonly focus?: boolean }): void;
   /**
@@ -58,8 +57,6 @@ export interface TerminalsApi {
    * of their sizes (`geometry.ts`). Answers the function that stops watching.
    */
   observe(placement: Placement, el: HTMLElement): () => void;
-  setDrawer(open: boolean): void;
-  toggleDrawer(): void;
   /** Run the terminal's spec again (after it exited, say). */
   restart(key: number): void;
   /**
@@ -78,21 +75,17 @@ export function useTerminals(): TerminalsApi {
   return api;
 }
 
-/** Whether `e` is the drawer's shortcut, Ctrl+` (VS Code's, and free on macOS where Cmd+` is not). */
-export function isDrawerShortcut(e: { key: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean }): boolean {
-  return e.key === "`" && e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
-}
-
 /**
- * `onShowPane`: bring the Sessions tab forward, called whenever the person opens or selects a pane
- * terminal, so every launch path shows its session without each caller remembering to.
+ * `onShow(placement)`: bring the tab holding `placement` forward (Sessions for the pane, Shells for a
+ * shell), called whenever the person opens or selects a terminal, so every launch path shows it
+ * without each caller remembering to. Opening one from another tab is a jump, recorded for *Back*.
  */
 export function TerminalProvider({
   children,
-  onShowPane,
+  onShow,
 }: {
   readonly children: React.ReactNode;
-  readonly onShowPane?: () => void;
+  readonly onShow?: (placement: Placement) => void;
 }): React.JSX.Element {
   const [state, dispatch] = useReducer(reduce, INITIAL_STATE);
   const [roots, setRoots] = useState<TerminalRoots | undefined>(undefined);
@@ -103,8 +96,8 @@ export function TerminalProvider({
   const placements = useRef(new Map<number, Placement>());
   const router = useRef<TerminalEventRouter | undefined>(undefined);
   const nextKey = useRef(1);
-  const showPane = useRef(onShowPane);
-  showPane.current = onShowPane;
+  const show = useRef(onShow);
+  show.current = onShow;
 
   // One size per placement, shared by its terminals: measured from the visible one, given to the
   // rest (`geometry.ts`).
@@ -118,7 +111,7 @@ export function TerminalProvider({
           return key === undefined ? undefined : sessions.current.get(key);
         },
       );
-    bays.current = { drawer: bay("drawer"), pane: bay("pane") };
+    bays.current = { shells: bay("shells"), pane: bay("pane") };
   }
 
   // Focus moves only when the person selects a terminal (`state.focus`), after the render that
@@ -171,26 +164,26 @@ export function TerminalProvider({
 
   /**
    * The ONE way a terminal's program starts again: the reducer's `restart` decides, and the program
-   * starts only when it changed the state (a run-once terminal's restart changes nothing). Restart,
-   * relaunch and `open`'s relaunch of an ended session all come through here. `override`: the
-   * person's explicit act, which starts even beside a program that may still be running.
+   * starts only when it changed the state. Restart, relaunch and `open`'s relaunch of an ended session
+   * all come through here. `override`: the person's explicit act, which starts even beside a program
+   * that may still be running.
    */
   const rerun = useCallback((key: number, spec: TerminalSpec, override = false): boolean => {
     const session = sessions.current.get(key);
-    const action = { type: "restart", key, spec } as const;
+    const action = { type: "restart", key, spec, at: Date.now() } as const;
     if (session === undefined || reduce(stateRef.current, action) === stateRef.current) return false;
     dispatch(action);
     void session.start(spec, override ? { override: true } : undefined);
     return true;
   }, []);
 
-  /** The person selects `key`: to the front of its placement, focused, and a pane's tab shown. */
+  /** The person selects `key`: to the front of its placement, focused, and its tab shown. */
   const select = useCallback((key: number, options: { readonly focus?: boolean } = {}): void => {
     const entry = stateRef.current.entries.find((e) => e.key === key);
     if (entry === undefined) return;
     const asked = options.focus !== false;
     dispatch({ type: "select", key, focus: asked });
-    if (entry.placement === "pane" && asked) showPane.current?.();
+    if (asked) show.current?.(entry.placement);
   }, []);
 
   const open = useCallback((spec: TerminalSpec, placement: Placement, options: OpenOptions = {}): number => {
@@ -214,8 +207,8 @@ export function TerminalProvider({
     if (bay.current !== undefined) session.resize(bay.current);
     sessions.current.set(key, session);
     placements.current.set(key, placement);
-    dispatch({ type: "open", key, spec, placement, once: options.once === true, focus: asked });
-    if (placement === "pane" && asked) showPane.current?.();
+    dispatch({ type: "open", key, spec, placement, at: Date.now(), focus: asked });
+    if (asked) show.current?.(placement);
     void session.start(spec);
     return key;
   }, [rerun, select]);
@@ -232,28 +225,35 @@ export function TerminalProvider({
     (target: TerminalTarget = DEFAULT_TARGET): void => {
       if (roots === undefined) return;
       // Titled for what it runs, not where: the badge says where.
-      open({ target, cwd: defaultCwd(target, roots), argv: [], title: "shell" }, "drawer");
+      open({ target, cwd: defaultCwd(target, roots), argv: [], title: "shell" }, "shells");
     },
     [open, roots],
   );
 
-  const close = useCallback((key: number): void => {
+  const close = useCallback((key: number): Promise<boolean> => {
     const entry = stateRef.current.entries.find((e) => e.key === key);
     const session = sessions.current.get(key);
-    const forget = (): void => {
+    const forget = (): boolean => {
       void session?.dispose();
       sessions.current.delete(key);
       placements.current.delete(key);
       dispatch({ type: "close", key });
+      return true;
     };
-    if (entry === undefined || session === undefined) return forget();
-    if (entry.status.kind === "closing") return; // Its end is on its way.
-    if (entry.status.kind !== "running" && entry.status.kind !== "starting") return forget();
+    if (entry === undefined || session === undefined) return Promise.resolve(forget());
+    if (entry.status.kind === "closing") return Promise.resolve(false); // Its end is on its way.
+    if (entry.status.kind !== "running" && entry.status.kind !== "starting") {
+      // Closing again forgets a tab whose end was not confirmed: that does not make it ended.
+      const unconfirmed = entry.status.kind === "failed" && entry.status.mayBeRunning === true;
+      forget();
+      return Promise.resolve(!unconfirmed);
+    }
     // A running program is ended first; the tab is the record of an end that was not confirmed.
     dispatch({ type: "status", key, status: { kind: "closing" } });
-    void session.end().then((end) => {
+    return session.end().then((end) => {
       if (end === undefined || end.confirmed) return forget();
       dispatch({ type: "status", key, status: { kind: "failed", error: end.detail, mayBeRunning: true } });
+      return false;
     });
   }, []);
 
@@ -267,19 +267,6 @@ export function TerminalProvider({
 
   const relaunch = useCallback((key: number, spec: TerminalSpec): boolean => rerun(key, spec), [rerun]);
 
-  const toggleDrawer = useCallback(() => dispatch({ type: "toggleDrawer" }), []);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (isDrawerShortcut(e)) {
-        e.preventDefault();
-        toggleDrawer();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [toggleDrawer]);
-
   const api = useMemo<TerminalsApi>(
     () => ({
       state,
@@ -289,13 +276,11 @@ export function TerminalProvider({
       close,
       select,
       observe,
-      setDrawer: (o) => dispatch({ type: "drawer", open: o }),
-      toggleDrawer,
       restart,
       relaunch,
       session: (key) => sessions.current.get(key),
     }),
-    [state, roots, open, openShell, close, select, observe, toggleDrawer, restart, relaunch],
+    [state, roots, open, openShell, close, select, observe, restart, relaunch],
   );
 
   return <TerminalsContext.Provider value={api}>{children}</TerminalsContext.Provider>;

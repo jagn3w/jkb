@@ -7,8 +7,8 @@
 // runs. A container terminal is `docker exec -it -w <cwd> <container> <wrapper> <argv>`, the
 // wrapper recording the program's process group inside the container so that closing it can end it
 // there (`END_SCRIPT`), not only end the docker client. A host terminal is the login shell, which
-// runs nothing until it is typed into, or a spec main itself built and issued (`issueHost`, the
-// Container tab's `run.sh` actions); a host argv the renderer made up is refused. That refusal stops
+// runs nothing until it is typed into, or a spec main itself built and issued (`issueHost`; the
+// Container tab's `run.sh` actions now run headless instead); a host argv the renderer made up is refused. That refusal stops
 // ACCIDENTAL host routing only: a host login shell takes `write`, so the renderer is trusted
 // for host execution, and the defence is that the renderer is the app's own code (contextIsolation,
 // sandbox, the bridge's top-frame check, a `script-src 'self'` CSP; D53.1, D53.10). A terminal's
@@ -48,6 +48,11 @@ export interface Pty {
   write(data: string): void;
   resize(cols: number, rows: number): void;
   kill(signal?: string): void;
+  /**
+   * The name of the process in the PTY's foreground (node-pty's `process`): the shell's own while it
+   * sits at its prompt. Only a host terminal's is meaningful; a container one's is the docker client.
+   */
+  readonly process?: string;
   /** Stop reading the PTY (its program blocks once the kernel's buffer fills), and start again. */
   pause(): void;
   resume(): void;
@@ -134,6 +139,27 @@ export const END_SCRIPT = [
 export const END_TIMEOUT_MS = 10_000;
 
 /**
+ * Says what runs in the foreground of a container terminal, from a second `docker exec`: `$1` is the
+ * file the wrapper recorded in. The recorded process leads its terminal's session; the terminal's
+ * foreground process group (`tpgid`, field 8 of `/proc/<pid>/stat`) is its own while a shell sits at
+ * its prompt, and a job's while one runs. Prints that job's leader's name, or nothing when the shell
+ * is in the foreground or the program is gone (exit 0); 3: nothing recorded.
+ */
+export const FOREGROUND_SCRIPT = [
+  'p=$(cat "$1" 2>/dev/null) || { echo "nothing recorded at $1" >&2; exit 3; }',
+  'case $p in ""|*[!0-9]*) echo "not a process id in $1" >&2; exit 3;; esac',
+  's=$(cat "/proc/$p/stat" 2>/dev/null) || exit 0',
+  // The fields after the name, which may hold spaces: state ppid pgrp session tty_nr tpgid.
+  'set -- ${s##*") "}',
+  'case $6 in ""|-*|*[!0-9]*) exit 0;; esac',
+  '[ "$6" = "$3" ] && exit 0',
+  'cat "/proc/$6/comm" 2>/dev/null || echo "a program"',
+].join("\n");
+
+/** How long main waits to learn what runs in a terminal (`FOREGROUND_SCRIPT`). */
+export const FOREGROUND_TIMEOUT_MS = 5_000;
+
+/**
  * The host end, as `END_SCRIPT` does it in the container: a hangup, TERM if the program is still
  * there after `term` ms, KILL after `kill` ms, and unconfirmed if it has not exited by `giveUp`.
  */
@@ -191,6 +217,8 @@ export interface Command {
   readonly cwd: string;
   /** For a container program: the second `docker exec` that ends it inside the container. */
   readonly end?: { readonly file: string; readonly args: readonly string[] };
+  /** For a container program: the `docker exec` that says what runs in its foreground. */
+  readonly foreground?: { readonly file: string; readonly args: readonly string[] };
 }
 
 /** A variable name main adds to a program's environment: never an option, never `=`. */
@@ -244,6 +272,7 @@ export function commandFor(
         ],
         cwd: env.roots.hostHome,
         end: { file: docker, args: ["exec", container, "/bin/sh", "-c", END_SCRIPT, "jkb-terminal-end", record] },
+        foreground: { file: docker, args: ["exec", container, "/bin/sh", "-c", FOREGROUND_SCRIPT, "jkb-terminal-foreground", record] },
       },
     };
   }
@@ -463,6 +492,10 @@ interface Running {
   readonly pty: Pty;
   /** The second docker exec that ends a container program inside the container. */
   readonly end: Command["end"];
+  /** The `docker exec` that says what runs in a container program's foreground. */
+  readonly foreground: Command["foreground"];
+  /** The program the PTY started (a host shell's own name is what "idle at its prompt" looks like). */
+  readonly file: string;
   /** Resolves when the PTY's program has exited. */
   readonly exited: Promise<void>;
   pending: string;
@@ -517,8 +550,9 @@ export class TerminalHost {
 
   /**
    * Let `owner` run `spec` on the host: only for a spec main built itself from its own constants
-   * (the kit's `run.sh` with an action's flag, D53.8), as it hands it out — never for one the
-   * renderer sent. It lasts until that window closes or reloads.
+   * as it hands it out — never for one the renderer sent. It lasts until that window closes or
+   * reloads. Nothing issues one today: the Container tab's `run.sh` actions, its one user, now run
+   * headless in main (`containerRuns.ts`), so every host argv a window sends is refused.
    */
   issueHost(owner: number, spec: TerminalSpec): void {
     const set = this.issued.get(owner) ?? new Set<string>();
@@ -598,6 +632,8 @@ export class TerminalHost {
       info: { id, spec },
       pty,
       end: command.value.end,
+      foreground: command.value.foreground,
+      file: command.value.file,
       exited,
       pending: "",
       timer: undefined,
@@ -814,4 +850,48 @@ export class TerminalHost {
   list(owner: number): TerminalInfo[] {
     return [...this.running.values()].filter((e) => e.owner === owner).map((e) => e.info);
   }
+
+  /**
+   * The Claude sessions running in `owner`'s terminals, or in every window's: the terminals whose spec
+   * names a session (never a shell, never a headless run). What closing a window or quitting asks
+   * about (`closeQuestion`).
+   */
+  sessions(owner?: number): TerminalSpec[] {
+    return [...this.running.values()]
+      .filter((e) => e.owner !== undefined && (owner === undefined || e.owner === owner) && e.info.spec.sessionUuid !== undefined)
+      .map((e) => e.info.spec);
+  }
+
+  /**
+   * What runs in the foreground of `owner`'s terminal `id`: a program's name, or `null` when the shell
+   * itself is (idle at its prompt) — what a shell's × asks about (the integrated terminal design,
+   * "Ending a working session is never one click"). A host terminal's is node-pty's `process`, compared
+   * with the program the PTY started; a container one's is asked inside the container
+   * (`FOREGROUND_SCRIPT`), since the PTY's own foreground there is the docker client. An error when it
+   * could not be told.
+   */
+  async foreground(owner: number, id: unknown): Promise<TerminalResult<string | null>> {
+    const entry = this.owned(owner, id);
+    if (entry === undefined) return { ok: false, error: "no such terminal" };
+    if (entry.foreground === undefined) {
+      const name = processName(entry.pty.process);
+      if (name === undefined) return { ok: false, error: "the terminal's foreground process could not be read" };
+      return { ok: true, value: name === processName(entry.file) ? null : name };
+    }
+    let result: { code: number | null; output: string };
+    try {
+      result = await this.environment.run(entry.foreground.file, entry.foreground.args, FOREGROUND_TIMEOUT_MS);
+    } catch (e) {
+      result = { code: null, output: e instanceof Error ? e.message : String(e) };
+    }
+    if (result.code !== 0) return { ok: false, error: `could not ask the container what runs (${result.output || `exit ${result.code ?? "none"}`})` };
+    const name = result.output.trim().split("\n").pop()?.trim() ?? "";
+    return { ok: true, value: name === "" ? null : name };
+  }
+}
+
+/** A process's name as a person reads it: its last path part, without a login shell's leading `-`. */
+export function processName(path: string | undefined): string | undefined {
+  const base = path?.trim().split("/").pop()?.replace(/^-/, "");
+  return base === undefined || base === "" ? undefined : base;
 }

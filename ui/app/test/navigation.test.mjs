@@ -188,7 +188,7 @@ test("every jump goes through the one rule: the shell's openers and the terminal
   // A link into a session's sub-tab is recorded even from inside the Sessions tab.
   assert.match(app, /askTimeline\(scope, id\);\s*jump\("sessions", true\);/);
   assert.match(app, /askSession\(session, at\);\s*jump\("sessions", at\?\.sub !== undefined\);/);
-  assert.match(app, /const showPane = useCallback\(\(\) => jump\("sessions"\), \[jump\]\);/, "a launch, Discuss, Play or resume that brings the Sessions tab forward is a jump");
+  assert.match(app, /const showTerminal = useCallback\(\(placement: Placement\) => jump\(placement === "pane" \? "sessions" : "shells"\), \[jump\]\);/, "a launch, Discuss, Play or resume that brings the Sessions tab forward is a jump, and so is a shell opened from elsewhere");
   assert.match(app, /history\.jump\(activeNow\.current, tab, within\);/, "`jump` records through BackHistory");
   // Outside the shell, no file moves between tabs except through useNavigation.
   for (const { file, text } of sources(renderer)) {

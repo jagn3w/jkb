@@ -14,7 +14,7 @@ database directly. Anything the UI does, the terminal can do (design D31).
 | **`core/`** (`@jkb/core`) | Portable TypeScript — **no `vscode`, no Node APIs**. The `JkbClient` transport interface (`client.ts`), domain models (`model.ts`: `NodeRef` / `TreeChild` / `NodeDetails` / `MutationIntent`), the node-kind **registry** (`registry.ts`), row colour policy (`decoration.ts`), detail HTML rendering (`details.ts`), per-folder count formatting (`summary.ts`), and the staging/In-Flight row shapes and labels (`staging.ts`). Reused verbatim by any host. |
 | **`vscode/`** (`jkb-explorer`) | The VS Code extension: `cliClient.ts` (spawns `jkb --json` — the only Node-specific transport), `tree.ts` (the Explorer `TreeDataProvider`), `inflight.ts` (the In Flight `TreeDataProvider`), `detailsPanel.ts` (the Webview details host), `decorations.ts` (row colours/badges), `claude.ts` (starting a session in the Claude Code extension), and `extension.ts` (command wiring). |
 
-| **`app/`** (`@jkb/app`) | **Code Factory**, the jkb desktop app (Electron + React, built by electron-vite; design record [docs/code-factory.md](../docs/code-factory.md), D53). `src/main` holds the window, the bridge's handlers and `daemon.ts` — the `jkb serve` HTTP client and the only holder of the daemon's token; `src/preload` builds `window.jkb` from `src/shared/bridge.ts`, the typed contract; `src/renderer` is the React shell (the four tabs, design tokens in `styles/tokens.css`) and the integrated terminal (`src/renderer/src/terminal/`: xterm.js, the drawer for shells and the Sessions pane for Claude sessions; its PTYs are `node-pty` in `src/main/terminals.ts`, D53.10). The renderer has no Node and reaches jkb only through the bridge. |
+| **`app/`** (`@jkb/app`) | **Code Factory**, the jkb desktop app (Electron + React, built by electron-vite; design record [docs/code-factory.md](../docs/code-factory.md), D53). `src/main` holds the window, the bridge's handlers and `daemon.ts` — the `jkb serve` HTTP client and the only holder of the daemon's token; `src/preload` builds `window.jkb` from `src/shared/bridge.ts`, the typed contract; `src/renderer` is the React shell (the five tabs, design tokens in `styles/tokens.css`) and the integrated terminal (`src/renderer/src/terminal/`: xterm.js, the Shells tab for login shells and the Sessions pane for Claude sessions; its PTYs are `node-pty` in `src/main/terminals.ts`, D53.10). The renderer has no Node and reaches jkb only through the bridge. |
 
 `@jkb/core`'s `daemon.ts` is the `jkb serve` wire protocol as data (where the daemon and its
 token are, the op/response/error shapes, reply decoding), shared by every adapter that speaks
@@ -81,11 +81,11 @@ app's own environment: an app launched from the Dock or Finder does not see what
 exports, so for a non-default name run `launchctl setenv JKB_CONTAINER_NAME <name>` and relaunch
 the app (or start it from that shell). The *New terminal* button's tooltip names the container it
 enters. A terminal's target is fixed when it opens: Claude sessions and every program run in the
-container, and a host terminal is only an interactive login shell or one of the Container tab's
-`run.sh` actions (running chosen programs on the host was cut from D53.10 and is a backlog task).
+container, and a host terminal is only an interactive login shell (the Container tab's
+`run.sh` actions run headless in main, with a status row and *Output* each; running chosen programs on the host was cut from D53.10 and is a backlog task).
 Closing a container terminal also ends its program inside the container with a second
 `docker exec` (D53.10); when that cannot be confirmed the tab stays, saying the program may still
-be running, and nothing new starts in it until you press Restart. Ctrl+` folds the drawer.
+be running, and nothing new starts in it until you press Restart. A shell's × asks first only while a program runs in it; a Claude session ends only through *End session…* in its header's ⋯ menu.
 
 ## Run the extension
 

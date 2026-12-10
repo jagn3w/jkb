@@ -25,6 +25,7 @@ import type {
   ThreadAnnouncement,
 } from "@jkb/core";
 
+import type { ContainerOutput, ContainerRunEvent, ContainerRunView } from "./containerRun";
 import type { TerminalEnd, TerminalEvent, TerminalInfo, TerminalResult, TerminalRoots, TerminalSpec } from "./terminal";
 
 /** The IPC channels the bridge uses. One name per call, never built at runtime. */
@@ -37,6 +38,7 @@ export const BRIDGE_CHANNELS = {
   terminalResize: "jkb:terminal:resize",
   terminalClose: "jkb:terminal:close",
   terminalAck: "jkb:terminal:ack",
+  terminalForeground: "jkb:terminal:foreground",
   /** main → renderer: a terminal's output or exit. */
   terminalEvent: "jkb:terminal:event",
   designSubscribe: "jkb:design:subscribe",
@@ -44,7 +46,11 @@ export const BRIDGE_CHANNELS = {
   /** main → renderer: a design topic's update, gap or error. */
   designEvent: "jkb:design:event",
   containerStatus: "jkb:container:status",
-  containerSpec: "jkb:container:spec",
+  containerRun: "jkb:container:run",
+  containerRuns: "jkb:container:runs",
+  containerOutput: "jkb:container:output",
+  /** main → renderer: a Container action's run started, wrote output, or ended. */
+  containerEvent: "jkb:container:event",
   notifySubscribe: "jkb:notify:subscribe",
   notifyUnsubscribe: "jkb:notify:unsubscribe",
   /** main → renderer: a session's notification moved, or the feed's standing changed. */
@@ -88,6 +94,11 @@ export interface TerminalBridge {
   close(id: number): Promise<TerminalResult<TerminalEnd>>;
   /** The renderer drew `chars` of the terminal's output (flow control, `FLOW`). */
   ack(id: number, chars: number): void;
+  /**
+   * What runs in the terminal's foreground: a program's name, or `null` when the shell itself is
+   * (idle at its prompt). What a shell's × asks about before it ends anything.
+   */
+  foreground(id: number): Promise<TerminalResult<string | null>>;
   /** Hear every terminal event for this window. Returns the unsubscribe. */
   onEvent(listener: (event: TerminalEvent) => void): () => void;
 }
@@ -131,10 +142,16 @@ export interface ContainerBridge {
   /** `run.sh --status`: what the container is, its image's labels and its drift. */
   status(): Promise<ContainerResult<ContainerStatus>>;
   /**
-   * The host terminal that runs `action` (the kit's `run.sh` with that action's one flag), for the
-   * renderer to open in the integrated terminal so its output streams there.
+   * Run `action` (the kit's `run.sh` with that action's one flag) headless in main: its row once it
+   * started, or why it was not run (no kit, another action running).
    */
-  spec(action: ContainerAction): Promise<ContainerResult<TerminalSpec>>;
+  run(action: ContainerAction): Promise<ContainerResult<ContainerRunView>>;
+  /** The kept runs' rows, newest first. */
+  runs(): Promise<readonly ContainerRunView[]>;
+  /** A run's output as main keeps it, for *Output*. */
+  output(id: number): Promise<ContainerResult<ContainerOutput>>;
+  /** Hear each run start, write output and end. Returns the unsubscribe. */
+  onEvent(listener: (event: ContainerRunEvent) => void): () => void;
 }
 
 /**

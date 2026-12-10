@@ -57,7 +57,7 @@
   --radius: 4px;
   --hairline-width: 1px;
   --topbar-height: 40px;
-  --drawer-bar-height: 30px;
+  --terminal-bar-height: 30px;
 
   /* The integrated terminal: the page's own ground, so a terminal reads as part of the app. */
   --terminal-bg: #ffffff;

@@ -1,8 +1,8 @@
-//! The four tabs, as data: which exist, in what order, and how the keyboard moves between them.
+//! The five tabs, as data: which exist, in what order, and how the keyboard moves between them.
 //
 // Pure (no React, no DOM), so the shell's navigation rules are tested without a window.
 
-export type TabId = "design" | "workflows" | "container" | "sessions";
+export type TabId = "design" | "workflows" | "container" | "sessions" | "shells";
 
 export interface TabSpec {
   readonly id: TabId;
@@ -40,6 +40,14 @@ export const TABS: readonly TabSpec[] = [
     summary: "Drive one Claude Code session: its terminal, the tasks it holds, its run requests, and who it acts as.",
     decision: "The Sessions tab is the session workspace, and the Executions tab folds into it",
   },
+  {
+    id: "shells",
+    label: "Shells",
+    // The bottom drawer's replacement (operator, 2026-12-10): login shells get a tab of their own, so
+    // no tab's layout changes height at the bottom.
+    summary: "Login shells in the container, or on this machine: New terminal, Shell here and + open one here.",
+    decision: "The drawer is gone: shells have their own tab, and Container actions run headless",
+  },
 ];
 
 export const DEFAULT_TAB: TabId = "design";
@@ -50,7 +58,7 @@ export function isTabId(value: unknown): value is TabId {
 
 /**
  * The tab a key press moves to from `current`, or `undefined` when the key is not a tab key.
- * Arrows wrap (the WAI-ARIA tabs pattern), Home/End jump to the ends, and Cmd/Ctrl+1…4 picks a
+ * Arrows wrap (the WAI-ARIA tabs pattern), Home/End jump to the ends, and Cmd/Ctrl+1…5 picks a
  * tab by position from anywhere in the window.
  */
 export function tabForKey(

@@ -19,11 +19,12 @@ import { NeedsInputProvider, useNeedsInput } from "./sessions/NeedsInputProvider
 import { restoreOf } from "./sessions/work";
 import { dottedSessions } from "./sessions/workspace";
 import { DEFAULT_TAB, TABS, isTabId, tabForKey, type TabId } from "./tabs";
-import { TerminalDrawer } from "./terminal/TerminalDrawer";
+import type { Placement } from "./terminal/state";
 import { TerminalProvider } from "./terminal/TerminalProvider";
 import { ContainerTab } from "./tabs/ContainerTab";
 import { DesignTab } from "./tabs/DesignTab";
 import { SessionsTab } from "./tabs/SessionsTab";
+import { ShellsTab } from "./tabs/ShellsTab";
 import { WorkflowsTab } from "./tabs/WorkflowsTab";
 
 /** The last tab, a per-window convenience: the only kind of state the app keeps itself (D53.1). */
@@ -51,11 +52,12 @@ const PANES: Record<TabId, () => React.JSX.Element> = {
   workflows: WorkflowsTab,
   container: ContainerTab,
   sessions: SessionsTab,
+  shells: ShellsTab,
 };
 
 export function App(): React.JSX.Element {
   // The tab on screen lives above the terminals, so opening or selecting a session's terminal in
-  // the Sessions pane brings that tab forward from wherever it was asked for (*Play* in the Design
+  // the Sessions pane (or a shell in the Shells tab) brings that tab forward from wherever it was asked for (*Play* in the Design
   // tab, *Contribute* in Workflows), with no caller having to remember it.
   const [active, setActive] = useState<TabId>(loadLastTab);
   // Read by the jumps, which may run before a render has passed the new tab down.
@@ -75,10 +77,11 @@ export function App(): React.JSX.Element {
     },
     [history, show],
   );
-  // A launch or resume that brings the Sessions tab forward is a jump like any other.
-  const showPane = useCallback(() => jump("sessions"), [jump]);
+  // A launch or resume that brings the Sessions tab forward is a jump like any other, and so is a
+  // shell opened from elsewhere (*Shell here*) bringing the Shells tab forward.
+  const showTerminal = useCallback((placement: Placement) => jump(placement === "pane" ? "sessions" : "shells"), [jump]);
   return (
-    <TerminalProvider onShowPane={showPane}>
+    <TerminalProvider onShow={showTerminal}>
       <NeedsInputProvider>
         <RequestsProvider>
           <Shell active={active} show={show} jump={jump} history={history} />
@@ -127,7 +130,7 @@ function Shell({
   history,
 }: {
   readonly active: TabId;
-  /** Show a tab, recording nothing: a tab click, ⌘1…4, and *Back* itself. */
+  /** Show a tab, recording nothing: a tab click, ⌘1…5, and *Back* itself. */
   readonly show: (tab: TabId) => void;
   /** Show a tab as a jump: recorded for *Back* when it leaves the tab on screen. */
   readonly jump: (tab: TabId, within?: boolean) => void;
@@ -221,7 +224,7 @@ function Shell({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [back]);
 
-  // Cmd/Ctrl+1…4 from anywhere in the window.
+  // Cmd/Ctrl+1…5 from anywhere in the window.
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
@@ -294,7 +297,6 @@ function Shell({
             );
           })}
         </main>
-        <TerminalDrawer />
       </div>
     </NavigationContext.Provider>
   );

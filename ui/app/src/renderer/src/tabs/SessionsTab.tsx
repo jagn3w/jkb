@@ -20,7 +20,9 @@ import { afterDecline, afterRun, reviewKey, reviewTarget } from "../executions/r
 import { SessionHistoryPanel, TimelinePane, useHistoryJump } from "../executions/TimelinePane";
 import { Explained } from "../executions/historyExplain";
 import { useNavigation } from "../navigation";
+import { ConfirmEnd } from "../ConfirmEnd";
 import { AgentsRules } from "../sessions/AgentsRules";
+import { activityWords, appHolds, endConfirm, recordEnd, withAppEnded, type AppEnded } from "../sessions/end";
 import { MAX_PAGES, loadHolders, loadPrompts, promptName, type Holders, type Prompts } from "../sessions/data";
 import { useJump } from "../sessions/jump";
 import { useNeedsInput } from "../sessions/NeedsInputProvider";
@@ -49,7 +51,7 @@ import {
   type Rail,
   type SubTab,
 } from "../sessions/work";
-import type { TerminalEntry } from "../terminal/state";
+import { mayBeLive, type TerminalEntry } from "../terminal/state";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { useTerminals } from "../terminal/TerminalProvider";
 import {
@@ -137,6 +139,12 @@ export function SessionsTab(): React.JSX.Element {
   const { subs, tasks: workTasks, other } = view;
   const [overlay, setOverlay] = useState<Overlay | undefined>(undefined);
   const [more, setMore] = useState(false);
+  /** The sessions this window ended, shown ended at once (`withAppEnded`). */
+  const [appEnded, setAppEnded] = useState<AppEnded>(new Map());
+  /** The session whose *End session…* is asking: its terminal, and the confirm's words. */
+  const [ending, setEnding] = useState<{ readonly session: string; readonly key: number; readonly title: string; readonly detail: string; readonly keep: string; readonly end: string } | undefined>(undefined);
+  /** What an end left to say: it was not confirmed, or the registry was not told. */
+  const [endNotice, setEndNotice] = useState<string | undefined>(undefined);
   const generation = useRef(0);
   const promptGeneration = useRef(0);
   const summaryGeneration = useRef(0);
@@ -209,11 +217,14 @@ export function SessionsTab(): React.JSX.Element {
 
   const rows = useMemo(
     () =>
-      joinSessions(listing.kind === "loaded" ? listing.value.holders : [], needs.records, {
-        prompts: prompts.kind === "loaded" ? prompts.value.prompts : [],
-        ended: true,
-      }),
-    [listing, needs.records, prompts],
+      withAppEnded(
+        joinSessions(listing.kind === "loaded" ? listing.value.holders : [], needs.records, {
+          prompts: prompts.kind === "loaded" ? prompts.value.prompts : [],
+          ended: true,
+        }),
+        appEnded,
+      ),
+    [listing, needs.records, prompts, appEnded],
   );
   const now = Date.now();
   // A live session not seen for 7 days leaves the strip for *More sessions*' "Not seen since" (`isStale`),
@@ -240,8 +251,16 @@ export function SessionsTab(): React.JSX.Element {
   const ownerKey = row === undefined ? undefined : owningTerminals(terminals.state.entries).get(row.session)?.key;
   useEffect(() => {
     const key = terminals.state.pane;
-    const step = paneStep(paneSeen.current, key, ownerKey);
+    const seen = paneSeen.current;
+    const step = paneStep(seen, key, ownerKey, seen !== undefined && !paneRef.current.some((e) => e.key === seen));
     if (step.kind === "bring") selectTerminal(step.key, { focus: false });
+    if (step.kind === "stay") {
+      // The terminal it showed closed: the session stays selected (now Ended); a picked terminal
+      // that closed gives way to the selected session.
+      paneSeen.current = key;
+      setTermPick((t) => (t === seen ? undefined : t));
+      return;
+    }
     if (step.kind !== "follow") return;
     paneSeen.current = key;
     const entry = paneRef.current.find((e) => e.key === key);
@@ -405,8 +424,34 @@ export function SessionsTab(): React.JSX.Element {
   const shellAt = (root: string): void => {
     const roots = terminals.roots;
     if (roots === undefined) return;
-    // `root` is the host's spelling (main read git there); the shell runs in the container.
-    terminals.open({ target: "container", cwd: containerPathOf(root, roots) ?? roots.containerRepos, argv: [], title: "shell" }, "drawer");
+    // `root` is the host's spelling (main read git there); the shell runs in the container. It opens
+    // in the Shells tab, a jump recorded for *Back*.
+    terminals.open({ target: "container", cwd: containerPathOf(root, roots) ?? roots.containerRepos, argv: [], title: "shell" }, "shells");
+  };
+  /** *End session…*: the confirm, naming the session and what it is doing; nothing ends until it is answered. */
+  const askEnd = (r: SessionRow, key: number): void => {
+    setEndNotice(undefined);
+    setEnding({ session: r.session, key, ...endConfirm(nameFor(r), activityWords(r, cards.get(r.session), Date.now())) });
+  };
+  /**
+   * The confirm said end: the app's terminal ends the program, and once that is confirmed the end is
+   * recorded in the registry (`session.gone` for the holds that terminal ran), so the session shows
+   * *Ended* with *Resume here* at once — before the re-read, too (`withAppEnded`).
+   */
+  const endSession = async (session: string, key: number): Promise<void> => {
+    const startedAt = terminals.state.entries.find((e) => e.key === key)?.startedAt ?? Date.now();
+    if (!(await terminals.close(key))) {
+      setEndNotice("The session's end was not confirmed: it may still be running. Its terminal says why.");
+      return;
+    }
+    // A terminal no registry row names (*Contribute*) has nothing to record.
+    if (session === "") return;
+    setAppEnded((was) => new Map(was).set(session, Date.now()));
+    // Read now, not from the listing on screen: a process registers when it starts, after any read.
+    const fresh = await loadHolders(op, true, pages);
+    const recorded = fresh.ok ? await recordEnd(op, appHolds(fresh.value.holders, session, startedAt)) : fresh;
+    if (!recorded.ok) setEndNotice(`The session ended, but the registry was not told (${recorded.error.message}); it shows ended here only.`);
+    void load();
   };
   const reviewed = overlay?.kind === "review" ? reviewTarget(requests.open, overlay) : undefined;
   const rail: Rail | undefined =
@@ -417,6 +462,8 @@ export function SessionsTab(): React.JSX.Element {
     if (row !== undefined) nav.openSession(row.session, { sub: subTabFor("task"), task: uid });
   };
   const owner = row === undefined ? undefined : owningTerminals(terminals.state.entries).get(row.session);
+  /** A pane terminal picked from its own chip (*Contribute*): no registry row names it. */
+  const pickedTerminal = termPick === undefined ? undefined : paneTerminals.find((e) => e.key === termPick);
 
   return (
     <div className="sessions-tab">
@@ -486,8 +533,27 @@ export function SessionsTab(): React.JSX.Element {
           Refresh
         </button>
       </header>
-      {(needs.problem !== undefined || prompts.kind === "failed") && (
+      {ending !== undefined && (
+        <ConfirmEnd
+          title={ending.title}
+          detail={ending.detail}
+          keepLabel={ending.keep}
+          endLabel={ending.end}
+          onKeep={() => setEnding(undefined)}
+          onEnd={() => {
+            const { session, key } = ending;
+            setEnding(undefined);
+            void endSession(session, key);
+          }}
+        />
+      )}
+      {(needs.problem !== undefined || prompts.kind === "failed" || endNotice !== undefined) && (
         <div className="sessions-notices">
+          {endNotice !== undefined && (
+            <p className="design-notice" role="status">
+              {endNotice}
+            </p>
+          )}
           {needs.problem !== undefined && (
             <p className="design-notice" role="status">
               {needs.problem}
@@ -513,8 +579,17 @@ export function SessionsTab(): React.JSX.Element {
               count={rail?.count ?? 0}
               onRole={() => nav.openSession(row.session, { sub: "agents" })}
               {...(shellRoot === undefined ? {} : { onShell: () => shellAt(shellRoot) })}
-              {...(owner === undefined ? {} : { onEnd: () => terminals.close(owner.key) })}
+              {...(owner === undefined ? {} : { onEnd: () => askEnd(row, owner.key) })}
               onRename={(name) => rename(row.session, name)}
+            />
+          )}
+          {row === undefined && pickedTerminal !== undefined && (
+            <TerminalHeader
+              entry={pickedTerminal}
+              onEnd={() => {
+                setEndNotice(undefined);
+                setEnding({ session: "", key: pickedTerminal.key, ...endConfirm(pickedTerminal.spec.title, "It is a Claude session this app started.") });
+              }}
             />
           )}
         </div>
@@ -714,9 +789,12 @@ export function SessionHeader({
   /** How many things need the operator: what the rail holds. */
   readonly count: number;
   readonly onRole: () => void;
-  /** *Shell here*: a login shell in the drawer, in the session's checkout; absent until it is read. */
+  /** *Shell here*: a login shell in the Shells tab, in the session's checkout; absent until it is read. */
   readonly onShell?: () => void;
-  /** *End session…*: close the app's terminal running it; absent when the app runs none. */
+  /**
+   * *End session…*: ask, naming the session and what it is doing, then end the app's terminal running
+   * it; absent when the app runs none.
+   */
   readonly onEnd?: () => void;
   /** *Rename…*: `session.rename`; resolves to why it was refused, or `undefined` once renamed. */
   readonly onRename?: (name: string) => Promise<string | undefined>;
@@ -816,7 +894,7 @@ export function SessionHeader({
                 type="button"
                 role="menuitem"
                 disabled={onShell === undefined}
-                title="A shell in the container, in this session's checkout (the drawer)"
+                title="A login shell in the container, in this session's checkout, in the Shells tab"
                 onClick={() => {
                   setMenu(false);
                   onShell?.();
@@ -841,10 +919,49 @@ export function SessionHeader({
                 type="button"
                 role="menuitem"
                 disabled={onEnd === undefined}
-                title={onEnd === undefined ? "This app runs no terminal for this session" : "Close the terminal running this session"}
+                title={onEnd === undefined ? "This app runs no terminal for this session" : "Stop this session's Claude process, after asking"}
                 onClick={() => {
                   setMenu(false);
-                  if (onEnd !== undefined && window.confirm(`End ${name}? Its Claude process in this app's terminal is stopped.`)) onEnd();
+                  onEnd?.();
+                }}
+              >
+                End session…
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </header>
+  );
+}
+
+/**
+ * The header of a pane terminal no registry row names (*Contribute*): its title, and the `⋯` menu with
+ * *End session…* while its program may run. A session's own header (`SessionHeader`) is the one the
+ * registry names; this is the same line with only what the terminal knows.
+ */
+export function TerminalHeader({ entry, onEnd }: { readonly entry: TerminalEntry; readonly onEnd: () => void }): React.JSX.Element {
+  const [menu, setMenu] = useState(false);
+  const live = mayBeLive(entry.status);
+  return (
+    <header className="session-header">
+      <div className="session-header-line">
+        <h2 title={entry.spec.title}>{entry.spec.title}</h2>
+        <span className="spacer" />
+        <div className="session-menu-anchor">
+          <button type="button" className="bar-button" aria-haspopup="menu" aria-expanded={menu} aria-label="Session menu" onClick={() => setMenu(!menu)}>
+            ⋯
+          </button>
+          {menu && (
+            <div className="session-menu" role="menu" onKeyDown={(e) => e.key === "Escape" && setMenu(false)}>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!live}
+                title={live ? "Stop this session's Claude process, after asking" : "Its program has ended"}
+                onClick={() => {
+                  setMenu(false);
+                  onEnd();
                 }}
               >
                 End session…

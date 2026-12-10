@@ -1,5 +1,5 @@
 //! The Container tab's half in main (D53.8): the installed kit's `run.sh`, found, asked for the
-//! container's status, and named in the terminal spec each button opens.
+//! container's status, and named in the spec each button runs headless (`containerRuns.ts`).
 //
 // Plain Node (no Electron), so it is tested against a stand-in kit outside the app. Running a
 // program is injected for the same reason.
@@ -9,9 +9,9 @@
 // `DC_KIT_DIR` puts it — under the ACCOUNT's home, which is also what `run.sh` builds its own HOME
 // from — and its `run.sh --kit-path` must answer that same directory before anything else is run
 // from it. The renderer names an action and main turns it into the kit's program and its flag, so the
-// tab never spells a path; main then issues that exact spec to the window (`TerminalHost.issueHost`),
-// and `terminal.open` refuses any host argv it did not issue (D53.10) -- within the limits D53.10
-// states for that gate.
+// tab never spells a path; main then runs that spec headless, on the path run requests use
+// (`TerminalHost.runHeadless`; the integrated terminal design, "The drawer is gone: shells have their
+// own tab, and Container actions run headless"). No window is handed a host argv for it.
 
 import { execFile } from "node:child_process";
 import { realpathSync, statSync } from "node:fs";
@@ -132,10 +132,9 @@ export class ContainerKit {
   }
 
   /**
-   * The terminal a button opens: the kit's `run.sh` with the action's one flag, on the HOST (it
-   * drives docker from outside the container), so its output streams into the integrated terminal.
-   * `action` comes from the renderer and is checked here; nothing else of the spec does. The caller
-   * issues the answer to the window (`issueHost`), the only host argv that window may then open.
+   * What a button runs: the kit's `run.sh` with the action's one flag, on the HOST (it drives docker
+   * from outside the container). Main runs it headless (`ContainerRuns`), never in a window's
+   * terminal. `action` comes from the renderer and is checked here; nothing else of the spec does.
    */
   async spec(action: unknown): Promise<ContainerResult<TerminalSpec>> {
     if (!isContainerAction(action)) return { ok: false, error: `not a container action: ${JSON.stringify(action)}` };

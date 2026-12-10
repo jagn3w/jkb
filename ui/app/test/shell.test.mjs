@@ -1,7 +1,7 @@
 //! The tab shell without a window: its navigation rules, and what it renders.
 //
 // The renderer modules are bundled with esbuild (JSX included) and rendered to a string with
-// react-dom/server, so the four tabs and their panes are checked with neither Electron nor a DOM.
+// react-dom/server, so the five tabs and their panes are checked with neither Electron nor a DOM.
 // Clicking through them in the real app is `smoke.test.mjs`'s job.
 
 import assert from "node:assert/strict";
@@ -40,10 +40,10 @@ async function load(entry, contents) {
 const src = path.join(here, "..", "src", "renderer", "src");
 const { TABS, DEFAULT_TAB, isTabId, tabForKey } = await load(path.join(src, "tabs.ts"));
 
-test("four tabs, in the order the design names them: the Executions tab folded into Sessions", () => {
+test("five tabs, in the order the design names them: Executions folded into Sessions, and Shells replaced the drawer", () => {
   assert.deepEqual(
     TABS.map((t) => t.label),
-    ["Design", "Workflows", "Container", "Sessions"],
+    ["Design", "Workflows", "Container", "Sessions", "Shells"],
   );
   assert.equal(isTabId("executions"), false, "a remembered Executions tab opens the default instead");
   assert.equal(DEFAULT_TAB, "design");
@@ -55,18 +55,20 @@ test("four tabs, in the order the design names them: the Executions tab folded i
 test("arrows wrap, Home/End jump, and other keys are not tab keys", () => {
   assert.equal(tabForKey("design", "ArrowRight"), "workflows");
   assert.equal(tabForKey("container", "ArrowRight"), "sessions");
-  assert.equal(tabForKey("sessions", "ArrowRight"), "design", "wraps forward");
-  assert.equal(tabForKey("design", "ArrowLeft"), "sessions", "wraps back");
+  assert.equal(tabForKey("sessions", "ArrowRight"), "shells");
+  assert.equal(tabForKey("shells", "ArrowRight"), "design", "wraps forward");
+  assert.equal(tabForKey("design", "ArrowLeft"), "shells", "wraps back");
   assert.equal(tabForKey("container", "Home"), "design");
-  assert.equal(tabForKey("workflows", "End"), "sessions");
+  assert.equal(tabForKey("workflows", "End"), "shells");
   assert.equal(tabForKey("design", "a"), undefined);
   assert.equal(tabForKey("design", "2"), undefined, "a digit alone is typing, not navigation");
 });
 
-test("Cmd/Ctrl+1…4 picks a tab by position, and nothing past the last", () => {
+test("Cmd/Ctrl+1…5 picks a tab by position, and nothing past the last", () => {
   assert.equal(tabForKey("design", "1", { mod: true }), "design");
   assert.equal(tabForKey("design", "4", { mod: true }), "sessions");
-  assert.equal(tabForKey("design", "5", { mod: true }), undefined);
+  assert.equal(tabForKey("design", "5", { mod: true }), "shells");
+  assert.equal(tabForKey("design", "6", { mod: true }), undefined);
   assert.equal(tabForKey("design", "0", { mod: true }), undefined);
   assert.equal(tabForKey("design", "ArrowRight", { mod: true }), undefined);
 });
@@ -91,7 +93,9 @@ test("the shell renders every tab and pane, with only the active pane shown", as
       },
       container: {
         status: () => assert.fail("container.status during render"),
-        spec: () => assert.fail("container.spec during render"),
+        run: () => assert.fail("container.run during render"),
+        runs: () => assert.fail("container.runs during render"),
+        onEvent: () => assert.fail("container.onEvent during render"),
       },
       notify: {
         subscribe: () => assert.fail("notify.subscribe during render"),
@@ -108,7 +112,7 @@ test("the shell renders every tab and pane, with only the active pane shown", as
   };
   try {
     const html = render();
-    for (const id of ["design", "workflows", "container", "sessions"]) {
+    for (const id of ["design", "workflows", "container", "sessions", "shells"]) {
       assert.match(html, new RegExp(`role="tab"[^>]*id="tab-${id}"`), `tab ${id}`);
       assert.match(html, new RegExp(`id="pane-${id}"`), `pane ${id}`);
     }
@@ -118,10 +122,11 @@ test("the shell renders every tab and pane, with only the active pane shown", as
     assert.match(html, /data-state="checking"/, "the daemon's status starts unknown");
     // *Back*, beside it in the top bar: nothing to go back to when the window opens.
     assert.match(html, /<button type="button" class="back-button" disabled="" title="Nothing to go back to" aria-label="Back">← Back<\/button><button type="button" class="daemon-status"/);
-    // The terminal drawer (D53.10): present and folded, with nothing to start a terminal in until
+    // No bottom drawer: shells have their own tab, empty, with nothing to start a shell in until
     // main has said where terminals run.
-    assert.match(html, /class="drawer-toggle"[^>]*aria-expanded="false"/, "the drawer starts folded");
-    assert.match(html, /id="terminal-drawer-body"[^>]*hidden/, "its body is hidden");
+    assert.doesNotMatch(html, /drawer-toggle|terminal-drawer/, "no drawer under the tabs");
+    assert.match(html, /id="pane-shells"[^>]*hidden[^>]*>[\s\S]*<section class="shells-tab terminal-pane" aria-label="Shells">/, "the Shells tab's pane");
+    assert.match(html, /No shells open\./);
     assert.match(html, /aria-label="New terminal"[^>]*disabled/, "no new terminal before the roots are known");
     assert.doesNotMatch(html, /terminal-popover/, "no popover");
     // The Sessions pane, where every session the app launches runs, is in the Sessions tab, empty.

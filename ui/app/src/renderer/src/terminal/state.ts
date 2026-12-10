@@ -1,5 +1,5 @@
 //! The integrated terminal's window state, as a reducer: which terminals are open, where each is
-//! shown (the drawer, or the Sessions pane), which one is in front in each, which one the person
+//! shown (the Shells tab, or the Sessions pane), which one is in front in each, which one the person
 //! last selected, and how each one stands.
 //
 // Pure (no React, no DOM, no bridge), so the placement rules are tested without a window. The
@@ -9,13 +9,13 @@ import type { TerminalSpec } from "../../../shared/terminal";
 
 /**
  * Where a terminal is shown, fixed when it opens. The Sessions tab's **pane** holds every session
- * the app launches (*Play*, *Discuss*, *Resume*, *New prompt*, *Contribute*, re-attach); the bottom
- * **drawer** holds the login shells (*New terminal*, *Shell here*) and the Container tab's `run.sh`
- * actions (the integrated terminal design, "Claude sessions live in the Sessions pane; the drawer
- * is for shells"). Nothing moves a terminal between the two, so its host element is never
- * re-parented once placed.
+ * the app launches (*Play*, *Discuss*, *Resume*, *New prompt*, *Contribute*, re-attach); the
+ * **Shells** tab holds the login shells (*New terminal*, *Shell here*, its "+"). The integrated
+ * terminal design, "The drawer is gone: shells have their own tab, and Container actions run
+ * headless": there is no drawer, so no tab's layout changes height at the bottom. Nothing moves a
+ * terminal between the two, so its host element is never re-parented once placed.
  */
-export type Placement = "drawer" | "pane";
+export type Placement = "shells" | "pane";
 
 /** How a terminal stands. */
 export type TerminalStatus =
@@ -37,23 +37,19 @@ export interface TerminalEntry {
   readonly placement: Placement;
   readonly status: TerminalStatus;
   /**
-   * Run once, for its caller: no Restart and no relaunch (`canRerun`). The Container tab's buttons
-   * open these: a rerun of `run.sh --rm` would skip the tab's confirmation and its status read.
+   * When its current program was started (Unix ms, the renderer's clock): the open, or the last
+   * restart. Ending a session from the app records the end of the registry holds that started since
+   * (`sessions/end.ts`), and no other process's.
    */
-  readonly once?: boolean;
+  readonly startedAt: number;
 }
 
 export interface TerminalsState {
   readonly entries: readonly TerminalEntry[];
-  /** The drawer's front terminal. */
-  readonly active: number | undefined;
+  /** The Shells tab's front terminal. */
+  readonly shell: number | undefined;
   /** The Sessions pane's selected terminal. */
   readonly pane: number | undefined;
-  /**
-   * Opened only by the person: a drawer terminal they asked for (its "+", *Shell here*, a Container
-   * action), a click on a drawer tab, the toggle. Nothing that opens in the pane opens it.
-   */
-  readonly drawerOpen: boolean;
   /**
    * The terminal the person last selected, with a count that moves on every selection, so selecting
    * the same one again focuses it again. Focus moves only on this: a terminal never takes it on its
@@ -62,34 +58,35 @@ export interface TerminalsState {
   readonly focus: { readonly key: number; readonly seq: number } | undefined;
 }
 
-export const INITIAL_STATE: TerminalsState = { entries: [], active: undefined, pane: undefined, drawerOpen: false, focus: undefined };
+export const INITIAL_STATE: TerminalsState = { entries: [], shell: undefined, pane: undefined, focus: undefined };
 
 export type TerminalAction =
   /**
    * `focus` (default true): the person asked for it, so it is selected and takes the focus. `false`
    * (a re-attach after a rebuild, which nobody clicked) selects it in its placement and leaves the
-   * focus where it is.
+   * focus where it is. `at`: when its program starts.
    */
   | {
       readonly type: "open";
       readonly key: number;
       readonly spec: TerminalSpec;
       readonly placement: Placement;
-      readonly once?: boolean;
+      readonly at: number;
       readonly focus?: boolean;
     }
   | { readonly type: "status"; readonly key: number; readonly status: TerminalStatus }
-  /** The terminal starts again from `spec` (a Restart, a relaunch, a re-attach). */
-  | { readonly type: "restart"; readonly key: number; readonly spec: TerminalSpec }
+  /** The terminal starts again from `spec` (a Restart, a relaunch, a re-attach), at `at`. */
+  | { readonly type: "restart"; readonly key: number; readonly spec: TerminalSpec; readonly at: number }
   | { readonly type: "close"; readonly key: number }
   /**
    * A terminal comes to the front of its placement. `focus` (default true): the person selected it,
    * so it takes the focus. `false` (the Sessions tab keeping its Here state on the session's own
    * terminal, which nobody clicked) leaves the focus where it is.
    */
-  | { readonly type: "select"; readonly key: number; readonly focus?: boolean }
-  | { readonly type: "drawer"; readonly open: boolean }
-  | { readonly type: "toggleDrawer" };
+  | { readonly type: "select"; readonly key: number; readonly focus?: boolean };
+
+/** Which of the state's fields holds each placement's front terminal. */
+const FRONT = { shells: "shell", pane: "pane" } as const satisfies Record<Placement, keyof TerminalsState>;
 
 function keysIn(entries: readonly TerminalEntry[], placement: Placement): number[] {
   return entries.filter((e) => e.placement === placement).map((e) => e.key);
@@ -114,25 +111,22 @@ export function reduce(state: TerminalsState, action: TerminalAction): Terminals
         spec: action.spec,
         placement: action.placement,
         status: { kind: "starting" },
-        ...(action.once === true ? { once: true } : {}),
+        startedAt: action.at,
       };
-      const entries = [...state.entries, entry];
       const focus = action.focus === false ? state.focus : focusOn(state, action.key);
-      if (action.placement === "pane") return { ...state, entries, pane: action.key, focus };
-      // A drawer terminal opens only on the person's own act, so the drawer shows it.
-      return { ...state, entries, active: action.key, drawerOpen: true, focus };
+      return { ...state, entries: [...state.entries, entry], [FRONT[action.placement]]: action.key, focus };
     }
     case "status":
       return { ...state, entries: state.entries.map((e) => (e.key === action.key ? { ...e, status: action.status } : e)) };
     case "restart": {
-      // THE RULE, in one place: a terminal opened to run once, or one that is gone, is not restarted,
-      // and the state comes back unchanged -- the same object, which is how the provider knows not
-      // to start its program (`rerun`). Restart and every relaunch come through here.
-      const entry = state.entries.find((e) => e.key === action.key);
-      if (entry === undefined || !canRerun(entry)) return state;
+      // A terminal that is gone is not restarted, and the state comes back unchanged -- the same
+      // object, which is how the provider knows not to start its program (`rerun`).
+      if (!state.entries.some((e) => e.key === action.key)) return state;
       return {
         ...state,
-        entries: state.entries.map((e) => (e.key === action.key ? { ...e, spec: action.spec, status: { kind: "starting" } } : e)),
+        entries: state.entries.map((e) =>
+          e.key === action.key ? { ...e, spec: action.spec, status: { kind: "starting" }, startedAt: action.at } : e,
+        ),
       };
     }
     case "close": {
@@ -140,40 +134,17 @@ export function reduce(state: TerminalsState, action: TerminalAction): Terminals
       if (entry === undefined) return state;
       const entries = state.entries.filter((e) => e.key !== action.key);
       const focus = state.focus?.key === action.key ? undefined : state.focus;
-      if (entry.placement === "pane") {
-        const pane = state.pane === action.key ? neighbour(state.entries, entries, "pane", action.key) : state.pane;
-        return { ...state, entries, pane, focus };
-      }
-      return {
-        ...state,
-        entries,
-        focus,
-        active: state.active === action.key ? neighbour(state.entries, entries, "drawer", action.key) : state.active,
-        drawerOpen: state.drawerOpen && keysIn(entries, "drawer").length > 0,
-      };
+      const front = FRONT[entry.placement];
+      const next = state[front] === action.key ? neighbour(state.entries, entries, entry.placement, action.key) : state[front];
+      return { ...state, entries, [front]: next, focus };
     }
-
     case "select": {
       const entry = state.entries.find((e) => e.key === action.key);
       if (entry === undefined) return state;
       const focus = action.focus === false ? state.focus : focusOn(state, action.key);
-      if (entry.placement === "pane") return { ...state, pane: action.key, focus };
-      return { ...state, active: action.key, drawerOpen: true, focus };
+      return { ...state, [FRONT[entry.placement]]: action.key, focus };
     }
-    case "drawer":
-      return { ...state, drawerOpen: action.open };
-    case "toggleDrawer":
-      return { ...state, drawerOpen: !state.drawerOpen };
   }
-}
-
-/**
- * Whether the terminal may run its program again, by Restart or a relaunch: every
- * terminal but one opened to run once. The reducer's `restart` enforces it; the chrome asks it only
- * to hide the buttons.
- */
-export function canRerun(entry: TerminalEntry): boolean {
-  return entry.once !== true;
 }
 
 /** The open terminal already running `sessionUuid`, so a second open shows it instead of starting another. */
@@ -218,9 +189,9 @@ export function planOpen(state: TerminalsState, spec: TerminalSpec): OpenPlan {
   return { kind: mayBeLive(entry.status) ? "show" : "relaunch", entry };
 }
 
-/** The drawer's terminals, in tab order. */
-export function drawerEntries(state: TerminalsState): TerminalEntry[] {
-  return state.entries.filter((e) => e.placement === "drawer");
+/** The Shells tab's terminals, in tab order. */
+export function shellEntries(state: TerminalsState): TerminalEntry[] {
+  return state.entries.filter((e) => e.placement === "shells");
 }
 
 /** The Sessions pane's terminals, in the order they opened. */
@@ -228,10 +199,32 @@ export function paneEntries(state: TerminalsState): TerminalEntry[] {
   return state.entries.filter((e) => e.placement === "pane");
 }
 
-/** The terminal on screen in `placement`: the pane's selected one, or the drawer's front one while it is open. */
+/** The terminal in front in `placement`: the pane's selected one, or the Shells tab's. */
 export function visibleIn(state: TerminalsState, placement: Placement): number | undefined {
-  if (placement === "pane") return state.pane;
-  return state.drawerOpen ? state.active : undefined;
+  return state[FRONT[placement]];
+}
+
+/**
+ * What a shell's × does (the integrated terminal design, "Ending a working session is never one
+ * click"): a shell idle at its prompt, or one whose program has already ended, closes at once; one
+ * with a program running in it asks first, naming that program. `foreground` is main's answer
+ * (`TerminalHost.foreground`): the program in the foreground, `null` when the shell itself is (idle
+ * at its prompt), `undefined` when it could not be told — which asks, since closing ends whatever
+ * runs.
+ */
+export type ClosePlan = { readonly kind: "close" } | { readonly kind: "ask"; readonly program: string | undefined };
+
+export function closePlan(entry: Pick<TerminalEntry, "status">, foreground: string | null | undefined): ClosePlan {
+  if (entry.status.kind !== "running") return { kind: "close" };
+  if (foreground === null) return { kind: "close" };
+  return { kind: "ask", program: foreground };
+}
+
+/** The question a shell's × asks when a program runs in it (`closePlan`). */
+export function closeShellWords(title: string, program: string | undefined): string {
+  return program === undefined
+    ? `Close ${title}? A program may be running in it, and closing ends it.`
+    : `Close ${title}? ${program} is running in it, and closing ends it.`;
 }
 
 /** A tab's status suffix: nothing while it runs, else why it stopped. */
@@ -248,16 +241,4 @@ export function statusLabel(status: TerminalStatus): string {
     case "failed":
       return status.mayBeRunning === true ? "may still run" : "failed";
   }
-}
-
-/** The drawer's height bounds, in pixels, and its default. */
-export const DRAWER_HEIGHT = { min: 120, default: 280, maxFraction: 0.8 } as const;
-
-/** `height` clamped to what fits a window `windowHeight` tall. */
-export function clampHeight(height: number, windowHeight: number): number {
-  const max = Number.isFinite(windowHeight)
-    ? Math.max(DRAWER_HEIGHT.min, Math.floor(windowHeight * DRAWER_HEIGHT.maxFraction))
-    : Number.POSITIVE_INFINITY;
-  if (!Number.isFinite(height)) return Math.min(DRAWER_HEIGHT.default, max);
-  return Math.min(Math.max(Math.round(height), DRAWER_HEIGHT.min), max);
 }

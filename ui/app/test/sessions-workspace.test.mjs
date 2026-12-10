@@ -197,8 +197,12 @@ function settle(tab, limit = 10) {
   let { terminals, selected, seen } = tab;
   for (let renders = 1; renders <= limit; renders++) {
     const owner = resume.owningTerminals(terminals.entries).get(selected)?.key;
-    const step = ws.paneStep(seen, terminals.pane, owner);
+    const step = ws.paneStep(seen, terminals.pane, owner, seen !== undefined && !terminals.entries.some((e) => e.key === seen));
     if (step.kind === "none") return { terminals, selected, seen, renders };
+    if (step.kind === "stay") {
+      seen = step.pane;
+      continue;
+    }
     if (step.kind === "bring") {
       terminals = term.reduce(terminals, { type: "select", key: step.key, focus: false });
       continue;
@@ -260,6 +264,19 @@ test("Here shows the session's own terminal: a re-attach relaunching it with foc
   assert.deepEqual(ws.paneStep(1, 1, 2), { kind: "bring", key: 2 });
   assert.deepEqual(ws.paneStep(2, 2, 2), { kind: "none" });
   assert.deepEqual(ws.paneStep(2, 2, undefined), { kind: "none" });
+  assert.deepEqual(ws.paneStep(2, 3, undefined, true), { kind: "stay", pane: 3 }, "the pane moved because its terminal closed");
+  assert.deepEqual(ws.paneStep(undefined, 3, undefined, true), { kind: "follow", pane: 3 }, "nothing was seen: the first pane is followed");
+
+  // *End session…* on A, with F beside it in the pane: A's terminal closes and the pane moves to F by
+  // itself. The strip stays on A, which now shows Ended with Resume here, instead of jumping to F.
+  let ending = term.reduce(term.INITIAL_STATE, { type: "open", key: 1, spec: claude(F), placement: "pane", at: 0 });
+  ending = term.reduce(ending, { type: "open", key: 2, spec: claude(A), placement: "pane", at: 0 });
+  ending = term.reduce(ending, { type: "status", key: 2, status: { kind: "running" } });
+  ending = term.reduce(ending, { type: "close", key: 2 });
+  assert.equal(ending.pane, 1, "the pane shows F now");
+  tab = settle({ terminals: ending, selected: A, seen: 2 });
+  assert.equal(tab.selected, A, "A stays selected");
+  assert.deepEqual(ws.areaOf(row(A, { live: false, endedAt: NOW }), resume.owningTerminals(tab.terminals.entries).get(A), NOW), { kind: "ended" }, "and its area covers F's terminal, Ended");
 
   // The area only draws: the one place that selects is the Sessions tab's effect, beside the follow.
   const drawn = fs.readFileSync(path.join(renderer, "sessions", "TerminalArea.tsx"), "utf8");
@@ -267,7 +284,7 @@ test("Here shows the session's own terminal: a re-attach relaunching it with foc
   assert.match(drawn, /const misplaced = paneToShow\(area, terminals\.state\.pane\);/);
   assert.doesNotMatch(drawn, /\.select\b|selectTerminal/, "TerminalArea selects no terminal");
   const sessionsTab = fs.readFileSync(path.join(renderer, "tabs", "SessionsTab.tsx"), "utf8");
-  assert.match(sessionsTab, /const step = paneStep\(paneSeen\.current, key, ownerKey\);/);
+  assert.match(sessionsTab, /const step = paneStep\(seen, key, ownerKey, seen !== undefined && !paneRef\.current\.some\(\(e\) => e\.key === seen\)\);/);
   assert.match(sessionsTab, /if \(step\.kind === "bring"\) selectTerminal\(step\.key, \{ focus: false \}\);/);
   assert.match(drawn, /data-misplaced=\{misplaced !== undefined \|\| undefined\}/);
   const css = fs.readFileSync(path.join(renderer, "styles", "sessions.css"), "utf8");

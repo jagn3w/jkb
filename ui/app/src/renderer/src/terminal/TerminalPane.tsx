@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 
-import { paneEntries } from "./state";
+import { mayBeLive, paneEntries } from "./state";
 import { RestartButton, StatusNote, TargetBadge } from "./TerminalChrome";
 import { useTerminals } from "./TerminalProvider";
 import { TerminalView } from "./TerminalView";
@@ -16,6 +16,8 @@ import { TerminalView } from "./TerminalView";
  * visible one once a resize settles. Each session's host element is put in its own slot here once
  * and never moved, so this component must stay mounted while the tab is: a state that shows
  * something else in the terminal area covers it rather than unmounting it.
+ *
+ * Its bar has no × while the program may run: ending a working session is never one click.
  */
 export function TerminalPane(): React.JSX.Element {
   const terminals = useTerminals();
@@ -45,15 +47,20 @@ export function TerminalPane(): React.JSX.Element {
             <TargetBadge target={selected.spec.target} />
             <span className="spacer" />
             <RestartButton entry={selected} />
-            <button
-              type="button"
-              className="terminal-close"
-              aria-label={`Close ${selected.spec.title}`}
-              title="Close (signals its program to end; in the container, from inside it)"
-              onClick={() => terminals.close(selected.key)}
-            >
-              ×
-            </button>
+            {/* No × while its program may run: a Claude session ends only through *End session…* in
+                the header's ⋯ menu, behind a confirm (the integrated terminal design, "Ending a
+                working session is never one click"). Once it has ended, × only takes the tab away. */}
+            {!mayBeLive(selected.status) && (
+              <button
+                type="button"
+                className="terminal-close"
+                aria-label={`Close ${selected.spec.title}`}
+                title="Close this ended terminal (its program has already ended)"
+                onClick={() => void terminals.close(selected.key)}
+              >
+                ×
+              </button>
+            )}
           </>
         )}
       </header>
