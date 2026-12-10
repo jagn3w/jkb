@@ -20,6 +20,7 @@ export function runBlocked(preview: ExecPreview | undefined): string | undefined
   if (preview.request.state !== "pending") return `${preview.request.id} is ${preview.request.state}`;
   if (preview.problem !== undefined) return preview.problem;
   if (preview.hostDir === undefined) return "The directory could not be resolved";
+  if (preview.nonce === undefined) return "This preview names no nonce for Run: restart the app";
   return undefined;
 }
 

@@ -98,6 +98,8 @@ export function noDiffProblem(diff: DiffAnswer | undefined): string {
 
 /** How many previews run at once (a preview pins twice, asks the remote and diffs a whole tree). */
 export const PREVIEWS_AT_ONCE = 2;
+/** How many requests' latest preview nonces are kept; the oldest go first. */
+export const PREVIEWS_KEPT = 500;
 
 /** A counting semaphore: `acquire` waits, first come first served, while `limit` are held. */
 export class Semaphore {
@@ -300,6 +302,12 @@ export class ExecRunner {
   private readonly taken = new Set<string>();
   /** The previews running now; the rest wait ([`PREVIEWS_AT_ONCE`]). */
   private readonly previews = new Semaphore(PREVIEWS_AT_ONCE);
+  /**
+   * Each request's latest preview, by its nonce: Run must name it, so a click can only run the
+   * request whose preview is on screen, and only that preview — never another request's that a
+   * window still showed for a frame, nor one replaced since by *Check again*.
+   */
+  private readonly previewed = new Map<string, string>();
   readonly runner: string;
 
   constructor(private readonly deps: ExecRunnerDeps) {
@@ -425,7 +433,13 @@ export class ExecRunner {
     // jkb and git over a whole tree, and how many requests are pending is up to the sessions.
     await this.previews.acquire();
     try {
-      return await this.previewNow(id);
+      const shown = await this.previewNow(id);
+      if (!shown.ok) return shown;
+      const nonce = randomUUID();
+      this.previewed.set(id, nonce);
+      // Kept for the requests previewed lately only: a nonce is good until the next preview anyway.
+      if (this.previewed.size > PREVIEWS_KEPT) this.previewed.delete(this.previewed.keys().next().value as string);
+      return { ok: true, value: { ...shown.value, nonce } };
     } finally {
       this.previews.release();
     }
@@ -528,16 +542,21 @@ export class ExecRunner {
   async run(rawId: unknown, rawShown: unknown): Promise<TerminalResult<ExecStarted>> {
     const id = execId(rawId);
     if (id === undefined) return { ok: false, error: `not a run request id: ${JSON.stringify(rawId)}` };
-    const shown = rawShown as { hostDir?: unknown; program?: unknown } | null;
+    const shown = rawShown as { hostDir?: unknown; program?: unknown; preview?: unknown } | null;
     if (
       typeof shown !== "object" ||
       shown === null ||
       typeof shown.hostDir !== "string" ||
-      (shown.program !== undefined && typeof shown.program !== "string")
+      (shown.program !== undefined && typeof shown.program !== "string") ||
+      typeof shown.preview !== "string"
     ) {
-      return { ok: false, error: "Run names what its preview showed: the directory, and the host program for a host run" };
+      return { ok: false, error: "Run names what its preview showed: the preview, the directory, and the host program for a host run" };
     }
     if (this.taken.has(id)) return { ok: false, error: `${id} has already been run from this app` };
+    // Only the request's latest preview: nothing is refused, the window just shows it again.
+    if (this.previewed.get(id) !== shown.preview) {
+      return { ok: false, error: `${id}'s preview on screen is not its latest: check it again before Run` };
+    }
     this.taken.add(id);
     let begun = false;
     try {

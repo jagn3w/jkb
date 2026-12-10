@@ -203,6 +203,11 @@ export interface ExecPreview {
   readonly verdict?: { readonly state: "match" } | { readonly state: "no_repo" } | { readonly state: "changed"; readonly message: string };
   /** Why Run would not start now, when it would not. Run is disabled while there is one. */
   readonly problem?: string;
+  /**
+   * This preview, as Run must name it: main runs a request only for its latest preview, so a click
+   * cannot act on another request's preview, or on one *Check again* has replaced.
+   */
+  readonly nonce?: string;
 }
 
 /** A program file as the queue shows it: read without following a link, capped. */
@@ -262,8 +267,10 @@ export interface ExecBridge {
    * run, a spawn that failed).
    * `shown` is what its preview showed (`hostDir`, and `program` for a host run): if the request now
    * resolves to anything else, it is refused rather than run somewhere the operator was not shown.
+   * `preview` is that preview's `nonce`: anything but the request's latest is answered with an error
+   * and nothing runs.
    */
-  run(id: string, shown: { readonly hostDir: string; readonly program?: string }): Promise<TerminalResult<ExecStarted>>;
+  run(id: string, shown: { readonly hostDir: string; readonly program?: string; readonly preview: string }): Promise<TerminalResult<ExecStarted>>;
   /** Request `id`'s whole log (its last 8 MiB), read by main from the path main names: *Open full log*. */
   log(id: string): Promise<TerminalResult<ExecLog>>;
   /**

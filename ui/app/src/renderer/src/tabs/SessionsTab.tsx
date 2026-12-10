@@ -13,6 +13,7 @@ import {
 
 import { RequestsPanel, OutputView, ReviewRun } from "../executions/RequestsPane";
 import { useRequests } from "../executions/RequestsProvider";
+import { afterDecline, afterRun, reviewKey, reviewTarget } from "../executions/review";
 import { TimelinePane } from "../executions/TimelinePane";
 import { useNavigation } from "../navigation";
 import { AgentsRules } from "../sessions/AgentsRules";
@@ -56,7 +57,8 @@ type PlaceRead = { readonly ok: true; readonly place: GitPlace } | { readonly ok
 
 /** What floats over the terminal: never resizing it. */
 type Overlay =
-  | { readonly kind: "review"; readonly id: string }
+  /** `held`: the request as the review last acted on it, shown once it has left the open list. */
+  | { readonly kind: "review"; readonly id: string; readonly held?: ExecView }
   | { readonly kind: "output"; readonly id: string }
   | { readonly kind: "timeline" }
   | { readonly kind: "holds" };
@@ -330,7 +332,7 @@ export function SessionsTab(): React.JSX.Element {
     // `root` is the host's spelling (main read git there); the shell runs in the container.
     terminals.open({ target: "container", cwd: containerPathOf(root, roots) ?? roots.containerRepos, argv: [], title: "shell" }, "drawer");
   };
-  const reviewed = overlay?.kind === "review" ? (requests.open ?? []).find((v) => v.id === overlay.id) : undefined;
+  const reviewed = overlay?.kind === "review" ? reviewTarget(requests.open, overlay) : undefined;
 
   return (
     <div className="sessions-tab">
@@ -468,9 +470,16 @@ export function SessionsTab(): React.JSX.Element {
                       </button>
                     </div>
                   ) : (
-                    <ReviewRun request={reviewed} onClose={() => setOverlay(undefined)} />
+                    // Keyed by the request: another request's review starts from nothing.
+                    <ReviewRun
+                      key={reviewKey(overlay)}
+                      request={reviewed}
+                      onClose={() => setOverlay(undefined)}
+                      onStarted={(id) => setOverlay(afterRun(id))}
+                      onDeclined={(v) => setOverlay(afterDecline(v))}
+                    />
                   ))}
-                {overlay.kind === "output" && <OutputView id={overlay.id} onClose={() => setOverlay(undefined)} />}
+                {overlay.kind === "output" && <OutputView key={reviewKey(overlay)} id={overlay.id} onClose={() => setOverlay(undefined)} />}
                 {overlay.kind === "holds" && card !== undefined && (
                   <HoldsList card={card} onTask={(uid) => void openTask(uid)} onClose={() => setOverlay(undefined)} />
                 )}

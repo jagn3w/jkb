@@ -212,7 +212,7 @@ function rig({ d = daemon(), h = home(), timing = {}, pid = process.pid, env: ap
     if (shown === undefined) {
       const p = await runner.preview(id);
       const v = p.ok ? p.value : {};
-      shown = { hostDir: v.hostDir ?? "", ...(v.program === undefined ? {} : { program: v.program }) };
+      shown = { hostDir: v.hostDir ?? "", ...(v.program === undefined ? {} : { program: v.program }), preview: v.nonce ?? "" };
     }
     return runAsShown(id, shown);
   };
@@ -278,11 +278,38 @@ test("a relative program runs from the request's directory; a bare name is found
   assert.equal(missing.state, "pending", "a program that cannot be found refuses nothing: the operator declines");
 });
 
+test("Run names the request's latest preview: another request's, or one replaced by Check again, runs nothing", async () => {
+  const { d, h, runner, issued } = rig();
+  // Two requests in one directory: their previews show the same directory and program, which is
+  // all Run compared before.
+  const a = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  const b = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  const pa = (await runner.preview(a.id)).value;
+  const pb = (await runner.preview(b.id)).value;
+  assert.match(pa.nonce, /^[0-9a-f-]{36}$/);
+  assert.notEqual(pa.nonce, pb.nonce);
+  assert.equal(pa.hostDir, pb.hostDir, "the same directory: only the nonce tells them apart");
+  const crossed = await runner.run(b.id, { hostDir: pa.hostDir, program: pa.program, preview: pa.nonce });
+  assert.equal(crossed.ok, false);
+  assert.match(crossed.error, /not its latest/);
+  assert.equal(b.state, "pending", "nothing refused: the window just checks again");
+  const missing = await runner.run(b.id, { hostDir: pb.hostDir, program: pb.program });
+  assert.match(missing.error, /names what its preview showed/);
+  const again = (await runner.preview(b.id)).value;
+  const stale = await runner.run(b.id, { hostDir: pb.hostDir, program: pb.program, preview: pb.nonce });
+  assert.match(stale.error, /not its latest/, "Check again replaced it");
+  assert.deepEqual(issued, []);
+  const ran = await runner.run(b.id, { hostDir: again.hostDir, program: again.program, preview: again.nonce });
+  assert.equal(ran.ok, true, ran.error);
+  assert.equal(a.state, "pending", "A was never run");
+  await until(() => b.state === "finished", "the finish");
+});
+
 test("a second run of one request is refused while the first is live, and after it ends", async () => {
   const { d, h, runner, issued } = rig();
   const row = d.add({ dir: h.repo, argv: ["/bin/sh", "-c", "sleep 0.3"] });
-  const { hostDir, program } = (await runner.preview(row.id)).value;
-  const shown = { hostDir, program };
+  const { hostDir, program, nonce } = (await runner.preview(row.id)).value;
+  const shown = { hostDir, program, preview: nonce };
   const [first, second] = await Promise.all([runner.run(row.id, shown), runner.run(row.id, shown)]);
   assert.equal(row.state, "running", "the second was refused while the first was live");
   assert.equal(first.ok, true, first.error);
@@ -414,7 +441,7 @@ test("a directory swapped for a link after the pin and the begin, before the spa
     fs.renameSync(sub, `${sub}.old`);
     fs.symlinkSync(outside, sub);
   });
-  const r = await runner.run(row.id, { hostDir: preview.hostDir, program: preview.program });
+  const r = await runner.run(row.id, { hostDir: preview.hostDir, program: preview.program, preview: preview.nonce });
   assert.equal(r.ok, false);
   assert.match(r.error, /began, but nothing started: .*no longer the directory that was pinned/);
   assert.match((await runner.run(row.id)).error, /already been run/, "the gate stays held");
@@ -448,7 +475,7 @@ test("a swap the spawn-time check misses is caught by the launcher: nothing runs
     fs.mkdirSync(sub);
     fs.writeFileSync(path.join(sub, "go.sh"), `#!/bin/sh\ntouch ${ran}\n`, { mode: 0o755 });
   });
-  const r = await runner.run(row.id, { hostDir: preview.hostDir, program: preview.program });
+  const r = await runner.run(row.id, { hostDir: preview.hostDir, program: preview.program, preview: preview.nonce });
   assert.equal(r.ok, true, `main's own check was fooled: ${r.error}`);
   await until(() => row.state === "finished", "the finish");
   assert.equal(row.outcome, "interrupted");
@@ -533,7 +560,7 @@ test("a run whose directory resolves differently than its preview showed is refu
   assert.equal(preview.value.hostDir, path.join(h.repo, "one"));
   fs.rmSync(path.join(h.repo, "alias"));
   fs.symlinkSync(path.join(h.repo, "two"), path.join(h.repo, "alias"));
-  const r = await runner.run(row.id, { hostDir: preview.value.hostDir, program: preview.value.program });
+  const r = await runner.run(row.id, { hostDir: preview.value.hostDir, program: preview.value.program, preview: preview.value.nonce });
   assert.equal(r.ok, false);
   assert.match(r.error, /not what the preview showed/);
   assert.equal(row.refuse_reason, "tree_changed");

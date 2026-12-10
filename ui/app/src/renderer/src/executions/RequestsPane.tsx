@@ -28,6 +28,7 @@ import { commandLine, dirTailShown, historyStatus, runDuration } from "./command
 import { DiffPre, EscapedPre, Segments } from "./Escaped";
 import { ClickGate, declineOp, listAll, runBlocked } from "./queue";
 import { useRequests } from "./RequestsProvider";
+import { argvFreshness } from "./review";
 import { FINISHED_SHOWN, enoughFinished, requestsShown, showMore } from "./shown";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
@@ -47,6 +48,10 @@ export function useArgvSummary(request: ExecView): ArgvSummary | undefined {
   const words = request.argv.join("\0");
   const parsed = useMemo(() => parseArgv(words.split("\0")), [words]);
   const key = `${request.id}:${request.state}`;
+  // A request still open is read again on every change the feed announces, so a card's Peek says
+  // "already approved" or "changed since" as soon as the review overlay would.
+  const { version } = useRequests();
+  const fresh = argvFreshness(request.state, version);
   const [facts, setFacts] = useState<ArgvFacts>(() => FACTS.get(key) ?? {});
   useEffect(() => {
     if (parsed === undefined) return;
@@ -74,7 +79,7 @@ export function useArgvSummary(request: ExecView): ArgvSummary | undefined {
     return () => {
       live = false;
     };
-  }, [parsed, key, request.id, request.state]);
+  }, [parsed, key, request.id, request.state, fresh]);
   return parsed === undefined ? undefined : summarize(parsed, facts);
 }
 
@@ -289,8 +294,22 @@ function RunRow({ request, onOpen, unseen = false }: { readonly request: ExecVie
  * warnings, the timeout and the diff). Run is here only, enabled once the preview has loaded, and
  * pressed by pointer only: it takes no keyboard focus, and a keyboard press of it does nothing.
  * Nothing advances to the next request on its own. Decline needs a note.
+ *
+ * Its state is one request's: mount it with `key={request.id}`, so a review of another request
+ * never shows this one's start, error, note or busy buttons. `onStarted`: the run began (show its
+ * output); `onDeclined`: the request as declined, which has left the open list.
  */
-export function ReviewRun({ request, onClose }: { readonly request: ExecView; readonly onClose: () => void }): React.JSX.Element {
+export function ReviewRun({
+  request,
+  onClose,
+  onStarted,
+  onDeclined,
+}: {
+  readonly request: ExecView;
+  readonly onClose: () => void;
+  readonly onStarted?: (id: string) => void;
+  readonly onDeclined?: (request: ExecView) => void;
+}): React.JSX.Element {
   const requests = useRequests();
   const summary = useArgvSummary(request);
   const { jump } = useJump(request.session);
@@ -322,15 +341,19 @@ export function ReviewRun({ request, onClose }: { readonly request: ExecView; re
   const blocked = request.state === "pending" ? runBlocked(preview) : `${request.id} is ${request.state}`;
 
   const run = (): void => {
-    if (preview === undefined || blocked !== undefined || !GATE.take(request.id)) return;
+    // Only this request's own preview: never one still on screen from another.
+    if (preview === undefined || preview.request.id !== request.id || preview.nonce === undefined) return;
+    if (blocked !== undefined || !GATE.take(request.id)) return;
     setBusy(true);
     void (async () => {
       const r = await window.jkb.exec.run(request.id, {
         hostDir: preview.hostDir ?? "",
         ...(preview.program === undefined ? {} : { program: preview.program }),
+        preview: preview.nonce as string,
       });
       if (r.ok) {
         setStarted(r.value);
+        onStarted?.(r.value.id);
       } else {
         GATE.release(request.id);
         setBusy(false);
@@ -353,6 +376,7 @@ export function ReviewRun({ request, onClose }: { readonly request: ExecView; re
       const answered = r.ok ? decodeExecRequest(r.value) : r;
       if (answered.ok) {
         setDeclined(true);
+        onDeclined?.(answered.value);
       } else {
         GATE.release(request.id);
         setBusy(false);
