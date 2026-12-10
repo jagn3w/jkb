@@ -955,3 +955,183 @@ fn a_row_repeated_across_pages_is_listed_once() {
         [("b", "1", 2), ("c", "1", 3), ("a", "1", 4), ("a", "2", 4)]
     );
 }
+
+/// An edge for an asked-for sweep (`jkb notify sweep`): no owner, no inbox, began now.
+fn asked<'a>(backend: &'a dyn Backend, instance: &str, probe: &'a dyn Fn(u32) -> Fact) -> Edge<'a> {
+    Edge {
+        began: std::time::Instant::now(),
+        backend,
+        owner: String::new(),
+        instance: instance.into(),
+        inbox: None,
+        probe,
+    }
+}
+
+/// Every row of the registry, as (session, pid, end reason), sorted.
+fn registry(b: &dyn Backend) -> Vec<(String, String, Option<String>)> {
+    let Response::ClaudeSessions { sessions, .. } = b
+        .call(Request::SessionList {
+            all: true,
+            after: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected sessions")
+    };
+    let mut rows: Vec<_> = sessions
+        .into_iter()
+        .map(|s| (s.session, s.pid, s.end_reason))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// **The asked-for sweep** (`jkb notify sweep`, the session registry design): with no session
+/// starting it exempts none, so a dead process of this instance is ended whatever its session — even
+/// the one id the hook's own sweep would have spared — and it reports each session it ended. A live
+/// process of this instance, another container's row and a pid-less row are never touched, and their
+/// notifications stay up.
+#[test]
+fn an_asked_for_sweep_ends_this_instance_s_dead_rows_and_reports_them() {
+    let b = backend();
+    let me = "c7b8#pid:[2]/pid:[9]";
+    register(&b, "dead", "10", me);
+    register(&b, "new", "11", me);
+    register(&b, "live", "20", me);
+    register(&b, "elsewhere", "10", "d9e0#pid:[1]/pid:[1]");
+    register(&b, "no-pid", "", me);
+    post(&b, "dead", "10", me);
+    post(&b, "live", "20", me);
+
+    let probe = |pid| if pid == 20 { Fact::Yes } else { Fact::No };
+    let swept = super::sweep(&asked(&b, me, &probe), None);
+    assert!(swept.failures.is_empty(), "{:?}", swept.failures);
+    let mut ended = swept.ended.clone();
+    ended.sort();
+    assert_eq!(
+        ended,
+        ["dead", "new"],
+        "the dead rows of this instance, none exempt"
+    );
+    let gone = Some("gone".to_owned());
+    assert_eq!(
+        registry(&b),
+        [
+            ("dead".into(), "10".into(), gone.clone()),
+            ("elsewhere".into(), "10".into(), None),
+            ("live".into(), "20".into(), None),
+            ("new".into(), "11".into(), gone),
+            ("no-pid".into(), String::new(), None),
+        ]
+    );
+    assert_eq!(
+        open(&b),
+        ["live"],
+        "the dead session's notification comes down"
+    );
+
+    // The hook's sweep, at the start of "new", spares that one session: the exemption is the hook's.
+    let b = backend();
+    register(&b, "new", "11", me);
+    let failures = handle(
+        &session_start(),
+        &Edge {
+            began: std::time::Instant::now(),
+            backend: &b,
+            owner: "30".into(),
+            instance: me.into(),
+            probe: &probe,
+            inbox: None,
+        },
+    );
+    assert!(failures.is_empty(), "{failures:?}");
+    assert!(
+        registry(&b).iter().all(|(_, _, r)| r.is_none()),
+        "{:?}",
+        registry(&b)
+    );
+}
+
+/// A backend whose listed row ends by its own `SessionEnd` the moment the sweep has listed it: the
+/// sweep's `session.gone` then finds no live row to end.
+struct EndedMidSweep {
+    inner: LocalBackend,
+    fired: Cell<bool>,
+}
+
+impl Backend for EndedMidSweep {
+    fn call(&self, request: Request) -> Result<Response, ApiError> {
+        let listing = matches!(request, Request::SessionList { .. });
+        let out = self.inner.call(request);
+        if listing && !self.fired.replace(true) {
+            self.inner
+                .call(Request::SessionEnded {
+                    session: "s1".into(),
+                    reason: "prompt_input_exit".into(),
+                    pid: "10".into(),
+                    instance: "host".into(),
+                })
+                .unwrap();
+        }
+        out
+    }
+}
+
+/// What the sweep reports is what the daemon ended, not what it asked: a row the compare-and-set
+/// refuses — ended by its own process between the listing and the verdict — is not reported, and
+/// keeps its own end reason. A row resumed under a new process in that window stays live, through
+/// the new process's row.
+#[test]
+fn an_asked_for_sweep_reports_only_what_the_daemon_ended() {
+    let inner = backend();
+    register(&inner, "s1", "10", "host");
+    let b = EndedMidSweep {
+        inner,
+        fired: Cell::new(false),
+    };
+    let swept = super::sweep(&asked(&b, "host", &|_| Fact::No), None);
+    assert!(swept.failures.is_empty(), "{:?}", swept.failures);
+    assert!(swept.ended.is_empty(), "{:?}", swept.ended);
+    assert_eq!(
+        registry(&b.inner),
+        [(
+            "s1".into(),
+            "10".into(),
+            Some("prompt_input_exit".to_owned())
+        )]
+    );
+
+    let inner = backend();
+    register(&inner, "s1", "10", "host");
+    let b = RegistryResumedMidSweep {
+        inner,
+        fired: Cell::new(false),
+    };
+    let probe = |pid| if pid == 10 { Fact::No } else { Fact::Yes };
+    let swept = super::sweep(&asked(&b, "host", &probe), None);
+    assert!(swept.failures.is_empty(), "{:?}", swept.failures);
+    assert_eq!(
+        live_sessions(&b.inner),
+        ["s1"],
+        "the resumed process holds it"
+    );
+}
+
+/// What `jkb notify sweep` prints: each session once, one per line, or `{"ended": [...]}`; nothing,
+/// or an empty list, when it ended none.
+#[test]
+fn the_asked_for_sweep_prints_each_session_it_ended_once() {
+    let swept = super::Swept {
+        ended: vec!["a".into(), "b".into(), "a".into()],
+        failures: Vec::new(),
+    };
+    assert_eq!(super::swept_text(&swept, false).unwrap(), "a\nb\n");
+    assert_eq!(
+        super::swept_text(&swept, true).unwrap(),
+        "{\"ended\":[\"a\",\"b\"]}\n"
+    );
+    let none = super::Swept::default();
+    assert_eq!(super::swept_text(&none, false).unwrap(), "");
+    assert_eq!(super::swept_text(&none, true).unwrap(), "{\"ended\":[]}\n");
+}

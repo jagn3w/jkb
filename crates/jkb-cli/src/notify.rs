@@ -30,6 +30,8 @@
 //! `SessionEnd` sends `session.ended`, every `notify.event` marks its process running, and the same
 //! sweep ends the processes it proves gone (`session.list`, `session.gone`) — the only way a killed
 //! `claude` or a restarted container, which send no `SessionEnd` (measured), is ever recorded as ended.
+//! `jkb notify sweep` runs that same sweep on request, with no session starting (the app runs it in
+//! the container at its start and from the Sessions tab's *Check again*).
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -66,7 +68,8 @@ const LOG_CAP_BYTES: u64 = 256 * 1024;
 /// Run a `jkb notify` verb. `hook` never fails: it logs its failures rather than returning them.
 ///
 /// # Errors
-/// `sessions`: the daemon could not be reached or refused.
+/// `sessions`: the daemon could not be reached or refused. `sweep`: the daemon could not be reached,
+/// or a step of the sweep failed or ran out of time (each is printed on stderr first).
 pub fn run(cmd: &NotifyCmd, json: bool) -> Result<()> {
     match cmd {
         NotifyCmd::Events => {
@@ -77,8 +80,68 @@ pub fn run(cmd: &NotifyCmd, json: bool) -> Result<()> {
         NotifyCmd::Topic => println!("{}", jkb_core::notify::TOPIC),
         NotifyCmd::Hook => hook(),
         NotifyCmd::Sessions { all, live_ids } => sessions(*all, *live_ids, json)?,
+        NotifyCmd::Sweep => sweep_now(json)?,
     }
     Ok(())
+}
+
+/// `jkb notify sweep`: the `SessionStart` sweep, asked for (the session registry design, "A sweep
+/// can be asked for, not only run at a start"). The hook's own [`sweep`] — the same verdicts, the
+/// same compare-and-set `session.gone`, the same budget measured from this command's start, the same
+/// paging — with no session to exempt, because none is starting.
+fn sweep_now(json: bool) -> Result<()> {
+    let began = Instant::now();
+    let url = crate::remote::daemon_url();
+    // The hook's client: the container credential outside the sandbox, the hook's deadlines.
+    let backend = crate::remote::client(&url, crate::remote::Purpose::Hook)
+        .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    let swept = sweep(
+        &Edge {
+            began,
+            backend: &backend,
+            // A sweep sends nothing in its own name: no owner, no inbox.
+            owner: String::new(),
+            instance: instance(),
+            inbox: None,
+            probe: &crate::owner::pid_alive,
+        },
+        None,
+    );
+    print!("{}", swept_text(&swept, json)?);
+    for failure in &swept.failures {
+        eprintln!("jkb notify sweep: {failure}");
+    }
+    if swept.failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "the sweep did not finish cleanly ({} failure(s) above)",
+            swept.failures.len()
+        )
+    }
+}
+
+/// What `jkb notify sweep` prints: each session whose process row it ended, once, one per line, or
+/// `{"ended": [...]}`. A row, not necessarily the session: another process may still hold it.
+fn swept_text(swept: &Swept, json: bool) -> Result<String> {
+    let mut ended: Vec<&str> = Vec::new();
+    for s in &swept.ended {
+        if !ended.contains(&s.as_str()) {
+            ended.push(s);
+        }
+    }
+    if json {
+        return Ok(format!(
+            "{}\n",
+            serde_json::to_string(&serde_json::json!({ "ended": ended }))?
+        ));
+    }
+    let mut out = String::new();
+    for s in ended {
+        out.push_str(s);
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// `jkb notify sessions`: the session registry, as the daemon holds it.
@@ -507,13 +570,20 @@ fn handle(raw: &str, edge: &Edge<'_>) -> Vec<String> {
         }
     }
     if ask.sweep {
-        failures.extend(sweep(edge, &ask.session));
+        failures.extend(sweep(edge, Some(&ask.session)).failures);
     }
     failures
 }
 
 fn failure(op: &str, e: &ApiError) -> String {
     format!("{op}: {:?}: {}", e.code, e.message)
+}
+
+/// What a sweep did: the sessions whose row it ended, in order, and what failed.
+#[derive(Debug, Default)]
+struct Swept {
+    ended: Vec<String>,
+    failures: Vec<String>,
 }
 
 const OUT_OF_TIME: &str = "the sweep ran out of time; the next session resumes it";
@@ -526,13 +596,18 @@ const OUT_OF_TIME: &str = "the sweep ran out of time; the next session resumes i
 /// What each verdict was computed from goes back with its request: the daemon acts only if the record
 /// still names that owner in that instance, so a session resumed since the listing is spared.
 ///
-/// **The invoking session's own registry rows are never judged.** It is running — this is its start —
-/// so an earlier process of it proved dead (it was killed, then resumed) must not leave it recorded as
-/// ended if its own `session.started` was just lost (stage-1 review). A later sweep, from another
-/// session, ends that row, by which time this process's own row is live.
-fn sweep(edge: &Edge<'_>, own: &str) -> Vec<String> {
+/// **The starting session's own registry rows are never judged** (`starting`). It is running — this is
+/// its start — so an earlier process of it proved dead (it was killed, then resumed) must not leave it
+/// recorded as ended if its own `session.started` was just lost (stage-1 review). A later sweep, from
+/// another session, ends that row, by which time this process's own row is live. An asked-for sweep
+/// (`jkb notify sweep`) has no session starting, so it passes `None` and exempts none.
+///
+/// Returns the sessions whose row it ended (a `session.gone` the daemon answered `ended`), in order,
+/// and its failures.
+fn sweep(edge: &Edge<'_>, starting: Option<&str>) -> Swept {
     let started = edge.began;
     let mut failures = Vec::new();
+    let mut ended = Vec::new();
     let out_of_time = |failures: &mut Vec<String>, op: &str| {
         let late = started.elapsed() >= TOTAL;
         if late {
@@ -540,9 +615,10 @@ fn sweep(edge: &Edge<'_>, own: &str) -> Vec<String> {
         }
         late
     };
+    let done = |failures: Vec<String>, ended: Vec<String>| Swept { ended, failures };
 
     if out_of_time(&mut failures, "notify.open_sessions") {
-        return failures;
+        return done(failures, ended);
     }
     match edge.backend.call(Request::NotifyOpenSessions {}) {
         Ok(Response::Sessions { sessions }) => {
@@ -552,7 +628,7 @@ fn sweep(edge: &Edge<'_>, own: &str) -> Vec<String> {
                     continue;
                 }
                 if out_of_time(&mut failures, "notify.gone") {
-                    return failures;
+                    return done(failures, ended);
                 }
                 if let Err(e) = edge.backend.call(Request::NotifyGone {
                     session: record.session,
@@ -572,7 +648,7 @@ fn sweep(edge: &Edge<'_>, own: &str) -> Vec<String> {
     let mut after = None;
     loop {
         if out_of_time(&mut failures, "session.list") {
-            return failures;
+            return done(failures, ended);
         }
         let next = match edge
             .backend
@@ -580,20 +656,24 @@ fn sweep(edge: &Edge<'_>, own: &str) -> Vec<String> {
         {
             Ok(Response::ClaudeSessions { sessions, next }) => {
                 for row in sessions {
-                    if row.session == own
+                    if starting == Some(row.session.as_str())
                         || verdict(&row.pid, &row.instance, &edge.instance, edge.probe) != Fact::No
                     {
                         continue;
                     }
                     if out_of_time(&mut failures, "session.gone") {
-                        return failures;
+                        return done(failures, ended);
                     }
-                    if let Err(e) = edge.backend.call(Request::SessionGone {
-                        session: row.session,
+                    match edge.backend.call(Request::SessionGone {
+                        session: row.session.clone(),
                         pid: row.pid,
                         instance: row.instance,
                     }) {
-                        failures.push(failure("session.gone", &e));
+                        Ok(Response::SessionGone { ended: true }) => ended.push(row.session),
+                        // The row moved since the listing (the compare-and-set refused): it stands.
+                        Ok(Response::SessionGone { ended: false }) => {}
+                        Ok(other) => failures.push(format!("session.gone: unexpected {other:?}")),
+                        Err(e) => failures.push(failure("session.gone", &e)),
                     }
                 }
                 next
@@ -609,7 +689,7 @@ fn sweep(edge: &Edge<'_>, own: &str) -> Vec<String> {
         };
         match next {
             Some(next) => after = Some(next),
-            None => return failures,
+            None => return done(failures, ended),
         }
     }
 }

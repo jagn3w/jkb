@@ -4146,6 +4146,131 @@ fn the_hook_feeds_the_session_registry_that_notify_sessions_lists() {
     assert!(!log.contains("session."), "{log}");
 }
 
+/// **`jkb notify sweep`, through the real binaries**: a session the hook registered under a process
+/// that has since died is ended and printed; one whose process still runs is left live. Both rows
+/// are this machine's, registered by a hook process exactly as the sweep's own instance is computed,
+/// so this is the path the app takes in the container after its terminals were killed.
+#[test]
+fn notify_sweep_ends_and_prints_the_sessions_whose_process_is_gone() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("jkb.db");
+    let token = dir.path().join("daemon/token");
+    let (_serve, url) = Daemon::start(&db, &token);
+    // A process that has exited (its pid is free; reuse within this test is not a concern), and one
+    // that is running. Neither is the hook's parent, which the hook would refuse as an owner.
+    let mut dead = std::process::Command::new("true").spawn().expect("spawn");
+    dead.wait().expect("wait");
+    let mut alive = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn");
+    let client = |owner: Option<u32>| {
+        let mut cmd = assert_cmd::Command::from_std(jkb_bare());
+        cmd.env("HOME", dir.path())
+            .env("JKB_REMOTE", &url)
+            .env("JKB_REMOTE_TOKEN_FILE", &token)
+            .env_remove("JKB_DB");
+        if let Some(pid) = owner {
+            cmd.env("JKB_HOOK_OWNER", pid.to_string());
+        }
+        cmd
+    };
+    for (session, pid) in [("s-dead", dead.id()), ("s-alive", alive.id())] {
+        client(Some(pid))
+            .args(["notify", "hook"])
+            .write_stdin(
+                serde_json::json!({
+                    "hook_event_name": "SessionStart", "session_id": session, "source": "startup",
+                    "cwd": "/w",
+                })
+                .to_string(),
+            )
+            .assert()
+            .success();
+    }
+    let live = || -> Vec<String> {
+        let out = client(None)
+            .args(["--json", "notify", "sessions"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let v: serde_json::Value = serde_json::from_slice(&out).expect("sessions JSON");
+        let mut ids: Vec<String> = v
+            .as_array()
+            .expect("a list")
+            .iter()
+            .filter_map(|r| r["session"].as_str().map(str::to_owned))
+            .collect();
+        ids.sort();
+        ids
+    };
+    // The second start's own sweep has already ended the dead one (it is not the session starting).
+    // A start makes its row live again, and that start's sweep exempts it: so the dead row is live
+    // for the asked-for sweep to judge.
+    client(Some(dead.id()))
+        .args(["notify", "hook"])
+        .write_stdin(
+            serde_json::json!({
+                "hook_event_name": "SessionStart", "session_id": "s-dead", "source": "resume",
+                "cwd": "/w",
+            })
+            .to_string(),
+        )
+        .assert()
+        .success();
+    assert_eq!(live(), ["s-alive", "s-dead"]);
+
+    let out = client(None)
+        .args(["notify", "sweep"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(String::from_utf8(out).unwrap(), "s-dead\n");
+    assert_eq!(live(), ["s-alive"]);
+
+    // Nothing left to end: it prints nothing, and as JSON an empty list.
+    let out = client(None)
+        .args(["--json", "notify", "sweep"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+        serde_json::json!({ "ended": [] })
+    );
+    let _ = alive.kill();
+    let _ = alive.wait();
+}
+
+/// `jkb notify sweep` is a command, not a hook: a daemon it cannot reach is an error on stderr and a
+/// failing exit, never silence.
+#[test]
+fn notify_sweep_reports_an_unreachable_daemon() {
+    let dir = TempDir::new().expect("tempdir");
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let out = assert_cmd::Command::from_std(jkb_bare())
+        .args(["notify", "sweep"])
+        .env("HOME", dir.path())
+        .env("JKB_REMOTE", closed.to_string())
+        .env_remove("JKB_DB")
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("notify.open_sessions"), "{err}");
+}
+
 /// `subscribe`'s stdout is its event stream, so the `--json` error line every other verb prints is
 /// not added to it — even for its one non-event failure, a backend answering with the wrong response.
 #[test]
