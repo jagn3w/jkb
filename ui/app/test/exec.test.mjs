@@ -1580,48 +1580,98 @@ test("a hint heard while a sync reads the pending list is not undone by that rea
   assert.ok(started.includes("exec-2"));
 });
 
-test("background work never prompts: the prefetch asks for the base non-interactively; opening asks as before", async () => {
-  const h = home();
+/** A base stand-in: offline answers the clean clone's `sha` (source clone), live the remote's. */
+function bases(offlineSha, liveSha) {
   const asked = [];
+  const base = async (dir, o) => {
+    const offline = o?.offline === true;
+    asked.push(offline ? "offline" : "live");
+    return offline
+      ? { state: "verified", sha: offlineSha, ref: "refs/heads/main", source: "clone", url: "git@h:r.git" }
+      : { state: "verified", sha: liveSha, ref: "refs/heads/main", source: "ls-remote", url: "git@h:r.git" };
+  };
+  return { asked, base };
+}
+
+test("the prefetch never asks the network, and an offline base is never shown as verified; opening asks the base once", async () => {
+  const h = home();
+  const b = bases(BASE_SHA, BASE_SHA);
+  const diffs = [];
   const { d, runner } = rig({
     h,
     deps: {
-      base: async (dir, o) => {
-        asked.push(o?.background === true);
-        return o?.background === true ? { state: "unverified", message: "ssh needs a passphrase" } : verified();
+      base: b.base,
+      diff: async (dir, against) => {
+        diffs.push(against);
+        return shownDiff(PIN, dir);
       },
-      diff: async (dir) => shownDiff(PIN, dir),
     },
   });
   const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
   await runner.prefetch(row.id);
-  assert.deepEqual(asked, [true], "the prefetch's base is a background ask");
+  assert.deepEqual(b.asked, ["offline"], "no live ask in the background");
   const opened = (await runner.prefetched(row.id)).value;
-  assert.equal(opened.base.state, "unverified");
+  assert.deepEqual(opened.base, { state: "unverified", message: exec.OFFLINE_BASE }, "the clone's base is not shown as verified");
+  assert.deepEqual(diffs, [BASE_SHA], "the diff is taken against the offline base");
+  // Opening: one live ask; the same commit, so the prefetched diff stands.
   const re = (await runner.recheck(row.id, opened.nonce)).value;
-  assert.deepEqual(re.changed, ["the base was verified on opening, so the diff was taken against it"]);
+  assert.equal(re.holds, true);
+  assert.deepEqual(b.asked, ["offline", "live"], "exactly one base ask on opening");
+  assert.deepEqual(diffs, [BASE_SHA], "no diff recomputed");
   assert.equal(re.preview.base.state, "verified");
-  assert.deepEqual(asked, [true, false, false], "opening asks it as before");
-  await runner.preview(row.id);
-  assert.equal(asked.at(-1), false, "a window's preview is never a background ask");
-
-  // The machine's base: a background ask runs with the non-interactive environment.
-  const envFile = path.join(h.h, "env-seen");
-  const q = (s) => `'${s.replaceAll("'", "'\\''")}'`;
-  fs.writeFileSync(
-    path.join(h.h, ".cargo", "bin", "jkb"),
-    `#!/bin/sh\nprintf '%s|%s|%s|%s\\n' "$GIT_SSH_COMMAND" "$SSH_ASKPASS_REQUIRE" "$GIT_TERMINAL_PROMPT" "$GCM_INTERACTIVE" >> ${q(envFile)}\nprintf '%s\\n' '{"dir":"/r","unverified":{"message":"m"}}'\n`,
-    { mode: 0o755 },
-  );
-  const env = { ...process.env };
-  delete env.GIT_SSH_COMMAND;
-  delete env.SSH_ASKPASS_REQUIRE;
-  delete env.GCM_INTERACTIVE;
-  const base = exec.machineBase(h.h, update.machineRunner(h.h, env), path.join(h.h, "no-clone"), update.machineRunner(h.h, exec.backgroundGitEnv(env)));
-  await base(h.repo, { background: true });
-  await base(h.repo);
-  const seen = fs.readFileSync(envFile, "utf8").trim().split("\n");
-  assert.equal(seen[0], "ssh -o BatchMode=yes|never|0|never", "the prefetch's ls-remote cannot prompt");
-  assert.equal(seen[1], "||0|", "a window's ask is as before");
-  assert.equal(exec.backgroundGitEnv({ GIT_SSH_COMMAND: "ssh -i k" }).GIT_SSH_COMMAND, "ssh -i k -o BatchMode=yes", "an ssh command of the operator's own is kept");
+  assert.equal(re.preview.base.source, "ls-remote", "the live answer is what is shown");
 });
+
+test("a base that moved since the prefetch recomputes the diff with the one live answer, says so, and Run takes the new nonce", async () => {
+  const h = home();
+  const LIVE = "f".repeat(40);
+  const b = bases(BASE_SHA, LIVE);
+  const diffs = [];
+  const { d, runner } = rig({
+    h,
+    deps: {
+      base: b.base,
+      diff: async (dir, against) => {
+        diffs.push(against);
+        return shownDiff(PIN, dir);
+      },
+    },
+  });
+  const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  await runner.prefetch(row.id);
+  const opened = (await runner.prefetched(row.id)).value;
+  const re = (await runner.recheck(row.id, opened.nonce)).value;
+  assert.equal(re.holds, false);
+  assert.deepEqual(re.changed, ["the base moved since the preview was prepared"]);
+  assert.deepEqual(diffs, [BASE_SHA, LIVE], "the diff taken again, against the live base");
+  assert.deepEqual(b.asked, ["offline", "live"], "the recomputed preview reuses the one live answer");
+  assert.equal(re.preview.diff.against, LIVE);
+  assert.equal(re.preview.base.sha, LIVE);
+  const shown = (p) => ({ hostDir: p.hostDir, program: p.program, preview: p.nonce });
+  assert.match((await runner.run(row.id, shown(opened))).error, /not its latest/);
+  const ran = await runner.run(row.id, shown(re.preview));
+  assert.equal(ran.ok, true, ran.error);
+  await finished(d, row.id);
+});
+
+test("a window's preview and a full recompute ask the base live once; the machine's offline ask passes --offline", async () => {
+  const h = home();
+  const b = bases(BASE_SHA, BASE_SHA);
+  const { d, runner } = rig({ h, deps: { base: b.base, diff: async (dir) => shownDiff(PIN, dir) } });
+  const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  await runner.preview(row.id);
+  assert.deepEqual(b.asked, ["live"]);
+  // A re-check that has nothing kept to compare computes in full, asking once.
+  b.asked.length = 0;
+  await runner.recheck(row.id, "not-the-kept-nonce");
+  assert.deepEqual(b.asked, ["live"]);
+
+  const noClone = path.join(h.h, "no-clone");
+  const machine = exec.machineBase(h.h, update.machineRunner(h.h, process.env), noClone);
+  await machine(h.repo, { offline: true });
+  await machine(h.repo);
+  const calls = h.pinCalls().filter((c) => c.includes("exec base"));
+  assert.equal(calls.at(-2), `--json exec base --dir ${h.repo} --offline`);
+  assert.equal(calls.at(-1), `--json exec base --dir ${h.repo}`, "a live ask is as before");
+});
+

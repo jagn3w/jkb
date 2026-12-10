@@ -3472,6 +3472,31 @@ pub fn trusted_base(
     clone: Option<&Path>,
     trusted: &[String],
 ) -> Result<Option<TrustedBase>> {
+    trusted_base_with(dir, clone, trusted, true)
+}
+
+/// [`trusted_base`] without the network: the remote is never asked, so the answer is the clean
+/// clone's `origin/main` ([`BaseSource::Clone`]) or unverified. What Code Factory prepares a
+/// preview against in the background — background work never makes a network call, which could
+/// prompt for a passphrase or a confirming ssh agent with nobody watching — and the base is asked
+/// live, with [`trusted_base`], when the operator opens the review.
+///
+/// # Errors
+/// As [`trusted_base`].
+pub fn trusted_base_offline(
+    dir: &Path,
+    clone: Option<&Path>,
+    trusted: &[String],
+) -> Result<Option<TrustedBase>> {
+    trusted_base_with(dir, clone, trusted, false)
+}
+
+fn trusted_base_with(
+    dir: &Path,
+    clone: Option<&Path>,
+    trusted: &[String],
+    ask_remote: bool,
+) -> Result<Option<TrustedBase>> {
     if root(dir)?.is_none() {
         return Ok(None);
     }
@@ -3501,17 +3526,24 @@ pub fn trusted_base(
         ))
         .into());
     }
-    let asked = match ls_remote_head(dir, &url) {
-        Ok((sha, ref_name)) => {
-            return Ok(Some(TrustedBase {
-                sha,
-                ref_name,
-                source: BaseSource::LsRemote,
-                url,
-            }))
+    let asked: anyhow::Error = if ask_remote {
+        match ls_remote_head(dir, &url) {
+            Ok((sha, ref_name)) => {
+                return Ok(Some(TrustedBase {
+                    sha,
+                    ref_name,
+                    source: BaseSource::LsRemote,
+                    url,
+                }))
+            }
+            Err(e) if e.is::<BaseUnverified>() => e,
+            Err(e) => return Err(e),
         }
-        Err(e) if e.is::<BaseUnverified>() => e,
-        Err(e) => return Err(e),
+    } else {
+        BaseUnverified(format!(
+            "{url} was not asked (offline), and no clean clone of it has an `origin/main`"
+        ))
+        .into()
     };
     if let Some(clone) = clone {
         if clone_url.as_deref().is_some_and(|c| same_remote(c, &url)) {
@@ -7260,6 +7292,51 @@ mod tests {
         ] {
             assert!(super::remote_url_problem(bad).is_some(), "{bad:?}");
         }
+    }
+
+    /// Offline, the remote is never asked: the clean clone's `origin/main` answers, marked as the
+    /// clone's, and without a clone the answer is unverified and says it was not asked — not the
+    /// error an `ls-remote` gives. The trust check still comes first.
+    #[test]
+    fn an_offline_base_asks_no_remote_and_comes_only_from_the_clone() {
+        let (_t, dir) = pin_repo();
+        let (_t2, clone) = pin_repo();
+        for d in [&dir, &clone] {
+            assert!(fixture_git(
+                d,
+                &["remote", "add", "origin", "https://127.0.0.1:9/jkb.git"]
+            )
+            .status()
+            .unwrap()
+            .success());
+        }
+        let tip = head_of(&clone);
+        assert!(
+            fixture_git(&clone, &["update-ref", "refs/remotes/origin/main", &tip])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let b = super::trusted_base_offline(&dir, Some(&clone), &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (b.sha.as_str(), b.source),
+            (tip.as_str(), super::BaseSource::Clone)
+        );
+        let e =
+            super::trusted_base_offline(&dir, None, &["https://127.0.0.1:9/jkb.git".to_owned()])
+                .unwrap_err();
+        assert!(e.is::<super::BaseUnverified>(), "{e:#}");
+        assert!(
+            format!("{e:#}").contains("was not asked (offline)"),
+            "{e:#}"
+        );
+        let untrusted = super::trusted_base_offline(&dir, None, &[]).unwrap_err();
+        assert!(
+            format!("{untrusted:#}").contains("remote chosen by the repository"),
+            "{untrusted:#}"
+        );
     }
 
     /// With the remote unreachable, a clean clone of the same remote answers; one of another remote
