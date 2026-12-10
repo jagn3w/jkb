@@ -579,6 +579,7 @@ fn samples() -> Vec<Request> {
             cwd: "/r".into(),
             launch: "new".into(),
             subject: None,
+            quote: None,
             title: "t".into(),
         },
         Request::DesignPrompts {

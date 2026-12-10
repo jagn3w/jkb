@@ -99,6 +99,7 @@ fn a_session_is_named_by_the_first_rung_of_the_ladder_that_exists() {
                 cwd: "/w".to_owned(),
                 launch: Launch::Discuss,
                 subject: None,
+                quote: Some("The parser reads one token at a time".to_owned()),
                 title: "The parser".to_owned(),
             },
         )
@@ -125,12 +126,16 @@ fn a_session_is_named_by_the_first_rung_of_the_ladder_that_exists() {
     });
     let card = one(&db, hint(S1), Vec::new());
     assert!(
-        matches!(&card.name, SessionName::Prompt { launch, design_title, .. }
-            if launch == "discuss" && design_title == "The parser"),
+        matches!(&card.name, SessionName::Prompt { launch, design_title, quote, .. }
+            if launch == "discuss" && design_title == "The parser"
+                && quote.as_deref() == Some("The parser reads one token at a time")),
         "{:?}",
         card.name
     );
-    assert_eq!(card.name.label(|_| String::new()), "Discuss: The parser");
+    assert_eq!(
+        card.name.label(|_| String::new()),
+        "Discuss: The parser — \"The parser reads one token at a time\""
+    );
 
     // No claim, no prompt: the branch its caller read, else its repo and start time.
     let card = one(
@@ -251,6 +256,31 @@ fn holds_carry_phase_and_the_strategy_with_its_toggles() {
     assert_eq!(s.toggles[0].roles, ["operator", "coordinator"]);
 }
 
+/// A *Discuss* whose prompt recorded no quote (one recorded before quotes were) is named by its
+/// design alone, and its name carries no `quote` field: the wire only ever adds.
+#[test]
+fn a_discuss_without_a_recorded_quote_is_named_by_its_design() {
+    let name = SessionName::Prompt {
+        launch: "discuss".into(),
+        design: "design:x".into(),
+        design_title: "The parser".into(),
+        title: "The parser".into(),
+        subject: None,
+        quote: None,
+    };
+    assert_eq!(name.label(|_| String::new()), "Discuss: The parser");
+    assert!(serde_json::to_value(&name).unwrap().get("quote").is_none());
+    let older: SessionName = serde_json::from_value(serde_json::json!({
+        "rung": "prompt", "launch": "discuss", "design": "design:x",
+        "design_title": "The parser", "title": "The parser", "subject": null
+    }))
+    .unwrap();
+    assert_eq!(
+        older, name,
+        "an older answer, without the field, still reads"
+    );
+}
+
 /// A stored strategy this binary cannot read is reported on its hold, and the rest of the summary
 /// still answers: refused for that task, never replaced by a guess.
 #[test]
@@ -307,7 +337,8 @@ fn agents_carry_the_role_the_facts_that_enforce_it_give() {
     assert_eq!(main.agent_id, None);
     assert_eq!(
         (main.role.as_deref(), main.role_from.as_str(), main.grant),
-        (Some("coordinator"), "credential", Some(grant.id))
+        (Some("coordinator"), "container_default", Some(grant.id)),
+        "no live ticket: the container's credential, assumed"
     );
     let x = &card.agents[1];
     assert_eq!(x.agent_id.as_deref(), Some("agent-x"));
@@ -344,6 +375,44 @@ fn agents_carry_the_role_the_facts_that_enforce_it_give() {
     assert_eq!(y.agent_type.as_deref(), Some("reviewer"));
     assert_eq!(y.role, None, "reviewer is not mapped");
     assert!(y.live);
+}
+
+/// A session started with a role token acts as that token's role while a ticket it minted is live —
+/// observed. Idle, no ticket names the minter, so the main agent is reported as the container's
+/// credential, marked assumed (`container_default`), never as observed (`credential`).
+#[test]
+fn an_idle_role_token_session_is_reported_as_assumed_not_observed() {
+    let db = db();
+    let container = db.write_txn("test", roles::rotate_container).unwrap().0;
+    let token = db
+        .write_txn("test", |c, m| {
+            roles::mint(c, m, roles::Minter::Operator, Role::Implementer, "op", None)
+        })
+        .unwrap()
+        .0;
+    with(&db, |c, _| registry(c, S1, T0));
+
+    let live = vec![LiveAgent {
+        session: S1.into(),
+        agent_id: None,
+        agent_type: None,
+        minted_by: token.id,
+    }];
+    let main = one(&db, hint(S1), live).agents.remove(0);
+    assert_eq!(
+        (main.role.as_deref(), main.role_from.as_str(), main.grant),
+        (Some("implementer"), "credential", Some(token.id)),
+        "a live ticket's minter is observed"
+    );
+    assert!(main.live);
+
+    let main = one(&db, hint(S1), Vec::new()).agents.remove(0);
+    assert_eq!(
+        (main.role.as_deref(), main.role_from.as_str(), main.grant),
+        (Some("coordinator"), "container_default", Some(container.id)),
+        "idle: the container's role, marked assumed — never `credential`"
+    );
+    assert!(!main.live);
 }
 
 /// Without the caller's reading, the branch and repo are the one value the claimed tasks record —

@@ -19,7 +19,7 @@ export { repoDir } from "./launch";
  */
 export function discussSpec(prompt: DesignPrompt, repo: string, roots: TerminalRoots, sessionUuid: string): TerminalSpec {
   return launchSpec(
-    { design: prompt.uid, launch: "discuss", label: "Discuss", title: prompt.title, prompt: prompt.prompt },
+    { design: prompt.uid, launch: "discuss", label: "Discuss", title: prompt.title, prompt: prompt.prompt, quote: prompt.quote },
     repo,
     roots,
     sessionUuid,

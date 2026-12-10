@@ -8,9 +8,10 @@
 //! the reader's own time zone, which only the client knows), but never chooses another rung.
 //!
 //! **Every role is derived from what enforces it**, never guessed: the main agent acts as the role of
-//! the credential that mints its tickets (the dev container's), a subagent as the role the operator's
-//! agent-type map gives its type ([`crate::roles::role_for_agent_type`], never operator), bound to the
-//! task its first write bound it to. A subagent's type comes from a ticket live now, else from what
+//! the credential that mints its tickets — a live ticket's minter, else the dev container's, which is
+//! then reported as assumed (`container_default`), never as observed — and a subagent as the role
+//! the operator's agent-type map gives its type ([`crate::roles::role_for_agent_type`], never
+//! operator), bound to the task its first write bound it to. A subagent's type comes from a ticket live now, else from what
 //! its own records name: the newest run request it filed, else the newest workflow move or review
 //! round its principal (`<type>@<agent>`) wrote.
 //!
@@ -36,6 +37,13 @@ use crate::{item, tag, Result};
 
 /// The most sessions one `session.summary` names.
 pub const MAX_SUMMARY_SESSIONS: usize = 64;
+
+/// [`AgentFacts::role_from`] for a main agent whose role a live ticket's minter gives: observed.
+pub const ROLE_FROM_CREDENTIAL: &str = "credential";
+/// [`AgentFacts::role_from`] for a main agent no live ticket names: the dev container's credential's
+/// role, assumed. The minting grant lives only in the daemon's ticket store, so once a session is
+/// idle the database cannot tell a container-credential session from a role-token one.
+pub const ROLE_FROM_CONTAINER_DEFAULT: &str = "container_default";
 
 /// A session to summarize, with what its caller read from its checkout.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +97,9 @@ pub enum SessionName {
         title: String,
         /// The plan or task it was started on.
         subject: Option<String>,
+        /// The start of the passage a *Discuss* was started on, as its prompt recorded it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quote: Option<String>,
     },
     /// The branch it works on.
     Branch {
@@ -115,11 +126,13 @@ impl SessionName {
                 launch,
                 design_title,
                 title,
+                quote,
                 ..
-            } => match launch.as_str() {
-                "discuss" => format!("Discuss: {design_title}"),
-                "play" => format!("Play: {title}"),
-                "task" => format!("Task: {title}"),
+            } => match (launch.as_str(), quote) {
+                ("discuss", Some(q)) => format!("Discuss: {design_title} — \"{q}\""),
+                ("discuss", None) => format!("Discuss: {design_title}"),
+                ("play", _) => format!("Play: {title}"),
+                ("task", _) => format!("Task: {title}"),
                 _ => format!("New: {title}"),
             },
             Self::Branch { branch } => branch.clone(),
@@ -205,8 +218,10 @@ pub struct AgentFacts {
     pub agent_type: Option<String>,
     /// The role it acts as; `None` for an untyped or unmapped subagent, which holds no role.
     pub role: Option<String>,
-    /// Where that role comes from: `credential` (the grant minting the session's tickets),
-    /// `agent_type` (the operator's agent-type map), or `none`.
+    /// Where that role comes from: `credential` (the grant minting the session's live ticket —
+    /// observed), `container_default` (no live ticket names the minter, so the role is the dev
+    /// container's credential's — assumed: a session started with a role token acts as that token's
+    /// role on its next call), `agent_type` (the operator's agent-type map), or `none`.
     pub role_from: String,
     /// The grant the role comes from, for the main agent.
     pub grant: Option<i64>,
@@ -450,6 +465,7 @@ fn name_of(
             design_title,
             title: p.title.clone(),
             subject: p.subject.clone(),
+            quote: p.quote.clone(),
         });
     }
     Ok(match branch {
@@ -522,22 +538,21 @@ fn agents(
 ) -> Result<Vec<AgentFacts>> {
     let live: Vec<&LiveAgent> = live.iter().filter(|l| l.session == session).collect();
 
-    // The main agent: the role of the credential minting its tickets — a live ticket's minter, else
-    // the container's credential.
-    let minter = match live.iter().find(|l| l.agent_id.is_none()) {
-        Some(l) => roles::get(conn, l.minted_by)?.filter(|g| g.revoked_at.is_none()),
-        None => container.cloned(),
+    // The main agent: the role of the credential minting its tickets — a live ticket's minter
+    // (observed), else the container's credential (assumed: between tool calls no ticket names the
+    // minter, and a session started with a role token acts as that token's role on its next call).
+    let (minter, from) = match live.iter().find(|l| l.agent_id.is_none()) {
+        Some(l) => (
+            roles::get(conn, l.minted_by)?.filter(|g| g.revoked_at.is_none()),
+            ROLE_FROM_CREDENTIAL,
+        ),
+        None => (container.cloned(), ROLE_FROM_CONTAINER_DEFAULT),
     };
     let mut out = vec![AgentFacts {
         agent_id: None,
         agent_type: None,
         role: minter.as_ref().map(|g| g.role.as_str().to_owned()),
-        role_from: if minter.is_some() {
-            "credential"
-        } else {
-            "none"
-        }
-        .to_owned(),
+        role_from: if minter.is_some() { from } else { "none" }.to_owned(),
         grant: minter.as_ref().map(|g| g.id),
         task: None,
         task_title: None,

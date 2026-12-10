@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { decodeExecDescription, decodeSessionSummaries, execOps, sessionLabel, sessionSummaryOp } from "../dist/index.js";
+import { decodeExecDescription, decodeSessionSummaries, execOps, ROLE_FROM_CONTAINER_DEFAULT, sessionLabel, sessionSummaryOp } from "../dist/index.js";
 
 const ok = (value) => ({ ok: true, value });
 const S1 = "11111111-aaaa-4bbb-8ccc-000000000001";
@@ -68,6 +68,8 @@ test("session.summary decodes holds, strategies and agents, ignoring a field it 
   assert.equal(c.agents[1].role, "implementer");
   assert.equal(c.agents[1].live, true);
   assert.equal("from_the_future" in c.agents[1], false);
+  assert.equal(c.agents[0].assumed, false, "a live ticket's minter is observed");
+  assert.equal(c.agents[1].assumed, false);
 
   assert.equal(decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ uid: 1 }] }] })).ok, false);
   assert.equal(decodeSessionSummaries(ok({ result: "timeline_sessions", sessions: [] })).ok, false);
@@ -75,12 +77,40 @@ test("session.summary decodes holds, strategies and agents, ignoring a field it 
   assert.deepEqual(decodeSessionSummaries(failedOutcome), failedOutcome);
 });
 
+test("an idle main agent's role is decoded as assumed, never as observed", () => {
+  // jkb_core::timeline::ROLE_FROM_CONTAINER_DEFAULT: no live ticket names the minter.
+  assert.equal(ROLE_FROM_CONTAINER_DEFAULT, "container_default");
+  const idle = { ...card.agents[0], role_from: "container_default" };
+  const d = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, agents: [idle] }] }));
+  assert.ok(d.ok, JSON.stringify(d));
+  assert.equal(d.value[0].agents[0].role, "coordinator");
+  assert.equal(d.value[0].agents[0].role_from, "container_default");
+  assert.equal(d.value[0].agents[0].assumed, true);
+});
+
+test("a Discuss prompt's quote is decoded and names the session; an older daemon's has none", () => {
+  const prompt = { rung: "prompt", launch: "discuss", design: "d", design_title: "Sessions", title: "Sessions", subject: null };
+  const quoted = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, name: { ...prompt, quote: "A session is named" } }] }));
+  assert.ok(quoted.ok, JSON.stringify(quoted));
+  assert.equal(quoted.value[0].name.quote, "A session is named");
+  assert.equal(sessionLabel(quoted.value[0], () => ""), 'Discuss: Sessions — "A session is named"');
+  const older = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, name: prompt }] }));
+  assert.ok(older.ok, JSON.stringify(older));
+  assert.equal(older.value[0].name.quote, null);
+  assert.equal(sessionLabel(older.value[0], () => ""), "Discuss: Sessions");
+  assert.equal(decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, name: { ...prompt, quote: 7 } }] })).ok, false);
+});
+
 test("a session's label spells the rung Rust chose, and a rung it does not know reads as the directory", () => {
   const label = (name) => sessionLabel({ name, summary }, () => "14:02");
   assert.equal(label({ rung: "task", uid: "t", title: "Write the parser", more: 2 }), "Write the parser +2");
   assert.equal(label({ rung: "task", uid: "t", title: "Write the parser", more: 0 }), "Write the parser");
-  assert.equal(label({ rung: "prompt", launch: "discuss", design: "d", design_title: "Sessions", title: "Sessions", subject: null }), "Discuss: Sessions");
-  assert.equal(label({ rung: "prompt", launch: "play", design: "d", design_title: "Sessions", title: "Read ops", subject: "plan:x" }), "Play: Read ops");
+  assert.equal(label({ rung: "prompt", launch: "discuss", design: "d", design_title: "Sessions", title: "Sessions", subject: null, quote: null }), "Discuss: Sessions");
+  assert.equal(
+    label({ rung: "prompt", launch: "discuss", design: "d", design_title: "Sessions", title: "Sessions", subject: null, quote: "A session is" }),
+    'Discuss: Sessions — "A session is"',
+  );
+  assert.equal(label({ rung: "prompt", launch: "play", design: "d", design_title: "Sessions", title: "Read ops", subject: "plan:x", quote: null }), "Play: Read ops");
   assert.equal(label({ rung: "branch", branch: "feat/a" }), "feat/a");
   assert.equal(label({ rung: "started", repo: "jkb", started_at_ms: 1 }), "jkb session, started 14:02");
   assert.equal(label({ rung: "started", repo: null, started_at_ms: null }), "session");

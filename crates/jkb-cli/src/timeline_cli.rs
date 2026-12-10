@@ -337,6 +337,10 @@ fn print_card(c: &SessionCard) {
                 "{r} (credential{})",
                 a.grant.map_or_else(String::new, |g| format!(" grant:{g}"))
             ),
+            (Some(r), "container_default") => format!(
+                "{r} (assumed: the container credential{}, no tool call in flight)",
+                a.grant.map_or_else(String::new, |g| format!(" grant:{g}"))
+            ),
             (Some(r), from) => format!("{r} ({from})"),
             (None, _) => "no role".to_owned(),
         };

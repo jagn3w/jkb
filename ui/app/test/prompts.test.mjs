@@ -116,6 +116,17 @@ test("a launch records its session from where Claude starts, then Claude gets it
   );
 });
 
+test("a Discuss records the passage it was started on as one argument; other launches pass no --quote", () => {
+  const { run, recorded } = stand_ins();
+  const cwd = fs.mkdtempSync(path.join(work, "repo dir-"));
+  // A list item: it starts with `-`, so it is passed as one `--quote=` word, never as a flag.
+  const quote = "- A session * is $(named) by \"its\" work";
+  const r = run(LAUNCH_SCRIPT, ["design:d", UUID, "discuss", "", "Discuss · t", "p", quote], cwd);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, `${cwd}|--session-id|${UUID}|p|`, "Claude gets only the prompt");
+  assert.equal(recorded(), `${cwd}|design|prompt|record|design:d|--session|${UUID}|--launch|discuss|--subject||--title|Discuss · t|--quote=${quote}|`);
+});
+
 test("every Claude the app starts or resumes draws with the fullscreen renderer, and only Claude gets it", () => {
   // The measurement behind it: any resize corrupts the classic renderer's transcript
   // (`claude-reflow.measure.mjs`), and the operator decided every launch sets CLAUDE_CODE_NO_FLICKER=1.

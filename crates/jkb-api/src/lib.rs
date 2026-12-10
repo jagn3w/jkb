@@ -1302,6 +1302,9 @@ pub enum Request {
         /// The plan or task it is started on.
         #[serde(default)]
         subject: Option<String>,
+        /// The passage a *Discuss* is started on; its start is recorded, and names the session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quote: Option<String>,
         /// Its title.
         title: String,
     },
@@ -5177,6 +5180,7 @@ impl LocalBackend {
                 cwd,
                 launch,
                 subject,
+                quote,
                 title,
             } => {
                 let (prompt, wrote) = db.write_txn_with(actor, move |c, m| {
@@ -5189,6 +5193,7 @@ impl LocalBackend {
                             cwd,
                             launch,
                             subject,
+                            quote,
                             title,
                         },
                     )

@@ -286,6 +286,7 @@ test("the header and Agents & rules word the facts session.summary carries, the 
   assert.deepEqual(ws.toggleWho({ roles: ["operator", "coordinator"] }), [{ name: "you", you: true }, { name: "coordinator", you: false }]);
   assert.equal(ws.roleFromWords(agent()), "the container credential, attested per call");
   assert.equal(ws.roleFromWords(agent({ grant: 7 })), "role token (grant 7)");
+  assert.match(ws.roleFromWords(agent({ role_from: "container_default", grant: 3 })), /^the container credential — assumed/);
   assert.equal(ws.roleFromWords(agent({ role_from: "agent_type", agent_type: "reviewer" })), "agent type reviewer");
   assert.deepEqual(ws.mustAsk(card), ["run anything outside its sandbox (run requests)", "approve designs", "land", "grant reviewers"]);
   // Under `autonomous` the coordinator lands, so landing is not something it must ask for.

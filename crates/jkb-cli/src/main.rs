@@ -851,6 +851,10 @@ enum DesignPromptCmd {
         /// for `discuss` and `new`.
         #[arg(long)]
         subject: Option<String>,
+        /// The passage a `discuss` is started on; its start is recorded and names the session.
+        /// None for the other launches.
+        #[arg(long)]
+        quote: Option<String>,
         /// Its title, as the Prompts pane lists it.
         #[arg(long)]
         title: String,

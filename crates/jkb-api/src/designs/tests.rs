@@ -743,6 +743,18 @@ fn a_launch_records_its_session_and_the_design_lists_it() {
     .unwrap_err();
     assert_eq!(e.code, ErrorCode::NotFound, "{e:?}");
 
+    // A *Discuss* carries the passage it was started on; its start is recorded and read back. A
+    // prompt with no quote has no `quote` field, so the wire only ever adds.
+    assert!(wire["prompts"][0].get("quote").is_none(), "{wire}");
+    let discuss = "0f8fad5b-d9cb-469f-a165-70867728950f";
+    let wire = serde_json::to_value(ok(
+        &kb.op,
+        json!({ "op": "design.prompt_record", "uid": uid, "session": discuss, "cwd": "/r",
+                "launch": "discuss", "quote": "The scaffold\nis built first", "title": "x" }),
+    ))
+    .unwrap();
+    assert_eq!(wire["prompt"]["quote"], "The scaffold is built first");
+
     // A session resolves back to its design (the Sessions tab's *Jump to context*, D53.9), in the
     // wire shape `@jkb/core`'s `decodeSessionPrompt` reads (`ui/core/src/sessions.ts`); a session no
     // launch recorded answers without a prompt, to anyone who reads.

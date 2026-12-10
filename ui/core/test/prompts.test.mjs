@@ -15,18 +15,24 @@ const record = (over = {}) => ({
   cwd: "/home/vscode/repos/jkb",
   launch: "discuss",
   subject: null,
+  quote: null,
   title: "Discuss · Factory",
   created_at: "2026-10-08T10:00:00.000Z",
   ...over,
 });
 
-test("design.prompts decodes the records the wire carries, a missing subject as null", () => {
-  const { subject: _, ...noSubject } = record({ launch: "new" });
+test("design.prompts decodes the records the wire carries, a missing subject or quote as null", () => {
+  const { subject: _, quote: __, ...noSubject } = record({ launch: "new" });
   const answer = decodeDesignPrompts(
-    ok({ result: "design_prompts", uid: "design:d", prompts: [record({ launch: "task", subject: "task:a" }), noSubject] }),
+    ok({
+      result: "design_prompts",
+      uid: "design:d",
+      prompts: [record({ launch: "task", subject: "task:a" }), noSubject, record({ quote: "A session is named" })],
+    }),
   );
   assert.equal(answer.ok, true);
-  assert.deepEqual(answer.value, [record({ launch: "task", subject: "task:a" }), record({ launch: "new" })]);
+  assert.deepEqual(answer.value, [record({ launch: "task", subject: "task:a" }), record({ launch: "new" }), record({ quote: "A session is named" })]);
+  assert.equal(decodeDesignPrompts(ok({ result: "design_prompts", uid: "design:d", prompts: [record({ quote: 7 })] })).ok, false);
 });
 
 test("a malformed listing is refused, not half-read", () => {

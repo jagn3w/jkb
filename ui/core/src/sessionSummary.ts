@@ -16,6 +16,9 @@ import { failed } from "./daemon.js";
 import type { SessionSummary } from "./timeline.js";
 import { decodeTimelineSummary } from "./timeline.js";
 
+/** `jkb_core::timeline::ROLE_FROM_CONTAINER_DEFAULT`: a main agent's role assumed, not observed. */
+export const ROLE_FROM_CONTAINER_DEFAULT = "container_default";
+
 /** What the caller read from a session's checkout (`jkb_core::timeline::SessionHint`). */
 export interface SessionHint {
   readonly session: string;
@@ -34,6 +37,8 @@ export type SessionName =
       readonly design_title: string;
       readonly title: string;
       readonly subject: string | null;
+      /** The start of the passage a *Discuss* was started on; null when none was recorded. */
+      readonly quote: string | null;
     }
   | { readonly rung: "branch"; readonly branch: string }
   | { readonly rung: "started"; readonly repo: string | null; readonly started_at_ms: number | null }
@@ -85,8 +90,16 @@ export interface AgentFacts {
   readonly agent_type: string | null;
   /** `null`: an untyped or unmapped subagent, which holds no role. */
   readonly role: string | null;
-  /** `credential`, `agent_type` or `none`. */
+  /**
+   * `credential` (a live ticket's minter: observed), `container_default` (no live ticket names the
+   * minter, so the container credential's role: assumed), `agent_type` or `none`.
+   */
   readonly role_from: string;
+  /**
+   * The role is assumed, not observed: `role_from` is `container_default`. A session started with a
+   * role token acts as that token's role on its next call, which no read between calls can see.
+   */
+  readonly assumed: boolean;
   readonly grant: number | null;
   readonly task: string | null;
   readonly task_title: string | null;
@@ -142,7 +155,12 @@ function name(v: unknown): SessionName | undefined {
         ? { rung: "task", uid: v["uid"], title: v["title"], more: v["more"] }
         : undefined;
     case "prompt":
-      return isString(v["launch"]) && isString(v["design"]) && isString(v["design_title"]) && isString(v["title"]) && optString(v["subject"])
+      return isString(v["launch"]) &&
+        isString(v["design"]) &&
+        isString(v["design_title"]) &&
+        isString(v["title"]) &&
+        optString(v["subject"]) &&
+        optString(v["quote"])
         ? {
             rung: "prompt",
             launch: v["launch"],
@@ -150,6 +168,7 @@ function name(v: unknown): SessionName | undefined {
             design_title: v["design_title"],
             title: v["title"],
             subject: nul(v["subject"]),
+            quote: nul(v["quote"]),
           }
         : undefined;
     case "branch":
@@ -245,6 +264,7 @@ function agent(v: unknown): AgentFacts | undefined {
     agent_type: nul(v["agent_type"]),
     role: nul(v["role"]),
     role_from: v["role_from"],
+    assumed: v["role_from"] === ROLE_FROM_CONTAINER_DEFAULT,
     grant: nul(v["grant"]),
     task: nul(v["task"]),
     task_title: nul(v["task_title"]),
@@ -287,7 +307,7 @@ export function sessionLabel(c: Pick<SessionCard, "name" | "summary">, time: (ms
     case "prompt":
       switch (n.launch) {
         case "discuss":
-          return `Discuss: ${n.design_title}`;
+          return n.quote === null ? `Discuss: ${n.design_title}` : `Discuss: ${n.design_title} — "${n.quote}"`;
         case "play":
           return `Play: ${n.title}`;
         case "task":

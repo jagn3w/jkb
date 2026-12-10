@@ -53,7 +53,8 @@ export function AgentsRules({ card, onTask }: { readonly card: SessionCard | und
           <p className="muted">No ticket or binding names this session's main agent yet.</p>
         ) : (
           <p>
-            <strong>{main.role ?? "no role"}</strong>, through {roleFromWords(main)}.
+            <strong>{main.role ?? "no role"}</strong>
+            {main.assumed && <span className="muted"> (assumed)</span>}, through {roleFromWords(main)}.
             {grants !== undefined && (
               <span className="muted">
                 {" "}

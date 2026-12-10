@@ -355,6 +355,8 @@ export function roleFromWords(a: Pick<AgentFacts, "role_from" | "grant" | "agent
   switch (a.role_from) {
     case "credential":
       return a.grant === null ? "the container credential, attested per call" : `role token (grant ${a.grant})`;
+    case "container_default":
+      return "the container credential — assumed: no tool call is in flight, and a session started with a role token acts as that token's role on its next call";
     case "agent_type":
       return a.agent_type === null ? "its agent type" : `agent type ${a.agent_type}`;
     case "none":

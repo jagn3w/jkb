@@ -423,6 +423,7 @@ fn prompt_cmd(ops: &Ops<'_>, what: DesignPromptCmd) -> Result<()> {
             cwd,
             launch,
             subject,
+            quote,
             title,
         } => {
             let cwd = match cwd {
@@ -442,6 +443,7 @@ fn prompt_cmd(ops: &Ops<'_>, what: DesignPromptCmd) -> Result<()> {
                     launch,
                     // A launch script passes an empty subject for a session on the design itself.
                     subject: subject.filter(|s| !s.trim().is_empty()),
+                    quote: quote.filter(|q| !q.trim().is_empty()),
                     title,
                 },
             );
@@ -821,5 +823,39 @@ mod tests {
         for bad in ["3", "3..", "..8", "a..b", "-1..2", "3-8"] {
             assert!(parse_range(bad).is_err(), "{bad}");
         }
+    }
+
+    /// The launch script passes a *Discuss*'s passage as one `--quote=<value>` word, so a passage
+    /// that starts with `-` (a list item) is the quote's value, never read as a flag.
+    #[test]
+    fn a_quote_starting_with_a_dash_is_a_value() {
+        use crate::{Command, DesignCmd, DesignPromptCmd};
+        let cli = <crate::Cli as clap::Parser>::try_parse_from([
+            "jkb",
+            "design",
+            "prompt",
+            "record",
+            "design:x",
+            "--session",
+            "0f8fad5b-d9cb-469f-a165-70867728950e",
+            "--launch",
+            "discuss",
+            "--subject",
+            "",
+            "--title",
+            "Discuss · x",
+            "--quote=- a list item",
+        ])
+        .unwrap();
+        let Command::Design {
+            cmd:
+                DesignCmd::Prompt {
+                    what: DesignPromptCmd::Record { quote, .. },
+                },
+        } = cli.command
+        else {
+            panic!("not a prompt record");
+        };
+        assert_eq!(quote.as_deref(), Some("- a list item"));
     }
 }

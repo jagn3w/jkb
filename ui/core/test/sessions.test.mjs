@@ -178,7 +178,7 @@ test("a claude/notify message says which session moved; anything else on the top
 
 test("jump to context: a session's prompt, a worktree's git files, and the tasks on its branch", () => {
   const prompt = { uid: `prompt:${S1}`, design: "design:x", session: S1, cwd: "/r/jkb", launch: "play", subject: null, title: "Play · x", created_at: "2026-10-08T00:00:00Z" };
-  assert.deepEqual(decodeSessionPrompt(ok({ result: "design_prompt_of", session: S1, prompt })), ok(prompt));
+  assert.deepEqual(decodeSessionPrompt(ok({ result: "design_prompt_of", session: S1, prompt })), ok({ ...prompt, quote: null }));
   assert.deepEqual(decodeSessionPrompt(ok({ result: "design_prompt_of", session: "abc" })), ok(null), "no launch recorded it");
   assert.equal(decodeSessionPrompt(ok({ result: "design_prompt_of", prompt: { uid: "x" } })).ok, false);
   assert.equal(decodeSessionPrompt(ok({ result: "design_prompts", prompts: [] })).ok, false);
