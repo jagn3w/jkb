@@ -391,11 +391,45 @@ impl Crdt {
     pub fn attest(&self, start: u32, end: u32) -> Result<Snapshot> {
         let mut txn = self.doc.transact_mut();
         let now = txn.snapshot();
+        let words = self.words_in(&mut txn, &now, start, end)?;
+        Ok(Snapshot::new(
+            now.state_map.clone(),
+            everything(&now.state_map).diff(&words),
+        ))
+    }
+
+    /// The part of an attestation (`attested`, from [`Crdt::attest`]) that is the words now in
+    /// UTF-16 `[start, end)`: the same record, naming only those of its words. What an approved span
+    /// split by an insertion keeps for each approved piece, so each piece's approval attests to its
+    /// own words and no other — a piece holding the whole record would read its siblings' words as
+    /// moved out from under it (`displaced`). Words in the range the record does not name (text
+    /// written since) are left out: a piece of the record is never more than the record.
+    ///
+    /// # Errors
+    /// A document past what UTF-16 offsets address.
+    pub fn attest_within(&self, attested: &Snapshot, start: u32, end: u32) -> Result<Snapshot> {
+        let mut txn = self.doc.transact_mut();
+        let now = txn.snapshot();
+        let here = self.words_in(&mut txn, &now, start, end)?;
+        let all = everything(&attested.state_map);
+        let named = all.diff(&attested.delete_set);
+        let words = here.intersect(&named);
+        Ok(Snapshot::new(attested.state_map.clone(), all.diff(&words)))
+    }
+
+    /// The Yjs ids of the visible characters in UTF-16 `[start, end)` of `now`, as an id set.
+    fn words_in(
+        &self,
+        txn: &mut TransactionMut<'_>,
+        now: &Snapshot,
+        start: u32,
+        end: u32,
+    ) -> Result<IdSet> {
         // Against an empty snapshot every visible character reads as added, item by item, each
         // chunk carrying its item's first id — the ids of the characters, in text order.
         let diff = self.body.diff_range(
-            &mut txn,
-            Some(&now),
+            txn,
+            Some(now),
             Some(&Snapshot::default()),
             YChange::identity,
         );
@@ -414,11 +448,7 @@ impl Crdt {
             }
             at += len;
         }
-        let mut everything = IdSet::new();
-        for (client, clock) in now.state_map.iter() {
-            everything.insert(ID::new(*client, 0), *clock);
-        }
-        Ok(Snapshot::new(now.state_map, everything.diff(&words)))
+        Ok(words)
     }
 
     /// A span's text in pieces, against the words its approval attested to (`attested`, from
@@ -547,6 +577,15 @@ impl Default for Crdt {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Every id a state vector covers, as an id set.
+fn everything(sv: &StateVector) -> IdSet {
+    let mut all = IdSet::new();
+    for (client, clock) in sv.iter() {
+        all.insert(ID::new(*client, 0), *clock);
+    }
+    all
 }
 
 /// `Snapshot::is_visible`, which `yrs` keeps crate-private.

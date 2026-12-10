@@ -450,7 +450,7 @@ pub fn split(
         }
         children.push(super::row(conn, &row.uid)?);
     }
-    finish(conn, id, &now, &before, Some(seq), None)?;
+    finish(conn, meta, (id, uid), &now, &before, Some(seq), None)?;
     Ok(Split {
         parent: super::row(conn, uid)?,
         children,
@@ -534,6 +534,6 @@ fn carry(
         overlaps: std::collections::BTreeSet::new(),
         held: Vec::new(),
     };
-    finish(conn, child, &doc, &none, Some(seq), None)?;
+    finish(conn, meta, (child, child_uid), &doc, &none, Some(seq), None)?;
     Ok(())
 }

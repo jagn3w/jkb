@@ -364,6 +364,26 @@ pub struct Written {
     pub demoted: Vec<String>,
     /// The span a span write created.
     pub span: Option<String>,
+    /// Approved spans this write split by inserting text strictly inside them ([`SpanSplit`]).
+    pub split: Vec<SpanSplit>,
+}
+
+/// An approved span an insertion split (D53.5): the inserted text became new PROPOSED spans, and
+/// the approved words on either side of it stayed approved.
+///
+/// An insertion strictly inside an approved span — no approved word removed or replaced, the
+/// anchors still on the approved words — splits it in the same write: the span keeps its id,
+/// approval and staging over the approved words before the first insertion; each inserted run is a
+/// new span with no approval; and the approved words after each run are a new span carrying a copy
+/// of the approval (its attestation narrowed to those words) and of the span's `stages` edges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanSplit {
+    /// The span split, now over the approved words before the first insertion.
+    pub span: String,
+    /// The new PROPOSED spans over the inserted text, in text order.
+    pub inserted: Vec<String>,
+    /// The new approved spans over the approved words after each insertion, in text order.
+    pub approved: Vec<String>,
 }
 
 /// What an edit does, by quote (D53.4). Quotes are matched in the base version, never the latest.
@@ -1069,7 +1089,8 @@ pub fn state(conn: &Connection, uid: &str, since: Option<&[u8]>) -> Result<(Vec<
 /// bytes as sent: a peer's update may carry what the design already has, and `jkb undo` reverts the
 /// stored row. An update may also rewrite span anchors (the `spans` map is the document's); one that
 /// would make two spans overlap is refused, as [`add_span`] refuses one, and one that moves an
-/// approved span's anchors off its words demotes it ([`Crdt::pieces`]).
+/// approved span's anchors off its words demotes it ([`Crdt::pieces`]). Text it inserts strictly
+/// inside an approved span, and nothing else there, splits that span ([`SpanSplit`]).
 ///
 /// # Errors
 /// Bytes that are not a Yjs v1 update, one that builds on changes this design does not have, or one
@@ -1091,10 +1112,11 @@ pub fn apply(conn: &Connection, meta: &WriteMeta, uid: &str, update: &[u8]) -> R
             version,
             demoted: Vec::new(),
             span: None,
+            split: Vec::new(),
         });
     };
     let seq = append_row(conn, meta, id, uid, &delta)?;
-    finish(conn, id, &doc, &before, Some(seq), None)
+    finish(conn, meta, (id, uid), &doc, &before, Some(seq), None)
 }
 
 /// What a write is checked against afterwards ([`finish`]): the span pairs that already overlapped,
@@ -1164,21 +1186,25 @@ fn before_write(conn: &Connection, design: ItemId, doc: &Crdt) -> Result<Before>
     })
 }
 
-/// The answer to a write that merged `doc`: its version, and the spans it demoted.
+/// The answer to a write that merged `doc`: its version, the spans it split, and the spans it
+/// demoted.
 ///
 /// **Spans do not overlap**, however the write reached the document: a pair overlapping now that
 /// did not before refuses the write (the transaction rolls back, row and announcement with it),
 /// through [`refuse_new_overlaps`] — which [`revert_update`] asks too, for `jkb undo`.
+///
+/// **An insertion splits an approved span** ([`settle`], which [`revert_update`] runs too), in
+/// this same write, so an edit, a peer's `design.apply` and an undo all split alike.
 fn finish(
     conn: &Connection,
-    id: ItemId,
+    meta: &WriteMeta,
+    (id, uid): (ItemId, &str),
     doc: &Crdt,
     before: &Before,
     seq: Option<i64>,
     span: Option<String>,
 ) -> Result<Written> {
-    let items = span_items(conn, id)?;
-    refuse_new_overlaps(doc, &items, &before.overlaps)?;
+    let (items, split) = settle(conn, meta, (id, uid), doc, before, refuse_new_overlaps)?;
     let text = doc.text();
     let mut demoted = Vec::new();
     for span in items.iter().filter(|s| before.held.contains(&s.uid)) {
@@ -1194,7 +1220,212 @@ fn finish(
         },
         demoted,
         span,
+        split,
     })
+}
+
+/// What every writer of a row that can move an anchor asks once the row is in `doc`: refuse a new
+/// overlap (through `refuse`, [`refuse_new_overlaps`] or a caller's wrapping of it), then split each
+/// approved span the write inserted text strictly inside ([`split_insertions`]), and ask the overlap
+/// rule again over the spans the split made. Answers the design's span items after it, and the
+/// splits.
+fn settle(
+    conn: &Connection,
+    meta: &WriteMeta,
+    (id, uid): (ItemId, &str),
+    doc: &Crdt,
+    before: &Before,
+    refuse: impl Fn(&Crdt, &[SpanItem], &BTreeSet<(String, String)>) -> Result<()>,
+) -> Result<(Vec<SpanItem>, Vec<SpanSplit>)> {
+    let items = span_items(conn, id)?;
+    refuse(doc, &items, &before.overlaps)?;
+    let split = split_insertions(conn, meta, (id, uid), doc, &items, &before.held)?;
+    if split.is_empty() {
+        return Ok((items, split));
+    }
+    let items = span_items(conn, id)?;
+    refuse(doc, &items, &before.overlaps)?;
+    Ok((items, split))
+}
+
+/// Whether an approved span's pieces against its approval are an insertion and nothing else: its
+/// anchors still on its approved words, no approved word removed, approved words first and last
+/// (text typed at an edge is outside the span, so this is "strictly inside"), and some text added.
+/// Anything else — a word removed or replaced as well, anchors moved — demotes the span whole and
+/// does not split it.
+fn insertion_only(pieces: &[Piece], displaced: bool) -> bool {
+    !displaced
+        && pieces
+            .first()
+            .is_some_and(|p| p.kind == PieceKind::Approved)
+        && pieces.last().is_some_and(|p| p.kind == PieceKind::Approved)
+        && pieces.iter().all(|p| p.kind != PieceKind::Removed)
+        && pieces.iter().any(|p| p.kind == PieceKind::Added)
+}
+
+/// One approved span an insertion splits: its attestation, and its pieces, each with the uid of the
+/// span that will hold it (the span's own for the first).
+struct SplitPlan<'a> {
+    span: &'a SpanItem,
+    attested: yrs::Snapshot,
+    pieces: Vec<(String, Piece)>,
+}
+
+/// Split each span in `held` (its approval held before this write) whose words this write added to
+/// and did nothing else to ([`insertion_only`]), as [`SpanSplit`] says: one anchor update re-anchors
+/// the span over its first approved piece and anchors a new span over every later piece; each new
+/// span is an item contained in the design, an approved one with a copy of the approval narrowed to
+/// its own words ([`Crdt::attest_within`]) and of the span's `stages` edges. Every row is logged, so
+/// `jkb undo` of the write takes the split back with it and the span is whole again.
+fn split_insertions(
+    conn: &Connection,
+    meta: &WriteMeta,
+    (id, uid): (ItemId, &str),
+    doc: &Crdt,
+    items: &[SpanItem],
+    held: &[String],
+) -> Result<Vec<SpanSplit>> {
+    let mut plans = Vec::new();
+    for span in items.iter().filter(|s| held.contains(&s.uid)) {
+        let Some(attested) = span.attested() else {
+            continue;
+        };
+        let Some(Pieces { pieces, displaced }) = doc.pieces(&span.uid, &attested)? else {
+            continue;
+        };
+        if !insertion_only(&pieces, displaced) {
+            continue;
+        }
+        let mut named = Vec::with_capacity(pieces.len());
+        for (i, piece) in pieces.into_iter().enumerate() {
+            let holder = if i == 0 {
+                span.uid.clone()
+            } else {
+                mint("span", "")?
+            };
+            named.push((holder, piece));
+        }
+        plans.push(SplitPlan {
+            span,
+            attested,
+            pieces: named,
+        });
+    }
+    if plans.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ((), update) = doc.change(|txn, body, anchors| {
+        for plan in &plans {
+            for (holder, piece) in &plan.pieces {
+                Crdt::anchor(txn, body, anchors, holder, piece.start, piece.end)?;
+            }
+        }
+        Ok(())
+    })?;
+    let update = update.ok_or_else(|| invalid("splitting the spans wrote nothing"))?;
+    append_row(conn, meta, id, uid, &update)?;
+    let mut position = i64::try_from(containment::children(conn, id)?.len()).unwrap_or(i64::MAX);
+    plans
+        .iter()
+        .map(|plan| write_split(conn, meta, id, doc, plan, &mut position))
+        .collect()
+}
+
+/// The item writes of one [`SplitPlan`], its anchors already written: the span's approval narrowed
+/// to its first piece, and an item per later piece — contained in design `id` from `position` on,
+/// an approved one carrying the narrowed approval and the span's `stages` edges.
+fn write_split(
+    conn: &Connection,
+    meta: &WriteMeta,
+    id: ItemId,
+    doc: &Crdt,
+    plan: &SplitPlan<'_>,
+    position: &mut i64,
+) -> Result<SpanSplit> {
+    let span = plan.span;
+    let approval = span
+        .approval()
+        .cloned()
+        .ok_or_else(|| invalid(format!("span {} lost its approval", span.uid)))?;
+    let steps = stages_of(conn, span.id)?;
+    let mut split = SpanSplit {
+        span: span.uid.clone(),
+        inserted: Vec::new(),
+        approved: Vec::new(),
+    };
+    for (holder, piece) in &plan.pieces {
+        let mut metadata = span.metadata.clone();
+        let Some(obj) = metadata.as_object_mut() else {
+            return Err(invalid(format!(
+                "span {} has metadata that is not an object",
+                span.uid
+            )));
+        };
+        let approved = piece.kind == PieceKind::Approved;
+        if approved {
+            let words = doc.attest_within(&plan.attested, piece.start, piece.end)?;
+            let mut narrowed = approval.clone();
+            if let Some(a) = narrowed.as_object_mut() {
+                a.insert(
+                    "attested".to_owned(),
+                    Value::String(STANDARD.encode(crdt::encode_snapshot(&words))),
+                );
+            }
+            obj.insert("approval".to_owned(), narrowed);
+        } else {
+            obj.remove("approval");
+        }
+        if *holder == span.uid {
+            set_metadata(conn, meta, span.id, &metadata)?;
+            continue;
+        }
+        obj.insert("split_from".to_owned(), Value::String(span.uid.clone()));
+        let new_id = item::upsert(
+            conn,
+            meta,
+            &item::NewItem {
+                uid: holder.clone(),
+                kind: SPAN_KIND.to_owned(),
+                content: None,
+                content_hash: None,
+                mime: None,
+            },
+        )?;
+        set_metadata(conn, meta, new_id, &metadata)?;
+        containment::contain(conn, meta, new_id, id, *position)?;
+        *position = position.saturating_add(1);
+        if approved {
+            for (step, props) in &steps {
+                edge::link(conn, meta, new_id, *step, EdgeType::Stages, Some(props))?;
+            }
+            split.approved.push(holder.clone());
+        } else {
+            split.inserted.push(holder.clone());
+        }
+    }
+    Ok(split)
+}
+
+/// The `stages` edges out of a span, as (destination, props) — what a split copies to each approved
+/// piece, so STAGED and IMPLEMENTED derive alike for every piece of the approved words.
+fn stages_of(conn: &Connection, span: ItemId) -> Result<Vec<(ItemId, Value)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT dst_item_id, props FROM edges WHERE src_item_id = ?1 AND type = ?2 ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map(params![span.get(), EdgeType::Stages.as_str()], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .map(|(dst, props)| {
+            (
+                ItemId::new(dst),
+                serde_json::from_str(&props).unwrap_or_else(|_| json!({})),
+            )
+        })
+        .collect())
 }
 
 /// Where the `n`th (from 1) or only occurrence of `quote` is in `text`, as UTF-16 `[start, end)`.
@@ -1318,11 +1549,12 @@ pub fn edit(
             },
             demoted: Vec::new(),
             span: None,
+            split: Vec::new(),
         });
     };
     now.apply(&update)?;
     let seq = append_row(conn, meta, id, uid, &update)?;
-    finish(conn, id, &now, &before, Some(seq), None)
+    finish(conn, meta, (id, uid), &now, &before, Some(seq), None)
 }
 
 /// Make a span over the quote (matched in `base`), to be approved by `reviewer`.
@@ -1393,7 +1625,7 @@ fn span_over(
     let position = i64::try_from(containment::children(conn, id)?.len()).unwrap_or(i64::MAX);
     containment::contain(conn, meta, span_id, id, position)?;
     let seq = append_row(conn, meta, id, uid, &update)?;
-    finish(conn, id, &now, &before, Some(seq), Some(span))
+    finish(conn, meta, (id, uid), &now, &before, Some(seq), Some(span))
 }
 
 /// Replace an item's `metadata`, logged so `jkb undo` puts the old one back.
@@ -2099,7 +2331,9 @@ pub(crate) fn unrevertable(conn: &Connection, rowid: i64) -> Result<Option<Strin
 
 /// `jkb undo` of a design update: append a forward update that reverts it — deletes what it
 /// inserted, puts back what it deleted — and delete nothing (D53.4). Returns 1 when it wrote one,
-/// 0 when the update's effect was already gone.
+/// 0 when the update's effect was already gone. Words it puts back strictly inside an approved span
+/// are an insertion there, and split it as an edit's would ([`settle`]); the split's rows are logged
+/// in the undo's own transaction.
 ///
 /// # Errors
 /// A compacted update ([`unrevertable`]), or a database error.
@@ -2115,18 +2349,23 @@ pub(crate) fn revert_update(conn: &Connection, meta: &WriteMeta, rowid: i64) -> 
         .prepare_cached("SELECT uid FROM items WHERE id = ?1")?
         .query_row([design.get()], |r| r.get(0))?;
     let (doc, _) = load(conn, design)?;
-    let items = span_items(conn, design)?;
-    let before = overlaps(&doc, &items);
+    let before = before_write(conn, design, &doc)?;
     let Some(revert) = doc.revert(&bytes)? else {
         return Ok(0);
     };
-    refuse_new_overlaps(&doc, &items, &before).map_err(|e| {
-        invalid(format!(
-            "reverting design update {rowid} would put a span back over another written since \
-             ({e}) — move or remove that span first"
-        ))
-    })?;
+    let refuse = |doc: &Crdt, items: &[SpanItem], before: &BTreeSet<(String, String)>| {
+        refuse_new_overlaps(doc, items, before).map_err(|e| {
+            invalid(format!(
+                "reverting design update {rowid} would put a span back over another written since \
+                 ({e}) — move or remove that span first"
+            ))
+        })
+    };
+    // The overlap rule first, before the row is stored; then `settle` asks it again and splits an
+    // approved span the revert put text back inside, as an edit's write does (`finish`).
+    refuse(&doc, &span_items(conn, design)?, &before.overlaps)?;
     store_row(conn, meta, design, &uid, &revert)?;
+    settle(conn, meta, (design, &uid), &doc, &before, refuse)?;
     Ok(1)
 }
 

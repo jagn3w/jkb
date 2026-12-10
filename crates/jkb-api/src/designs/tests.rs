@@ -214,6 +214,65 @@ fn a_span_is_approved_only_by_the_reviewer_it_names() {
     }
 }
 
+/// D53.5 over the wire: an edit inserting text inside an approved span answers the split — the span
+/// and the new spans — and a write that split nothing sends no `split` field, so the answer an older
+/// reader decodes is unchanged; an answer without one decodes as no split.
+#[test]
+fn an_insertion_inside_an_approved_span_answers_the_split() {
+    let kb = Kb::new();
+    let uid = create(&kb.op, "Head. One two three. Tail.");
+    let version = cat(&kb.op, &uid).version;
+    let span = written(ok(
+        &kb.op,
+        json!({ "op": "design.span", "uid": uid, "base": version, "find": "One two three." }),
+    ))
+    .span
+    .unwrap();
+    ok(
+        &kb.op,
+        json!({ "op": "design.approve", "span": span, "base": cat(&kb.op, &uid).version }),
+    );
+    let quiet = ok(
+        &kb.op,
+        json!({ "op": "design.edit", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "edit": { "how": "replace", "find": "Tail.", "with": "End." } }),
+    );
+    let quiet = serde_json::to_value(written(quiet)).unwrap();
+    assert!(quiet.get("split").is_none(), "{quiet}");
+    let w = written(ok(
+        &kb.op,
+        json!({ "op": "design.edit", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "edit": { "how": "insert_after", "find": "two ", "text": "and a half " } }),
+    ));
+    assert!(w.demoted.is_empty(), "{w:?}");
+    let [crate::designs::SpanSplit {
+        span: split,
+        inserted,
+        approved,
+    }] = &w.split[..]
+    else {
+        panic!("one split: {w:?}");
+    };
+    assert_eq!(split, &span);
+    assert_eq!((inserted.len(), approved.len()), (1, 1));
+    let doc = cat(&kb.op, &uid);
+    assert_eq!(
+        doc.marked,
+        format!(
+            "Head. ⟦{span} APPROVED⟧One two ⟦/{span}⟧⟦{n} PROPOSED⟧and a half ⟦/{n}⟧⟦{a} \
+             APPROVED⟧three.⟦/{a}⟧ End.",
+            n = inserted[0],
+            a = approved[0]
+        )
+    );
+    // An answer from a server that predates splits decodes as one that split nothing.
+    let old: crate::designs::Written = serde_json::from_value(
+        json!({ "uid": uid, "seq": 3, "version": doc.version, "demoted": [] }),
+    )
+    .unwrap();
+    assert!(old.split.is_empty());
+}
+
 /// D55.5–6 over the wire: a designer records a doc target and sources, the listing carries both,
 /// and `design.export` answers the generated file — for one design, or every one with a target.
 #[test]

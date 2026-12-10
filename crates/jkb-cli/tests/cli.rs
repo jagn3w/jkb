@@ -6240,25 +6240,22 @@ fn a_design_is_edited_by_quote_against_the_version_read() {
         .stdout(predicate::str::contains(format!(
             "⟦{span} APPROVED⟧It writes via ops.⟦/{span}⟧"
         )));
+    // Replacing an approved word demotes the whole span, and the edit says so. `jkb undo` reverts
+    // the edit as a forward update, so the text is back. (The words it puts back are new text to the
+    // CRDT, so the span stays demoted; an undone insertion is the case that restores the approval,
+    // `a_design_edit_names_the_span_an_insertion_split_and_undo_merges_it_back`.)
     jkb(&db)
         .args(["design", "edit", &uid, "--base", &version()])
-        .args(["--insert-after", "writes ", "--text", "only "])
+        .args(["--find", "via ops", "--replace", "via the daemon"])
         .assert()
         .success()
         .stdout(predicate::str::contains(format!("demoted: {span}")));
-    // `jkb undo` reverts the edit as a forward update: the approved words are back, so the span reads
-    // APPROVED again, with nothing re-approved.
     jkb(&db).args(["undo"]).assert().success();
     jkb(&db)
         .args(["design", "cat", &uid, "--plain"])
         .assert()
         .success()
         .stdout("The app (desktop) reads the database. It writes via ops.");
-    jkb(&db)
-        .args(["design", "spans", &uid])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("APPROVED"));
     // *Discuss* (D53.5): the prompt the app starts Claude with is this command's output.
     jkb(&db)
         .args(["design", "prompt", "discuss", &uid, "--range", "0..7"])
@@ -6273,6 +6270,80 @@ fn a_design_is_edited_by_quote_against_the_version_read() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("<start>..<end>"));
+}
+
+/// D53.5 through the CLI: an insertion inside an approved span splits it, `jkb design edit` names
+/// the span it split and the spans it made, and `jkb undo` merges them back into the one span.
+#[test]
+fn a_design_edit_names_the_span_an_insertion_split_and_undo_merges_it_back() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = jkb(&db).arg("--json").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let uid = json(&[
+        "design",
+        "create",
+        "Factory",
+        "--repo",
+        "jkb",
+        "--body",
+        "It writes via ops.",
+    ])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let version = || {
+        json(&["design", "cat", &uid])["version"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let span = json(&[
+        "design",
+        "span",
+        &uid,
+        "--base",
+        &version(),
+        "--find",
+        "It writes via ops.",
+    ])["span"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    jkb(&db)
+        .args(["design", "approve", &span, "--base", &version()])
+        .assert()
+        .success();
+    let out = jkb(&db)
+        .args(["design", "edit", &uid, "--base", &version()])
+        .args(["--insert-after", "writes ", "--text", "only "])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert!(said.contains(&format!("split:   {span}")), "{said}");
+    assert!(said.contains("the inserted text, PROPOSED"), "{said}");
+    assert!(said.contains("the approved words after it"), "{said}");
+    assert!(!said.contains("demoted:"), "{said}");
+    let marked = json(&["design", "cat", &uid])["marked"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        marked.starts_with(&format!("⟦{span} APPROVED⟧It writes ⟦/{span}⟧")),
+        "{marked}"
+    );
+    assert!(marked.contains("PROPOSED⟧only ⟦/"), "{marked}");
+    assert!(marked.contains("APPROVED⟧via ops.⟦/"), "{marked}");
+    // `jkb undo` reverts the edit and the split with it: one span over the approved words again.
+    jkb(&db).args(["undo"]).assert().success();
+    assert_eq!(
+        json(&["design", "cat", &uid])["marked"].as_str().unwrap(),
+        format!("⟦{span} APPROVED⟧It writes via ops.⟦/{span}⟧")
+    );
 }
 
 /// Execution plans (D53.6) through the CLI: a plan with steps, a span staged into a step, a task

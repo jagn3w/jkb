@@ -276,6 +276,23 @@ pub struct Written {
     /// The span a `design.span` made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<String>,
+    /// Approved spans the write split by inserting text strictly inside them. Absent when none, so
+    /// an older reader sees the answer it always did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split: Vec<SpanSplit>,
+}
+
+/// An approved span an insertion split ([`design::SpanSplit`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpanSplit {
+    /// The span split: it keeps its id, approval and staging over the approved words before the
+    /// first insertion.
+    pub span: String,
+    /// The new PROPOSED spans over the inserted text, in text order.
+    pub inserted: Vec<String>,
+    /// The new spans over the approved words after each insertion, carrying a copy of the approval
+    /// and staging, in text order.
+    pub approved: Vec<String>,
 }
 
 fn written(uid: String, w: design::Written) -> Written {
@@ -285,6 +302,15 @@ fn written(uid: String, w: design::Written) -> Written {
         version: w.version.token(),
         demoted: w.demoted,
         span: w.span,
+        split: w
+            .split
+            .into_iter()
+            .map(|s| SpanSplit {
+                span: s.span,
+                inserted: s.inserted,
+                approved: s.approved,
+            })
+            .collect(),
     }
 }
 

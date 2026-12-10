@@ -65,6 +65,21 @@ fn print_written(ops: &Ops<'_>, w: &Written) -> Result<()> {
         println!("span:    {span}");
     }
     println!("version: {}", w.version);
+    for s in &w.split {
+        println!(
+            "split:   {} — text was inserted inside it: it keeps its approval over the words \
+             before the insertion",
+            s.span
+        );
+        for span in &s.inserted {
+            println!("  new:   {span} — the inserted text, PROPOSED until approved");
+        }
+        for span in &s.approved {
+            println!(
+                "  new:   {span} — the approved words after it, approved and staged as before"
+            );
+        }
+    }
     for span in &w.demoted {
         println!(
             "demoted: {span} — its approved words changed, so it is PROPOSED again until re-approved"
