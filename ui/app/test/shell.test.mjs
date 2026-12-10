@@ -183,7 +183,7 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
      const history = (f, view) =>
        renderToString(
          <SessionHistory timeline={f.session} naming={{ name: "Write the parser", card: undefined }} nowMs={f.now} offsetMin={0} view={view}
-           onView={() => {}} onRefresh={() => {}} onRun={() => {}} onMore={() => {}} />,
+           onView={() => {}} onRefresh={() => {}} onJump={() => {}} onMore={() => {}} />,
        );
      export const render = (f) => ({
        journal: history(f, "journal"),
@@ -198,7 +198,7 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
   );
   const H = 3_600_000;
   const T = 1_800_000_000_000;
-  const ev = (over) => ({ at_ms: T, source: "workflow", id: 1, task: "task:a", event: "submit_work", from: "implement", to: "review", actor: "swarm-implementer@agent-x", role: "implementer", reason: null, detail: null, refused: false, argv: null, outcome: null, exit: null, design: null, subject: null, quote: null, ...over });
+  const ev = (over) => ({ at_ms: T, source: "workflow", id: 1, task: "task:a", event: "submit_work", from: "implement", to: "review", actor: "swarm-implementer@agent-x", role: "implementer", reason: null, detail: null, refused: false, argv: null, outcome: null, exit: null, duration_ms: null, design: null, subject: null, quote: null, ...over });
   const summary = { session: "s-1", state: "live", cwd: "/w", started_at_ms: T - H, ended_at_ms: null, claims: 1, last_event_ms: T, stalled: true, stalled_for_ms: 31 * 60_000 };
   const state = (name, initial = false) => ({ name, initial, settled: false, awaits_input: false, next_role: null, next_step: null });
   const edge = (from, event, to) => ({ from, event, to, reconciled: false, guarded: false, planned: false, roles: [], fired_by: "implementer", guard: null, command: null });
@@ -238,7 +238,7 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
       events: [
         ev({ source: "session", task: null, event: "start", at_ms: T - H, from: null, to: null, actor: "s-1", role: null }),
         ev({}),
-        ev({ source: "exec", id: 9, task: null, event: "finished", argv: ["./scripts/check.sh"], outcome: "exited", exit: 1, at_ms: T + 1 }),
+        ev({ source: "exec", id: 9, task: null, event: "finished", argv: ["./scripts/check.sh"], outcome: "exited", exit: 1, duration_ms: 125_000, at_ms: T + 1 }),
         ev({ source: "landing_v9", id: 10, at_ms: T + 2 }),
       ].reverse(),
       next: null,
@@ -286,7 +286,7 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
   const rows = [...html.journal.matchAll(/<li class="journal-row"[^>]*>([\s\S]*?)<\/li>/g)].map((m) => m[0]);
   assert.equal(rows.length, 4);
   assert.match(rows[0], /Landing v9: submit work/, "a source this app does not know is kept, by its names");
-  assert.match(rows[1], /data-alert="true"[\s\S]*Ran <\/span><code>\.\/scripts\/check\.sh<\/code><span> — exit 1[\s\S]*>Output<\/button>/);
+  assert.match(rows[1], /data-alert="true"[\s\S]*Ran <\/span><code>\.\/scripts\/check\.sh<\/code><span> — exit 1 in 2m[\s\S]*>Output<\/button>/);
   assert.match(rows[2], /Work submitted for review by implementer<\/span><span> — <\/span><em>Task A<\/em>[\s\S]*>Task ↗<\/button>/);
   assert.match(rows[3], /data-muted="true"[\s\S]*Session started/);
   // The chips and the view toggle; no hover anywhere but on explained text.

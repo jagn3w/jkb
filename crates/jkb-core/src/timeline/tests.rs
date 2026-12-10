@@ -718,7 +718,7 @@ fn run_request(
          VALUES (?1, ?1 + 1, ?2, 'implementer', ?3, 'host', '/r', 'host', ?4, 'the gate', 1000,
                  CASE WHEN ?6 THEN 'finished' ELSE 'pending' END,
                  CASE WHEN ?6 THEN 'operator' END, CASE WHEN ?6 THEN ?1 END,
-                 CASE WHEN ?6 THEN ?1 END, ?5, CASE WHEN ?6 THEN 'exited' END)",
+                 CASE WHEN ?6 THEN ?1 + 90000 END, ?5, CASE WHEN ?6 THEN 'exited' END)",
         params![at, session, task.map(ItemId::get), argv, exit, finished],
     )
     .unwrap();
@@ -798,6 +798,11 @@ fn a_newest_page_carries_the_sessions_runs_and_prompt_and_an_oldest_page_does_no
     assert_eq!(
         (ran.outcome.as_deref(), ran.exit),
         (Some("exited"), Some(1))
+    );
+    assert_eq!(ran.duration_ms, Some(90_000), "from its start to its end");
+    assert_eq!(
+        page.events[0].duration_ms, None,
+        "a pending run has not run"
     );
     assert_eq!(ran.task.as_deref(), Some("task:a"));
     assert_eq!(ran.reason.as_deref(), Some("the gate"));

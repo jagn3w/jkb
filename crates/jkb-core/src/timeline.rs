@@ -154,6 +154,9 @@ pub struct Event {
     /// A finished run's exit status (the signal number for `signalled`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<i64>,
+    /// How long a run ran, from its start to its end (ms), once it has ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
     /// The design a prompt worked ([`Source::Prompt`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub design: Option<String>,
@@ -187,6 +190,7 @@ impl Event {
             argv: None,
             outcome: None,
             exit: None,
+            duration_ms: None,
             design: None,
             subject: None,
             quote: None,
@@ -809,7 +813,8 @@ fn exec_rows(conn: &Connection, rows: Rows<'_>) -> Result<Vec<Event>> {
     debug_assert!(matches!(rows, Rows::Newest { .. }));
     let sql = format!(
         "SELECT e.id, e.created_at, i.uid, e.state, e.session, e.agent_type, e.role, e.reason,
-                e.target, e.dir, e.argv, e.outcome, e.refuse_reason, e.exit_status, e.note
+                e.target, e.dir, e.argv, e.outcome, e.refuse_reason, e.exit_status, e.note,
+                e.ended_at - e.started_at
            FROM exec_requests e LEFT JOIN items i ON i.id = e.task_id
          {window}",
         window = rows.window("e.created_at", "e.id", "e.task_id", "e.session = ?1")
@@ -837,6 +842,7 @@ fn exec_rows(conn: &Connection, rows: Rows<'_>) -> Result<Vec<Event>> {
             e.refused = refuse.is_some();
             e.outcome = r.get::<_, Option<String>>(11)?.or(refuse);
             e.exit = r.get(13)?;
+            e.duration_ms = r.get(15)?;
             Ok((e, r.get::<_, String>(10)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -104,29 +104,15 @@ export function TimelinePane({
   const { timelineRequest } = useNavigation();
   const [scope, setScope] = useState<TimelineScope | undefined>(undefined);
   const [id, setId] = useState("");
-  const [sessionView, setSessionView] = useState<Loaded<SessionTimeline>>({ kind: "idle" });
+  /** Bumped to make the session's history read itself again. */
+  const [reload, setReload] = useState(0);
   const [taskView, setTaskView] = useState<Loaded<TaskView>>({ kind: "idle" });
   const [planView, setPlanView] = useState<Loaded<PlanTimeline>>({ kind: "idle" });
-  const [view, setViewState] = useState<HistoryView>("journal");
   // Each ask is numbered within its scope and only the latest answer is kept, so a slow earlier one
   // cannot land last, and an ask in one scope never strands another's.
   const asked = useRef(newAsks());
-
-  useEffect(() => {
-    try {
-      setViewState(historyView(window.localStorage.getItem(VIEW_KEY)));
-    } catch {
-      // Storage unavailable: the journal.
-    }
-  }, []);
-  const setView = (v: HistoryView): void => {
-    setViewState(v);
-    try {
-      window.localStorage.setItem(VIEW_KEY, v);
-    } catch {
-      // Storage unavailable: kept until the window closes.
-    }
-  };
+  const defaultJump = useHistoryJump();
+  const jump = (link: RowLink): void => (link.kind === "run" ? onRun(link.id) : defaultJump(link));
 
   const show = useCallback(async (what: TimelineScope, which: string) => {
     const mine = ask(asked.current, what);
@@ -135,9 +121,8 @@ export function TimelinePane({
     const fail = (message: string) => ({ kind: "failed" as const, message });
     switch (what) {
       case "session": {
-        setSessionView({ kind: "loading" });
-        const a = decodeSessionTimeline(await op(timelineOps.sessionNewest(which)));
-        if (current()) setSessionView(a.ok ? { kind: "loaded", value: a.value, at: now } : fail(a.error.message));
+        // The history reads itself (`SessionHistoryPanel`): asking is bumping its reload.
+        setReload((n) => n + 1);
         return;
       }
       case "task": {
@@ -182,18 +167,7 @@ export function TimelinePane({
   // The next page, numbered with its scope's asks and applied only to the view it was asked from: a
   // page that arrives after the operator opened another session or task is dropped.
   const more = async (): Promise<void> => {
-    if (scope === "session" && sessionView.kind === "loaded" && sessionView.value.next !== null) {
-      const cursor = sessionView.value.next;
-      const session = sessionView.value.summary.session;
-      const mine = ask(asked.current, "session");
-      const a = decodeSessionTimeline(await op(timelineOps.sessionNewest(session, cursor)));
-      if (!a.ok || !latest(asked.current, "session", mine)) return;
-      setSessionView((was) =>
-        was.kind === "loaded" && pageApplies({ id: was.value.summary.session, next: was.value.next }, session, cursor)
-          ? { ...was, value: appendedSession(was.value, a.value) }
-          : was,
-      );
-    } else if (scope === "task" && taskView.kind === "loaded" && taskView.value.timeline.next !== null) {
+    if (scope === "task" && taskView.kind === "loaded" && taskView.value.timeline.next !== null) {
       const { uid, next: cursor } = taskView.value.timeline;
       const mine = ask(asked.current, "task");
       const a = decodeTaskTimeline(await op(timelineOps.task(uid, cursor)));
@@ -206,29 +180,13 @@ export function TimelinePane({
     }
   };
 
-  const loaded: Loaded<unknown> = scope === "session" ? sessionView : scope === "task" ? taskView : scope === "plan" ? planView : { kind: "idle" };
+  const loaded: Loaded<unknown> = scope === "task" ? taskView : scope === "plan" ? planView : { kind: "idle" };
   const asOf = loaded.kind === "loaded" ? loaded.at : undefined;
 
   return (
     <section className="timeline-pane" aria-label="Timeline">
       {scope === undefined && <p className="muted plan-hint">Open a session&apos;s history from its header.</p>}
-      {scope === "session" && (
-        <Shown what={sessionView} name="the session">
-          {(t, at) => (
-            <SessionHistory
-              timeline={t}
-              naming={naming(t.summary.session)}
-              nowMs={at}
-              offsetMin={offsetAt(at)}
-              view={view}
-              onView={setView}
-              onRefresh={refresh}
-              onRun={onRun}
-              onMore={t.next === null ? undefined : () => void more()}
-            />
-          )}
-        </Shown>
-      )}
+      {scope === "session" && <SessionHistoryPanel session={id} naming={naming(id)} reload={reload} onJump={jump} />}
       {scope === "task" && (
         <>
           <Bar title="Task" asOf={asOf} onRefresh={refresh} />
@@ -298,6 +256,114 @@ function Shown<T>({
 
 // ---- one session's history ------------------------------------------------------------------------
 
+/**
+ * Where a row's link goes, by default: a task or a review round to its design's Tasks view (or the
+ * task's path, when no design holds it), a prompt to its design, a run to nowhere — a host opens its
+ * Output overlay. Every jump goes through `navigation.ts`, so the app-wide Back records it.
+ */
+export function useHistoryJump(): (link: RowLink) => void {
+  const nav = useNavigation();
+  return useCallback(
+    (link: RowLink) => {
+      switch (link.kind) {
+        case "run":
+          return;
+        case "prompt":
+          nav.openDesign(link.design);
+          return;
+        case "task":
+        case "review": {
+          const uid = link.kind === "task" ? link.uid : link.task;
+          void taskTarget(uid).then((t) => (t.kind === "design" ? nav.openDesign(t.design, { task: uid }) : nav.openTimeline("task", uid)));
+          return;
+        }
+      }
+    },
+    [nav],
+  );
+}
+
+/**
+ * A session's history, reading itself: the newest page of `session`'s events, older pages on demand,
+ * and the view toggle remembered per window. Hosts mount it as they will (the Sessions tab's overlay
+ * today); `onJump` is where a row's link goes, and `reload` changing reads it anew.
+ */
+export function SessionHistoryPanel({
+  session,
+  onJump,
+  naming = { name: undefined, card: undefined },
+  reload = 0,
+}: {
+  readonly session: string;
+  readonly onJump: (link: RowLink) => void;
+  readonly naming?: SessionNaming;
+  readonly reload?: number;
+}): React.JSX.Element {
+  const [loaded, setLoaded] = useState<Loaded<SessionTimeline>>({ kind: "idle" });
+  const [view, setViewState] = useState<HistoryView>("journal");
+  // Only the latest read lands: a slow earlier one, or one for another session, is dropped.
+  const asked = useRef(0);
+
+  useEffect(() => {
+    try {
+      setViewState(historyView(window.localStorage.getItem(VIEW_KEY)));
+    } catch {
+      // Storage unavailable: the journal.
+    }
+  }, []);
+  const setView = (v: HistoryView): void => {
+    setViewState(v);
+    try {
+      window.localStorage.setItem(VIEW_KEY, v);
+    } catch {
+      // Storage unavailable: kept until the window closes.
+    }
+  };
+
+  const read = useCallback(async () => {
+    const mine = ++asked.current;
+    const now = Date.now();
+    setLoaded({ kind: "loading" });
+    const a = decodeSessionTimeline(await op(timelineOps.sessionNewest(session)));
+    if (mine !== asked.current) return;
+    setLoaded(a.ok ? { kind: "loaded", value: a.value, at: now } : { kind: "failed", message: a.error.message });
+  }, [session]);
+  useEffect(() => {
+    void read();
+  }, [read, reload]);
+
+  const more = async (): Promise<void> => {
+    if (loaded.kind !== "loaded" || loaded.value.next === null) return;
+    const cursor = loaded.value.next;
+    const mine = ++asked.current;
+    const a = decodeSessionTimeline(await op(timelineOps.sessionNewest(session, cursor)));
+    if (!a.ok || mine !== asked.current) return;
+    setLoaded((was) =>
+      was.kind === "loaded" && pageApplies({ id: was.value.summary.session, next: was.value.next }, session, cursor)
+        ? { ...was, value: appendedSession(was.value, a.value) }
+        : was,
+    );
+  };
+
+  return (
+    <Shown what={loaded} name="the session">
+      {(t, at) => (
+        <SessionHistory
+          timeline={t}
+          naming={naming}
+          nowMs={at}
+          offsetMin={offsetAt(at)}
+          view={view}
+          onView={setView}
+          onRefresh={() => void read()}
+          onJump={onJump}
+          onMore={t.next === null ? undefined : () => void more()}
+        />
+      )}
+    </Shown>
+  );
+}
+
 /** The words of a row's link. */
 const LINK_WORDS: Readonly<Record<RowLink["kind"], string>> = { task: "Task", run: "Output", review: "Round", prompt: "Design" };
 /** A link that leaves this tab ends in ↗: a task, a round and a prompt open in the Design tab. */
@@ -315,7 +381,7 @@ export function SessionHistory({
   view,
   onView,
   onRefresh,
-  onRun,
+  onJump: open,
   onMore,
 }: {
   readonly timeline: SessionTimeline;
@@ -325,11 +391,11 @@ export function SessionHistory({
   readonly view: HistoryView;
   readonly onView: (v: HistoryView) => void;
   readonly onRefresh: () => void;
-  readonly onRun: (id: string) => void;
+  /** Where a row's link goes. */
+  readonly onJump: (link: RowLink) => void;
   /** Read the page before the oldest shown; absent when there is none. */
   readonly onMore: (() => void) | undefined;
 }): React.JSX.Element {
-  const nav = useNavigation();
   const [filter, setFilter] = useState<JournalFilter>(ALL_CHIPS);
   const [task, setTask] = useState<string | undefined>(undefined);
   const s = timeline.summary;
@@ -347,23 +413,6 @@ export function SessionHistory({
   const state = stateWords(s);
   const name = naming.name ?? (s.cwd === null ? "Session" : dirTail(s.cwd));
   const pickTask = (uid: string): void => setTask((t) => (t === uid ? undefined : uid));
-
-  const open = (link: RowLink): void => {
-    switch (link.kind) {
-      case "run":
-        onRun(link.id);
-        return;
-      case "prompt":
-        nav.openDesign(link.design);
-        return;
-      case "task":
-      case "review": {
-        const uid = link.kind === "task" ? link.uid : link.task;
-        void taskTarget(uid).then((t) => (t.kind === "design" ? nav.openDesign(t.design, { task: uid }) : nav.openTimeline("task", uid)));
-        return;
-      }
-    }
-  };
 
   return (
     <div className="journal-pane">

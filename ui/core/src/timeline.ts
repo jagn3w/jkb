@@ -50,6 +50,8 @@ export interface TimelineEvent {
   readonly outcome: string | null;
   /** A finished run's exit status (the signal number for `signalled`). */
   readonly exit: number | null;
+  /** How long a run ran, from its start to its end (ms), once it has ended. */
+  readonly duration_ms: number | null;
   /** The design a prompt worked (`prompt`). */
   readonly design: string | null;
   /** The plan or task a prompt's *Play* was started on. */
@@ -210,6 +212,7 @@ function event(v: unknown): TimelineEvent | undefined {
     !isString(v["event"]) ||
     !["task", "from", "to", "actor", "role", "reason", "detail", "outcome", "design", "subject", "quote"].every((k) => optString(v[k])) ||
     !optNumber(v["exit"]) ||
+    !optNumber(v["duration_ms"]) ||
     !(v["argv"] === undefined || v["argv"] === null || (Array.isArray(v["argv"]) && v["argv"].every(isString)))
   ) {
     return undefined;
@@ -232,6 +235,7 @@ function event(v: unknown): TimelineEvent | undefined {
     argv: Array.isArray(v["argv"]) ? (v["argv"] as string[]) : null,
     outcome: nul(v["outcome"] as string | null | undefined),
     exit: nul(v["exit"] as number | null | undefined),
+    duration_ms: nul(v["duration_ms"] as number | null | undefined),
     design: nul(v["design"] as string | null | undefined),
     subject: nul(v["subject"] as string | null | undefined),
     quote: nul(v["quote"] as string | null | undefined),

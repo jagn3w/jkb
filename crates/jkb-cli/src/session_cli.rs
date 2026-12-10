@@ -465,6 +465,14 @@ impl<'a> Kb<'a> {
     }
 
     /// `kb.health`.
+    /// The claims no Claude Code session is attributed (`timeline.sessions`' `unattributed`).
+    pub(crate) fn unattributed_claims(&self) -> Result<Vec<jkb_core::timeline::HeldClaim>> {
+        match self.call(Request::TimelineSessions {})? {
+            Response::TimelineSessions { overview } => Ok(overview.unattributed),
+            other => unexpected("timeline.sessions", &other),
+        }
+    }
+
     pub(crate) fn health(&self) -> Result<jkb_api::health::Health> {
         match self.call(Request::KbHealth {})? {
             Response::Health { health } => Ok(health),

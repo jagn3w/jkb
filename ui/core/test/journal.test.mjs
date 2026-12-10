@@ -51,6 +51,7 @@ const ev = (over = {}) => ({
   argv: null,
   outcome: null,
   exit: null,
+  duration_ms: null,
   design: null,
   subject: null,
   quote: null,
@@ -76,6 +77,8 @@ test("each event reads as a sentence naming who acted and what it touched", () =
   assert.deepEqual(text([ev({ source: "exec", task: null, event: "finished", argv: ["./scripts/check.sh"], outcome: "exited", exit: 1 })]), [
     "Ran ./scripts/check.sh — exit 1",
   ]);
+  // A finished run says how long it ran.
+  assert.deepEqual(text([ev({ source: "exec", task: null, event: "finished", argv: ["make"], outcome: "exited", exit: 0, duration_ms: 3 * MIN })]), ["Ran make — exit 0 in 3m"]);
   assert.deepEqual(text([ev({ source: "exec", task: null, event: "pending", argv: ["git", "commit", "-m", "a b"] })]), ['Asked to run git commit -m "a b"']);
   assert.deepEqual(text([ev({ source: "exec", task: null, event: "refused", argv: ["make"], outcome: "tree_changed", refused: true })]), [
     "Refused to run make — tree changed",

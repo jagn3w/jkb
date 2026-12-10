@@ -6122,6 +6122,9 @@ fn a_container_reclaims_and_checks_health_through_the_daemon() {
         "fts integrity: ok",
         "schema user_version:",
         "task claims: 1 held by an owner whose liveness cannot be checked here",
+        // The host's process claim is no Claude Code session's: listed here, not in the app.
+        "task claims held by no session: 1",
+        "by host:4194001",
     ] {
         assert!(out.contains(expected), "{expected}: {out}");
     }

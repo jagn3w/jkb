@@ -184,7 +184,8 @@ function runWords(e: TimelineEvent): { readonly parts: Part[]; readonly alert: b
             ? `killed by signal ${e.exit ?? "?"}`
             : humanize(e.outcome);
       const ok = (e.outcome === "exited" || e.outcome === null) && e.exit === 0;
-      return { parts: [{ text: "Ran " }, cmd, { text: ` — ${end}` }], alert: !ok };
+      const took = e.duration_ms === null || e.duration_ms === undefined ? "" : ` in ${spanText(e.duration_ms)}`;
+      return { parts: [{ text: "Ran " }, cmd, { text: ` — ${end}${took}` }], alert: !ok };
     }
     default:
       return { parts: [{ text: `Run ${humanize(e.event)}: ` }, cmd], alert: e.refused };
@@ -376,6 +377,7 @@ export function rawLines(row: Pick<JournalRow, "events">): string[] {
     else if (e.role !== null) fields.push(`role ${e.role}`);
     if (e.argv !== null) fields.push(argvLine(e.argv));
     if (e.outcome !== null) fields.push(e.exit === null ? e.outcome : `${e.outcome} ${e.exit}`);
+    if (e.duration_ms !== null && e.duration_ms !== undefined) fields.push(`ran ${spanText(e.duration_ms)}`);
     if (e.refused) fields.push("refused");
     if (e.reason !== null) fields.push(`reason: ${e.reason}`);
     if (e.detail !== null) fields.push(e.detail);
