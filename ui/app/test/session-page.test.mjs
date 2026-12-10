@@ -314,94 +314,113 @@ test("a jump into a session's task goes through navigation.ts and opens the Work
 // ---- Back through the History sub-tab --------------------------------------------------------------
 
 /**
- * The Sessions tab's page state as the window holds it, and the two requests that move it — as
- * SessionsTab.tsx's effects apply them: a session request (a jump, or *Back*, App.tsx's `back`
- * sending the place's sub-tab, task and timeline in one request), and a task's or plan's timeline
- * link. `here` is what the tab reports for *Back* (`sessionPlace`).
+ * A window's Sessions tab driven ONLY by the functions the real code calls — `afterSessionAsk` (the
+ * session-request effect), `afterTimelineAsk` (the timeline-request effect), `restoreOf` (App.tsx's
+ * `back`), `pageOf` and `sessionPlace` (what the tab draws and reports) — with the real `BackHistory`.
+ * This driver adds no rule of its own: it only holds the state and calls them in the order the
+ * window does. `pane()` is what the History sub-tab hands its `TimelinePane` (`show={other}`).
  */
-function tab(session) {
-  const s = { session, subs: new Map(), other: undefined, task: undefined };
-  const sub = () => w.subTabOf(s.subs, s.session);
-  const page = () => w.pageOf(s.session !== undefined, sub(), s.other);
+function sessionsWindow() {
+  let view = w.EMPTY_VIEW;
+  let selected;
+  const h = new nav.BackHistory();
+  const sub = () => w.subTabOf(view.subs, selected);
+  const page = () => w.pageOf(selected !== undefined, sub(), view.other);
+  const report = () =>
+    h.report(
+      w.sessionPlace({ session: selected, sub: sub(), page: page(), task: selected === undefined ? undefined : view.tasks.get(selected), other: view.other, name: selected }),
+    );
+  const sessionAsk = (req) => {
+    selected = req.session;
+    view = w.afterSessionAsk(view, req);
+    report();
+  };
+  const timelineAsk = (req) => {
+    const step = w.afterTimelineAsk(view, req, selected);
+    if (step.pick !== undefined) selected = step.pick;
+    view = step.view;
+    report();
+  };
   return {
-    s,
-    sub,
+    h,
     page,
-    here: () => w.sessionPlace({ session: s.session, sub: sub(), page: page(), task: s.task, other: s.other, name: s.session === undefined ? undefined : "S" }),
-    askSession(req) {
-      s.session = req.session;
-      s.other = undefined; // pick
-      const shows = w.requestShows(req);
-      if (shows.sub !== undefined) s.subs = w.withSubTab(s.subs, req.session, shows.sub);
-      if (shows.task !== undefined) s.task = shows.task;
-      s.other = shows.other;
+    /** What History's `TimelinePane` is given; `undefined` while History shows the session's own history. */
+    pane: () => (page() === "history" ? view.other : undefined),
+    /** `nav.openSession(session, at)`: a jump within the tab, then the request. */
+    openSession: (session, at = {}) => {
+      h.jump("sessions", "sessions", at.sub !== undefined);
+      sessionAsk({ session, ...at });
     },
-    askTimeline(req) {
-      const asked = w.otherOf(req);
-      if (asked === undefined) {
-        this.askSession({ session: req.id, sub: "history" });
-        return;
-      }
-      s.other = asked;
-      if (s.session !== undefined) s.subs = w.withSubTab(s.subs, s.session, "history");
+    /** `nav.openTimeline(scope, id)`: a jump within the tab, then the request. */
+    openTimeline: (scope, id) => {
+      h.jump("sessions", "sessions", true);
+      timelineAsk({ scope, id });
+    },
+    /** App.tsx's `back`. */
+    back: () => {
+      const ask = w.restoreOf(h.back());
+      if (ask.kind === "session") sessionAsk({ session: ask.session, ...ask.at });
+      if (ask.kind === "timeline") timelineAsk({ scope: ask.scope, id: ask.id });
     },
   };
 }
-/** App.tsx's `back`, as one request per place. */
-function back(t, h) {
-  const place = h.back();
-  if (place.session !== undefined) t.askSession({ ...place, session: place.session });
-  else if (place.timeline !== undefined) t.askTimeline(place.timeline);
-  return place;
-}
 
-test("History → a task's timeline link → Back shows the session's own history again", () => {
-  const h = new nav.BackHistory();
-  const t = tab("s1");
-  t.askSession({ session: "s1", sub: "history" });
-  h.report(t.here());
-  assert.equal(t.page(), "history");
-  assert.equal(t.s.other, undefined, "the session's own history");
-  // A task with no design: its link opens the task's timeline in History (openTimeline, a jump within the tab).
-  h.jump("sessions", "sessions", true);
-  t.askTimeline({ scope: "task", id: "task:a" });
-  h.report(t.here());
-  assert.deepEqual(t.s.other, { scope: "task", id: "task:a" });
-  assert.deepEqual(t.here().timeline, { scope: "task", id: "task:a" }, "the place carries what History shows");
-  const place = back(t, h);
-  assert.equal(place.timeline, undefined);
-  assert.equal(t.page(), "history");
-  assert.equal(t.s.other, undefined, "Back shows the session's history, not the task's timeline");
-  // Forward again through the link, then Back from another tab to the task's timeline: restored.
-  t.askTimeline({ scope: "task", id: "task:a" });
-  h.report(t.here());
-  h.jump("sessions", "design");
-  back(t, h);
-  assert.deepEqual(t.s.other, { scope: "task", id: "task:a" }, "a place that showed the timeline shows it again");
+test("task a's timeline, the session's own history, task b's, Back, Back: History is given task a's timeline", () => {
+  const win = sessionsWindow();
+  win.openSession("S", { sub: "history" });
+  assert.equal(win.page(), "history");
+  assert.equal(win.pane(), undefined, "S's own history");
+  win.openTimeline("task", "task:a");
+  assert.deepEqual(win.pane(), { scope: "task", id: "task:a" });
+  win.openSession("S", { sub: "history" }); // "This session's history"
+  assert.equal(win.pane(), undefined);
+  win.openTimeline("task", "task:b");
+  assert.deepEqual(win.pane(), { scope: "task", id: "task:b" });
+  win.back();
+  assert.equal(win.page(), "history");
+  assert.equal(win.pane(), undefined, "Back to S's History, own history: no task's timeline");
+  win.back();
+  assert.deepEqual(win.pane(), { scope: "task", id: "task:a" }, "Back again: task a's timeline, not the last one asked for (b)");
 });
 
-test("a session timeline link shows that session's own history, never a task's left over", () => {
-  const t = tab("s1");
-  t.askTimeline({ scope: "task", id: "task:a" });
-  t.askTimeline({ scope: "session", id: "s2" });
-  assert.equal(t.s.session, "s2");
-  assert.equal(t.page(), "history");
-  assert.equal(t.s.other, undefined);
+test("Back to a session's own history never keeps a task's timeline; a session timeline link shows that session's own", () => {
+  const win = sessionsWindow();
+  win.openSession("S", { sub: "history" });
+  win.openTimeline("task", "task:a");
+  win.back();
+  assert.equal(win.pane(), undefined);
+  win.openTimeline("task", "task:a");
+  win.openTimeline("session", "S2");
+  assert.equal(win.page(), "history");
+  assert.equal(win.pane(), undefined, "S2's own history, not task a's left over");
+  assert.deepEqual(w.restoreOf({ tab: "sessions" }), { kind: "none" });
+  assert.deepEqual(w.restoreOf({ tab: "sessions", session: "S", sub: "history" }), { kind: "session", session: "S", at: { sub: "history" } }, "no timeline named: none restored");
 });
 
-test("a task's timeline asked for with no session selected has a page to draw on", () => {
-  const t = tab(undefined);
-  assert.equal(t.page(), undefined, "nothing asked: the empty state covers the terminal");
-  t.askTimeline({ scope: "task", id: "task:a" });
-  assert.equal(t.page(), "history");
-  assert.deepEqual(t.here(), { tab: "sessions", timeline: { scope: "task", id: "task:a" }, label: "a timeline" });
+test("a task's timeline asked for with no session selected has a page to draw on, and Back restores it", () => {
+  const win = sessionsWindow();
+  assert.equal(win.page(), undefined, "nothing asked: the empty state covers the terminal");
+  win.openTimeline("task", "task:a");
+  assert.equal(win.page(), "history");
+  assert.deepEqual(win.pane(), { scope: "task", id: "task:a" });
+  win.openTimeline("plan", "plan:p");
+  win.back();
+  assert.deepEqual(win.pane(), { scope: "task", id: "task:a" }, "a session-less place restores its timeline alone");
   assert.equal(w.pageOf(true, "terminal", { scope: "task", id: "x" }), undefined, "with a session, the Terminal sub-tab is not covered");
-  assert.equal(w.pageOf(true, "work", undefined), "work");
+});
+
+test("the real code calls these steps, and History's pane draws only what it is given", () => {
   const tabSrc = read("tabs", "SessionsTab.tsx");
+  assert.match(tabSrc, /setView\(\(v\) => afterSessionAsk\(v, req\)\);/, "the session-request effect is afterSessionAsk");
+  assert.match(tabSrc, /const step = afterTimelineAsk\(viewRef\.current, req, shownSession\);/, "the timeline-request effect is afterTimelineAsk");
+  assert.match(tabSrc, /here\(sessionPlace\(\{ session: shownSession, sub, page, task: workTask, other, name: shownName \}\), exists\);/);
+  assert.match(tabSrc, /const page = pageOf\(row !== undefined, sub, other\);/);
+  assert.match(tabSrc, /<TimelinePane\s+key=\{`\$\{other\.scope\}:\$\{other\.id\}`\}\s+show=\{other\}/, "History hands its pane the one source");
   assert.match(tabSrc, /\{page !== undefined && \(\s*<div className="subtab-page"/, "the page is drawn whenever there is one, session or not");
-  assert.match(tabSrc, /setOther\(shows\.other\);/, "a session request sets History's timeline to its own, none included");
+  const pane = read("executions", "TimelinePane.tsx");
+  assert.doesNotMatch(pane, /timelineRequest/, "the pane never reads navigation's last request");
   const app = read("App.tsx");
-  assert.match(app, /askSession\(place\.session, place\);\s*else if \(place\.tab === "sessions" && place\.timeline !== undefined\) askTimeline/);
+  assert.match(app, /const ask = restoreOf\(place\);\s*if \(ask\.kind === "session"\) askSession\(ask\.session, ask\.at\);\s*if \(ask\.kind === "timeline"\) askTimeline\(ask\.scope, ask\.id\);/);
 });
 
 test("every derived count and state word on the page explains itself, and link-looking things record Back", () => {

@@ -16,6 +16,7 @@ import {
   type TimelineScope,
 } from "./navigation";
 import { NeedsInputProvider, useNeedsInput } from "./sessions/NeedsInputProvider";
+import { restoreOf } from "./sessions/work";
 import { dottedSessions } from "./sessions/workspace";
 import { DEFAULT_TAB, TABS, isTabId, tabForKey, type TabId } from "./tabs";
 import { TerminalDrawer } from "./terminal/TerminalDrawer";
@@ -173,10 +174,13 @@ function Shell({
     const place = history.back();
     if (place === undefined) return;
     if (place.tab === "design" && place.design !== undefined) askDesign(place.design, place);
-    // A session's place is restored as one request, its timeline included or not: what History
-    // showed when the jump left is what it shows again. With no session, the timeline alone.
-    if (place.tab === "sessions" && place.session !== undefined) askSession(place.session, place);
-    else if (place.tab === "sessions" && place.timeline !== undefined) askTimeline(place.timeline.scope, place.timeline.id);
+    // A session's place is restored as one request, its timeline included or not (`restoreOf`): what
+    // History showed when the jump left is what it shows again. With no session, the timeline alone.
+    if (place.tab === "sessions") {
+      const ask = restoreOf(place);
+      if (ask.kind === "session") askSession(ask.session, ask.at);
+      if (ask.kind === "timeline") askTimeline(ask.scope, ask.id);
+    }
     show(place.tab);
   }, [history, askDesign, askSession, askTimeline, show]);
 

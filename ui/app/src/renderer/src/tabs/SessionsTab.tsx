@@ -32,17 +32,18 @@ import {
   SUB_TAB_LABEL,
   badgeWords,
   branchWords,
-  otherOf,
+  EMPTY_VIEW,
+  afterSessionAsk,
+  afterTimelineAsk,
   pageOf,
   railOf,
-  requestShows,
   sessionPlace,
   subTabBadges,
   subTabFor,
   subTabOf,
   withSubTab,
   type Badge,
-  type OtherTimeline,
+  type PageView,
   type Rail,
   type SubTab,
 } from "../sessions/work";
@@ -126,11 +127,12 @@ export function SessionsTab(): React.JSX.Element {
   const [selected, setSelected] = useState<string | undefined>(undefined);
   const [pinned, setPinned] = useState<readonly string[]>([]);
   /** Each session's sub-tab, in this window. */
-  const [subs, setSubs] = useState<ReadonlyMap<string, SubTab>>(new Map());
-  /** The task whose detail the Work sub-tab shows, by session. */
-  const [workTasks, setWorkTasks] = useState<ReadonlyMap<string, string>>(new Map());
-  /** A task's or plan's timeline the History sub-tab shows, asked by a link. */
-  const [other, setOther] = useState<OtherTimeline | undefined>(undefined);
+  /**
+   * Each session's sub-tab, the task each one's Work shows, and the timeline History shows: one
+   * state, moved only by `work.ts`'s pure steps (`afterSessionAsk`, `afterTimelineAsk`).
+   */
+  const [view, setView] = useState<PageView>(EMPTY_VIEW);
+  const { subs, tasks: workTasks, other } = view;
   const [overlay, setOverlay] = useState<Overlay | undefined>(undefined);
   const [more, setMore] = useState(false);
   const generation = useRef(0);
@@ -159,7 +161,7 @@ export function SessionsTab(): React.JSX.Element {
     (session: string) => {
       setSelected(session);
       setTermPick(undefined);
-      setOther(undefined);
+      setView((v) => (v.other === undefined ? v : { ...v, other: undefined }));
       const owner = paneRef.current.find((e) => e.spec.sessionUuid === session && (e.status.kind === "starting" || e.status.kind === "running"));
       if (owner !== undefined) selectTerminal(owner.key);
       setOverlay(undefined);
@@ -312,7 +314,7 @@ export function SessionsTab(): React.JSX.Element {
   const shownSession = row?.session;
   const sub: SubTab = subTabOf(subs, shownSession);
   const workTask = shownSession === undefined ? undefined : workTasks.get(shownSession);
-  const showSub = useCallback((session: string, tab: SubTab) => setSubs((m) => withSubTab(m, session, tab)), []);
+  const showSub = useCallback((session: string, tab: SubTab) => setView((v) => ({ ...v, subs: withSubTab(v.subs, session, tab) })), []);
 
   // Where the tab is, for the top bar's *Back*: the session shown, its sub-tab, and the task or the
   // timeline that sub-tab shows. A session the tab can no longer show (gone from the registry, no
@@ -334,37 +336,32 @@ export function SessionsTab(): React.JSX.Element {
 
   // *Back*, and a session another tab (or this tab's rail) asked for: picked, on the sub-tab named.
   const sessionAsked = useRef(0);
+  const viewRef = useRef(view);
+  viewRef.current = view;
   useEffect(() => {
     const req = nav.sessionRequest;
     if (req === undefined || req.seq === sessionAsked.current) return;
     sessionAsked.current = req.seq;
     pick(req.session);
     setPinned((p) => (p.includes(req.session) ? p : [...p, req.session]));
-    const shows = requestShows(req);
-    if (shows.sub !== undefined) showSub(req.session, shows.sub);
-    const task = shows.task;
-    if (task !== undefined) setWorkTasks((m) => new Map(m).set(req.session, task));
-    // The timeline History shows is the request's, and none when it names none: *Back* to a
-    // session's History shows its own history again.
-    setOther(shows.other);
-  }, [nav.sessionRequest, pick, showSub]);
+    // The sub-tab, task and History's timeline are the request's, and no timeline when it names
+    // none: *Back* to a session's History shows its own history again.
+    setView((v) => afterSessionAsk(v, req));
+  }, [nav.sessionRequest, pick]);
   // A timeline link opens the History sub-tab: a session's own history, or a task's or plan's.
   const timelineAsked = useRef(0);
   useEffect(() => {
     const req = nav.timelineRequest;
     if (req === undefined || req.seq === timelineAsked.current) return;
     timelineAsked.current = req.seq;
-    const asked = otherOf(req);
-    if (asked === undefined) {
-      pick(req.id);
-      setPinned((p) => (p.includes(req.id) ? p : [...p, req.id]));
-      showSub(req.id, subTabFor("event"));
-      setOther(undefined);
-      return;
+    const step = afterTimelineAsk(viewRef.current, req, shownSession);
+    if (step.pick !== undefined) {
+      const session = step.pick;
+      pick(session);
+      setPinned((p) => (p.includes(session) ? p : [...p, session]));
     }
-    setOther(asked);
-    if (shownSession !== undefined) showSub(shownSession, "history");
-  }, [nav.timelineRequest, pick, showSub, shownSession]);
+    setView(step.view);
+  }, [nav.timelineRequest, pick, shownSession]);
 
   useEffect(() => {
     if (overlay === undefined) return;
@@ -587,7 +584,15 @@ export function SessionsTab(): React.JSX.Element {
                         </button>
                       </p>
                     )}
-                    <TimelinePane shown={shown} naming={(s) => ({ name: names.get(s), card: cards.get(s) })} onRun={(id) => setOverlay({ kind: "output", id })} />
+                    {other !== undefined && (
+                      <TimelinePane
+                        key={`${other.scope}:${other.id}`}
+                        show={other}
+                        shown={shown}
+                        naming={(s) => ({ name: names.get(s), card: cards.get(s) })}
+                        onRun={(id) => setOverlay({ kind: "output", id })}
+                      />
+                    )}
                   </div>
                 ))}
               {row !== undefined && page === "agents" && (

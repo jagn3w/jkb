@@ -61,17 +61,84 @@ export function otherOf(t: { readonly scope: string; readonly id: string } | und
 }
 
 /**
- * What a request to show a session (a jump, or *Back*) puts on screen: the sub-tab and task it names,
- * and the timeline its History shows — **none unless the request names one**, so *Back* to a session's
- * History shows the session's own history again, never a task's timeline left over from the jump.
+ * What the Sessions tab's page shows, apart from which session: each session's sub-tab, the task each
+ * session's Work shows, and the timeline History shows (`other`) — **the one source** of what History
+ * draws: the History sub-tab hands `other` to the pane it mounts, which never reads a request itself.
  */
-export function requestShows(req: {
+export interface PageView {
+  readonly subs: ReadonlyMap<string, SubTab>;
+  readonly tasks: ReadonlyMap<string, string>;
+  readonly other: OtherTimeline | undefined;
+}
+
+export const EMPTY_VIEW: PageView = { subs: new Map(), tasks: new Map(), other: undefined };
+
+/** A request to show a session: a jump, or *Back* restoring a place (`restoreOf`). */
+export interface SessionAsk {
+  readonly session: string;
   readonly sub?: SubTab;
   readonly task?: string;
   readonly timeline?: { readonly scope: string; readonly id: string };
-}): { readonly sub: SubTab | undefined; readonly task: string | undefined; readonly other: OtherTimeline | undefined } {
-  return { sub: req.sub, task: req.task, other: otherOf(req.timeline) };
 }
+
+/**
+ * The view once a session is asked for — SessionsTab's session-request effect is exactly this, then
+ * picking the session. The sub-tab and task it names, and History's timeline set to the one it names:
+ * **none unless it names one**, so *Back* to a session's History shows the session's own history.
+ */
+export function afterSessionAsk(v: PageView, req: SessionAsk): PageView {
+  return {
+    subs: req.sub === undefined ? v.subs : withSubTab(v.subs, req.session, req.sub),
+    tasks: req.task === undefined ? v.tasks : new Map(v.tasks).set(req.session, req.task),
+    other: otherOf(req.timeline),
+  };
+}
+
+/**
+ * The view once a timeline link is followed — SessionsTab's timeline-request effect is exactly this.
+ * A session's timeline picks that session (`pick`) on its History, its own history; a task's or a
+ * plan's becomes History's timeline, on the shown session's History when one is shown.
+ */
+export function afterTimelineAsk(
+  v: PageView,
+  req: { readonly scope: string; readonly id: string },
+  shown: string | undefined,
+): { readonly view: PageView; readonly pick: string | undefined } {
+  const asked = otherOf(req);
+  if (asked === undefined) return { view: { ...v, subs: withSubTab(v.subs, req.id, subTabFor("event")), other: undefined }, pick: req.id };
+  return { view: { ...v, subs: shown === undefined ? v.subs : withSubTab(v.subs, shown, "history"), other: asked }, pick: undefined };
+}
+
+/**
+ * What *Back* asks for to restore a Sessions-tab place — App.tsx's `back` is exactly this: a session's
+ * place as ONE session request carrying its sub-tab, task and timeline (none included); with no
+ * session, its timeline alone; else nothing to ask (the tab alone is shown).
+ */
+export function restoreOf(place: {
+  readonly session?: string;
+  readonly sub?: SubTab;
+  readonly task?: string;
+  readonly timeline?: { readonly scope: TimelineScopeName; readonly id: string };
+}):
+  | { readonly kind: "session"; readonly session: string; readonly at: { readonly sub?: SubTab; readonly task?: string; readonly timeline?: { readonly scope: TimelineScopeName; readonly id: string } } }
+  | { readonly kind: "timeline"; readonly scope: TimelineScopeName; readonly id: string }
+  | { readonly kind: "none" } {
+  if (place.session !== undefined) {
+    return {
+      kind: "session",
+      session: place.session,
+      at: {
+        ...(place.sub === undefined ? {} : { sub: place.sub }),
+        ...(place.task === undefined ? {} : { task: place.task }),
+        ...(place.timeline === undefined ? {} : { timeline: place.timeline }),
+      },
+    };
+  }
+  return place.timeline === undefined ? { kind: "none" } : { kind: "timeline", scope: place.timeline.scope, id: place.timeline.id };
+}
+
+/** `navigation.ts`'s `TimelineScope`, spelled here so this module needs nothing of React. */
+export type TimelineScopeName = "session" | "task" | "plan";
 
 /**
  * Which page covers the terminal: the session's sub-tab other than the Terminal; with no session

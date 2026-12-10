@@ -92,18 +92,24 @@ export interface SessionNaming {
  * history is one journal, drawn three ways"): a task's path over its strategy, or a plan's progress.
  * A session's own history is `SessionHistoryPanel`, which the sub-tab mounts directly. Re-read on
  * demand — *Refresh*, showing it again, a link — never polled.
+ *
+ * What it shows is its host's to say (`show`), never navigation's last timeline request: the host's
+ * state is the one source, so *Back* restoring a place shows that place's timeline, not whichever
+ * link was followed last.
  */
 export function TimelinePane({
+  show: wanted,
   shown,
   naming,
   onRun,
 }: {
+  /** The timeline to show. */
+  readonly show: { readonly scope: TimelineScope; readonly id: string };
   readonly shown: boolean;
   readonly naming: (session: string) => SessionNaming;
   /** Open a run's Output overlay. */
   readonly onRun: (id: string) => void;
 }): React.JSX.Element {
-  const { timelineRequest } = useNavigation();
   const [scope, setScope] = useState<TimelineScope | undefined>(undefined);
   const [id, setId] = useState("");
   /** Bumped to make the session's history read itself again. */
@@ -142,16 +148,16 @@ export function TimelinePane({
     }
   }, []);
 
-  // A link from another tab or from a row. Declared before the re-read on show, which it pre-empts:
-  // both run in the commit that shows the overlay, and the link names what to show.
+  // What the host asks to show. Declared before the re-read on show, which it pre-empts: both run in
+  // the commit that shows the pane, and the host names what to show.
   const showing = useRef<ShowState>({ wasShown: false, linked: false });
+  const { scope: wantedScope, id: wantedId } = wanted;
   useEffect(() => {
-    if (timelineRequest === undefined) return;
     showing.current = onLinked(showing.current);
-    setScope(timelineRequest.scope);
-    setId(timelineRequest.id);
-    void show(timelineRequest.scope, timelineRequest.id);
-  }, [timelineRequest, show]);
+    setScope(wantedScope);
+    setId(wantedId);
+    void show(wantedScope, wantedId);
+  }, [wantedScope, wantedId, show]);
 
   const refresh = (): void => {
     if (scope !== undefined && id !== "") void show(scope, id);
