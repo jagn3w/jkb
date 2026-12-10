@@ -2,7 +2,7 @@
 //! explanation look different, and nothing else reacts to the pointer"). No React: `ExplainCard.tsx`
 //! listens and draws; this decides, so it is tested without a window.
 
-/** The class of the visually hidden node holding an explained element's text (`aria-describedby`'s target). */
+/** The class of the `hidden` node holding an explained element's text (`aria-describedby`'s target). */
 export const EXPLAIN_TEXT_CLASS = "explain-text";
 
 /** How long the pointer rests on an explained element before its card opens (`--look-explain-delay`). */
@@ -15,7 +15,7 @@ export const CARD_MARGIN = 8;
 /** The selector of an explained element (`Explained`, or `explainedDom` in the editor). */
 export const EXPLAINED = ".explained";
 
-/** An explained element's own text: its visually hidden description node, the one `aria-describedby` names. */
+/** An explained element's own text: its `hidden` description node, the one `aria-describedby` names. */
 export function textOf(el: Element): string {
   for (const child of Array.from(el.children)) {
     if (child.classList.contains(EXPLAIN_TEXT_CLASS)) return (child.textContent ?? "").trim();
@@ -39,6 +39,11 @@ export function focusText(target: Element): string | undefined {
     .map(textOf)
     .filter((t) => t !== "");
   return parts.length === 0 ? undefined : parts.join(" ");
+}
+
+/** Whether a pointer moving out of `relatedTarget`'s way left the window: nothing it moved onto. */
+export function leftWindow(e: { readonly relatedTarget: unknown }): boolean {
+  return e.relatedTarget === null;
 }
 
 /** A box on the viewport. */

@@ -6,12 +6,13 @@
 //! - the pointer resting on an explained element for `EXPLAIN_DELAY_MS` opens its text;
 //! - the keyboard's focus (`:focus-visible`, never a click's) on an explained element opens its text,
 //!   and on a control holding explained parts opens one card with all of their texts;
-//! - pressing the pointer, Escape, a scroll, or leaving closes it. A click does what the control does.
+//! - pressing the pointer, Escape, a scroll, the pointer leaving the window, or the window losing the
+//!   focus closes it. A click does what the control does.
 //! The card itself is `aria-hidden`: a screen reader reads each element's `aria-describedby` instead.
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
-import { EXPLAIN_DELAY_MS, explainedAt, focusText, placeCard, textOf } from "./hoverCard";
+import { EXPLAIN_DELAY_MS, explainedAt, focusText, leftWindow, placeCard, textOf } from "./hoverCard";
 
 interface Shown {
   readonly text: string;
@@ -58,10 +59,14 @@ export function ExplainCard(): React.JSX.Element {
       setShown(text === undefined ? undefined : { text, anchor: t, by: "focus" });
     };
     const onFocusOut = (): void => setShown((s) => (s?.by === "focus" ? undefined : s));
+    const onOut = (e: PointerEvent): void => {
+      if (leftWindow(e)) close();
+    };
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === "Escape") close();
     };
     document.addEventListener("pointerover", onOver);
+    document.addEventListener("pointerout", onOut);
     document.addEventListener("pointerdown", close, true);
     document.addEventListener("scroll", close, true);
     document.addEventListener("focusin", onFocusIn);
@@ -71,6 +76,7 @@ export function ExplainCard(): React.JSX.Element {
     return () => {
       cancel();
       document.removeEventListener("pointerover", onOver);
+      document.removeEventListener("pointerout", onOut);
       document.removeEventListener("pointerdown", close, true);
       document.removeEventListener("scroll", close, true);
       document.removeEventListener("focusin", onFocusIn);

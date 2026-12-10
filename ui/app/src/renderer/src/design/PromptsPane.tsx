@@ -172,8 +172,8 @@ export function PromptsPane({
                       {p.launch}
                     </span>
                   </Explained>
-                  <Explained text={EXPLAIN.full.name(p.title)}>
-                    <span className="prompt-title">{p.title}</span>
+                  <Explained text={EXPLAIN.full.name(p.title)} className="prompt-title">
+                    {p.title}
                   </Explained>
                   <button type="button" className="bar-button" onClick={() => resume(p)} aria-description={EXPLAIN.design.resumePrompt}>
                     Resume

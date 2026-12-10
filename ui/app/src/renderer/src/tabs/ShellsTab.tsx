@@ -73,8 +73,8 @@ export function ShellsTab(): React.JSX.Element {
                 }
               }}
             >
-              <Explained text={EXPLAIN.full.name(e.spec.title)} focusable={false}>
-                <span className="terminal-title">{e.spec.title}</span>
+              <Explained text={EXPLAIN.full.name(e.spec.title)} focusable={false} className="terminal-title">
+                {e.spec.title}
               </Explained>
               <TargetBadge target={e.spec.target} />
               <StatusNote entry={e} />

@@ -357,7 +357,7 @@ test("the Roles view lists every role, one with no agent as done by hand", () =>
   assert.match(row(html, "reviewer"), /<code>jkb-reviewer<\/code> <span class="muted"><span class="explained" tabindex="0" aria-describedby="[^"]+">\(agent type\)<span id="[^"]+" class="explain-text"/);
   assert.doesNotMatch(row(html, "reviewer"), /done by hand/);
   // A role with no template still shows its op classes, each with its sentence on hover.
-  assert.match(row(html, "systemic_reviewer"), /<li><span class="explained" tabindex="0" aria-describedby="[^"]+">read<span id="[^"]+" class="explain-text">Read the knowledge base[^<]*<\/span><\/span><\/li>/);
+  assert.match(row(html, "systemic_reviewer"), /<li><span class="explained" tabindex="0" aria-describedby="[^"]+">read<span id="[^"]+" class="explain-text" hidden="">Read the knowledge base[^<]*<\/span><\/span><\/li>/);
   assert.match(row(html, "designer"), /submit_design/);
   assert.match(row(html, "designer"), /<td>design<\/td>/, "where it acts next");
 });
@@ -365,7 +365,7 @@ test("the Roles view lists every role, one with no agent as done by hand", () =>
 test("a toggle-controlled grant carries the toggle's name, and an unset one is off in this strategy", () => {
   const reviewed = strip(views.table(rolesFixture["design-reviewed"], loaded([])));
   const coordinator = row(reviewed, "coordinator");
-  const card = '<span id="[^"]+" class="explain-text">[^<]*</span></span>';
+  const card = '<span id="[^"]+" class="explain-text" hidden="">[^<]*</span></span>';
   assert.match(coordinator, new RegExp(`approve_design, reject_design<span class="explained" tabindex="0" aria-describedby="[^"]+"><span class="role-toggle" data-on="false">approves_design \\(off in this strategy\\)</span>${card}`));
   assert.match(coordinator, /Under this strategy, another role approves designs, not this one\./);
   assert.match(coordinator, new RegExp(`land<span class="explained" tabindex="0" aria-describedby="[^"]+"><span class="role-toggle" data-on="false">lands \\(off in this strategy\\)</span>${card}`));

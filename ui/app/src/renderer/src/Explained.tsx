@@ -5,9 +5,10 @@
 //! An explained element carries only the look and its text; it draws no card. The app has ONE card
 //! (`ExplainCard`, rendered once at the app's root and positioned on the viewport), which shows the
 //! text of whichever explained element is hovered — after the delay — or has the keyboard's focus.
-//! So no scrolling or clipping container can cut a card off, two cards never overlap, and the text
-//! is in the page all along: each explained element is `aria-describedby` its own visually hidden
-//! description node, which a screen reader reads whether or not a card is open.
+//! So no scrolling or clipping container can cut a card off, and two cards never overlap. The text is
+//! a `hidden` description node, which has no box at all (nothing to scroll, nothing to copy) and is
+//! left out of the accessible name of whatever contains it; the element is `aria-describedby` it, and
+//! a screen reader reads a directly referenced hidden node as the description.
 
 import { useId } from "react";
 
@@ -23,8 +24,9 @@ import { EXPLAIN_TEXT_CLASS } from "./hoverCard";
  * - Inside a control that takes the focus itself (a sub-tab, a chip, a row's button),
  *   `focusable={false}` keeps it out of the tab order: hovering it still opens its card, and the
  *   control's own keyboard focus opens one card with all of its explained parts.
- * - `className`, `style` and `data` (its `data-*` attributes) place and style an element that is
- *   itself the explained thing (a lane's mark).
+ * - `className`, `style`, `data` (its `data-*` attributes) and `as` make the explained element BE the
+ *   thing styled (a chip's name, a title cut short with an ellipsis, a lane's mark, a command in
+ *   `code`), never a wrapper around it: an ellipsis needs the flex item to be the element that cuts.
  */
 export function Explained({
   text,
@@ -34,6 +36,7 @@ export function Explained({
   className,
   style,
   data,
+  as: Tag = "span",
 }: {
   readonly text: string;
   readonly children?: React.ReactNode;
@@ -42,15 +45,16 @@ export function Explained({
   readonly className?: string;
   readonly style?: React.CSSProperties;
   readonly data?: Readonly<Record<`data-${string}`, string | undefined>>;
+  readonly as?: "span" | "code";
 }): React.JSX.Element {
   const id = useId();
   const classes = ["explained", ...(mark ? ["explained-mark"] : []), ...(className === undefined ? [] : [className])].join(" ");
   return (
-    <span className={classes} style={style} {...data} tabIndex={focusable ? 0 : undefined} aria-describedby={id}>
+    <Tag className={classes} style={style} {...data} tabIndex={focusable ? 0 : undefined} aria-describedby={id}>
       {children}
-      <span id={id} className={EXPLAIN_TEXT_CLASS}>
+      <span id={id} className={EXPLAIN_TEXT_CLASS} hidden>
         {text}
       </span>
-    </span>
+    </Tag>
   );
 }

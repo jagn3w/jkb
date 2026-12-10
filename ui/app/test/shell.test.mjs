@@ -339,8 +339,8 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
   assert.match(html.review, /aria-label="Not drawn"[\s\S]*review --override--&gt; \(stated\)[\s\S]*taken ×3/);
   assert.match(html.review, /the operator names the destination/);
   // Each fact's label explains itself.
-  assert.match(html.edge, /<dt><span class="explained" tabindex="0" aria-describedby="[^"]+">taken<span id="[^"]+" class="explain-text">How many times this task has made this move\.<\/span><\/span><\/dt><dd>×2<\/dd>/);
-  assert.match(html.edge, /<dt><span class="explained" tabindex="0" aria-describedby="[^"]+">fired by<span id="[^"]+" class="explain-text">[^<]*<\/span><\/span><\/dt><dd>implementer<\/dd>/);
+  assert.match(html.edge, /<dt><span class="explained" tabindex="0" aria-describedby="[^"]+">taken<span id="[^"]+" class="explain-text" hidden="">How many times this task has made this move\.<\/span><\/span><\/dt><dd>×2<\/dd>/);
+  assert.match(html.edge, /<dt><span class="explained" tabindex="0" aria-describedby="[^"]+">fired by<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span><\/dt><dd>implementer<\/dd>/);
   // A folded step is counted against its source on the marker's panel.
   assert.match(html.marker, /review<\/button><span class="muted"> · unguarded · implementer · taken ×1<\/span>/);
   assert.match(html.marker, /implement<\/button><span class="muted"> · unguarded · implementer<\/span>/, "an untaken source has no count");
@@ -373,7 +373,7 @@ test("each picker's selection and the drawn graph are described in one sentence,
   assert.match(both, /<p class="muted" data-describes="agent-set"><span class="workflows-describe-label">task-swarm<\/span> A swarm of builders\.<\/p>/);
   assert.match(
     both,
-    /<p class="muted" data-describes="strategy"><span class="explained" tabindex="0" aria-describedby="[^"]+"><span class="workflows-describe-label">mine · v2<\/span><span id="[^"]+" class="explain-text">How its tasks move: A written design goes straight to implementation\.<\/span><\/span> The coordinator lands\.<\/p>/,
+    /<p class="muted" data-describes="strategy"><span class="explained" tabindex="0" aria-describedby="[^"]+"><span class="workflows-describe-label">mine · v2<\/span><span id="[^"]+" class="explain-text" hidden="">How its tasks move: A written design goes straight to implementation\.<\/span><\/span> The coordinator lands\.<\/p>/,
   );
   // An older daemon: no agent-set sentence and no graph sentence, so no such line and no explanation.
   const older = strip(sentences({ agentSet: "task-swarm", agentSetLine: undefined, strategy: { ...strategy, graph: undefined } }));
@@ -397,7 +397,7 @@ test("each picker's selection and the drawn graph are described in one sentence,
   const bar = strip(lifecycle(graph));
   assert.match(
     bar,
-    /<span class="muted lifecycle-note" data-describes="graph"><span class="explained" tabindex="0" aria-describedby="[^"]+">A written design goes straight to implementation\.<span id="[^"]+" class="explain-text">The steps a task goes through, in order: design → implement\.<\/span><\/span><\/span>/,
+    /<span class="muted lifecycle-note" data-describes="graph"><span class="explained" tabindex="0" aria-describedby="[^"]+">A written design goes straight to implementation\.<span id="[^"]+" class="explain-text" hidden="">The steps a task goes through, in order: design → implement\.<\/span><\/span><\/span>/,
   );
   assert.match(bar, /<span class="muted lifecycle-note">autonomous<\/span>/);
   assert.match(strip(lifecycle({ ...graph, path: null })), /<span class="muted lifecycle-note" data-describes="graph">A written design/, "no path, no explanation");
@@ -518,11 +518,26 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
       for (const tag of explained) {
         const id = /aria-describedby="([^"]+)"/.exec(tag)?.[1];
         assert.ok(id !== undefined, `${k}: ${tag} has no aria-describedby`);
-        assert.ok(h.includes(`<span id="${id}" class="explain-text">`), `${k}: ${tag} names no description`);
+        assert.ok(h.includes(`<span id="${id}" class="explain-text" hidden="">`), `${k}: ${tag} names no description`);
       }
       assert.doesNotMatch(h, /explain-card|role="tooltip"/, `${k}: no card of its own`);
+      // Every description node is `hidden`: no box, and out of every accessible name.
+      for (const m of h.matchAll(/<span id="[^"]+" class="explain-text"([^>]*)>/g)) assert.equal(m[1], ' hidden=""', `${k}: a description that is not hidden`);
     }
-    assert.match(out.chip, /<span class="explained explained-mark" aria-describedby="[^"]+"><span class="needs-dot" aria-label="needs you"><\/span><span id="[^"]+" class="explain-text">This session needs you/, "the dot, explained");
+    // A chip's accessible name is its words, never its explanations: hidden nodes are left out of a
+    // name, so the name is the text with them removed (what the accessibility tree computes).
+    const nameOf = (html) =>
+      html
+        .replace(/<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span>/g, "")
+        .replace(/<[^>]+>/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+    const chipButton = /<button[^>]*class="chip-pick"[^>]*>([\s\S]*?)<\/button>/.exec(out.chip)[1];
+    assert.equal(nameOf(chipButton), "Write the parserstalled 40m", "the chip says its name and state, not the explanations");
+    assert.match(chipButton, /<span class="explained chip-name" aria-describedby="[^"]+">Write the parser<span id/, "the name cuts itself: it is the explained element");
+    const subtabs = nameOf(out.subtabs);
+    assert.doesNotMatch(subtabs, /wait on you|you have not opened/, "a sub-tab's name leaves its badge's explanation out");
+    assert.match(out.chip, /<span class="explained explained-mark" aria-describedby="[^"]+"><span class="needs-dot" aria-label="needs you"><\/span><span id="[^"]+" class="explain-text" hidden="">This session needs you/, "the dot, explained");
     assert.match(out.chip, /data-ink="stalled"/);
     assert.match(out.chip, /<span class="explained" aria-describedby="[^"]+"><span class="chip-stalled">stalled 40m<\/span><span id="[^"]+" class="explain-text"/, "stalled, explained");
     assert.doesNotMatch(out.chip, / title=|0f8fad5b/, "no native tooltip, and no uuid");
@@ -537,7 +552,7 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     assert.match(out.header, /aria-label="Session menu">⋯<\/button>/);
     assert.doesNotMatch(out.header, /session-holds|History/);
     // The name says where it came from, on hover; the uuid is only in that card and under Copy id.
-    assert.match(out.header, /<h2><span class="explained" tabindex="0" aria-describedby="[^"]+"><span class="session-name">Write the parser<\/span><span id="[^"]+" class="explain-text">Write the parser\. Named after the task it claims, with 2 more/, "the full name, then where it came from");
+    assert.match(out.header, /<h2><span class="explained session-name" tabindex="0" aria-describedby="[^"]+">Write the parser<span id="[^"]+" class="explain-text" hidden="">Write the parser\. Named after the task it claims, with 2 more/, "the full name, then where it came from");
     assert.doesNotMatch(out.header, new RegExp(S), "the uuid is under Copy id, not on the page");
     assert.match(out.named, /The name you gave this session/);
     assert.doesNotMatch(out.named, /Named after/);
@@ -547,16 +562,16 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     assert.doesNotMatch(out.unread, /need you/);
     // The sub-tab row, with a count or a dot.
     assert.match(out.subtabs, /role="tablist" aria-label="Session"/);
-    assert.match(out.subtabs, /Terminal<span class="explained" aria-describedby="[^"]+"><span class="subtab-count" data-alert="true">2<\/span><span id="[^"]+" class="explain-text">2 things wait on you/, "a count explains itself");
+    assert.match(out.subtabs, /Terminal<span class="explained" aria-describedby="[^"]+"><span class="subtab-count" data-alert="true">2<\/span><span id="[^"]+" class="explain-text" hidden="">2 things wait on you/, "a count explains itself");
     assert.match(out.subtabs, /aria-selected="true"[^>]*>Work</);
     assert.match(out.subtabs, /History<span class="explained explained-mark" aria-describedby="[^"]+"><span class="needs-dot"/);
     assert.match(out.subtabs, /Agents &amp; rules<\/button>/);
     // Work: the landing branch with its PR, the group's branch with its implementer, the task rows.
-    assert.match(out.work, /Lands on<span id="[^"]+" class="explain-text">[^<]*<\/span><\/span> <code>fleet\/x<\/code><span class="muted"> · <span class="explained" tabindex="0" aria-describedby="[^"]+">PR #83<span id="[^"]+" class="explain-text"/);
+    assert.match(out.work, /Lands on<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span> <code>fleet\/x<\/code><span class="muted"> · <span class="explained" tabindex="0" aria-describedby="[^"]+">PR #83<span id="[^"]+" class="explain-text"/);
     assert.match(out.work, /<code>swarm-task\/g<\/code><span class="muted"> · <span class="explained" tabindex="0" aria-describedby="[^"]+">implementer working ←<span id="[^"]+" class="explain-text"/, "the group's state explains itself");
     assert.match(out.work, /●[\s\S]*Write the parser[\s\S]*implementing[\s\S]*implementer ←[\s\S]*waits on The lexer/);
     assert.match(out.work, /○[\s\S]*Bound only/);
-    assert.match(out.work, /Not landing anywhere yet[\s\S]*Approve me[\s\S]*awaiting design approval[\s\S]*waiting on you<span id="[^"]+" class="explain-text">[^<]*<\/span><\/span>: approve its design/);
+    assert.match(out.work, /Not landing anywhere yet[\s\S]*Approve me[\s\S]*awaiting design approval[\s\S]*waiting on you<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span>: approve its design/);
     assert.match(out.work, /class="phase-bar"(?:(?!<\/span><\/span>)[\s\S])*data-done="true"/, "the bar marks the steps done");
     // Agents & rules: each fact once. One strategy block for three tasks, "you" in plain ink.
     assert.match(out.rules, /<summary>design-reviewed · 3 tasks<\/summary>/);
@@ -566,7 +581,7 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     assert.match(out.rules, /lands: you, coordinator</);
     assert.doesNotMatch(out.rules, /class="you"/, "red is only for waiting on you");
     assert.match(out.rules, /designing<\/li><li>awaiting design approval<\/li><li>implementing/, "the phase path in plain words");
-    assert.match(out.rules, /<strong>coordinator<\/strong><span class="muted"> · container credential<\/span> <span class="explained" tabindex="0" aria-describedby="[^"]+">ⓘ<span id="[^"]+" class="explain-text">the container credential, checked on each call\./, "the credential on the line, its provenance behind the ⓘ");
+    assert.match(out.rules, /<strong>coordinator<\/strong><span class="muted"> · container credential<\/span> <span class="explained" tabindex="0" aria-describedby="[^"]+">ⓘ<span id="[^"]+" class="explain-text" hidden="">the container credential, checked on each call\./, "the credential on the line, its provenance behind the ⓘ");
     assert.match(out.rules, /class="agents-grid" role="table"/);
     assert.match(out.rules, /implementer<span class="agent-live"> ←<\/span>/);
     assert.match(out.rules, /<p class="must-ask">run requests · approve designs · grant reviewers<\/p>/, "it may land, so it need not ask");

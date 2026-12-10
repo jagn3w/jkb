@@ -275,8 +275,9 @@ test("the three looks are design tokens, and each class takes its look from them
   assert.doesNotMatch(explained, /position:/, "an explained element is not the card's frame");
   assert.doesNotMatch(mark, /position:/);
   assert.doesNotMatch(looks.replace(/\/\*[\s\S]*?\*\//g, ""), /\.explained[^{}]*\.explain-card/, "no selector puts the card inside an explained element");
-  assert.match(rule(looks, ".explain-text"), /clip-path: inset\(50%\)/, "the description a screen reader reads is in the page, not on screen");
-  assert.doesNotMatch(rule(looks, ".explain-text"), /visibility|display: none/, "and is never hidden from a screen reader");
+  // The description a screen reader reads is a `hidden` node: no box at all, so no stylesheet places
+  // it (a positioned one escaped its scroller and grew a second scrollbar).
+  for (const { file, text } of css) assert.doesNotMatch(text, /\.explain-text/, `${file} styles the hidden description`);
   // The delay the card waits is the token's.
   assert.equal(`${hover.EXPLAIN_DELAY_MS}ms`, /--look-explain-delay: (\d+ms);/.exec(tokens)[1]);
   assert.match(rule(css.find((c) => c.file === "design.css").text, ".bar-button"), /border: var\(--look-button-frame\)/, "a button has its frame");
@@ -318,9 +319,9 @@ test("only the explanation look opens a hover card: one card, at the root, for e
        inBar: renderToString(<TargetBadge target="container" focusable />),
      };`,
   );
-  assert.match(html.text, /^<span class="explained" tabindex="0" aria-describedby="([^"]+)">landed<span id="\1" class="explain-text">Groups whose every task has landed/);
-  assert.match(html.mark, /^<span class="explained explained-mark" tabindex="0" aria-describedby="([^"]+)">●<span id="\1" class="explain-text">/);
-  assert.match(html.inTab, /^<span class="explained" aria-describedby="([^"]+)"><span class="target-badge" data-target="host">host<\/span><span id="\1" class="explain-text">[^<]*full access/);
+  assert.match(html.text, /^<span class="explained" tabindex="0" aria-describedby="([^"]+)">landed<span id="\1" class="explain-text" hidden="">Groups whose every task has landed/);
+  assert.match(html.mark, /^<span class="explained explained-mark" tabindex="0" aria-describedby="([^"]+)">●<span id="\1" class="explain-text" hidden="">/);
+  assert.match(html.inTab, /^<span class="explained" aria-describedby="([^"]+)"><span class="target-badge" data-target="host">host<\/span><span id="\1" class="explain-text" hidden="">[^<]*full access/);
   assert.match(html.inBar, /^<span class="explained" tabindex="0" aria-describedby=/);
   for (const h of Object.values(html)) assert.doesNotMatch(h, /explain-card/, "no element draws a card of its own");
 });
@@ -360,6 +361,55 @@ test("the card says one explained element's text on hover, and one card with all
   assert.equal(hover.focusText(count), "2 things wait on you.");
   assert.equal(hover.focusText(button), "2 things wait on you. A run failed.");
   assert.equal(hover.focusText(el("bar-button", [label])), undefined, "a control with nothing explained opens nothing");
+});
+
+test("the pointer leaving the window closes the card", () => {
+  assert.equal(hover.leftWindow({ relatedTarget: null }), true, "moved onto nothing: out of the window");
+  assert.equal(hover.leftWindow({ relatedTarget: {} }), false, "moved onto another element");
+  const card = sources.find((s) => s.file === "ExplainCard.tsx").text;
+  assert.match(card, /const onOut = \(e: PointerEvent\): void => \{\s*if \(leftWindow\(e\)\) close\(\);/);
+  assert.match(card, /document\.addEventListener\("pointerout", onOut\);/);
+  assert.match(card, /document\.removeEventListener\("pointerout", onOut\);/);
+});
+
+/**
+ * The classes that cut their text with an ellipsis (`text-overflow`), read from the stylesheets: an
+ * ellipsis works only on the flex item itself, so such a class goes on the explained element.
+ */
+const ELLIPSIS = new Set(
+  css.flatMap(({ text }) =>
+    [...text.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^}]*)\}/g)]
+      .filter((m) => /text-overflow/.test(m[2]))
+      .flatMap((m) => m[1].split(","))
+      .map((sel) => /\.([\w-]+)\s*$/.exec(sel.trim())?.[1])
+      .filter((c) => c !== undefined),
+  ),
+);
+
+test("a name cut short is the explained element itself, never a span nested inside one", () => {
+  for (const c of ["chip-name", "prompt-title", "terminal-title", "session-name", "task-title"]) assert.ok(ELLIPSIS.has(c), `${c} cuts with an ellipsis`);
+  let wrapped = 0;
+  for (const { file, text } of tsx) {
+    for (const m of text.matchAll(/<Explained\b/g)) {
+      // The opening tag's end: the first ">" outside braces.
+      let depth = 0;
+      let end = m.index;
+      for (; end < text.length; end++) {
+        if (text[end] === "{") depth++;
+        else if (text[end] === "}") depth--;
+        else if (text[end] === ">" && depth === 0) break;
+      }
+      if (text[end - 1] === "/") continue;
+      wrapped++;
+      const child = /^\s*<(\w+)\b([^>]*)>/.exec(text.slice(end + 1));
+      const classes = child === null ? [] : (/className="([^"]+)"/.exec(child[2])?.[1].split(" ") ?? []);
+      for (const c of classes) assert.ok(!ELLIPSIS.has(c), `${file}: .${c} cuts with an ellipsis inside an explained wrapper; give it to Explained as className`);
+    }
+  }
+  assert.ok(wrapped > 60, `${wrapped} explained elements read`);
+  // The run request's command is the explained element too: `code`, as the stylesheet cuts it.
+  const pane = sources.find((s) => s.file === path.join("executions", "RequestsPane.tsx")).text;
+  assert.match(pane, /<p className="request-command">\s*<Explained as="code" /);
 });
 
 test("the card stands under what it explains, above it when there is no room below, and inside the window", () => {

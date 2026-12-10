@@ -42,8 +42,8 @@ export function TerminalPane(): React.JSX.Element {
           <>
             {/* The Sessions tab's chip strip selects what shows here (a Contribute terminal, which no
                 registry row names, has a chip of its own): the bar names it and nothing more. */}
-            <Explained text={EXPLAIN.full.name(selected.spec.title)}>
-              <span className="terminal-title">{selected.spec.title}</span>
+            <Explained text={EXPLAIN.full.name(selected.spec.title)} className="terminal-title">
+              {selected.spec.title}
             </Explained>
             <StatusNote entry={selected} focusable />
             <TargetBadge target={selected.spec.target} focusable />

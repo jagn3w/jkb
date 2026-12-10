@@ -485,8 +485,8 @@ export function SessionsTab(): React.JSX.Element {
                   }
                 }}
               >
-                <Explained text={EXPLAIN.full.name(e.spec.title)} focusable={false}>
-                  <span className="chip-name">{e.spec.title}</span>
+                <Explained text={EXPLAIN.full.name(e.spec.title)} focusable={false} className="chip-name">
+                  {e.spec.title}
                 </Explained>
               </button>
             </span>
@@ -815,8 +815,8 @@ export function SessionHeader({
             {card === undefined ? (
               <span className="session-name">{name}</span>
             ) : (
-              <Explained text={EXPLAIN.sessions.name(card.name, name)}>
-                <span className="session-name">{name}</span>
+              <Explained text={EXPLAIN.sessions.name(card.name, name)} className="session-name">
+                {name}
               </Explained>
             )}
           </h2>
@@ -1012,8 +1012,8 @@ export function Chip({
             <span className="needs-dot" aria-label="needs you" />
           </Explained>
         )}
-        <Explained text={EXPLAIN.full.name(name)} focusable={false}>
-          <span className="chip-name">{name}</span>
+        <Explained text={EXPLAIN.full.name(name)} focusable={false} className="chip-name">
+          {name}
         </Explained>
         {ink.kind === "stalled" && (
           <Explained text={EXPLAIN.sessions.chipStalled} focusable={false}>

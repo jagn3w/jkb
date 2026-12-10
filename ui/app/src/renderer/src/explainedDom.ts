@@ -8,7 +8,7 @@ let next = 0;
 
 /**
  * Wrap `child` in an explained element: the dotted underline (or, with `mark`, a glyph's dotted ring)
- * and its visually hidden text, which `aria-describedby` names. Not in the tab order: inside the
+ * and its `hidden` text, which `aria-describedby` names. Not in the tab order: inside the
  * editor the caret, not Tab, moves through the text.
  */
 export function explainedDom(child: Node, text: string, mark = false): HTMLElement {
@@ -19,6 +19,7 @@ export function explainedDom(child: Node, text: string, mark = false): HTMLEleme
   said.id = `explained-dom-${++next}`;
   said.className = EXPLAIN_TEXT_CLASS;
   said.textContent = text;
+  said.hidden = true;
   el.appendChild(said);
   el.setAttribute("aria-describedby", said.id);
   return el;

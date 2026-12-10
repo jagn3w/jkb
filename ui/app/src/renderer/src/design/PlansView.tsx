@@ -66,8 +66,8 @@ export function TaskRow({
           </span>
         </Explained>
         {muted ? (
-          <Explained text={EXPLAIN.design.dimmedParent} focusable={false}>
-            <span className="task-title">{task.title}</span>
+          <Explained text={EXPLAIN.design.dimmedParent} focusable={false} className="task-title">
+            {task.title}
           </Explained>
         ) : (
           <span className="task-title">{task.title}</span>

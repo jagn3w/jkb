@@ -140,7 +140,8 @@ test("the session's chip carries the dot, and its request is shown by its comman
   assert.equal(await page.locator("#tab-sessions .needs-dot").count(), 1, "and so does the tab");
   const card = pane.getByRole("article", { name: "Run request exec-1" });
   await card.waitFor();
-  assert.equal(await card.locator(".request-command code").textContent(), "rm -rf\\u{202e} x␠");
+  // innerText: the command as shown, without its explanation (a hidden node, for aria-describedby).
+  assert.equal(await card.locator(".request-command code").innerText(), "rm -rf\\u{202e} x␠");
   assert.equal(await card.locator('.target-badge[data-target="host"]').textContent(), "HOST");
   assert.equal(await card.getByRole("button", { name: "Run", exact: true }).count(), 0, "Run is only in the review");
 });
