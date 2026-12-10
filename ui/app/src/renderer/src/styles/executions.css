@@ -269,9 +269,13 @@
   margin: 0 0 var(--space-1);
 }
 
+/* The passage scrolls inside its own box: a capped height with the default `overflow: visible` drew a
+   long passage over the cards and facts below it. */
 .request-peek-text {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   max-height: 12em;
+  overflow: auto;
 }
 
 .span-state[data-state="PROPOSED"] {

@@ -334,3 +334,15 @@ test("a failed run keeps its dot until opened; the first start dots nothing olde
   assert.equal(many.ids[0], "exec-6", "the oldest go first");
   assert.deepEqual(opened.parseOpened(JSON.stringify(seen), NOW + 99), seen, "kept across a restart");
 });
+
+test("the approval peek scrolls inside its own box, so a long passage never draws over what follows it", () => {
+  const css = fs.readFileSync(path.join(renderer, "styles", "executions.css"), "utf8");
+  const rule = /\.request-peek-text \{([^}]*)\}/.exec(css);
+  assert.ok(rule, "the peek text has a rule");
+  const body = rule[1];
+  assert.match(body, /max-height: 12em;/, "its height is capped");
+  assert.match(body, /overflow: auto;/, "and what does not fit scrolls inside it, never over the cards and facts below");
+  assert.match(body, /overflow-wrap: anywhere;/, "a long unbroken word wraps rather than widening the box");
+  const pane = fs.readFileSync(path.join(renderer, "executions", "RequestsPane.tsx"), "utf8");
+  assert.match(pane, /<EscapedPre text=\{peek\.text\} className="request-peek-text" \/>/, "the card and the Review & run overlay both draw it through this one class");
+});
