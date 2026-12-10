@@ -1,0 +1,282 @@
+//! A session's history as one journal (the Sessions tab design, "A session's history is one journal,
+//! drawn three ways"): the sentences, the merged and folded rows, the quiet gaps and day breaks, the
+//! filters, and the three groupings. Runs against `dist/`.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  ALL_CHIPS,
+  byTask,
+  dayLabel,
+  decodeSessionTimeline,
+  heldLine,
+  historyView,
+  journal,
+  journalRows,
+  lanesOf,
+  MAX_TICKS,
+  QUIET_AFTER_MS,
+  rawLines,
+  rowShown,
+  rowText,
+  rowsBetween,
+  stateWords,
+  timelineOps,
+} from "../dist/index.js";
+
+const MIN = 60_000;
+const H = 60 * MIN;
+const D = 24 * H;
+/** 2027-01-15T00:00:00Z, a Friday. */
+const MIDNIGHT = 1_800_000_000_000 - 8 * H;
+const NOW = MIDNIGHT + 15 * H;
+const UTC = 0;
+
+let id = 0;
+/** An event as the decoder hands it on: every field. */
+const ev = (over = {}) => ({
+  at_ms: NOW - H,
+  source: "workflow",
+  id: (id += 1),
+  task: "task:a",
+  event: "submit_work",
+  from: "implement",
+  to: "review",
+  actor: "swarm-implementer@agent-x",
+  role: "implementer",
+  reason: null,
+  detail: null,
+  refused: false,
+  argv: null,
+  outcome: null,
+  exit: null,
+  design: null,
+  subject: null,
+  quote: null,
+  ...over,
+});
+
+const titles = new Map([
+  ["task:a", "Fix argv root"],
+  ["task:b", "Second task"],
+]);
+const text = (events) => journalRows(events, titles).map(rowText);
+const task = (uid, holds_claim = true) => ({ uid, title: titles.get(uid) ?? uid, status: "in_progress", holds_claim, claimed_at_ms: null, bound_agents: [] });
+
+test("each event reads as a sentence naming who acted and what it touched", () => {
+  assert.deepEqual(text([ev({ event: "approve_design", from: "design_review", to: "implement", actor: "operator", role: "operator" })]), [
+    "Design approved by you — Fix argv root",
+  ]);
+  assert.deepEqual(text([ev({ source: "review", event: "recorded", detail: "reviews/task-a/r3: 2 must-fix", actor: "operator" })]), [
+    "Review round 3: 2 must-fix — Fix argv root",
+  ]);
+  assert.deepEqual(text([ev({ source: "review", event: "recorded", detail: "reviews/x/r1: 0 must-fix" })]), ["Review round 1: clean — Fix argv root"]);
+  assert.deepEqual(text([ev({ source: "review", event: "waived", detail: null })]), ["Review waived — Fix argv root"]);
+  assert.deepEqual(text([ev({ source: "exec", task: null, event: "finished", argv: ["./scripts/check.sh"], outcome: "exited", exit: 1 })]), [
+    "Ran ./scripts/check.sh — exit 1",
+  ]);
+  assert.deepEqual(text([ev({ source: "exec", task: null, event: "pending", argv: ["git", "commit", "-m", "a b"] })]), ['Asked to run git commit -m "a b"']);
+  assert.deepEqual(text([ev({ source: "exec", task: null, event: "refused", argv: ["make"], outcome: "tree_changed", refused: true })]), [
+    "Refused to run make — tree changed",
+  ]);
+  assert.deepEqual(text([ev({ source: "prompt", task: null, event: "discuss", detail: "Discuss: x", design: "design:d", quote: "the passage" })]), [
+    "Started to discuss a passage — the passage",
+  ]);
+  assert.deepEqual(text([ev({ source: "status", event: "start", from: "open", to: "in_progress", role: null })]), ["Started — Fix argv root"]);
+  // A phase this app has no words for still reads: its states, humanized.
+  assert.deepEqual(text([ev({ event: "fire", from: "design_review", to: "implement", role: null, actor: null })]), [
+    "Design review → implement — Fix argv root",
+  ]);
+  // A source this app does not know is kept, by its names.
+  assert.deepEqual(text([ev({ source: "landing_v9", event: "grafted" })]), ["Landing v9: grafted — Fix argv root"]);
+  // A title not known is the uid.
+  assert.deepEqual(text([ev({ task: "task:z", role: null })]), ["Work submitted for review — task:z"]);
+});
+
+test("a workflow move and the status move it caused are one row, and nothing is lost by the wording", () => {
+  const w = ev({ at_ms: NOW - H, event: "submit_work", from: "implement", to: "review", role: null });
+  const s = ev({ source: "status", at_ms: NOW - H + 3, event: "submit_for_review", from: "in_progress", to: "needs_review", actor: "agent:x", role: null });
+  // Another task's status move at the same moment is its own row.
+  const other = ev({ source: "status", task: "task:b", at_ms: NOW - H + 1, event: "start", from: "open", to: "in_progress", role: null });
+  const rows = journalRows([s, other, w], titles);
+  assert.equal(rows.length, 2);
+  const merged = rows.find((r) => r.task === "task:a");
+  assert.deepEqual(merged.events, [s, w], "newest first");
+  assert.equal(rowText(merged), "Work submitted for review — Fix argv root");
+  assert.deepEqual(merged.link, { kind: "task", uid: "task:a" });
+  const raw = rawLines(merged);
+  assert.equal(raw.length, 2);
+  assert.match(raw[0], /^status · submit_for_review · in_progress → needs_review · by agent:x/);
+  assert.match(raw[1], /^workflow · submit_work · implement → review · by swarm-implementer@agent-x/);
+  // Too far apart: two rows.
+  assert.equal(journalRows([w, { ...s, at_ms: NOW - H + 10_000 }], titles).length, 2);
+});
+
+test("a refused move and a failed run are problems; a clean run is not", () => {
+  const rows = journalRows(
+    [
+      ev({ source: "status", event: "land", from: "needs_review", to: "needs_review", refused: true, at_ms: NOW - 3 * MIN }),
+      ev({ source: "exec", event: "finished", argv: ["x"], outcome: "exited", exit: 2, at_ms: NOW - 2 * MIN }),
+      ev({ source: "exec", event: "finished", argv: ["x"], outcome: "timed_out", exit: null, at_ms: NOW - MIN - 1 }),
+      ev({ source: "exec", event: "finished", argv: ["y"], outcome: "exited", exit: 0, at_ms: NOW - MIN }),
+    ],
+    titles,
+  );
+  assert.deepEqual(
+    rows.map((r) => [r.kind, r.alert]),
+    [
+      ["runs", false],
+      ["runs", true],
+      ["runs", true],
+      ["moves", true],
+    ],
+  );
+  assert.match(rowText(rows[3]), /^Refused: Landed/);
+  assert.match(rowText(rows[1]), /— timed out — Fix argv root$/);
+  assert.match(rowText(rows[2]), /^Ran x — exit 2/);
+  assert.deepEqual(rows[0].link, { kind: "run", id: `exec-${rows[0].events[0].id}` });
+});
+
+test("session starts, ends and claims fold into one muted line", () => {
+  const start = ev({ source: "session", task: null, event: "start", detail: "startup", at_ms: NOW - 10 * MIN, actor: "s", role: null });
+  const c1 = ev({ source: "claim", event: "claimed", task: "task:a", at_ms: NOW - 9 * MIN, role: null });
+  const c2 = ev({ source: "claim", event: "claimed", task: "task:b", at_ms: NOW - 8 * MIN, role: null });
+  const move = ev({ at_ms: NOW - 5 * MIN });
+  const end = ev({ source: "session", task: null, event: "end", detail: "other", at_ms: NOW - MIN, actor: "s", role: null });
+  const rows = journalRows([start, c1, c2, move, end], titles);
+  assert.deepEqual(
+    rows.map((r) => [rowText(r), r.muted]),
+    [
+      ["Session ended", true],
+      ["Work submitted for review by implementer — Fix argv root", false],
+      ["Session started · claimed 2 tasks", true],
+    ],
+  );
+  assert.equal(rows[2].task, null, "a fold over several tasks is the session's");
+  const one = journalRows([ev({ source: "session", task: null, event: "start", detail: "resume", role: null }), { ...c1, at_ms: NOW }], titles);
+  assert.deepEqual(one.map(rowText), ["Session resumed · claimed Fix argv root"]);
+});
+
+test("the journal is newest first, with day breaks and a quiet row for a gap of 30 minutes or more", () => {
+  const rows = journalRows(
+    [
+      ev({ at_ms: NOW - MIN }),
+      ev({ at_ms: NOW - MIN - QUIET_AFTER_MS + 1, event: "rework" }), // 29m59s: not quiet
+      ev({ at_ms: NOW - MIN - QUIET_AFTER_MS + 1 - 42 * MIN, event: "cancel" }), // 42m: quiet
+      ev({ at_ms: MIDNIGHT - 2 * D + 14 * H, event: "reopen" }), // two days before: a day break
+    ],
+    titles,
+  );
+  const items = journal(rows, { filter: ALL_CHIPS, now_ms: NOW, offset_min: UTC });
+  assert.deepEqual(
+    items.map((i) => (i.kind === "row" ? `row ${i.row.events[0].event}` : i.kind === "day" ? `day ${i.label}` : i.label)),
+    ["day Today", "row submit_work", "row rework", "— 42m quiet —", "row cancel", "— 1d23h quiet —", "day Wed 13 Jan", "row reopen"],
+  );
+});
+
+test("a day label is Today, or the weekday and date, with the year when it is another; in local time", () => {
+  assert.equal(dayLabel(NOW, NOW, UTC), "Today");
+  assert.equal(dayLabel(MIDNIGHT - 1, NOW, UTC), "Thu 14 Jan");
+  assert.equal(dayLabel(MIDNIGHT - 400 * D, NOW, UTC), "Thu 11 Dec 2025");
+  // One minute before UTC midnight is already tomorrow two hours east.
+  assert.equal(dayLabel(MIDNIGHT - MIN, MIDNIGHT + H, 120), "Today");
+});
+
+test("the chips toggle each kind, Problems shows problems whatever their kind, and gaps survive filtering", () => {
+  const rows = journalRows(
+    [
+      ev({ at_ms: NOW - 5 * H }),
+      ev({ source: "exec", event: "finished", argv: ["ok"], outcome: "exited", exit: 0, at_ms: NOW - 4 * H }),
+      ev({ source: "exec", event: "finished", argv: ["bad"], outcome: "exited", exit: 1, at_ms: NOW - 3 * H }),
+      ev({ source: "prompt", task: null, event: "new", detail: "go", at_ms: NOW - 2 * H }),
+      ev({ source: "review", event: "recorded", detail: "r/r1: 0 must-fix", at_ms: NOW - H }),
+    ],
+    titles,
+  );
+  const kinds = (filter, task) => journal(rows, { filter, task, now_ms: NOW, offset_min: UTC }).filter((i) => i.kind === "row").map((i) => i.row.kind + (i.row.alert ? "!" : ""));
+  assert.deepEqual(kinds(ALL_CHIPS), ["reviews", "prompts", "runs!", "runs", "moves"]);
+  assert.deepEqual(kinds({ ...ALL_CHIPS, runs: false, prompts: false }), ["reviews", "runs!", "moves"], "a failed run is a problem");
+  assert.deepEqual(kinds({ ...ALL_CHIPS, problems: false }), ["reviews", "prompts", "runs", "moves"]);
+  assert.deepEqual(kinds(ALL_CHIPS, "task:b"), []);
+  assert.equal(rowShown(rows[0], ALL_CHIPS, "task:a"), true);
+  // Two gaps with every row between them hidden are drawn as one, the longer; none heads or ends it.
+  const shown = journal(rows, { filter: { ...ALL_CHIPS, runs: false, prompts: false, problems: false }, now_ms: NOW, offset_min: UTC });
+  assert.deepEqual(
+    shown.map((i) => (i.kind === "row" ? i.row.kind : i.kind)),
+    ["day", "reviews", "quiet", "moves"],
+  );
+  assert.equal(journal(rows, { filter: { ...ALL_CHIPS, moves: false, runs: false, prompts: false, problems: false }, now_ms: NOW, offset_min: UTC }).at(-1).kind, "row");
+});
+
+test("by task: a block per held task in jkb's order, then other tasks, then the session's own rows", () => {
+  const rows = journalRows(
+    [
+      ev({ task: "task:b", at_ms: NOW - 3 * H }),
+      ev({ task: "task:z", at_ms: NOW - 2 * H }),
+      ev({ source: "prompt", task: null, event: "new", detail: "x", at_ms: NOW - H }),
+    ],
+    titles,
+  );
+  const blocks = byTask(rows, [task("task:a"), task("task:b"), task("task:c", false)]);
+  assert.deepEqual(
+    blocks.map((b) => [b.uid, b.held, b.rows.length]),
+    [
+      ["task:a", true, 0],
+      ["task:b", true, 1],
+      ["task:z", false, 1],
+      [null, false, 1],
+    ],
+    "a task neither held nor acted on has no block",
+  );
+});
+
+test("lanes: one per block, an axis to now with at most a dozen hour ticks and a band per day", () => {
+  const rows = journalRows([ev({ task: "task:a", at_ms: NOW - 30 * H }), ev({ source: "exec", task: null, event: "running", argv: ["x"], at_ms: NOW - H })], titles);
+  const l = lanesOf(rows, [task("task:a")], NOW, UTC);
+  assert.deepEqual(
+    l.lanes.map((x) => [x.uid, x.marks.length]),
+    [
+      ["task:a", 1],
+      [null, 1],
+    ],
+  );
+  assert.equal(l.start_ms, NOW - 30 * H);
+  assert.equal(l.end_ms, NOW);
+  assert.ok(l.ticks.length <= MAX_TICKS && l.ticks.length > 0, `${l.ticks.length}`);
+  assert.ok(l.ticks.every((t) => t.at_ms % (3 * H) === 0), "ticks on the hour, a step apart");
+  assert.deepEqual(
+    l.days.map((d) => d.label),
+    ["Thu 14 Jan", "Today"],
+  );
+  assert.equal(l.days[0].start_ms, l.start_ms);
+  assert.equal(l.days[1].start_ms, MIDNIGHT);
+  assert.match(l.lanes[1].marks[0].text, /^14:00 Running x$/);
+  // A selected range is a journal of its rows.
+  assert.deepEqual(rowsBetween(rows, NOW, NOW - 2 * H), [rows[0]]);
+});
+
+test("the header's words: held tasks with their phase and since, and stalled as an alert", () => {
+  assert.equal(heldLine({ title: "T", phase: "design_review", status: "in_progress", claimed_at_ms: MIDNIGHT + 14 * H + 2 * MIN }, UTC), "T — design review — since 14:02");
+  assert.equal(heldLine({ title: "T", phase: null, status: null, claimed_at_ms: null }, UTC), "T — no phase");
+  assert.deepEqual(stateWords({ state: "live", stalled: true, stalled_for_ms: 42 * MIN }), { text: "stalled 42m", alert: true });
+  assert.deepEqual(stateWords({ state: "ended", stalled: false, stalled_for_ms: null }), { text: "ended", alert: false });
+  assert.equal(historyView("lanes"), "lanes");
+  assert.equal(historyView("swimlanes"), "journal");
+  assert.equal(historyView(null), "journal");
+});
+
+test("the newest-first page is asked by newest and before, and its new fields decode where sent and absent elsewhere", () => {
+  assert.deepEqual(timelineOps.sessionNewest("s"), { op: "timeline.session", session: "s", newest: true });
+  assert.deepEqual(timelineOps.sessionNewest("s", "5.exec.1"), { op: "timeline.session", session: "s", before: "5.exec.1" });
+  const summary = { session: "s", state: "live", cwd: null, started_at_ms: null, ended_at_ms: null, claims: 0, last_event_ms: null, stalled: false, stalled_for_ms: null };
+  const wire = (e) => decodeSessionTimeline({ ok: true, value: { result: "timeline_session", timeline: { summary, tasks: [], events: [e], next: null } } });
+  const { argv, outcome, exit, design, subject, quote, refused, ...older } = ev({ source: "status" });
+  const old = wire(older);
+  assert.equal(old.ok, true, "an older daemon's event");
+  assert.deepEqual([old.value.events[0].argv, old.value.events[0].exit, old.value.events[0].quote], [null, null, null]);
+  const run = wire({ ...older, source: "exec", argv: ["a", "b"], outcome: "exited", exit: 3 });
+  assert.deepEqual([run.value.events[0].argv, run.value.events[0].outcome, run.value.events[0].exit], [["a", "b"], "exited", 3]);
+  assert.equal(wire({ ...older, argv: [1] }).ok, false, "a malformed argv is refused");
+  assert.equal(wire({ ...older, exit: "1" }).ok, false);
+});

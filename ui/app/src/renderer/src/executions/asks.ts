@@ -8,7 +8,7 @@ import type { TimelineScope } from "../navigation";
 export type Asks = Record<TimelineScope, number>;
 
 export function newAsks(): Asks {
-  return { sessions: 0, session: 0, task: 0, plan: 0 };
+  return { session: 0, task: 0, plan: 0 };
 }
 
 /** Number a new ask in `scope`; only its answer may land until the next ask in the same scope. */

@@ -1,32 +1,51 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
+  ALL_CHIPS,
+  CHIP_LABEL,
+  HISTORY_VIEWS,
+  JOURNAL_CHIPS,
   binPlan,
   binUnitFor,
+  byTask,
   decodePlanTimeline,
-  knownSource,
-  machineDrawing,
-  selectionIn,
-  takenByRow,
   decodeSessionTimeline,
   decodeTaskTimeline,
-  decodeTimelineOverview,
-  spanText,
-  swimlanes,
+  heldLine,
+  historyView,
+  hhmm,
+  journal,
+  journalRows,
+  lanesOf,
+  machineDrawing,
+  rawLines,
+  rowShown,
+  rowsBetween,
+  selectionIn,
+  stateWords,
+  takenByRow,
   timelineOps,
+  type HistoryView,
+  type JournalFilter,
+  type JournalRow,
   type MachineName,
   type MachineSelection,
+  type Part,
   type PlanTimeline,
+  type RowLink,
+  type SessionCard,
   type SessionTimeline,
   type TaskView,
   type TimelineEvent,
-  type TimelineOverview,
 } from "@jkb/core";
 
 import { useNavigation, type TimelineScope } from "../navigation";
+import { dirTail } from "../sessions/workspace";
+import { taskTarget } from "../sessions/jump";
 import { LifecyclePane, movesOn, type VisitedOverlay } from "../workflows/LifecyclePane";
 import { MachinePanel } from "../workflows/MachinePanel";
 import { ask, latest, newAsks, onLinked, onShown, pageApplies, type ShowState } from "./asks";
+import { Explained, HISTORY_EXPLAIN } from "./historyExplain";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
@@ -36,14 +55,8 @@ type Loaded<T> =
   | { readonly kind: "loaded"; readonly value: T; readonly at: number }
   | { readonly kind: "failed"; readonly message: string };
 
-/** The picker's three scopes; a single session is shown under Sessions. */
-type Picked = "sessions" | "task" | "plan";
-
-const SCOPES: readonly { readonly id: Picked; readonly label: string }[] = [
-  { id: "sessions", label: "Sessions" },
-  { id: "task", label: "Task" },
-  { id: "plan", label: "Plan" },
-];
+/** The view last picked, per window: the journal until one is. */
+const VIEW_KEY = "jkb.app.sessions.historyView";
 
 /** A Unix-ms time in the operator's clock, to the second. */
 export function clock(ms: number): string {
@@ -52,134 +65,128 @@ export function clock(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-/** Add a page's events to what is shown, keeping jkb's order (the page is after the last one). */
+/** The operator's offset from UTC at `ms`, in minutes east. */
+const offsetAt = (ms: number): number => -new Date(ms).getTimezoneOffset();
+
+/** Add a page's events to what is shown (the page is past the last one, in the same direction). */
 function appended<T extends { readonly events: readonly TimelineEvent[]; readonly next: string | null }>(was: T, page: T): T {
   return { ...page, events: [...was.events, ...page.events] };
 }
 
-/** A session's next page added to what is shown: its events after, its lanes unioned in order. */
+/** A session's next page added to what is shown: its events, its tasks unioned in order. */
 function appendedSession(was: SessionTimeline, page: SessionTimeline): SessionTimeline {
   const known = new Set(was.tasks.map((t) => t.uid));
   return { ...appended(was, page), tasks: [...was.tasks, ...page.tasks.filter((t) => !known.has(t.uid))] };
 }
 
-/** How a source is drawn: as its own kind, or neutrally when this app does not know it. */
-const drawn = (source: string): string => (knownSource(source) ? source : "other");
-
+/** How the host names a session: its `session.summary` name and card, when it has them. */
+export interface SessionNaming {
+  readonly name: string | undefined;
+  readonly card: SessionCard | undefined;
+}
 
 /**
- * The timeline (the Sessions tab's *Timeline* overlay; the Executions tab until it folded into the
- * Sessions tab): the lifecycle being applied, read from facts jkb
- * already records (`timeline.*`, the Executions design). Sessions at work (and which have stalled),
- * one session's swimlanes, one task's path drawn over its strategy's graph, one plan's progress.
- *
- * Re-read on demand — the refresh button, a change of scope, a link from the Sessions or Design tab
- * — never polled: no topic carries transitions.
+ * The Sessions tab's history overlay (the Sessions tab design, "A session's history is one journal,
+ * drawn three ways"). It opens on the session it was opened from, newest first, with its run requests
+ * and design prompt among its events; a task's path over its strategy and a plan's progress open here
+ * only from links. Re-read on demand — *Refresh*, showing it again, a link — never polled.
  */
-export function TimelinePane({ shown }: { readonly shown: boolean }): React.JSX.Element {
+export function TimelinePane({
+  shown,
+  naming,
+  onRun,
+}: {
+  readonly shown: boolean;
+  readonly naming: (session: string) => SessionNaming;
+  /** Open a run's Output overlay. */
+  readonly onRun: (id: string) => void;
+}): React.JSX.Element {
   const { timelineRequest } = useNavigation();
-  const [scope, setScope] = useState<Picked>("sessions");
-  const [session, setSession] = useState<string | undefined>(undefined);
-  const [taskUid, setTaskUid] = useState("");
-  const [planUid, setPlanUid] = useState("");
-  const [overview, setOverview] = useState<Loaded<TimelineOverview>>({ kind: "idle" });
+  const [scope, setScope] = useState<TimelineScope | undefined>(undefined);
+  const [id, setId] = useState("");
   const [sessionView, setSessionView] = useState<Loaded<SessionTimeline>>({ kind: "idle" });
   const [taskView, setTaskView] = useState<Loaded<TaskView>>({ kind: "idle" });
   const [planView, setPlanView] = useState<Loaded<PlanTimeline>>({ kind: "idle" });
+  const [view, setViewState] = useState<HistoryView>("journal");
   // Each ask is numbered within its scope and only the latest answer is kept, so a slow earlier one
   // cannot land last, and an ask in one scope never strands another's.
   const asked = useRef(newAsks());
 
-  const show = useCallback(async (what: TimelineScope, id: string) => {
+  useEffect(() => {
+    try {
+      setViewState(historyView(window.localStorage.getItem(VIEW_KEY)));
+    } catch {
+      // Storage unavailable: the journal.
+    }
+  }, []);
+  const setView = (v: HistoryView): void => {
+    setViewState(v);
+    try {
+      window.localStorage.setItem(VIEW_KEY, v);
+    } catch {
+      // Storage unavailable: kept until the window closes.
+    }
+  };
+
+  const show = useCallback(async (what: TimelineScope, which: string) => {
     const mine = ask(asked.current, what);
     const current = (): boolean => latest(asked.current, what, mine);
     const now = Date.now();
     const fail = (message: string) => ({ kind: "failed" as const, message });
     switch (what) {
-      case "sessions": {
-        setOverview({ kind: "loading" });
-        const a = decodeTimelineOverview(await op(timelineOps.sessions()));
-        if (current()) setOverview(a.ok ? { kind: "loaded", value: a.value, at: a.value.now_ms } : fail(a.error.message));
-        return;
-      }
       case "session": {
         setSessionView({ kind: "loading" });
-        const a = decodeSessionTimeline(await op(timelineOps.session(id)));
+        const a = decodeSessionTimeline(await op(timelineOps.sessionNewest(which)));
         if (current()) setSessionView(a.ok ? { kind: "loaded", value: a.value, at: now } : fail(a.error.message));
         return;
       }
       case "task": {
         setTaskView({ kind: "loading" });
-        const a = decodeTaskTimeline(await op(timelineOps.task(id)));
+        const a = decodeTaskTimeline(await op(timelineOps.task(which)));
         if (current()) setTaskView(a.ok ? { kind: "loaded", value: a.value, at: now } : fail(a.error.message));
         return;
       }
       case "plan": {
         setPlanView({ kind: "loading" });
-        const a = decodePlanTimeline(await op(timelineOps.plan(id)));
+        const a = decodePlanTimeline(await op(timelineOps.plan(which)));
         if (current()) setPlanView(a.ok ? { kind: "loaded", value: a.value, at: now } : fail(a.error.message));
         return;
       }
     }
   }, []);
 
-  // A link from another tab. Declared before the re-read on show, which it pre-empts: both run in
-  // the commit that shows the tab, and the link names what to show.
+  // A link from another tab or from a row. Declared before the re-read on show, which it pre-empts:
+  // both run in the commit that shows the overlay, and the link names what to show.
   const showing = useRef<ShowState>({ wasShown: false, linked: false });
   useEffect(() => {
     if (timelineRequest === undefined) return;
     showing.current = onLinked(showing.current);
-    const { scope: s, id } = timelineRequest;
-    if (s === "sessions" || s === "session") {
-      setScope("sessions");
-      setSession(s === "session" ? id : undefined);
-    } else if (s === "task") {
-      setScope("task");
-      setTaskUid(id);
-    } else {
-      setScope("plan");
-      setPlanUid(id);
-    }
-    void show(s, id);
+    setScope(timelineRequest.scope);
+    setId(timelineRequest.id);
+    void show(timelineRequest.scope, timelineRequest.id);
   }, [timelineRequest, show]);
 
   const refresh = (): void => {
-    if (scope === "sessions") void show(session === undefined ? "sessions" : "session", session ?? "");
-    else if (scope === "task" && taskUid.trim() !== "") void show("task", taskUid.trim());
-    else if (scope === "plan" && planUid.trim() !== "") void show("plan", planUid.trim());
+    if (scope !== undefined && id !== "") void show(scope, id);
   };
-
-  // Re-read what is shown each time the tab is shown: every pane is mounted at start, and a list read
-  // hours ago would show no session as stalled that has gone quiet since.
+  // Re-read what is shown each time the overlay is shown: a history read hours ago would show no
+  // session as stalled that has gone quiet since.
   const refreshNow = useRef(refresh);
   refreshNow.current = refresh;
-
   useEffect(() => {
     const { reRead, next } = onShown(showing.current, shown);
     showing.current = next;
     if (reRead) refreshNow.current();
   }, [shown]);
 
-  const view: Loaded<unknown> =
-    scope === "sessions" ? (session === undefined ? overview : sessionView) : scope === "task" ? taskView : planView;
-
-  const openSession = (id: string): void => {
-    setSession(id);
-    void show("session", id);
-  };
-  const openTask = (uid: string): void => {
-    setScope("task");
-    setTaskUid(uid);
-    void show("task", uid);
-  };
-
   // The next page, numbered with its scope's asks and applied only to the view it was asked from: a
   // page that arrives after the operator opened another session or task is dropped.
   const more = async (): Promise<void> => {
-    if (scope === "sessions" && session !== undefined && sessionView.kind === "loaded" && sessionView.value.next !== null) {
+    if (scope === "session" && sessionView.kind === "loaded" && sessionView.value.next !== null) {
       const cursor = sessionView.value.next;
+      const session = sessionView.value.summary.session;
       const mine = ask(asked.current, "session");
-      const a = decodeSessionTimeline(await op(timelineOps.session(session, cursor)));
+      const a = decodeSessionTimeline(await op(timelineOps.sessionNewest(session, cursor)));
       if (!a.ok || !latest(asked.current, "session", mine)) return;
       setSessionView((was) =>
         was.kind === "loaded" && pageApplies({ id: was.value.summary.session, next: was.value.next }, session, cursor)
@@ -199,245 +206,501 @@ export function TimelinePane({ shown }: { readonly shown: boolean }): React.JSX.
     }
   };
 
+  const loaded: Loaded<unknown> = scope === "session" ? sessionView : scope === "task" ? taskView : scope === "plan" ? planView : { kind: "idle" };
+  const asOf = loaded.kind === "loaded" ? loaded.at : undefined;
+
   return (
     <section className="timeline-pane" aria-label="Timeline">
-      <header className="pane-bar">
-        <h2>Timeline</h2>
-        <div className="segmented" role="radiogroup" aria-label="Scope">
-          {SCOPES.map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              role="radio"
-              aria-checked={scope === s.id}
-              className="bar-button"
-              data-active={scope === s.id ? "true" : undefined}
-              onClick={() => {
-                setScope(s.id);
-                if (s.id === "sessions") void show(session === undefined ? "sessions" : "session", session ?? "");
-                else if (s.id === "task" && taskUid.trim() !== "") void show("task", taskUid.trim());
-                else if (s.id === "plan" && planUid.trim() !== "") void show("plan", planUid.trim());
-              }}
-            >
-              {s.label}
-            </button>
-          ))}
-        </div>
-        {scope !== "sessions" && (
-          <form
-            className="timeline-ask"
-            onSubmit={(e) => {
-              e.preventDefault();
-              refresh();
-            }}
-          >
-            <input
-              aria-label={scope === "task" ? "Task uid" : "Plan uid"}
-              placeholder={scope === "task" ? "task:…" : "plan:…"}
-              value={scope === "task" ? taskUid : planUid}
-              onChange={(e) => (scope === "task" ? setTaskUid(e.target.value) : setPlanUid(e.target.value))}
+      {scope === undefined && <p className="muted plan-hint">Open a session&apos;s history from its header.</p>}
+      {scope === "session" && (
+        <Shown what={sessionView} name="the session">
+          {(t, at) => (
+            <SessionHistory
+              timeline={t}
+              naming={naming(t.summary.session)}
+              nowMs={at}
+              offsetMin={offsetAt(at)}
+              view={view}
+              onView={setView}
+              onRefresh={refresh}
+              onRun={onRun}
+              onMore={t.next === null ? undefined : () => void more()}
             />
-            <button type="submit" className="bar-button">
-              Show
-            </button>
-          </form>
-        )}
-        <span className="spacer" />
-        {view.kind === "loaded" && (
-          <span className="muted timeline-asof" title="When this was read; Refresh, or showing the tab again, reads it anew">
-            as of {clock(view.at)}
-          </span>
-        )}
-        <button type="button" className="bar-button" onClick={refresh} aria-label="Refresh timeline">
-          Refresh
-        </button>
-      </header>
-      <div className="pane-body">
-        {scope === "sessions" &&
-          (session === undefined ? (
-            <Shown what={overview} name="sessions">
-              {(o) => <SessionsOverview overview={o} onOpen={openSession} />}
+          )}
+        </Shown>
+      )}
+      {scope === "task" && (
+        <>
+          <Bar title="Task" asOf={asOf} onRefresh={refresh} />
+          <div className="pane-body">
+            <Shown what={taskView} name="the task">
+              {(v) => <TaskTimelineView view={v} />}
             </Shown>
-          ) : (
-            <>
-              <button type="button" className="link-button timeline-back" onClick={() => {
-                setSession(undefined);
-                void show("sessions", "");
-              }}>
-                ← All sessions
+            {taskView.kind === "loaded" && taskView.value.timeline.next !== null && (
+              <button type="button" className="bar-button timeline-more" onClick={() => void more()}>
+                Load more events
               </button>
-              <Shown what={sessionView} name="the session">
-                {(t, at) => <SessionLanes timeline={t} nowMs={at} onTask={openTask} />}
-              </Shown>
-            </>
-          ))}
-        {scope === "task" && (
-          <Shown what={taskView} name="the task" idle="Name a task to see its path through its strategy.">
-            {(v) => <TaskTimelineView view={v} />}
-          </Shown>
-        )}
-        {scope === "plan" && (
-          <Shown what={planView} name="the plan" idle="Name a plan, or open one from the Design tab's plans.">
-            {(p, at) => <PlanChart plan={p} nowMs={at} offsetMin={-new Date(at).getTimezoneOffset()} />}
-          </Shown>
-        )}
-        {((scope === "sessions" && session !== undefined && sessionView.kind === "loaded" && sessionView.value.next !== null) ||
-          (scope === "task" && taskView.kind === "loaded" && taskView.value.timeline.next !== null)) && (
-          <button type="button" className="bar-button timeline-more" onClick={() => void more()}>
-            Load more events
-          </button>
-        )}
-      </div>
+            )}
+          </div>
+        </>
+      )}
+      {scope === "plan" && (
+        <>
+          <Bar title="Plan" asOf={asOf} onRefresh={refresh} />
+          <div className="pane-body">
+            <Shown what={planView} name="the plan">
+              {(p, at) => <PlanChart plan={p} nowMs={at} offsetMin={offsetAt(at)} />}
+            </Shown>
+          </div>
+        </>
+      )}
     </section>
+  );
+}
+
+function Bar({ title, asOf, onRefresh }: { readonly title: string; readonly asOf: number | undefined; readonly onRefresh: () => void }): React.JSX.Element {
+  return (
+    <header className="pane-bar">
+      <h2>{title}</h2>
+      <span className="spacer" />
+      {asOf !== undefined && (
+        <Explained text={HISTORY_EXPLAIN.asOf}>
+          <span className="muted timeline-asof">as of {hhmm(asOf, offsetAt(asOf))}</span>
+        </Explained>
+      )}
+      <button type="button" className="bar-button" onClick={onRefresh}>
+        Refresh
+      </button>
+    </header>
   );
 }
 
 function Shown<T>({
   what,
   name,
-  idle,
   children,
 }: {
   readonly what: Loaded<T>;
   readonly name: string;
-  readonly idle?: string;
   readonly children: (value: T, at: number) => React.JSX.Element;
 }): React.JSX.Element {
   switch (what.kind) {
     case "idle":
-      return <p className="muted plan-hint">{idle ?? "Loading…"}</p>;
+      return <p className="muted plan-hint">Loading…</p>;
     case "loading":
       return <p className="muted plan-hint">Loading {name}…</p>;
     case "failed":
-      return <p className="muted plan-hint">Cannot read {name}&apos;s timeline: {what.message}</p>;
+      return <p className="muted plan-hint">Cannot read {name}&apos;s history: {what.message}</p>;
     case "loaded":
       return children(what.value, what.at);
   }
 }
 
-/** The sessions at work: each with its claims, last event and whether it has stalled. */
-export function SessionsOverview({
-  overview,
-  onOpen,
-}: {
-  readonly overview: TimelineOverview;
-  readonly onOpen: (session: string) => void;
-}): React.JSX.Element {
-  return (
-    <div className="timeline-overview">
-      {overview.sessions.length === 0 ? (
-        <p className="muted plan-hint">No live session, and no session holds a claim.</p>
-      ) : (
-        <table className="timeline-table">
-          <thead>
-            <tr>
-              <th>session</th>
-              <th>state</th>
-              <th>claims</th>
-              <th>last event</th>
-              <th />
-            </tr>
-          </thead>
-          <tbody>
-            {overview.sessions.map((s) => (
-              <tr key={s.session} data-stalled={s.stalled ? "true" : undefined}>
-                <td>
-                  <button type="button" className="link-button" onClick={() => onOpen(s.session)} title={s.cwd ?? undefined}>
-                    {s.session}
-                  </button>
-                </td>
-                <td>{s.state}</td>
-                <td>{s.claims}</td>
-                <td>{s.last_event_ms === null ? <span className="muted">none</span> : clock(s.last_event_ms)}</td>
-                <td>
-                  {s.stalled && (
-                    <span className="timeline-stalled" title="Holds a claim, has not ended, and has fired no event for 30 minutes">
-                      stalled{s.stalled_for_ms !== null ? ` ${spanText(s.stalled_for_ms)}` : ""}
-                    </span>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      )}
-      {overview.unattributed.length > 0 && (
-        <section className="timeline-unattributed" aria-label="Unattributed holders">
-          <h3>Unattributed holders</h3>
-          <p className="muted plan-hint">Claims no Claude session can be found from: a process&apos;s, or an id in no known shape.</p>
-          <ul>
-            {overview.unattributed.map((h) => (
-              <li key={h.uid}>
-                <code>{h.uid}</code> {h.title} <span className="muted">by {h.owner}{h.claimed_at_ms !== null ? ` since ${clock(h.claimed_at_ms)}` : ""}</span>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-    </div>
-  );
-}
+// ---- one session's history ------------------------------------------------------------------------
 
-const LABEL_W = 260;
-const TRACK_W = 640;
-const LANE_H = 26;
+/** The words of a row's link. */
+const LINK_WORDS: Readonly<Record<RowLink["kind"], string>> = { task: "Task", run: "Output", review: "Round", prompt: "Design" };
+/** A link that leaves this tab ends in ↗: a task, a round and a prompt open in the Design tab. */
+const LEAVES_TAB: Readonly<Record<RowLink["kind"], boolean>> = { task: true, run: false, review: true, prompt: true };
 
-/** One session: a swimlane per task with a tick per event, and the events listed under it. */
-export function SessionLanes({
+/**
+ * One session's history: its header (name, state, branch, as of, *Refresh*), the strip of tasks it
+ * holds, the view toggle, the filter chips, and the events drawn as the journal, by task, or as lanes.
+ */
+export function SessionHistory({
   timeline,
+  naming,
   nowMs,
-  onTask,
+  offsetMin,
+  view,
+  onView,
+  onRefresh,
+  onRun,
+  onMore,
 }: {
   readonly timeline: SessionTimeline;
+  readonly naming: SessionNaming;
   readonly nowMs: number;
-  readonly onTask: (uid: string) => void;
+  readonly offsetMin: number;
+  readonly view: HistoryView;
+  readonly onView: (v: HistoryView) => void;
+  readonly onRefresh: () => void;
+  readonly onRun: (id: string) => void;
+  /** Read the page before the oldest shown; absent when there is none. */
+  readonly onMore: (() => void) | undefined;
 }): React.JSX.Element {
+  const nav = useNavigation();
+  const [filter, setFilter] = useState<JournalFilter>(ALL_CHIPS);
+  const [task, setTask] = useState<string | undefined>(undefined);
   const s = timeline.summary;
-  const lanes = swimlanes(timeline, nowMs);
-  const span = lanes.end_ms - lanes.start_ms;
-  const xOf = (t: number): number => LABEL_W + ((t - lanes.start_ms) / span) * TRACK_W;
-  const rows = [{ key: "(session)", label: "session", holds: false, events: lanes.session, uid: undefined as string | undefined }].concat(
-    lanes.lanes.map((l) => ({ key: l.task.uid, label: l.task.title, holds: l.task.holds_claim, events: [...l.events], uid: l.task.uid })),
-  );
-  const height = rows.length * LANE_H + 20;
+  const card = naming.card;
+  const titles = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const t of timeline.tasks) m.set(t.uid, t.title);
+    for (const h of card?.holds ?? []) m.set(h.uid, h.title);
+    return m;
+  }, [timeline.tasks, card]);
+  const rows = useMemo(() => journalRows(timeline.events, titles), [timeline.events, titles]);
+  const held = card !== undefined
+    ? card.holds.filter((h) => h.claimed)
+    : timeline.tasks.filter((t) => t.holds_claim).map((t) => ({ uid: t.uid, title: t.title, phase: null, status: t.status, claimed_at_ms: t.claimed_at_ms }));
+  const state = stateWords(s);
+  const name = naming.name ?? (s.cwd === null ? "Session" : dirTail(s.cwd));
+  const pickTask = (uid: string): void => setTask((t) => (t === uid ? undefined : uid));
+
+  const open = (link: RowLink): void => {
+    switch (link.kind) {
+      case "run":
+        onRun(link.id);
+        return;
+      case "prompt":
+        nav.openDesign(link.design);
+        return;
+      case "task":
+      case "review": {
+        const uid = link.kind === "task" ? link.uid : link.task;
+        void taskTarget(uid).then((t) => (t.kind === "design" ? nav.openDesign(t.design, { task: uid }) : nav.openTimeline("task", uid)));
+        return;
+      }
+    }
+  };
+
   return (
-    <div className="timeline-session">
-      <p className="timeline-summary">
-        <code>{s.session}</code> · {s.state} · {s.claims} claim{s.claims === 1 ? "" : "s"}
-        {s.last_event_ms !== null && <> · last event {clock(s.last_event_ms)}</>}
-        {s.stalled && <span className="timeline-stalled"> · stalled{s.stalled_for_ms !== null ? ` ${spanText(s.stalled_for_ms)}` : ""}</span>}
-      </p>
-      <svg width={LABEL_W + TRACK_W + 8} height={height} role="img" aria-label="Swimlanes" className="timeline-lanes">
-        {rows.map((r, i) => (
-          <g key={r.key} transform={`translate(0,${i * LANE_H})`} data-holds={r.holds ? "true" : undefined}>
-            <line x1={LABEL_W} x2={LABEL_W + TRACK_W} y1={LANE_H / 2} y2={LANE_H / 2} className="lane-track" />
-            <text x={4} y={LANE_H / 2 + 4} className="lane-label" onClick={r.uid === undefined ? undefined : () => onTask(r.uid as string)}>
-              {r.label.length > 36 ? `${r.label.slice(0, 35)}…` : r.label}
-              <title>{r.uid ?? "the session's own starts and ends"}</title>
-            </text>
-            {r.events.map((e) => (
-              <line key={`${e.source}-${e.id}`} x1={xOf(e.at_ms)} x2={xOf(e.at_ms)} y1={5} y2={LANE_H - 5} className="lane-tick" data-source={drawn(e.source)}>
-                <title>{eventText(e)}</title>
-              </line>
-            ))}
-          </g>
+    <div className="journal-pane">
+      <header className="journal-head">
+        <h2>{name}</h2>
+        <span className="sep">·</span>
+        {state.alert ? (
+          <Explained text={HISTORY_EXPLAIN.stalled}>
+            <span className="journal-alert">{state.text}</span>
+          </Explained>
+        ) : (
+          <span className="muted">{state.text}</span>
+        )}
+        {card?.branch != null && (
+          <>
+            <span className="sep">·</span>
+            <code className="session-branch">{card.branch}</code>
+          </>
+        )}
+        <span className="spacer" />
+        <Explained text={HISTORY_EXPLAIN.asOf}>
+          <span className="muted timeline-asof">as of {hhmm(nowMs, offsetMin)}</span>
+        </Explained>
+        <button type="button" className="bar-button" onClick={onRefresh}>
+          Refresh
+        </button>
+      </header>
+      <div className="journal-held" aria-label="Held tasks">
+        <Explained text={HISTORY_EXPLAIN.tasks}>
+          <span className="muted">Tasks</span>
+        </Explained>
+        {held.length === 0 && <span className="muted">none held</span>}
+        {held.map((h) => (
+          <button key={h.uid} type="button" className="journal-chip" aria-pressed={task === h.uid} onClick={() => pickTask(h.uid)}>
+            {heldLine(h, offsetMin)}
+          </button>
         ))}
-        <text x={LABEL_W} y={height - 4} className="lane-axis">
-          {clock(lanes.start_ms)}
-        </text>
-        <text x={LABEL_W + TRACK_W} y={height - 4} textAnchor="end" className="lane-axis">
-          {clock(lanes.end_ms)}
-        </text>
-      </svg>
-      <EventList events={timeline.events} />
+        {task !== undefined && !held.some((h) => h.uid === task) && (
+          <button type="button" className="journal-chip" aria-pressed onClick={() => setTask(undefined)}>
+            {titles.get(task) ?? task} ×
+          </button>
+        )}
+      </div>
+      <div className="journal-controls">
+        <Explained text={HISTORY_EXPLAIN.views}>
+          <span className="muted">View</span>
+        </Explained>
+        <div className="segmented" role="radiogroup" aria-label="View">
+          {HISTORY_VIEWS.map((v) => (
+            <button key={v.id} type="button" role="radio" aria-checked={view === v.id} className="bar-button" data-active={view === v.id ? "true" : undefined} onClick={() => onView(v.id)}>
+              {v.label}
+            </button>
+          ))}
+        </div>
+        <div className="journal-chips" role="group" aria-label="Show">
+          <Explained text={JOURNAL_CHIPS.map((c) => `${CHIP_LABEL[c]}: ${HISTORY_EXPLAIN.chips[c]}`).join(" ")}>
+            <span className="muted">Show</span>
+          </Explained>
+          {JOURNAL_CHIPS.map((c) => (
+            <button key={c} type="button" className="journal-chip" data-chip={c} aria-pressed={filter[c]} onClick={() => setFilter((f) => ({ ...f, [c]: !f[c] }))}>
+              {CHIP_LABEL[c]}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="journal-body">
+        {rows.length === 0 && <p className="muted plan-hint">Nothing recorded for this session yet.</p>}
+        {view === "journal" && <Journal rows={rows} filter={filter} task={task} nowMs={nowMs} offsetMin={offsetMin} onOpen={open} />}
+        {view === "tasks" &&
+          byTask(rows, timeline.tasks)
+            .filter((b) => task === undefined || b.uid === task)
+            .map((b) => (
+              <details key={b.uid ?? "(session)"} className="journal-block" open>
+                <summary>
+                  <span className={b.held ? "journal-block-held" : undefined}>{b.title}</span>{" "}
+                  <span className="muted">
+                    {b.rows.length} event{b.rows.length === 1 ? "" : "s"}
+                  </span>
+                </summary>
+                <Journal rows={b.rows} filter={filter} task={undefined} nowMs={nowMs} offsetMin={offsetMin} onOpen={open} />
+              </details>
+            ))}
+        {view === "lanes" && (
+          <LanesView rows={rows.filter((r) => rowShown(r, filter, task))} timeline={timeline} nowMs={nowMs} offsetMin={offsetMin} onTask={pickTask} onOpen={open} filter={filter} />
+        )}
+        {onMore !== undefined && (
+          <button type="button" className="bar-button timeline-more" onClick={onMore}>
+            Load older events
+          </button>
+        )}
+      </div>
     </div>
   );
 }
 
-function eventText(e: TimelineEvent): string {
+function Sentence({ parts }: { readonly parts: readonly Part[] }): React.JSX.Element {
+  return (
+    <span className="journal-sentence">
+      {parts.map((p, i) => (p.style === "code" ? <code key={i}>{p.text}</code> : p.style === "em" ? <em key={i}>{p.text}</em> : <span key={i}>{p.text}</span>))}
+    </span>
+  );
+}
+
+/** Rows newest first, with day breaks and quiet gaps; a row expands to the raw events behind it. */
+export function Journal({
+  rows,
+  filter,
+  task,
+  nowMs,
+  offsetMin,
+  onOpen,
+}: {
+  readonly rows: readonly JournalRow[];
+  readonly filter: JournalFilter;
+  readonly task: string | undefined;
+  readonly nowMs: number;
+  readonly offsetMin: number;
+  readonly onOpen: (link: RowLink) => void;
+}): React.JSX.Element {
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
+  const items = journal(rows, task === undefined ? { filter, now_ms: nowMs, offset_min: offsetMin } : { filter, task, now_ms: nowMs, offset_min: offsetMin });
+  const toggle = (key: string): void =>
+    setOpen((was) => {
+      const next = new Set(was);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
+  if (rows.length > 0 && items.length === 0) return <p className="muted plan-hint">Nothing shown: every chip that would show something is off.</p>;
+  return (
+    <ol className="journal">
+      {items.map((it) => {
+        if (it.kind === "day") {
+          return (
+            <li key={it.key} className="journal-day">
+              {it.label}
+            </li>
+          );
+        }
+        if (it.kind === "quiet") {
+          return (
+            <li key={it.key} className="journal-quiet">
+              <Explained text={HISTORY_EXPLAIN.quiet}>{it.label}</Explained>
+            </li>
+          );
+        }
+        const r = it.row;
+        const expanded = open.has(r.key);
+        return (
+          <li key={it.key} className="journal-row" data-kind={r.kind} data-alert={r.alert || undefined} data-muted={r.muted || undefined}>
+            <div className="journal-line">
+              <button
+                type="button"
+                className="journal-expand"
+                aria-expanded={expanded}
+                aria-label={expanded ? "Hide the recorded events" : "Show the recorded events"}
+                onClick={() => toggle(r.key)}
+              >
+                {expanded ? "▾" : "▸"}
+              </button>
+              <time className="journal-time">{hhmm(r.at_ms, offsetMin)}</time>
+              {r.muted ? (
+                <Explained text={HISTORY_EXPLAIN.fold}>
+                  <Sentence parts={r.parts} />
+                </Explained>
+              ) : (
+                <Sentence parts={r.parts} />
+              )}
+              {r.link !== null && (
+                <button type="button" className="journal-link" onClick={() => onOpen(r.link as RowLink)}>
+                  {LINK_WORDS[r.link.kind]}
+                  {LEAVES_TAB[r.link.kind] ? " ↗" : ""}
+                </button>
+              )}
+            </div>
+            {expanded && (
+              <ul className="journal-raw">
+                {rawLines(r).map((line, i) => (
+                  <li key={i}>
+                    <code>{line}</code>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/** The legend's marks, one per kind, and the alert. */
+const LEGEND: readonly { readonly kind: string; readonly label: string; readonly alert?: boolean }[] = [
+  { kind: "moves", label: "move" },
+  { kind: "reviews", label: "review" },
+  { kind: "runs", label: "run" },
+  { kind: "prompts", label: "prompt" },
+  { kind: "runs", label: "problem", alert: true },
+];
+
+/**
+ * *Lanes*: a full-width axis with hour ticks and day bands, one lane per task, a legend, and a hover
+ * card with each mark's sentence. Clicking a lane's name filters to its task; dragging over the
+ * lanes selects a time range, whose events are shown as a journal below.
+ */
+function LanesView({
+  rows,
+  timeline,
+  nowMs,
+  offsetMin,
+  onTask,
+  onOpen,
+  filter,
+}: {
+  readonly rows: readonly JournalRow[];
+  readonly timeline: SessionTimeline;
+  readonly nowMs: number;
+  readonly offsetMin: number;
+  readonly onTask: (uid: string) => void;
+  readonly onOpen: (link: RowLink) => void;
+  readonly filter: JournalFilter;
+}): React.JSX.Element {
+  const l = lanesOf(rows, timeline.tasks, nowMs, offsetMin);
+  const span = l.end_ms - l.start_ms;
+  const pct = (t: number): string => `${((t - l.start_ms) / span) * 100}%`;
+  const [hover, setHover] = useState<{ readonly text: string; readonly at: number } | undefined>(undefined);
+  const [drag, setDrag] = useState<{ readonly from: number; readonly to: number } | undefined>(undefined);
+  const [range, setRange] = useState<{ readonly from: number; readonly to: number } | undefined>(undefined);
+  const timeAt = (e: React.MouseEvent<HTMLElement>): number => {
+    const box = e.currentTarget.getBoundingClientRect();
+    return l.start_ms + Math.min(1, Math.max(0, (e.clientX - box.left) / Math.max(1, box.width))) * span;
+  };
+  const shownRange = drag ?? range;
+  return (
+    <div className="lanes">
+      <ul className="lanes-legend" aria-label="Legend">
+        {LEGEND.map((m) => (
+          <li key={m.label}>
+            <span className="lane-mark lane-mark-legend" data-kind={m.kind} data-alert={m.alert || undefined} /> {m.label}
+          </li>
+        ))}
+        <li>
+          <Explained text={HISTORY_EXPLAIN.lanes}>
+            <span className="muted">drag to list a time range</span>
+          </Explained>
+        </li>
+      </ul>
+      <div className="lanes-grid">
+        <div className="lanes-label" />
+        <div className="lanes-axis" aria-hidden>
+          {l.days.map((d, i) => (
+            <span key={d.start_ms} className="lanes-day" data-odd={i % 2 === 1 || undefined} style={{ left: pct(d.start_ms), width: `${((d.end_ms - d.start_ms) / span) * 100}%` }}>
+              {d.label}
+            </span>
+          ))}
+          {l.ticks.map((t) => (
+            <span key={t.at_ms} className="lanes-tick" style={{ left: pct(t.at_ms) }}>
+              {t.label}
+            </span>
+          ))}
+        </div>
+        {l.lanes.map((lane) => (
+          <div key={lane.uid ?? "(session)"} className="lanes-row">
+            <button
+              type="button"
+              className="lanes-label"
+              data-held={lane.held || undefined}
+              disabled={lane.uid === null}
+              onClick={() => lane.uid !== null && onTask(lane.uid)}
+            >
+              {lane.title}
+            </button>
+            <div
+              className="lanes-track"
+              onMouseDown={(e) => {
+                const t = timeAt(e);
+                setDrag({ from: t, to: t });
+              }}
+              onMouseMove={(e) => drag !== undefined && setDrag({ from: drag.from, to: timeAt(e) })}
+              onMouseUp={() => {
+                if (drag !== undefined) setRange(Math.abs(drag.to - drag.from) < span / 200 ? undefined : drag);
+                setDrag(undefined);
+              }}
+            >
+              {l.days.map((d, i) => (i % 2 === 1 ? <span key={d.start_ms} className="lanes-band" style={{ left: pct(d.start_ms), width: `${((d.end_ms - d.start_ms) / span) * 100}%` }} /> : null))}
+              {shownRange !== undefined && (
+                <span
+                  className="lanes-range"
+                  style={{ left: pct(Math.min(shownRange.from, shownRange.to)), width: `${(Math.abs(shownRange.to - shownRange.from) / span) * 100}%` }}
+                />
+              )}
+              {lane.marks.map((m) => (
+                <span
+                  key={m.key}
+                  className="lane-mark"
+                  data-kind={m.kind}
+                  data-alert={m.alert || undefined}
+                  style={{ left: pct(m.at_ms) }}
+                  aria-label={m.text}
+                  tabIndex={0}
+                  onMouseEnter={() => setHover({ text: m.text, at: m.at_ms })}
+                  onMouseLeave={() => setHover(undefined)}
+                  onFocus={() => setHover({ text: m.text, at: m.at_ms })}
+                  onBlur={() => setHover(undefined)}
+                />
+              ))}
+              {hover !== undefined && lane.marks.some((m) => m.at_ms === hover.at && m.text === hover.text) && (
+                <span className="lanes-card" style={{ left: pct(hover.at) }}>
+                  {hover.text}
+                </span>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+      {range !== undefined && (
+        <div className="lanes-selection">
+          <div className="journal-controls">
+            <strong>
+              {hhmm(Math.min(range.from, range.to), offsetMin)}–{hhmm(Math.max(range.from, range.to), offsetMin)}
+            </strong>
+            <button type="button" className="bar-button" onClick={() => setRange(undefined)}>
+              Clear
+            </button>
+          </div>
+          <Journal rows={rowsBetween(rows, range.from, range.to)} filter={filter} task={undefined} nowMs={nowMs} offsetMin={offsetMin} onOpen={onOpen} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---- a task, and a plan (opened from links) --------------------------------------------------------
+
+function eventLine(e: TimelineEvent): string {
   const move = e.to !== null ? ` ${e.from ?? "∅"} → ${e.to}` : "";
   const by = e.actor !== null ? ` by ${e.actor}${e.role !== null ? ` (${e.role})` : ""}` : "";
-  return `${clock(e.at_ms)} ${e.source} ${e.event}${move}${by}${e.detail !== null ? ` [${e.detail}]` : ""}`;
+  return `${e.event}${move}${by}`;
 }
 
 /** Events in jkb's order, one row each. */
@@ -450,24 +713,15 @@ export function EventList({ events }: { readonly events: readonly TimelineEvent[
           <th>when</th>
           <th>source</th>
           <th>event</th>
-          <th>move</th>
-          <th>task</th>
-          <th>by</th>
           <th>detail</th>
         </tr>
       </thead>
       <tbody>
         {events.map((e) => (
-          <tr key={`${e.source}-${e.id}-${e.at_ms}`} data-source={drawn(e.source)}>
+          <tr key={`${e.source}-${e.id}-${e.at_ms}`} data-source={e.source}>
             <td>{clock(e.at_ms)}</td>
             <td>{e.source}</td>
-            <td>{e.event}</td>
-            <td>{e.to !== null ? `${e.from ?? "∅"} → ${e.to}` : ""}</td>
-            <td>{e.task ?? ""}</td>
-            <td>
-              {e.actor ?? ""}
-              {e.role !== null ? <span className="muted"> ({e.role})</span> : null}
-            </td>
+            <td>{eventLine(e)}</td>
             <td>{[e.refused ? "refused" : null, e.reason, e.detail].filter((x) => x !== null).join(" · ")}</td>
           </tr>
         ))}
@@ -498,7 +752,7 @@ export function TaskTimelineView({ view }: { readonly view: TaskView }): React.J
   return (
     <div className="timeline-task">
       <p className="timeline-summary">
-        <code>{t.uid}</code> {t.title} · {t.status ?? "?"}
+        <strong>{t.title}</strong> · {t.status ?? "?"}
         {t.claim !== null && (
           <>
             {" "}
@@ -559,7 +813,7 @@ export function PlanChart({
   return (
     <div className="timeline-plan">
       <p className="timeline-summary">
-        <code>{plan.uid}</code> {plan.title} · {plan.tasks} task{plan.tasks === 1 ? "" : "s"}
+        <strong>{plan.title}</strong> · {plan.tasks} task{plan.tasks === 1 ? "" : "s"}
         {last !== undefined && (
           <>
             {" "}

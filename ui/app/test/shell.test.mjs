@@ -162,8 +162,8 @@ test("the shell renders every tab and pane, with only the active pane shown", as
     // and hidden, its overview asked for from an effect, never during render.
     assert.match(html, /role="dialog" aria-label="Timeline" hidden/);
     assert.match(html, /<section[^>]*class="timeline-pane"[^>]*aria-label="Timeline"/);
-    assert.match(html, /role="radiogroup" aria-label="Scope"/);
-    assert.match(html, /Loading…/);
+    assert.doesNotMatch(html, /aria-label="Scope"/, "no overview of every session, and no uid boxes: a history opens from its session");
+    assert.match(html, /Open a session(?:&#x27;|')s history from its header\./);
   } finally {
     delete globalThis.window;
   }
@@ -176,13 +176,19 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
     path.join(src, "timeline-entry.tsx"),
     `import { renderToString } from "react-dom/server";
      import { takenByRow } from "@jkb/core";
-     import { PlanChart, SessionLanes, SessionsOverview, TaskTimelineView } from "./executions/TimelinePane";
+     import { PlanChart, SessionHistory, TaskTimelineView } from "./executions/TimelinePane";
      import { MachinePanel } from "./workflows/MachinePanel";
      const panel = (f, selection) =>
        renderToString(<MachinePanel graph={f.task.graph} selection={selection} taken={takenByRow(f.task.timeline.visited)} onSelect={() => {}} />);
+     const history = (f, view) =>
+       renderToString(
+         <SessionHistory timeline={f.session} naming={{ name: "Write the parser", card: undefined }} nowMs={f.now} offsetMin={0} view={view}
+           onView={() => {}} onRefresh={() => {}} onRun={() => {}} onMore={() => {}} />,
+       );
      export const render = (f) => ({
-       overview: renderToString(<SessionsOverview overview={f.overview} onOpen={() => {}} />),
-       session: renderToString(<SessionLanes timeline={f.session} nowMs={f.now} onTask={() => {}} />),
+       journal: history(f, "journal"),
+       tasks: history(f, "tasks"),
+       lanes: history(f, "lanes"),
        task: renderToString(<TaskTimelineView view={f.task} />),
        review: panel(f, { kind: "state", machine: "workflow", name: "review" }),
        edge: panel(f, { kind: "edge", machine: "workflow", from: "implement", event: "submit_work" }),
@@ -192,7 +198,7 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
   );
   const H = 3_600_000;
   const T = 1_800_000_000_000;
-  const ev = (over) => ({ at_ms: T, source: "workflow", id: 1, task: "task:a", event: "submit_work", from: "implement", to: "review", actor: "swarm-implementer@agent-x", role: "implementer", reason: null, detail: null, ...over });
+  const ev = (over) => ({ at_ms: T, source: "workflow", id: 1, task: "task:a", event: "submit_work", from: "implement", to: "review", actor: "swarm-implementer@agent-x", role: "implementer", reason: null, detail: null, refused: false, argv: null, outcome: null, exit: null, design: null, subject: null, quote: null, ...over });
   const summary = { session: "s-1", state: "live", cwd: "/w", started_at_ms: T - H, ended_at_ms: null, claims: 1, last_event_ms: T, stalled: true, stalled_for_ms: 31 * 60_000 };
   const state = (name, initial = false) => ({ name, initial, settled: false, awaits_input: false, next_role: null, next_step: null });
   const edge = (from, event, to) => ({ from, event, to, reconciled: false, guarded: false, planned: false, roles: [], fired_by: "implementer", guard: null, command: null });
@@ -230,10 +236,11 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
       summary,
       tasks: [{ uid: "task:a", title: "Task A", status: "needs_review", holds_claim: true, claimed_at_ms: T - H, bound_agents: ["agent-x"] }],
       events: [
-        ev({ source: "session", task: null, event: "start", at_ms: T - H, from: null, to: null }),
+        ev({ source: "session", task: null, event: "start", at_ms: T - H, from: null, to: null, actor: "s-1", role: null }),
         ev({}),
-        ev({ source: "exec_request", id: 9, at_ms: T + 1 }),
-      ],
+        ev({ source: "exec", id: 9, task: null, event: "finished", argv: ["./scripts/check.sh"], outcome: "exited", exit: 1, at_ms: T + 1 }),
+        ev({ source: "landing_v9", id: 10, at_ms: T + 2 }),
+      ].reverse(),
       next: null,
     },
     task: {
@@ -270,18 +277,30 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
   };
   // React marks where adjacent text nodes meet; the words are what is asserted.
   const html = Object.fromEntries(Object.entries(render(f)).map(([k, v]) => [k, v.replaceAll("<!-- -->", "")]));
-  // The overview: the stalled session says for how long; the process's claim is listed, not dropped.
-  assert.match(html.overview, /data-stalled="true"/);
-  assert.match(html.overview, /stalled 31m/);
-  assert.match(html.overview, /Unattributed holders/);
-  assert.match(html.overview, /build-host:42/);
-  // A session: a lane for its own starts and one per task, and a tick per event.
-  assert.match(html.session, /aria-label="Swimlanes"/);
-  assert.equal((html.session.match(/class="lane-track"/g) ?? []).length, 2);
-  assert.equal((html.session.match(/class="lane-tick"/g) ?? []).length, 3);
-  // A source this app does not know (a newer jkb serve's) is drawn, neutrally.
-  assert.match(html.session, /class="lane-tick" data-source="other"/);
-  assert.match(html.session, /data-holds="true"/);
+  // A session's history: named by its work, never its id; stalled as an explained alert.
+  assert.match(html.journal, /<h2>Write the parser<\/h2>/);
+  assert.doesNotMatch(html.journal, /s-1/, "no session id on screen");
+  assert.match(html.journal, /class="explained"[^>]*><span class="journal-alert">stalled 31m<\/span>/);
+  assert.match(html.journal, /aria-label="Held tasks"[\s\S]*Task A — needs review — since/);
+  // Newest first, each row a sentence: a failed run is an alert with its Output link (in this tab, no ↗).
+  const rows = [...html.journal.matchAll(/<li class="journal-row"[^>]*>([\s\S]*?)<\/li>/g)].map((m) => m[0]);
+  assert.equal(rows.length, 4);
+  assert.match(rows[0], /Landing v9: submit work/, "a source this app does not know is kept, by its names");
+  assert.match(rows[1], /data-alert="true"[\s\S]*Ran <\/span><code>\.\/scripts\/check\.sh<\/code><span> — exit 1[\s\S]*>Output<\/button>/);
+  assert.match(rows[2], /Work submitted for review by implementer<\/span><span> — <\/span><em>Task A<\/em>[\s\S]*>Task ↗<\/button>/);
+  assert.match(rows[3], /data-muted="true"[\s\S]*Session started/);
+  // The chips and the view toggle; no hover anywhere but on explained text.
+  for (const chip of ["Moves", "Reviews", "Runs", "Prompts", "Problems"]) assert.match(html.journal, new RegExp(`aria-pressed="true">${chip}</button>`));
+  assert.match(html.journal, /role="radio" aria-checked="true"[^>]*>Journal</);
+  for (const view of ["journal", "tasks", "lanes"]) assert.doesNotMatch(html[view], / title="/, `${view}: no title hovers`);
+  // By task: a block for the held task, and one for the session's own rows.
+  assert.equal((html.tasks.match(/class="journal-block"/g) ?? []).length, 2);
+  // Lanes: a lane per block, a mark per row, a legend, hour ticks and a day band.
+  assert.equal((html.lanes.match(/class="lanes-track"/g) ?? []).length, 2);
+  assert.equal((html.lanes.match(/class="lane-mark" data-kind/g) ?? []).length, 4);
+  assert.match(html.lanes, /aria-label="Legend"/);
+  assert.match(html.lanes, /class="lanes-tick"/);
+  assert.match(html.lanes, /class="lanes-day"/);
   // A task: its path inked and counted over its strategy's machine, and the override it took listed.
   assert.match(html.task, /class="machine-edge"[^>]*data-visited="true"/);
   assert.match(html.task, /submit_work ×2/);
@@ -359,11 +378,11 @@ test("each picker's selection and the drawn graph are described in one sentence,
 // Which answer may land (the Timeline pane's `asks.ts`), without a window.
 test("asks are numbered per scope, a stale page is dropped, and showing the tab re-reads unless a link shows it", async () => {
   const { ask, latest, newAsks, onLinked, onShown, pageApplies } = await load(path.join(src, "executions", "asks.ts"));
-  // An overview in flight, then a task asked for: the overview's answer still lands.
+  // A session in flight, then a task asked for: the session's answer still lands.
   const asks = newAsks();
-  const overview = ask(asks, "sessions");
+  const session = ask(asks, "session");
   const task = ask(asks, "task");
-  assert.equal(latest(asks, "sessions", overview), true, "another scope's ask does not strand it");
+  assert.equal(latest(asks, "session", session), true, "another scope's ask does not strand it");
   assert.equal(latest(asks, "task", task), true);
   assert.equal(latest(asks, "task", ask(asks, "task") - 1), false, "a newer ask in the same scope does");
 

@@ -25,13 +25,13 @@ export interface DesignAt {
   readonly back?: string;
 }
 
-/** What the timeline shows: the sessions overview, or one session, task or plan. */
-export type TimelineScope = "sessions" | "session" | "task" | "plan";
+/** What the history overlay shows: one session's history, or a task's or a plan's (opened from links). */
+export type TimelineScope = "session" | "task" | "plan";
 
 /** A request to show the timeline of one thing, from another tab; `seq` as for a design. */
 export interface TimelineRequest {
   readonly scope: TimelineScope;
-  /** The session id, task uid or plan uid; empty for the overview. */
+  /** The session id, task uid or plan uid. */
   readonly id: string;
   readonly seq: number;
 }

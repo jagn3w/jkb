@@ -9,37 +9,12 @@
   font-size: var(--text-md);
 }
 
-.timeline-ask {
-  display: inline-flex;
-  gap: var(--space-1);
-  margin-left: var(--space-2);
-}
-
-.timeline-ask input {
-  font: inherit;
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  width: 28ch;
-  padding: 2px var(--space-1);
-  border: var(--hairline-width) solid var(--hairline-strong);
-  border-radius: var(--radius);
-}
-
 .timeline-summary {
   margin: 0 0 var(--space-2);
 }
 
-.timeline-back {
-  margin-bottom: var(--space-2);
-}
-
 .timeline-more {
   margin-top: var(--space-2);
-}
-
-.timeline-stalled {
-  color: var(--alert);
-  font-weight: 600;
 }
 
 .timeline-table {
@@ -67,44 +42,9 @@
   white-space: nowrap;
 }
 
-.timeline-unattributed h3 {
-  font-size: var(--text-md);
-  margin: var(--space-4) 0 0;
-}
-
-.timeline-lanes,
 .timeline-chart {
   display: block;
   margin: var(--space-2) 0;
-}
-
-.lane-track {
-  stroke: var(--hairline);
-}
-
-.lane-label {
-  font-size: var(--text-sm);
-  fill: var(--ink);
-  cursor: pointer;
-}
-
-[data-holds="true"] .lane-label {
-  font-weight: 600;
-}
-
-.lane-tick {
-  stroke: var(--ink);
-  stroke-width: 2;
-}
-
-.lane-tick[data-source="claim"],
-.lane-tick[data-source="session"] {
-  stroke: var(--ink-faint);
-}
-
-.lane-tick[data-source="review"] {
-  stroke: var(--ink-muted);
-  stroke-dasharray: 2 2;
 }
 
 .lane-axis {
@@ -185,10 +125,401 @@
   margin-right: var(--space-2);
 }
 
-/* A source this app does not know (a newer jkb serve's): drawn, neutrally. */
-.lane-tick[data-source="other"] {
-  stroke: var(--ink-faint);
-  stroke-dasharray: 1 2;
+/* A session's history: one journal, drawn three ways. Black and white and dense; the only colour is
+ * `--alert`, for a stalled session, a refused move and a run that failed. */
+.journal-pane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-md);
+}
+
+.journal-head,
+.journal-held,
+.journal-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.journal-head h2 {
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 600;
+}
+
+.journal-head .spacer {
+  flex: 1;
+}
+
+.journal-head .sep {
+  color: var(--ink-faint);
+}
+
+.journal-alert {
+  color: var(--alert);
+  font-weight: 600;
+}
+
+.journal-held {
+  font-size: var(--text-sm);
+}
+
+.journal-chips {
+  display: inline-flex;
+  gap: var(--space-1);
+  margin-left: auto;
+}
+
+.journal-chip {
+  appearance: none;
+  font: inherit;
+  font-size: var(--text-sm);
+  padding: 1px var(--space-2);
+  color: var(--ink-muted);
+  background: var(--bg);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.journal-chip[aria-pressed="true"] {
+  color: var(--ink);
+  background: var(--surface-active);
+  border-color: var(--ink-faint);
+}
+
+.journal-chip[data-chip="problems"][aria-pressed="true"] {
+  color: var(--alert);
+}
+
+.journal {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.journal-day {
+  margin: var(--space-3) 0 var(--space-1);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ink-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.journal-day:first-child {
+  margin-top: 0;
+}
+
+.journal-quiet {
+  padding: 2px 0 2px 6ch;
+  font-size: var(--text-xs);
+  color: var(--ink-faint);
+}
+
+.journal-line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+/* The disclosure: a button, framed, that acts here. */
+.journal-expand {
+  appearance: none;
+  flex: none;
+  width: 18px;
+  padding: 0;
+  font: inherit;
+  font-size: var(--text-xs);
+  line-height: 16px;
+  color: var(--ink-muted);
+  background: var(--bg);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+.journal-time {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+}
+
+.journal-sentence {
+  flex: 1;
+  min-width: 0;
+}
+
+.journal-sentence code {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.journal-row[data-muted] .journal-sentence {
+  color: var(--ink-muted);
+}
+
+.journal-row[data-alert] .journal-sentence {
+  color: var(--alert);
+}
+
+/* A link goes somewhere: full ink, a solid underline, the pointer; ↗ when it leaves the tab. */
+.journal-link {
+  flex: none;
+  appearance: none;
+  padding: 0;
+  font: inherit;
+  font-size: var(--text-sm);
+  color: var(--ink);
+  background: none;
+  border: none;
+  text-decoration: underline solid var(--ink);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+/* An explanation waits behind a dotted underline: the help cursor, and a card after 400 ms on hover
+ * or keyboard focus. Clicking it does nothing. */
+.explained {
+  position: relative;
+  text-decoration: underline dotted var(--ink-muted);
+  text-underline-offset: 2px;
+  cursor: help;
+}
+
+.explain-card {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 3;
+  width: max-content;
+  max-width: 40ch;
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--text-sm);
+  font-weight: 400;
+  color: var(--ink);
+  text-transform: none;
+  letter-spacing: normal;
+  white-space: normal;
+  background: var(--bg);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.explained:hover > .explain-card,
+.explained:focus > .explain-card {
+  visibility: visible;
+  opacity: 1;
+  transition: opacity 0s 400ms, visibility 0s 400ms;
+}
+
+.journal-raw {
+  list-style: none;
+  margin: 0 0 var(--space-1);
+  padding: var(--space-1) 0 var(--space-1) 6ch;
+  border-left: var(--hairline-width) solid var(--hairline);
+}
+
+.journal-raw code {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  white-space: pre-wrap;
+}
+
+.journal-block {
+  margin-bottom: var(--space-2);
+  border-top: var(--hairline-width) solid var(--hairline);
+}
+
+.journal-block > summary {
+  padding: var(--space-1) 0;
+  cursor: pointer;
+}
+
+.journal-block-held {
+  font-weight: 600;
+}
+
+/* Lanes: a full-width axis over one track per task, every position a share of the span. */
+.lanes-legend {
+  display: flex;
+  gap: var(--space-3);
+  list-style: none;
+  margin: 0 0 var(--space-2);
+  padding: 0;
+  font-size: var(--text-sm);
+}
+
+.lanes-grid {
+  display: grid;
+  grid-template-columns: minmax(10ch, 22ch) 1fr;
+  row-gap: 2px;
+  user-select: none;
+}
+
+.lanes-row {
+  display: contents;
+}
+
+.lanes-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  font-size: var(--text-sm);
+}
+
+/* A lane's name is a button: it filters here, framed like the strip's tasks. */
+button.lanes-label {
+  appearance: none;
+  margin-right: var(--space-2);
+  padding: 0 var(--space-1);
+  font: inherit;
+  font-size: var(--text-sm);
+  color: var(--ink);
+  background: var(--bg);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+button.lanes-label:disabled {
+  color: var(--ink-muted);
+  border-color: transparent;
+  cursor: default;
+}
+
+.lanes-label[data-held] {
+  font-weight: 600;
+}
+
+.lanes-axis,
+.lanes-track {
+  position: relative;
+}
+
+.lanes-axis {
+  height: 32px;
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  border-bottom: var(--hairline-width) solid var(--hairline-strong);
+}
+
+.lanes-day {
+  position: absolute;
+  top: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.lanes-tick {
+  position: absolute;
+  bottom: 0;
+  padding-left: 2px;
+  border-left: var(--hairline-width) solid var(--hairline-strong);
+  font-family: var(--font-mono);
+}
+
+.lanes-track {
+  height: 20px;
+  border-bottom: var(--hairline-width) solid var(--hairline);
+  cursor: crosshair;
+}
+
+.lanes-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: var(--surface);
+}
+
+.lanes-range {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: var(--surface-active);
+}
+
+/* A mark has an explanation (its event's sentence), so it takes the help cursor like explained text. */
+.lane-mark {
+  position: absolute;
+  top: 4px;
+  width: 3px;
+  height: 12px;
+  margin-left: -1px;
+  background: var(--ink);
+  cursor: help;
+}
+
+.lane-mark[data-kind="reviews"] {
+  background: none;
+  border: 1px solid var(--ink);
+  width: 5px;
+}
+
+.lane-mark[data-kind="runs"] {
+  width: 7px;
+  height: 7px;
+  top: 7px;
+  margin-left: -3px;
+}
+
+.lane-mark[data-kind="prompts"] {
+  width: 7px;
+  height: 7px;
+  top: 7px;
+  margin-left: -3px;
+  transform: rotate(45deg);
+}
+
+.lane-mark[data-alert] {
+  background: var(--alert);
+  border-color: var(--alert);
+}
+
+.lane-mark-legend {
+  position: relative;
+  display: inline-block;
+  top: 0;
+  margin: 0 2px 0 0;
+  vertical-align: middle;
+}
+
+.lanes-card {
+  position: absolute;
+  top: 20px;
+  z-index: 2;
+  max-width: 48ch;
+  padding: 2px var(--space-1);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: var(--bg);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  pointer-events: none;
+  opacity: 0;
+  animation: lanes-card-in 0s 400ms forwards;
+}
+
+@keyframes lanes-card-in {
+  to {
+    opacity: 1;
+  }
+}
+
+.lanes-selection {
+  margin-top: var(--space-3);
 }
 
 /* The request queue. The one alert colour is for what stops a run (the tree moved, the base is

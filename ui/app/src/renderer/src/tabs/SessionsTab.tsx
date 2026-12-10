@@ -487,13 +487,18 @@ export function SessionsTab(): React.JSX.Element {
             )}
             <div className="session-overlay" role="dialog" aria-label="Timeline" hidden={overlay?.kind !== "timeline"}>
               <div className="overlay-head">
+                <strong>History</strong>
                 <span className="spacer" />
-                <button type="button" className="bar-button" onClick={() => setOverlay(undefined)} aria-label="Close the timeline">
+                <button type="button" className="bar-button" onClick={() => setOverlay(undefined)} aria-label="Close the history">
                   ×
                 </button>
               </div>
               <div className="overlay-body">
-                <TimelinePane shown={shown && overlay?.kind === "timeline"} />
+                <TimelinePane
+                  shown={shown && overlay?.kind === "timeline"}
+                  naming={(s) => ({ name: names.get(s), card: cards.get(s) })}
+                  onRun={(id) => setOverlay({ kind: "output", id })}
+                />
               </div>
             </div>
           </div>
@@ -643,8 +648,8 @@ export function SessionHeader({
             Shell here
           </button>
         )}
-        <button type="button" className="bar-button" onClick={onTimeline} title="The tasks this session holds and the events it fired">
-          Timeline
+        <button type="button" className="bar-button" onClick={onTimeline} title="What this session did, newest first: its moves, reviews, runs and prompts">
+          History
         </button>
         <button
           type="button"
