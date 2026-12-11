@@ -1216,7 +1216,7 @@ pub fn attest(cmd: &AttestCmd) {
             None
         },
         owner: if is_start {
-            crate::notify::owner_in(&instance, attest_owner)
+            crate::notify::owner_in(&instance, crate::notify::owner_id)
         } else {
             String::new()
         },
@@ -1273,38 +1273,6 @@ struct HookEnv {
     owner: String,
     /// At `SessionStart`: where `owner` means something.
     instance: String,
-}
-
-/// The `claude` process the managed hook was started by, if that is what its parent is. Claude Code
-/// starts a hook's command directly (measured for the notification shim, whose `$PPID` is `claude`),
-/// so this process's parent is the session's process — unless a shell sits between, which would exit
-/// with this hook and make the registry row read as provably dead. A parent that is a shell, or one
-/// that cannot be read, names no process: the start is then not sent from here at all, because a
-/// pid-less row would keep the session from ever reading as ended.
-fn attest_owner() -> String {
-    if let Ok(o) = std::env::var("JKB_HOOK_OWNER") {
-        return crate::notify::owner_from(
-            o.trim(),
-            std::os::unix::process::parent_id(),
-            std::process::id(),
-        );
-    }
-    let parent = std::os::unix::process::parent_id();
-    let Ok(comm) = std::fs::read_to_string(format!("/proc/{parent}/comm")) else {
-        return String::new();
-    };
-    if is_shell(comm.trim()) || parent <= 1 {
-        return String::new();
-    }
-    parent.to_string()
-}
-
-/// Whether a process named `comm` is a shell — a short-lived process between Claude Code and a hook.
-fn is_shell(comm: &str) -> bool {
-    matches!(
-        comm,
-        "sh" | "bash" | "dash" | "zsh" | "ash" | "ksh" | "mksh" | "fish" | "busybox" | "env"
-    )
 }
 
 /// The line `SessionStart` adds after the open requests it lists.
@@ -2748,14 +2716,6 @@ mod tests {
             );
         }
         assert!(b.sent.borrow().is_empty());
-    }
-
-    #[test]
-    fn only_a_shell_parent_is_refused_as_the_owner() {
-        for shell in ["sh", "bash", "dash", "zsh"] {
-            assert!(super::is_shell(shell));
-        }
-        assert!(!super::is_shell("claude"));
     }
 
     /// `jkb role attach` is `jkb role bind` under a name Claude Code's worktree guard accepts: it

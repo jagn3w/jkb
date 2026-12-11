@@ -4046,36 +4046,120 @@ fn notify_hook_runs_under_remote_mode_s_refusals() {
     assert!(request.contains(r#""op":"notify.event""#), "{request}");
 }
 
+/// A stand-in for a `claude` process, running hooks the way Claude Code does in the dev container:
+/// through a shell — `/bin/sh` under the name `claude`, so its `comm` is `claude` — that does not
+/// `exec` the hook, so `jkb notify hook` has to find its owner above its parent's shell rather than
+/// be handed it. One process for its whole life, as a session is: each [`FakeClaude::hook`] runs one
+/// hook under it, and the pid the registry should record is [`FakeClaude::pid`].
+struct FakeClaude {
+    child: std::process::Child,
+    acks: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    payload: std::path::PathBuf,
+    out: std::path::PathBuf,
+}
+
+impl FakeClaude {
+    /// Started in `dir`, running `jkb` as `template` would — its environment, set and removed, carried
+    /// over, so the fixture's isolation covers it.
+    fn start(dir: &Path, name: &str, template: &Command) -> Self {
+        let bin = dir.join(format!("{name}-bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let claude = bin.join("claude");
+        std::os::unix::fs::symlink("/bin/sh", &claude).unwrap();
+        let payload = dir.join(format!("{name}.payload"));
+        let out = dir.join(format!("{name}.out"));
+        // Each hook through its own `sh -c`, as Claude Code starts one, holding two commands so no
+        // shell can `exec` the hook: `claude → sh → jkb`, the chain measured in the container.
+        let mut cmd = Command::new(&claude);
+        cmd.arg("-c")
+            .arg(
+                r#"while read -r _; do /bin/sh -c '"$0" notify hook; exit $?' "$0" <"$1" >"$2"; echo "$?"; done"#,
+            )
+            .arg(template.get_program())
+            .arg(&payload)
+            .arg(&out);
+        for (key, value) in template.get_envs() {
+            match value {
+                Some(v) => cmd.env(key, v),
+                None => cmd.env_remove(key),
+            };
+        }
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let acks = std::io::BufRead::lines(std::io::BufReader::new(child.stdout.take().unwrap()));
+        Self {
+            child,
+            acks,
+            payload,
+            out,
+        }
+    }
+
+    fn pid(&self) -> String {
+        self.child.id().to_string()
+    }
+
+    /// Run one hook with `payload`: it exits 0 and prints nothing, as a hook must.
+    fn hook(&mut self, payload: &serde_json::Value) {
+        use std::io::Write as _;
+        std::fs::write(&self.payload, payload.to_string()).unwrap();
+        writeln!(self.child.stdin.as_mut().unwrap(), "go").unwrap();
+        let status = self.acks.next().expect("an ack").unwrap();
+        assert_eq!(status, "0", "the hook exits 0");
+        assert_eq!(
+            std::fs::read_to_string(&self.out).unwrap(),
+            "",
+            "nothing on stdout"
+        );
+    }
+
+    /// End it, and wait, so its pid is provably gone.
+    fn end(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for FakeClaude {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// **The registry end to end, through the real binaries** (tasks S6.4): the hook, fed a session's
 /// start and end, records both in `jkb serve`'s registry, and `jkb notify sessions` reads it back.
 /// The end's `notify.event` is refused — this database has no `claude/notify` topic — and the
 /// registry end is still sent, so one failing request does not cost the other.
+///
+/// The hooks run under a [`FakeClaude`], behind a shell, and the row names the `claude` — not the
+/// shell, which dies with each hook: recording that gave every event a new dead row.
 #[test]
 fn the_hook_feeds_the_session_registry_that_notify_sessions_lists() {
     let dir = TempDir::new().expect("tempdir");
     let db = dir.path().join("jkb.db");
     let token = dir.path().join("daemon/token");
     let (_serve, url) = Daemon::start(&db, &token);
-    // Any pid the hook accepts as an owner: neither the hook itself nor its parent. The start's own
-    // sweep never judges the session that is starting, so it need not be alive.
-    let owner_pid = "4242".to_owned();
     let client = || {
-        let mut cmd = assert_cmd::Command::from_std(jkb_bare());
+        let mut cmd = jkb_bare();
         cmd.env("HOME", dir.path())
             .env("JKB_REMOTE", &url)
             .env("JKB_REMOTE_TOKEN_FILE", &token)
-            .env("JKB_HOOK_OWNER", &owner_pid)
             .env_remove("JKB_DB");
-        cmd
+        assert_cmd::Command::from_std(cmd)
     };
-    let hook = |payload: serde_json::Value| {
-        client()
-            .args(["notify", "hook"])
-            .write_stdin(payload.to_string())
-            .assert()
-            .success()
-            .stdout("");
-    };
+    let mut template = jkb_bare();
+    template
+        .env("HOME", dir.path())
+        .env("JKB_REMOTE", &url)
+        .env("JKB_REMOTE_TOKEN_FILE", &token)
+        // Never trusted on Linux: the owner is found, not handed over.
+        .env("JKB_HOOK_OWNER", "4242")
+        .env_remove("JKB_DB");
+    let mut claude = FakeClaude::start(dir.path(), "claude", &template);
+    let owner_pid = claude.pid();
+    let mut hook = |payload: serde_json::Value| claude.hook(&payload);
     let listed = |all: bool| -> serde_json::Value {
         let mut cmd = client();
         cmd.args(["--json", "notify", "sessions"]);
@@ -4106,6 +4190,13 @@ fn the_hook_feeds_the_session_registry_that_notify_sessions_lists() {
         human.starts_with("s-1  live (startup)  pid ") && human.trim_end().ends_with("/w"),
         "{human}"
     );
+    // Every later event of the session is the same process: it adds no row.
+    for _ in 0..3 {
+        hook(serde_json::json!({ "hook_event_name": "Stop", "session_id": "s-1" }));
+    }
+    let every = listed(true);
+    assert_eq!(every.as_array().map(Vec::len), Some(1), "one row: {every}");
+    assert_eq!(every[0]["pid"], owner_pid.as_str());
 
     // THE VERB .container/run.sh ACTUALLY CALLS, which nothing invoked. It is a literal in run.sh
     // and a separate literal in the clap derive, compared only by a grep over run.sh — so renaming
@@ -4156,41 +4247,25 @@ fn notify_sweep_ends_and_prints_the_sessions_whose_process_is_gone() {
     let db = dir.path().join("jkb.db");
     let token = dir.path().join("daemon/token");
     let (_serve, url) = Daemon::start(&db, &token);
-    // A pid no process can hold — the kernel hands out pids below `pid_max`, never `pid_max` itself —
-    // and one that always runs, the pid namespace's init. Neither is the hook's parent, which the hook
-    // would refuse as an owner. Nothing is spawned for them.
-    let dead: u32 = std::fs::read_to_string("/proc/sys/kernel/pid_max")
-        .expect("pid_max")
-        .trim()
-        .parse()
-        .expect("a number");
-    let alive: u32 = 1;
-    let client = |owner: Option<u32>| {
-        let mut cmd = assert_cmd::Command::from_std(jkb_bare());
+    let client = || {
+        let mut cmd = jkb_bare();
         cmd.env("HOME", dir.path())
             .env("JKB_REMOTE", &url)
             .env("JKB_REMOTE_TOKEN_FILE", &token)
             .env_remove("JKB_DB");
-        if let Some(pid) = owner {
-            cmd.env("JKB_HOOK_OWNER", pid.to_string());
-        }
         cmd
     };
-    for (session, pid) in [("s-dead", dead), ("s-alive", alive)] {
-        client(Some(pid))
-            .args(["notify", "hook"])
-            .write_stdin(
-                serde_json::json!({
-                    "hook_event_name": "SessionStart", "session_id": session, "source": "startup",
-                    "cwd": "/w",
-                })
-                .to_string(),
-            )
-            .assert()
-            .success();
+    // Two sessions, each its own `claude`: one that will be ended, and one that runs throughout.
+    let mut dead = FakeClaude::start(dir.path(), "dead", &client());
+    let mut alive = FakeClaude::start(dir.path(), "alive", &client());
+    for (session, claude) in [("s-dead", &mut dead), ("s-alive", &mut alive)] {
+        claude.hook(&serde_json::json!({
+            "hook_event_name": "SessionStart", "session_id": session, "source": "startup",
+            "cwd": "/w",
+        }));
     }
     let live = || -> Vec<String> {
-        let out = client(None)
+        let out = assert_cmd::Command::from_std(client())
             .args(["--json", "notify", "sessions"])
             .assert()
             .success()
@@ -4207,23 +4282,12 @@ fn notify_sweep_ends_and_prints_the_sessions_whose_process_is_gone() {
         ids.sort();
         ids
     };
-    // The second start's own sweep has already ended the dead one (it is not the session starting).
-    // A start makes its row live again, and that start's sweep exempts it: so the dead row is live
-    // for the asked-for sweep to judge.
-    client(Some(dead))
-        .args(["notify", "hook"])
-        .write_stdin(
-            serde_json::json!({
-                "hook_event_name": "SessionStart", "session_id": "s-dead", "source": "resume",
-                "cwd": "/w",
-            })
-            .to_string(),
-        )
-        .assert()
-        .success();
+    assert_eq!(live(), ["s-alive", "s-dead"]);
+    // Its `claude` is killed, and sends no `SessionEnd` (measured): only a sweep can end it.
+    dead.end();
     assert_eq!(live(), ["s-alive", "s-dead"]);
 
-    let out = client(None)
+    let out = assert_cmd::Command::from_std(client())
         .args(["notify", "sweep"])
         .assert()
         .success()
@@ -4234,7 +4298,7 @@ fn notify_sweep_ends_and_prints_the_sessions_whose_process_is_gone() {
     assert_eq!(live(), ["s-alive"]);
 
     // Nothing left to end: it prints nothing, and as JSON an empty list.
-    let out = client(None)
+    let out = assert_cmd::Command::from_std(client())
         .args(["--json", "notify", "sweep"])
         .assert()
         .success()

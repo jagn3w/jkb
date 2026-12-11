@@ -4287,6 +4287,14 @@ mod tests {
              setting and removal of a `jkb()`-built command, so `jkb_bare`'s scrub reaches it",
         ),
         (
+            "tests/cli.rs",
+            "start",
+            "`FakeClaude::start` spawns `/bin/sh`, under the name `claude`, to run `jkb notify hook` \
+             as Claude Code does; the shell resolves no repository, and the jkb it runs gets the \
+             program and every environment setting and removal of a `jkb_bare()`-built command, \
+             so `jkb_bare`'s scrub reaches it",
+        ),
+        (
             "src/rbac_cli.rs",
             "bash_argv",
             "spawns `bash` to word-split literal command strings, with `jkb` shadowed by a shell \

@@ -247,6 +247,15 @@ pub enum Request {
         /// Its instance, as `session.list` reported it.
         instance: String,
     },
+    /// Many `session.gone` in one request and one transaction: a sweep's verdicts on a listing page,
+    /// so a registry holding thousands of provably gone rows is ended in a round trip per page rather
+    /// than per row. Each row is the same compare-and-set as `session.gone`. At most
+    /// `jkb_core::claude_session::LIST_CAP` rows.
+    #[serde(rename = "session.gone_many")]
+    SessionGoneMany {
+        /// The processes proved gone, each as `session.list` reported it.
+        rows: Vec<GoneRow>,
+    },
     /// The session registry, one row per process holding a session: the live rows, least recently
     /// seen first (what a sweep probes), or every one — a page at a time.
     #[serde(rename = "session.list")]
@@ -1714,6 +1723,18 @@ impl std::fmt::Debug for Inbox {
     }
 }
 
+/// One process a `session.gone_many` proved gone, as `session.list` reported it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoneRow {
+    /// The session id.
+    pub session: String,
+    /// The pid the producer probed.
+    pub pid: String,
+    /// Where that pid means something.
+    pub instance: String,
+}
+
 /// One process's hold on a Claude Code session, as `session.list` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaudeSession {
@@ -1996,6 +2017,7 @@ impl Request {
         "session.started",
         "session.ended",
         "session.gone",
+        "session.gone_many",
         "session.list",
         "session.observe",
         "session.rename",
@@ -2170,6 +2192,7 @@ impl Request {
             Self::SessionStarted { .. } => "session.started",
             Self::SessionEnded { .. } => "session.ended",
             Self::SessionGone { .. } => "session.gone",
+            Self::SessionGoneMany { .. } => "session.gone_many",
             Self::SessionObserve { .. } => "session.observe",
             Self::SessionRename { .. } => "session.rename",
             Self::SessionList { .. } => "session.list",
@@ -2412,6 +2435,7 @@ impl Request {
             | Self::SessionStarted { .. }
             | Self::SessionEnded { .. }
             | Self::SessionGone { .. }
+            | Self::SessionGoneMany { .. }
             | Self::SessionList { .. }
             | Self::SessionObserve { .. }
             | Self::SessionRename { .. }
@@ -2632,6 +2656,11 @@ pub enum Response {
     SessionGone {
         /// Whether the process's hold was ended by it.
         ended: bool,
+    },
+    /// A `session.gone_many`.
+    SessionGoneMany {
+        /// Whether each row's hold was ended by it, in the order the rows were sent.
+        ended: Vec<bool>,
     },
     /// A `session.list` page.
     ClaudeSessions {
@@ -3364,6 +3393,7 @@ impl Response {
             | Self::SessionStart { .. }
             | Self::SessionEnd { .. }
             | Self::SessionGone { .. }
+            | Self::SessionGoneMany { .. }
             | Self::ClaudeSessions { .. }
             | Self::Ambient { .. }
             | Self::Count { .. }
@@ -3510,6 +3540,7 @@ impl Response {
             | Self::SessionStart { .. }
             | Self::SessionEnd { .. }
             | Self::SessionGone { .. }
+            | Self::SessionGoneMany { .. }
             | Self::ClaudeSessions { .. }
             | Self::Ambient { .. }
             | Self::Items { .. }
@@ -4300,6 +4331,43 @@ impl LocalBackend {
                             jkb_core::exec::expire_if_ended(c, m, &session, now)?;
                         }
                         Ok(ended)
+                    })?,
+                }
+            }
+            Request::SessionGoneMany { rows } => {
+                if rows.len() > claude_session::LIST_CAP {
+                    return Err(ApiError::with_code(
+                        ErrorCode::TooLarge,
+                        format!(
+                            "`session.gone_many` takes at most {} rows, not {}",
+                            claude_session::LIST_CAP,
+                            rows.len()
+                        ),
+                    ));
+                }
+                // Each row exactly as its own `session.gone` would be: the same compare-and-set, and
+                // the same vouching, per session.
+                let vouched: Vec<bool> = rows
+                    .iter()
+                    .map(|r| exec::vouches_for_end(principal, &r.session))
+                    .collect();
+                Response::SessionGoneMany {
+                    ended: db.write_txn(actor, move |c, m| {
+                        rows.iter()
+                            .zip(vouched)
+                            .map(|(row, vouched)| {
+                                let process = claude_session::Process {
+                                    session: &row.session,
+                                    pid: &row.pid,
+                                    instance: &row.instance,
+                                };
+                                let ended = claude_session::gone(c, m, &process, now)?;
+                                if ended && vouched {
+                                    jkb_core::exec::expire_if_ended(c, m, &row.session, now)?;
+                                }
+                                Ok(ended)
+                            })
+                            .collect::<jkb_core::Result<Vec<bool>>>()
                     })?,
                 }
             }

@@ -11,8 +11,8 @@ use jkb_fsm::Fact;
 use serde_json::json;
 
 use super::{
-    append_log, ask, handle, instance_from, keep_latest, owner_from, owner_in, verdict, Ask, Edge,
-    HOOK_EVENTS, LOG_CAP_BYTES,
+    append_log, ask, handle, instance_from, keep_latest, owner::owner_from, owner_in, verdict, Ask,
+    Edge, HOOK_EVENTS, LOG_CAP_BYTES,
 };
 
 /// Exactly one hook event drives the sweep, and every entry sends something, so a name in the table
@@ -351,6 +351,7 @@ fn the_sweep_withdraws_what_is_provably_gone_and_spares_the_rest() {
         &session_start(),
         &Edge {
             began: std::time::Instant::now(),
+            resume: None,
             backend: &b,
             owner: "30".into(),
             instance: me.into(),
@@ -394,6 +395,7 @@ fn the_sweep_spares_a_session_resumed_after_it_looked() {
         &session_start(),
         &Edge {
             began: std::time::Instant::now(),
+            resume: None,
             backend: &b,
             owner: "30".into(),
             instance: "host".into(),
@@ -418,6 +420,7 @@ impl Backend for Down {
 fn an_unreachable_daemon_is_a_logged_failure() {
     let edge = Edge {
         began: std::time::Instant::now(),
+        resume: None,
         backend: &Down,
         owner: String::new(),
         instance: "host".into(),
@@ -507,6 +510,7 @@ fn a_hook_event_reaches_a_real_daemon_within_the_hook_deadlines() {
         &raw,
         &Edge {
             began: std::time::Instant::now(),
+            resume: None,
             backend: &remote,
             owner: "4242".into(),
             instance: "host".into(),
@@ -574,6 +578,7 @@ fn the_sweep_ends_the_registry_sessions_that_are_provably_gone() {
         &session_start(),
         &Edge {
             began: std::time::Instant::now(),
+            resume: None,
             backend: &b,
             owner: "30".into(),
             instance: me.into(),
@@ -632,6 +637,7 @@ fn the_sweep_spares_a_registry_session_resumed_after_it_looked() {
         &session_start(),
         &Edge {
             began: std::time::Instant::now(),
+            resume: None,
             backend: &b,
             owner: "30".into(),
             instance: "host".into(),
@@ -680,6 +686,7 @@ fn a_slow_first_request_leaves_the_rest_unsent() {
     let b = slow_first(super::SESSION_END_SECOND_REQUEST);
     let edge = |b| Edge {
         began: std::time::Instant::now(),
+        resume: None,
         backend: b,
         owner: "1".into(),
         instance: "host".into(),
@@ -721,6 +728,7 @@ fn the_sweep_never_judges_the_session_that_is_starting() {
         &session_start(),
         &Edge {
             began: std::time::Instant::now(),
+            resume: None,
             backend: &b,
             owner: "30".into(),
             instance: me.into(),
@@ -769,6 +777,7 @@ fn the_sweep_pages_past_rows_it_cannot_judge() {
         &json!({ "hook_event_name": "SessionStart" }).to_string(),
         &Edge {
             began: std::time::Instant::now(),
+            resume: None,
             backend: &b,
             owner: "30".into(),
             instance: "host".into(),
@@ -820,6 +829,7 @@ impl Backend for SlowAt {
 fn a_slow_sweep_step_stops_the_sweep_there() {
     let edge = |b| Edge {
         began: std::time::Instant::now(),
+        resume: None,
         backend: b,
         owner: "30".into(),
         instance: "host".into(),
@@ -856,25 +866,29 @@ fn a_slow_sweep_step_stops_the_sweep_there() {
         .count();
     assert_eq!(lists, 1, "the second page is not read");
 
-    // Two provably gone processes: the first verdict is slow, the second is not sent.
-    let inner = LocalBackend::new(Db::open_in_memory().unwrap());
-    register(&inner, "dead-1", "10", "host");
-    register(&inner, "dead-2", "11", "host");
+    // Two pages of provably gone processes: the first page's verdicts are slow, so the second page is
+    // not read and its verdicts not sent.
+    let db = Db::open_in_memory().unwrap();
+    let cap = i64::try_from(jkb_core::claude_session::LIST_CAP).unwrap();
+    seed(
+        &db,
+        (0..=cap).map(|i| (format!("dead-{i:05}"), "10", "host", 1 + i)),
+    );
     let b = SlowAt {
-        inner,
-        op: "session.gone",
+        inner: LocalBackend::new(db),
+        op: "session.gone_many",
         delay: super::TOTAL,
         asked: std::cell::RefCell::new(Vec::new()),
     };
     assert_eq!(
         handle(&no_session, &edge(&b)),
-        [format!("session.gone: {}", super::OUT_OF_TIME)]
+        [format!("session.list: {}", super::OUT_OF_TIME)]
     );
     let gones = b
         .asked
         .borrow()
         .iter()
-        .filter(|o| **o == "session.gone")
+        .filter(|o| **o == "session.gone_many")
         .count();
     assert_eq!(gones, 1);
 }
@@ -894,6 +908,7 @@ fn a_hook_with_no_instance_sends_no_pid() {
         &raw,
         &Edge {
             began: std::time::Instant::now(),
+            resume: None,
             backend: &b,
             owner: String::new(),
             instance: String::new(),
@@ -907,6 +922,7 @@ fn a_hook_with_no_instance_sends_no_pid() {
         &raw,
         &Edge {
             began: std::time::Instant::now(),
+            resume: None,
             backend: &b,
             owner: "4242".into(),
             instance: String::new(),
@@ -963,6 +979,7 @@ fn a_row_repeated_across_pages_is_listed_once() {
 fn asked<'a>(backend: &'a dyn Backend, instance: &str, probe: &'a dyn Fn(u32) -> Fact) -> Edge<'a> {
     Edge {
         began: std::time::Instant::now(),
+        resume: None,
         backend,
         owner: String::new(),
         instance: instance.into(),
@@ -1041,6 +1058,7 @@ fn an_asked_for_sweep_ends_this_instance_s_dead_rows_and_reports_them() {
         &session_start(),
         &Edge {
             began: std::time::Instant::now(),
+            resume: None,
             backend: &b,
             owner: "30".into(),
             instance: me.into(),
@@ -1153,6 +1171,7 @@ fn a_prompt_sends_its_first_line_and_claudes_title_after_the_event() {
     .unwrap();
     let edge = |b: &'static Recorder| Edge {
         began: std::time::Instant::now(),
+        resume: None,
         backend: b,
         owner: String::new(),
         instance: "host".into(),
@@ -1232,6 +1251,7 @@ fn the_hook_records_the_first_message_once() {
             &prompt(text),
             &Edge {
                 began: std::time::Instant::now(),
+                resume: None,
                 backend: &b,
                 owner: String::new(),
                 instance: "host".into(),
@@ -1256,4 +1276,229 @@ impl Backend for Recorder {
         self.0.borrow_mut().push(request);
         Ok(Response::Applied {})
     }
+}
+
+/// A backend every call of which takes `delay`: a daemon far enough away that a sweep's budget covers
+/// only a handful of round trips. Records each op, and each `session.list`'s `after`.
+struct EveryCallSlow {
+    inner: LocalBackend,
+    delay: Duration,
+    ops: std::cell::RefCell<Vec<&'static str>>,
+    afters: std::cell::RefCell<Vec<Option<String>>>,
+}
+
+impl EveryCallSlow {
+    fn new(inner: LocalBackend, delay: Duration) -> Self {
+        Self {
+            inner,
+            delay,
+            ops: std::cell::RefCell::default(),
+            afters: std::cell::RefCell::default(),
+        }
+    }
+}
+
+impl Backend for EveryCallSlow {
+    fn call(&self, request: Request) -> Result<Response, ApiError> {
+        self.ops.borrow_mut().push(request.op());
+        if let Request::SessionList { after, .. } = &request {
+            self.afters.borrow_mut().push(after.clone());
+        }
+        std::thread::sleep(self.delay);
+        self.inner.call(request)
+    }
+}
+
+/// Registry rows written straight into `db`, each `(session, pid, instance, seen_at)`, in one
+/// transaction — `session.started` would prune the whole table at every one of thousands.
+fn seed(db: &Db, rows: impl Iterator<Item = (String, &'static str, &'static str, i64)>) {
+    let rows: Vec<_> = rows.collect();
+    db.write_txn("test", move |c, m| {
+        for (session, pid, instance, seen_at) in &rows {
+            let p = jkb_core::claude_session::Process {
+                session,
+                pid,
+                instance,
+            };
+            jkb_core::claude_session::seen(c, m, &p, "/w", *seen_at)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn live_count(b: &dyn Backend) -> usize {
+    let mut after = None;
+    let mut n = 0;
+    loop {
+        let Response::ClaudeSessions { sessions, next } =
+            b.call(Request::SessionList { all: false, after }).unwrap()
+        else {
+            panic!("expected sessions")
+        };
+        n += sessions.len();
+        match next {
+            Some(next) => after = Some(next),
+            None => return n,
+        }
+    }
+}
+
+/// **The sweep finishes what it starts** — the registry the container was measured with: ten thousand
+/// rows of earlier containers, which no sweep here can judge, sorted ahead of ten thousand provably
+/// gone rows of this one, behind a daemon slow enough that one sweep's budget covers about ten round
+/// trips. Every sweep that runs out of time leaves its place, the next resumes there, and the dead
+/// rows are all ended in a bounded number of sweeps, a page per round trip. A sweep that began at the
+/// first page every time spent its budget on the rows it cannot judge and never reached one it could.
+#[test]
+fn repeated_sweeps_over_ten_thousand_dead_rows_resume_and_converge() {
+    let db = Db::open_in_memory().unwrap();
+    let me = "c7b8#pid:[2]/pid:[2]";
+    seed(
+        &db,
+        (0..10_000).map(|i| {
+            (
+                format!("elsewhere-{i:05}"),
+                "10",
+                "d9e0#pid:[1]/pid:[1]",
+                1_000 + i,
+            )
+        }),
+    );
+    seed(
+        &db,
+        (0..10_000).map(|i| (format!("dead-{i:05}"), "10", me, 100_000 + i)),
+    );
+    let b = EveryCallSlow::new(LocalBackend::new(db), Duration::from_millis(100));
+    let dir = tempfile::TempDir::new().unwrap();
+    let cursor = dir.path().join("sweep.cursor");
+    let mut ended = 0;
+    let mut runs = 0;
+    while ended < 10_000 {
+        runs += 1;
+        assert!(
+            runs <= 12,
+            "{ended} of 10000 ended after {} sweeps",
+            runs - 1
+        );
+        let before = b.afters.borrow().len();
+        let swept = super::sweep(
+            &Edge {
+                began: std::time::Instant::now(),
+                resume: Some(cursor.clone()),
+                ..asked(&b, me, &|_| Fact::No)
+            },
+            None,
+        );
+        for f in &swept.failures {
+            assert!(
+                f.ends_with(super::OUT_OF_TIME),
+                "only the budget stops it: {f}"
+            );
+        }
+        // A sweep that stopped early left its place, and the next lists from there first.
+        if runs > 1 {
+            assert!(
+                b.afters.borrow()[before].is_some(),
+                "sweep {runs} resumed, not from the first page"
+            );
+        }
+        ended += swept.ended.len();
+    }
+    assert_eq!(ended, 10_000);
+    assert_eq!(
+        live_count(&b.inner),
+        10_000,
+        "only the rows it cannot judge are left"
+    );
+    assert!(
+        !b.ops.borrow().contains(&"session.gone"),
+        "a page's dead rows go in one session.gone_many"
+    );
+}
+
+/// The listing is a circle: a sweep that resumed goes round to the first page at the last, and stops
+/// at the page where it came in — so a sweep with the time for it judges every row, a dead row sorted
+/// before the kept place included, and then leaves no place behind.
+#[test]
+fn a_resumed_sweep_goes_round_to_where_it_came_in() {
+    let db = Db::open_in_memory().unwrap();
+    let me = "c7b8#pid:[2]/pid:[2]";
+    let cap = i64::try_from(jkb_core::claude_session::LIST_CAP).unwrap();
+    // Three pages: the first holds a dead row; the sweep is told to resume after the first page.
+    seed(&db, std::iter::once(("dead-early".to_owned(), "10", me, 1)));
+    seed(
+        &db,
+        (2..=3 * cap).map(|i| (format!("elsewhere-{i:05}"), "10", "d9e0#pid:[1]/pid:[1]", i)),
+    );
+    let b = LocalBackend::new(db);
+    let Response::ClaudeSessions {
+        next: Some(first), ..
+    } = b
+        .call(Request::SessionList {
+            all: false,
+            after: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected a page with more behind it")
+    };
+    let dir = tempfile::TempDir::new().unwrap();
+    let cursor = dir.path().join("sweep.cursor");
+    std::fs::write(&cursor, &first).unwrap();
+    let slow = EveryCallSlow::new(b, Duration::ZERO);
+    let swept = super::sweep(
+        &Edge {
+            resume: Some(cursor.clone()),
+            ..asked(&slow, me, &|_| Fact::No)
+        },
+        None,
+    );
+    assert!(swept.failures.is_empty(), "{:?}", swept.failures);
+    assert_eq!(swept.ended, ["dead-early"]);
+    let afters = slow.afters.borrow();
+    assert_eq!(
+        afters.first(),
+        Some(&Some(first.clone())),
+        "it came in at the kept place"
+    );
+    assert_eq!(
+        afters.len(),
+        4,
+        "pages 2 and 3, round to page 1, then page 2 again where it came in — and no further"
+    );
+    assert!(
+        !cursor.exists(),
+        "a sweep that went all the way round leaves no place"
+    );
+}
+
+/// An older daemon refuses `session.gone_many` as a request it cannot read; the sweep then ends the
+/// same rows one `session.gone` each, and goes on doing so for the rest of the sweep.
+#[test]
+fn a_daemon_without_session_gone_many_gets_one_session_gone_per_row() {
+    struct Older(LocalBackend, std::cell::RefCell<Vec<&'static str>>);
+    impl Backend for Older {
+        fn call(&self, request: Request) -> Result<Response, ApiError> {
+            self.1.borrow_mut().push(request.op());
+            if matches!(request, Request::SessionGoneMany { .. }) {
+                return Err(ApiError::with_code(
+                    ErrorCode::BadRequest,
+                    "unknown variant `session.gone_many`",
+                ));
+            }
+            self.0.call(request)
+        }
+    }
+    let b = Older(backend(), std::cell::RefCell::default());
+    register(&b.0, "dead-1", "10", "host");
+    register(&b.0, "dead-2", "11", "host");
+    let swept = super::sweep(&asked(&b, "host", &|_| Fact::No), None);
+    assert!(swept.failures.is_empty(), "{:?}", swept.failures);
+    let mut ended = swept.ended.clone();
+    ended.sort();
+    assert_eq!(ended, ["dead-1", "dead-2"]);
+    let ops = b.1.borrow();
+    assert_eq!(ops.iter().filter(|o| **o == "session.gone_many").count(), 1);
+    assert_eq!(ops.iter().filter(|o| **o == "session.gone").count(), 2);
 }

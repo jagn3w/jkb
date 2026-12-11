@@ -42,7 +42,7 @@ check() { if [ "$2" = "$3" ]; then ok "$1"; else fail "$1: expected [$3], got [$
 run() {
   : > "$rec"
   JKB_NOTIFIER="$tmp/notifier" JKB_NOTIFY_STATE="$tmp/state" REC="$rec" \
-    bash "$hook" <<<"$1"
+    env -u JKB_HOOK_BIN bash "$hook" <<<"$1"
 }
 calls() { tr '\n' ' ' < "$rec" | sed 's/  */ /g; s/^ //; s/ $//'; }
 
@@ -59,8 +59,11 @@ echo "==> notify-sticky.sh (the shim)"
 #
 # The shim's own contract is not covered there, and it is the part that can wedge a session.
 
+# Every run below is the shim OFF the container, choosing its `jkb` from PATH: JKB_HOOK_BIN is unset,
+# because in the dev container it is set in every environment (the image ENV), and a shim that honours
+# it would run the real pinned binary instead of these stubs.
 hook_run() { # hook_run <payload> <PATH> -> exit status, stdout captured in $hook_out
-  hook_out=$(printf '%s' "$1" | PATH="$2" JKB_NOTIFY_STATE="$tmp/state" bash "$hook" 2>/dev/null)
+  hook_out=$(printf '%s' "$1" | PATH="$2" JKB_NOTIFY_STATE="$tmp/state" env -u JKB_HOOK_BIN bash "$hook" 2>/dev/null)
   return $?
 }
 
@@ -101,7 +104,7 @@ check "a jkb that rejects the subcommand still exits 0" "$?" "0"
 # HOME and CARGO_HOME too: the shim falls back to `${CARGO_HOME:-$HOME/.cargo}/bin/jkb`, so
 # overriding PATH alone found the developer's real binary and this branch was never taken.
 hook_out=$(printf '%s' "$PAYLOAD" | PATH="/usr/bin:/bin" HOME="$tmp/nohome" \
-  CARGO_HOME="$tmp/nohome/.cargo" JKB_NOTIFY_STATE="$tmp/state" bash "$hook" 2>/dev/null)
+  CARGO_HOME="$tmp/nohome/.cargo" JKB_NOTIFY_STATE="$tmp/state" env -u JKB_HOOK_BIN bash "$hook" 2>/dev/null)
 check "no jkb at all still exits 0" "$?" "0"
 check "and it is really absent" \
   "$(PATH=/usr/bin:/bin HOME="$tmp/nohome" CARGO_HOME="$tmp/nohome/.cargo" \
@@ -124,9 +127,10 @@ hook_run "$PAYLOAD" "$tmp/goodjkb:/usr/bin:/bin"
 check "the shim delegates to jkb notify hook" \
   "$(head -1 "$tmp/jkbcalls" | sed 's/ *$//')" "notify hook"
 
-# The owner is the session's, and jkb CANNOT ask for it — its own parent is this shim, which
-# exits milliseconds later. Recording that made every record read as provably dead, so the next
-# session's sweep withdrew a live session's pending prompt.
+# The handed-over owner is the macOS host's, where `/bin/sh` (bash) execs the shim and `$PPID` is
+# `claude`; on Linux jkb finds the `claude` itself (crates/jkb-cli/src/notify/owner.rs). Never this
+# shim: it exits milliseconds later, and recording it made every record read as provably dead, so the
+# next session's sweep withdrew a live session's pending prompt.
 # NOT merely "is a number" — that stayed green when the shim recorded `$$`, its own pid, which
 # is the exact defect this guards: a process that exits milliseconds later makes every record
 # read as provably dead, so the next session's sweep withdraws a live session's prompt.
@@ -327,7 +331,7 @@ else
     fail "live round-trip: $repo_target/jkb is not built — run ./scripts/build.sh"
     live_bin=""
   fi
-  live() { printf '%s' "$1" | PATH="$repo_target:$PATH" bash "$hook"; }
+  live() { printf '%s' "$1" | PATH="$repo_target:$PATH" env -u JKB_HOOK_BIN bash "$hook"; }
 
   printf '  --  %s\n' "style: $("$live_bin" status 2>/dev/null)"
 

@@ -331,6 +331,7 @@ impl Request {
             | Self::SessionStarted { .. }
             | Self::SessionEnded { .. }
             | Self::SessionGone { .. }
+            | Self::SessionGoneMany { .. }
             | Self::SessionList { .. }
             | Self::SessionState { .. }
             // Held to the sessions the caller may vouch for, by the op.
@@ -620,6 +621,7 @@ impl Request {
             | Self::SessionStarted { .. }
             | Self::SessionEnded { .. }
             | Self::SessionGone { .. }
+            | Self::SessionGoneMany { .. }
             | Self::SessionList { .. }
             | Self::SessionState { .. }
             | Self::SessionObserve { .. }

@@ -427,6 +427,33 @@ fn a_session_s_end_expires_its_requests_only_from_the_harness_or_itself() {
         &json!({ "op": "session.gone", "session": "s5", "pid": "13", "instance": "h" }),
     );
     assert_eq!(state(&g.id), "expired");
+    // ...and its `session.gone_many`, row by row: another session's ticket ends the row but cannot
+    // vouch for the end, so the request stays pending; the container credential's does.
+    let s6 = kb.ticket("s6", None, "t7");
+    let (r6, _) = requested(ok(&s6, &ask(&["make"])));
+    let s7 = kb.ticket("s7", None, "t8");
+    let (r7, _) = requested(ok(&s7, &ask(&["make"])));
+    for (session, pid) in [("s6", "14"), ("s7", "15")] {
+        ok(
+            &kb.op,
+            &json!({ "op": "session.started", "session": session, "source": "startup",
+                     "pid": pid, "instance": "h" }),
+        );
+    }
+    ok(
+        &kb.ticket("s1", None, "t9"),
+        &json!({ "op": "session.gone_many", "rows": [
+            { "session": "s6", "pid": "14", "instance": "h" },
+        ] }),
+    );
+    assert_eq!(state(&r6.id), "pending");
+    ok(
+        &kb.as_token(&kb.container),
+        &json!({ "op": "session.gone_many", "rows": [
+            { "session": "s7", "pid": "15", "instance": "h" },
+        ] }),
+    );
+    assert_eq!(state(&r7.id), "expired");
 }
 
 /// The run-request index (`exec/requests`) is the operator's to keep a group on — the app's live
