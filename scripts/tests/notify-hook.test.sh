@@ -141,6 +141,24 @@ check "and it is NOT the shim itself" \
   "$([ -n "$owner_seen" ] && [ "$owner_seen" != "$shim_seen" ] && echo different || echo same)" \
   "different"
 
+# 3b. IN THE DEV CONTAINER ONLY THE PINNED BINARY RUNS. This shim runs outside the sandbox with the
+#     container credential readable, and a `jkb` on PATH or in ~/.cargo/bin is a file sandboxed agents
+#     can replace. JKB_HOOK_BIN set: it runs, never the PATH one; set but not executable: nothing runs,
+#     and the hook still exits 0.
+mkdir -p "$tmp/pathjkb"
+printf '#!/bin/sh\necho path >> "%s/whichjkb"\n' "$tmp" > "$tmp/pathjkb/jkb"
+printf '#!/bin/sh\necho pinned >> "%s/whichjkb"\n' "$tmp" > "$tmp/pinned"
+chmod +x "$tmp/pathjkb/jkb" "$tmp/pinned"
+: > "$tmp/whichjkb"
+printf '%s' "$PAYLOAD" | PATH="$tmp/pathjkb:/usr/bin:/bin" JKB_HOOK_BIN="$tmp/pinned" \
+  bash "$hook" >/dev/null 2>&1
+check "the pinned JKB_HOOK_BIN runs, not the jkb on PATH" "$(cat "$tmp/whichjkb")" "pinned"
+: > "$tmp/whichjkb"
+printf '%s' "$PAYLOAD" | PATH="$tmp/pathjkb:/usr/bin:/bin" JKB_HOOK_BIN="$tmp/no-such-jkb" \
+  bash "$hook" >/dev/null 2>&1
+check "a pinned path that is not executable runs nothing, and exits 0" \
+  "$?:$(cat "$tmp/whichjkb")" "0:"
+
 # 4. Malformed input still exits 0 and says nothing.
 hook_run 'not json' "$tmp/goodjkb:/usr/bin:/bin"
 check "malformed input exits 0" "$?" "0"
