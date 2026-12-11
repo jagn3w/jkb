@@ -185,9 +185,15 @@ if [ "$#" -eq 1 ] && [ "${1:-}" = "--self-test" ]; then
         # either -- two spellings of a path is what a guard was briefly added to police -- so both
         # must be supplied for this to be a round-trip through a boot that COMPLETES rather than
         # one that aborts on an unset variable before printing anything.
+        # JKB_HOOK_BIN UNSET: this boot completes, and a boot that completes starts the run-request
+        # forwarder's `while :` loop. Inherited, JKB_HOOK_BIN is the image's pinned binary, so the loop
+        # ran the real `exec forward` every 10 s against the marker this test deletes, orphaned, until
+        # the container stopped (measured: one ran for days, ~19,500 failures in exec-forward.log).
         JKB_EGRESS_VERDICT="$t/verdict" JKB_REAPER=/usr/bin/env JKB_NS_MARKER="$t/nsmarker" \
-            PATH="$t/bin:$PATH" bash "$ep" echo BOOTED >/dev/null 2>"$t/err" || true
+            PATH="$t/bin:$PATH" env -u JKB_HOOK_BIN bash "$ep" echo BOOTED >/dev/null 2>"$t/err" || true
         eq "the remedy reaches the operator" "$(grep -c 'Fix DNS and re-run this' "$t/err")" "1"
+        eq "...and the boot started no forwarder loop" \
+           "$(grep -c 'no run-request forwarder runs' "$t/err")" "1"
     fi
 
     echo
