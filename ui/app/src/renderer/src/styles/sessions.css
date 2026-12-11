@@ -527,8 +527,12 @@
   background: var(--bg);
 }
 
+/* A flex child of the column: without `flex: 1` and `min-height: 0` it grew past the area, which
+ * clips, and `overflow: auto` never scrolled — a long task list hid everything below it. */
 .area-elsewhere,
 .area-ended {
+  flex: 1;
+  min-height: 0;
   padding: var(--space-4);
   font-size: var(--text-md);
   overflow: auto;

@@ -146,9 +146,8 @@ export function TerminalArea({
             </strong>{" "}
             This app has no terminal for this session: it runs in a previous run of the app, or another editor.
           </p>
-          <Holds card={card} onTask={onTask} />
-          <Waiting requests={requests} />
-          <LastSteps card={card} />
+          {/* The actions come before the session's lists: a coordinator holds dozens of tasks, and
+              listed first they pushed these out of sight. */}
           <button
             type="button"
             className="bar-button"
@@ -168,6 +167,9 @@ export function TerminalArea({
               : it may still be running, so Resume is not offered until it has been silent for 30 minutes.
             </p>
           )}
+          <Holds card={card} onTask={onTask} />
+          <Waiting requests={requests} />
+          <LastSteps card={card} />
         </div>
       )}
       {area.kind === "ended" && (
@@ -176,7 +178,6 @@ export function TerminalArea({
             <strong>Ended.</strong>
             {row.endedAt !== null && <span className="muted"> {new Date(row.endedAt).toLocaleString()}</span>}
           </p>
-          <Holds card={card} onTask={onTask} />
           {gone === true ? (
             <p className="muted">
               Its directory <code>{row.cwd}</code> is gone, and <code>claude --resume</code> finds a session by its directory: it cannot be
@@ -193,6 +194,7 @@ export function TerminalArea({
               Resume here
             </button>
           )}
+          <Holds card={card} onTask={onTask} />
         </div>
       )}
     </div>

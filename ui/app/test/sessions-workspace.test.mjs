@@ -400,3 +400,16 @@ test("the approval peek scrolls inside its own box, so a long passage never draw
   const pane = fs.readFileSync(path.join(renderer, "executions", "RequestsPane.tsx"), "utf8");
   assert.match(pane, /<EscapedPre text=\{peek\.text\} className="request-peek-text" \/>/, "the card and the Review & run overlay both draw it through this one class");
 });
+
+test("an Ended or Live elsewhere session shows its actions before its task list, and the cover scrolls", () => {
+  // Measured 2026-12-11: a coordinator session holding dozens of tasks showed "Ended." with no
+  // Resume here — the task list came first and pushed the button below the area, which clips.
+  const drawn = fs.readFileSync(path.join(renderer, "sessions", "TerminalArea.tsx"), "utf8");
+  const ended = drawn.slice(drawn.indexOf('className="area-ended"'));
+  assert.ok(ended.indexOf("Resume here") < ended.indexOf("<Holds"), "Resume here comes before the Ended session's tasks");
+  const elsewhere = drawn.slice(drawn.indexOf('className="area-elsewhere"'), drawn.indexOf('className="area-ended"'));
+  assert.ok(elsewhere.indexOf("Check again") < elsewhere.indexOf("<Holds"), "Check again comes before the Live elsewhere session's tasks");
+  assert.ok(elsewhere.indexOf("Resume here anyway") < elsewhere.indexOf("<Holds"), "and so does Resume here anyway");
+  const css = fs.readFileSync(path.join(renderer, "styles", "sessions.css"), "utf8");
+  assert.match(css, /\.area-elsewhere,\s*\.area-ended \{\s*flex: 1;\s*min-height: 0;[^}]*overflow: auto;/, "the cover takes the column and scrolls what does not fit");
+});
