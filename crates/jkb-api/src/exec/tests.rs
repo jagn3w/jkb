@@ -763,6 +763,66 @@ fn an_inbox_is_set_only_by_the_harness_or_the_session_and_never_listed() {
     assert!(!format!("{r:?}").contains("sekrit"));
 }
 
+/// A row an ordinary hook event created — its `SessionStart` lost, or sent under another pid — carries
+/// the event's inbox, under the same gate as a start's; a later event without one keeps it; and the
+/// forwarder's claim finds it as a target.
+#[test]
+fn a_row_an_event_created_carries_its_inbox_and_the_forwarder_finds_it() {
+    let kb = Kb::new();
+    ok(
+        &kb.op,
+        &json!({ "op": "mq.topic_create", "topic": jkb_core::notify::TOPIC }),
+    );
+    let event = |session: &str, pid: &str, inbox: bool| {
+        let mut e = json!({ "op": "notify.event", "session": session, "event": "tool_finished",
+                            "tool": "Bash", "owner": pid, "instance": "h#b/pid:[1]" });
+        if inbox {
+            e["inbox"] = json!({ "socket": format!("/tmp/cc-socks/{pid}.sock"), "token": "tok" });
+        }
+        e
+    };
+    let fwd = kb.as_token(&kb.container);
+    ok(&kb.ticket("s2", None, "t1"), &event("s1", "9", true));
+    ok(&fwd, &event("s1", "10", true));
+    ok(&fwd, &event("s1", "10", false));
+    let has = |pid: &str| {
+        let pid = pid.to_owned();
+        kb.db
+            .read(|c| jkb_core::claude_session::holders(c, "s1"))
+            .unwrap()
+            .into_iter()
+            .find(|h| h.pid == pid)
+            .unwrap()
+            .has_inbox
+    };
+    assert!(
+        !has("9"),
+        "another session's ticket cannot point s1's results anywhere"
+    );
+    assert!(
+        has("10"),
+        "the event's inbox, kept by the event without one"
+    );
+
+    let (r, _) = requested(ok(&kb.ticket("s1", None, "t2"), &ask(&["land"])));
+    run_to_end(&kb, &r.id, b"ok\n");
+    assert_eq!(due_ids(&fwd, "h#b"), vec![r.id.clone()]);
+    let targets = match ok(
+        &fwd,
+        &json!({ "op": "exec.inbox.claim", "id": r.id, "instance": "h#b", "lease_ms": 30000 }),
+    ) {
+        Response::ExecInboxClaimed { targets, .. } => targets,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        targets
+            .iter()
+            .map(|t| t.socket.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/tmp/cc-socks/10.sock"]
+    );
+}
+
 /// A take whose reply never reached the session — the hook's client gave up after the daemon
 /// committed it, or the hook died before printing — is handed over again once the hook's lease
 /// lapses; without `open`, nothing but the take is computed.

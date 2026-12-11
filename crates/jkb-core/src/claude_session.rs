@@ -20,7 +20,8 @@
 //!   Of the two ways to be wrong, the recoverable one is chosen (stage-1 review, round 2);
 //! - every other hook event marks the process seen ([`seen`]), which repairs a start that was lost
 //!   (daemon busy or restarting) — otherwise a resumed session could run for hours recorded as ended,
-//!   since nothing else ever makes a row live;
+//!   since nothing else ever makes a row live. It carries the process's inbox as a start does, so a
+//!   row an event created can still be posted results;
 //! - `SessionEnd` ends the row ([`ended`]);
 //! - the `SessionStart` sweep ends the rows whose process it proved gone ([`gone`]).
 //!
@@ -256,6 +257,17 @@ fn holder(conn: &Connection, p: &Process<'_>) -> Result<Option<HolderRow>> {
         .optional()?)
 }
 
+/// The one rule for an upsert's inbox, shared by every writer that can create or refresh a row
+/// ([`started_with_inbox`], [`seen`]): a carried inbox (`excluded`) replaces the row's, and none keeps
+/// it, so a writer that has no inbox — a hook whose `jkb` predates inboxes, a caller not trusted with
+/// one — never erases a registered one. The two halves move together: an [`Inbox`] is both or neither.
+macro_rules! keep_inbox_sql {
+    () => {
+        "inbox_socket = coalesce(excluded.inbox_socket, claude_sessions.inbox_socket), \
+         inbox_token = coalesce(excluded.inbox_token, claude_sessions.inbox_token)"
+    };
+}
+
 /// The longest inbox socket path or token kept, in bytes.
 pub const MAX_INBOX_BYTES: usize = 512;
 
@@ -363,7 +375,7 @@ pub fn started_with_inbox(
     .execute(params![now.saturating_sub(PRUNE_AFTER_MS), p.session])?;
     names::prune(conn, now.saturating_sub(PRUNE_AFTER_MS), p.session)?;
     let before = state(conn, p.session)?;
-    conn.prepare_cached(
+    conn.prepare_cached(concat!(
         "INSERT INTO claude_sessions \
              (session, pid, instance, cwd, started_at, start_source, seen_at, inbox_socket, \
               inbox_token) \
@@ -371,10 +383,9 @@ pub fn started_with_inbox(
          ON CONFLICT(session, pid, instance) DO UPDATE SET cwd = excluded.cwd, \
              rowid = (SELECT max(rowid) + 1 FROM claude_sessions), \
              started_at = excluded.started_at, start_source = excluded.start_source, \
-             seen_at = excluded.seen_at, ended_at = NULL, end_reason = NULL, \
-             inbox_socket = coalesce(excluded.inbox_socket, claude_sessions.inbox_socket), \
-             inbox_token = coalesce(excluded.inbox_token, claude_sessions.inbox_token)",
-    )?
+             seen_at = excluded.seen_at, ended_at = NULL, end_reason = NULL, ",
+        keep_inbox_sql!()
+    ))?
     .execute(params![
         p.session,
         p.pid,
@@ -392,6 +403,11 @@ pub fn started_with_inbox(
 /// revives the row; a live row's `seen_at` is refreshed only once it is [`SEEN_REFRESH_MS`] old, so the
 /// common case — every tool call of a known session — changes nothing.
 ///
+/// `inbox` is recorded as this process's exactly as a start records it, and none keeps the one the row
+/// has: a row an event created — its start lost, or sent under another pid — must still be one the
+/// forwarder can post results to ([`inbox_targets`]). A live row whose inbox is already this one is
+/// not written. Who may set an inbox is the caller's to decide, as for [`started_with_inbox`].
+///
 /// # Errors
 /// A validation error for a malformed session, pid or instance; or a database error.
 pub fn seen(
@@ -399,23 +415,30 @@ pub fn seen(
     _meta: &WriteMeta,
     p: &Process<'_>,
     dir: &str,
+    inbox: Option<&Inbox>,
     now: i64,
 ) -> Result<()> {
     p.check()?;
-    conn.prepare_cached(
-        "INSERT INTO claude_sessions (session, pid, instance, cwd, seen_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5) \
+    conn.prepare_cached(concat!(
+        "INSERT INTO claude_sessions (session, pid, instance, cwd, seen_at, inbox_socket, \
+             inbox_token) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?7, ?8) \
          ON CONFLICT(session, pid, instance) DO UPDATE SET seen_at = excluded.seen_at, \
-             ended_at = NULL, end_reason = NULL \
-         WHERE claude_sessions.ended_at IS NOT NULL OR claude_sessions.seen_at < ?6",
-    )?
+             ended_at = NULL, end_reason = NULL, ",
+        keep_inbox_sql!(),
+        " WHERE claude_sessions.ended_at IS NOT NULL OR claude_sessions.seen_at < ?6 \
+             OR claude_sessions.inbox_socket IS NOT coalesce(?7, claude_sessions.inbox_socket) \
+             OR claude_sessions.inbox_token IS NOT coalesce(?8, claude_sessions.inbox_token)"
+    ))?
     .execute(params![
         p.session,
         p.pid,
         p.instance,
         cwd(dir),
         now,
-        now.saturating_sub(SEEN_REFRESH_MS)
+        now.saturating_sub(SEEN_REFRESH_MS),
+        inbox.map(Inbox::socket),
+        inbox.map(Inbox::token),
     ])?;
     Ok(())
 }

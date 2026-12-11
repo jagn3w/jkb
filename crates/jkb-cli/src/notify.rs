@@ -376,6 +376,14 @@ fn ask(raw: &str, owner: &str, instance: &str, inbox: Option<&Inbox>) -> Result<
                 cwd: field("cwd"),
                 owner: owner.to_owned(),
                 instance: instance.to_owned(),
+                // Every event but the end makes the process's row live, and may be what creates it:
+                // the row must then carry the inbox, or results reach the session only on the
+                // operator's next prompt. The end's row is about to be ended; it needs none.
+                inbox: if *event == HookEvent::SessionEnded {
+                    None
+                } else {
+                    inbox.cloned()
+                },
             });
             if *event == HookEvent::SessionEnded {
                 out.requests.push(Request::SessionEnded {
@@ -633,7 +641,7 @@ fn handle(raw: &str, edge: &Edge<'_>) -> Vec<String> {
             failures.push(format!("{op}: out of time; not sent"));
             continue;
         }
-        if let Err(e) = edge.backend.call(request) {
+        if let Err(e) = call_with_inbox_fallback(edge.backend, request) {
             failures.push(failure(op, &e));
         }
     }
@@ -641,6 +649,34 @@ fn handle(raw: &str, edge: &Edge<'_>) -> Vec<String> {
         failures.extend(sweep(edge, Some(&ask.session)).failures);
     }
     failures
+}
+
+/// Sends `request`; if a daemon older than its `inbox` field refuses it as unknown
+/// (`deny_unknown_fields`), sends it once more without the inbox. The event and the start must still be
+/// recorded there — a lost one is what leaves a running session recorded as ended — and an older
+/// daemon could not have kept the inbox anyway. Only that refusal is retried: anything else would hit
+/// the second request too.
+pub(crate) fn call_with_inbox_fallback(
+    backend: &dyn Backend,
+    mut request: Request,
+) -> Result<Response, ApiError> {
+    let refused = match backend.call(request.clone()) {
+        Err(e)
+            if e.code == ErrorCode::BadRequest && e.message.contains("unknown field `inbox`") =>
+        {
+            e
+        }
+        other => return other,
+    };
+    match &mut request {
+        Request::NotifyEvent { inbox, .. } | Request::SessionStarted { inbox, .. }
+            if inbox.is_some() =>
+        {
+            *inbox = None;
+        }
+        _ => return Err(refused),
+    }
+    backend.call(request)
 }
 
 fn failure(op: &str, e: &ApiError) -> String {
@@ -939,5 +975,7 @@ fn append_log(path: &Path, lines: &[String]) {
     }
 }
 
+#[cfg(test)]
+mod inbox_tests;
 #[cfg(test)]
 mod tests;

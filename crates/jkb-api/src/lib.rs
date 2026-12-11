@@ -182,6 +182,14 @@ pub enum Request {
         /// Where `owner` means something: `host[#boot][/pidns]`, built by `jkb notify hook`.
         #[serde(default)]
         instance: String,
+        /// This process's inbox, from the hook's environment, recorded on the row this event makes live
+        /// exactly as `session.started` records one, and honoured from the same callers: a row an event
+        /// created (its start lost, or sent under another pid) must still be one results can be posted
+        /// to. None keeps the row's. Omitted when absent, so a hook with no inbox sends what an older
+        /// daemon accepts; a daemon older than this field refuses it as unknown, and the hook sends the
+        /// event again without it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inbox: Option<Inbox>,
     },
     /// Every notification the daemon holds a record of, for a producer's `SessionStart` sweep.
     #[serde(rename = "notify.open_sessions")]
@@ -1721,6 +1729,21 @@ impl std::fmt::Debug for Inbox {
             .field("token", &"<redacted>")
             .finish()
     }
+}
+
+/// The inbox a request may record for `session`'s process: the one it carries, but only from whoever
+/// may vouch for the session (the operator, the container's credential, the session's own ticket), so
+/// no session can point another's results at a socket it controls. A malformed one is dropped, never a
+/// refused request — the start or event it rides on is what keeps a running session recorded as live.
+/// The one gate for every op that carries an inbox (`session.started`, `notify.event`).
+fn honoured_inbox(
+    principal: &rbac::Principal,
+    session: &str,
+    inbox: Option<Inbox>,
+) -> Option<claude_session::Inbox> {
+    inbox
+        .filter(|_| exec::vouches_for_end(principal, session))
+        .and_then(|i| claude_session::Inbox::new(&i.socket, &i.token).ok())
 }
 
 /// One process a `session.gone_many` proved gone, as `session.list` reported it.
@@ -4206,8 +4229,10 @@ impl LocalBackend {
                 cwd,
                 owner,
                 instance,
+                inbox,
             } => {
                 let running = event != HookEvent::SessionEnded;
+                let inbox = honoured_inbox(principal, &session, inbox);
                 let obs = Observation {
                     session,
                     event: event.into(),
@@ -4227,7 +4252,7 @@ impl LocalBackend {
                             pid: &obs.owner,
                             instance: &obs.instance,
                         };
-                        claude_session::seen(c, m, &process, &obs.cwd, now)?;
+                        claude_session::seen(c, m, &process, &obs.cwd, inbox.as_ref(), now)?;
                     }
                     Ok(applied)
                 })?
@@ -4264,11 +4289,7 @@ impl LocalBackend {
                 cwd,
                 inbox,
             } => {
-                // Honoured only from whoever may vouch for the session; a malformed one is dropped, not
-                // a refused start — a lost start is what leaves a running session recorded as ended.
-                let inbox = inbox
-                    .filter(|_| exec::vouches_for_end(principal, &session))
-                    .and_then(|i| claude_session::Inbox::new(&i.socket, &i.token).ok());
+                let inbox = honoured_inbox(principal, &session, inbox);
                 let was = db.write_txn(actor, move |c, m| {
                     let process = claude_session::Process {
                         session: &session,

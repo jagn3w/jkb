@@ -114,6 +114,7 @@ fn a_payload_becomes_one_notify_event() {
                 cwd: "/w/wt".into(),
                 owner: "4242".into(),
                 instance: "host#pid:[1]".into(),
+                inbox: None,
             }],
             sweep: false,
             session: "___s1".into(),
@@ -319,6 +320,7 @@ fn post(b: &dyn Backend, session: &str, owner: &str, instance: &str) {
         cwd: "/w".into(),
         owner: owner.into(),
         instance: instance.into(),
+        inbox: None,
     })
     .unwrap();
 }
@@ -1320,7 +1322,7 @@ fn seed(db: &Db, rows: impl Iterator<Item = (String, &'static str, &'static str,
                 pid,
                 instance,
             };
-            jkb_core::claude_session::seen(c, m, &p, "/w", *seen_at)?;
+            jkb_core::claude_session::seen(c, m, &p, "/w", None, *seen_at)?;
         }
         Ok(())
     })

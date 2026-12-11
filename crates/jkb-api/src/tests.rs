@@ -101,6 +101,7 @@ fn samples() -> Vec<Request> {
             cwd: String::new(),
             owner: String::new(),
             instance: String::new(),
+            inbox: None,
         },
         Request::NotifyOpenSessions {},
         Request::NotifyGone {

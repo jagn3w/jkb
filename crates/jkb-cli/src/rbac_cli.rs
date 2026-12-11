@@ -1459,7 +1459,7 @@ fn attest_event(backend: &dyn Backend, p: &Value, env: &HookEnv) -> Said {
                     &env.instance,
                     env.inbox.clone(),
                 ) {
-                    if let Err(e) = backend.call(start) {
+                    if let Err(e) = crate::notify::call_with_inbox_fallback(backend, start) {
                         said.failures
                             .push(format!("session.started: {}", e.message));
                     }
