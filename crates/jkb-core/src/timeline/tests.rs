@@ -1,7 +1,8 @@
 use rusqlite::{params, Connection};
 
 use super::{
-    page, plan_points, session, sessions, task, Event, Source, PAGE_CAP, STALLED_AFTER_MS,
+    fold_processes, page, plan_points, session, sessions, task, Event, Source, PAGE_CAP,
+    PROCESSES_EVENT, STALLED_AFTER_MS,
 };
 use crate::task::{create, NewTask};
 use crate::Db;
@@ -926,4 +927,308 @@ fn a_newest_page_refuses_a_malformed_cursor_or_session() {
     assert!(db
         .read(|c| session_newest(c, "not a session", None, T0))
         .is_err());
+}
+
+// ---- a noisy registry folds --------------------------------------------------------------------
+
+const SEC: i64 = 1000;
+
+/// One registry row of `session`, its own process `pid`.
+fn process(c: &Connection, session: &str, pid: usize, started: i64, ended: Option<i64>) {
+    c.execute(
+        "INSERT INTO claude_sessions (session, pid, instance, cwd, started_at, start_source, seen_at,
+                                      ended_at, end_reason)
+         VALUES (?1, ?2, 'h', '/w', ?3, 'startup', ?3, ?4, CASE WHEN ?4 IS NULL THEN NULL ELSE 'other' END)",
+        params![session, pid.to_string(), started, ended],
+    )
+    .unwrap();
+}
+
+/// How many process starts and ends `events` stand for, the folded runs counted in full.
+fn starts_and_ends(events: &[Event]) -> (u32, u32) {
+    let mut out = (0, 0);
+    for e in events.iter().filter(|e| e.source == Source::Session) {
+        match (e.event.as_str(), e.processes) {
+            ("start", None) => out.0 += 1,
+            ("end", None) => out.1 += 1,
+            (PROCESSES_EVENT, Some(p)) => {
+                out.0 += p.started;
+                out.1 += p.ended;
+            }
+            other => panic!("an unexpected registry event {other:?}"),
+        }
+    }
+    out
+}
+
+#[test]
+fn a_noisy_registry_folds_so_the_newest_page_shows_every_run_and_the_prompt() {
+    use super::session_newest;
+    let db = db();
+    // The prompt sits between the second and third processes.
+    launched(&db, S1, T0 + 17 * SEC);
+    with(&db, move |c| {
+        for i in 0..1000 {
+            let at = T0 + i64::try_from(i).unwrap() * 10 * SEC;
+            process(c, S1, i, at, Some(at + 5 * SEC));
+        }
+        // Five runs spread through the session's life, each between two processes.
+        for k in 0..5 {
+            run_request(
+                c,
+                S1,
+                T0 + (k * 200 + 100) * 10 * SEC + 7 * SEC,
+                None,
+                r#"["true"]"#,
+                Some(0),
+            );
+        }
+    });
+    let page = db.read(|c| session_newest(c, S1, None, T0)).unwrap();
+    let runs = page
+        .events
+        .iter()
+        .filter(|e| e.source == Source::Exec)
+        .count();
+    assert_eq!(runs, 5, "every run on the first page");
+    assert!(page.events.iter().any(|e| e.source == Source::Prompt));
+    assert_eq!(page.next, None, "the whole history fits one page");
+    // Runs of registry events between them fold: two thousand events into a handful.
+    assert!(page.events.len() < 20, "{}", page.events.len());
+    assert_eq!(starts_and_ends(&page.events), (1000, 1000), "nothing lost");
+    let newest = &page.events[0];
+    assert_eq!(newest.event, PROCESSES_EVENT);
+    let p = newest.processes.unwrap();
+    assert_eq!(p.last_ms, T0 + 999 * 10 * SEC + 5 * SEC);
+    assert_eq!(
+        newest.at_ms, p.last_ms,
+        "a fold is placed at its newest event"
+    );
+    assert_eq!(p.first_ms, T0 + 901 * 10 * SEC, "back to the newest run");
+    assert_eq!((p.started, p.ended), (99, 99));
+    assert_eq!(newest.actor.as_deref(), Some(S1));
+    // On the wire: the counts, and a detail an older app shows as it is.
+    let wire = serde_json::to_value(newest).unwrap();
+    assert_eq!(wire["processes"]["started"], 99);
+    assert_eq!(wire["detail"], "99 process starts and 99 ends");
+}
+
+#[test]
+fn a_lone_start_and_end_pair_is_not_folded() {
+    use super::session_newest;
+    let db = db();
+    let a = new_task(&db, "task:a");
+    with(&db, move |c| {
+        process(c, S1, 1, T0, Some(T0 + MIN));
+        claim_as(c, a, &format!("session:12@{S1}:/tmp/wt"), T0 + 2 * MIN);
+    });
+    for page in [
+        db.read(|c| session_newest(c, S1, None, T0)).unwrap(),
+        db.read(|c| session(c, S1, None, T0)).unwrap(),
+    ] {
+        let mut kinds: Vec<(Source, String)> = page
+            .events
+            .iter()
+            .map(|e| (e.source, e.event.clone()))
+            .collect();
+        kinds.sort();
+        assert_eq!(
+            kinds,
+            vec![
+                (Source::Session, "end".to_owned()),
+                (Source::Session, "start".to_owned()),
+                (Source::Claim, "claimed".to_owned()),
+            ]
+        );
+        assert!(page.events.iter().all(|e| e.processes.is_none()));
+        let wire = serde_json::to_value(&page.events).unwrap();
+        assert!(
+            wire.as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e.get("processes").is_none()),
+            "absent where it does not apply: {wire}"
+        );
+    }
+}
+
+#[test]
+fn only_a_run_of_three_or_more_registry_events_folds() {
+    let ev = |at: i64, source: Source, id: i64, event: &str| Event::bare(at, source, id, event);
+    let oldest_first = vec![
+        ev(1, Source::Session, 0, "start"),
+        ev(2, Source::Session, 1, "end"),
+        ev(3, Source::Claim, 9, "claimed"),
+        ev(4, Source::Session, 2, "start"),
+        ev(5, Source::Session, 3, "end"),
+        ev(6, Source::Session, 4, "start"),
+    ];
+    let folded = fold_processes(oldest_first);
+    let names: Vec<&str> = folded.iter().map(|p| p.event.event.as_str()).collect();
+    assert_eq!(names, ["start", "end", "claimed", PROCESSES_EVENT]);
+    let run = &folded[3];
+    assert_eq!(
+        run.event.key(),
+        (6, Source::Session, 4),
+        "keyed at its newest"
+    );
+    assert_eq!(
+        run.edge,
+        (6, Source::Session, 4),
+        "oldest first, its edge is its newest"
+    );
+    let p = run.event.processes.unwrap();
+    assert_eq!((p.started, p.ended, p.first_ms, p.last_ms), (2, 1, 4, 6));
+    // Newest first, the edge a cursor takes is the run's oldest member.
+    let newest_first = vec![
+        ev(6, Source::Session, 4, "start"),
+        ev(5, Source::Session, 3, "end"),
+        ev(4, Source::Session, 2, "start"),
+        ev(3, Source::Claim, 9, "claimed"),
+    ];
+    let folded = fold_processes(newest_first);
+    assert_eq!(folded.len(), 2);
+    assert_eq!(folded[0].event.key(), (6, Source::Session, 4));
+    assert_eq!(folded[0].edge, (4, Source::Session, 2));
+}
+
+/// A session with more logged events than a page, and registry runs of every length between them:
+/// the starts and ends it holds.
+fn noisy_session(db: &Db, n: usize) -> (u32, u32) {
+    let a = new_task(db, "task:a");
+    with(db, move |c| {
+        let owner = format!("session:12@{S1}:/tmp/wt");
+        let mut pid = 0;
+        for i in 0..n {
+            let at = T0 + i64::try_from(i).unwrap() * MIN;
+            status_move(c, a, at, Some("open"), "open", Some(&owner));
+            // Between this move and the next: five processes (a run of ten), one start and end (a
+            // pair), a lone start, or nothing.
+            let rows = match i % 7 {
+                0 => 5,
+                3 | 5 => 1,
+                _ => 0,
+            };
+            for r in 0..rows {
+                let started = at + (r + 1) * SEC;
+                let ended = (i % 7 != 5).then_some(started + 30 * SEC);
+                process(c, S1, pid, started, ended);
+                pid += 1;
+            }
+        }
+    });
+    let mut want = (0, 0);
+    for i in 0..n {
+        match i % 7 {
+            0 => want = (want.0 + 5, want.1 + 5),
+            3 => want = (want.0 + 1, want.1 + 1),
+            5 => want.0 += 1,
+            _ => {}
+        }
+    }
+    want
+}
+
+#[test]
+fn folded_pages_in_both_directions_never_repeat_or_drop_an_event() {
+    use super::session_newest;
+    let db = db();
+    let n = 2 * PAGE_CAP + 37;
+    let want = noisy_session(&db, n);
+    for newest in [true, false] {
+        let mut seen: Vec<Event> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let at = cursor.clone();
+            let p = db
+                .read(move |c| {
+                    if newest {
+                        session_newest(c, S1, at.as_deref(), T0)
+                    } else {
+                        session(c, S1, at.as_deref(), T0)
+                    }
+                })
+                .unwrap();
+            assert!(p.events.len() <= PAGE_CAP);
+            pages += 1;
+            seen.extend(p.events);
+            match p.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert!(pages >= 3, "{pages}");
+        // Every key strictly in the page direction: no event twice, and no run read again.
+        let keys: Vec<_> = seen.iter().map(Event::key).collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        if newest {
+            sorted.reverse();
+        }
+        sorted.dedup();
+        assert_eq!(keys, sorted, "newest first: {newest}");
+        let moves = seen.iter().filter(|e| e.source == Source::Status).count();
+        assert_eq!(moves, n, "every move, newest first: {newest}");
+        assert_eq!(starts_and_ends(&seen), want, "newest first: {newest}");
+        assert!(seen.iter().any(|e| e.event == PROCESSES_EVENT));
+        // A pair and a lone start are shown as they are.
+        assert!(seen
+            .iter()
+            .any(|e| e.event == "end" && e.processes.is_none()));
+    }
+}
+
+#[test]
+fn a_page_ending_on_a_fold_resumes_past_the_whole_run() {
+    use super::session_newest;
+    let db = db();
+    let a = new_task(&db, "task:a");
+    // A page less one of moves either side of a run of five processes: in either direction the first
+    // page is those moves and the fold, cut there.
+    let side = PAGE_CAP - 1;
+    with(&db, move |c| {
+        let owner = format!("session:12@{S1}:/tmp/wt");
+        for i in 0..=2 * side {
+            let at = T0 + i64::try_from(i).unwrap() * MIN;
+            if i == side {
+                for r in 0..5 {
+                    let started = at + (r + 1) * SEC;
+                    process(
+                        c,
+                        S1,
+                        usize::try_from(r).unwrap(),
+                        started,
+                        Some(started + 30 * SEC),
+                    );
+                }
+            } else {
+                status_move(c, a, at, Some("open"), "open", Some(&owner));
+            }
+        }
+    });
+    for newest in [true, false] {
+        let read = |cursor: Option<String>| {
+            db.read(move |c| {
+                if newest {
+                    session_newest(c, S1, cursor.as_deref(), T0)
+                } else {
+                    session(c, S1, cursor.as_deref(), T0)
+                }
+            })
+            .unwrap()
+        };
+        let first = read(None);
+        assert_eq!(first.events.len(), PAGE_CAP, "newest first: {newest}");
+        let last = first.events.last().unwrap();
+        assert_eq!(last.event, PROCESSES_EVENT, "newest first: {newest}");
+        let second = read(first.next.clone());
+        assert!(
+            second.events.iter().all(|e| e.source == Source::Status),
+            "the run is not read again, newest first: {newest}"
+        );
+        assert_eq!(second.events.len(), side, "newest first: {newest}");
+        assert_eq!(second.next, None);
+        assert_eq!(starts_and_ends(&first.events), (5, 5));
+    }
 }

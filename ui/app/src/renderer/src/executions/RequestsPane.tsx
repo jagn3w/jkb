@@ -31,7 +31,7 @@ import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { ClickGate, declineOp } from "./queue";
 import { useRequests } from "./RequestsProvider";
-import { argvFreshness, checkedNote, reviewBlocked } from "./review";
+import { argvFreshness, checkedNote, confirmedAcrossShow, reviewBlocked } from "./review";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
@@ -290,16 +290,20 @@ function RunRow({ request, onOpen, unseen = false }: { readonly request: ExecVie
  *
  * Its state is one request's: mount it with `key={request.id}`, so a review of another request
  * never shows this one's start, error, note or busy buttons. `onStarted`: the run began (show its
- * output); `onDeclined`: the request as declined, which has left the open list.
+ * output); `onDeclined`: the request as declined, which has left the open list. `shown`: whether it is
+ * on screen — kept mounted while hidden, it re-checks its preview each time it is shown again, so
+ * the preview Run takes is current.
  */
 export function ReviewRun({
   request,
   onClose,
   onStarted,
   onDeclined,
+  shown = true,
 }: {
   readonly request: ExecView;
   readonly onClose: () => void;
+  readonly shown?: boolean;
   readonly onStarted?: (id: string) => void;
   readonly onDeclined?: (request: ExecView) => void;
 }): React.JSX.Element {
@@ -320,6 +324,13 @@ export function ReviewRun({
   const [confirmed, setConfirmed] = useState(false);
   // What the re-check found changed in the prefetched preview, which was then computed again.
   const [changed, setChanged] = useState<readonly string[] | undefined>(undefined);
+  // Hidden or shown again, the preview on screen is unconfirmed at once — adjusted while rendering,
+  // so no frame shows Run enabled before the re-check below has even been asked for.
+  const [lastShown, setLastShown] = useState(shown);
+  if (lastShown !== shown) {
+    setLastShown(shown);
+    setConfirmed((c) => confirmedAcrossShow(c, lastShown, shown));
+  }
   const asks = useRef(0);
 
   const check = useCallback(async () => {
@@ -362,6 +373,14 @@ export function ReviewRun({
   useEffect(() => {
     if (request.state === "pending") void open();
   }, [open, request.state]);
+
+  // Shown again after being hidden: the same opening — the prefetched preview, re-checked, Run
+  // waiting until it is confirmed.
+  const wasShown = useRef(shown);
+  useEffect(() => {
+    if (shown && !wasShown.current && request.state === "pending") void open();
+    wasShown.current = shown;
+  }, [shown, open, request.state]);
 
   const blocked = request.state === "pending" ? reviewBlocked(preview, confirmed) : `${request.id} is ${request.state}`;
   const checked = checkedNote(preview, confirmed);

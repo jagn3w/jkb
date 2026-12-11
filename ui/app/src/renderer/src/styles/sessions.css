@@ -213,15 +213,15 @@
 }
 
 /* The tab-wide notices (the needs-input feed is off, the prompts could not be listed) float over
- * the work area below the strip: they come and go, and in the column they would change the
- * terminal pane's height, resizing every session it shows. The pane's size depends on the window
- * alone. */
+ * the page below the sub-tab row (the strip's 40px, the header's 34px, the row's 30px): they come
+ * and go, and in the column they would change the terminal pane's height, resizing every session it
+ * shows. The pane's size depends on the window alone, and nothing is drawn over the sub-tab row. */
 .sessions-notices {
   position: absolute;
-  top: 40px;
+  top: calc(40px + 34px + 30px);
   left: 0;
   right: var(--rail-width);
-  z-index: 15;
+  z-index: 10;
   pointer-events: none;
 }
 
@@ -264,8 +264,8 @@
 /*
  * The body: the stage and the needs-you rail side by side, the rail a fixed width whatever it holds
  * (even "Nothing needs you"), so the stage's width depends on the window alone. Every other sub-tab
- * is a page drawn over the whole body, and the overlays over that: they cover the terminal, never
- * unmount or resize it.
+ * is a page drawn over the whole body, a request tab's included: they cover the terminal, never
+ * unmount or resize it, and nothing is drawn over them or over the sub-tab row.
  */
 .session-body {
   position: relative;
@@ -476,6 +476,22 @@
   border-bottom-color: var(--ink);
 }
 
+/* A request tab and its ×, after Agents & rules: the × is a framed button beside the tab. */
+.subtab-request {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.subtab-request > .subtab {
+  height: 100%;
+}
+
+.subtab-close {
+  padding: 0 var(--space-1);
+  line-height: 1.2;
+}
+
 .subtab-count {
   font-size: var(--text-xs);
   color: var(--ink-muted);
@@ -527,8 +543,12 @@
   background: var(--bg);
 }
 
+/* A flex child of the column: without `flex: 1` and `min-height: 0` it grew past the area, which
+ * clips, and `overflow: auto` never scrolled — a long task list hid everything below it. */
 .area-elsewhere,
 .area-ended {
+  flex: 1;
+  min-height: 0;
   padding: var(--space-4);
   font-size: var(--text-md);
   overflow: auto;
@@ -551,23 +571,23 @@
   font-family: var(--font-mono);
 }
 
-/* Overlays: over the terminal (below the header), never resizing it. */
-.session-overlay {
-  position: absolute;
-  inset: 0;
-  z-index: 10;
+/*
+ * A request tab's page: a sub-tab page like the others (`.subtab-page`, under the sub-tab row), laid
+ * out as a column so the review's head and foot stay put while its body scrolls. Nothing is drawn
+ * over the sub-tab row: there is no overlay.
+ */
+.request-page {
   display: flex;
   flex-direction: column;
-  background: var(--bg);
-  border-top: var(--hairline-width) solid var(--hairline-strong);
+  overflow: hidden;
 }
 
-.session-overlay[hidden] {
+.request-page[hidden] {
   display: none;
 }
 
-.session-overlay > .review-run,
-.session-overlay > .output-view {
+.request-page > .review-run,
+.request-page > .output-view {
   display: flex;
   flex-direction: column;
   min-height: 0;

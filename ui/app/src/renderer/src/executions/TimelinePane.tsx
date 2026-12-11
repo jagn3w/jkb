@@ -11,6 +11,7 @@ import {
   decodePlanTimeline,
   decodeSessionTimeline,
   decodeTaskTimeline,
+  foldedProcesses,
   heldLine,
   historyView,
   hhmm,
@@ -629,7 +630,7 @@ export function Journal({
               </button>
               <time className="journal-time">{hhmm(r.at_ms, offsetMin)}</time>
               {r.muted ? (
-                <Explained text={EXPLAIN.history.fold}>
+                <Explained text={EXPLAIN.history.muted(foldedProcesses(r))}>
                   <Sentence parts={r.parts} />
                 </Explained>
               ) : (

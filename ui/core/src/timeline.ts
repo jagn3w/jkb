@@ -58,6 +58,24 @@ export interface TimelineEvent {
   readonly subject: string | null;
   /** The start of the passage a *Discuss* was started on. */
   readonly quote: string | null;
+  /**
+   * A run of the session's process starts and ends folded into one event (`session`, event
+   * [`PROCESSES_EVENT`]); null elsewhere, and from an older daemon, which sends each start and end.
+   */
+  readonly processes: TimelineProcesses | null;
+}
+
+/** The event a folded run of process starts and ends is: `jkb_core::timeline::PROCESSES_EVENT`. */
+export const PROCESSES_EVENT = "processes";
+
+/** `jkb_core::timeline::Processes`: what a folded run of process starts and ends stands for. */
+export interface TimelineProcesses {
+  readonly started: number;
+  readonly ended: number;
+  /** Its oldest event (Unix ms). */
+  readonly first_ms: number;
+  /** Its newest event (Unix ms), the event's own `at_ms`. */
+  readonly last_ms: number;
 }
 
 /** `jkb_core::timeline::SessionSummary`. */
@@ -203,9 +221,20 @@ const optString = (v: unknown): v is string | null | undefined => v === null || 
 const optNumber = (v: unknown): v is number | null | undefined => v === null || v === undefined || isNumber(v);
 const nul = <T>(v: T | null | undefined): T | null => (v === undefined ? null : v);
 
+/** A `processes` field: absent or null as null, a well-formed one, or `undefined` when malformed. */
+function processes(v: unknown): TimelineProcesses | null | undefined {
+  if (v === undefined || v === null) return null;
+  if (!isObject(v) || !isNumber(v["started"]) || !isNumber(v["ended"]) || !isNumber(v["first_ms"]) || !isNumber(v["last_ms"])) {
+    return undefined;
+  }
+  return { started: v["started"], ended: v["ended"], first_ms: v["first_ms"], last_ms: v["last_ms"] };
+}
+
 function event(v: unknown): TimelineEvent | undefined {
+  if (!isObject(v)) return undefined;
+  const folded = processes(v["processes"]);
   if (
-    !isObject(v) ||
+    folded === undefined ||
     !isNumber(v["at_ms"]) ||
     !isString(v["source"]) ||
     !isNumber(v["id"]) ||
@@ -239,6 +268,7 @@ function event(v: unknown): TimelineEvent | undefined {
     design: nul(v["design"] as string | null | undefined),
     subject: nul(v["subject"] as string | null | undefined),
     quote: nul(v["quote"] as string | null | undefined),
+    processes: folded,
   };
 }
 

@@ -10,12 +10,14 @@ import {
   byTask,
   dayLabel,
   decodeSessionTimeline,
+  foldedProcesses,
   heldLine,
   historyView,
   journal,
   journalRows,
   lanesOf,
   MAX_TICKS,
+  PROCESSES_EVENT,
   QUIET_AFTER_MS,
   rawLines,
   readOldestFirst,
@@ -58,6 +60,7 @@ const ev = (over = {}) => ({
   design: null,
   subject: null,
   quote: null,
+  processes: null,
   ...over,
 });
 
@@ -187,6 +190,38 @@ test("session starts, ends and claims fold into one muted line", () => {
   assert.deepEqual(one.map(rowText), ["Session resumed · claimed Fix argv root"]);
 });
 
+test("a run of process starts and ends jkb folded reads as its counts, in the session's muted line", () => {
+  const folded = (started, ended, at_ms) =>
+    ev({
+      source: "session",
+      task: null,
+      event: PROCESSES_EVENT,
+      detail: `${started} process starts and ${ended} ends`,
+      at_ms,
+      actor: "s",
+      role: null,
+      processes: { started, ended, first_ms: at_ms - H, last_ms: at_ms },
+    });
+  const c1 = ev({ source: "claim", event: "claimed", task: "task:a", at_ms: NOW - 9 * MIN, role: null });
+  const move = ev({ at_ms: NOW - 5 * MIN });
+  const rows = journalRows([folded(3400, 3400, NOW - 10 * MIN), c1, move, folded(2, 1, NOW - MIN)], titles);
+  assert.deepEqual(
+    rows.map((r) => [rowText(r), r.muted]),
+    [
+      ["Session started twice and ended once", true],
+      ["Work submitted for review by implementer — Fix argv root", false],
+      ["Session started and ended 3,400 times · claimed Fix argv root", true],
+    ],
+  );
+  assert.deepEqual(foldedProcesses(rows[2]), { started: 3400, ended: 3400 });
+  assert.deepEqual(foldedProcesses(rows[0]), { started: 2, ended: 1 });
+  assert.equal(foldedProcesses(rows[1]), null, "a row with no folded run");
+  assert.equal(foldedProcesses({ events: [ev({ source: "session", task: null, event: "start", role: null })] }), null, "a lone start is not a fold");
+  assert.deepEqual(journalRows([folded(3, 0, NOW)], titles).map(rowText), ["Session started 3 times"]);
+  assert.deepEqual(journalRows([folded(0, 3, NOW)], titles).map(rowText), ["Session ended 3 times"]);
+  assert.match(rawLines(rows[0])[0], /2 process starts and 1 ends/, "the raw line keeps the counts");
+});
+
 test("the journal is newest first, with day breaks and a quiet row for a gap of 30 minutes or more", () => {
   const rows = journalRows(
     [
@@ -308,6 +343,14 @@ test("the newest-first page is asked by newest and before, and its new fields de
   assert.deepEqual([run.value.events[0].argv, run.value.events[0].outcome, run.value.events[0].exit], [["a", "b"], "exited", 3]);
   assert.equal(wire({ ...older, argv: [1] }).ok, false, "a malformed argv is refused");
   assert.equal(wire({ ...older, exit: "1" }).ok, false);
+  // A folded run of process starts and ends: its counts where sent, null from an older daemon.
+  const { processes: _absent, ...noFold } = older;
+  assert.equal(wire(noFold).value.events[0].processes, null);
+  const fold = { started: 5, ended: 4, first_ms: 1, last_ms: 9 };
+  const sent = wire({ ...noFold, source: "session", event: PROCESSES_EVENT, processes: fold });
+  assert.deepEqual(sent.value.events[0].processes, fold);
+  assert.equal(wire({ ...noFold, processes: { started: "5", ended: 4, first_ms: 1, last_ms: 9 } }).ok, false, "a malformed fold is refused");
+  assert.equal(wire({ ...noFold, processes: 3 }).ok, false);
 });
 
 // ---- an older jkb serve -----------------------------------------------------------------------

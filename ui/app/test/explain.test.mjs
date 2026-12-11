@@ -167,6 +167,8 @@ const SAMPLES = {
   "work.phase": [["implement", "design-reviewed"], ["review", null]],
   "workflows.strategyGraph": [["A written design goes straight to implementation."]],
   "workflows.graphPath": [["design → implement → review"]],
+  "history.processes": [[3400, 3400], [2, 1], [3, 0], [0, 3]],
+  "history.muted": [[null], [{ started: 3400, ended: 3400 }]],
   "history.event": [["Ran ./scripts/check.sh — exit 1 in 2m"], ["Task A moved to review."]],
   "sessions.name": [[{ rung: "task", uid: "t", title: "x", more: 2 }, "Write the parser"], [{ rung: "operator", name: "n" }, "n"]],
   "container.imageId": [["sha256:0123456789abcdef"]],
@@ -220,6 +222,10 @@ test("the explanations read plainly: no jkb jargon, a sentence or a few, and eac
     EXPLAIN.sessions.lastStep,
     "The last time this session or its agents moved a task, recorded a review, or filed a run request. Typing and tool calls in the terminal don't count.",
   );
+  // A folded run of process starts and ends says how many, and why an older session has so many.
+  assert.match(EXPLAIN.history.processes(3400, 3400), /process started 3,400 times and ended 3,400 times here.*Before 11 Dec 2026/);
+  assert.match(EXPLAIN.history.processes(3, 0), /process started 3 times here,/);
+  assert.equal(EXPLAIN.history.muted(null), EXPLAIN.history.fold);
   // Where a session's name came from (moved here from @jkb/core with the rest).
   assert.match(nameSource({ rung: "operator", name: "Parser work" }), /The name you gave this session/);
   assert.match(nameSource({ rung: "claude_title", title: "Fix the lexer" }), /Claude Code's own title/);

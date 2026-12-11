@@ -43,6 +43,19 @@ export interface SessionAt {
   readonly task?: string;
   /** The task's or plan's timeline its History shows; none means the session's own history. */
   readonly timeline?: { readonly scope: TimelineScope; readonly id: string };
+  /**
+   * A run request's review or output to open in its own sub-tab, which is shown (*Review & run*,
+   * *Output*). A place restores the tab by `sub` alone: a tab that has closed is a place that is gone.
+   */
+  readonly request?: { readonly kind: "review" | "output"; readonly id: string };
+}
+
+/**
+ * Whether showing a session `at` this opens one of its sub-tabs — a named sub-tab, or a request's
+ * tab — and so is recorded for *Back* even from inside the Sessions tab (`openSession`).
+ */
+export function opensSubTab(at: SessionAt | undefined): boolean {
+  return at?.sub !== undefined || at?.request !== undefined;
 }
 
 /** A request to show one session in the Sessions tab; `seq` as for a design. */

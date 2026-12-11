@@ -1,7 +1,7 @@
 //! A session's run requests in the built app, in Electron (the Sessions tab design, and the
 //! Executions design it carries): the session's chip carries the red dot while a request waits; its
 //! needs-you rail shows the request as its command, escaped, and where it runs; *Review & run* opens
-//! the full review over the terminal, where Run stays disabled while main cannot say what would run
+//! the full review in a request sub-tab of its own ("exec-1 · review", after Agents & rules), where Run stays disabled while main cannot say what would run
 //! (here: the directory is not on this machine) and Decline asks for a note before it sends anything;
 //! a failure not yet opened is in the rail with its exit code and dot, a run that succeeded is not
 //! (it is read in the History sub-tab), and opening the failure shows its output and takes it out of
@@ -149,8 +149,16 @@ test("the session's chip carries the dot, and its request is shown by its comman
 test("Review & run shows the full argv; Run stays disabled; Decline needs a note", { skip }, async () => {
   const pane = page.locator("#pane-sessions");
   await pane.getByRole("article", { name: "Run request exec-1" }).getByRole("button", { name: "Review & run" }).click();
-  const review = pane.getByRole("dialog", { name: "Review & run" });
+  // The review is a request sub-tab of its own, after Agents & rules, and its page: no overlay.
+  const tabs = pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab");
+  await pane.getByRole("tab", { name: "exec-1 · review" }).waitFor();
+  assert.equal(await tabs.last().getAttribute("aria-selected"), "true", "opened and shown, last in the row");
+  assert.equal(await pane.getByRole("dialog").count(), 0, "nothing floats over the sub-tabs");
+  const review = pane.getByRole("tabpanel", { name: "exec-1 · review" });
   await review.waitFor();
+  // Covered by the page, the rail and the terminal are inert: out of reach of the keyboard and pointer.
+  assert.equal(await pane.locator(".needs-rail").getAttribute("inert"), "");
+  assert.equal(await pane.locator(".session-stage").getAttribute("inert"), "");
   const argv = review.getByRole("list", { name: "argv" }).locator("li");
   assert.deepEqual(await argv.locator("code").allTextContents(), ["rm", "-rf\\u{202e}", "x␠"]);
   assert.match(await review.textContent(), /the sandbox cannot reach docker/);
@@ -166,11 +174,17 @@ test("Review & run shows the full argv; Run stays disabled; Decline needs a note
   await submit.click();
   for (let i = 0; i < 50 && declines.length === 0; i++) await new Promise((r) => setTimeout(r, 100));
   assert.deepEqual(declines.map((d) => [d.id, d.note]), [["exec-1", "ask for make check"]]);
+  // Closing the review closes its tab, and the Terminal sub-tab with its rail is live again.
   await review.getByRole("button", { name: "Close the review" }).click();
+  await pane.getByRole("tab", { name: "exec-1 · review" }).waitFor({ state: "detached" });
+  assert.equal(await pane.locator(".needs-rail").getAttribute("inert"), null);
 });
 
 test("the rail holds an unopened failure, with its exit code and dot, until its output is opened; a success is not there", { skip }, async () => {
   const pane = page.locator("#pane-sessions");
+  // The rail is beside the Terminal sub-tab: shown first, so no page covers it (whatever the last
+  // test left open).
+  await pane.locator('.session-subtabs [role="tab"]').first().click();
   const failed = pane.getByRole("button", { name: "Output of exec-3" });
   await failed.waitFor();
   assert.match(await failed.textContent(), /exit 2/);
@@ -178,7 +192,8 @@ test("the rail holds an unopened failure, with its exit code and dot, until its 
   assert.equal(await failed.locator(".needs-dot").count(), 1);
   assert.equal(await pane.getByRole("button", { name: "Output of exec-2" }).count(), 0, "a run that succeeded needs nothing of you: it is read in History");
   await failed.click();
-  const output = pane.getByRole("dialog", { name: "Output" });
+  // Its output opens in a request sub-tab of its own.
+  const output = pane.getByRole("tabpanel", { name: "exec-3 · output" });
   await output.locator(".exec-pre", { hasText: "the check failed" }).waitFor();
   await failed.waitFor({ state: "detached" });
   const kept = await page.evaluate(() => JSON.parse(window.localStorage.getItem("jkb.app.exec.opened") ?? "{}"));

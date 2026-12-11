@@ -7,13 +7,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import test from "node:test";
 
-import { DEFAULT_DAEMON_ADDR, MAX_BODY_BYTES, PROTOCOL_VERSION, ROLE_FROM_CONTAINER_DEFAULT, WIRE_ERROR_CODES } from "../dist/index.js";
+import { DEFAULT_DAEMON_ADDR, MAX_BODY_BYTES, PROCESSES_EVENT, PROTOCOL_VERSION, ROLE_FROM_CONTAINER_DEFAULT, WIRE_ERROR_CODES } from "../dist/index.js";
 
 const crates = path.join(import.meta.dirname, "..", "..", "..", "crates");
 const daemonLib = fs.readFileSync(path.join(crates, "jkb-daemon", "src", "lib.rs"), "utf8");
 const apiLib = fs.readFileSync(path.join(crates, "jkb-api", "src", "lib.rs"), "utf8");
 const apiRbac = fs.readFileSync(path.join(crates, "jkb-api", "src", "rbac.rs"), "utf8");
 const coreSummary = fs.readFileSync(path.join(crates, "jkb-core", "src", "timeline", "summary.rs"), "utf8");
+const coreTimeline = fs.readFileSync(path.join(crates, "jkb-core", "src", "timeline.rs"), "utf8");
 
 /** The right-hand side of `pub const <name>: <type> = <value>;`. */
 function rustConst(source, name) {
@@ -93,6 +94,10 @@ test("approving a selection is the operator's alone, as approveBlocked assumes",
     if (role === "Operator") continue;
     assert.doesNotMatch(permits, /OpPermission::Admin\b|::ALL\b/, `${role} is granted Admin`);
   }
+});
+
+test("a folded run of process starts and ends is jkb_core's PROCESSES_EVENT", () => {
+  assert.equal(JSON.parse(rustConst(coreTimeline, "PROCESSES_EVENT")), PROCESSES_EVENT);
 });
 
 test("an assumed main-agent role is jkb_core's ROLE_FROM_CONTAINER_DEFAULT", () => {

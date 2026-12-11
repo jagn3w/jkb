@@ -53,6 +53,23 @@ test("a run that began shows its output, so a fast finish never reads as 'no lon
   assert.deepEqual(review.afterRun(A.id), { kind: "output", id: A.id });
 });
 
+test("a review hidden or shown again is unconfirmed at once: Run waits for the re-check from the first frame", () => {
+  assert.equal(review.confirmedAcrossShow(true, false, true), false, "shown again: unconfirmed before prefetched answers");
+  assert.equal(review.confirmedAcrossShow(true, true, false), false, "hidden: unconfirmed");
+  assert.equal(review.confirmedAcrossShow(true, true, true), true, "still shown: as it was");
+  assert.equal(review.confirmedAcrossShow(false, true, true), false);
+  const preview = { request: { id: "exec-1", state: "pending" }, hostDir: "/r", nonce: "n" };
+  assert.equal(review.reviewBlocked(preview, review.confirmedAcrossShow(true, false, true)), review.RECHECKING, "so Run is blocked");
+  const pane = read("executions", "RequestsPane.tsx");
+  assert.match(
+    pane,
+    /const \[lastShown, setLastShown\] = useState\(shown\);\s*if \(lastShown !== shown\) \{\s*setLastShown\(shown\);\s*setConfirmed\(\(c\) => confirmedAcrossShow\(c, lastShown, shown\)\);\s*\}/,
+    "applied while rendering, not in an effect after the frame",
+  );
+  // It sits before the Run gate is computed, so the same render's gate sees it.
+  assert.ok(pane.indexOf("confirmedAcrossShow(c, lastShown, shown)") < pane.indexOf("reviewBlocked(preview, confirmed)"));
+});
+
 test("an open request's facts are read again on every announced change; an ended one's never", () => {
   assert.equal(review.argvFreshness("pending", 7), 7);
   assert.equal(review.argvFreshness("running", 8), 8);
@@ -87,15 +104,19 @@ test("the overlay opens on main's prefetched preview, re-checks it, and says it 
   assert.match(pane, /const blocked = request\.state === "pending" \? reviewBlocked\(preview, confirmed\) :/);
   assert.match(pane, /<Explained text=\{EXPLAIN\.requests\.checked\(checked\.facts\)\}>\{checked\.text\}<\/Explained>/, "dotted, help cursor, says what was checked");
   assert.match(pane, /if \(request\.state === "pending"\) void open\(\);/);
+  assert.match(pane, /if \(shown && !wasShown\.current && request\.state === "pending"\) void open\(\);/, "shown again: the same opening, Run waiting for the re-check");
 });
 
-test("the overlay mounts each review and output by its request, and moves on after a run or a decline", () => {
+test("a request tab mounts each review and output by its request, and moves on after a run or a decline", () => {
   const tab = read("tabs", "SessionsTab.tsx");
-  assert.match(tab, /<ReviewRun\s+key=\{reviewKey\(overlay\)\}/, "a review is keyed by its request");
-  assert.match(tab, /<OutputView key=\{reviewKey\(overlay\)\}/, "an output is keyed by its request");
-  assert.match(tab, /onStarted=\{\(id\) => setOverlay\(afterRun\(id\)\)\}/);
-  assert.match(tab, /onDeclined=\{\(v\) => setOverlay\(afterDecline\(v\)\)\}/);
-  assert.match(tab, /const reviewed = overlay\?\.kind === "review" \? reviewTarget\(requests\.open, overlay\) : undefined;/);
+  assert.match(tab, /<ReviewRun\s+key=\{reviewKey\(tab\)\}/, "a review is keyed by its request");
+  assert.match(tab, /<OutputView key=\{reviewKey\(tab\)\}/, "an output is keyed by its request");
+  assert.match(tab, /onStarted=\{\(id\) => onShows\(afterRun\(id\)\)\}/);
+  assert.match(tab, /onDeclined=\{\(v\) => onShows\(afterDecline\(v\)\)\}/);
+  assert.match(tab, /onShows=\{\(shows\) => setView\(\(v\) => withRequestTab\(v, row\.session, shows\)\)\}/, "what the tab shows next is the tab's");
+  assert.match(tab, /const reviewed = tab\.kind === "review" \? reviewTarget\(open, tab\) : undefined;/);
+  // Kept mounted while hidden, a review re-checks its preview each time it is shown again.
+  assert.match(tab, /request=\{reviewed\}\s*shown=\{!hidden\}/);
   const pane = read("executions", "RequestsPane.tsx");
   assert.match(pane, /if \(preview === undefined \|\| preview\.request\.id !== request\.id \|\| preview\.nonce === undefined\) return;/, "Run acts on this request's own preview only");
   assert.match(pane, /preview: preview\.nonce as string,/, "and names it to main");

@@ -10,6 +10,7 @@ import {
   NavigationContext,
   backTitle,
   isBackKey,
+  opensSubTab,
   type DesignAt,
   type DesignRequest,
   type Navigation,
@@ -180,6 +181,7 @@ function Shell({
       ...(at?.sub === undefined ? {} : { sub: at.sub }),
       ...(at?.task === undefined ? {} : { task: at.task }),
       ...(at?.timeline === undefined ? {} : { timeline: at.timeline }),
+      ...(at?.request === undefined ? {} : { request: at.request }),
     };
     setSessionRequest((r) => ({ session, seq: (r?.seq ?? 0) + 1, ...where }));
   }, []);
@@ -215,7 +217,8 @@ function Shell({
       timelineRequest,
       openSession: (session, at) => {
         askSession(session, at);
-        jump("sessions", at?.sub !== undefined);
+        const within = opensSubTab(at);
+        jump("sessions", within);
       },
       sessionRequest,
       here: (place, exists) => history.report(place, exists),
