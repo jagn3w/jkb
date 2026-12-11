@@ -89,13 +89,14 @@ test("the overlay opens on main's prefetched preview, re-checks it, and says it 
   assert.match(pane, /if \(request\.state === "pending"\) void open\(\);/);
 });
 
-test("the overlay mounts each review and output by its request, and moves on after a run or a decline", () => {
+test("a request tab mounts each review and output by its request, and moves on after a run or a decline", () => {
   const tab = read("tabs", "SessionsTab.tsx");
-  assert.match(tab, /<ReviewRun\s+key=\{reviewKey\(overlay\)\}/, "a review is keyed by its request");
-  assert.match(tab, /<OutputView key=\{reviewKey\(overlay\)\}/, "an output is keyed by its request");
-  assert.match(tab, /onStarted=\{\(id\) => setOverlay\(afterRun\(id\)\)\}/);
-  assert.match(tab, /onDeclined=\{\(v\) => setOverlay\(afterDecline\(v\)\)\}/);
-  assert.match(tab, /const reviewed = overlay\?\.kind === "review" \? reviewTarget\(requests\.open, overlay\) : undefined;/);
+  assert.match(tab, /<ReviewRun\s+key=\{reviewKey\(tab\)\}/, "a review is keyed by its request");
+  assert.match(tab, /<OutputView key=\{reviewKey\(tab\)\}/, "an output is keyed by its request");
+  assert.match(tab, /onStarted=\{\(id\) => onShows\(afterRun\(id\)\)\}/);
+  assert.match(tab, /onDeclined=\{\(v\) => onShows\(afterDecline\(v\)\)\}/);
+  assert.match(tab, /onShows=\{\(shows\) => setView\(\(v\) => withRequestTab\(v, row\.session, shows\)\)\}/, "what the tab shows next is the tab's");
+  assert.match(tab, /const reviewed = tab\.kind === "review" \? reviewTarget\(open, tab\) : undefined;/);
   const pane = read("executions", "RequestsPane.tsx");
   assert.match(pane, /if \(preview === undefined \|\| preview\.request\.id !== request\.id \|\| preview\.nonce === undefined\) return;/, "Run acts on this request's own preview only");
   assert.match(pane, /preview: preview\.nonce as string,/, "and names it to main");

@@ -458,7 +458,7 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
        header: renderToString(<SessionHeader row={f.row} card={f.card} name="Write the parser" need={{ kind: "input" }} count={2} onRole={() => {}} />),
        unread: renderToString(<SessionHeader row={f.row} card={{ ...f.card, branch: null }} name="Write the parser" need={undefined} count={0} onRole={() => {}} />),
        named: renderToString(<SessionHeader row={f.row} card={{ ...f.card, name: { rung: "operator", name: "Parser work" } }} name="Parser work" need={undefined} count={0} onRole={() => {}} onRename={async () => undefined} />),
-       subtabs: renderToString(<SubTabRow sub="work" badges={{ terminal: { kind: "count", n: 2, alert: true }, history: { kind: "dot" } }} onPick={() => {}} />),
+       subtabs: renderToString(<SubTabRow sub="work" subs={["terminal", "work", "history", "agents", "request:exec-312"]} tabs={[{ kind: "review", id: "exec-312", seen: false }]} badges={{ terminal: { kind: "count", n: 2, alert: true }, history: { kind: "dot" } }} onPick={() => {}} onClose={() => {}} />),
        work: renderToString(<WorkPage card={f.card} selected={undefined} onSelect={() => {}} onDesign={() => {}} onTimeline={() => {}} />),
        rules: renderToString(<AgentsRules card={f.card} onTask={() => {}} />),
        rail: renderToString(<NeedsRail session={f.row.session} rail={railOf({ session: f.row.session, open: [], ended: [], unseen: () => false, card: f.card })} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
@@ -566,6 +566,12 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     assert.match(out.subtabs, /aria-selected="true"[^>]*>Work</);
     assert.match(out.subtabs, /History<span class="explained explained-mark" aria-describedby="[^"]+"><span class="needs-dot"/);
     assert.match(out.subtabs, /Agents &amp; rules<\/button>/);
+    // A request tab after Agents & rules, named by its request, explained, with a framed × beside it.
+    assert.match(
+      out.subtabs,
+      /Agents &amp; rules<\/button><span class="subtab-request"><button type="button" role="tab" aria-selected="false" aria-controls="session-sub-request:exec-312" class="subtab"><span class="explained" aria-describedby="[^"]+">exec-312 · review<span id="[^"]+" class="explain-text" hidden="">A run request you opened/,
+    );
+    assert.match(out.subtabs, /<button type="button" class="bar-button subtab-close" aria-label="Close exec-312 · review" aria-description="Closes this tab\.[^"]*">×<\/button><\/span><\/div>$/);
     // Work: the landing branch with its PR, the group's branch with its implementer, the task rows.
     assert.match(out.work, /Lands on<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span> <code>fleet\/x<\/code><span class="muted"> · <span class="explained" tabindex="0" aria-describedby="[^"]+">PR #83<span id="[^"]+" class="explain-text"/);
     assert.match(out.work, /<code>swarm-task\/g<\/code><span class="muted"> · <span class="explained" tabindex="0" aria-describedby="[^"]+">implementer working ←<span id="[^"]+" class="explain-text"/, "the group's state explains itself");

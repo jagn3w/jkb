@@ -76,6 +76,9 @@ export const EXPLAIN = {
     endSession: "Stops this session's Claude process, after asking.",
     endNoTerminal: "This app runs no terminal for this session, so it cannot end it.",
     endEnded: "Its program has already ended.",
+    requestTab:
+      "A run request you opened, its review or its output. It stays here while you look at the other sub-tabs, and closes itself once the request has ended and you have seen how. A session keeps three; opening a fourth closes the oldest.",
+    requestTabClose: "Closes this tab. The request itself is not touched: a waiting one stays in the list beside the terminal, and a finished one is in History.",
     /** The sub-tab badges: a count or a dot. */
     badge: (tab: SubTab, b: Badge) => badgeWords(tab, b),
     // The terminal area, for a session this app does not run.

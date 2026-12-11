@@ -285,7 +285,7 @@ test("no sub-tab switch unmounts the terminal pane: it is mounted once, uncondit
   const stage = tab.slice(tab.indexOf('<div className="session-stage">'), tab.indexOf('<aside className="needs-rail"'));
   assert.doesNotMatch(stage, /\bsub [!=]==|\bsub\)|\{sub\}/, "nothing in the stage reads the sub-tab");
   assert.match(tab, /const page = pageOf\(row !== undefined, sub, other\);/);
-  assert.match(tab, /\{page !== undefined && \(\s*<div className="subtab-page"/);
+  assert.match(tab, /\{page !== undefined && requestIdOf\(page\) === undefined && \(\s*<div className="subtab-page"/);
   const css = read("styles", "sessions.css");
   assert.match(css, /\.subtab-page \{\s*position: absolute;\s*inset: 0;/, "a page covers the body, taking no room from the stage");
   assert.match(css, /\.session-header-slot \{\s*flex: none;\s*height: 34px;/, "the header line's height is fixed");
@@ -307,7 +307,7 @@ test("the rail keeps its width when empty: the body's columns are the stage and 
 test("a jump into a session's task goes through navigation.ts and opens the Work sub-tab; a run opens its output", () => {
   const tab = read("tabs", "SessionsTab.tsx");
   assert.match(tab, /nav\.openSession\(row\.session, \{ sub: subTabFor\("task"\), task: uid \}\)/);
-  assert.match(tab, /link\.kind === "run" \? setOverlay\(\{ kind: "output", id: link\.id \}\) : historyJump\(link\)/);
+  assert.match(tab, /link\.kind === "run" \? openRequest\("output", link\.id\) : historyJump\(link\)/, "a run's output opens in its request tab");
   assert.match(tab, /<SessionHistoryPanel\s+key=\{row\.session\}\s+session=\{row\.session\}/, "the History sub-tab is the one-journal component");
   assert.doesNotMatch(tab, /aria-label="Timeline"|kind: "timeline"|kind: "holds"/, "no history overlay, no holds overlay");
 });
@@ -329,7 +329,16 @@ function sessionsWindow() {
   const page = () => w.pageOf(selected !== undefined, sub(), view.other);
   const report = () =>
     h.report(
-      w.sessionPlace({ session: selected, sub: sub(), page: page(), task: selected === undefined ? undefined : view.tasks.get(selected), other: view.other, name: selected }),
+      w.sessionPlace({
+        session: selected,
+        sub: sub(),
+        page: page(),
+        task: selected === undefined ? undefined : view.tasks.get(selected),
+        other: view.other,
+        name: selected,
+        tabs: w.requestTabsOf(view, selected),
+      }),
+      (p) => w.sessionPlaceExists(view, p, () => true),
     );
   const sessionAsk = (req) => {
     selected = req.session;
@@ -349,8 +358,40 @@ function sessionsWindow() {
     pane: () => (page() === "history" ? view.other : undefined),
     /** `nav.openSession(session, at)`: a jump within the tab, then the request. */
     openSession: (session, at = {}) => {
-      h.jump("sessions", "sessions", at.sub !== undefined);
+      h.jump("sessions", "sessions", nav.opensSubTab(at));
       sessionAsk({ session, ...at });
+    },
+    /** The session shown, and its sub-tab. */
+    selected: () => selected,
+    sub,
+    /** The sub-tab row, as drawn: the fixed four, then the session's request tabs, labelled. */
+    row: () => w.subTabsOf(view, selected).map((t) => w.subTabLabel(t, w.requestTabsOf(view, selected))),
+    /** The shown session's request tabs. */
+    tabs: (session = selected) => w.requestTabsOf(view, session),
+    /** *Review & run* or *Output* from the rail: `openRequest`, which is `nav.openSession` with the request. */
+    openRequest: (kind, id) => {
+      h.jump("sessions", "sessions", nav.opensSubTab({ request: { kind, id } }));
+      sessionAsk({ session: selected, request: { kind, id } });
+    },
+    /** A click on the sub-tab row: `showSub`, recorded for nothing. */
+    click: (tab) => {
+      view = w.showSubTab(view, selected, tab);
+      report();
+    },
+    /** A request tab's ×. */
+    close: (id) => {
+      view = w.closeRequestTab(view, selected, id);
+      report();
+    },
+    /** The tab's request-tab effect, with the Sessions tab on screen. */
+    settle: (ended) => {
+      view = w.settleRequestTabs(view, selected === undefined ? undefined : { session: selected, sub: sub() }, ended);
+      report();
+    },
+    /** What a review's Run does to its tab: the request's output. */
+    shows: (shows) => {
+      view = w.withRequestTab(view, selected, shows);
+      report();
     },
     /** `nav.openTimeline(scope, id)`: a jump within the tab, then the request. */
     openTimeline: (scope, id) => {
@@ -410,14 +451,169 @@ test("a task's timeline asked for with no session selected has a page to draw on
   assert.equal(w.pageOf(true, "terminal", { scope: "task", id: "x" }), undefined, "with a session, the Terminal sub-tab is not covered");
 });
 
+// ---- request tabs ("A run request opened for review is a sub-tab of its own") ----------------------
+
+test("Review & run adds a request tab after Agents & rules and shows it; clicking Terminal shows the terminal and the tab stays", () => {
+  const win = sessionsWindow();
+  win.openSession("S");
+  win.openRequest("review", "exec-312");
+  assert.deepEqual(win.row(), ["Terminal", "Work", "History", "Agents & rules", "exec-312 · review"]);
+  assert.equal(win.sub(), "request:exec-312");
+  assert.equal(win.page(), "request:exec-312", "the request tab is the page shown, under the sub-tab row");
+  win.click("terminal");
+  assert.equal(win.sub(), "terminal");
+  assert.equal(win.page(), undefined, "the terminal is uncovered");
+  assert.deepEqual(win.row(), ["Terminal", "Work", "History", "Agents & rules", "exec-312 · review"], "the request tab is still listed");
+  win.click("request:exec-312");
+  assert.equal(win.page(), "request:exec-312", "and the operator can go back to it");
+  // Output opens the same way, named so.
+  win.openRequest("output", "exec-9");
+  assert.deepEqual(win.row().slice(4), ["exec-312 · review", "exec-9 · output"]);
+  // A review that ran becomes its output, in place.
+  win.click("request:exec-312");
+  win.shows({ kind: "output", id: "exec-312" });
+  assert.deepEqual(win.row().slice(4), ["exec-312 · output", "exec-9 · output"]);
+  assert.equal(win.sub(), "request:exec-312");
+});
+
+test("opening a request tab is recorded for Back, and Back returns to it from a jump elsewhere", () => {
+  const win = sessionsWindow();
+  win.openSession("S", { sub: "work" });
+  win.openRequest("review", "exec-1");
+  win.openSession("S", { sub: "agents" });
+  win.back();
+  assert.equal(win.sub(), "request:exec-1", "Back returns to the request tab");
+  assert.equal(win.page(), "request:exec-1");
+  win.back();
+  assert.equal(win.sub(), "work", "and Back again to where the review was opened from");
+  // A request tab that has closed is a place that is gone: Back passes over it.
+  win.openRequest("review", "exec-2");
+  win.openSession("S", { sub: "history" });
+  win.close("exec-2");
+  win.back();
+  assert.equal(win.sub(), "work", "the closed tab is skipped, to the place before it");
+  assert.deepEqual(w.restoreOf({ tab: "sessions", session: "S", sub: "request:exec-1" }), { kind: "session", session: "S", at: { sub: "request:exec-1" } }, "a place carries the request tab as its sub");
+  assert.equal(w.sessionPlace({ session: "S", sub: "request:exec-1", page: "request:exec-1", task: undefined, other: undefined, name: "S", tabs: win.tabs("S") }).label, "S · exec-1 · review");
+});
+
+test("at most three request tabs per session: a fourth closes the oldest", () => {
+  const win = sessionsWindow();
+  win.openSession("S");
+  for (const id of ["exec-1", "exec-2", "exec-3"]) win.openRequest("review", id);
+  win.click("request:exec-1");
+  win.openRequest("review", "exec-4");
+  assert.equal(w.MAX_REQUEST_TABS, 3);
+  assert.deepEqual(win.tabs().map((t) => t.id), ["exec-2", "exec-3", "exec-4"], "the oldest closed first");
+  assert.equal(win.sub(), "request:exec-4");
+  assert.equal(w.hasSubTab(w.closeRequestTab(w.EMPTY_VIEW, "S", "x"), "S", "request:exec-1"), false);
+  // Reopening one already open changes nothing about the others and keeps its place.
+  win.openRequest("output", "exec-3");
+  assert.deepEqual(win.tabs().map((t) => `${t.id}:${t.kind}`), ["exec-2:review", "exec-3:output", "exec-4:review"]);
+  // A session left on the tab a fourth closes shows the Terminal, never a tab that is gone.
+  let v = w.EMPTY_VIEW;
+  for (const id of ["a", "b", "c"]) v = w.afterSessionAsk(v, { session: "S", request: { kind: "review", id } });
+  v = w.afterSessionAsk(v, { session: "S", sub: "request:a" });
+  v = w.withRequestTab(v, "S", { kind: "review", id: "d" });
+  assert.equal(w.subTabOf(v.subs, "S"), "terminal");
+  assert.equal(w.subTabOf(w.afterSessionAsk(v, { session: "S", sub: "request:a" }).subs, "S"), "terminal", "asking for a closed tab shows the Terminal");
+});
+
+test("a request tab closes itself once its request has ended and that was seen, never under the operator's eyes", () => {
+  const win = sessionsWindow();
+  win.openSession("S");
+  win.openRequest("output", "exec-1");
+  win.openRequest("review", "exec-2");
+  const ended = new Set(["exec-1"]);
+  win.settle((id) => ended.has(id));
+  assert.deepEqual(win.tabs().map((t) => t.id), ["exec-1", "exec-2"], "exec-1 ended but was not seen since: it stays");
+  win.click("request:exec-1");
+  win.settle((id) => ended.has(id));
+  assert.deepEqual(win.tabs().map((t) => t.id), ["exec-1", "exec-2"], "on screen: seen, and not closed while shown");
+  assert.equal(win.tabs()[0].seen, true);
+  win.click("terminal");
+  win.settle((id) => ended.has(id));
+  assert.deepEqual(win.tabs().map((t) => t.id), ["exec-2"], "once off screen, it closes itself");
+  // Ended while shown and off-screen elsewhere: closes on leaving the Sessions tab, too.
+  win.click("request:exec-2");
+  ended.add("exec-2");
+  win.settle((id) => ended.has(id));
+  let v = w.settleRequestTabs(
+    { ...w.EMPTY_VIEW, reqs: new Map([["S", win.tabs()]]), subs: new Map([["S", "request:exec-2"]]) },
+    undefined,
+    (id) => ended.has(id),
+  );
+  assert.deepEqual(w.requestTabsOf(v, "S"), [], "seen, then the Sessions tab hidden: closed");
+  assert.equal(w.subTabOf(v.subs, "S"), "terminal");
+  v = w.EMPTY_VIEW;
+  assert.equal(w.settleRequestTabs(v, undefined, () => true), v, "nothing to settle: the same view");
+});
+
+test("a request tab's × closes it, and the Terminal is shown when it was the one shown", () => {
+  const win = sessionsWindow();
+  win.openSession("S");
+  win.openRequest("review", "exec-1");
+  win.openRequest("review", "exec-2");
+  win.close("exec-2");
+  assert.deepEqual(win.tabs().map((t) => t.id), ["exec-1"]);
+  assert.equal(win.sub(), "terminal");
+  win.click("work");
+  win.close("exec-1");
+  assert.deepEqual(win.row(), ["Terminal", "Work", "History", "Agents & rules"]);
+  assert.equal(win.sub(), "work", "closing a tab not shown leaves the sub-tab alone");
+});
+
+test("two sessions keep separate request tabs", () => {
+  const win = sessionsWindow();
+  win.openSession("S1");
+  win.openRequest("review", "exec-1");
+  win.openSession("S2");
+  assert.deepEqual(win.row(), ["Terminal", "Work", "History", "Agents & rules"], "S2 has none of S1's");
+  win.openRequest("output", "exec-2");
+  win.openSession("S1");
+  assert.deepEqual(win.row().slice(4), ["exec-1 · review"]);
+  assert.equal(win.sub(), "request:exec-1", "S1 remembers it was on its request tab");
+  assert.deepEqual(win.tabs("S2").map((t) => t.id), ["exec-2"]);
+});
+
+test("nothing covers the sub-tab row: no overlay, and a request tab is a page under the row like the others", () => {
+  const tab = read("tabs", "SessionsTab.tsx");
+  const css = read("styles", "sessions.css");
+  assert.doesNotMatch(tab, /setOverlay|session-overlay|type Overlay\b/, "the overlay is gone");
+  assert.doesNotMatch(css, /\.session-overlay/);
+  const main = tab.slice(tab.indexOf('<section className="session-main"'), tab.indexOf("</section>"));
+  assert.doesNotMatch(main, /role="dialog"/, "nothing in the session area floats as a dialog");
+  assert.match(main, /onReview=\{\(id\) => openRequest\("review", id\)\}/);
+  assert.match(main, /onOutput=\{\(id\) => openRequest\("output", id\)\}/);
+  assert.match(main, /onRun=\{\(id\) => openRequest\("output", id\)\}/);
+  assert.match(tab, /nav\.openSession\(session, \{ request: \{ kind, id \} \}\)/, "opening a request is a jump through navigation.ts");
+  assert.match(tab, /className="subtab-page request-page" role="tabpanel"/, "a request tab's page is a sub-tab page");
+  assert.match(tab, /subs=\{subTabsOf\(view, row\.session\)\}/, "the row draws subTabsOf");
+  assert.match(tab, /setView\(\(v\) => settleRequestTabs\(v, /, "the request-tab effect is settleRequestTabs");
+  assert.match(tab, /onClose=\{\(id\) => setView\(\(v\) => closeRequestTab\(v, row\.session, id\)\)\}/);
+  assert.match(tab, /className="bar-button subtab-close"/, "the × is a framed button");
+  assert.match(tab, /const showSub = useCallback\(\(session: string, tab: SubTab\) => setView\(\(v\) => showSubTab\(v, session, tab\)\), \[\]\);/, "a click on the row is showSubTab");
+  assert.match(tab, /onPick=\{\(t\) => showSub\(row\.session, t\)\}/);
+  // Every page sits under the sub-tab row: the row's slot stacks above anything in the body.
+  const z = (sel) => Number(new RegExp(`${sel.replace(".", "\\.")} \\{[^}]*?z-index: (\\d+);`).exec(css)?.[1]);
+  assert.ok(z(".session-subtabs-slot") > z(".subtab-page"), "the row is above every page");
+  for (const m of css.matchAll(/([^{}]+)\{[^}]*z-index: (\d+);/g)) {
+    const sel = m[1].trim();
+    // The header's own popovers open downward from above the row; the tab-wide notices are not
+    // the session's (a follow-up: they float over the header).
+    if (/session-header-slot|session-subtabs-slot|session-menu|more-sessions|sessions-notices/.test(sel)) continue;
+    assert.ok(Number(m[2]) < z(".session-subtabs-slot"), `${sel} could cover the sub-tab row`);
+  }
+});
+
 test("the real code calls these steps, and History's pane draws only what it is given", () => {
   const tabSrc = read("tabs", "SessionsTab.tsx");
   assert.match(tabSrc, /setView\(\(v\) => afterSessionAsk\(v, req\)\);/, "the session-request effect is afterSessionAsk");
   assert.match(tabSrc, /const step = afterTimelineAsk\(viewRef\.current, req, shownSession\);/, "the timeline-request effect is afterTimelineAsk");
-  assert.match(tabSrc, /here\(sessionPlace\(\{ session: shownSession, sub, page, task: workTask, other, name: shownName \}\), exists\);/);
+  assert.match(tabSrc, /here\(sessionPlace\(\{ session: shownSession, sub, page, task: workTask, other, name: shownName, tabs: reqTabs \}\), exists\);/);
+  assert.match(tabSrc, /const exists = [\s\S]{0,120}?=>\s*sessionPlaceExists\(\s*viewRef\.current,\s*p,/, "what Back skips is sessionPlaceExists");
   assert.match(tabSrc, /const page = pageOf\(row !== undefined, sub, other\);/);
   assert.match(tabSrc, /<TimelinePane\s+key=\{`\$\{other\.scope\}:\$\{other\.id\}`\}\s+show=\{other\}/, "History hands its pane the one source");
-  assert.match(tabSrc, /\{page !== undefined && \(\s*<div className="subtab-page"/, "the page is drawn whenever there is one, session or not");
+  assert.match(tabSrc, /\{page !== undefined && requestIdOf\(page\) === undefined && \(\s*<div className="subtab-page"/, "the page is drawn whenever there is one, session or not");
   const pane = read("executions", "TimelinePane.tsx");
   assert.doesNotMatch(pane, /timelineRequest/, "the pane never reads navigation's last request");
   const app = read("App.tsx");

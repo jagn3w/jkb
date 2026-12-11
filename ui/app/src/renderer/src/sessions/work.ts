@@ -8,32 +8,72 @@
 //!   its implementer or reviewer state, then the tasks; a landed group folds into one line;
 //! - **the needs-you rail**: pending run requests, tasks waiting on the operator, unseen failures —
 //!   nothing else;
-//! - **the sub-tab each session remembers**, and which sub-tab a jump opens.
+//! - **the sub-tab each session remembers**, and which sub-tab a jump opens;
+//! - **the request tabs** ("A run request opened for review is a sub-tab of its own"): *Review & run*
+//!   and *Output* open a temporary sub-tab after Agents & rules, at most three per session, each
+//!   closing itself once its request has ended and that has been seen.
 //
 // Nothing here decides a phase, a role or a strategy: `session.summary` carries them (Rust's). What is
 // decided here is presentation: order, grouping, wording.
 
 import type { AgentFacts, ExecView, Hold, SessionCard } from "@jkb/core";
 
+import type { ReviewOverlay } from "../executions/review";
 import { requestsShown } from "../executions/shown";
 
 // ---- the sub-tabs ----------------------------------------------------------------------------------
 
-/** A session's sub-tabs, in the order the row draws them. */
+/** A session's fixed sub-tabs, in the order the row draws them; its request tabs follow them. */
 export const SUB_TABS = ["terminal", "work", "history", "agents"] as const;
-export type SubTab = (typeof SUB_TABS)[number];
+export type FixedSubTab = (typeof SUB_TABS)[number];
 
-/** What each sub-tab is called. */
-export const SUB_TAB_LABEL: Readonly<Record<SubTab, string>> = {
+/**
+ * A request tab, as a sub-tab: `request:<id>` (the Sessions tab design, "A run request opened for
+ * review is a sub-tab of its own"). One tab per request, whether it shows the review or the output.
+ */
+export type RequestKey = `request:${string}`;
+
+/** A sub-tab: one of the fixed four, or one of the session's request tabs. */
+export type SubTab = FixedSubTab | RequestKey;
+
+/** What each fixed sub-tab is called. */
+export const SUB_TAB_LABEL: Readonly<Record<FixedSubTab, string>> = {
   terminal: "Terminal",
   work: "Work",
   history: "History",
   agents: "Agents & rules",
 };
 
-/** Whether `v` names a sub-tab. */
+/** Whether `v` names a sub-tab: a fixed one, or a request tab's key. */
 export function isSubTab(v: unknown): v is SubTab {
-  return typeof v === "string" && (SUB_TABS as readonly string[]).includes(v);
+  return typeof v === "string" && ((SUB_TABS as readonly string[]).includes(v) || (v.startsWith("request:") && v.length > "request:".length));
+}
+
+/** The sub-tab of request `id`'s tab. */
+export function requestKey(id: string): RequestKey {
+  return `request:${id}`;
+}
+
+/** The request a sub-tab is the tab of; `undefined` for a fixed sub-tab. */
+export function requestIdOf(sub: SubTab): string | undefined {
+  return sub.startsWith("request:") ? sub.slice("request:".length) : undefined;
+}
+
+/**
+ * A request tab: what it shows (the review, or the output — `review.ts`'s overlay, unchanged), and
+ * whether it has been on screen since its request ended (`seen`), after which it closes itself as
+ * soon as it is not on screen.
+ */
+export type RequestTab = ReviewOverlay & { readonly seen: boolean };
+
+/** The most request tabs a session keeps open; opening one more closes the oldest. */
+export const MAX_REQUEST_TABS = 3;
+
+/** What a sub-tab is called on the row: its label, or a request tab's "exec-312 · review". */
+export function subTabLabel(sub: SubTab, tabs: readonly RequestTab[] = []): string {
+  const id = requestIdOf(sub);
+  if (id === undefined) return SUB_TAB_LABEL[sub as FixedSubTab];
+  return `${id} · ${tabs.find((t) => t.id === id)?.kind ?? "request"}`;
 }
 
 /** The sub-tab `session` shows: the one it was left on in this window, else the Terminal. */
@@ -47,6 +87,98 @@ export function withSubTab(memory: ReadonlyMap<string, SubTab>, session: string,
   const next = new Map(memory);
   next.set(session, tab);
   return next;
+}
+
+/** `session`'s request tabs, oldest first. */
+export function requestTabsOf(v: PageView, session: string | undefined): readonly RequestTab[] {
+  return (session === undefined ? undefined : v.reqs.get(session)) ?? [];
+}
+
+/** `session`'s sub-tabs, in the order the row draws them: the fixed four, then its request tabs. */
+export function subTabsOf(v: PageView, session: string | undefined): readonly SubTab[] {
+  return [...SUB_TABS, ...requestTabsOf(v, session).map((t) => requestKey(t.id))];
+}
+
+/** Whether `session` has `sub`: always for a fixed sub-tab; for a request tab, while it is open. */
+export function hasSubTab(v: PageView, session: string, sub: SubTab): boolean {
+  const id = requestIdOf(sub);
+  return id === undefined || requestTabsOf(v, session).some((t) => t.id === id);
+}
+
+/**
+ * The view once `session` shows `sub` — the sub-tab row's click, and every ask. A request tab that is
+ * no longer open (closed, or closed itself) shows the Terminal instead.
+ */
+export function showSubTab(v: PageView, session: string, sub: SubTab): PageView {
+  const subs = withSubTab(v.subs, session, hasSubTab(v, session, sub) ? sub : "terminal");
+  return subs === v.subs ? v : { ...v, subs };
+}
+
+/**
+ * The view once `session`'s tab for `shows.id` shows `shows`: the tab it has, changed in place (a
+ * review that ran becomes its output, a decline holds the request), or a new tab after the others —
+ * the oldest closing first beyond `MAX_REQUEST_TABS`. A tab whose request was ended and seen and that
+ * now shows something else starts unseen again. Which sub-tab is shown is not changed here, except
+ * that a session left on a tab this closed shows the Terminal.
+ */
+export function withRequestTab(v: PageView, session: string, shows: ReviewOverlay): PageView {
+  const tabs = requestTabsOf(v, session);
+  const at = tabs.findIndex((t) => t.id === shows.id);
+  const was = tabs[at];
+  const tab: RequestTab = { ...shows, seen: was !== undefined && was.kind === shows.kind ? was.seen : false };
+  if (was !== undefined) {
+    const next = [...tabs];
+    next[at] = tab;
+    return { ...v, reqs: new Map(v.reqs).set(session, next) };
+  }
+  const next = [...tabs, tab];
+  const closed = next.slice(0, Math.max(0, next.length - MAX_REQUEST_TABS));
+  let out: PageView = { ...v, reqs: new Map(v.reqs).set(session, next.slice(-MAX_REQUEST_TABS)) };
+  for (const c of closed) out = leftClosed(out, session, c.id);
+  return out;
+}
+
+/** The view once `session`'s tab for request `id` is closed (its ×): the Terminal if it was shown. */
+export function closeRequestTab(v: PageView, session: string, id: string): PageView {
+  const tabs = requestTabsOf(v, session);
+  if (!tabs.some((t) => t.id === id)) return v;
+  const rest = tabs.filter((t) => t.id !== id);
+  const reqs = new Map(v.reqs);
+  if (rest.length === 0) reqs.delete(session);
+  else reqs.set(session, rest);
+  return leftClosed({ ...v, reqs }, session, id);
+}
+
+/** A session left on request `id`'s tab, which has closed, shows the Terminal. */
+function leftClosed(v: PageView, session: string, id: string): PageView {
+  return v.subs.get(session) === requestKey(id) ? { ...v, subs: withSubTab(v.subs, session, "terminal") } : v;
+}
+
+/**
+ * The view once the requests move or the screen changes — SessionsTab's request-tab effect is exactly
+ * this. A tab `onScreen` (the session shown, on that sub-tab, with the Sessions tab showing) whose
+ * request has `ended` is marked seen; a seen tab not on screen closes itself. So a tab is never closed
+ * under the operator's eyes, and one whose ending they have not looked at stays. `v` itself when
+ * nothing changed.
+ */
+export function settleRequestTabs(
+  v: PageView,
+  onScreen: { readonly session: string; readonly sub: SubTab } | undefined,
+  ended: (id: string) => boolean,
+): PageView {
+  let out = v;
+  for (const [session, tabs] of v.reqs) {
+    for (const t of tabs) {
+      const shown = onScreen !== undefined && onScreen.session === session && onScreen.sub === requestKey(t.id);
+      if (shown && !t.seen && ended(t.id)) {
+        const now = requestTabsOf(out, session).map((x) => (x.id === t.id ? { ...x, seen: true } : x));
+        out = { ...out, reqs: new Map(out.reqs).set(session, now) };
+      } else if (!shown && t.seen) {
+        out = closeRequestTab(out, session, t.id);
+      }
+    }
+  }
+  return out;
 }
 
 /** A task's or a plan's timeline, which the History sub-tab shows in place of the session's own history. */
@@ -69,9 +201,11 @@ export interface PageView {
   readonly subs: ReadonlyMap<string, SubTab>;
   readonly tasks: ReadonlyMap<string, string>;
   readonly other: OtherTimeline | undefined;
+  /** Each session's request tabs, oldest first; a session with none has no entry. */
+  readonly reqs: ReadonlyMap<string, readonly RequestTab[]>;
 }
 
-export const EMPTY_VIEW: PageView = { subs: new Map(), tasks: new Map(), other: undefined };
+export const EMPTY_VIEW: PageView = { subs: new Map(), tasks: new Map(), other: undefined, reqs: new Map() };
 
 /** A request to show a session: a jump, or *Back* restoring a place (`restoreOf`). */
 export interface SessionAsk {
@@ -79,16 +213,23 @@ export interface SessionAsk {
   readonly sub?: SubTab;
   readonly task?: string;
   readonly timeline?: { readonly scope: string; readonly id: string };
+  /** A request's review or output to open in its tab (*Review & run*, *Output*); its tab is shown. */
+  readonly request?: { readonly kind: "review" | "output"; readonly id: string };
 }
 
 /**
  * The view once a session is asked for — SessionsTab's session-request effect is exactly this, then
- * picking the session. The sub-tab and task it names, and History's timeline set to the one it names:
- * **none unless it names one**, so *Back* to a session's History shows the session's own history.
+ * picking the session. A request it names opens in its tab (`withRequestTab`), which is shown; else
+ * the sub-tab it names (a request tab no longer open shows the Terminal). The task it names, and
+ * History's timeline set to the one it names: **none unless it names one**, so *Back* to a session's
+ * History shows the session's own history.
  */
 export function afterSessionAsk(v: PageView, req: SessionAsk): PageView {
+  const opened = req.request === undefined ? v : withRequestTab(v, req.session, { kind: req.request.kind, id: req.request.id });
+  const sub = req.request === undefined ? req.sub : requestKey(req.request.id);
+  const shown = sub === undefined ? opened : showSubTab(opened, req.session, sub);
   return {
-    subs: req.sub === undefined ? v.subs : withSubTab(v.subs, req.session, req.sub),
+    ...shown,
     tasks: req.task === undefined ? v.tasks : new Map(v.tasks).set(req.session, req.task),
     other: otherOf(req.timeline),
   };
@@ -141,7 +282,8 @@ export function restoreOf(place: {
 export type TimelineScopeName = "session" | "task" | "plan";
 
 /**
- * Which page covers the terminal: the session's sub-tab other than the Terminal; with no session
+ * Which page covers the terminal: the session's sub-tab other than the Terminal (a request tab
+ * included, drawn in the same place as the others and never over the sub-tab row); with no session
  * selected, a task's or plan's timeline a link asked for (History), so it has somewhere to draw.
  */
 export function pageOf(hasSession: boolean, sub: SubTab, other: OtherTimeline | undefined): SubTab | undefined {
@@ -160,6 +302,8 @@ export function sessionPlace(s: {
   readonly task: string | undefined;
   readonly other: OtherTimeline | undefined;
   readonly name: string | undefined;
+  /** The session's request tabs, to name the one it is on. */
+  readonly tabs?: readonly RequestTab[];
 }): {
   readonly tab: "sessions";
   readonly session?: string;
@@ -168,7 +312,7 @@ export function sessionPlace(s: {
   readonly timeline?: OtherTimeline;
   readonly label?: string;
 } {
-  const label = s.name === undefined ? undefined : s.sub === "terminal" ? s.name : `${s.name} · ${SUB_TAB_LABEL[s.sub]}`;
+  const label = s.name === undefined ? undefined : s.sub === "terminal" ? s.name : `${s.name} · ${subTabLabel(s.sub, s.tabs)}`;
   const task = s.page === "work" ? s.task : undefined;
   const other = s.page === "history" ? s.other : undefined;
   return {
@@ -178,6 +322,21 @@ export function sessionPlace(s: {
     ...(other === undefined ? {} : { timeline: other }),
     ...(label === undefined ? (other === undefined ? {} : { label: "a timeline" }) : { label }),
   };
+}
+
+/**
+ * Whether a recorded Sessions-tab place still exists, for *Back* to skip the ones that do not — the
+ * tab reports exactly this: a place with no session always does; one with a session, while the
+ * session is still `known` and the sub-tab it was on is still open (a request tab that has closed is
+ * gone).
+ */
+export function sessionPlaceExists(
+  v: PageView,
+  p: { readonly session?: string; readonly sub?: SubTab },
+  known: (session: string) => boolean,
+): boolean {
+  if (p.session === undefined) return true;
+  return (p.sub === undefined || hasSubTab(v, p.session, p.sub)) && known(p.session);
 }
 
 /** What a jump into a session shows. */

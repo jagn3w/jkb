@@ -15,7 +15,7 @@ import {
 
 import { NeedsRail, OutputView, ReviewRun } from "../executions/RequestsPane";
 import { useRequests } from "../executions/RequestsProvider";
-import { afterDecline, afterRun, reviewKey, reviewTarget } from "../executions/review";
+import { afterDecline, afterRun, reviewKey, reviewTarget, type ReviewOverlay } from "../executions/review";
 import { SessionHistoryPanel, TimelinePane, useHistoryJump } from "../executions/TimelinePane";
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
@@ -32,22 +32,30 @@ import { checkAgain, registryReread } from "../sessions/sweep";
 import { TerminalArea } from "../sessions/TerminalArea";
 import { WorkPage } from "../sessions/WorkPage";
 import {
-  SUB_TABS,
-  SUB_TAB_LABEL,
   branchWords,
   EMPTY_VIEW,
   afterSessionAsk,
   afterTimelineAsk,
+  closeRequestTab,
+  sessionPlaceExists,
   pageOf,
   railOf,
+  requestIdOf,
+  requestKey,
+  requestTabsOf,
   sessionPlace,
+  settleRequestTabs,
+  showSubTab,
   subTabBadges,
   subTabFor,
+  subTabLabel,
   subTabOf,
-  withSubTab,
+  subTabsOf,
+  withRequestTab,
   type Badge,
   type PageView,
   type Rail,
+  type RequestTab,
   type SubTab,
 } from "../sessions/work";
 import { mayBeLive, type TerminalEntry } from "../terminal/state";
@@ -79,12 +87,6 @@ const SELECTED_KEY = "jkb.app.sessions.selected";
 /** What a session's directory says, read from git's files by main: its checkout, or why not. */
 type PlaceRead = { readonly ok: true; readonly place: GitPlace } | { readonly ok: false; readonly gone: boolean };
 
-/** What floats over the session's page, never resizing the terminal: a request's review, or a run's output. */
-type Overlay =
-  /** `held`: the request as the review last acted on it, shown once it has left the open list. */
-  { readonly kind: "review"; readonly id: string; readonly held?: ExecView } | { readonly kind: "output"; readonly id: string };
-
-
 const clock = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 /**
@@ -101,9 +103,10 @@ const clock = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour
  * resized: its size depends on the window alone. Beside it a fixed-width **needs-you rail** holds
  * only what needs the operator now, and keeps its width when it holds nothing. Each session
  * remembers its sub-tab in the window; a jump to a session's task, run or event opens the sub-tab
- * that shows it, through `navigation.ts`, recorded for *Back*. Overlays — a request's review, a run's
- * output — float over the page and never resize the terminal. Nothing takes keyboard focus on its
- * own: a new request or a state change only moves a dot.
+ * that shows it, through `navigation.ts`, recorded for *Back*. A request's review or a run's output
+ * opens in a **request tab** of its own after Agents & rules ("A run request opened for review is a
+ * sub-tab of its own"), a page like the others: nothing is drawn over the sub-tab row or the pages.
+ * Nothing takes keyboard focus on its own: a new request or a state change only moves a dot.
  *
  * The registry is re-read on Refresh and whenever a notification moves, as before; the requests are
  * live by `exec/requests` (`RequestsProvider`).
@@ -123,14 +126,15 @@ export function SessionsTab(): React.JSX.Element {
   const [cards, setCards] = useState<ReadonlyMap<string, SessionCard>>(new Map());
   const [selected, setSelected] = useState<string | undefined>(undefined);
   const [pinned, setPinned] = useState<readonly string[]>([]);
-  /** Each session's sub-tab, in this window. */
   /**
-   * Each session's sub-tab, the task each one's Work shows, and the timeline History shows: one
-   * state, moved only by `work.ts`'s pure steps (`afterSessionAsk`, `afterTimelineAsk`).
+   * Each session's sub-tab, the task each one's Work shows, the timeline History shows, and each
+   * session's request tabs: one state, moved only by `work.ts`'s pure steps (`afterSessionAsk`,
+   * `afterTimelineAsk`, `showSubTab`, `withRequestTab`, `closeRequestTab`, `settleRequestTabs`).
    */
   const [view, setView] = useState<PageView>(EMPTY_VIEW);
   const { subs, tasks: workTasks, other } = view;
-  const [overlay, setOverlay] = useState<Overlay | undefined>(undefined);
+  const viewRef = useRef(view);
+  viewRef.current = view;
   const [more, setMore] = useState(false);
   /** The sessions this window ended, shown ended at once (`withAppEnded`). */
   const [appEnded, setAppEnded] = useState<AppEnded>(new Map());
@@ -167,7 +171,6 @@ export function SessionsTab(): React.JSX.Element {
       setView((v) => (v.other === undefined ? v : { ...v, other: undefined }));
       const owner = paneRef.current.find((e) => e.spec.sessionUuid === session && (e.status.kind === "starting" || e.status.kind === "running"));
       if (owner !== undefined) selectTerminal(owner.key);
-      setOverlay(undefined);
       try {
         window.localStorage.setItem(SELECTED_KEY, session);
       } catch {
@@ -339,7 +342,9 @@ export function SessionsTab(): React.JSX.Element {
   const shownSession = row?.session;
   const sub: SubTab = subTabOf(subs, shownSession);
   const workTask = shownSession === undefined ? undefined : workTasks.get(shownSession);
-  const showSub = useCallback((session: string, tab: SubTab) => setView((v) => ({ ...v, subs: withSubTab(v.subs, session, tab) })), []);
+  const showSub = useCallback((session: string, tab: SubTab) => setView((v) => showSubTab(v, session, tab)), []);
+  /** The shown session's request tabs, oldest first. */
+  const reqTabs = requestTabsOf(view, shownSession);
 
   // Where the tab is, for the top bar's *Back*: the session shown, its sub-tab, and the task or the
   // timeline that sub-tab shows. A session the tab can no longer show (gone from the registry, no
@@ -351,18 +356,18 @@ export function SessionsTab(): React.JSX.Element {
   // Until the registry has been read, nothing is known to be gone.
   const listed = listing.kind === "loaded";
   useEffect(() => {
-    const exists = (p: { readonly session?: string }): boolean =>
-      p.session === undefined ||
-      !listed ||
-      rows.some((r) => r.session === p.session) ||
-      paneRef.current.some((e) => e.spec.sessionUuid === p.session);
-    here(sessionPlace({ session: shownSession, sub, page, task: workTask, other, name: shownName }), exists);
-  }, [here, shownSession, shownName, sub, page, workTask, other, rows, listed]);
+    // A request tab that has closed is a place that is gone, as is a session no longer known.
+    const exists = (p: { readonly session?: string; readonly sub?: SubTab }): boolean =>
+      sessionPlaceExists(
+        viewRef.current,
+        p,
+        (s) => !listed || rows.some((r) => r.session === s) || paneRef.current.some((e) => e.spec.sessionUuid === s),
+      );
+    here(sessionPlace({ session: shownSession, sub, page, task: workTask, other, name: shownName, tabs: reqTabs }), exists);
+  }, [here, shownSession, shownName, sub, page, workTask, other, rows, listed, reqTabs]);
 
   // *Back*, and a session another tab (or this tab's rail) asked for: picked, on the sub-tab named.
   const sessionAsked = useRef(0);
-  const viewRef = useRef(view);
-  viewRef.current = view;
   useEffect(() => {
     const req = nav.sessionRequest;
     if (req === undefined || req.seq === sessionAsked.current) return;
@@ -388,14 +393,16 @@ export function SessionsTab(): React.JSX.Element {
     setView(step.view);
   }, [nav.timelineRequest, pick, shownSession]);
 
+  // A request tab closes itself once its request has ended and that has been on screen, as soon as it
+  // is no longer on screen (`settleRequestTabs`). A request is known ended once the ended list has it,
+  // or the open list was read whole and no longer has it.
+  const { open: openRequests, ended: endedRequests, openCut } = requests;
+  const onScreenSub = shown && shownSession !== undefined ? sub : undefined;
   useEffect(() => {
-    if (overlay === undefined) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === "Escape" && shown) setOverlay(undefined);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [overlay, shown]);
+    if (openRequests === undefined) return;
+    const ended = (id: string): boolean => endedRequests.some((v) => v.id === id) || (!openCut && !openRequests.some((v) => v.id === id));
+    setView((v) => settleRequestTabs(v, shownSession === undefined || onScreenSub === undefined ? undefined : { session: shownSession, sub: onScreenSub }, ended));
+  }, [openRequests, endedRequests, openCut, shownSession, onScreenSub]);
 
   const refresh = (): void => {
     needs.refresh();
@@ -410,7 +417,15 @@ export function SessionsTab(): React.JSX.Element {
   const sessionRequests: readonly ExecView[] = row === undefined ? [] : (requests.open ?? []).filter((v) => v.session === row.session);
   const { openTask } = useJump(row?.session);
   const historyJump = useHistoryJump();
-  const onHistoryJump = (link: RowLink): void => (link.kind === "run" ? setOverlay({ kind: "output", id: link.id }) : historyJump(link));
+  /**
+   * *Review & run* or *Output*: the request opens in its own tab of the session shown — with none
+   * shown, of the request's own session when the window knows it — a jump recorded for *Back*.
+   */
+  const openRequest = (kind: "review" | "output", id: string): void => {
+    const session = row?.session ?? [...(requests.open ?? []), ...requests.ended].find((v) => v.id === id)?.session;
+    if (session !== undefined) nav.openSession(session, { request: { kind, id } });
+  };
+  const onHistoryJump = (link: RowLink): void => (link.kind === "run" ? openRequest("output", link.id) : historyJump(link));
   // The session's checkout, as main read it from git's files: where *Shell here* opens.
   const place = row === undefined ? undefined : places.get(row.cwd);
   const shellRoot = place?.ok === true ? place.place.root : undefined;
@@ -441,7 +456,6 @@ export function SessionsTab(): React.JSX.Element {
     setAppEnded((was) => new Map(was).set(session, Date.now()));
     void load();
   };
-  const reviewed = overlay?.kind === "review" ? reviewTarget(requests.open, overlay) : undefined;
   const rail: Rail | undefined =
     row === undefined ? undefined : railOf({ session: row.session, open: requests.open ?? [], ended: requests.ended, unseen: requests.unseen, card });
   const badges = rail === undefined ? {} : subTabBadges(rail);
@@ -583,7 +597,16 @@ export function SessionsTab(): React.JSX.Element {
           )}
         </div>
         <div className="session-subtabs-slot">
-          {row !== undefined && <SubTabRow sub={sub} badges={badges} onPick={(t) => showSub(row.session, t)} />}
+          {row !== undefined && (
+            <SubTabRow
+              sub={sub}
+              subs={subTabsOf(view, row.session)}
+              tabs={reqTabs}
+              badges={badges}
+              onPick={(t) => showSub(row.session, t)}
+              onClose={(id) => setView((v) => closeRequestTab(v, row.session, id))}
+            />
+          )}
         </div>
         <div className="session-body">
           <div className="session-stage">
@@ -624,8 +647,8 @@ export function SessionsTab(): React.JSX.Element {
               <NeedsRail
                 session={row.session}
                 rail={rail}
-                onReview={(id) => setOverlay({ kind: "review", id })}
-                onOutput={(id) => setOverlay({ kind: "output", id })}
+                onReview={(id) => openRequest("review", id)}
+                onOutput={(id) => openRequest("output", id)}
                 onTask={openWorkTask}
                 onSession={(s) => {
                   pick(s);
@@ -634,8 +657,8 @@ export function SessionsTab(): React.JSX.Element {
               />
             )}
           </aside>
-          {page !== undefined && (
-            <div className="subtab-page" role="tabpanel" id={`session-sub-${page}`} aria-label={SUB_TAB_LABEL[page]}>
+          {page !== undefined && requestIdOf(page) === undefined && (
+            <div className="subtab-page" role="tabpanel" id={`session-sub-${page}`} aria-label={subTabLabel(page)}>
               {row !== undefined && page === "work" && (
                 <WorkPage
                   card={card}
@@ -668,7 +691,7 @@ export function SessionsTab(): React.JSX.Element {
                         show={other}
                         shown={shown}
                         naming={(s) => ({ name: names.get(s), card: cards.get(s) })}
-                        onRun={(id) => setOverlay({ kind: "output", id })}
+                        onRun={(id) => openRequest("output", id)}
                       />
                     )}
                   </div>
@@ -680,50 +703,55 @@ export function SessionsTab(): React.JSX.Element {
               )}
             </div>
           )}
-          {overlay !== undefined && (
-            <div className="session-overlay" role="dialog" aria-label={overlay.kind === "review" ? "Review & run" : "Output"}>
-              {overlay.kind === "review" &&
-                (reviewed === undefined ? (
-                  <div className="overlay-body">
-                    <p className="muted">That request is no longer waiting.</p>
-                    <button type="button" className="bar-button" onClick={() => setOverlay(undefined)}>
-                      Close
-                    </button>
-                  </div>
-                ) : (
-                  // Keyed by the request: another request's review starts from nothing.
-                  <ReviewRun
-                    key={reviewKey(overlay)}
-                    request={reviewed}
-                    onClose={() => setOverlay(undefined)}
-                    onStarted={(id) => setOverlay(afterRun(id))}
-                    onDeclined={(v) => setOverlay(afterDecline(v))}
-                  />
-                ))}
-              {overlay.kind === "output" && <OutputView key={reviewKey(overlay)} id={overlay.id} onClose={() => setOverlay(undefined)} />}
-            </div>
-          )}
+          {/* The shown session's request tabs: pages like the others, each kept mounted while its
+              session is shown (a review keeps its preview and its note across a look at the
+              Terminal), and hidden unless it is the sub-tab shown. */}
+          {row !== undefined &&
+            reqTabs.map((tab) => (
+              <RequestPage
+                key={tab.id}
+                tab={tab}
+                hidden={page !== requestKey(tab.id)}
+                open={requests.open}
+                onClose={() => setView((v) => closeRequestTab(v, row.session, tab.id))}
+                onShows={(shows) => setView((v) => withRequestTab(v, row.session, shows))}
+              />
+            ))}
         </div>
       </section>
     </div>
   );
 }
 
-/** The sub-tab row: Terminal · Work · History · Agents & rules, each with its count or dot. */
+/**
+ * The sub-tab row: Terminal · Work · History · Agents & rules, each with its count or dot, then the
+ * session's request tabs ("exec-312 · review"), each with its × — a framed button beside its tab,
+ * never inside it.
+ */
 export function SubTabRow({
   sub,
+  subs,
+  tabs,
   badges,
   onPick,
+  onClose,
 }: {
   readonly sub: SubTab;
+  /** The session's sub-tabs in row order (`subTabsOf`): the fixed four, then its request tabs. */
+  readonly subs: readonly SubTab[];
+  readonly tabs: readonly RequestTab[];
   readonly badges: Partial<Record<SubTab, Badge>>;
   readonly onPick: (tab: SubTab) => void;
+  /** A request tab's ×: closes it. */
+  readonly onClose: (id: string) => void;
 }): React.JSX.Element {
   return (
     <div className="session-subtabs" role="tablist" aria-label="Session">
-      {SUB_TABS.map((t) => {
+      {subs.map((t) => {
         const b = badges[t];
-        return (
+        const id = requestIdOf(t);
+        const label = subTabLabel(t, tabs);
+        const button = (
           <button
             key={t}
             type="button"
@@ -734,7 +762,13 @@ export function SubTabRow({
             data-active={sub === t || undefined}
             onClick={() => onPick(t)}
           >
-            {SUB_TAB_LABEL[t]}
+            {id === undefined ? (
+              label
+            ) : (
+              <Explained text={EXPLAIN.sessions.requestTab} focusable={false}>
+                {label}
+              </Explained>
+            )}
             {b !== undefined && (
               <Explained text={EXPLAIN.sessions.badge(t, b)} focusable={false} mark={b.kind === "dot"}>
                 {b.kind === "count" ? (
@@ -748,7 +782,69 @@ export function SubTabRow({
             )}
           </button>
         );
+        return id === undefined ? (
+          button
+        ) : (
+          <span key={t} className="subtab-request">
+            {button}
+            <button
+              type="button"
+              className="bar-button subtab-close"
+              aria-label={`Close ${label}`}
+              aria-description={EXPLAIN.sessions.requestTabClose}
+              onClick={() => onClose(id)}
+            >
+              ×
+            </button>
+          </span>
+        );
       })}
+    </div>
+  );
+}
+
+/**
+ * A request tab's page (the Sessions tab design, "A run request opened for review is a sub-tab of its
+ * own"): the request's review, or its run's output — keyed by the request, so another request's
+ * review starts from nothing (`reviewKey`). Run takes the nonce of the preview on screen, as before:
+ * only where the review is drawn has changed. `onShows`: the tab shows something else (a run began:
+ * its output; a decline went through: the request held as declined).
+ */
+export function RequestPage({
+  tab,
+  hidden,
+  open,
+  onClose,
+  onShows,
+}: {
+  readonly tab: RequestTab;
+  readonly hidden: boolean;
+  readonly open: readonly ExecView[] | undefined;
+  readonly onClose: () => void;
+  readonly onShows: (shows: ReviewOverlay) => void;
+}): React.JSX.Element {
+  const key = requestKey(tab.id);
+  const reviewed = tab.kind === "review" ? reviewTarget(open, tab) : undefined;
+  return (
+    <div className="subtab-page request-page" role="tabpanel" id={`session-sub-${key}`} aria-label={subTabLabel(key, [tab])} hidden={hidden}>
+      {tab.kind === "review" &&
+        (reviewed === undefined ? (
+          <div className="overlay-body">
+            <p className="muted">That request is no longer waiting.</p>
+            <button type="button" className="bar-button" onClick={onClose}>
+              Close
+            </button>
+          </div>
+        ) : (
+          <ReviewRun
+            key={reviewKey(tab)}
+            request={reviewed}
+            onClose={onClose}
+            onStarted={(id) => onShows(afterRun(id))}
+            onDeclined={(v) => onShows(afterDecline(v))}
+          />
+        ))}
+      {tab.kind === "output" && <OutputView key={reviewKey(tab)} id={tab.id} onClose={onClose} />}
     </div>
   );
 }
