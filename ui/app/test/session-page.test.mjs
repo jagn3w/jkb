@@ -278,11 +278,11 @@ test("no sub-tab switch unmounts the terminal pane: it is mounted once, uncondit
   assert.equal((tab.match(/<TerminalPane \/>/g) ?? []).length, 1, "one terminal pane");
   assert.match(
     tab,
-    /<div className="session-stage">\s*\{\/\*[\s\S]*?\*\/\}\s*<TerminalPane \/>/,
+    /<div className="session-stage" inert=\{covered\}>\s*\{\/\*[\s\S]*?\*\/\}\s*<TerminalPane \/>/,
     "the stage's first child, behind no condition",
   );
   // The pane's slot does not depend on the sub-tab: the page is a sibling drawn over the body.
-  const stage = tab.slice(tab.indexOf('<div className="session-stage">'), tab.indexOf('<aside className="needs-rail"'));
+  const stage = tab.slice(tab.indexOf('<div className="session-stage" inert={covered}>'), tab.indexOf('<aside className="needs-rail"'));
   assert.doesNotMatch(stage, /\bsub [!=]==|\bsub\)|\{sub\}/, "nothing in the stage reads the sub-tab");
   assert.match(tab, /const page = pageOf\(row !== undefined, sub, other\);/);
   assert.match(tab, /\{page !== undefined && requestIdOf\(page\) === undefined && \(\s*<div className="subtab-page"/);
@@ -299,7 +299,7 @@ test("the rail keeps its width when empty: the body's columns are the stage and 
   assert.match(css, /\.needs-rail \{\s*width: var\(--rail-width\);/);
   const tab = read("tabs", "SessionsTab.tsx");
   // The rail is drawn for every state — no session, an empty rail — so the column never collapses.
-  assert.match(tab, /<aside className="needs-rail" aria-label="Needs you">\s*\{row === undefined \|\| rail === undefined \? \(\s*<p className="muted rail-empty">Nothing needs you<\/p>/);
+  assert.match(tab, /<aside className="needs-rail" aria-label="Needs you" inert=\{covered\}>\s*\{row === undefined \|\| rail === undefined \? \(\s*<p className="muted rail-empty">Nothing needs you<\/p>/);
   const pane = read("executions", "RequestsPane.tsx");
   assert.match(pane, /rail\.count === 0 && <p className="muted rail-empty">Nothing needs you<\/p>/);
 });
@@ -602,6 +602,19 @@ test("nothing covers the sub-tab row: no overlay, and a request tab is a page un
     if (/session-header-slot|session-subtabs-slot|session-menu|more-sessions/.test(sel)) continue;
     assert.ok(Number(m[2]) < z(".session-subtabs-slot"), `${sel} could cover the sub-tab row`);
   }
+});
+
+test("what a page covers is inert: no Tab, click or Enter reaches the rail or the terminal under it", () => {
+  assert.equal(w.coveredInert(undefined), false, "the Terminal sub-tab: the stage and the rail are live");
+  for (const page of ["work", "history", "agents", "request:exec-1"]) assert.equal(w.coveredInert(page), true, page);
+  assert.equal(w.coveredInert(w.pageOf(true, "terminal", undefined)), false);
+  assert.equal(w.coveredInert(w.pageOf(false, "terminal", { scope: "task", id: "t" })), true, "a timeline with no session covers them too");
+  const tab = read("tabs", "SessionsTab.tsx");
+  assert.match(tab, /const page = pageOf\(row !== undefined, sub, other\);\s*\/\/[^\n]*\n\s*const covered = coveredInert\(page\);/);
+  // Inert, never unmounted or hidden: the terminal pane keeps its size; only its reach goes.
+  assert.match(tab, /<div className="session-stage" inert=\{covered\}>/);
+  assert.match(tab, /<aside className="needs-rail" aria-label="Needs you" inert=\{covered\}>/);
+  assert.equal((tab.match(/inert=\{/g) ?? []).length, 2, "the pages themselves and the sub-tab row are never inert");
 });
 
 test("the tab-wide notices float below the sub-tab row, never over it", () => {

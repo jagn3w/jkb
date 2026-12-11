@@ -39,6 +39,7 @@ import {
   afterSessionAsk,
   afterTimelineAsk,
   closeRequestTab,
+  coveredInert,
   sessionPlaceExists,
   pageOf,
   railOf,
@@ -377,6 +378,8 @@ export function SessionsTab(): React.JSX.Element {
   const shownName = row === undefined ? undefined : nameFor(row);
   // The page over the terminal: a sub-tab, or — with no session — a timeline a link asked for.
   const page = pageOf(row !== undefined, sub, other);
+  // What the page covers is inert while it is covered (`coveredInert`).
+  const covered = coveredInert(page);
   const { here } = nav;
   // Until the registry has been read, nothing is known to be gone.
   const listed = listing.kind === "loaded";
@@ -648,7 +651,7 @@ export function SessionsTab(): React.JSX.Element {
           )}
         </div>
         <div className="session-body">
-          <div className="session-stage">
+          <div className="session-stage" inert={covered}>
             {/* Always mounted while the tab is: each session's screen is put in it once and never moved.
                 Everything else in this area covers it — the other sub-tabs included — and nothing here
                 unmounts it. */}
@@ -679,7 +682,7 @@ export function SessionsTab(): React.JSX.Element {
             )}
           </div>
           {/* The rail: a fixed width whatever it holds, so the terminal's size never depends on it. */}
-          <aside className="needs-rail" aria-label="Needs you">
+          <aside className="needs-rail" aria-label="Needs you" inert={covered}>
             {row === undefined || rail === undefined ? (
               <p className="muted rail-empty">Nothing needs you</p>
             ) : (

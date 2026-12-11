@@ -328,6 +328,15 @@ export function pageOf(hasSession: boolean, sub: SubTab, other: OtherTimeline | 
 }
 
 /**
+ * Whether what a page covers — the stage (the terminal pane, mounted and sized as ever) and the rail —
+ * is inert: whenever a page is shown over them. Covered, nothing under it can be reached by the
+ * keyboard, clicked, or read out: no Tab onto a rail button, no Enter into a hidden terminal.
+ */
+export function coveredInert(page: SubTab | undefined): boolean {
+  return page !== undefined;
+}
+
+/**
  * Where the Sessions tab is, for *Back*: the session and its sub-tab, the task Work shows, and the
  * timeline History shows — whatever the page shows is in the place, so *Back* restores it exactly.
  */
