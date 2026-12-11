@@ -401,6 +401,26 @@ test("the approval peek scrolls inside its own box, so a long passage never draw
   assert.match(pane, /<EscapedPre text=\{peek\.text\} className="request-peek-text" \/>/, "the card and the Review & run overlay both draw it through this one class");
 });
 
+test("a request card's second line wraps its actions below the facts, never squeezing the facts", () => {
+  // Operator report 2026-12-11: in the rail, below the command, the target, directory and expiry ran
+  // together as ellipses left of Peek -- one unwrapping line with three buttons on it.
+  const css = fs.readFileSync(path.join(renderer, "styles", "executions.css"), "utf8");
+  const wraps = [...css.matchAll(/\.request-where \{([^}]*)\}/g)].map((m) => m[1]).join("\n");
+  assert.match(wraps, /flex-wrap: wrap;/, "the line wraps");
+  const actions = /\.request-actions \{([^}]*)\}/.exec(css);
+  assert.ok(actions, "the actions have a rule");
+  assert.match(actions[1], /margin-left: auto;/, "pushed right, on the facts' line or a row of their own");
+  const pane = fs.readFileSync(path.join(renderer, "executions", "RequestsPane.tsx"), "utf8");
+  const card = pane.slice(pane.indexOf("function RequestCard"), pane.indexOf("function RunRow"));
+  assert.ok(card.length > 0, "the card is found");
+  const group = card.slice(card.indexOf('<span className="request-actions">'));
+  assert.ok(card.includes('<span className="request-actions">'), "the actions are one group");
+  for (const b of ["Peek", "Jump", "Review &amp; run"]) {
+    assert.ok(group.indexOf(b) < group.indexOf("</span>\n      </p>"), `${b} is inside the group`);
+  }
+  assert.ok(!card.includes('className="spacer"'), "no spacer, which wrapped alone and left the buttons on the left");
+});
+
 test("an Ended or Live elsewhere session shows its actions before its task list, and the cover scrolls", () => {
   // Measured 2026-12-11: a coordinator session holding dozens of tasks showed "Ended." with no
   // Resume here — the task list came first and pushed the button below the area, which clips.

@@ -224,20 +224,23 @@ function RequestCard({ request, session, onReview }: { readonly request: ExecVie
             <Explained text={EXPLAIN.requests.expires}>{view.expiresIn}</Explained>
           </span>
         )}
-        <span className="spacer" />
-        {summary?.peek !== undefined && (
-          <button type="button" className="bar-button" aria-expanded={peeking} onClick={() => setPeeking(!peeking)}>
-            Peek
+        {/* The actions are one group pushed to the right, and the line wraps: in the narrow rail they
+            drop below the facts rather than squeezing them into run-together ellipses. */}
+        <span className="request-actions">
+          {summary?.peek !== undefined && (
+            <button type="button" className="bar-button" aria-expanded={peeking} onClick={() => setPeeking(!peeking)}>
+              Peek
+            </button>
+          )}
+          {summary?.jump !== undefined && (
+            <button type="button" className="link" data-leaves onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
+              Jump
+            </button>
+          )}
+          <button type="button" className="bar-button primary" onClick={onReview}>
+            Review &amp; run
           </button>
-        )}
-        {summary?.jump !== undefined && (
-          <button type="button" className="link" data-leaves onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
-            Jump
-          </button>
-        )}
-        <button type="button" className="bar-button primary" onClick={onReview}>
-          Review &amp; run
-        </button>
+        </span>
       </p>
       {peeking && summary?.peek !== undefined && <Peek peek={summary.peek} />}
     </article>
