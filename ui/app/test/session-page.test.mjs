@@ -585,29 +585,111 @@ test("nothing covers the sub-tab row: no overlay, and a request tab is a page un
   assert.match(main, /onReview=\{\(id\) => openRequest\("review", id\)\}/);
   assert.match(main, /onOutput=\{\(id\) => openRequest\("output", id\)\}/);
   assert.match(main, /onRun=\{\(id\) => openRequest\("output", id\)\}/);
-  assert.match(tab, /nav\.openSession\(session, \{ request: \{ kind, id \} \}\)/, "opening a request is a jump through navigation.ts");
+  assert.match(tab, /nav\.openSession\(row\.session, \{ request: \{ kind, id \} \}\)/, "opening a request is a jump through navigation.ts");
   assert.match(tab, /className="subtab-page request-page" role="tabpanel"/, "a request tab's page is a sub-tab page");
   assert.match(tab, /subs=\{subTabsOf\(view, row\.session\)\}/, "the row draws subTabsOf");
   assert.match(tab, /setView\(\(v\) => settleRequestTabs\(v, /, "the request-tab effect is settleRequestTabs");
   assert.match(tab, /onClose=\{\(id\) => setView\(\(v\) => closeRequestTab\(v, row\.session, id\)\)\}/);
   assert.match(tab, /className="bar-button subtab-close"/, "the × is a framed button");
-  assert.match(tab, /const showSub = useCallback\(\(session: string, tab: SubTab\) => setView\(\(v\) => showSubTab\(v, session, tab\)\), \[\]\);/, "a click on the row is showSubTab");
+  assert.match(tab, /const showSub = useCallback\(\s*\(session: string, tab: SubTab\) => \{\s*setView\(\(v\) => showSubTab\(v, session, tab\)\);/, "a click on the row is showSubTab");
   assert.match(tab, /onPick=\{\(t\) => showSub\(row\.session, t\)\}/);
   // Every page sits under the sub-tab row: the row's slot stacks above anything in the body.
   const z = (sel) => Number(new RegExp(`${sel.replace(".", "\\.")} \\{[^}]*?z-index: (\\d+);`).exec(css)?.[1]);
   assert.ok(z(".session-subtabs-slot") > z(".subtab-page"), "the row is above every page");
   for (const m of css.matchAll(/([^{}]+)\{[^}]*z-index: (\d+);/g)) {
     const sel = m[1].trim();
-    // The header's own popovers open downward from above the row; the tab-wide notices are not
-    // the session's (a follow-up: they float over the header).
-    if (/session-header-slot|session-subtabs-slot|session-menu|more-sessions|sessions-notices/.test(sel)) continue;
+    // The header's own popovers and More sessions open downward from above the row, by the operator.
+    if (/session-header-slot|session-subtabs-slot|session-menu|more-sessions/.test(sel)) continue;
     assert.ok(Number(m[2]) < z(".session-subtabs-slot"), `${sel} could cover the sub-tab row`);
   }
 });
 
+test("the tab-wide notices float below the sub-tab row, never over it", () => {
+  const css = read("styles", "sessions.css");
+  assert.match(css, /\.session-strip \{[^}]*height: 40px;/);
+  assert.match(css, /\.sessions-notices \{\s*position: absolute;\s*top: calc\(40px \+ 34px \+ 30px\);/, "the strip, the header line and the row above it");
+});
+
+test("a read that missed a running request in both lists never closes its tab: only a lasting end counts", () => {
+  const win = sessionsWindow();
+  win.openSession("S");
+  win.openRequest("output", "exec-1");
+  let ended = true; // the racy read: pending to running, in neither list
+  win.settle(() => ended);
+  assert.equal(win.tabs()[0].seen, true, "on screen and read as ended: seen");
+  ended = false; // the next read has it running
+  win.settle(() => ended);
+  assert.equal(win.tabs()[0].seen, false, "no longer ended: unseen again");
+  win.click("terminal");
+  win.settle(() => ended);
+  assert.deepEqual(win.tabs().map((t) => t.id), ["exec-1"], "the live run's tab stays");
+  // Seen, then the lists say running again while it is off screen: it stays, too.
+  win.click("request:exec-1");
+  ended = true;
+  win.settle(() => ended);
+  ended = false;
+  const v = w.settleRequestTabs(
+    { ...w.EMPTY_VIEW, reqs: new Map([["S", win.tabs()]]), subs: new Map([["S", "terminal"]]) },
+    { session: "S", sub: "terminal" },
+    () => ended,
+  );
+  assert.deepEqual(w.requestTabsOf(v, "S").map((t) => [t.id, t.seen]), [["exec-1", false]]);
+});
+
+test("opening a run's output from a task's timeline keeps that timeline in History", () => {
+  const win = sessionsWindow();
+  win.openSession("S", { sub: "history" });
+  win.openTimeline("task", "task:a");
+  win.openRequest("output", "exec-1");
+  assert.equal(win.page(), "request:exec-1");
+  win.click("history");
+  assert.deepEqual(win.pane(), { scope: "task", id: "task:a" }, "History still shows the task's timeline");
+});
+
+test("the terminal takes the keyboard only when the Terminal sub-tab is shown", () => {
+  let v = w.EMPTY_VIEW;
+  assert.equal(w.terminalTakesFocus(w.afterSessionAsk(v, { session: "S" }), "S"), true, "a session on its Terminal");
+  for (const ask of [{ request: { kind: "review", id: "exec-1" } }, { request: { kind: "output", id: "exec-1" } }, { sub: "work", task: "t" }, { sub: "history" }, { sub: "agents" }]) {
+    assert.equal(w.terminalTakesFocus(w.afterSessionAsk(v, { session: "S", ...ask }), "S"), false, JSON.stringify(ask));
+  }
+  v = w.afterSessionAsk(v, { session: "S", sub: "work" });
+  assert.equal(w.terminalTakesFocus(v, "S"), false, "a chip picked back to its Work");
+  assert.equal(w.terminalTakesFocus(w.showSubTab(v, "S", "terminal"), "S"), true, "clicking Terminal");
+  assert.equal(w.terminalTakesFocus(w.afterTimelineAsk(v, { scope: "session", id: "S2" }, "S").view, "S2"), false, "a session's history link");
+  // The rule is in the callee: every pick and the Terminal click go through bringTerminal, and the
+  // only other selection in the tab is the pane's unfocused one.
+  const tab = read("tabs", "SessionsTab.tsx");
+  assert.match(tab, /if \(owner !== undefined\) selectTerminal\(owner\.key, \{ focus: terminalTakesFocus\(next, session\) \}\);/);
+  assert.match(tab, /setView\(step\);\s*bringTerminal\(session, step\(viewRef\.current\)\);/, "pick decides from the page it leaves");
+  assert.match(tab, /if \(terminalTakesFocus\(next, session\)\) bringTerminal\(session, next\);/, "clicking Terminal");
+  assert.match(tab, /pick\(session, \(\) => step\.view\);/, "a timeline link's pick");
+  const selects = [...tab.matchAll(/selectTerminal\([^)]*\)|terminals\.select\([^)]*\)/g)].map((m) => m[0]);
+  assert.deepEqual(selects.sort(), ["selectTerminal(owner.key, { focus: terminalTakesFocus(next, session)", "selectTerminal(step.key, { focus: false })", "terminals.select(e.key)"].sort());
+});
+
+test("a run's output with no session shown learns its session from exec.status, and says so when it cannot", async () => {
+  const known = [{ id: "exec-1", session: "S1" }];
+  let asked = 0;
+  const status = async (id) => {
+    asked++;
+    if (id === "exec-2") return { ok: true, value: { session: "S2" } };
+    if (id === "exec-3") return { ok: true, value: { session: "" } };
+    return { ok: false, error: { message: "no such request" } };
+  };
+  assert.deepEqual(await w.sessionOfRequest("exec-1", known, status), { ok: true, session: "S1" });
+  assert.equal(asked, 0, "what the window holds is enough");
+  assert.deepEqual(await w.sessionOfRequest("exec-2", known, status), { ok: true, session: "S2" });
+  assert.match((await w.sessionOfRequest("exec-3", known, status)).why, /^Cannot open exec-3: it names no session\.$/);
+  assert.match((await w.sessionOfRequest("exec-9", known, status)).why, /^Cannot open exec-9: its session could not be read \(no such request\)\.$/);
+  const tab = read("tabs", "SessionsTab.tsx");
+  assert.match(tab, /const r = await op\(execOps\.status\(rid\)\);/);
+  assert.match(tab, /if \(found\.ok\) nav\.openSession\(found\.session, \{ request: \{ kind, id \} \}\);\s*else setRequestNotice\(found\.why\);/, "never a silent nothing");
+  assert.match(tab, /\{requestNotice !== undefined && \(\s*<p className="design-notice" role="status">/);
+});
+
 test("the real code calls these steps, and History's pane draws only what it is given", () => {
   const tabSrc = read("tabs", "SessionsTab.tsx");
-  assert.match(tabSrc, /setView\(\(v\) => afterSessionAsk\(v, req\)\);/, "the session-request effect is afterSessionAsk");
+  assert.match(tabSrc, /pick\(req\.session, \(v\) => afterSessionAsk\(v, req\)\);/, "the session-request effect is afterSessionAsk");
   assert.match(tabSrc, /const step = afterTimelineAsk\(viewRef\.current, req, shownSession\);/, "the timeline-request effect is afterTimelineAsk");
   assert.match(tabSrc, /here\(sessionPlace\(\{ session: shownSession, sub, page, task: workTask, other, name: shownName, tabs: reqTabs \}\), exists\);/);
   assert.match(tabSrc, /const exists = [\s\S]{0,120}?=>\s*sessionPlaceExists\(\s*viewRef\.current,\s*p,/, "what Back skips is sessionPlaceExists");

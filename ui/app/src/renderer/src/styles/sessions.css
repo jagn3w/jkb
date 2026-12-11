@@ -213,15 +213,15 @@
 }
 
 /* The tab-wide notices (the needs-input feed is off, the prompts could not be listed) float over
- * the work area below the strip: they come and go, and in the column they would change the
- * terminal pane's height, resizing every session it shows. The pane's size depends on the window
- * alone. */
+ * the page below the sub-tab row (the strip's 40px, the header's 34px, the row's 30px): they come
+ * and go, and in the column they would change the terminal pane's height, resizing every session it
+ * shows. The pane's size depends on the window alone, and nothing is drawn over the sub-tab row. */
 .sessions-notices {
   position: absolute;
-  top: 40px;
+  top: calc(40px + 34px + 30px);
   left: 0;
   right: var(--rail-width);
-  z-index: 15;
+  z-index: 10;
   pointer-events: none;
 }
 

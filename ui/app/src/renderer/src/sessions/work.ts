@@ -157,7 +157,8 @@ function leftClosed(v: PageView, session: string, id: string): PageView {
 /**
  * The view once the requests move or the screen changes — SessionsTab's request-tab effect is exactly
  * this. A tab `onScreen` (the session shown, on that sub-tab, with the Sessions tab showing) whose
- * request has `ended` is marked seen; a seen tab not on screen closes itself. So a tab is never closed
+ * request has `ended` is marked seen; a seen tab not on screen whose request is still ended closes
+ * itself. Only a lasting end counts: a tab whose request is no longer ended is unseen again. So a tab is never closed
  * under the operator's eyes, and one whose ending they have not looked at stays. `v` itself when
  * nothing changed.
  */
@@ -170,10 +171,13 @@ export function settleRequestTabs(
   for (const [session, tabs] of v.reqs) {
     for (const t of tabs) {
       const shown = onScreen !== undefined && onScreen.session === session && onScreen.sub === requestKey(t.id);
-      if (shown && !t.seen && ended(t.id)) {
-        const now = requestTabsOf(out, session).map((x) => (x.id === t.id ? { ...x, seen: true } : x));
+      const over = ended(t.id);
+      if (t.seen !== (t.seen ? over : shown && over)) {
+        // Seen once ended and on screen; unseen again the moment it is no longer ended, so a read that
+        // missed a request between its lists (pending to running) never closes a live run's tab.
+        const now = requestTabsOf(out, session).map((x) => (x.id === t.id ? { ...x, seen: over } : x));
         out = { ...out, reqs: new Map(out.reqs).set(session, now) };
-      } else if (!shown && t.seen) {
+      } else if (!shown && t.seen && over) {
         out = closeRequestTab(out, session, t.id);
       }
     }
@@ -231,8 +235,40 @@ export function afterSessionAsk(v: PageView, req: SessionAsk): PageView {
   return {
     ...shown,
     tasks: req.task === undefined ? v.tasks : new Map(v.tasks).set(req.session, req.task),
-    other: otherOf(req.timeline),
+    // Opening a request's tab leaves History's timeline as it was: History still shows it after.
+    other: req.request === undefined ? otherOf(req.timeline) : v.other,
   };
+}
+
+/**
+ * Whether picking `session` with the page `v` (the view once the pick is done) gives its terminal the
+ * keyboard: only when the Terminal sub-tab is what is shown. A request's page, Work, History or Agents
+ * & rules over a live Claude terminal never leaves the keys going to it (Escape would interrupt it,
+ * Enter would submit its prompt).
+ */
+export function terminalTakesFocus(v: PageView, session: string): boolean {
+  return subTabOf(v.subs, session) === "terminal";
+}
+
+/** Where a request is: its session, or why it cannot be known. */
+export type RequestSession = { readonly ok: true; readonly session: string } | { readonly ok: false; readonly why: string };
+
+/**
+ * The session a request belongs to, for opening its tab with no session shown: from the requests the
+ * window holds, else from `status` (`exec.status`), else why not — said on screen, never a silent
+ * nothing.
+ */
+export async function sessionOfRequest(
+  id: string,
+  known: readonly Pick<ExecView, "id" | "session">[],
+  status: (id: string) => Promise<{ readonly ok: true; readonly value: Pick<ExecView, "session"> } | { readonly ok: false; readonly error: { readonly message: string } }>,
+): Promise<RequestSession> {
+  const held = known.find((v) => v.id === id);
+  if (held !== undefined) return { ok: true, session: held.session };
+  const read = await status(id);
+  if (!read.ok) return { ok: false, why: `Cannot open ${id}: its session could not be read (${read.error.message}).` };
+  if (read.value.session === "") return { ok: false, why: `Cannot open ${id}: it names no session.` };
+  return { ok: true, session: read.value.session };
 }
 
 /**

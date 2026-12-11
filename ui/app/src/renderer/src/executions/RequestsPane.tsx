@@ -290,16 +290,20 @@ function RunRow({ request, onOpen, unseen = false }: { readonly request: ExecVie
  *
  * Its state is one request's: mount it with `key={request.id}`, so a review of another request
  * never shows this one's start, error, note or busy buttons. `onStarted`: the run began (show its
- * output); `onDeclined`: the request as declined, which has left the open list.
+ * output); `onDeclined`: the request as declined, which has left the open list. `shown`: whether it is
+ * on screen — kept mounted while hidden, it re-checks its preview each time it is shown again, so
+ * the preview Run takes is current.
  */
 export function ReviewRun({
   request,
   onClose,
   onStarted,
   onDeclined,
+  shown = true,
 }: {
   readonly request: ExecView;
   readonly onClose: () => void;
+  readonly shown?: boolean;
   readonly onStarted?: (id: string) => void;
   readonly onDeclined?: (request: ExecView) => void;
 }): React.JSX.Element {
@@ -362,6 +366,14 @@ export function ReviewRun({
   useEffect(() => {
     if (request.state === "pending") void open();
   }, [open, request.state]);
+
+  // Shown again after being hidden: the same opening — the prefetched preview, re-checked, Run
+  // waiting until it is confirmed.
+  const wasShown = useRef(shown);
+  useEffect(() => {
+    if (shown && !wasShown.current && request.state === "pending") void open();
+    wasShown.current = shown;
+  }, [shown, open, request.state]);
 
   const blocked = request.state === "pending" ? reviewBlocked(preview, confirmed) : `${request.id} is ${request.state}`;
   const checked = checkedNote(preview, confirmed);

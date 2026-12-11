@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
+  decodeExecRequest,
   decodeSessionSummaries,
+  execOps,
   joinSessions,
   sessionRenameOp,
   sessionSummaryOp,
@@ -51,6 +53,8 @@ import {
   subTabLabel,
   subTabOf,
   subTabsOf,
+  sessionOfRequest,
+  terminalTakesFocus,
   withRequestTab,
   type Badge,
   type PageView,
@@ -142,6 +146,8 @@ export function SessionsTab(): React.JSX.Element {
   const [ending, setEnding] = useState<{ readonly session: string; readonly key: number; readonly title: string; readonly detail: string; readonly keep: string; readonly end: string } | undefined>(undefined);
   /** What an end left to say: it was not confirmed, or the registry was not told. */
   const [endNotice, setEndNotice] = useState<string | undefined>(undefined);
+  /** Why a run's tab could not be opened: its session could not be learned. */
+  const [requestNotice, setRequestNotice] = useState<string | undefined>(undefined);
   const generation = useRef(0);
   const promptGeneration = useRef(0);
   const summaryGeneration = useRef(0);
@@ -160,24 +166,35 @@ export function SessionsTab(): React.JSX.Element {
   paneRef.current = paneTerminals;
   const selectTerminal = terminals.select;
   /**
-   * The person picks a session: it is shown, on the sub-tab it was left on, and the pane terminal
-   * running it (if the app runs it) comes forward in the pane and takes the focus. Nothing else moves
-   * the focus.
+   * The pane terminal running `session` (if the app runs it) comes forward in the pane, and takes the
+   * keyboard only when the page `next` shows for it is the Terminal sub-tab (`terminalTakesFocus`):
+   * never under a request's page, Work, History or Agents & rules. Nothing else moves the focus.
+   */
+  const bringTerminal = useCallback(
+    (session: string, next: PageView) => {
+      const owner = paneRef.current.find((e) => e.spec.sessionUuid === session && (e.status.kind === "starting" || e.status.kind === "running"));
+      if (owner !== undefined) selectTerminal(owner.key, { focus: terminalTakesFocus(next, session) });
+    },
+    [selectTerminal],
+  );
+  /**
+   * The person picks a session, or a jump or *Back* asks for one: it is shown, on the page `step`
+   * leaves it on (by default the sub-tab it was left on, History's timeline cleared), and its terminal
+   * comes forward (`bringTerminal`).
    */
   const pick = useCallback(
-    (session: string) => {
+    (session: string, step: (v: PageView) => PageView = (v) => (v.other === undefined ? v : { ...v, other: undefined })) => {
       setSelected(session);
       setTermPick(undefined);
-      setView((v) => (v.other === undefined ? v : { ...v, other: undefined }));
-      const owner = paneRef.current.find((e) => e.spec.sessionUuid === session && (e.status.kind === "starting" || e.status.kind === "running"));
-      if (owner !== undefined) selectTerminal(owner.key);
+      setView(step);
+      bringTerminal(session, step(viewRef.current));
       try {
         window.localStorage.setItem(SELECTED_KEY, session);
       } catch {
         // Storage unavailable: kept for this window only.
       }
     },
-    [selectTerminal],
+    [bringTerminal],
   );
 
   const load = useCallback(async () => {
@@ -342,7 +359,15 @@ export function SessionsTab(): React.JSX.Element {
   const shownSession = row?.session;
   const sub: SubTab = subTabOf(subs, shownSession);
   const workTask = shownSession === undefined ? undefined : workTasks.get(shownSession);
-  const showSub = useCallback((session: string, tab: SubTab) => setView((v) => showSubTab(v, session, tab)), []);
+  const showSub = useCallback(
+    (session: string, tab: SubTab) => {
+      setView((v) => showSubTab(v, session, tab));
+      // The Terminal sub-tab gives its terminal the keyboard; any other leaves it where it is.
+      const next = showSubTab(viewRef.current, session, tab);
+      if (terminalTakesFocus(next, session)) bringTerminal(session, next);
+    },
+    [bringTerminal],
+  );
   /** The shown session's request tabs, oldest first. */
   const reqTabs = requestTabsOf(view, shownSession);
 
@@ -372,11 +397,10 @@ export function SessionsTab(): React.JSX.Element {
     const req = nav.sessionRequest;
     if (req === undefined || req.seq === sessionAsked.current) return;
     sessionAsked.current = req.seq;
-    pick(req.session);
-    setPinned((p) => (p.includes(req.session) ? p : [...p, req.session]));
     // The sub-tab, task and History's timeline are the request's, and no timeline when it names
     // none: *Back* to a session's History shows its own history again.
-    setView((v) => afterSessionAsk(v, req));
+    pick(req.session, (v) => afterSessionAsk(v, req));
+    setPinned((p) => (p.includes(req.session) ? p : [...p, req.session]));
   }, [nav.sessionRequest, pick]);
   // A timeline link opens the History sub-tab: a session's own history, or a task's or plan's.
   const timelineAsked = useRef(0);
@@ -387,10 +411,9 @@ export function SessionsTab(): React.JSX.Element {
     const step = afterTimelineAsk(viewRef.current, req, shownSession);
     if (step.pick !== undefined) {
       const session = step.pick;
-      pick(session);
+      pick(session, () => step.view);
       setPinned((p) => (p.includes(session) ? p : [...p, session]));
-    }
-    setView(step.view);
+    } else setView(step.view);
   }, [nav.timelineRequest, pick, shownSession]);
 
   // A request tab closes itself once its request has ended and that has been on screen, as soon as it
@@ -422,8 +445,19 @@ export function SessionsTab(): React.JSX.Element {
    * shown, of the request's own session when the window knows it — a jump recorded for *Back*.
    */
   const openRequest = (kind: "review" | "output", id: string): void => {
-    const session = row?.session ?? [...(requests.open ?? []), ...requests.ended].find((v) => v.id === id)?.session;
-    if (session !== undefined) nav.openSession(session, { request: { kind, id } });
+    setRequestNotice(undefined);
+    if (row !== undefined) {
+      nav.openSession(row.session, { request: { kind, id } });
+      return;
+    }
+    const status = async (rid: string) => {
+      const r = await op(execOps.status(rid));
+      return r.ok ? decodeExecRequest(r.value) : r;
+    };
+    void sessionOfRequest(id, [...(requests.open ?? []), ...requests.ended], status).then((found) => {
+      if (found.ok) nav.openSession(found.session, { request: { kind, id } });
+      else setRequestNotice(found.why);
+    });
   };
   const onHistoryJump = (link: RowLink): void => (link.kind === "run" ? openRequest("output", link.id) : historyJump(link));
   // The session's checkout, as main read it from git's files: where *Shell here* opens.
@@ -550,8 +584,13 @@ export function SessionsTab(): React.JSX.Element {
           }}
         />
       )}
-      {(needs.problem !== undefined || prompts.kind === "failed" || endNotice !== undefined) && (
+      {(needs.problem !== undefined || prompts.kind === "failed" || endNotice !== undefined || requestNotice !== undefined) && (
         <div className="sessions-notices">
+          {requestNotice !== undefined && (
+            <p className="design-notice" role="status">
+              {requestNotice}
+            </p>
+          )}
           {endNotice !== undefined && (
             <p className="design-notice" role="status">
               {endNotice}
@@ -839,6 +878,7 @@ export function RequestPage({
           <ReviewRun
             key={reviewKey(tab)}
             request={reviewed}
+            shown={!hidden}
             onClose={onClose}
             onStarted={(id) => onShows(afterRun(id))}
             onDeclined={(v) => onShows(afterDecline(v))}
