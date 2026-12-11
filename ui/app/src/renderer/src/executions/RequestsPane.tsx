@@ -31,7 +31,7 @@ import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { ClickGate, declineOp } from "./queue";
 import { useRequests } from "./RequestsProvider";
-import { argvFreshness, checkedNote, reviewBlocked } from "./review";
+import { argvFreshness, checkedNote, confirmedAcrossShow, reviewBlocked } from "./review";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
@@ -324,6 +324,13 @@ export function ReviewRun({
   const [confirmed, setConfirmed] = useState(false);
   // What the re-check found changed in the prefetched preview, which was then computed again.
   const [changed, setChanged] = useState<readonly string[] | undefined>(undefined);
+  // Hidden or shown again, the preview on screen is unconfirmed at once — adjusted while rendering,
+  // so no frame shows Run enabled before the re-check below has even been asked for.
+  const [lastShown, setLastShown] = useState(shown);
+  if (lastShown !== shown) {
+    setLastShown(shown);
+    setConfirmed((c) => confirmedAcrossShow(c, lastShown, shown));
+  }
   const asks = useRef(0);
 
   const check = useCallback(async () => {

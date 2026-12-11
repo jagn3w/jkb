@@ -67,6 +67,15 @@ export function reviewBlocked(preview: ExecPreview | undefined, confirmed: boole
   return runBlocked(preview);
 }
 
+/**
+ * Whether the preview on screen is still confirmed once the review's visibility goes from `was` to
+ * `now`: a review hidden, or shown again, is not — Run waits for the re-check its showing starts.
+ * Applied while rendering, so the first frame shown again already has Run disabled.
+ */
+export function confirmedAcrossShow(confirmed: boolean, was: boolean, now: boolean): boolean {
+  return was === now ? confirmed : false;
+}
+
 /** `ms` as the operator's local clock shows it: `14:02`. */
 export function clock(ms: number): string {
   const d = new Date(ms);

@@ -53,6 +53,23 @@ test("a run that began shows its output, so a fast finish never reads as 'no lon
   assert.deepEqual(review.afterRun(A.id), { kind: "output", id: A.id });
 });
 
+test("a review hidden or shown again is unconfirmed at once: Run waits for the re-check from the first frame", () => {
+  assert.equal(review.confirmedAcrossShow(true, false, true), false, "shown again: unconfirmed before prefetched answers");
+  assert.equal(review.confirmedAcrossShow(true, true, false), false, "hidden: unconfirmed");
+  assert.equal(review.confirmedAcrossShow(true, true, true), true, "still shown: as it was");
+  assert.equal(review.confirmedAcrossShow(false, true, true), false);
+  const preview = { request: { id: "exec-1", state: "pending" }, hostDir: "/r", nonce: "n" };
+  assert.equal(review.reviewBlocked(preview, review.confirmedAcrossShow(true, false, true)), review.RECHECKING, "so Run is blocked");
+  const pane = read("executions", "RequestsPane.tsx");
+  assert.match(
+    pane,
+    /const \[lastShown, setLastShown\] = useState\(shown\);\s*if \(lastShown !== shown\) \{\s*setLastShown\(shown\);\s*setConfirmed\(\(c\) => confirmedAcrossShow\(c, lastShown, shown\)\);\s*\}/,
+    "applied while rendering, not in an effect after the frame",
+  );
+  // It sits before the Run gate is computed, so the same render's gate sees it.
+  assert.ok(pane.indexOf("confirmedAcrossShow(c, lastShown, shown)") < pane.indexOf("reviewBlocked(preview, confirmed)"));
+});
+
 test("an open request's facts are read again on every announced change; an ended one's never", () => {
   assert.equal(review.argvFreshness("pending", 7), 7);
   assert.equal(review.argvFreshness("running", 8), 8);
