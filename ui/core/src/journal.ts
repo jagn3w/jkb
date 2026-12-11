@@ -14,7 +14,7 @@
 // words and arranges them. An event from a source this app does not know is kept, worded by its
 // source and event names.
 
-import type { SessionTask, TimelineEvent } from "./timeline.js";
+import type { SessionTask, TimelineEvent, TimelineProcesses } from "./timeline.js";
 import { spanText } from "./timeline.js";
 
 /** A gap this long or longer between two events is shown as quiet: `timeline::STALLED_AFTER_MS`. */
@@ -205,8 +205,22 @@ function promptParts(e: TimelineEvent): Part[] {
   return what === null || what === "" ? [{ text: head }] : [{ text: `${head} — ` }, { text: what, style: "em" }];
 }
 
-/** A session start or end, as its folded line says it. */
+/** `once`, `twice`, `3 times`. */
+export function times(n: number): string {
+  return n === 1 ? "once" : n === 2 ? "twice" : `${n.toLocaleString("en-US")} times`;
+}
+
+/** A folded run of process starts and ends: "session started and ended 3,400 times". */
+function processWords(p: TimelineProcesses): string {
+  if (p.started === p.ended) return `session started and ended ${times(p.started)}`;
+  if (p.ended === 0) return `session started ${times(p.started)}`;
+  if (p.started === 0) return `session ended ${times(p.ended)}`;
+  return `session started ${times(p.started)} and ended ${times(p.ended)}`;
+}
+
+/** A session start or end, or a folded run of them, as its folded line says it. */
 function sessionWords(e: TimelineEvent): string {
+  if (e.processes != null) return processWords(e.processes);
   if (e.event === "end") return "session ended";
   switch (e.detail) {
     case "resume":
@@ -368,6 +382,16 @@ export function journalRows(events: readonly TimelineEvent[], titles: Titles): J
 /** A row's sentence as plain text (a hover card, a lane mark). */
 export function rowText(row: Pick<JournalRow, "parts">): string {
   return row.parts.map((p) => p.text).join("");
+}
+
+/**
+ * How many process starts and ends the folded runs in `row` stand for (jkb folds a run of three or
+ * more into one `processes` event); `null` when the row holds none.
+ */
+export function foldedProcesses(row: Pick<JournalRow, "events">): { readonly started: number; readonly ended: number } | null {
+  const runs = row.events.map((e) => e.processes).filter((p): p is TimelineProcesses => p != null);
+  if (runs.length === 0) return null;
+  return { started: runs.reduce((n, p) => n + p.started, 0), ended: runs.reduce((n, p) => n + p.ended, 0) };
 }
 
 /** The raw events behind a row, one line each: source, event, from → to, actor, role and detail. */

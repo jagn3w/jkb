@@ -11,7 +11,7 @@
 //! A button's description (`aria-description`) lives here too: a button acts and opens no hover
 //! card, but a screen reader still says what it does.
 
-import type { JournalChip, SessionName, SpanState } from "@jkb/core";
+import { times, type JournalChip, type SessionName, type SpanState } from "@jkb/core";
 
 import type { Badge, SubTab } from "./sessions/work";
 
@@ -138,6 +138,14 @@ export const EXPLAIN = {
       "The tasks this session has claimed, each with the step it is at and when the claim was taken. Click one to show only that task's history.",
     quiet: "Nothing was recorded in jkb for this long: no task moved, no review, no run request. The session may still have been working in its terminal.",
     fold: "The session's own comings and goings: when a Claude process started or ended it, and the tasks it claimed.",
+    /** A muted line: [`processes`] when it holds a folded run of process starts and ends, else `fold`. */
+    muted: (runs: { readonly started: number; readonly ended: number } | null) =>
+      runs === null ? EXPLAIN.history.fold : EXPLAIN.history.processes(runs.started, runs.ended),
+    /** A muted line holding a folded run of process starts and ends. */
+    processes: (started: number, ended: number) =>
+      `This session's Claude process ${[started > 0 ? `started ${times(started)}` : "", ended > 0 ? `ended ${times(ended)}` : ""].filter((s) => s !== "").join(" and ")} here, ` +
+      "with nothing else recorded in between, so they are shown as one line. " +
+      "Before 11 Dec 2026 jkb recorded each hook event as a process of its own, so a session from before then can show thousands.",
     views:
       "The same events three ways. Journal: every event, newest first. By task: one block per task. Lanes: one line per task over time, to see when things happened.",
     lanes: "Each mark is one event. Drag across the lanes to list the events of a time range below.",

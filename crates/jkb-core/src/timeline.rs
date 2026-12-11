@@ -60,7 +60,8 @@ fn not_found(why: impl Into<String>) -> Error {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
-    /// The session registry: a process started or ended the session.
+    /// The session registry: a process started or ended the session, or a run of such starts and
+    /// ends folded into one `processes` event on a session page.
     Session,
     /// A claim taken (the claim a task holds now; a released claim leaves no row).
     Claim,
@@ -125,7 +126,8 @@ pub struct Event {
     pub id: i64,
     /// The task it is about; `None` for a session's own start or end.
     pub task: Option<String>,
-    /// What happened: the transition's event, `claimed`, a review's kind, `start` or `end`.
+    /// What happened: the transition's event, `claimed`, a review's kind, `start`, `end` or
+    /// `processes` (a folded run of starts and ends).
     pub event: String,
     /// Where it moved from (a phase or a status), where the source says.
     pub from: Option<String>,
@@ -167,7 +169,31 @@ pub struct Event {
     /// The start of the passage a *Discuss* prompt was started on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<String>,
+    /// A run of the session's process starts and ends with nothing else between them, folded into
+    /// one event (`processes`, [`Source::Session`]): how many, and over what time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processes: Option<Processes>,
 }
+
+/// What a folded run of registry starts and ends stands for (see [`fold_processes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Processes {
+    /// How many process starts the run holds.
+    pub started: u32,
+    /// How many process ends.
+    pub ended: u32,
+    /// Its oldest event (Unix ms).
+    pub first_ms: i64,
+    /// Its newest event (Unix ms).
+    pub last_ms: i64,
+}
+
+/// The event a folded run of process starts and ends is, on the wire.
+pub const PROCESSES_EVENT: &str = "processes";
+
+/// The shortest run of consecutive registry events [`fold_processes`] folds: a lone start, or a start
+/// and its end, is shown as it is.
+const FOLD_FROM: usize = 3;
 
 impl Event {
     fn key(&self) -> (i64, Source, i64) {
@@ -195,8 +221,90 @@ impl Event {
             design: None,
             subject: None,
             quote: None,
+            processes: None,
         }
     }
+}
+
+/// One entry of a session page, in page order, and the key the page's cursor takes when it is the
+/// page's last: its own key, or for a folded run, the run member furthest in the page's direction —
+/// so the next page starts past the whole run.
+struct Paged {
+    event: Event,
+    edge: Key,
+}
+
+/// `events` (in one page direction, newest or oldest first) with each run of [`FOLD_FROM`] or more
+/// consecutive [`Source::Session`] events folded into one [`PROCESSES_EVENT`]. The fold carries the
+/// key of the run's newest member, so it sorts where the run did; its `edge` is the run's last
+/// member in page order. Every other event is kept as it is.
+///
+/// Until the notify hook found its owning claude process (December 2026), each hook event recorded
+/// a process of its own, so one older session can hold thousands of registry rows; unfolded, they
+/// fill whole pages and push its run requests, prompts and moves out of reach. A session resumed
+/// many times still interleaves short runs.
+fn fold_processes(events: Vec<Event>) -> Vec<Paged> {
+    let mut out: Vec<Paged> = Vec::new();
+    let mut run: Vec<Event> = Vec::new();
+    let flush = |run: &mut Vec<Event>, out: &mut Vec<Paged>| {
+        if run.len() < FOLD_FROM {
+            out.extend(run.drain(..).map(|e| Paged {
+                edge: e.key(),
+                event: e,
+            }));
+            return;
+        }
+        let edge = run.last().map(Event::key);
+        let newest = run.iter().max_by_key(|e| e.key()).cloned();
+        if let (Some(edge), Some(newest)) = (edge, newest) {
+            let count = |what: &str| {
+                u32::try_from(run.iter().filter(|e| e.event == what).count()).unwrap_or(u32::MAX)
+            };
+            let processes = Processes {
+                started: count("start"),
+                ended: count("end"),
+                first_ms: run.iter().map(|e| e.at_ms).min().unwrap_or(newest.at_ms),
+                last_ms: newest.at_ms,
+            };
+            let mut e = Event::bare(newest.at_ms, Source::Session, newest.id, PROCESSES_EVENT);
+            e.actor.clone_from(&newest.actor);
+            e.detail = Some(format!(
+                "{} process starts and {} ends",
+                processes.started, processes.ended
+            ));
+            e.processes = Some(processes);
+            out.push(Paged { event: e, edge });
+        }
+        run.clear();
+    };
+    for e in events {
+        if e.source == Source::Session {
+            run.push(e);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(Paged {
+                edge: e.key(),
+                event: e,
+            });
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// The end of a session page: `merged` (in page order, already cut at `bound`) folded, cut to
+/// [`PAGE_CAP`] entries, and the cursor of the next page when there is one — the last entry's edge,
+/// or `bound` itself when nothing was left before it.
+fn finish_page(merged: Vec<Event>, bound: Option<Key>) -> (Vec<Event>, Option<String>) {
+    let mut folded = fold_processes(merged);
+    let more = bound.is_some() || folded.len() > PAGE_CAP;
+    folded.truncate(PAGE_CAP);
+    let next = if more {
+        folded.last().map(|p| p.edge).or(bound).map(cursor_at)
+    } else {
+        None
+    };
+    (folded.into_iter().map(|p| p.event).collect(), next)
 }
 
 /// The order every timeline is in: by time, then source, then row id within the source.
@@ -205,7 +313,12 @@ fn sort(events: &mut [Event]) {
 }
 
 fn cursor_of(e: &Event) -> String {
-    format!("{}.{}.{}", e.at_ms, e.source.as_str(), e.id)
+    cursor_at(e.key())
+}
+
+/// The cursor naming the position `key`, as [`parse_cursor`] reads it back.
+fn cursor_at((at, source, id): Key) -> String {
+    format!("{at}.{}.{id}", source.as_str())
 }
 
 fn parse_cursor(s: &str) -> Result<(i64, Source, i64)> {
@@ -746,7 +859,9 @@ fn newest_of(
 
 /// One page of `session`'s events after `after`: each logged source read to at most a page past the
 /// cursor, its claims and registry rows added, merged in timeline order. A source that filled its
-/// read bounds the page at its last row, past which it may hold more, so nothing is skipped.
+/// read bounds the page at its last row, past which it may hold more, so nothing is skipped. Runs of
+/// registry starts and ends are folded before the page is cut ([`finish_page`]), so a page holds up
+/// to [`PAGE_CAP`] entries after folding.
 fn session_page(
     conn: &Connection,
     bindings: &Bindings,
@@ -794,17 +909,7 @@ fn session_page(
     if let Some(b) = bound {
         merged.retain(|e| e.key() <= b);
     }
-    let more = bound.is_some() || merged.len() > PAGE_CAP;
-    merged.truncate(PAGE_CAP);
-    let next = if more {
-        merged
-            .last()
-            .map(cursor_of)
-            .or_else(|| bound.map(|(a, s, i)| format!("{a}.{}.{i}", s.as_str())))
-    } else {
-        None
-    };
-    Ok((merged, next))
+    Ok(finish_page(merged, bound))
 }
 
 /// A session's run requests as events, newest first ([`Rows::Newest`] only): each at the time it was
@@ -886,7 +991,7 @@ fn prompt_event(conn: &Connection, session: &str) -> Result<Option<Event>> {
 /// One page of `session`'s events before `before`, newest first: [`session_page`] mirrored, with
 /// the session's run requests and its design prompt added. Each logged source is read to at most a
 /// page before the cursor; a source that filled its read bounds the page at its oldest row, before
-/// which it may hold more, so nothing is skipped.
+/// which it may hold more, so nothing is skipped. Registry runs are folded before the cut, as there.
 fn session_newest_page(
     conn: &Connection,
     bindings: &Bindings,
@@ -940,17 +1045,7 @@ fn session_newest_page(
     if let Some(b) = bound {
         merged.retain(|e| e.key() >= b);
     }
-    let more = bound.is_some() || merged.len() > PAGE_CAP;
-    merged.truncate(PAGE_CAP);
-    let next = if more {
-        merged
-            .last()
-            .map(cursor_of)
-            .or_else(|| bound.map(|(a, s, i)| format!("{a}.{}.{i}", s.as_str())))
-    } else {
-        None
-    };
-    Ok((merged, next))
+    Ok(finish_page(merged, bound))
 }
 
 // -------------------------------------------------------------------------------------------
