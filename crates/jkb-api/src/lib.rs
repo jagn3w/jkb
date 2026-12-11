@@ -182,6 +182,14 @@ pub enum Request {
         /// Where `owner` means something: `host[#boot][/pidns]`, built by `jkb notify hook`.
         #[serde(default)]
         instance: String,
+        /// This process's inbox, from the hook's environment, recorded on the row this event makes live
+        /// exactly as `session.started` records one, and honoured from the same callers: a row an event
+        /// created (its start lost, or sent under another pid) must still be one results can be posted
+        /// to. None keeps the row's. Omitted when absent, so a hook with no inbox sends what an older
+        /// daemon accepts; a daemon older than this field refuses it as unknown, and the hook sends the
+        /// event again without it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inbox: Option<Inbox>,
     },
     /// Every notification the daemon holds a record of, for a producer's `SessionStart` sweep.
     #[serde(rename = "notify.open_sessions")]
@@ -247,6 +255,15 @@ pub enum Request {
         /// Its instance, as `session.list` reported it.
         instance: String,
     },
+    /// Many `session.gone` in one request and one transaction: a sweep's verdicts on a listing page,
+    /// so a registry holding thousands of provably gone rows is ended in a round trip per page rather
+    /// than per row. Each row is the same compare-and-set as `session.gone`. At most
+    /// `jkb_core::claude_session::LIST_CAP` rows.
+    #[serde(rename = "session.gone_many")]
+    SessionGoneMany {
+        /// The processes proved gone, each as `session.list` reported it.
+        rows: Vec<GoneRow>,
+    },
     /// The session registry, one row per process holding a session: the live rows, least recently
     /// seen first (what a sweep probes), or every one — a page at a time.
     #[serde(rename = "session.list")]
@@ -258,6 +275,31 @@ pub enum Request {
         /// `all`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<String>,
+    },
+    /// What the hook read of a session's name ([`jkb_core::claude_session::names::observe`]): the
+    /// first line of a prompt, kept only for the session's first, and Claude Code's own title for it,
+    /// which replaces the one recorded. Either may be absent. Honoured only from whoever may vouch for
+    /// the session (the operator, the container credential, or the session's own ticket).
+    #[serde(rename = "session.observe")]
+    SessionObserve {
+        /// The session id.
+        session: String,
+        /// The first line of the prompt the operator just sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_message: Option<String>,
+        /// Claude Code's title for the session, as the payload or the transcript gives it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claude_title: Option<String>,
+    },
+    /// The operator names a session ([`jkb_core::claude_session::names::rename`]): the first rung of
+    /// its name, kept with the session. An empty name clears it. The operator's alone.
+    #[serde(rename = "session.rename")]
+    SessionRename {
+        /// The session id.
+        session: String,
+        /// The name; empty clears it.
+        #[serde(default)]
+        name: String,
     },
     /// The namespace of the mount holding a working directory — what an unscoped read defaults to.
     #[serde(rename = "kb.ambient")]
@@ -1337,9 +1379,16 @@ pub enum Request {
     TimelineSession {
         /// The Claude Code session id.
         session: String,
-        /// The previous page's `next`.
+        /// The previous page's `next`, paging oldest first.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<String>,
+        /// The previous newest-first page's `next`: the page before it, newest first. Implies
+        /// `newest`; refused with `after`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+        /// Page newest first, with the session's run requests and design prompt among its events.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        newest: bool,
     },
     /// One task's path through its strategy, its claim, review rounds and landing, one page, with
     /// the strategy's graph ([`timeline::task`]).
@@ -1682,6 +1731,33 @@ impl std::fmt::Debug for Inbox {
     }
 }
 
+/// The inbox a request may record for `session`'s process: the one it carries, but only from whoever
+/// may vouch for the session (the operator, the container's credential, the session's own ticket), so
+/// no session can point another's results at a socket it controls. A malformed one is dropped, never a
+/// refused request — the start or event it rides on is what keeps a running session recorded as live.
+/// The one gate for every op that carries an inbox (`session.started`, `notify.event`).
+fn honoured_inbox(
+    principal: &rbac::Principal,
+    session: &str,
+    inbox: Option<Inbox>,
+) -> Option<claude_session::Inbox> {
+    inbox
+        .filter(|_| exec::vouches_for_end(principal, session))
+        .and_then(|i| claude_session::Inbox::new(&i.socket, &i.token).ok())
+}
+
+/// One process a `session.gone_many` proved gone, as `session.list` reported it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoneRow {
+    /// The session id.
+    pub session: String,
+    /// The pid the producer probed.
+    pub pid: String,
+    /// Where that pid means something.
+    pub instance: String,
+}
+
 /// One process's hold on a Claude Code session, as `session.list` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaudeSession {
@@ -1964,7 +2040,10 @@ impl Request {
         "session.started",
         "session.ended",
         "session.gone",
+        "session.gone_many",
         "session.list",
+        "session.observe",
+        "session.rename",
         "kb.ambient",
         "kb.query",
         "kb.ls",
@@ -2136,6 +2215,9 @@ impl Request {
             Self::SessionStarted { .. } => "session.started",
             Self::SessionEnded { .. } => "session.ended",
             Self::SessionGone { .. } => "session.gone",
+            Self::SessionGoneMany { .. } => "session.gone_many",
+            Self::SessionObserve { .. } => "session.observe",
+            Self::SessionRename { .. } => "session.rename",
             Self::SessionList { .. } => "session.list",
             Self::KbAmbient { .. } => "kb.ambient",
             Self::KbQuery { .. } => "kb.query",
@@ -2376,7 +2458,10 @@ impl Request {
             | Self::SessionStarted { .. }
             | Self::SessionEnded { .. }
             | Self::SessionGone { .. }
+            | Self::SessionGoneMany { .. }
             | Self::SessionList { .. }
+            | Self::SessionObserve { .. }
+            | Self::SessionRename { .. }
             | Self::TaskAdd(_)
             | Self::TaskSet { .. }
             | Self::TaskEdit { .. }
@@ -2594,6 +2679,11 @@ pub enum Response {
     SessionGone {
         /// Whether the process's hold was ended by it.
         ended: bool,
+    },
+    /// A `session.gone_many`.
+    SessionGoneMany {
+        /// Whether each row's hold was ended by it, in the order the rows were sent.
+        ended: Vec<bool>,
     },
     /// A `session.list` page.
     ClaudeSessions {
@@ -3192,6 +3282,10 @@ pub enum Response {
     DesignSpan {
         /// The span after it.
         span: Box<designs::Span>,
+        /// What went wrong after the write without undoing it: an approval that stands, whose
+        /// pending `jkb design approve` requests could not be declined.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
     },
     /// A `design.prompt` for *Discuss*.
     DesignPrompt {
@@ -3322,6 +3416,7 @@ impl Response {
             | Self::SessionStart { .. }
             | Self::SessionEnd { .. }
             | Self::SessionGone { .. }
+            | Self::SessionGoneMany { .. }
             | Self::ClaudeSessions { .. }
             | Self::Ambient { .. }
             | Self::Count { .. }
@@ -3468,6 +3563,7 @@ impl Response {
             | Self::SessionStart { .. }
             | Self::SessionEnd { .. }
             | Self::SessionGone { .. }
+            | Self::SessionGoneMany { .. }
             | Self::ClaudeSessions { .. }
             | Self::Ambient { .. }
             | Self::Items { .. }
@@ -4133,8 +4229,10 @@ impl LocalBackend {
                 cwd,
                 owner,
                 instance,
+                inbox,
             } => {
                 let running = event != HookEvent::SessionEnded;
+                let inbox = honoured_inbox(principal, &session, inbox);
                 let obs = Observation {
                     session,
                     event: event.into(),
@@ -4154,7 +4252,7 @@ impl LocalBackend {
                             pid: &obs.owner,
                             instance: &obs.instance,
                         };
-                        claude_session::seen(c, m, &process, &obs.cwd, now)?;
+                        claude_session::seen(c, m, &process, &obs.cwd, inbox.as_ref(), now)?;
                     }
                     Ok(applied)
                 })?
@@ -4191,11 +4289,7 @@ impl LocalBackend {
                 cwd,
                 inbox,
             } => {
-                // Honoured only from whoever may vouch for the session; a malformed one is dropped, not
-                // a refused start — a lost start is what leaves a running session recorded as ended.
-                let inbox = inbox
-                    .filter(|_| exec::vouches_for_end(principal, &session))
-                    .and_then(|i| claude_session::Inbox::new(&i.socket, &i.token).ok());
+                let inbox = honoured_inbox(principal, &session, inbox);
                 let was = db.write_txn(actor, move |c, m| {
                     let process = claude_session::Process {
                         session: &session,
@@ -4260,6 +4354,77 @@ impl LocalBackend {
                         Ok(ended)
                     })?,
                 }
+            }
+            Request::SessionGoneMany { rows } => {
+                if rows.len() > claude_session::LIST_CAP {
+                    return Err(ApiError::with_code(
+                        ErrorCode::TooLarge,
+                        format!(
+                            "`session.gone_many` takes at most {} rows, not {}",
+                            claude_session::LIST_CAP,
+                            rows.len()
+                        ),
+                    ));
+                }
+                // Each row exactly as its own `session.gone` would be: the same compare-and-set, and
+                // the same vouching, per session.
+                let vouched: Vec<bool> = rows
+                    .iter()
+                    .map(|r| exec::vouches_for_end(principal, &r.session))
+                    .collect();
+                Response::SessionGoneMany {
+                    ended: db.write_txn(actor, move |c, m| {
+                        rows.iter()
+                            .zip(vouched)
+                            .map(|(row, vouched)| {
+                                let process = claude_session::Process {
+                                    session: &row.session,
+                                    pid: &row.pid,
+                                    instance: &row.instance,
+                                };
+                                let ended = claude_session::gone(c, m, &process, now)?;
+                                if ended && vouched {
+                                    jkb_core::exec::expire_if_ended(c, m, &row.session, now)?;
+                                }
+                                Ok(ended)
+                            })
+                            .collect::<jkb_core::Result<Vec<bool>>>()
+                    })?,
+                }
+            }
+            Request::SessionObserve {
+                session,
+                first_message,
+                claude_title,
+            } => {
+                // A first message is kept for ever, so only whoever may vouch for the session may
+                // say what it was — never another session's ticket.
+                if !exec::vouches_for_end(principal, &session) {
+                    return Err(ApiError::with_code(
+                        ErrorCode::Forbidden,
+                        format!(
+                            "`session.observe` refused: {} may not speak for session {session}",
+                            principal.label
+                        ),
+                    ));
+                }
+                db.write_txn(actor, move |c, m| {
+                    claude_session::names::observe(
+                        c,
+                        m,
+                        &session,
+                        first_message.as_deref(),
+                        claude_title.as_deref(),
+                        now,
+                    )
+                })?;
+                Response::Applied {}
+            }
+            Request::SessionRename { session, name } => {
+                db.write_txn(actor, move |c, m| {
+                    claude_session::names::rename(c, m, &session, &name, now)
+                })?;
+                Response::Applied {}
             }
             Request::SessionList { all, after } => {
                 let after = after.as_deref().map(SessionCursor::decode).transpose()?;
@@ -5097,10 +5262,13 @@ impl LocalBackend {
             } => {
                 let words = designs::words(find, occurrence, start, end)?;
                 let who = principal.clone();
-                Response::DesignSpan {
-                    span: Box::new(db.write_txn_with(actor, move |c, m| {
+                let (span, warnings) =
+                    designs::approve_then_end_requests(db, actor, principal, now, move |c, m| {
                         designs::approve_selection(c, m, &uid, &base, &words, &who)
-                    })?),
+                    })?;
+                Response::DesignSpan {
+                    span: Box::new(span),
+                    warnings,
                 }
             }
             Request::DesignSpans { uid } => Response::DesignSpans {
@@ -5134,16 +5302,20 @@ impl LocalBackend {
             }
             Request::DesignApprove { span, base } => {
                 let who = principal.clone();
-                Response::DesignSpan {
-                    span: Box::new(db.write_txn_with(actor, move |c, m| {
+                let (span, warnings) =
+                    designs::approve_then_end_requests(db, actor, principal, now, move |c, m| {
                         designs::approve(c, m, &span, &base, &who)
-                    })?),
+                    })?;
+                Response::DesignSpan {
+                    span: Box::new(span),
+                    warnings,
                 }
             }
             Request::DesignStage { span, step } => Response::DesignSpan {
                 span: Box::new(
                     db.write_txn_with(actor, move |c, m| designs::stage(c, m, &span, &step))?,
                 ),
+                warnings: Vec::new(),
             },
             Request::DesignPlanCreate { uid, title, steps } => Response::DesignPlan {
                 plan: Box::new(db.write_txn_with(actor, move |c, m| {
@@ -5231,10 +5403,17 @@ impl LocalBackend {
             Request::TimelineSessions {} => Response::TimelineSessions {
                 overview: Box::new(db.read_with(move |c| timeline::sessions(c, now))?),
             },
-            Request::TimelineSession { session, after } => Response::TimelineSession {
-                timeline: Box::new(
-                    db.read_with(move |c| timeline::session(c, &session, after.as_deref(), now))?,
-                ),
+            Request::TimelineSession {
+                session,
+                after,
+                before,
+                newest,
+            } => Response::TimelineSession {
+                timeline: Box::new(db.read_with(move |c| {
+                    let page =
+                        timeline::SessionPage::of(after.as_deref(), before.as_deref(), newest)?;
+                    timeline::session(c, &session, page, now)
+                })?),
             },
             Request::TimelineTask { uid, after } => Response::TimelineTask {
                 task: Box::new(db.read_with(move |c| timeline::task(c, &uid, after.as_deref()))?),

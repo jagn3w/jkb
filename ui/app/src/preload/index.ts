@@ -6,7 +6,8 @@
 
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
 
-import { BRIDGE_CHANNELS, type DesignFeedEvent, type ExecFeedEvent, type JkbBridge, type NotifyFeedEvent } from "../shared/bridge";
+import { BRIDGE_CHANNELS, type DesignFeedEvent, type ExecFeedEvent, type JkbBridge, type NotifyFeedEvent, type SweepAnswer } from "../shared/bridge";
+import type { ContainerRunEvent } from "../shared/containerRun";
 import type { TerminalEvent } from "../shared/terminal";
 
 const bridge: JkbBridge = {
@@ -19,6 +20,7 @@ const bridge: JkbBridge = {
     resize: (id, cols, rows) => ipcRenderer.send(BRIDGE_CHANNELS.terminalResize, id, cols, rows),
     close: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.terminalClose, id),
     ack: (id, chars) => ipcRenderer.send(BRIDGE_CHANNELS.terminalAck, id, chars),
+    foreground: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.terminalForeground, id),
     onEvent: (listener) => {
       // Only the payload reaches the renderer, never the IPC event (whose `sender` is an
       // `ipcRenderer` that could send on any channel).
@@ -42,7 +44,17 @@ const bridge: JkbBridge = {
   },
   container: {
     status: () => ipcRenderer.invoke(BRIDGE_CHANNELS.containerStatus),
-    spec: (action) => ipcRenderer.invoke(BRIDGE_CHANNELS.containerSpec, action),
+    run: (action) => ipcRenderer.invoke(BRIDGE_CHANNELS.containerRun, action),
+    runs: () => ipcRenderer.invoke(BRIDGE_CHANNELS.containerRuns),
+    stop: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.containerStop, id),
+    output: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.containerOutput, id),
+    onEvent: (listener) => {
+      const handler = (_event: IpcRendererEvent, payload: ContainerRunEvent): void => listener(payload);
+      ipcRenderer.on(BRIDGE_CHANNELS.containerEvent, handler);
+      return () => {
+        ipcRenderer.removeListener(BRIDGE_CHANNELS.containerEvent, handler);
+      };
+    },
   },
   notify: {
     subscribe: () => ipcRenderer.invoke(BRIDGE_CHANNELS.notifySubscribe),
@@ -57,9 +69,19 @@ const bridge: JkbBridge = {
   },
   sessions: {
     place: (cwd) => ipcRenderer.invoke(BRIDGE_CHANNELS.sessionsPlace, cwd),
+    sweep: () => ipcRenderer.invoke(BRIDGE_CHANNELS.sessionsSweep),
+    onSwept: (listener) => {
+      const handler = (_event: IpcRendererEvent, payload: SweepAnswer): void => listener(payload);
+      ipcRenderer.on(BRIDGE_CHANNELS.sessionsSwept, handler);
+      return () => {
+        ipcRenderer.removeListener(BRIDGE_CHANNELS.sessionsSwept, handler);
+      };
+    },
   },
   exec: {
     preview: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.execPreview, id),
+    prefetched: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.execPrefetched, id),
+    recheck: (id, nonce) => ipcRenderer.invoke(BRIDGE_CHANNELS.execRecheck, id, nonce),
     run: (id, shown) => ipcRenderer.invoke(BRIDGE_CHANNELS.execRun, id, shown),
     log: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.execLog, id),
     subscribe: () => ipcRenderer.invoke(BRIDGE_CHANNELS.execSubscribe),

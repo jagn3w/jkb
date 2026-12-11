@@ -7,8 +7,8 @@
 // runs. A container terminal is `docker exec -it -w <cwd> <container> <wrapper> <argv>`, the
 // wrapper recording the program's process group inside the container so that closing it can end it
 // there (`END_SCRIPT`), not only end the docker client. A host terminal is the login shell, which
-// runs nothing until it is typed into, or a spec main itself built and issued (`issueHost`, the
-// Container tab's `run.sh` actions); a host argv the renderer made up is refused. That refusal stops
+// runs nothing until it is typed into, or a spec main itself built and issued (`issueHost`; the
+// Container tab's `run.sh` actions now run headless instead); a host argv the renderer made up is refused. That refusal stops
 // ACCIDENTAL host routing only: a host login shell takes `write`, so the renderer is trusted
 // for host execution, and the defence is that the renderer is the app's own code (contextIsolation,
 // sandbox, the bridge's top-frame check, a `script-src 'self'` CSP; D53.1, D53.10). A terminal's
@@ -48,6 +48,11 @@ export interface Pty {
   write(data: string): void;
   resize(cols: number, rows: number): void;
   kill(signal?: string): void;
+  /**
+   * The name of the process in the PTY's foreground (node-pty's `process`): the shell's own while it
+   * sits at its prompt. Only a host terminal's is meaningful; a container one's is the docker client.
+   */
+  readonly process?: string;
   /** Stop reading the PTY (its program blocks once the kernel's buffer fills), and start again. */
   pause(): void;
   resume(): void;
@@ -116,6 +121,9 @@ export const WRAPPER_SCRIPT =
 export const END_SCRIPT = [
   'p=$(cat "$1" 2>/dev/null) || { echo "nothing recorded at $1" >&2; exit 3; }',
   'case $p in ""|*[!0-9]*) echo "not a process id in $1" >&2; exit 3;; esac',
+  // Which process this is, for the session registry (`parseEndProof`): its pid and pid namespace,
+  // what a registry hold's pid and instance name. Said before it is ended, while /proc still has it.
+  'printf \'jkb-end %s %s\\n\' "$p" "$(readlink "/proc/$p/ns/pid" 2>/dev/null)"',
   // Gone, or a zombie its parent has not reaped yet (it has ended either way).
   'running() { kill -0 "$p" 2>/dev/null || return 1; s=$(cat "/proc/$p/stat" 2>/dev/null) || return 0; case ${s##*") "} in Z*) return 1;; esac; return 0; }',
   'kill -s HUP -- "-$p" 2>/dev/null',
@@ -132,6 +140,62 @@ export const END_SCRIPT = [
 
 /** How long main waits for the in-container end, and for a host program to exit after its hangup. */
 export const END_TIMEOUT_MS = 10_000;
+
+/**
+ * The process an end ended, as `END_SCRIPT` names it: its pid, and the pid namespace that pid means
+ * something in. A session registry hold names the same two (`pid`, and its instance's `/pidns` part),
+ * so this is what says which hold the app's terminal ran (`sessionEnds.ts`).
+ */
+export interface EndProof {
+  readonly pid: string;
+  readonly pidns: string;
+}
+
+const PROOF_LINE = /^jkb-end ([0-9]+) ?(\S*)\s*$/m;
+
+/** The proof line `END_SCRIPT` printed, if it printed one. */
+export function parseEndProof(output: string): EndProof | undefined {
+  const m = PROOF_LINE.exec(output);
+  return m === null ? undefined : { pid: m[1] as string, pidns: m[2] ?? "" };
+}
+
+/** `output` without the proof line: what is shown when an end fails. */
+function withoutProof(output: string): string {
+  return output
+    .split("\n")
+    .filter((l) => !PROOF_LINE.test(l))
+    .join("\n")
+    .trim();
+}
+
+/** One ended terminal: what it ran, how its end went, and — confirmed in the container — which process it was. */
+export interface Ended {
+  readonly owner: number | undefined;
+  readonly spec: TerminalSpec;
+  readonly end: TerminalEnd;
+  readonly proof?: EndProof;
+}
+
+/**
+ * Says what runs in the foreground of a container terminal, from a second `docker exec`: `$1` is the
+ * file the wrapper recorded in. The recorded process leads its terminal's session; the terminal's
+ * foreground process group (`tpgid`, field 8 of `/proc/<pid>/stat`) is its own while a shell sits at
+ * its prompt, and a job's while one runs. Prints that job's leader's name, or nothing when the shell
+ * is in the foreground or the program is gone (exit 0); 3: nothing recorded.
+ */
+export const FOREGROUND_SCRIPT = [
+  'p=$(cat "$1" 2>/dev/null) || { echo "nothing recorded at $1" >&2; exit 3; }',
+  'case $p in ""|*[!0-9]*) echo "not a process id in $1" >&2; exit 3;; esac',
+  's=$(cat "/proc/$p/stat" 2>/dev/null) || exit 0',
+  // The fields after the name, which may hold spaces: state ppid pgrp session tty_nr tpgid.
+  'set -- ${s##*") "}',
+  'case $6 in ""|-*|*[!0-9]*) exit 0;; esac',
+  '[ "$6" = "$3" ] && exit 0',
+  'cat "/proc/$6/comm" 2>/dev/null || echo "a program"',
+].join("\n");
+
+/** How long main waits to learn what runs in a terminal (`FOREGROUND_SCRIPT`). */
+export const FOREGROUND_TIMEOUT_MS = 5_000;
 
 /**
  * The host end, as `END_SCRIPT` does it in the container: a hangup, TERM if the program is still
@@ -191,6 +255,8 @@ export interface Command {
   readonly cwd: string;
   /** For a container program: the second `docker exec` that ends it inside the container. */
   readonly end?: { readonly file: string; readonly args: readonly string[] };
+  /** For a container program: the `docker exec` that says what runs in its foreground. */
+  readonly foreground?: { readonly file: string; readonly args: readonly string[] };
 }
 
 /** A variable name main adds to a program's environment: never an option, never `=`. */
@@ -244,6 +310,7 @@ export function commandFor(
         ],
         cwd: env.roots.hostHome,
         end: { file: docker, args: ["exec", container, "/bin/sh", "-c", END_SCRIPT, "jkb-terminal-end", record] },
+        foreground: { file: docker, args: ["exec", container, "/bin/sh", "-c", FOREGROUND_SCRIPT, "jkb-terminal-foreground", record] },
       },
     };
   }
@@ -463,6 +530,10 @@ interface Running {
   readonly pty: Pty;
   /** The second docker exec that ends a container program inside the container. */
   readonly end: Command["end"];
+  /** The `docker exec` that says what runs in a container program's foreground. */
+  readonly foreground: Command["foreground"];
+  /** The program the PTY started (a host shell's own name is what "idle at its prompt" looks like). */
+  readonly file: string;
   /** Resolves when the PTY's program has exited. */
   readonly exited: Promise<void>;
   pending: string;
@@ -517,8 +588,9 @@ export class TerminalHost {
 
   /**
    * Let `owner` run `spec` on the host: only for a spec main built itself from its own constants
-   * (the kit's `run.sh` with an action's flag, D53.8), as it hands it out — never for one the
-   * renderer sent. It lasts until that window closes or reloads.
+   * as it hands it out — never for one the renderer sent. It lasts until that window closes or
+   * reloads. Nothing issues one today: the Container tab's `run.sh` actions, its one user, now run
+   * headless in main (`containerRuns.ts`), so every host argv a window sends is refused.
    */
   issueHost(owner: number, spec: TerminalSpec): void {
     const set = this.issued.get(owner) ?? new Set<string>();
@@ -598,6 +670,8 @@ export class TerminalHost {
       info: { id, spec },
       pty,
       end: command.value.end,
+      foreground: command.value.foreground,
+      file: command.value.file,
       exited,
       pending: "",
       timer: undefined,
@@ -736,18 +810,33 @@ export class TerminalHost {
    * success: killing the `docker exec` client is not taken to end what it runs.
    */
   async close(owner: number, id: unknown): Promise<TerminalResult<TerminalEnd>> {
+    const ended = await this.closeOne(owner, id);
+    return ended.ok ? { ok: true, value: ended.value.end } : ended;
+  }
+
+  /** `close`, answering what ended and which process it was (`Ended`): what `sessionEnds.ts` records. */
+  async closeOne(owner: number, id: unknown): Promise<TerminalResult<Ended>> {
     const entry = this.owned(owner, id);
     if (entry === undefined) return { ok: false, error: "no such terminal" };
-    return { ok: true, value: await this.end(entry) };
+    return { ok: true, value: await this.ended(entry) };
+  }
+
+  private async ended(entry: Running): Promise<Ended> {
+    const { end, proof } = await this.endProved(entry);
+    return { owner: entry.owner, spec: entry.info.spec, end, ...(proof === undefined ? {} : { proof }) };
   }
 
   private async end(entry: Running): Promise<TerminalEnd> {
+    return (await this.endProved(entry)).end;
+  }
+
+  private async endProved(entry: Running): Promise<{ end: TerminalEnd; proof?: EndProof }> {
     // Read through from now on: a program that writes as it handles its hangup (`make`'s
     // "*** Hangup", a cleanup message) would otherwise block on a full buffer nobody will
     // acknowledge — the renderer stopped listening when it asked for the end — and never exit.
     entry.draining = true;
     this.unpause(entry);
-    if (entry.end === undefined) return this.endHost(entry);
+    if (entry.end === undefined) return { end: await this.endHost(entry) };
     try {
       entry.pty.kill();
     } catch {
@@ -759,13 +848,19 @@ export class TerminalHost {
     } catch (e) {
       result = { code: null, output: e instanceof Error ? e.message : String(e) };
     }
-    return result.code === 0
-      ? { target: "container", confirmed: true, detail: "the program in the container ended" }
-      : {
-          target: "container",
-          confirmed: false,
-          detail: `could not confirm the program in the container ended (${result.code === null ? "the end command did not finish" : `exit ${result.code}`}${result.output ? `: ${result.output}` : ""}); it may still be running`,
-        };
+    if (result.code === 0) {
+      // Only a confirmed end proves its process gone; an unconfirmed one proves nothing.
+      const proof = parseEndProof(result.output);
+      return { end: { target: "container", confirmed: true, detail: "the program in the container ended" }, ...(proof === undefined ? {} : { proof }) };
+    }
+    const said = withoutProof(result.output);
+    return {
+      end: {
+        target: "container",
+        confirmed: false,
+        detail: `could not confirm the program in the container ended (${result.code === null ? "the end command did not finish" : `exit ${result.code}`}${said ? `: ${said}` : ""}); it may still be running`,
+      },
+    };
   }
 
   /** A host program: hangup, then TERM, then KILL (`HOST_END_MS`), confirmed by its exit. */
@@ -795,23 +890,71 @@ export class TerminalHost {
 
   /**
    * End every terminal `owner` runs (its window closed or reloaded), or every terminal, headless runs
-   * included (the app quits). The ends are sent, not awaited: there is no screen left to report them
-   * on. A headless run belongs to no window, so no window's close ends it.
+   * included (the app quits). Each is disowned at once — nothing more is sent to a window that is
+   * going — and the answer resolves once every end has answered, with what each ended
+   * (`sessionEnds.ts` records the sessions among them). Its one caller is `TerminalExits.exit`. A
+   * headless run belongs to no window, so no window's close ends it.
    */
-  closeAll(owner?: number): void {
+  closeAll(owner?: number): Promise<Ended[]> {
+    const ends: Promise<Ended>[] = [];
     for (const entry of [...this.running.values()]) {
       if (owner !== undefined && entry.owner !== owner) continue;
       if (entry.timer !== undefined) clearTimeout(entry.timer);
       entry.disowned = true;
       this.running.delete(entry.info.id);
-      void this.end(entry);
+      ends.push(this.ended(entry));
     }
     if (owner === undefined) this.issued.clear();
     else this.issued.delete(owner);
+    return Promise.all(ends);
   }
 
   /** The terminals `owner` runs (never a headless run). */
   list(owner: number): TerminalInfo[] {
     return [...this.running.values()].filter((e) => e.owner === owner).map((e) => e.info);
   }
+
+  /**
+   * The Claude sessions running in `owner`'s terminals, or in every window's: the terminals whose spec
+   * names a session (never a shell, never a headless run). What closing a window or quitting asks
+   * about (`closeQuestion`).
+   */
+  sessions(owner?: number): TerminalSpec[] {
+    return [...this.running.values()]
+      .filter((e) => e.owner !== undefined && (owner === undefined || e.owner === owner) && e.info.spec.sessionUuid !== undefined)
+      .map((e) => e.info.spec);
+  }
+
+  /**
+   * What runs in the foreground of `owner`'s terminal `id`: a program's name, or `null` when the shell
+   * itself is (idle at its prompt) — what a shell's × asks about (the integrated terminal design,
+   * "Ending a working session is never one click"). A host terminal's is node-pty's `process`, compared
+   * with the program the PTY started; a container one's is asked inside the container
+   * (`FOREGROUND_SCRIPT`), since the PTY's own foreground there is the docker client. An error when it
+   * could not be told.
+   */
+  async foreground(owner: number, id: unknown): Promise<TerminalResult<string | null>> {
+    const entry = this.owned(owner, id);
+    if (entry === undefined) return { ok: false, error: "no such terminal" };
+    if (entry.foreground === undefined) {
+      const name = processName(entry.pty.process);
+      if (name === undefined) return { ok: false, error: "the terminal's foreground process could not be read" };
+      return { ok: true, value: name === processName(entry.file) ? null : name };
+    }
+    let result: { code: number | null; output: string };
+    try {
+      result = await this.environment.run(entry.foreground.file, entry.foreground.args, FOREGROUND_TIMEOUT_MS);
+    } catch (e) {
+      result = { code: null, output: e instanceof Error ? e.message : String(e) };
+    }
+    if (result.code !== 0) return { ok: false, error: `could not ask the container what runs (${result.output || `exit ${result.code ?? "none"}`})` };
+    const name = result.output.trim().split("\n").pop()?.trim() ?? "";
+    return { ok: true, value: name === "" ? null : name };
+  }
+}
+
+/** A process's name as a person reads it: its last path part, without a login shell's leading `-`. */
+export function processName(path: string | undefined): string | undefined {
+  const base = path?.trim().split("/").pop()?.replace(/^-/, "");
+  return base === undefined || base === "" ? undefined : base;
 }

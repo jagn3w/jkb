@@ -1,5 +1,5 @@
-/* The shell: a top bar with the four tabs and the daemon's status, one pane below it, and the
- * terminal drawer under that (terminal.css). */
+/* The shell: a top bar with the five tabs and the daemon's status, and one pane below it. There is
+ * no bottom drawer: shells have their own tab (terminal.css). */
 
 *,
 *::before,
@@ -38,7 +38,7 @@ pre {
 .shell {
   position: relative;
   display: grid;
-  grid-template-rows: var(--topbar-height) minmax(0, 1fr) auto;
+  grid-template-rows: var(--topbar-height) minmax(0, 1fr);
   height: 100%;
 }
 
@@ -87,6 +87,29 @@ pre {
   font-weight: 500;
 }
 
+/* *Back*: one for the whole app, beside the daemon's status, so no jump scrolls it out of view. */
+.back-button {
+  appearance: none;
+  border: var(--look-button-frame);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-sm);
+  padding: 2px var(--space-2);
+  border-radius: var(--radius);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.back-button:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.back-button:disabled {
+  color: var(--ink-faint);
+  cursor: default;
+}
+
 .daemon-status {
   appearance: none;
   display: inline-flex;
@@ -131,7 +154,7 @@ pre {
   background: var(--alert);
 }
 
-/* The frame is fixed: the row between the top bar and the terminal never scrolls. Each pane fills
+/* The frame is fixed: the row under the top bar never scrolls. Each pane fills
  * it, so a tab's `height: 100%` is the row's, and the tab's own regions scroll while its headers stay
  * put. A pane that overflows anyway scrolls itself (the smoke says none does), never the frame. */
 .panes {

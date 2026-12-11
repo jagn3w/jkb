@@ -897,8 +897,14 @@ it), `UserPromptSubmit` (an idle session hears it on the operator's next prompt)
 requests still open). The take is two-phase: the hook is handed the messages under a 30-second lease
 (`exec.inbox.take`), prints them, and only then acknowledges them (`exec.inbox.ack`), so a reply lost
 after the daemon committed it, or a hook killed before it printed, is handed over again rather than
-lost. `SessionStart` registers the process only when the hook's parent is not a shell, since a row
-with no pid would keep the session from ever reading as ended. `check-config.sh` and `verify.sh` pin
+lost. `SessionStart` registers the session's `claude` process, found by walking up past the shells
+from the hook's parent: Claude Code runs every hook as `/bin/sh -c '<command>'`, and this image's
+`/bin/sh` is dash, which does not `exec` the command (measured on Claude Code 2.1.332), so the hook's
+parent is a `sh` that exits with it. A walk that finds no `claude` names no process, and the start is
+not sent from here, since a row with no pid would keep the session from ever reading as ended. The
+notification hook (`notify-sticky.sh`) finds its owner the same way (`crates/jkb-cli/src/notify/owner.rs`):
+recording the `sh` gave every hook event a new, already-dead registry row — one session reached 6,804
+of them — and a closed session read as live elsewhere. `check-config.sh` and `verify.sh` pin
 the matchers and entries, and `mutate-config.sh` carries the narrowed-matcher mutation.
 
 **The run-request forwarder pushes each result into the session's inbox socket.** So an idle

@@ -427,6 +427,33 @@ fn a_session_s_end_expires_its_requests_only_from_the_harness_or_itself() {
         &json!({ "op": "session.gone", "session": "s5", "pid": "13", "instance": "h" }),
     );
     assert_eq!(state(&g.id), "expired");
+    // ...and its `session.gone_many`, row by row: another session's ticket ends the row but cannot
+    // vouch for the end, so the request stays pending; the container credential's does.
+    let s6 = kb.ticket("s6", None, "t7");
+    let (r6, _) = requested(ok(&s6, &ask(&["make"])));
+    let s7 = kb.ticket("s7", None, "t8");
+    let (r7, _) = requested(ok(&s7, &ask(&["make"])));
+    for (session, pid) in [("s6", "14"), ("s7", "15")] {
+        ok(
+            &kb.op,
+            &json!({ "op": "session.started", "session": session, "source": "startup",
+                     "pid": pid, "instance": "h" }),
+        );
+    }
+    ok(
+        &kb.ticket("s1", None, "t9"),
+        &json!({ "op": "session.gone_many", "rows": [
+            { "session": "s6", "pid": "14", "instance": "h" },
+        ] }),
+    );
+    assert_eq!(state(&r6.id), "pending");
+    ok(
+        &kb.as_token(&kb.container),
+        &json!({ "op": "session.gone_many", "rows": [
+            { "session": "s7", "pid": "15", "instance": "h" },
+        ] }),
+    );
+    assert_eq!(state(&r7.id), "expired");
 }
 
 /// The run-request index (`exec/requests`) is the operator's to keep a group on — the app's live
@@ -734,6 +761,66 @@ fn an_inbox_is_set_only_by_the_harness_or_the_session_and_never_listed() {
     // A request's debug form never shows the token.
     let r: crate::Request = serde_json::from_value(start("s1", "1")).unwrap();
     assert!(!format!("{r:?}").contains("sekrit"));
+}
+
+/// A row an ordinary hook event created — its `SessionStart` lost, or sent under another pid — carries
+/// the event's inbox, under the same gate as a start's; a later event without one keeps it; and the
+/// forwarder's claim finds it as a target.
+#[test]
+fn a_row_an_event_created_carries_its_inbox_and_the_forwarder_finds_it() {
+    let kb = Kb::new();
+    ok(
+        &kb.op,
+        &json!({ "op": "mq.topic_create", "topic": jkb_core::notify::TOPIC }),
+    );
+    let event = |session: &str, pid: &str, inbox: bool| {
+        let mut e = json!({ "op": "notify.event", "session": session, "event": "tool_finished",
+                            "tool": "Bash", "owner": pid, "instance": "h#b/pid:[1]" });
+        if inbox {
+            e["inbox"] = json!({ "socket": format!("/tmp/cc-socks/{pid}.sock"), "token": "tok" });
+        }
+        e
+    };
+    let fwd = kb.as_token(&kb.container);
+    ok(&kb.ticket("s2", None, "t1"), &event("s1", "9", true));
+    ok(&fwd, &event("s1", "10", true));
+    ok(&fwd, &event("s1", "10", false));
+    let has = |pid: &str| {
+        let pid = pid.to_owned();
+        kb.db
+            .read(|c| jkb_core::claude_session::holders(c, "s1"))
+            .unwrap()
+            .into_iter()
+            .find(|h| h.pid == pid)
+            .unwrap()
+            .has_inbox
+    };
+    assert!(
+        !has("9"),
+        "another session's ticket cannot point s1's results anywhere"
+    );
+    assert!(
+        has("10"),
+        "the event's inbox, kept by the event without one"
+    );
+
+    let (r, _) = requested(ok(&kb.ticket("s1", None, "t2"), &ask(&["land"])));
+    run_to_end(&kb, &r.id, b"ok\n");
+    assert_eq!(due_ids(&fwd, "h#b"), vec![r.id.clone()]);
+    let targets = match ok(
+        &fwd,
+        &json!({ "op": "exec.inbox.claim", "id": r.id, "instance": "h#b", "lease_ms": 30000 }),
+    ) {
+        Response::ExecInboxClaimed { targets, .. } => targets,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        targets
+            .iter()
+            .map(|t| t.socket.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/tmp/cc-socks/10.sock"]
+    );
 }
 
 /// A take whose reply never reached the session — the hook's client gave up after the daemon
@@ -1157,6 +1244,14 @@ fn a_description_resolves_the_references_an_argv_names() {
         "the words at the request's version, which changed since"
     );
     assert!(d.tasks.is_empty() && d.designs.is_empty());
+    assert_eq!(
+        d.approve,
+        Some(crate::exec::ApproveRef {
+            span: span.clone(),
+            base: read_at.clone(),
+        }),
+        "the server's strict `jkb design approve` grammar"
+    );
 
     let wire = serde_json::to_value(ok(
         &kb.op,
@@ -1165,9 +1260,11 @@ fn a_description_resolves_the_references_an_argv_names() {
     .unwrap();
     assert_eq!(wire["result"], "exec_described", "what @jkb/core decodes");
     assert_eq!(wire["description"]["spans"][0]["at"][0]["version"], read_at);
+    assert_eq!(wire["description"]["approve"]["span"], span);
 
     let d = describe(&s1, &land.id);
     assert!(d.spans.is_empty());
+    assert_eq!(d.approve, None);
     assert_eq!(d.tasks.len(), 1, "task:nope names nothing: {:?}", d.tasks);
     assert_eq!(d.tasks[0].uid, task);
     assert_eq!(d.tasks[0].title, "Land the parser");
@@ -1192,4 +1289,249 @@ fn a_description_resolves_the_references_an_argv_names() {
         code(&kb.op, &json!({ "op": "exec.describe", "id": "exec-999" })),
         ErrorCode::NotFound
     );
+}
+
+// ---- an approval in Design ends the requests it answers ------------------------------------------
+
+/// A design with one span over "Keep it strict." naming `reviewer`: `(design, span)`.
+fn design_with_a_span(db: &Db, reviewer: jkb_core::design::Reviewer) -> (String, String) {
+    db.write_txn("t", move |c, m| {
+        use jkb_core::design;
+        let d = design::create(c, m, "jkb", "The parser", "Keep it strict. Never guess.")?;
+        let base = design::read(c, &d.uid)?.version.token();
+        let w = design::add_span(c, m, &d.uid, &base, "Keep it strict.", None, reviewer)?;
+        Ok((d.uid, w.span.unwrap_or_default()))
+    })
+    .unwrap()
+}
+
+fn token_of(db: &Db, design: &str) -> String {
+    let d = design.to_owned();
+    db.read(move |c| jkb_core::design::read(c, &d))
+        .unwrap()
+        .version
+        .token()
+}
+
+/// `b` approves `span` at the version read now: the span's state and the warnings.
+fn approve_on(b: &LocalBackend, db: &Db, design: &str, span: &str) -> (String, Vec<String>) {
+    let now = token_of(db, design);
+    match ok(
+        b,
+        &json!({ "op": "design.approve", "span": span, "base": now }),
+    ) {
+        Response::DesignSpan { span, warnings } => (span.state, warnings),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn state_of(b: &LocalBackend, id: &str) -> crate::exec::ExecView {
+    view(ok(b, &json!({ "op": "exec.status", "id": id })))
+}
+
+fn span_state(db: &Db, design: &str, span: &str) -> String {
+    let (d, s) = (design.to_owned(), span.to_owned());
+    db.read(move |c| jkb_core::design::spans(c, &d))
+        .unwrap()
+        .into_iter()
+        .find(|v| v.uid == s)
+        .unwrap()
+        .state
+        .as_str()
+        .to_owned()
+}
+
+fn undo_last(db: &Db) -> jkb_core::Result<usize> {
+    db.write_txn("operator", jkb_core::undo::undo_last)
+}
+
+/// `design.approve` by the operator ends the pending `jkb design approve` request for the span —
+/// the requester reads it declined with the note — and leaves one for another span pending. Done
+/// again on the already-approved span, it ends a request made since.
+#[test]
+fn approving_in_design_declines_the_pending_request_for_the_span() {
+    let kb = Kb::new();
+    let (design, span) = design_with_a_span(&kb.db, jkb_core::design::Reviewer::Operator);
+    let s1 = kb.ticket("s1", None, "t1");
+    let read_at = token_of(&kb.db, &design);
+    let (mine, _) = requested(ok(
+        &s1,
+        &ask(&["jkb", "design", "approve", &span, "--base", &read_at]),
+    ));
+    let (other, _) = requested(ok(
+        &s1,
+        &ask(&["jkb", "design", "approve", "span:0", "--base", &read_at]),
+    ));
+    let (state, warnings) = approve_on(&kb.op, &kb.db, &design, &span);
+    assert_eq!((state.as_str(), warnings.len()), ("APPROVED", 0));
+    let ended = state_of(&s1, &mine.id);
+    assert_eq!(ended.state, "declined");
+    assert_eq!(
+        ended.note.as_deref(),
+        Some(jkb_core::exec::APPROVED_IN_DESIGN)
+    );
+    assert_eq!(state_of(&s1, &other.id).state, "pending");
+
+    // Already approved: the approval is answered as it is, and still ends a request made since.
+    let (again, _) = requested(ok(
+        &s1,
+        &ask(&["jkb", "design", "approve", &span, "--base=", &read_at]),
+    ));
+    let (later, _) = requested(ok(
+        &s1,
+        &ask(&[
+            "jkb",
+            "design",
+            "approve",
+            &span,
+            &format!("--base={read_at}"),
+        ]),
+    ));
+    approve_on(&kb.op, &kb.db, &design, &span);
+    assert_eq!(state_of(&s1, &later.id).state, "declined");
+    assert_eq!(
+        state_of(&s1, &again.id).state,
+        "pending",
+        "`--base=` with an empty value is not the grammar"
+    );
+}
+
+/// `design.approve_selection` over exactly a span's words approves that span, and ends its requests.
+#[test]
+fn approving_a_selection_declines_the_request_for_the_span_it_approves() {
+    let kb = Kb::new();
+    let (design, span) = design_with_a_span(&kb.db, jkb_core::design::Reviewer::Operator);
+    let s1 = kb.ticket("s1", None, "t1");
+    let read_at = token_of(&kb.db, &design);
+    let (mine, _) = requested(ok(
+        &s1,
+        &ask(&["jkb", "design", "approve", &span, "--base", &read_at]),
+    ));
+    match ok(
+        &kb.op,
+        &json!({ "op": "design.approve_selection", "uid": design, "base": read_at,
+                 "find": "Keep it strict." }),
+    ) {
+        Response::DesignSpan { span: s, warnings } => {
+            assert_eq!(s.uid, span);
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(state_of(&s1, &mine.id).state, "declined");
+}
+
+/// Declining is the operator's alone: a Claude session approving a span that names Claude ends
+/// nothing.
+#[test]
+fn a_claude_approval_declines_nothing() {
+    let kb = Kb::new();
+    let (design, span) = design_with_a_span(&kb.db, jkb_core::design::Reviewer::Claude);
+    let s1 = kb.ticket("s1", None, "t1");
+    let read_at = token_of(&kb.db, &design);
+    let (mine, _) = requested(ok(
+        &s1,
+        &ask(&["jkb", "design", "approve", &span, "--base", &read_at]),
+    ));
+    let s2 = kb.ticket("s2", None, "t2");
+    let (state, _) = approve_on(&s2, &kb.db, &design, &span);
+    assert_eq!(state, "APPROVED");
+    assert_eq!(state_of(&s1, &mine.id).state, "pending");
+}
+
+/// An operator approval that answers no request is undone by `jkb undo` even while another
+/// session's request is overdue: nothing it did touched `exec_requests`.
+#[test]
+fn undo_takes_back_an_approval_made_beside_an_overdue_request() {
+    let kb = Kb::new();
+    let (design, span) = design_with_a_span(&kb.db, jkb_core::design::Reviewer::Operator);
+    let overdue = kb
+        .db
+        .write_txn("t", |c, m| {
+            let r = jkb_core::exec::Requester {
+                session: "s9".to_owned(),
+                agent_type: None,
+                agent_id: None,
+                role: "implementer".to_owned(),
+                task: None,
+            };
+            let a = jkb_core::exec::Ask {
+                target: jkb_core::exec::ExecTarget::Host,
+                dir: "/w".to_owned(),
+                dir_side: jkb_core::exec::ExecTarget::Host,
+                argv: vec!["make".to_owned()],
+                reason: "build".to_owned(),
+                pin: None,
+                timeout_ms: None,
+            };
+            jkb_core::exec::request(c, m, &r, &a, 1)
+        })
+        .unwrap()
+        .row
+        .id;
+    approve_on(&kb.op, &kb.db, &design, &span);
+    assert_eq!(span_state(&kb.db, &design, &span), "APPROVED");
+    undo_last(&kb.db).expect("the approval is undoable");
+    assert_eq!(span_state(&kb.db, &design, &span), "PROPOSED");
+    let row = kb
+        .db
+        .read(move |c| jkb_core::exec::get(c, overdue))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.state,
+        jkb_core::exec::ExecState::Pending,
+        "nothing swept it"
+    );
+}
+
+/// An operator approval that declined a request is still undoable: the decline was its own
+/// transaction, which a bare undo reaches past. The approval is taken back; the decline stays —
+/// a declined request has no undo, and its requester has been told.
+#[test]
+fn undo_takes_back_an_approval_that_declined_a_request_and_the_decline_stays() {
+    let kb = Kb::new();
+    let (design, span) = design_with_a_span(&kb.db, jkb_core::design::Reviewer::Operator);
+    let s1 = kb.ticket("s1", None, "t1");
+    let read_at = token_of(&kb.db, &design);
+    let (mine, _) = requested(ok(
+        &s1,
+        &ask(&["jkb", "design", "approve", &span, "--base", &read_at]),
+    ));
+    approve_on(&kb.op, &kb.db, &design, &span);
+    assert_eq!(state_of(&s1, &mine.id).state, "declined");
+    undo_last(&kb.db).expect("the approval is undoable");
+    assert_eq!(span_state(&kb.db, &design, &span), "PROPOSED");
+    assert_eq!(state_of(&s1, &mine.id).state, "declined");
+}
+
+/// A decline that fails leaves the approval standing, and says so as a warning.
+#[test]
+fn a_failed_decline_leaves_the_approval_approved() {
+    let kb = Kb::new();
+    let (design, span) = design_with_a_span(&kb.db, jkb_core::design::Reviewer::Operator);
+    let s1 = kb.ticket("s1", None, "t1");
+    let read_at = token_of(&kb.db, &design);
+    let (mine, _) = requested(ok(
+        &s1,
+        &ask(&["jkb", "design", "approve", &span, "--base", &read_at]),
+    ));
+    kb.db
+        .write_txn("t", |c, _| {
+            c.execute_batch(
+                "CREATE TEMP TRIGGER no_moves BEFORE UPDATE ON exec_requests \
+                 BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (state, warnings) = approve_on(&kb.op, &kb.db, &design, &span);
+    assert_eq!(state, "APPROVED");
+    assert_eq!(span_state(&kb.db, &design, &span), "APPROVED");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains(&span) && warnings[0].contains("refused by the test"),
+        "{warnings:?}"
+    );
+    assert_eq!(state_of(&s1, &mine.id).state, "pending");
 }

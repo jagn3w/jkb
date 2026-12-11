@@ -97,6 +97,12 @@ enum NotifyCmd {
         #[arg(long, conflicts_with = "all")]
         live_ids: bool,
     },
+    /// Run the `SessionStart` sweep now, with no session starting: end the registry rows of this
+    /// instance whose process is provably gone (a killed `claude` sends no `SessionEnd`), and withdraw
+    /// their notifications. Prints each session whose process row it ended, one per line (a session
+    /// another process still holds stays live); `--json`: `{"ended": [...]}`.
+    /// Judges only this instance's rows, so run it where they live (the app runs it in the container).
+    Sweep,
 }
 
 #[derive(Subcommand)]
@@ -486,6 +492,14 @@ enum TimelineCmd {
     Summary {
         /// Claude Code session ids.
         sessions: Vec<String>,
+    },
+    /// Name a session: the first rung of its name, over the task it claims and Claude's own title,
+    /// kept with the session. With no name, clears it. The operator's alone.
+    Rename {
+        /// The Claude Code session id.
+        session: String,
+        /// The name, as words; none clears it.
+        name: Vec<String>,
     },
 }
 

@@ -152,6 +152,10 @@ pub enum ExecCmd {
         /// nothing is asked of the network.
         #[arg(long)]
         trust: Vec<String>,
+        /// Ask nothing of the network: the clean clone's `origin/main`, or unverified. For work
+        /// nobody is watching (Code Factory's preview prefetch), which must never prompt.
+        #[arg(long)]
+        offline: bool,
     },
     /// The tree a request's pin covers, diffed against a verified base commit (`jkb exec base`):
     /// tracked changes and untracked files alike, read as the pin reads them. Opens no database.
@@ -244,7 +248,12 @@ fn expect_view(r: Response) -> Result<ExecView> {
 pub fn run(backend: &dyn Backend, cmd: ExecCmd, json: bool) -> Result<()> {
     match cmd {
         ExecCmd::Pin { dir, against } => pin(&dir, against.as_deref(), json),
-        ExecCmd::Base { dir, clone, trust } => base(&dir, clone.as_deref(), &trust, json),
+        ExecCmd::Base {
+            dir,
+            clone,
+            trust,
+            offline,
+        } => base(&dir, clone.as_deref(), &trust, offline, json),
         ExecCmd::Diff {
             dir,
             base,
@@ -681,7 +690,12 @@ pub fn pin(dir: &Path, against: Option<&Path>, json: bool) -> Result<()> {
 pub fn no_database(cmd: &ExecCmd, json: bool) -> Option<Result<()>> {
     Some(match cmd {
         ExecCmd::Pin { dir, against } => pin(dir, against.as_deref(), json),
-        ExecCmd::Base { dir, clone, trust } => base(dir, clone.as_deref(), trust, json),
+        ExecCmd::Base {
+            dir,
+            clone,
+            trust,
+            offline,
+        } => base(dir, clone.as_deref(), trust, *offline, json),
         ExecCmd::Diff {
             dir,
             base,
@@ -698,10 +712,21 @@ pub fn no_database(cmd: &ExecCmd, json: bool) -> Option<Result<()>> {
 /// # Errors
 /// An unreadable directory, the audit's refusal, or git not running. A base that cannot be verified
 /// is an answer (`unverified`), not an error.
-pub fn base(dir: &Path, clone: Option<&Path>, trust: &[String], json: bool) -> Result<()> {
+pub fn base(
+    dir: &Path,
+    clone: Option<&Path>,
+    trust: &[String],
+    offline: bool,
+    json: bool,
+) -> Result<()> {
     let dir = std::fs::canonicalize(dir).with_context(|| format!("resolving {}", dir.display()))?;
     let clone = clone.map(std::fs::canonicalize).transpose()?;
-    match crate::gitrepo::trusted_base(&dir, clone.as_deref(), trust) {
+    let find = if offline {
+        crate::gitrepo::trusted_base_offline
+    } else {
+        crate::gitrepo::trusted_base
+    };
+    match find(&dir, clone.as_deref(), trust) {
         Ok(Some(b)) => {
             if json {
                 println!(

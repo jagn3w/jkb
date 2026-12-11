@@ -131,12 +131,47 @@ test("the strip: live sessions in start order, the selected one wherever it fall
   rows[4] = { ...rows[4], notify: { session: "s4", state: "awaiting_user", tool: "" }, needsInput: true };
   const ended = row("e1", { live: false, endedAt: NOW - MIN });
   const shuffled = [rows[8], ended, ...rows.slice(0, 8).reverse()];
-  const { strip, more } = ws.stripOf(shuffled, ["e1", "gone"], undefined);
+  const { strip, more } = ws.stripOf(shuffled, ["e1", "gone"], undefined, NOW);
   assert.deepEqual(strip.map((r) => r.session), ["s0", "s1", "s2", "s3", "s4", "s5", "e1"]);
   assert.deepEqual(more.map((r) => r.session), ["s6", "s7", "s8"]);
-  const picked = ws.stripOf(shuffled, [], "s8");
+  const picked = ws.stripOf(shuffled, [], "s8", NOW);
   assert.deepEqual(picked.strip.map((r) => r.session), ["s0", "s1", "s2", "s3", "s4", "s5", "s8"]);
   assert.deepEqual(picked.more.map((r) => r.session), ["s6", "s7"]);
+});
+
+test("a live session not seen for 7 days leaves the strip for Not seen since, still live, and Ended wins once proved", () => {
+  const DAY = 24 * 60 * MIN;
+  const edge = row("edge", { startedAt: NOW - 30 * DAY, seenAt: NOW - 7 * DAY });
+  const late = row("late", { startedAt: NOW - 40 * DAY, seenAt: NOW - 7 * DAY - 1 });
+  const older = row("older", { startedAt: NOW - 50 * DAY, seenAt: NOW - 70 * DAY });
+  const launched = row("launched", { startedAt: null, seenAt: null });
+  const recent = row("recent");
+  const proved = row("proved", { live: false, seenAt: NOW - 70 * DAY, endedAt: NOW - MIN, endReason: "gone" });
+  const rows = [older, late, edge, launched, recent, proved];
+
+  assert.equal(ws.isStale(edge, NOW), false, "seen exactly 7 days ago: still in the strip");
+  assert.equal(ws.isStale(late, NOW), true, "a millisecond past 7 days: out");
+  assert.equal(ws.isStale(launched, NOW), false, "never seen (just launched): not stale");
+  assert.equal(ws.isStale(proved, NOW), false, "a proved end is ended, not stale");
+
+  const { strip, more, stale } = ws.stripOf(rows, [], undefined, NOW);
+  assert.deepEqual(strip.map((r) => r.session), ["edge", "recent", "launched"]);
+  assert.deepEqual(more, []);
+  assert.deepEqual(stale.map((r) => r.session), ["late", "older"], "most recently seen first");
+  // It is not called ended: it stays out of the ended groups, and picking it shows Live elsewhere.
+  assert.deepEqual(ws.endedGroups(rows, NOW).groups.flatMap((g) => g.rows.map((r) => r.session)), ["proved"]);
+  assert.deepEqual(ws.areaOf(late, undefined, NOW), { kind: "elsewhere", quietMs: 7 * DAY + 1, resumable: true });
+  // Picked (or added from More sessions), it takes a chip and leaves the stale list.
+  const picked = ws.stripOf(rows, [], "late", NOW);
+  assert.deepEqual(picked.strip.map((r) => r.session), ["edge", "recent", "launched", "late"]);
+  assert.deepEqual(picked.stale.map((r) => r.session), ["older"]);
+  const added = ws.stripOf(rows, ["older"], undefined, NOW);
+  assert.deepEqual(added.strip.map((r) => r.session), ["edge", "recent", "launched", "older"]);
+  // A sweep proves it ended: it is Ended, in the ended groups, and no longer "not seen since".
+  const ended = { ...late, live: false, endedAt: NOW, endReason: "gone" };
+  const after = ws.stripOf([older, ended, edge], [], undefined, NOW);
+  assert.deepEqual(after.stale.map((r) => r.session), ["older"]);
+  assert.deepEqual(ws.areaOf(ended, undefined, NOW), { kind: "ended" });
 });
 
 test("the terminal area: Here when the app runs it, Live elsewhere with Resume only after 30 quiet minutes, else Ended", () => {
@@ -162,8 +197,12 @@ function settle(tab, limit = 10) {
   let { terminals, selected, seen } = tab;
   for (let renders = 1; renders <= limit; renders++) {
     const owner = resume.owningTerminals(terminals.entries).get(selected)?.key;
-    const step = ws.paneStep(seen, terminals.pane, owner);
+    const step = ws.paneStep(seen, terminals.pane, owner, seen !== undefined && !terminals.entries.some((e) => e.key === seen));
     if (step.kind === "none") return { terminals, selected, seen, renders };
+    if (step.kind === "stay") {
+      seen = step.pane;
+      continue;
+    }
     if (step.kind === "bring") {
       terminals = term.reduce(terminals, { type: "select", key: step.key, focus: false });
       continue;
@@ -225,6 +264,19 @@ test("Here shows the session's own terminal: a re-attach relaunching it with foc
   assert.deepEqual(ws.paneStep(1, 1, 2), { kind: "bring", key: 2 });
   assert.deepEqual(ws.paneStep(2, 2, 2), { kind: "none" });
   assert.deepEqual(ws.paneStep(2, 2, undefined), { kind: "none" });
+  assert.deepEqual(ws.paneStep(2, 3, undefined, true), { kind: "stay", pane: 3 }, "the pane moved because its terminal closed");
+  assert.deepEqual(ws.paneStep(undefined, 3, undefined, true), { kind: "follow", pane: 3 }, "nothing was seen: the first pane is followed");
+
+  // *End session…* on A, with F beside it in the pane: A's terminal closes and the pane moves to F by
+  // itself. The strip stays on A, which now shows Ended with Resume here, instead of jumping to F.
+  let ending = term.reduce(term.INITIAL_STATE, { type: "open", key: 1, spec: claude(F), placement: "pane" });
+  ending = term.reduce(ending, { type: "open", key: 2, spec: claude(A), placement: "pane" });
+  ending = term.reduce(ending, { type: "status", key: 2, status: { kind: "running" } });
+  ending = term.reduce(ending, { type: "close", key: 2 });
+  assert.equal(ending.pane, 1, "the pane shows F now");
+  tab = settle({ terminals: ending, selected: A, seen: 2 });
+  assert.equal(tab.selected, A, "A stays selected");
+  assert.deepEqual(ws.areaOf(row(A, { live: false, endedAt: NOW }), resume.owningTerminals(tab.terminals.entries).get(A), NOW), { kind: "ended" }, "and its area covers F's terminal, Ended");
 
   // The area only draws: the one place that selects is the Sessions tab's effect, beside the follow.
   const drawn = fs.readFileSync(path.join(renderer, "sessions", "TerminalArea.tsx"), "utf8");
@@ -232,7 +284,7 @@ test("Here shows the session's own terminal: a re-attach relaunching it with foc
   assert.match(drawn, /const misplaced = paneToShow\(area, terminals\.state\.pane\);/);
   assert.doesNotMatch(drawn, /\.select\b|selectTerminal/, "TerminalArea selects no terminal");
   const sessionsTab = fs.readFileSync(path.join(renderer, "tabs", "SessionsTab.tsx"), "utf8");
-  assert.match(sessionsTab, /const step = paneStep\(paneSeen\.current, key, ownerKey\);/);
+  assert.match(sessionsTab, /const step = paneStep\(seen, key, ownerKey, seen !== undefined && !paneRef\.current\.some\(\(e\) => e\.key === seen\)\);/);
   assert.match(sessionsTab, /if \(step\.kind === "bring"\) selectTerminal\(step\.key, \{ focus: false \}\);/);
   assert.match(drawn, /data-misplaced=\{misplaced !== undefined \|\| undefined\}/);
   const css = fs.readFileSync(path.join(renderer, "styles", "sessions.css"), "utf8");
@@ -269,6 +321,8 @@ test("a session is named by its work, never its id; the same name is told apart 
   assert.equal(ws.nameOf(row("a"), card, () => ""), "Write the parser");
   assert.equal(ws.nameOf(row("a", { prompt: { title: "Discuss X" } }), undefined, () => "", "Design · Discuss X"), "Design · Discuss X");
   assert.equal(ws.nameOf(row("a", { cwd: "/home/vscode/repos/jkb/wt" }), undefined, () => ""), "…/jkb/wt");
+  // A *New prompt*'s recorded title is the button's word, never a name, even before the summary answers.
+  assert.equal(ws.nameOf(row("a", { cwd: "/home/vscode/repos/jkb/wt", prompt: { launch: "new", title: "New" } }), undefined, () => "", "Design · New"), "…/jkb/wt");
   assert.equal(ws.nameOf(row("a", { cwd: "" }), undefined, () => ""), "session");
   const names = ws.distinctNames([
     { session: "1", name: "Fix", branch: "a" },
@@ -284,7 +338,7 @@ test("the header and Agents & rules word the facts session.summary carries, the 
   assert.equal(ws.roleSummary({ agents: [], holds: [] }), "no role");
   assert.equal(ws.holdLine({ title: "T", phase: null, status: "open" }), "T — open");
   assert.deepEqual(ws.toggleWho({ roles: ["operator", "coordinator"] }), [{ name: "you", you: true }, { name: "coordinator", you: false }]);
-  assert.equal(ws.roleFromWords(agent()), "the container credential, attested per call");
+  assert.equal(ws.roleFromWords(agent()), "the container credential, checked on each call");
   assert.equal(ws.roleFromWords(agent({ grant: 7 })), "role token (grant 7)");
   assert.match(ws.roleFromWords(agent({ role_from: "container_default", grant: 3 })), /^the container credential — assumed/);
   assert.equal(ws.roleFromWords(agent({ role_from: "agent_type", agent_type: "reviewer" })), "agent type reviewer");
@@ -333,4 +387,16 @@ test("a failed run keeps its dot until opened; the first start dots nothing olde
   assert.equal(many.ids.length, opened.OPENED_MAX);
   assert.equal(many.ids[0], "exec-6", "the oldest go first");
   assert.deepEqual(opened.parseOpened(JSON.stringify(seen), NOW + 99), seen, "kept across a restart");
+});
+
+test("the approval peek scrolls inside its own box, so a long passage never draws over what follows it", () => {
+  const css = fs.readFileSync(path.join(renderer, "styles", "executions.css"), "utf8");
+  const rule = /\.request-peek-text \{([^}]*)\}/.exec(css);
+  assert.ok(rule, "the peek text has a rule");
+  const body = rule[1];
+  assert.match(body, /max-height: 12em;/, "its height is capped");
+  assert.match(body, /overflow: auto;/, "and what does not fit scrolls inside it, never over the cards and facts below");
+  assert.match(body, /overflow-wrap: anywhere;/, "a long unbroken word wraps rather than widening the box");
+  const pane = fs.readFileSync(path.join(renderer, "executions", "RequestsPane.tsx"), "utf8");
+  assert.match(pane, /<EscapedPre text=\{peek\.text\} className="request-peek-text" \/>/, "the card and the Review & run overlay both draw it through this one class");
 });

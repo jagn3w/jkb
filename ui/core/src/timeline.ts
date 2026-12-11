@@ -11,12 +11,12 @@
 // drawn neutrally. A newer `jkb serve` never blanks the timeline. The strategy's graph is
 // `workflow.graph`'s answer, decoded by its own decoder.
 
-import type { OpResponse, Outcome } from "./daemon.js";
+import type { ApiError, OpResponse, Outcome } from "./daemon.js";
 import { failed } from "./daemon.js";
 import { decodeWorkflowGraph, type WorkflowGraph } from "./workflows.js";
 
 /** `jkb_core::timeline::Source`s this app knows how to draw; any other is drawn neutrally. */
-export const TIMELINE_SOURCES = ["session", "claim", "status", "workflow", "review"] as const;
+export const TIMELINE_SOURCES = ["session", "claim", "status", "workflow", "review", "exec", "prompt"] as const;
 
 /** Which record an event came from: one of [`TIMELINE_SOURCES`], or a newer one kept by name. */
 export type TimelineSource = string;
@@ -39,8 +39,25 @@ export interface TimelineEvent {
   readonly role: string | null;
   readonly reason: string | null;
   readonly detail: string | null;
-  /** A status row recording an event a guard refused: it happened, and the task did not move. */
+  /**
+   * A status row recording an event a guard refused: it happened, and the task did not move; or a
+   * run request the runner refused.
+   */
   readonly refused: boolean;
+  /** A run request's argv (`exec`); null elsewhere, and from an older daemon. */
+  readonly argv: readonly string[] | null;
+  /** How a run ended (`exited`, `signalled`, `timed_out`, `interrupted`), or why it was refused. */
+  readonly outcome: string | null;
+  /** A finished run's exit status (the signal number for `signalled`). */
+  readonly exit: number | null;
+  /** How long a run ran, from its start to its end (ms), once it has ended. */
+  readonly duration_ms: number | null;
+  /** The design a prompt worked (`prompt`). */
+  readonly design: string | null;
+  /** The plan or task a prompt's *Play* was started on. */
+  readonly subject: string | null;
+  /** The start of the passage a *Discuss* was started on. */
+  readonly quote: string | null;
 }
 
 /** `jkb_core::timeline::SessionSummary`. */
@@ -162,6 +179,12 @@ export const timelineOps = {
   sessions: () => ({ op: "timeline.sessions" }),
   session: (session: string, after?: string) =>
     after === undefined ? { op: "timeline.session", session } : { op: "timeline.session", session, after },
+  /**
+   * A session's events newest first, with its run requests and design prompt among them: the newest
+   * page, or the page before `before` (the previous page's `next`).
+   */
+  sessionNewest: (session: string, before?: string) =>
+    before === undefined ? { op: "timeline.session", session, newest: true } : { op: "timeline.session", session, before },
   task: (uid: string, after?: string) => (after === undefined ? { op: "timeline.task", uid } : { op: "timeline.task", uid, after }),
   plan: (uid: string) => ({ op: "timeline.plan", uid }),
 } as const;
@@ -187,7 +210,10 @@ function event(v: unknown): TimelineEvent | undefined {
     !isString(v["source"]) ||
     !isNumber(v["id"]) ||
     !isString(v["event"]) ||
-    !["task", "from", "to", "actor", "role", "reason", "detail"].every((k) => optString(v[k]))
+    !["task", "from", "to", "actor", "role", "reason", "detail", "outcome", "design", "subject", "quote"].every((k) => optString(v[k])) ||
+    !optNumber(v["exit"]) ||
+    !optNumber(v["duration_ms"]) ||
+    !(v["argv"] === undefined || v["argv"] === null || (Array.isArray(v["argv"]) && v["argv"].every(isString)))
   ) {
     return undefined;
   }
@@ -205,6 +231,14 @@ function event(v: unknown): TimelineEvent | undefined {
     detail: nul(v["detail"] as string | null | undefined),
     // Absent from an older daemon: not refused.
     refused: v["refused"] === true,
+    // Each absent where it does not apply, and from an older daemon.
+    argv: Array.isArray(v["argv"]) ? (v["argv"] as string[]) : null,
+    outcome: nul(v["outcome"] as string | null | undefined),
+    exit: nul(v["exit"] as number | null | undefined),
+    duration_ms: nul(v["duration_ms"] as number | null | undefined),
+    design: nul(v["design"] as string | null | undefined),
+    subject: nul(v["subject"] as string | null | undefined),
+    quote: nul(v["quote"] as string | null | undefined),
   };
 }
 
@@ -430,6 +464,96 @@ export function decodePlanTimeline(o: Outcome<OpResponse>): Outcome<PlanTimeline
   const points = all(v["points"], planPoint);
   if (points === undefined) return malformed("timeline_plan");
   return { ok: true, value: { uid: v["uid"], title: v["title"], tasks: v["tasks"], points } };
+}
+
+// ---- an older jkb serve -------------------------------------------------------------------------
+
+/**
+ * Whether `error` is an older `jkb serve` refusing the newest-first page: it predates `newest` and
+ * `before`, and its requests refuse a field they do not know (`deny_unknown_fields`).
+ */
+export function refusesNewest(error: ApiError): boolean {
+  return error.code === "bad_request" && /unknown field `(newest|before)`/.test(error.message);
+}
+
+/** How many oldest-first pages the fallback keeps (the newest ones): at 500 a page, 10 000 events. */
+export const FALLBACK_KEEP_PAGES = 20;
+/** How many oldest-first pages the fallback reads at most, walking to the newest. */
+export const FALLBACK_MAX_PAGES = 200;
+
+/** A session's history read the old way, oldest-first pages turned newest first. */
+export interface OldestFirst {
+  /** The pages kept, as one page, newest first, with no `next`. */
+  readonly timeline: SessionTimeline;
+  /**
+   * What is not shown: `older` — pages older than the kept ones were read and let go; `newer` — the
+   * read stopped at [`FALLBACK_MAX_PAGES`] before the newest events; `none` — the whole history.
+   */
+  readonly cut: "none" | "older" | "newer";
+}
+
+/**
+ * A session's history from a `jkb serve` that predates the newest-first page: its oldest-first
+ * pages, asked with `ask` (`timelineOps.session`), walked to the newest (at most `maxPages`), the last
+ * `keepPages` of them joined and turned newest first. Such a daemon carries no runs and no prompts.
+ */
+export async function readOldestFirst(
+  ask: (after: string | undefined) => Promise<Outcome<SessionTimeline>>,
+  keepPages: number = FALLBACK_KEEP_PAGES,
+  maxPages: number = FALLBACK_MAX_PAGES,
+): Promise<Outcome<OldestFirst>> {
+  let after: string | undefined;
+  const pages: SessionTimeline[] = [];
+  let dropped = false;
+  const done = (cut: OldestFirst["cut"]): Outcome<OldestFirst> => {
+    const tasks: SessionTask[] = [];
+    const known = new Set<string>();
+    for (const t of pages.flatMap((p) => p.tasks)) {
+      if (!known.has(t.uid)) {
+        known.add(t.uid);
+        tasks.push(t);
+      }
+    }
+    const end = pages[pages.length - 1] as SessionTimeline;
+    const events = pages.flatMap((p) => p.events).reverse();
+    return { ok: true, value: { timeline: { ...end, tasks, events, next: null }, cut } };
+  };
+  for (let page = 0; page < Math.max(1, maxPages); page += 1) {
+    const a = await ask(after);
+    if (!a.ok) return a;
+    pages.push(a.value);
+    if (pages.length > Math.max(1, keepPages)) {
+      pages.shift();
+      dropped = true;
+    }
+    // A cursor that does not move on would page forever.
+    if (a.value.next === null || a.value.next === after) return done(dropped ? "older" : "none");
+    after = a.value.next;
+  }
+  return done("newer");
+}
+
+/** A session's history as the app reads it: newest first, and whether an older daemon served it. */
+export interface SessionHistoryRead {
+  readonly timeline: SessionTimeline;
+  /** Read oldest first from a `jkb serve` that predates the newest-first page; `null` when not. */
+  readonly older: { readonly cut: OldestFirst["cut"] } | null;
+}
+
+/**
+ * A session's newest page, through `call` (the daemon's op). A `jkb serve` that refuses the
+ * newest-first page ([`refusesNewest`]) is read the old way instead ([`readOldestFirst`]), so the
+ * history still shows, without runs and prompts.
+ */
+export async function readSessionHistory(
+  call: (request: { readonly op: string; readonly [field: string]: unknown }) => Promise<Outcome<OpResponse>>,
+  session: string,
+): Promise<Outcome<SessionHistoryRead>> {
+  const a = decodeSessionTimeline(await call(timelineOps.sessionNewest(session)));
+  if (a.ok) return { ok: true, value: { timeline: a.value, older: null } };
+  if (!refusesNewest(a.error)) return a;
+  const old = await readOldestFirst(async (after) => decodeSessionTimeline(await call(timelineOps.session(session, after))));
+  return old.ok ? { ok: true, value: { timeline: old.value.timeline, older: { cut: old.value.cut } } } : old;
 }
 
 // ---- a session's swimlanes --------------------------------------------------------------------

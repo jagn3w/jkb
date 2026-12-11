@@ -1,0 +1,404 @@
+//! Every plain hover explanation in the app, said once (the shell design, "Every derived word
+//! explains itself, for operators at every level"). Anything the app derives, counts or names in
+//! jkb's own terms — a time, a count, a state, a phase, a role, a dot, a badge, a glyph, a dimmed row,
+//! a jkb word — explains itself here, in one or two plain sentences: what it means; what it counts,
+//! and what it does not; where it comes from; and what to do about it, when there is something to do.
+//!
+//! The UI never writes an explanation inline: it asks this module (`EXPLAIN.<tab>.<term>`), and an
+//! `Explained` (`Explained.tsx`) shows it behind the dotted underline. A test (`explain.test.mjs`)
+//! checks that every key the renderer asks for is here, and that the text reads without jkb jargon.
+//!
+//! A button's description (`aria-description`) lives here too: a button acts and opens no hover
+//! card, but a screen reader still says what it does.
+
+import type { JournalChip, SessionName, SpanState } from "@jkb/core";
+
+import type { Badge, SubTab } from "./sessions/work";
+
+/** `ms` as the operator's local clock shows it: `14:02` (as `executions/review.ts` says it). */
+const clock = (ms: number): string => {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+};
+
+/** A detail jkb or the system gave (an error, a reason), as the sentence after an explanation. */
+const detail = (said: string | undefined): string => {
+  if (said === undefined || said.trim() === "") return "";
+  const s = said.trim();
+  return ` ${s}${/[.!?]$/.test(s) ? "" : "."}`;
+};
+
+/** "1 thing" / "2 things". */
+const count = (n: number, one: string, many: string): string => (n === 1 ? `1 ${one}` : `${n} ${many}`);
+
+export const EXPLAIN = {
+  // ---- a value shown cut short ---------------------------------------------------------------------
+  /** A name, a command or a path the layout cuts off: the card has all of it. */
+  full: {
+    name: (value: string) => `The full name: ${value}${/[.!?)]$/.test(value) ? "" : "."}`,
+    command: (value: string) => `The whole command, as it will run: ${value}${/[.!?)]$/.test(value) ? "" : "."}`,
+    dir: (value: string) => `The directory it runs in, as the session named it: ${value}${/[.!?)]$/.test(value) ? "" : "."}`,
+    where: (subject: string | null, dir: string) =>
+      `${subject === null ? "" : `What it was started on: ${subject}. `}Where it ran: ${dir}${/[.!?)]$/.test(dir) ? "" : "."}`,
+  },
+
+  // ---- the top bar -------------------------------------------------------------------------------
+  app: {
+    /** The red dot on the Sessions tab. */
+    tabDot: (n: number) =>
+      `${count(n, "session needs", "sessions need")} you: a run request waiting for your review, Claude waiting for your answer or permission, or a failed run you have not opened.`,
+  },
+
+  // ---- Sessions: the strip and the header --------------------------------------------------------
+  sessions: {
+    chipDot:
+      "This session needs you: a run request is waiting for your review, Claude is waiting for your answer or permission, or one of its runs failed and you have not opened it.",
+    chipStalled:
+      "This session has a task but has recorded no step for 30 minutes or more. Typing and tool calls in its terminal don't count. Look at its terminal: it may be waiting on you, or stuck.",
+    chipDrop: "Takes the chip off the strip. The session itself is left as it is.",
+    notSeenSince:
+      "These are still listed as running, but none has been seen for 7 days. Nothing proves they ended: a session stops being seen when its Claude process stops reporting.",
+    moreLive: "Running now, past the ones the strip has room for.",
+    need: "How many things in this session wait on you now: run requests to review, tasks whose next step only you can take, and failed runs you have not opened. They are listed beside the terminal.",
+    branches:
+      "This session's checkout was not read, and its tasks are on these branches. One of them is not the session's branch: a coordinator's tasks land one after another.",
+    branch: "The git branch checked out where this session runs.",
+    role: "Opens Agents & rules: the role this session acts as, how many helper agents it started, and the strategy its tasks follow.",
+    /** Where a session's name came from (Rust picks the source; this only says which). */
+    name: (n: SessionName, shown: string) => `${shown}${/[.!?)]$/.test(shown) ? "" : "."} ${nameSource(n)}`,
+    needWords: "What Claude in this terminal is waiting for, as it reported it: your answer to a question, or your permission to use a tool.",
+    lastStep:
+      "The last time this session or its agents moved a task, recorded a review, or filed a run request. Typing and tool calls in the terminal don't count.",
+    renameField: "Enter keeps this name, Escape leaves it as it was. An empty name goes back to the name it would have had.",
+    rename: "Gives this session a name of your own, over the one it is given.",
+    shellHere: "Opens a login shell in the container, in this session's checkout, in the Shells tab.",
+    copyId: "Copies the session's id, which claude --resume takes.",
+    endSession: "Stops this session's Claude process, after asking.",
+    endNoTerminal: "This app runs no terminal for this session, so it cannot end it.",
+    endEnded: "Its program has already ended.",
+    /** The sub-tab badges: a count or a dot. */
+    badge: (tab: SubTab, b: Badge) => badgeWords(tab, b),
+    // The terminal area, for a session this app does not run.
+    elsewhere:
+      "jkb lists this session as running, but this app has no terminal for it: it runs in an earlier run of the app, or in another editor.",
+    seen: "When this session's Claude process last reported in. It stops reporting when it ends, or when it is stuck.",
+    checkAgain:
+      "Looks in the container for this session's process: if it is gone, the session is marked ended. Then reads the list again.",
+    resume: "Starts claude --resume for this session in the container, in its own directory, here in this pane.",
+    resumeNotUuid: "Only a session whose id is a lowercase uuid can be resumed.",
+    taskDimmed: "Dimmed: one of this session's agents works on the task, but the session has not claimed it.",
+    ended:
+      "How the session ended, as jkb recorded it: exited or cleared from inside Claude, closed, its process gone (found by a check, often after a rebuild), or you ended it here with End session.",
+  },
+
+  // ---- Sessions: the Work sub-tab ------------------------------------------------------------------
+  work: {
+    landing:
+      "The branch this work lands on, as its tasks last recorded: usually a staging or integration branch, which reaches main by a pull request. How many commits it is ahead of main is not shown: jkb does not read git.",
+    noLanding: "These tasks record no branch to land on yet: no session has started their work with a target.",
+    noBranch: "None of this group's tasks records the branch its work is on.",
+    pr: "The pull request this branch lands through, as its tasks recorded it.",
+    glyph: "● this session has claimed the task, so it is its work. ○ one of its agents works on it, and the session has not claimed it.",
+    you: "Its current step is a decision only you can make under its strategy: approving its design, or landing it.",
+    landed: "Groups whose every task has landed, folded into one line.",
+    groupState:
+      'Who is on this group\'s work: each agent working on one of its tasks, by role, with ← while it is in a tool call. ' +
+      '"no implementer on it" or "no reviewer on it": a task is being built or reviewed, and no agent of this session works on it. ' +
+      '"review round N": how many review rounds are recorded for its tasks.',
+    phase: (phase: string, workflow: string | null) =>
+      `The step this task is at${workflow === null ? "" : ` under its strategy, ${workflow}`}: jkb calls it "${phase}". The bar beside it shows how far along that is.`,
+    agentOnIt: "The agent working on this task. ← means it is in a tool call right now.",
+    waits: "Another task has to finish first: this one cannot move until it does.",
+    mustFix: "A review finding that has to be fixed before the task can land.",
+    findingStatus: "Where this finding stands. A finding is a task of its own: open, in progress, done or cancelled.",
+  },
+
+  // ---- Sessions: Agents & rules ----------------------------------------------------------------------
+  agents: {
+    toolCall: "← this agent is in a tool call right now.",
+    lastStep:
+      "When this agent last recorded a step in jkb: a task move, a claim, a review round, a run request. Typing and tool calls in its terminal don't count.",
+    /** Where the main agent's role comes from, and what it may grant. */
+    actsAs: (from: string, grants: readonly string[] | undefined) =>
+      `${from}.${grants === undefined ? "" : grants.length === 0 ? " It may start no other agents." : ` It may start ${grants.join(" and ")} agents for its own work${grants.includes("reviewer") ? "" : ", never a reviewer"}.`}`,
+    role: (from: string) => `Where this role comes from: ${from}.`,
+    rules:
+      "A task's strategy is its workflow: it decides who approves its design, who lands it, and what its reviews must show first. Each strategy is shown once, with how many of this session's tasks follow it.",
+    mustAsk: "What this session cannot do itself and has to ask you for: a run request outside its sandbox, and each decision its strategies leave to you alone.",
+    reviewGate: "What the reviews must show before the task can land: the last review round found nothing, and an area flagged again and again goes to you.",
+  },
+
+  // ---- Sessions: History (and a task's or plan's timeline) --------------------------------------------
+  history: {
+    stalled:
+      "This session has a task but has recorded no step in jkb for 30 minutes or more. Typing and tool calls in its terminal don't count. Look at its terminal: it may be waiting on you, or stuck.",
+    state: "Whether the session is running now, or how it ended, as jkb last recorded it.",
+    asOf: "When this history was read. It is not live: Refresh, or opening it again, reads it anew.",
+    tasks:
+      "The tasks this session has claimed, each with the step it is at and when the claim was taken. Click one to show only that task's history.",
+    quiet: "Nothing was recorded in jkb for this long: no task moved, no review, no run request. The session may still have been working in its terminal.",
+    fold: "The session's own comings and goings: when a Claude process started or ended it, and the tasks it claimed.",
+    views:
+      "The same events three ways. Journal: every event, newest first. By task: one block per task. Lanes: one line per task over time, to see when things happened.",
+    lanes: "Each mark is one event. Drag across the lanes to list the events of a time range below.",
+    chips: {
+      moves: "A task moving between steps or statuses, and the session claiming tasks.",
+      reviews: "Review rounds recorded on a task, and reviews waived.",
+      runs: "Commands this session asked you to run for it, and how each ended.",
+      prompts: "The design prompt this session was started with.",
+      problems: "A move jkb refused, and a run that failed, was refused or did not exit 0. Shown in red, whatever their kind.",
+    } satisfies Record<JournalChip, string>,
+    chipLabels: (labels: Readonly<Record<JournalChip, string>>, chips: readonly JournalChip[]) =>
+      chips.map((c) => `${labels[c]}: ${EXPLAIN.history.chips[c]}`).join(" "),
+    /** A lane's mark: the event's own sentence, as the history says it. */
+    event: (sentence: string) => `${sentence.trim()}${/[.!?)]$/.test(sentence.trim()) ? "" : "."}`,
+    planChart:
+      "Each bar is a stretch of time: how many of the plan's tasks were open, in progress and done then. Cancelled tasks are counted apart and not drawn.",
+  },
+
+  // ---- Sessions: run requests -------------------------------------------------------------------------
+  requests: {
+    target: (target: string) =>
+      target === "host"
+        ? "Runs on this machine, outside the container, with your account's full access."
+        : "Runs inside the dev container, the agents' own sandbox.",
+    expires: "A request not run by then expires: Run is no longer offered, and the session has to ask again.",
+    dir: "The directory it runs in, as the session named it.",
+    state: "Where this request stands: pending waits for your review, then running, then how it ended.",
+    unseen: "A failure you have not opened. Opening its output clears the dot.",
+    status: "How the run ended: its exit code, or the signal that stopped it. Exit 0 is success.",
+    took: "How long the run took, from start to end.",
+    elsewhere: "Run requests other sessions are waiting on. The link opens the oldest one's session.",
+    /** The preview's "checked 14:02": what that check covered. */
+    checked: (c: { readonly confirmed: boolean; readonly checkedAt: number; readonly computedAt: number }) => {
+      const checked = clock(c.checkedAt);
+      const computed = clock(c.computedAt);
+      if (!c.confirmed) {
+        return `Computed ahead, at ${checked}: the tree pinned and compared with the request's pin, the program file read, and the diff taken. Run waits while it is checked again that the tree is still the pinned one and the program file is unchanged.`;
+      }
+      if (c.computedAt !== c.checkedAt) {
+        return `At ${checked} the tree was checked to be still the one this preview shows, and the program file unchanged. The base, the diff and the program file shown were computed at ${computed}; Check again computes them anew.`;
+      }
+      return `At ${checked} the tree was pinned and compared with the request's pin, the program file read, and the diff shown taken. Check again computes them anew.`;
+    },
+    pin: "The pin is a fingerprint of the files the run will use, recorded with the request. What you review is checked against it, so a later change cannot slip in before Run.",
+    base: "The commit the diff is taken against: the branch this work builds on, read by this app rather than taken from the session's word.",
+    baseUnverified:
+      "The commit the diff is taken against could not be read from the repository itself, so it is the session's own word for it, which it could have changed.",
+    outsidePin: "This file is not in the snapshot, so it can still change between your review and Run.",
+    fileStatus: "How the path changed: A added, M modified, D deleted, R renamed, I ignored here but tracked on the base.",
+    glyphs: "What the characters look like on screen, where some of them are hidden or look like others.",
+    runByClick: "Run takes a click: the keyboard does not press it, so a stray Enter cannot run a command.",
+    run: "Runs it, on a click: the keyboard does not press Run.",
+    escaped: "A character that may not show as itself, such as an invisible or right-to-left one, drawn apart so it cannot hide in the text.",
+  },
+
+  // ---- Shells and terminals -----------------------------------------------------------------------------
+  terminals: {
+    target: (target: string) =>
+      target === "host"
+        ? "Runs on this machine, outside the container: whatever is typed here runs with your account's full access."
+        : "Runs in the dev container, the agents' own sandbox.",
+    status: (label: string, error: string | undefined) =>
+      label === "may still run"
+        ? `The terminal lost its program without seeing it end, so it may still be running.${detail(error)}`
+        : label === "failed"
+          ? `The terminal could not start or follow its program.${detail(error)}`
+          : label === "ending"
+            ? "Its program is being ended."
+            : label === "starting"
+              ? "Its program is starting."
+              : `Its program has ended: ${label}. Exit 0 is success; Restart runs it again.`,
+    closeShell: "Closes it: at once when the shell is idle at its prompt; it asks first when a program runs in it.",
+    closeEnded: "Takes the tab away. Its program has already ended.",
+    newShell: (root: string | undefined) => `Opens a login shell in the container${root === undefined ? "" : `, in ${root}`}.`,
+    newHostShell: "Opens a login shell on this machine, outside the container: whatever is typed into it runs with your account's full access.",
+  },
+
+  // ---- Design --------------------------------------------------------------------------------------------
+  design: {
+    spanState: {
+      PROPOSED: "Proposed: written, and not yet approved. The review bar steps through these.",
+      APPROVED: "Approved: you have accepted this passage, and no plan step builds it yet.",
+      STAGED: "Staged: approved, and a plan step is building it.",
+      IMPLEMENTED: "Implemented: the work that builds it has landed.",
+    } satisfies Record<SpanState, string>,
+    reviewBar: (unreviewedPct: number) =>
+      `The coloured bar shows this design and the designs under it by passage state. ${unreviewedPct}% of its text is still proposed: written, and not yet approved.`,
+    sync: (kind: string, problem: string | undefined) =>
+      `${kind === "live" ? "Your edits are saved as you type, and others' edits appear here live." : kind === "saving" ? "Saving your last edit." : kind === "retrying" ? "The connection to jkb dropped; edits are kept and saved once it is back." : kind === "failed" ? "Editing stopped: this document could not be saved." : "Loading the document."}${detail(problem)}`,
+    viewCount: {
+      design: "Passages still proposed: written, and not yet approved.",
+      plans: "Plans still being worked: not archived.",
+      tasks: "Tasks not yet done or cancelled.",
+      prompts: "Claude sessions started from this design.",
+    },
+    unplanned: (n: number) =>
+      `${count(n, "open task is", "open tasks are")} under no plan step. Every task belongs under a step of a plan, so it is clear what work it is part of.`,
+    unplannedElsewhere: (n: number) => `${count(n, "open task is", "open tasks are")} in no repository and under no plan step.`,
+    designCount: "How many designs this repository has.",
+    retire: "Retires this design: it leaves the list, and nothing is deleted.",
+    restore: (withChildren: boolean) => (withChildren ? "Restores it and the designs retired under it." : "Restores it."),
+    newDesign: "Starts a new design.",
+    resize: "Drag to resize; double-click for the default width.",
+    removed: "Words removed since this passage was approved. It reads as proposed until it is approved again.",
+    /** The selection's actions in the editor. */
+    selection: {
+      comment: "Starts a comment thread on the selected words.",
+      approve: "Approves exactly the selected words.",
+      discuss: "Opens a Claude session to discuss the selected text.",
+    },
+    previous: "The previous passage still to review.",
+    next: (design: string | undefined) => (design === undefined ? "The next passage still to review." : `Opens ${design}, the next design with passages to review.`),
+    // Plans and tasks.
+    taskStatus: "Where the task stands: open, in progress, waiting for review, done or cancelled.",
+    claimed: "An agent or a session has claimed this task: it is working on it.",
+    claim: "Who is working on this task. A task is claimed by the session that takes it, so two never work on it at once.",
+    finding: "A review finding: something a review of the task above found, filed as a task of its own.",
+    workflow: "Its strategy is the workflow it follows: the steps it goes through, who approves its design and who lands it.",
+    playPins: (strategy: string | undefined) => `Play sets this task to the ${strategy ?? "chosen"} strategy before it starts.`,
+    strategyPicker:
+      "The strategy (workflow) Play sets its tasks to. Each task's own keeps the one it has, or the default when it has none.",
+    timeline: "Opens its history over time in the Sessions tab.",
+    planTimeline: "Opens, in the Sessions tab, how many of its tasks were open, in progress and done over time.",
+    play: (pinned: string | undefined) =>
+      pinned === undefined ? "Opens the task's own checkout with Claude." : `Sets the task to follow ${pinned}, then opens its own checkout with Claude.`,
+    keepDraft: "Merge what you need from the text above into your draft first: the next Save replaces it.",
+    round: "What reviews of this task found, each filed as a task of its own, grouped by the review round that found it.",
+    launch: "How this Claude session was started from the design: Play builds a task, Discuss talks over a passage, a prompt asks anything.",
+    resumePrompt: "Starts claude --resume for this session, in its own directory.",
+    detached: "The words this thread was started on were deleted, so it is no longer pinned to a place in the text.",
+    dimmedParent: "Dimmed: listed only as the parent of the task under it, which is the one that matches.",
+    unreviewed:
+      "Passages still proposed: written, and not yet approved. Previous and Next step through them, and so do the keys p and n.",
+  },
+
+  // ---- Container ------------------------------------------------------------------------------------------
+  container: {
+    stamped: "When the image was built, as the kit's build recorded it. Not stamped: the image was built some other way.",
+    imageId: (id: string) => `The image's own id, shortened here; in full, ${id}. Two images with the same id are the same image.`,
+    source: (commit: string | null) =>
+      commit === null ? "The image does not record the commit of the kit it was built from." : `The commit of the kit the image was built from: ${commit}.`,
+    args: (have: string | null, want: string) =>
+      `Whether the container was started with the settings the kit asks for now; each side is a fingerprint of those settings. It was started with ${have ?? "none recorded"}, and the kit asks for ${want}. If they differ, Build starts it again with them.`,
+    image: "Whether the container runs the image the tag names now. If it differs, the image was rebuilt since, and Build starts the container on it.",
+    state: "What Docker says the container is doing: running, exited, or paused.",
+    kit: "The kit is the set of scripts that builds and starts the container, installed apart from this checkout so nothing an agent changes here runs outside its sandbox.",
+    kitChanged: "Files of the kit that changed since the image was built. Build takes them in.",
+    /** What each action in the bar does, and why one cannot run now. */
+    actions: (all: readonly { readonly label: string; readonly summary: string; readonly why: string | undefined }[]) =>
+      all.map((a) => `${a.label}: ${a.summary}${a.why === undefined ? "" : detail(`Not now: ${a.why}`)}`).join(" "),
+    runState:
+      "How the action stands: running (or stopping, after you pressed Stop), then how it ended — its exit code, stopped by you, ended by a signal, or that it did not start. Exit 0 is success.",
+    stop: "Stops it: asks it to end, then forces it after 10 s. The next action can run once it has ended.",
+    action: (summary: string, why: string | undefined) => (why === undefined ? summary : `${summary}${detail(`Not now: ${why}`)}`),
+  },
+
+  // ---- Workflows --------------------------------------------------------------------------------------------
+  workflows: {
+    toggle: (label: string) => `Under this strategy, this role ${label}. Another strategy may leave that to someone else.`,
+    toggleOff: (label: string) => `Under this strategy, another role ${label}, not this one.`,
+    agentType: "An agent type, as Claude Code names it, that you have set to act as this role.",
+    agentSource:
+      "packaged: shipped with jkb, read-only. copy: your copy of a packaged one, which replaces it. operator's: one you wrote. v: its version.",
+    openRole: "Opens this role in the Roles view.",
+    contribute: (state: "dirty" | "same" | "ready") =>
+      state === "dirty"
+        ? "Save first: the contribution sends the saved copy."
+        : state === "same"
+          ? "This copy is the packaged text: there is nothing to contribute."
+          : "Sends your copy to jkb's packaged templates, as a pull request made from the container.",
+    graphPath: (path: string) => `The steps a task goes through, in order: ${path}.`,
+    agentSet:
+      "A set of agent templates that work together: who builds, who reviews, who coordinates. Pick one to see its agents and how they hand work to each other.",
+    strategy:
+      "A strategy is a workflow: the steps a task goes through, and who may approve its design and land it. A task follows one strategy.",
+    /** jkb's own sentence on the steps a strategy's tasks go through. */
+    strategyGraph: (graph: string) => `How its tasks move: ${graph}`,
+    fragments: "Shared pieces of text the agent templates include. They are not agents themselves.",
+    /** The Roles table's columns. */
+    columns: {
+      mayRun: "The kinds of jkb commands a role may run: reading, writing tasks, recording reviews and so on. Hover one for what it covers.",
+      mayFire: "The moves a role may make on a task's workflow under this strategy, such as submitting work or approving a design.",
+      lands: "Whether this role may land a task: merge its finished work onto its target branch.",
+      actsNext: "The steps of the workflow where this role makes the next move.",
+      agents: "The agent templates that act as this role, and the agent types you have set to act as it.",
+    },
+    /** The headings of a step's moves in the side panel. */
+    rows: (title: string) =>
+      title === "Leaves"
+        ? "The moves that take a task out of this step."
+        : title === "Arrives"
+          ? "The moves that bring a task into this step."
+          : title === "Not drawn"
+            ? "Moves jkb allows here that the picture leaves out to stay readable, such as an override you can always make."
+            : "The moves of this step.",
+  },
+} as const;
+
+/** Where a session's name came from, in one plain sentence. Only says which source jkb chose; never chooses one. */
+export function nameSource(n: SessionName): string {
+  switch (n.rung) {
+    case "operator":
+      return "The name you gave this session. Rename it from the ⋯ menu; an empty name goes back to the name it would have had.";
+    case "task":
+      return n.more > 0
+        ? `Named after the task it claims, with ${n.more} more it claims too. Rename it from the ⋯ menu to call it something else.`
+        : "Named after the task it claims. Rename it from the ⋯ menu to call it something else.";
+    case "prompt":
+      return "Named after the design prompt it was started from. Rename it from the ⋯ menu to call it something else.";
+    case "claude_title":
+      return "Claude Code's own title for this session: the one claude --resume lists, or a /rename inside Claude. Rename it from the ⋯ menu to call it something else.";
+    case "first_message":
+      return "The first line of your first message, until Claude gives the session a title. Rename it from the ⋯ menu to call it something else.";
+    case "branch":
+      return "Named after its branch: it claims no task and has no title yet. Rename it from the ⋯ menu to call it something else.";
+    case "started":
+      return "Named after its repository and when it started: nothing better is known yet. Rename it from the ⋯ menu to call it something else.";
+    default:
+      return "Named by a newer jkb than this app knows; shown as its directory.";
+  }
+}
+
+/** What a sub-tab's badge means, said on the badge itself: every derived count explains itself. */
+export function badgeWords(tab: SubTab, b: Badge): string {
+  if (b.kind === "dot") return "A run of this session failed and you have not opened its output. Its row in History, under Runs, has the same dot.";
+  const n = b.n;
+  switch (tab) {
+    case "terminal":
+      return `${n === 1 ? "1 thing waits" : `${n} things wait`} on you, listed in the rail beside the terminal: run requests to review, tasks whose next step only you can take, and failed runs you have not opened.`;
+    case "work":
+      return `${n === 1 ? "1 task waits" : `${n} tasks wait`} on a decision only you can make under its strategy: approving its design, or landing it.`;
+    default:
+      return `${n} new here.`;
+  }
+}
+
+/**
+ * The labels of the Workflows side panel's facts (a step or a move of a state machine), each said
+ * plainly. A label with no entry is shown as it is.
+ */
+export const FACTS: Readonly<Record<string, string>> = {
+  "agent template": "The agent templates that act as this role.",
+  "may run": "The kinds of jkb commands this role may run.",
+  "may fire": "The moves this role may make on a task under this strategy.",
+  kind: "What sort of step this is: where a task starts, or a step with no way out.",
+  "who acts": "The role whose move comes next at this step.",
+  "next step": "What that role does next at this step.",
+  "phase of": "The task whose step this is.",
+  "status of": "The task whose status this is.",
+  from: "The step the move leaves.",
+  event: "The move's name, and whether a person or jkb itself makes it.",
+  to: "The step the move arrives at.",
+  "fired by": "Who makes this move.",
+  roles: "The roles that may make this move.",
+  guard: "A check that must pass before jkb lets the move happen.",
+  effects: "What else happens when the move is made.",
+  command: "The jkb command that makes this move.",
+  taken: "How many times this task has made this move.",
+};
+
+/** A fact label's explanation, or `undefined` when it has none. */
+export function explainFact(name: string): string | undefined {
+  return Object.hasOwn(FACTS, name) ? FACTS[name] : undefined;
+}

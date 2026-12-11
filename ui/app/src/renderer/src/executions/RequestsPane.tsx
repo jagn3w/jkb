@@ -5,7 +5,6 @@ import {
   OutputFollow,
   decodeExecDescription,
   decodeExecRequest,
-  decodeExecRequests,
   decodeFollowed,
   decodeWorkflowGraph,
   escapeArg,
@@ -25,18 +24,19 @@ import {
 
 import type { ExecLog, ExecPreview, ExecStarted } from "../../../shared/bridge";
 import { useJump } from "../sessions/jump";
+import type { Rail } from "../sessions/work";
 import { commandLine, dirTailShown, historyStatus, runDuration } from "./command";
 import { DiffPre, EscapedPre, Segments } from "./Escaped";
-import { ClickGate, declineOp, runBlocked } from "./queue";
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
+import { ClickGate, declineOp } from "./queue";
 import { useRequests } from "./RequestsProvider";
+import { argvFreshness, checkedNote, reviewBlocked } from "./review";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
 /** One gate for the window: a request is run or declined once, whichever view the click came from. */
 const GATE = new ClickGate();
-
-/** The most of a session's history the panel lists. */
-export const SESSION_HISTORY = 50;
 
 // ---- the summary -----------------------------------------------------------------------------
 
@@ -50,6 +50,10 @@ export function useArgvSummary(request: ExecView): ArgvSummary | undefined {
   const words = request.argv.join("\0");
   const parsed = useMemo(() => parseArgv(words.split("\0")), [words]);
   const key = `${request.id}:${request.state}`;
+  // A request still open is read again on every change the feed announces, so a card's Peek says
+  // "already approved" or "changed since" as soon as the review overlay would.
+  const { version } = useRequests();
+  const fresh = argvFreshness(request.state, version);
   const [facts, setFacts] = useState<ArgvFacts>(() => FACTS.get(key) ?? {});
   useEffect(() => {
     if (parsed === undefined) return;
@@ -77,7 +81,7 @@ export function useArgvSummary(request: ExecView): ArgvSummary | undefined {
     return () => {
       live = false;
     };
-  }, [parsed, key, request.id, request.state]);
+  }, [parsed, key, request.id, request.state, fresh]);
   return parsed === undefined ? undefined : summarize(parsed, facts);
 }
 
@@ -95,9 +99,11 @@ function remember(key: string, facts: ArgvFacts): void {
 
 function Target({ target }: { readonly target: string }): React.JSX.Element {
   return (
-    <span className="target-badge" data-target={target === "host" ? "host" : "container"}>
-      {target === "host" ? "HOST" : "container"}
-    </span>
+    <Explained text={EXPLAIN.requests.target(target)}>
+      <span className="target-badge" data-target={target === "host" ? "host" : "container"}>
+        {target === "host" ? "HOST" : "container"}
+      </span>
+    </Explained>
   );
 }
 
@@ -122,84 +128,75 @@ export function Peek({ peek }: { readonly peek: ApprovalPeek }): React.JSX.Eleme
   );
 }
 
-// ---- the side panel --------------------------------------------------------------------------
+// ---- the needs-you rail ------------------------------------------------------------------------
 
 /**
- * A session's run requests, in its side panel: each waiting one as two lines (its command, and where
- * it runs), *Review & run* opening the full review over the terminal; the runs still going; and its
- * history, each row with its exit code and duration and a dot on a failure not yet opened. A line at
- * the bottom counts requests waiting in other sessions.
+ * The needs-you rail beside a session's terminal (the Sessions tab design, "A session is a page of
+ * sub-tabs, and a rail keeps what needs you beside the terminal"): only what needs the operator now,
+ * in `railOf`'s order — each pending run request as two lines (its command, and where it runs) with
+ * *Review & run* opening the full review over the terminal; each task waiting on the operator, which
+ * opens in the Work sub-tab; and each failed run not yet opened, with its dot. Finished runs are read
+ * in the History sub-tab. With nothing, it says "Nothing needs you" and keeps its width. A line at the
+ * bottom counts requests waiting in other sessions.
  */
-export function RequestsPanel({
+export function NeedsRail({
   session,
+  rail,
   onReview,
   onOutput,
+  onTask,
   onSession,
 }: {
   readonly session: string;
+  readonly rail: Rail;
   readonly onReview: (id: string) => void;
   readonly onOutput: (id: string) => void;
+  readonly onTask: (uid: string) => void;
   readonly onSession: (session: string) => void;
 }): React.JSX.Element {
   const requests = useRequests();
-  const [history, setHistory] = useState<readonly ExecView[] | undefined>(undefined);
-  const [historyFailed, setHistoryFailed] = useState<string | undefined>(undefined);
-  const reads = useRef(0);
-
-  // The session's own history, re-read on every announced change: `exec.list {session}`.
-  useEffect(() => {
-    const mine = ++reads.current;
-    void (async () => {
-      const r = await op(execOps.listBySession(session, { newestFirst: true }));
-      if (mine !== reads.current) return;
-      const d = r.ok ? decodeExecRequests(r.value) : r;
-      if (!d.ok) {
-        setHistoryFailed(d.error.message);
-        return;
-      }
-      setHistoryFailed(undefined);
-      setHistory(d.value.requests.filter((v) => v.state !== "pending" && v.state !== "running").slice(0, SESSION_HISTORY));
-    })();
-  }, [session, requests.version]);
-
-  const mine = (requests.open ?? []).filter((v) => v.session === session);
-  const waiting = mine.filter((v) => v.state === "pending");
-  const running = mine.filter((v) => v.state === "running");
   const elsewhere = (requests.open ?? []).filter((v) => v.state === "pending" && v.session !== session);
-
   return (
-    <div className="requests-panel">
-      <div className="requests-panel-body">
-        {requests.feed !== undefined && <p className="muted plan-hint">{escapeArg(requests.feed)}</p>}
-        {requests.failed !== undefined && (
-          <p className="requests-failed plan-hint">Cannot read run requests: {escapeArg(requests.failed)}. Whether jkb serve answers is shown in the top bar.</p>
-        )}
-        {requests.openCut && (
-          <p className="request-banner" role="status">
-            More requests are waiting than one read takes; the oldest are shown.
-          </p>
-        )}
-        {requests.open === undefined && requests.failed === undefined && <p className="muted plan-hint">Reading run requests…</p>}
-        {requests.open !== undefined && waiting.length === 0 && running.length === 0 && <p className="muted plan-hint">No request is waiting.</p>}
-        {waiting.map((v) => (
-          <RequestCard key={v.id} request={v} session={session} onReview={() => onReview(v.id)} />
-        ))}
-        {running.map((v) => (
-          <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} />
-        ))}
-        <h3 className="requests-history-title">History</h3>
-        {historyFailed !== undefined && <p className="requests-failed plan-hint">Cannot read this session's history: {escapeArg(historyFailed)}</p>}
-        {history !== undefined && history.length === 0 && <p className="muted plan-hint">Nothing has run for this session.</p>}
-        <ul className="history-rows" aria-label="History">
-          {(history ?? []).map((v) => (
-            <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} unseen={requests.unseen(v)} />
+    <div className="needs-rail-body">
+      {requests.feed !== undefined && <p className="muted plan-hint">{escapeArg(requests.feed)}</p>}
+      {requests.failed !== undefined && (
+        <p className="requests-failed plan-hint">Cannot read run requests: {escapeArg(requests.failed)}. Whether jkb serve answers is shown in the top bar.</p>
+      )}
+      {requests.openCut && (
+        <p className="request-banner" role="status">
+          More requests are waiting than one read takes; the oldest are shown.
+        </p>
+      )}
+      {requests.open === undefined && requests.failed === undefined && <p className="muted plan-hint">Reading run requests…</p>}
+      {requests.open !== undefined && rail.count === 0 && <p className="muted rail-empty">Nothing needs you</p>}
+      {rail.requests.map((v) => (
+        <RequestCard key={v.id} request={v} session={session} onReview={() => onReview(v.id)} />
+      ))}
+      {rail.tasks.length > 0 && (
+        <ul className="rail-tasks" aria-label="Tasks waiting on you">
+          {rail.tasks.map((t) => (
+            <li key={t.uid}>
+              <button type="button" className="link" onClick={() => onTask(t.uid)}>
+                {t.title}
+              </button>
+              {t.right.kind === "you" && <span className="needs-text">waiting on you: {t.right.what}</span>}
+            </li>
           ))}
         </ul>
-      </div>
+      )}
+      {rail.failures.length > 0 && (
+        <ul className="history-rows" aria-label="Failed runs you have not opened">
+          {rail.failures.map((v) => (
+            <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} unseen />
+          ))}
+        </ul>
+      )}
       {elsewhere.length > 0 && (
-        <button type="button" className="requests-elsewhere" onClick={() => onSession((elsewhere[0] as ExecView).session)}>
-          {elsewhere.length === 1 ? "1 request waiting in another session" : `${elsewhere.length} requests waiting in other sessions`} →
-        </button>
+        <p className="requests-elsewhere">
+          <button type="button" className="link" aria-description={EXPLAIN.requests.elsewhere} onClick={() => onSession((elsewhere[0] as ExecView).session)}>
+            {elsewhere.length === 1 ? "1 request waiting in another session" : `${elsewhere.length} requests waiting in other sessions`}
+          </button>
+        </p>
       )}
     </div>
   );
@@ -211,15 +208,22 @@ function RequestCard({ request, session, onReview }: { readonly request: ExecVie
   const { jump } = useJump(session);
   const [peeking, setPeeking] = useState(false);
   const view = requestView(request, Date.now());
-  const full = view.argv.map((a) => a.text).join(" ");
   return (
     <article className="request-card" aria-label={`Run request ${request.id}`} data-state={request.state}>
-      <p className="request-command" title={full}>
-        <code>{commandLine(request.argv, summary)}</code>
+      <p className="request-command">
+        <Explained as="code" text={EXPLAIN.full.command(view.argv.map((a) => a.text).join(" "))}>
+          {commandLine(request.argv, summary)}
+        </Explained>
       </p>
       <p className="request-where">
-        <Target target={request.target} /> <span title={escapeArg(request.dir)}>{dirTailShown(request.dir)}</span>
-        {view.expiresIn !== undefined && <span className="muted"> · {view.expiresIn}</span>}
+        <Target target={request.target} />{" "}
+        <Explained text={EXPLAIN.full.dir(escapeArg(request.dir))}>{dirTailShown(request.dir)}</Explained>
+        {view.expiresIn !== undefined && (
+          <span className="muted">
+            {" · "}
+            <Explained text={EXPLAIN.requests.expires}>{view.expiresIn}</Explained>
+          </span>
+        )}
         <span className="spacer" />
         {summary?.peek !== undefined && (
           <button type="button" className="bar-button" aria-expanded={peeking} onClick={() => setPeeking(!peeking)}>
@@ -227,7 +231,7 @@ function RequestCard({ request, session, onReview }: { readonly request: ExecVie
           </button>
         )}
         {summary?.jump !== undefined && (
-          <button type="button" className="bar-button" onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
+          <button type="button" className="link" data-leaves onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
             Jump
           </button>
         )}
@@ -249,13 +253,25 @@ function RunRow({ request, onOpen, unseen = false }: { readonly request: ExecVie
     <li className="history-row" data-state={request.state}>
       <button type="button" className="history-open" onClick={onOpen} aria-label={`Output of ${request.id}`}>
         <span className="history-mark" aria-hidden="true">
-          {unseen && <span className="needs-dot" title="A failure you have not opened" />}
+          {unseen && (
+            <Explained text={EXPLAIN.requests.unseen} focusable={false} mark>
+              <span className="needs-dot" />
+            </Explained>
+          )}
         </span>
         <code className="history-command">{commandLine(request.argv, summary)}</code>
         <span className="history-status" data-alert={status.alert || undefined}>
-          {status.text}
+          <Explained text={EXPLAIN.requests.status} focusable={false}>
+            {status.text}
+          </Explained>
         </span>
-        {took !== undefined && <span className="muted history-took">{took}</span>}
+        {took !== undefined && (
+          <span className="muted history-took">
+            <Explained text={EXPLAIN.requests.took} focusable={false}>
+              {took}
+            </Explained>
+          </span>
+        )}
       </button>
     </li>
   );
@@ -266,11 +282,27 @@ function RunRow({ request, onOpen, unseen = false }: { readonly request: ExecVie
 /**
  * *Review & run*: everything Run would run — the full escaped argv, the reason, the expiry, and the
  * whole preview (the verdict, the base, the program file and whether the pin covers it, the glyph
- * warnings, the timeout and the diff). Run is here only, enabled once the preview has loaded, and
+ * warnings, the timeout and the diff). It opens on the preview main prefetched, marked with when it
+ * was checked, and re-checks it (the tree, the program file); with none kept, it computes one. Run is
+ * here only, enabled once the preview on screen is confirmed — computed now, or re-checked — and
  * pressed by pointer only: it takes no keyboard focus, and a keyboard press of it does nothing.
  * Nothing advances to the next request on its own. Decline needs a note.
+ *
+ * Its state is one request's: mount it with `key={request.id}`, so a review of another request
+ * never shows this one's start, error, note or busy buttons. `onStarted`: the run began (show its
+ * output); `onDeclined`: the request as declined, which has left the open list.
  */
-export function ReviewRun({ request, onClose }: { readonly request: ExecView; readonly onClose: () => void }): React.JSX.Element {
+export function ReviewRun({
+  request,
+  onClose,
+  onStarted,
+  onDeclined,
+}: {
+  readonly request: ExecView;
+  readonly onClose: () => void;
+  readonly onStarted?: (id: string) => void;
+  readonly onDeclined?: (request: ExecView) => void;
+}): React.JSX.Element {
   const requests = useRequests();
   const summary = useArgvSummary(request);
   const { jump } = useJump(request.session);
@@ -283,34 +315,71 @@ export function ReviewRun({ request, onClose }: { readonly request: ExecView; re
   const [said, setSaid] = useState<string | undefined>(undefined);
   const [started, setStarted] = useState<ExecStarted | undefined>(undefined);
   const [declined, setDeclined] = useState(false);
+  // Whether the preview on screen is confirmed current: computed in full now, or a prefetched one the
+  // re-check found still holds. Run waits until it is.
+  const [confirmed, setConfirmed] = useState(false);
+  // What the re-check found changed in the prefetched preview, which was then computed again.
+  const [changed, setChanged] = useState<readonly string[] | undefined>(undefined);
   const asks = useRef(0);
 
   const check = useCallback(async () => {
     const mine = ++asks.current;
     setPreview(undefined);
     setPreviewError(undefined);
+    setConfirmed(false);
+    setChanged(undefined);
     const p = await window.jkb.exec.preview(request.id);
     if (mine !== asks.current) return;
-    if (p.ok) setPreview(p.value);
-    else setPreviewError(p.error);
+    if (p.ok) {
+      setPreview(p.value);
+      setConfirmed(true);
+    } else setPreviewError(p.error);
   }, [request.id]);
 
-  useEffect(() => {
-    if (request.state === "pending") void check();
-  }, [check, request.state]);
+  // Opening: the preview main prefetched, shown at once, then re-checked — or, with none, computed.
+  const open = useCallback(async () => {
+    const mine = ++asks.current;
+    const kept = await window.jkb.exec.prefetched(request.id);
+    if (mine !== asks.current) return;
+    if (!kept.ok || kept.value === null || kept.value.nonce === undefined) {
+      void check();
+      return;
+    }
+    setPreview(kept.value);
+    setConfirmed(false);
+    const r = await window.jkb.exec.recheck(request.id, kept.value.nonce);
+    if (mine !== asks.current) return;
+    if (!r.ok) {
+      setPreview(undefined);
+      setPreviewError(r.error);
+      return;
+    }
+    setPreview(r.value.preview);
+    setChanged(r.value.holds ? undefined : r.value.changed);
+    setConfirmed(true);
+  }, [request.id, check]);
 
-  const blocked = request.state === "pending" ? runBlocked(preview) : `${request.id} is ${request.state}`;
+  useEffect(() => {
+    if (request.state === "pending") void open();
+  }, [open, request.state]);
+
+  const blocked = request.state === "pending" ? reviewBlocked(preview, confirmed) : `${request.id} is ${request.state}`;
+  const checked = checkedNote(preview, confirmed);
 
   const run = (): void => {
-    if (preview === undefined || blocked !== undefined || !GATE.take(request.id)) return;
+    // Only this request's own preview: never one still on screen from another.
+    if (preview === undefined || preview.request.id !== request.id || preview.nonce === undefined) return;
+    if (blocked !== undefined || !GATE.take(request.id)) return;
     setBusy(true);
     void (async () => {
       const r = await window.jkb.exec.run(request.id, {
         hostDir: preview.hostDir ?? "",
         ...(preview.program === undefined ? {} : { program: preview.program }),
+        preview: preview.nonce as string,
       });
       if (r.ok) {
         setStarted(r.value);
+        onStarted?.(r.value.id);
       } else {
         GATE.release(request.id);
         setBusy(false);
@@ -333,6 +402,7 @@ export function ReviewRun({ request, onClose }: { readonly request: ExecView; re
       const answered = r.ok ? decodeExecRequest(r.value) : r;
       if (answered.ok) {
         setDeclined(true);
+        onDeclined?.(answered.value);
       } else {
         GATE.release(request.id);
         setBusy(false);
@@ -346,11 +416,19 @@ export function ReviewRun({ request, onClose }: { readonly request: ExecView; re
   return (
     <div className="review-run" aria-label={`Review run request ${request.id}`}>
       <header className="overlay-head">
-        <strong>{view.id}</strong> <Target target={view.target} /> <span className="muted">{view.state}</span>
-        {view.expiresIn !== undefined && <span className="muted"> · expires in {view.expiresIn}</span>}
+        <strong>{view.id}</strong> <Target target={view.target} />{" "}
+        <span className="muted">
+          <Explained text={EXPLAIN.requests.state}>{view.state}</Explained>
+        </span>
+        {view.expiresIn !== undefined && (
+          <span className="muted">
+            {" · "}
+            <Explained text={EXPLAIN.requests.expires}>expires in {view.expiresIn}</Explained>
+          </span>
+        )}
         <span className="spacer" />
         {summary?.jump !== undefined && (
-          <button type="button" className="bar-button" onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
+          <button type="button" className="link" data-leaves onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
             Jump
           </button>
         )}
@@ -388,7 +466,12 @@ export function ReviewRun({ request, onClose }: { readonly request: ExecView; re
               {view.argv.map((a, i) => (
                 <li key={i}>
                   <code>{a.text}</code>
-                  {a.glyphs !== undefined && <span className="muted request-glyphs"> looks like: {a.glyphs}</span>}
+                  {a.glyphs !== undefined && (
+                    <span className="muted request-glyphs">
+                      {" "}
+                      <Explained text={EXPLAIN.requests.glyphs}>looks like</Explained>: {a.glyphs}
+                    </span>
+                  )}
                 </li>
               ))}
             </ol>
@@ -399,6 +482,21 @@ export function ReviewRun({ request, onClose }: { readonly request: ExecView; re
             )}
           </dd>
         </dl>
+        {request.state === "pending" && checked !== undefined && (
+          <p className="muted request-checked">
+            <Explained text={EXPLAIN.requests.checked(checked.facts)}>{checked.text}</Explained>
+          </p>
+        )}
+        {request.state === "pending" && changed !== undefined && (
+          <div className="request-verdict" role="alert">
+            Changed since it was checked, so it was computed again:
+            <ul>
+              {changed.map((c, i) => (
+                <li key={i}>{escapeArg(c)}</li>
+              ))}
+            </ul>
+          </div>
+        )}
         {request.state === "pending" && <Preview preview={preview} error={previewError} />}
         {started !== undefined && (
           <p className="request-started" role="status">
@@ -419,7 +517,7 @@ export function ReviewRun({ request, onClose }: { readonly request: ExecView; re
             className="primary"
             tabIndex={-1}
             disabled={busy || blocked !== undefined}
-            title={blocked === undefined ? "Run it, on a click: the keyboard does not press Run" : escapeArg(blocked)}
+            aria-description={blocked === undefined ? EXPLAIN.requests.run : escapeArg(blocked)}
             // Pointer only: a click from the keyboard (Enter, Space) has no pointer detail.
             onClick={(e) => {
               if (e.detail > 0) run();
@@ -435,6 +533,11 @@ export function ReviewRun({ request, onClose }: { readonly request: ExecView; re
             Check again
           </button>
           {blocked !== undefined && preview !== undefined && <span className="request-blocked">{escapeArg(blocked)}</span>}
+          {blocked === undefined && (
+            <span className="muted">
+              <Explained text={EXPLAIN.requests.runByClick}>Run takes a click</Explained>
+            </span>
+          )}
           {declining && (
             <form
               className="request-decline"
@@ -469,13 +572,17 @@ function Preview({ preview, error }: { readonly preview: ExecPreview | undefined
       {preview.problem !== undefined && verdict?.state !== "changed" && <p className="request-verdict" role="alert">{escapeArg(preview.problem)}</p>}
       {base?.state === "unverified" && (
         <p className="request-unverified" role="alert">
-          <strong>base unverified</strong>: {escapeArg(base.message)}. The diff below is against the request's own HEAD label, which the
+          <strong>
+            <Explained text={EXPLAIN.requests.baseUnverified}>base unverified</Explained>
+          </strong>
+          : {escapeArg(base.message)}. The diff below is against the request's own HEAD label, which the
           container could have moved.
         </p>
       )}
       {base?.state === "verified" && (
         <p className="muted">
-          Base {base.sha.slice(0, 12)} ({escapeArg(base.ref)} of {escapeArg(base.url)}, verified by {base.source}).
+          <Explained text={EXPLAIN.requests.base}>Base</Explained> {base.sha.slice(0, 12)} ({escapeArg(base.ref)} of {escapeArg(base.url)}, verified by{" "}
+          {base.source}).
         </p>
       )}
       {programFile !== undefined && (
@@ -483,7 +590,10 @@ function Preview({ preview, error }: { readonly preview: ExecPreview | undefined
           <summary>
             Program file <code>{escapeArg(programFile.path)}</code>
             {programFile.pinned !== true && (
-              <strong className="request-unverified"> outside the pin: can change before Run, so this is not reviewed code</strong>
+              <strong className="request-unverified">
+                {" "}
+                <Explained text={EXPLAIN.requests.outsidePin}>outside the pin</Explained>: can change before Run, so this is not reviewed code
+              </strong>
             )}
           </summary>
           {programFile.kind === "file" && (
@@ -500,13 +610,16 @@ function Preview({ preview, error }: { readonly preview: ExecPreview | undefined
       {diff?.state === "shown" && (
         <details className="request-diff" open>
           <summary>
-            Diff of the pinned tree against {diff.against.slice(0, 12)}: {diff.files.length}
+            Diff of the <Explained text={EXPLAIN.requests.pin}>pinned tree</Explained> against {diff.against.slice(0, 12)}: {diff.files.length}
             {diff.filesTruncated ? "+" : ""} path{diff.files.length === 1 ? "" : "s"}
           </summary>
           <ul className="request-files">
             {diff.files.map((f, i) => (
               <li key={i}>
-                <code className="file-status">{f.status}</code> <code>{escapeArg(f.path)}</code>
+                <Explained text={EXPLAIN.requests.fileStatus}>
+                  <code className="file-status">{f.status}</code>
+                </Explained>{" "}
+                <code>{escapeArg(f.path)}</code>
                 {f.status === "I" && <span className="muted"> tracked on the base, ignored here: outside the pin, not shown</span>}
               </li>
             ))}

@@ -275,6 +275,25 @@ fn a_prompt_posts_and_records_in_one_transaction() {
     );
 }
 
+/// A post is subtitled with the session's name, the one the Sessions tab shows, once the ladder
+/// names it by more than its start: here the operator's name, over the directory's.
+#[test]
+fn a_post_is_subtitled_with_the_sessions_name() {
+    let db = db(true);
+    db.write_txn("t", |c, m| {
+        crate::claude_session::names::rename(c, m, "s1", "Parser work", T0)
+    })
+    .unwrap();
+    apply(&db, needed("s1")).unwrap();
+    assert_eq!(sent(&db)[0].payload["subtitle"], "Parser work");
+    apply(&db, needed("s2")).unwrap();
+    assert_eq!(
+        sent(&db)[1].payload["subtitle"],
+        "wt",
+        "unnamed: the directory, as before"
+    );
+}
+
 /// End to end through the record: a concurrent tool must not take the prompt down, and the
 /// prompted one must — with a withdrawal that carries no TTL.
 #[test]

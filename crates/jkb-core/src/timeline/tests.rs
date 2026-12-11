@@ -700,3 +700,230 @@ fn a_refused_observation_is_on_the_timeline_and_not_a_move_while_its_declared_se
         "the refusal is not counted"
     );
 }
+
+/// A run request `session` filed at `at`, finished with `exit` (or still pending with `None`).
+fn run_request(
+    c: &Connection,
+    session: &str,
+    at: i64,
+    task: Option<ItemId>,
+    argv: &str,
+    exit: Option<i64>,
+) {
+    let finished = exit.is_some();
+    c.execute(
+        "INSERT INTO exec_requests (created_at, expires_at, session, role, task_id, target, dir,
+                                    dir_side, argv, reason, timeout_ms, state, runner, started_at,
+                                    ended_at, exit_status, outcome)
+         VALUES (?1, ?1 + 1, ?2, 'implementer', ?3, 'host', '/r', 'host', ?4, 'the gate', 1000,
+                 CASE WHEN ?6 THEN 'finished' ELSE 'pending' END,
+                 CASE WHEN ?6 THEN 'operator' END, CASE WHEN ?6 THEN ?1 END,
+                 CASE WHEN ?6 THEN ?1 + 90000 END, ?5, CASE WHEN ?6 THEN 'exited' END)",
+        params![at, session, task.map(ItemId::get), argv, exit, finished],
+    )
+    .unwrap();
+}
+
+/// The design prompt `session` was launched with, recorded at `at`.
+fn launched(db: &Db, session: &str, at: i64) {
+    let session = session.to_owned();
+    db.write_txn("test", move |c, m| {
+        let id = crate::item::upsert(
+            c,
+            m,
+            &crate::item::NewItem {
+                uid: format!("prompt:{session}"),
+                kind: "design_prompt".to_owned(),
+                content: Some("Fix the argv root".to_owned()),
+                content_hash: None,
+                mime: None,
+            },
+        )?;
+        let metadata = serde_json::json!({
+            "design": "design:d", "session": session, "cwd": "/r", "launch": "discuss",
+            "quote": "the passage"
+        });
+        c.execute(
+            &format!("UPDATE items SET metadata = ?2, created_at = {ISO} WHERE id = ?3"),
+            params![at, metadata.to_string(), id.get()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_newest_page_carries_the_sessions_runs_and_prompt_and_an_oldest_page_does_not() {
+    use super::session_newest;
+    let db = db();
+    let a = new_task(&db, "task:a");
+    launched(&db, S1, T0 - MIN);
+    with(&db, move |c| {
+        registry(c, S1, T0 - 2 * MIN, None);
+        claim_as(c, a, &format!("session:12@{S1}:/tmp/wt"), T0);
+        run_request(
+            c,
+            S1,
+            T0 + MIN,
+            Some(a),
+            r#"["./scripts/check.sh"]"#,
+            Some(1),
+        );
+        run_request(c, S1, T0 + 2 * MIN, None, r#"["git","push"]"#, None);
+        // Another session's run is not this one's.
+        run_request(c, S2, T0 + 3 * MIN, None, r#"["ls"]"#, Some(0));
+    });
+    let page = db.read(|c| session_newest(c, S1, None, T0)).unwrap();
+    let kinds: Vec<(Source, &str)> = page
+        .events
+        .iter()
+        .map(|e| (e.source, e.event.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (Source::Exec, "pending"),
+            (Source::Exec, "finished"),
+            (Source::Claim, "claimed"),
+            (Source::Prompt, "discuss"),
+            (Source::Session, "start"),
+        ],
+        "newest first, every source"
+    );
+    let ran = &page.events[1];
+    assert_eq!(
+        ran.argv.as_deref(),
+        Some(&["./scripts/check.sh".to_owned()][..])
+    );
+    assert_eq!(
+        (ran.outcome.as_deref(), ran.exit),
+        (Some("exited"), Some(1))
+    );
+    assert_eq!(ran.duration_ms, Some(90_000), "from its start to its end");
+    assert_eq!(
+        page.events[0].duration_ms, None,
+        "a pending run has not run"
+    );
+    assert_eq!(ran.task.as_deref(), Some("task:a"));
+    assert_eq!(ran.reason.as_deref(), Some("the gate"));
+    assert!(!ran.refused);
+    let prompt = &page.events[3];
+    assert_eq!(prompt.design.as_deref(), Some("design:d"));
+    assert_eq!(prompt.quote.as_deref(), Some("the passage"));
+    assert_eq!(prompt.detail.as_deref(), Some("Fix the argv root"));
+    assert_eq!(page.next, None);
+    assert_eq!(page.tasks.first().map(|t| t.uid.as_str()), Some("task:a"));
+
+    // An oldest-first page keeps its five sources: a client paging that way predates the others.
+    let old = db.read(|c| session(c, S1, None, T0)).unwrap();
+    assert!(old
+        .events
+        .iter()
+        .all(|e| !matches!(e.source, Source::Exec | Source::Prompt)));
+    let wire = serde_json::to_value(&old.events).unwrap();
+    assert!(
+        wire.as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e.get("argv").is_none() && e.get("design").is_none()),
+        "the added fields are absent where they do not apply: {wire}"
+    );
+}
+
+#[test]
+fn a_refused_run_is_marked_refused_with_its_reason_as_outcome() {
+    use super::session_newest;
+    let db = db();
+    with(&db, move |c| {
+        c.execute(
+            "INSERT INTO exec_requests (created_at, expires_at, session, role, target, dir, dir_side,
+                                        argv, reason, timeout_ms, state, refuse_reason)
+             VALUES (?1, ?1, ?2, 'implementer', 'container', '/r', 'container', '[\"make\"]', 'r',
+                     1000, 'refused', 'tree_changed')",
+            params![T0, S1],
+        )
+        .unwrap();
+    });
+    let page = db.read(|c| session_newest(c, S1, None, T0)).unwrap();
+    let e = &page.events[0];
+    assert!(e.refused);
+    assert_eq!(e.outcome.as_deref(), Some("tree_changed"));
+    assert_eq!(e.exit, None);
+}
+
+#[test]
+fn a_newest_first_history_pages_before_its_cursor_and_loses_nothing() {
+    use super::session_newest;
+    let db = db();
+    let a = new_task(&db, "task:a");
+    let b = new_task(&db, "task:b");
+    let n = PAGE_CAP + 150;
+    launched(&db, S1, T0 - MIN);
+    with(&db, move |c| {
+        registry(c, S1, T0 - MIN, None);
+        bind(c, S1, "agent-x", b);
+        let owner = format!("session:12@{S1}:/tmp/wt");
+        for i in 0..n {
+            let at = T0 + i64::try_from(i / 3).unwrap();
+            // Three sources interleaved in time, with ties, and the other session's rows between.
+            status_move(c, a, at, Some("open"), "open", Some(&owner));
+            phase_move(
+                c,
+                b,
+                at,
+                Some("implement"),
+                "review",
+                "swarm-implementer@agent-x",
+            );
+            if i % 2 == 0 {
+                run_request(c, S1, at, None, r#"["true"]"#, Some(0));
+            }
+            status_move(
+                c,
+                a,
+                at,
+                Some("open"),
+                "open",
+                Some(&format!("session:3@{S2}:/w")),
+            );
+            run_request(c, S2, at, None, r#"["false"]"#, Some(1));
+        }
+    });
+    let mut seen = Vec::new();
+    let mut before: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let cursor = before.clone();
+        let p = db
+            .read(move |c| session_newest(c, S1, cursor.as_deref(), T0))
+            .unwrap();
+        assert!(p.events.len() <= PAGE_CAP);
+        pages += 1;
+        seen.extend(p.events.iter().map(|e| (e.at_ms, e.source, e.id)));
+        match p.next {
+            Some(next) => before = Some(next),
+            None => break,
+        }
+    }
+    assert!(pages >= 3, "{pages}");
+    let mut sorted = seen.clone();
+    sorted.sort_by(|x, y| y.cmp(x));
+    sorted.dedup();
+    assert_eq!(seen, sorted, "newest first, and nothing twice");
+    // The registry start and the prompt, both logged sources in full, S1's runs; none of S2's.
+    assert_eq!(seen.len(), 2 + 2 * n + n.div_ceil(2));
+    // The first page heads with the newest events.
+    assert_eq!(seen[0].0, T0 + i64::try_from((n - 1) / 3).unwrap());
+}
+
+#[test]
+fn a_newest_page_refuses_a_malformed_cursor_or_session() {
+    use super::session_newest;
+    let db = db();
+    assert!(db
+        .read(|c| session_newest(c, S1, Some("nope"), T0))
+        .is_err());
+    assert!(db
+        .read(|c| session_newest(c, "not a session", None, T0))
+        .is_err());
+}

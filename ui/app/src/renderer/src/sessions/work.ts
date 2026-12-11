@@ -1,0 +1,552 @@
+//! A selected session as a page of sub-tabs (the Sessions tab design, "A session is a page of
+//! sub-tabs, and a rail keeps what needs you beside the terminal"), kept apart from React so its
+//! rules are tested without a window:
+//! - **a task row**: the anatomy of the approved header rows — claim glyph, title, a phase bar from
+//!   the strategy's phases, the phase in plain words, and "waiting on you: <what>" only when the step
+//!   needs a decision no role but the operator's can make, else the agent on it (← in a tool call);
+//! - **the Work tree**: each landing branch the session works toward, then each group's branch with
+//!   its implementer or reviewer state, then the tasks; a landed group folds into one line;
+//! - **the needs-you rail**: pending run requests, tasks waiting on the operator, unseen failures —
+//!   nothing else;
+//! - **the sub-tab each session remembers**, and which sub-tab a jump opens.
+//
+// Nothing here decides a phase, a role or a strategy: `session.summary` carries them (Rust's). What is
+// decided here is presentation: order, grouping, wording.
+
+import type { AgentFacts, ExecView, Hold, SessionCard } from "@jkb/core";
+
+import { requestsShown } from "../executions/shown";
+
+// ---- the sub-tabs ----------------------------------------------------------------------------------
+
+/** A session's sub-tabs, in the order the row draws them. */
+export const SUB_TABS = ["terminal", "work", "history", "agents"] as const;
+export type SubTab = (typeof SUB_TABS)[number];
+
+/** What each sub-tab is called. */
+export const SUB_TAB_LABEL: Readonly<Record<SubTab, string>> = {
+  terminal: "Terminal",
+  work: "Work",
+  history: "History",
+  agents: "Agents & rules",
+};
+
+/** Whether `v` names a sub-tab. */
+export function isSubTab(v: unknown): v is SubTab {
+  return typeof v === "string" && (SUB_TABS as readonly string[]).includes(v);
+}
+
+/** The sub-tab `session` shows: the one it was left on in this window, else the Terminal. */
+export function subTabOf(memory: ReadonlyMap<string, SubTab>, session: string | undefined): SubTab {
+  return (session === undefined ? undefined : memory.get(session)) ?? "terminal";
+}
+
+/** The memory once `session` shows `tab`; `memory` itself when nothing changed. */
+export function withSubTab(memory: ReadonlyMap<string, SubTab>, session: string, tab: SubTab): ReadonlyMap<string, SubTab> {
+  if (memory.get(session) === tab) return memory;
+  const next = new Map(memory);
+  next.set(session, tab);
+  return next;
+}
+
+/** A task's or a plan's timeline, which the History sub-tab shows in place of the session's own history. */
+export interface OtherTimeline {
+  readonly scope: "task" | "plan";
+  readonly id: string;
+}
+
+/** A timeline a request or a place names, kept only when it is a task's or a plan's. */
+export function otherOf(t: { readonly scope: string; readonly id: string } | undefined): OtherTimeline | undefined {
+  return t !== undefined && (t.scope === "task" || t.scope === "plan") ? { scope: t.scope, id: t.id } : undefined;
+}
+
+/**
+ * What the Sessions tab's page shows, apart from which session: each session's sub-tab, the task each
+ * session's Work shows, and the timeline History shows (`other`) — **the one source** of what History
+ * draws: the History sub-tab hands `other` to the pane it mounts, which never reads a request itself.
+ */
+export interface PageView {
+  readonly subs: ReadonlyMap<string, SubTab>;
+  readonly tasks: ReadonlyMap<string, string>;
+  readonly other: OtherTimeline | undefined;
+}
+
+export const EMPTY_VIEW: PageView = { subs: new Map(), tasks: new Map(), other: undefined };
+
+/** A request to show a session: a jump, or *Back* restoring a place (`restoreOf`). */
+export interface SessionAsk {
+  readonly session: string;
+  readonly sub?: SubTab;
+  readonly task?: string;
+  readonly timeline?: { readonly scope: string; readonly id: string };
+}
+
+/**
+ * The view once a session is asked for — SessionsTab's session-request effect is exactly this, then
+ * picking the session. The sub-tab and task it names, and History's timeline set to the one it names:
+ * **none unless it names one**, so *Back* to a session's History shows the session's own history.
+ */
+export function afterSessionAsk(v: PageView, req: SessionAsk): PageView {
+  return {
+    subs: req.sub === undefined ? v.subs : withSubTab(v.subs, req.session, req.sub),
+    tasks: req.task === undefined ? v.tasks : new Map(v.tasks).set(req.session, req.task),
+    other: otherOf(req.timeline),
+  };
+}
+
+/**
+ * The view once a timeline link is followed — SessionsTab's timeline-request effect is exactly this.
+ * A session's timeline picks that session (`pick`) on its History, its own history; a task's or a
+ * plan's becomes History's timeline, on the shown session's History when one is shown.
+ */
+export function afterTimelineAsk(
+  v: PageView,
+  req: { readonly scope: string; readonly id: string },
+  shown: string | undefined,
+): { readonly view: PageView; readonly pick: string | undefined } {
+  const asked = otherOf(req);
+  if (asked === undefined) return { view: { ...v, subs: withSubTab(v.subs, req.id, subTabFor("event")), other: undefined }, pick: req.id };
+  return { view: { ...v, subs: shown === undefined ? v.subs : withSubTab(v.subs, shown, "history"), other: asked }, pick: undefined };
+}
+
+/**
+ * What *Back* asks for to restore a Sessions-tab place — App.tsx's `back` is exactly this: a session's
+ * place as ONE session request carrying its sub-tab, task and timeline (none included); with no
+ * session, its timeline alone; else nothing to ask (the tab alone is shown).
+ */
+export function restoreOf(place: {
+  readonly session?: string;
+  readonly sub?: SubTab;
+  readonly task?: string;
+  readonly timeline?: { readonly scope: TimelineScopeName; readonly id: string };
+}):
+  | { readonly kind: "session"; readonly session: string; readonly at: { readonly sub?: SubTab; readonly task?: string; readonly timeline?: { readonly scope: TimelineScopeName; readonly id: string } } }
+  | { readonly kind: "timeline"; readonly scope: TimelineScopeName; readonly id: string }
+  | { readonly kind: "none" } {
+  if (place.session !== undefined) {
+    return {
+      kind: "session",
+      session: place.session,
+      at: {
+        ...(place.sub === undefined ? {} : { sub: place.sub }),
+        ...(place.task === undefined ? {} : { task: place.task }),
+        ...(place.timeline === undefined ? {} : { timeline: place.timeline }),
+      },
+    };
+  }
+  return place.timeline === undefined ? { kind: "none" } : { kind: "timeline", scope: place.timeline.scope, id: place.timeline.id };
+}
+
+/** `navigation.ts`'s `TimelineScope`, spelled here so this module needs nothing of React. */
+export type TimelineScopeName = "session" | "task" | "plan";
+
+/**
+ * Which page covers the terminal: the session's sub-tab other than the Terminal; with no session
+ * selected, a task's or plan's timeline a link asked for (History), so it has somewhere to draw.
+ */
+export function pageOf(hasSession: boolean, sub: SubTab, other: OtherTimeline | undefined): SubTab | undefined {
+  if (!hasSession) return other === undefined ? undefined : "history";
+  return sub === "terminal" ? undefined : sub;
+}
+
+/**
+ * Where the Sessions tab is, for *Back*: the session and its sub-tab, the task Work shows, and the
+ * timeline History shows — whatever the page shows is in the place, so *Back* restores it exactly.
+ */
+export function sessionPlace(s: {
+  readonly session: string | undefined;
+  readonly sub: SubTab;
+  readonly page: SubTab | undefined;
+  readonly task: string | undefined;
+  readonly other: OtherTimeline | undefined;
+  readonly name: string | undefined;
+}): {
+  readonly tab: "sessions";
+  readonly session?: string;
+  readonly sub?: SubTab;
+  readonly task?: string;
+  readonly timeline?: OtherTimeline;
+  readonly label?: string;
+} {
+  const label = s.name === undefined ? undefined : s.sub === "terminal" ? s.name : `${s.name} · ${SUB_TAB_LABEL[s.sub]}`;
+  const task = s.page === "work" ? s.task : undefined;
+  const other = s.page === "history" ? s.other : undefined;
+  return {
+    tab: "sessions",
+    ...(s.session === undefined ? {} : { session: s.session, sub: s.sub }),
+    ...(task === undefined ? {} : { task }),
+    ...(other === undefined ? {} : { timeline: other }),
+    ...(label === undefined ? (other === undefined ? {} : { label: "a timeline" }) : { label }),
+  };
+}
+
+/** What a jump into a session shows. */
+export type JumpTarget = "task" | "run" | "event";
+
+/** The sub-tab that shows what a jump names: a task is in Work; a run or an event is in History. */
+export function subTabFor(target: JumpTarget): SubTab {
+  return target === "task" ? "work" : "history";
+}
+
+// ---- a task row --------------------------------------------------------------------------------------
+
+/** A phase in plain words; the raw phase goes in the row's explanation. */
+export const PHASE_WORDS: Readonly<Record<string, string>> = {
+  design: "designing",
+  design_review: "awaiting design approval",
+  implement: "implementing",
+  review: "in review",
+  systemic_review: "in systemic review",
+  landable: "ready to land",
+  landed: "landed",
+  cancelled: "cancelled",
+};
+
+/** The phases a task whose strategy cannot be read is drawn against: the default graph's. */
+export const DEFAULT_PHASES: readonly string[] = ["design", "design_review", "implement", "review", "landable", "landed"];
+
+/** A phase, or a status when there is no phase, in plain words; a word this app does not know, unchanged but spaced. */
+export function phaseWords(phase: string | null, status: string | null): string {
+  if (phase !== null) return PHASE_WORDS[phase] ?? phase.replaceAll("_", " ");
+  return status === null ? "no phase" : status.replaceAll("_", " ");
+}
+
+/**
+ * The progress bar: one step per phase before `landed` (five for the default graph), `done` of them
+ * finished. A landed task has every step done; a cancelled one, none; a phase off the path (the
+ * systemic review) counts as the review it came from.
+ */
+export interface PhaseBar {
+  readonly steps: readonly string[];
+  readonly done: number;
+  /** The step it is on; `null` when landed, cancelled or unknown. */
+  readonly current: number | null;
+}
+
+export function phaseBar(phases: readonly string[] | undefined, phase: string | null): PhaseBar {
+  const path = phases !== undefined && phases.length > 0 ? phases : DEFAULT_PHASES;
+  const steps = path.filter((p) => p !== "landed");
+  if (phase === "landed") return { steps, done: steps.length, current: null };
+  const at = steps.indexOf(phase === "systemic_review" ? "review" : (phase ?? ""));
+  return at < 0 ? { steps, done: 0, current: null } : { steps, done: at, current: at };
+}
+
+/** Which decision a step asks of the operator. */
+const DECISIONS: readonly { readonly phase: string; readonly toggle: string; readonly what: string }[] = [
+  { phase: "design_review", toggle: "approves_design", what: "approve its design" },
+  { phase: "landable", toggle: "lands", what: "land it" },
+];
+
+/**
+ * "waiting on you: <what>", or `undefined`: only when the task's current step needs a decision no
+ * role but the operator's can make (its toggle names the operator alone) — approving its design, or
+ * landing it. The same facts *Must ask you* reads. A task whose strategy cannot be read waits on
+ * nobody here: that is never guessed.
+ */
+export function waitingOnYou(hold: Pick<Hold, "phase" | "strategy">): string | undefined {
+  if (hold.strategy === null || hold.phase === null) return undefined;
+  const d = DECISIONS.find((x) => x.phase === hold.phase);
+  if (d === undefined) return undefined;
+  const roles = hold.strategy.toggles.find((t) => t.name === d.toggle)?.roles;
+  return roles !== undefined && roles.length > 0 && roles.every((r) => r === "operator") ? d.what : undefined;
+}
+
+/** An agent as a row names it. */
+export function agentName(a: Pick<AgentFacts, "agent_id" | "agent_type" | "role">): string {
+  if (a.agent_id === null) return "main agent";
+  return a.agent_type ?? a.role ?? "subagent";
+}
+
+/** The agent working on `hold`: a subagent bound to it (one in a tool call first), else the main agent when the session claims it. */
+export function agentOn(hold: Pick<Hold, "uid" | "claimed">, agents: readonly AgentFacts[]): AgentFacts | undefined {
+  const bound = agents.filter((a) => a.agent_id !== null && a.task === hold.uid);
+  const busy = bound.find((a) => a.live);
+  if (busy !== undefined) return busy;
+  if (bound[0] !== undefined) return bound[0];
+  return hold.claimed ? agents.find((a) => a.agent_id === null) : undefined;
+}
+
+/** What a row says on its right. */
+export type RowRight =
+  | { readonly kind: "you"; readonly what: string }
+  | { readonly kind: "agent"; readonly name: string; readonly live: boolean }
+  | { readonly kind: "none" };
+
+/** One task as a row draws it. */
+export interface TaskRow {
+  readonly uid: string;
+  readonly title: string;
+  /** ● the session claims it; ○ a subagent works it and the session holds no claim. */
+  readonly glyph: "●" | "○";
+  readonly claimed: boolean;
+  readonly bar: PhaseBar;
+  readonly phase: string;
+  /** The raw phase (or status), for the explanation. */
+  readonly rawPhase: string;
+  readonly strategy: string | null;
+  readonly right: RowRight;
+  /** The dependencies it waits on: "waits on <task>". */
+  readonly waitsOn: readonly { readonly uid: string; readonly title: string }[];
+  readonly hold: Hold;
+}
+
+/** A hold as a row. */
+export function taskRow(hold: Hold, agents: readonly AgentFacts[]): TaskRow {
+  const you = waitingOnYou(hold);
+  const agent = you === undefined ? agentOn(hold, agents) : undefined;
+  return {
+    uid: hold.uid,
+    title: hold.title,
+    glyph: hold.claimed ? "●" : "○",
+    claimed: hold.claimed,
+    bar: phaseBar(hold.strategy?.phases, hold.phase),
+    phase: phaseWords(hold.phase, hold.status),
+    rawPhase: hold.phase ?? hold.status ?? "none",
+    strategy: hold.strategy?.name ?? null,
+    right:
+      you !== undefined
+        ? { kind: "you", what: you }
+        : agent !== undefined
+          ? { kind: "agent", name: agentName(agent), live: agent.live }
+          : { kind: "none" },
+    waitsOn: hold.waits_on,
+    hold,
+  };
+}
+
+/** A row's rank: waiting on you, then live (an agent in a tool call), then claimed, then bound-only. */
+function rank(r: TaskRow): number {
+  if (r.right.kind === "you") return 0;
+  if (r.right.kind === "agent" && r.right.live) return 1;
+  return r.claimed ? 2 : 3;
+}
+
+/** Rows in the order drawn; within a rank, as the holds came (claim order), so nothing reorders on a whim. */
+export function orderRows(rows: readonly TaskRow[]): readonly TaskRow[] {
+  return rows
+    .map((r, i) => ({ r, i }))
+    .sort((a, b) => rank(a.r) - rank(b.r) || a.i - b.i)
+    .map((x) => x.r);
+}
+
+/** "waits on <task>", "waits on <task> +1", or `undefined`. */
+export function waitsOnWords(r: Pick<TaskRow, "waitsOn">): string | undefined {
+  const [first, ...rest] = r.waitsOn;
+  if (first === undefined) return undefined;
+  return rest.length === 0 ? `waits on ${first.title}` : `waits on ${first.title} +${rest.length}`;
+}
+
+// ---- the Work tree ----------------------------------------------------------------------------------
+
+/** One group of tasks: a swarm's group (its lead), else the tasks on one branch, else one task. */
+export interface WorkGroup {
+  readonly key: string;
+  /** The group's lead task, for a swarm's group. */
+  readonly lead: string | null;
+  /** The branch the group's work is on, when its tasks name one. */
+  readonly branch: string | null;
+  readonly rows: readonly TaskRow[];
+  /** Every task in it has landed (or will not be done). */
+  readonly landed: boolean;
+  /** Its implementer or reviewer state, in words. */
+  readonly state: string;
+}
+
+/** A branch the session's work lands on, and the groups landing there. */
+export interface WorkLanding {
+  /** The landing branch; `null` for work that records none yet. */
+  readonly onto: string | null;
+  /** The newest pull request any of its tasks records. */
+  readonly pr: number | null;
+  /** The groups still in flight. */
+  readonly groups: readonly WorkGroup[];
+  /** The landed groups, folded into one line. */
+  readonly landed: readonly WorkGroup[];
+}
+
+const isLanded = (h: Hold): boolean => h.phase === "landed" || h.phase === "cancelled" || h.status === "done" || h.status === "cancelled";
+
+/**
+ * A group's implementer or reviewer state: each agent bound to one of its tasks, by role, with ←
+ * when in a tool call; with none, what its furthest task waits for; and its review round when one
+ * is recorded.
+ */
+export function groupState(holds: readonly Hold[], agents: readonly AgentFacts[]): string {
+  if (holds.length > 0 && holds.every(isLanded)) return "landed";
+  const uids = new Set(holds.map((h) => h.uid));
+  const on = agents.filter((a) => a.agent_id !== null && a.task !== null && uids.has(a.task));
+  const parts: string[] = [];
+  if (on.length > 0) {
+    for (const a of on) parts.push(`${a.role ?? agentName(a)} ${a.live ? "working ←" : "on it"}`);
+  } else {
+    const phases = new Set(holds.map((h) => h.phase));
+    if (phases.has("review") || phases.has("systemic_review")) parts.push("no reviewer on it");
+    else if (phases.has("implement")) parts.push("no implementer on it");
+  }
+  const rounds = Math.max(0, ...holds.map((h) => h.review_rounds));
+  if (rounds > 0) parts.push(`review round ${rounds}`);
+  return parts.join(" · ");
+}
+
+/**
+ * The session's in-flight tree from its holds: landing branches in the order their first task was
+ * held (work that records none last), each with its groups — a swarm's group by its lead, else the
+ * tasks on one branch, else one task alone — and each group's rows in row order. A group whose every
+ * task has landed folds into its landing's one line.
+ */
+export function workTree(card: Pick<SessionCard, "holds" | "agents">): readonly WorkLanding[] {
+  const groups = new Map<string, Hold[]>();
+  for (const h of card.holds) {
+    const key = h.lead !== null ? `lead:${h.lead}` : h.branch !== null ? `branch:${h.branch}` : `task:${h.uid}`;
+    const g = groups.get(key);
+    if (g === undefined) groups.set(key, [h]);
+    else g.push(h);
+  }
+  const landings = new Map<string | null, { pr: number | null; groups: WorkGroup[]; landed: WorkGroup[] }>();
+  for (const [key, holds] of groups) {
+    const onto = holds.find((h) => h.onto !== null)?.onto ?? null;
+    const group: WorkGroup = {
+      key,
+      lead: holds[0]?.lead ?? null,
+      branch: holds.find((h) => h.branch !== null)?.branch ?? null,
+      rows: orderRows(holds.map((h) => taskRow(h, card.agents))),
+      landed: holds.every(isLanded),
+      state: groupState(holds, card.agents),
+    };
+    const pr = holds.reduce<number | null>((m, h) => (h.pr !== null && (m === null || h.pr > m) ? h.pr : m), null);
+    const l = landings.get(onto) ?? { pr: null, groups: [], landed: [] };
+    if (pr !== null && (l.pr === null || pr > l.pr)) l.pr = pr;
+    (group.landed ? l.landed : l.groups).push(group);
+    landings.set(onto, l);
+  }
+  const out = [...landings].map(([onto, l]) => ({ onto, pr: l.pr, groups: l.groups, landed: l.landed }));
+  return [...out.filter((l) => l.onto !== null), ...out.filter((l) => l.onto === null)];
+}
+
+/** A landed fold's one line: "2 landed: Parser, Lexer". */
+export function landedLine(groups: readonly WorkGroup[]): string {
+  const titles = groups.flatMap((g) => g.rows.map((r) => r.title));
+  return `${titles.length} landed: ${titles.join(", ")}`;
+}
+
+/**
+ * What the header says of the session's branch: the branch its checkout is on, as read; else how
+ * many branches its claimed tasks name ("3 branches"), never one of them as if it were the session's;
+ * else nothing.
+ */
+export function branchWords(card: Pick<SessionCard, "branch" | "holds">): string | undefined {
+  if (card.branch !== null) return card.branch;
+  const named = new Set(card.holds.filter((h) => h.claimed && h.branch !== null).map((h) => h.branch));
+  return named.size === 0 ? undefined : named.size === 1 ? "1 branch" : `${named.size} branches`;
+}
+
+// ---- the rail --------------------------------------------------------------------------------------
+
+/** What the needs-you rail holds: only what needs the operator now. */
+export interface Rail {
+  /** The session's pending run requests, oldest first. */
+  readonly requests: readonly ExecView[];
+  /** Its tasks waiting on the operator, in row order. */
+  readonly tasks: readonly TaskRow[];
+  /** Its failed runs the operator has not opened, newest first. */
+  readonly failures: readonly ExecView[];
+  /** How many things need the operator: the header's "N need you". */
+  readonly count: number;
+}
+
+/**
+ * The rail for `session`: its pending requests (running ones need nothing of the operator), its
+ * tasks waiting on the operator, and its unseen failures among the window's newest finished
+ * requests (the same read the chips' dots come from), in `requestsShown`'s order with no other
+ * finished request shown. Nothing else: the rest lives in a sub-tab.
+ */
+export function railOf(input: {
+  readonly session: string;
+  readonly open: readonly ExecView[];
+  readonly ended: readonly ExecView[];
+  readonly unseen: (v: ExecView) => boolean;
+  readonly card: Pick<SessionCard, "holds" | "agents"> | undefined;
+}): Rail {
+  const mine = (v: ExecView): boolean => v.session === input.session;
+  const shown = requestsShown({ open: input.open.filter(mine), finished: [], known: input.ended.filter(mine), unseen: input.unseen, limit: 0 });
+  const requests = shown.waiting;
+  const failures = shown.unseen;
+  const tasks = input.card === undefined ? [] : orderRows(input.card.holds.map((h) => taskRow(h, input.card?.agents ?? []))).filter((r) => r.right.kind === "you");
+  return { requests, tasks, failures, count: requests.length + tasks.length + failures.length };
+}
+
+/** A sub-tab's count, or a dot, on the sub-tab row: what is new or waiting there. */
+export type Badge = { readonly kind: "count"; readonly n: number; readonly alert: boolean } | { readonly kind: "dot" };
+
+/**
+ * The badges, only where something is new or waiting: Terminal counts what the rail holds; Work, its
+ * tasks waiting on the operator; History, a dot for an unseen failure; Agents & rules, nothing.
+ */
+export function subTabBadges(rail: Rail): Partial<Record<SubTab, Badge>> {
+  const out: Partial<Record<SubTab, Badge>> = {};
+  if (rail.count > 0) out.terminal = { kind: "count", n: rail.count, alert: true };
+  if (rail.tasks.length > 0) out.work = { kind: "count", n: rail.tasks.length, alert: true };
+  if (rail.failures.length > 0) out.history = { kind: "dot" };
+  return out;
+}
+
+// ---- Agents & rules ------------------------------------------------------------------------------
+
+/** One block under Rules: a strategy, once, with the tasks that run it. */
+export interface RulesBlock {
+  readonly strategy: NonNullable<Hold["strategy"]>;
+  readonly tasks: readonly Hold[];
+}
+
+/**
+ * Rules shows each strategy once, not once per task: the distinct strategies in hold order, each with
+ * its tasks; and apart, each task whose strategy cannot be read, with the reason.
+ */
+export function rulesOf(holds: readonly Hold[]): { readonly blocks: readonly RulesBlock[]; readonly unreadable: readonly Hold[] } {
+  const blocks = new Map<string, { strategy: NonNullable<Hold["strategy"]>; tasks: Hold[] }>();
+  const unreadable: Hold[] = [];
+  for (const h of holds) {
+    if (h.strategy === null) {
+      unreadable.push(h);
+      continue;
+    }
+    const b = blocks.get(h.strategy.name);
+    if (b === undefined) blocks.set(h.strategy.name, { strategy: h.strategy, tasks: [h] });
+    else b.tasks.push(h);
+  }
+  return { blocks: [...blocks.values()], unreadable };
+}
+
+/** A strategy's collapsed line: "design-reviewed · 3 tasks". */
+export function rulesLine(b: RulesBlock): string {
+  return `${b.strategy.name} · ${b.tasks.length === 1 ? "1 task" : `${b.tasks.length} tasks`}`;
+}
+
+/** Who holds a toggle, in words, the operator read as "you" (plain ink: red is only for "waiting on you"). */
+export function whoWords(roles: readonly string[]): string {
+  return roles.length === 0 ? "nobody" : roles.map((r) => (r === "operator" ? "you" : r)).join(", ");
+}
+
+/**
+ * The credential an agent acts through, in a few words for *Acts as*' one line; where that came from
+ * (observed or assumed, and why) is the explanation behind its ⓘ (`roleFromWords`).
+ */
+export function credentialWords(a: Pick<AgentFacts, "role_from" | "grant" | "agent_type">): string {
+  switch (a.role_from) {
+    case "credential":
+      return a.grant === null ? "container credential" : `role token (grant ${a.grant})`;
+    case "container_default":
+      return "container credential (assumed)";
+    case "agent_type":
+      return a.agent_type === null ? "its agent type" : `agent type ${a.agent_type}`;
+    case "none":
+      return "no credential";
+    default:
+      return a.role_from;
+  }
+}
+
+/** *Must ask you* as one line: "run requests · approve designs · land · grant reviewers". */
+export function mustAskLine(asks: readonly string[]): string {
+  return asks.map((a) => (a.startsWith("run anything outside its sandbox") ? "run requests" : a)).join(" · ");
+}

@@ -500,7 +500,9 @@ fn an_insertion_inside_an_approved_span_splits_it_and_one_at_its_edge_does_not()
     assert_eq!(v.text, "The app never opens the database.");
     assert_eq!(v.state, SpanState::Approved);
 
-    // Inside: demoted, and the CLI is told.
+    // Inside: split, not demoted, and the CLI is told. The span keeps the words before the
+    // insertion; the inserted words are a new PROPOSED span; the words after are a new span
+    // carrying the approval.
     let w = edit_at(
         &db,
         &uid,
@@ -508,30 +510,376 @@ fn an_insertion_inside_an_approved_span_splits_it_and_one_at_its_edge_does_not()
         insert_after("never ", "directly "),
     )
     .unwrap();
-    assert_eq!(w.demoted, vec![s.clone()]);
+    assert!(w.demoted.is_empty(), "{w:?}");
+    assert_eq!(w.split.len(), 1, "{w:?}");
+    let SpanSplit {
+        span: split,
+        inserted,
+        approved,
+    } = w.split[0].clone();
+    assert_eq!(split, s);
+    let ([new], [after]) = (&inserted[..], &approved[..]) else {
+        panic!("one inserted run, one approved piece after it: {w:?}");
+    };
     let v = view_of(&db, &uid, &s);
-    assert!(v.demoted);
-    assert_eq!(v.state, SpanState::Proposed);
-    let pieces: Vec<(&str, SpanState)> = v
-        .pieces
-        .iter()
-        .map(|p| (p.text.as_str(), p.state))
-        .collect();
-    // One rule for a demoted span: every piece reads PROPOSED, the untouched words too — the
-    // editor draws from the pieces, and must agree with `render` and `stage`. The pieces still
-    // split where the edit landed.
     assert_eq!(
-        pieces,
-        vec![
-            ("The app never ", SpanState::Proposed),
-            ("directly ", SpanState::Proposed),
-            ("opens the database.", SpanState::Proposed),
-        ]
+        (v.text.as_str(), v.state, v.demoted),
+        ("The app never ", SpanState::Approved, false)
     );
-    // Re-approving attests to the new words.
-    let v = approve_as(&db, &s, Approver::Operator).unwrap();
-    assert_eq!(v.state, SpanState::Approved);
-    assert!(!v.demoted);
+    let made = view_of(&db, &uid, new);
+    assert_eq!(
+        (made.text.as_str(), made.state, made.demoted, made.reviewer),
+        ("directly ", SpanState::Proposed, false, Reviewer::Operator)
+    );
+    let rest = view_of(&db, &uid, after);
+    assert_eq!(
+        (rest.text.as_str(), rest.state, rest.demoted),
+        ("opens the database.", SpanState::Approved, false)
+    );
+    assert_eq!(rest.approved_by.as_deref(), Some("operator"));
+    assert_eq!(rest.approved_at, v.approved_at);
+    assert_eq!(
+        render(&cat(&db, &uid)),
+        format!(
+            "Intro. Note: ⟦{s} APPROVED⟧The app never ⟦/{s}⟧⟦{new} PROPOSED⟧directly ⟦/{new}⟧\
+             ⟦{after} APPROVED⟧opens the database.⟦/{after}⟧ Ever. Outro."
+        )
+    );
+    // Approving the inserted words makes the whole passage approved again.
+    let made = approve_as(&db, new, Approver::Operator).unwrap();
+    assert_eq!(made.state, SpanState::Approved);
+}
+
+// ---- An insertion splits an approved span; only changed words demote (D53.5) -------------------
+
+/// The one split a write made, as (span, inserted, approved after).
+fn one_split(w: &Written) -> (String, String, String) {
+    let [SpanSplit {
+        span,
+        inserted,
+        approved,
+    }] = &w.split[..]
+    else {
+        panic!("one split: {w:?}");
+    };
+    let ([new], [after]) = (&inserted[..], &approved[..]) else {
+        panic!("one inserted run, one approved piece after it: {w:?}");
+    };
+    (span.clone(), new.clone(), after.clone())
+}
+
+/// (text, state) of each of `spans`, in the order given.
+fn states(db: &Db, uid: &str, spans: &[&str]) -> Vec<(String, SpanState)> {
+    spans
+        .iter()
+        .map(|s| {
+            let v = view_of(db, uid, s);
+            (v.text, v.state)
+        })
+        .collect()
+}
+
+fn owned(rows: &[(&str, SpanState)]) -> Vec<(String, SpanState)> {
+    rows.iter().map(|(t, s)| ((*t).to_owned(), *s)).collect()
+}
+
+fn span_count(db: &Db, uid: &str) -> usize {
+    let uid = uid.to_owned();
+    db.read(move |c| spans(c, &uid)).unwrap().len()
+}
+
+/// Each approved piece of a split attests to its own words alone: an edit to one demotes it and
+/// leaves the other approved, and an edit outside both leaves both.
+#[test]
+fn each_approved_piece_of_a_split_attests_to_its_own_words() {
+    let db = db();
+    let uid = create(&db, "Head. One two three four. Tail.");
+    let s = span(&db, &uid, "One two three four.", Reviewer::Operator).unwrap();
+    approve_as(&db, &s, Approver::Operator).unwrap();
+    let w = edit_at(&db, &uid, &token(&db, &uid), insert_after("two ", "NEW ")).unwrap();
+    let (_, new, after) = one_split(&w);
+    assert_eq!(
+        states(&db, &uid, &[&s, &new, &after]),
+        owned(&[
+            ("One two ", SpanState::Approved),
+            ("NEW ", SpanState::Proposed),
+            ("three four.", SpanState::Approved),
+        ])
+    );
+    // Outside both: nothing changes.
+    let w = edit_at(&db, &uid, &token(&db, &uid), replace("Tail.", "End.")).unwrap();
+    assert!(w.demoted.is_empty() && w.split.is_empty(), "{w:?}");
+    assert_eq!(view_of(&db, &uid, &after).state, SpanState::Approved);
+    // A word of the after-piece removed: it alone is demoted.
+    let w = edit_at(&db, &uid, &token(&db, &uid), replace("four", "")).unwrap();
+    assert_eq!(w.demoted, vec![after.clone()]);
+    assert_eq!(view_of(&db, &uid, &s).state, SpanState::Approved);
+    // A word of the first piece removed: it alone is demoted.
+    let w = edit_at(&db, &uid, &token(&db, &uid), replace("One ", "")).unwrap();
+    assert_eq!(w.demoted, vec![s.clone()]);
+    assert_eq!(view_of(&db, &uid, &new).state, SpanState::Proposed);
+}
+
+/// Removing or replacing an approved word still demotes the whole span, and splits nothing.
+#[test]
+fn replacing_an_approved_word_demotes_the_whole_span_and_does_not_split_it() {
+    let db = db();
+    let uid = create(&db, "It must never write.");
+    let s = span(&db, &uid, "It must never write.", Reviewer::Operator).unwrap();
+    approve_as(&db, &s, Approver::Operator).unwrap();
+    let w = edit_at(&db, &uid, &token(&db, &uid), replace("never", "always")).unwrap();
+    assert_eq!(w.demoted, vec![s.clone()]);
+    assert!(w.split.is_empty(), "{w:?}");
+    assert_eq!(span_count(&db, &uid), 1);
+    let v = view_of(&db, &uid, &s);
+    assert_eq!(v.text, "It must always write.");
+    assert!(v.pieces.iter().all(|p| p.state == SpanState::Proposed));
+}
+
+/// One write that both inserts into an approved span and removes one of its words demotes it and
+/// does not split it — even with the two edits apart, so the insertion alone would have split it,
+/// and with the removal in the middle, approved words on both sides of it.
+#[test]
+fn a_write_that_inserts_and_removes_inside_one_span_demotes_it_without_splitting() {
+    let db = db();
+    let uid = create(&db, "abc defgh ijk");
+    let s = span(&db, &uid, "abc defgh ijk", Reviewer::Operator).unwrap();
+    approve_as(&db, &s, Approver::Operator).unwrap();
+    let peer = peer_of(&db, &uid);
+    let ((), u) = peer
+        .change(|txn, body, _| {
+            body.remove_range(txn, 6, 2); // "fg"
+            body.insert(txn, 3, " XY"); // inside, apart from the removal
+            Ok(())
+        })
+        .unwrap();
+    let w = apply_bytes(&db, &uid, u.unwrap()).unwrap();
+    assert_eq!(text(&db, &uid), "abc XY deh ijk");
+    assert_eq!(w.demoted, vec![s.clone()]);
+    assert!(w.split.is_empty(), "{w:?}");
+    assert_eq!(span_count(&db, &uid), 1);
+    assert_eq!(view_of(&db, &uid, &s).state, SpanState::Proposed);
+}
+
+/// A staged span splits into approved pieces staged into the same step, so STAGED and IMPLEMENTED
+/// derive alike for both and the step lists both; the inserted span is staged nowhere.
+#[test]
+fn a_staged_span_splits_into_approved_pieces_staged_into_the_same_step() {
+    let db = db();
+    let uid = create(&db, "Build the thing carefully.");
+    let s = span(&db, &uid, "Build the thing carefully.", Reviewer::Operator).unwrap();
+    approve_as(&db, &s, Approver::Operator).unwrap();
+    let p = new_plan(&db, &uid, &["build"]).unwrap();
+    let step = p.steps[0].uid.clone();
+    stage_into(&db, &s, &step).unwrap();
+    let w = edit_at(
+        &db,
+        &uid,
+        &token(&db, &uid),
+        insert_after("thing ", "very "),
+    )
+    .unwrap();
+    let (_, new, after) = one_split(&w);
+    assert_eq!(
+        states(&db, &uid, &[&s, &new, &after]),
+        owned(&[
+            ("Build the thing ", SpanState::Staged),
+            ("very ", SpanState::Proposed),
+            ("carefully.", SpanState::Staged),
+        ])
+    );
+    assert_eq!(view_of(&db, &uid, &after).steps, vec![step.clone()]);
+    assert!(view_of(&db, &uid, &new).steps.is_empty());
+    let listed: Vec<String> = plans_of(&db, &uid, true).plans[0].steps[0]
+        .spans
+        .iter()
+        .map(|v| v.uid.clone())
+        .collect();
+    assert!(
+        listed.contains(&s) && listed.contains(&after) && !listed.contains(&new),
+        "{listed:?}"
+    );
+    let t = task_under(&db, step_id(&db, &step), "task:build");
+    set_status(&db, t, TaskStatus::Done);
+    assert_eq!(view_of(&db, &uid, &s).state, SpanState::Implemented);
+    assert_eq!(view_of(&db, &uid, &after).state, SpanState::Implemented);
+}
+
+/// `jkb undo` of the insertion takes the split back with it: one span again, over the approved
+/// words, approved, and the spans the split made gone.
+#[test]
+fn undoing_the_insertion_merges_the_split_spans_back() {
+    let db = db();
+    let uid = create(&db, "Keep these words together.");
+    let s = span(&db, &uid, "Keep these words together.", Reviewer::Operator).unwrap();
+    approve_as(&db, &s, Approver::Operator).unwrap();
+    let w = edit_at(&db, &uid, &token(&db, &uid), insert_after("these ", "two ")).unwrap();
+    let (_, new, after) = one_split(&w);
+    assert_eq!(span_count(&db, &uid), 3);
+    undo_last(&db);
+    assert_eq!(text(&db, &uid), "Keep these words together.");
+    assert_eq!(span_count(&db, &uid), 1);
+    let v = view_of(&db, &uid, &s);
+    assert_eq!(
+        (v.text.as_str(), v.state, v.demoted),
+        ("Keep these words together.", SpanState::Approved, false)
+    );
+    for gone in [new, after] {
+        let g = gone.clone();
+        assert!(
+            db.read(move |c| item::id_for_uid(c, &g)).unwrap().is_none(),
+            "{gone} outlived the undo"
+        );
+    }
+    // The span is whole again: a word removed now demotes all of it.
+    let w = edit_at(&db, &uid, &token(&db, &uid), replace("together", "")).unwrap();
+    assert_eq!(w.demoted, vec![s]);
+}
+
+/// A peer's insertion made concurrently — against a copy of the document from before the approval
+/// — splits the span exactly as an edit does.
+#[test]
+fn a_peers_concurrent_insertion_splits_the_span_alike() {
+    let db = db();
+    let uid = create(&db, "Alpha beta gamma.");
+    let s = span(&db, &uid, "Alpha beta gamma.", Reviewer::Operator).unwrap();
+    let peer = peer_of(&db, &uid);
+    approve_as(&db, &s, Approver::Operator).unwrap();
+    let ((), u) = peer
+        .change(|txn, body, _| {
+            body.insert(txn, 6, "BETA ");
+            Ok(())
+        })
+        .unwrap();
+    let w = apply_bytes(&db, &uid, u.unwrap()).unwrap();
+    assert!(w.demoted.is_empty(), "{w:?}");
+    let (split, new, after) = one_split(&w);
+    assert_eq!(split, s);
+    assert_eq!(
+        states(&db, &uid, &[&s, &new, &after]),
+        owned(&[
+            ("Alpha ", SpanState::Approved),
+            ("BETA ", SpanState::Proposed),
+            ("beta gamma.", SpanState::Approved),
+        ])
+    );
+}
+
+/// Two insertions in one write split the span at each: five spans, approved and PROPOSED in turn.
+#[test]
+fn two_insertions_in_one_write_split_the_span_at_each() {
+    let db = db();
+    let uid = create(&db, "aaa bbb ccc");
+    let s = span(&db, &uid, "aaa bbb ccc", Reviewer::Operator).unwrap();
+    approve_as(&db, &s, Approver::Operator).unwrap();
+    let peer = peer_of(&db, &uid);
+    let ((), u) = peer
+        .change(|txn, body, _| {
+            body.insert(txn, 8, "Y ");
+            body.insert(txn, 4, "X ");
+            Ok(())
+        })
+        .unwrap();
+    let w = apply_bytes(&db, &uid, u.unwrap()).unwrap();
+    let [SpanSplit {
+        span,
+        inserted,
+        approved,
+    }] = &w.split[..]
+    else {
+        panic!("one split: {w:?}");
+    };
+    assert_eq!(span, &s);
+    let order = [
+        s.as_str(),
+        &inserted[0],
+        &approved[0],
+        &inserted[1],
+        &approved[1],
+    ];
+    assert_eq!(
+        states(&db, &uid, &order),
+        owned(&[
+            ("aaa ", SpanState::Approved),
+            ("X ", SpanState::Proposed),
+            ("bbb ", SpanState::Approved),
+            ("Y ", SpanState::Proposed),
+            ("ccc", SpanState::Approved),
+        ])
+    );
+}
+
+/// The review-round-1 setup: "one two three" with "two " deleted (its transaction answered), a span
+/// over "one three" approved, then `jkb undo` of the deletion putting "two " back inside it.
+/// Answers (design, span, the approval's transaction).
+fn undo_puts_text_back_inside_an_approved_span(db: &Db) -> (String, String, i64) {
+    let uid = create(db, "one two three");
+    edit_at(db, &uid, &token(db, &uid), replace("two ", "")).unwrap();
+    let last_txn = |db: &Db| -> i64 {
+        db.read(|c| Ok(c.query_row("SELECT MAX(txn_id) FROM changelog", [], |r| r.get(0))?))
+            .unwrap()
+    };
+    let deleted = last_txn(db);
+    let s = span(db, &uid, "one three", Reviewer::Operator).unwrap();
+    approve_as(db, &s, Approver::Operator).unwrap();
+    let approved = last_txn(db);
+    db.write_txn("t", move |c, m| crate::undo::undo(c, m, deleted))
+        .unwrap();
+    assert_eq!(text(db, &uid), "one two three");
+    (uid, s, approved)
+}
+
+/// No span reads approved — nothing is left APPROVED on an approval that no longer holds.
+fn nothing_approved(db: &Db, uid: &str) -> Vec<SpanView> {
+    let u = uid.to_owned();
+    let views = db.read(move |c| spans(c, &u)).unwrap();
+    assert!(
+        views.iter().all(|v| v.state == SpanState::Proposed),
+        "{views:?}"
+    );
+    views
+}
+
+/// `jkb undo` never splits (D53.5): undoing a deletion puts the words back as new characters, and
+/// inside an approved span they demote it like any other change — one span, PROPOSED.
+#[test]
+fn an_undo_that_puts_text_back_inside_an_approved_span_demotes_it_and_does_not_split_it() {
+    let db = db();
+    let (uid, s, _) = undo_puts_text_back_inside_an_approved_span(&db);
+    let views = nothing_approved(&db, &uid);
+    assert_eq!(views.len(), 1, "{views:?}");
+    assert_eq!(views[0].uid, s);
+    assert_eq!(views[0].text, "one two three");
+    assert!(views[0].demoted);
+}
+
+/// Review round 1: an undo's split was logged in the undo's own transaction, so a bare `jkb undo`
+/// after it took back that split instead of the approval before it. With no split there, the bare
+/// undo walks past the undo to the approval and revokes it.
+#[test]
+fn a_bare_undo_after_an_undo_that_put_text_back_revokes_the_approval_before_it() {
+    let db = db();
+    let (uid, s, _) = undo_puts_text_back_inside_an_approved_span(&db);
+    undo_last(&db);
+    let views = nothing_approved(&db, &uid);
+    assert_eq!(views.len(), 1, "{views:?}");
+    assert!(
+        views[0].approved_by.is_none(),
+        "the approval stands: {views:?}"
+    );
+    assert_eq!(views[0].uid, s);
+}
+
+/// Review round 1: undoing the approval after such an undo left the split-off piece reading
+/// APPROVED on the revoked approval. With no split, nothing reads approved.
+#[test]
+fn undoing_the_approval_after_an_undo_that_put_text_back_leaves_nothing_approved() {
+    let db = db();
+    let (uid, _, approved) = undo_puts_text_back_inside_an_approved_span(&db);
+    db.write_txn("t", move |c, m| crate::undo::undo(c, m, approved))
+        .unwrap();
+    let views = nothing_approved(&db, &uid);
+    assert!(views.iter().all(|v| v.approved_by.is_none()), "{views:?}");
 }
 
 #[test]
@@ -542,6 +890,7 @@ fn a_deletion_inside_an_approved_span_demotes_it_with_the_removed_words() {
     approve_as(&db, &s, Approver::Operator).unwrap();
     let w = edit_at(&db, &uid, &token(&db, &uid), replace("not ", "")).unwrap();
     assert_eq!(w.demoted, vec![s.clone()]);
+    assert!(w.split.is_empty(), "a removal never splits: {w:?}");
     let v = view_of(&db, &uid, &s);
     assert_eq!(v.text, "It must write.");
     let removed: Vec<&str> = v
@@ -1623,13 +1972,13 @@ fn an_export_is_the_approved_text_alone_under_a_header_naming_the_version() {
         file.text.lines().next().unwrap(),
         export::header(&uid, &cat(&db, &uid).version, "## D1\nDecided.\n")
     );
-    // Words added inside the approved span since its approval demote the whole span, so none of
+    // Words of the approved span replaced since its approval demote the whole span, so none of
     // it is approved text any more (every piece of a demoted span reads PROPOSED, D53.5).
     edit_at(
         &db,
         &uid,
         &token(&db, &uid),
-        insert_after("Decided", " maybe"),
+        replace("Decided.", "Decided maybe."),
     )
     .unwrap();
     assert_eq!(exported_body(&db, &uid), "");
@@ -1642,14 +1991,17 @@ fn an_export_is_the_approved_text_alone_under_a_header_naming_the_version() {
 
 /// D53.5: a demoted span is PROPOSED as a whole, so none of it is exported — never the approved
 /// pieces that survived the edit, joined. Each edit below would otherwise publish text nobody
-/// approved: a deletion inverts the sentence, a replacement leaves a hole, an insertion is split
-/// around.
+/// approved: a deletion inverts the sentence, a replacement leaves a hole, an insertion that also
+/// removes a word leaves a hole beside the new words.
 #[test]
 fn a_demoted_span_is_not_exported_at_all() {
     for (edit, what) in [
         (replace("not ", ""), "a deletion"),
         (replace("not", "always"), "a replacement"),
-        (insert_after("must", " never"), "an insertion"),
+        (
+            replace("must not", "must never"),
+            "an insertion with a removal",
+        ),
     ] {
         let db = db();
         let uid = create(&db, "Kept.\nWe must not log tokens.\n");
@@ -1669,6 +2021,31 @@ fn a_demoted_span_is_not_exported_at_all() {
         approve_as(&db, &rule, Approver::Operator).unwrap();
         let body = exported_body(&db, &uid);
         assert!(body.starts_with("Kept.\nWe must "), "{what}: {body}");
+    }
+}
+
+/// D53.5: an insertion splits an approved span, so the export keeps its approved words and leaves
+/// the inserted ones out — with no doubled space where they were, whichever side of the insertion
+/// held the space.
+#[test]
+fn a_split_span_exports_its_approved_words_without_the_insertion() {
+    for (edit, what) in [
+        (insert_after("must", " never"), "space after the insertion"),
+        (insert_after("We ", "really "), "space before the insertion"),
+    ] {
+        let db = db();
+        let uid = create(&db, "Kept.\nWe must not log tokens.\n");
+        let kept = span(&db, &uid, "Kept.\n", Reviewer::Operator).unwrap();
+        let rule = span(&db, &uid, "We must not log tokens.\n", Reviewer::Operator).unwrap();
+        approve_as(&db, &kept, Approver::Operator).unwrap();
+        approve_as(&db, &rule, Approver::Operator).unwrap();
+        let w = edit_at(&db, &uid, &token(&db, &uid), edit).unwrap();
+        assert_eq!(w.split.len(), 1, "{what}: {w:?}");
+        assert_eq!(
+            exported_body(&db, &uid),
+            "Kept.\nWe must not log tokens.\n",
+            "{what}"
+        );
     }
 }
 
@@ -2218,7 +2595,13 @@ proptest::proptest! {
 
     /// The invariant approval exists for (D53.5): **a span reads approved only while its text is
     /// exactly the words that were approved**, whatever editors and peers do to the text and to the
-    /// anchors since.
+    /// anchors since — and, since an insertion splits an approved span, **no inserted text ever
+    /// reads approved**, while the approved words either side of an insertion stay approved.
+    ///
+    /// Every body character is distinct and every inserted one is upper case (the body has none),
+    /// so a span's text names its words: each span reads approved exactly when its text is its
+    /// approved words (the quote, until a split gives each piece its own) — anchors moved back onto
+    /// them included — and a span with no approved words, the inserted text, never does.
     #[test]
     fn a_span_reads_approved_only_while_its_text_is_the_approved_words(
         len in 6usize..24,
@@ -2235,9 +2618,18 @@ proptest::proptest! {
         let uid = create(&db, &body);
         let s = span(&db, &uid, &quote, Reviewer::Operator).unwrap();
         approve_as(&db, &s, Approver::Operator).unwrap();
+        let all = |db: &Db| {
+            let u = uid.clone();
+            db.read(move |c| spans(c, &u)).unwrap()
+        };
+        // Each approved span's approved words: the quote, until a split hands each piece its own.
+        let mut words: std::collections::BTreeMap<String, String> =
+            [(s.clone(), quote.clone())].into();
         for o in ops {
             let now = text(&db, &uid);
             let n = u32::try_from(now.len()).unwrap();
+            let was = all(&db);
+            let mut inserted = None;
             match o {
                 Op::Insert(p, c) => {
                     let p = u32::try_from(p).unwrap() % (n + 1);
@@ -2249,6 +2641,7 @@ proptest::proptest! {
                         })
                         .unwrap();
                     apply_bytes(&db, &uid, u.unwrap()).unwrap();
+                    inserted = Some((p, c));
                 }
                 Op::Delete(p, k) if n > 0 => {
                     let p = u32::try_from(p).unwrap() % n;
@@ -2266,13 +2659,56 @@ proptest::proptest! {
                     let a = u32::try_from(a).unwrap() % n;
                     let b = u32::try_from(b).unwrap() % n;
                     let (a, b) = (a.min(b), a.max(b) + 1);
-                    reanchor(&db, &uid, &s, a, b).unwrap();
+                    // Over a span a split made, the overlap rule refuses it; nothing else may.
+                    if let Err(e) = reanchor(&db, &uid, &s, a, b) {
+                        proptest::prop_assert!(e.to_string().contains("overlap"), "{}", e);
+                    }
                 }
                 Op::Delete(..) | Op::Reanchor(..) => {}
             }
-            let v = view_of(&db, &uid, &s);
-            if v.state != SpanState::Proposed {
-                proptest::prop_assert_eq!(&v.text, &quote, "{:?}", v);
+            let views = all(&db);
+            // An insertion strictly inside an approved span splits it: the words before stay in it,
+            // approved; the words after are a new approved span; the inserted character is a span
+            // of its own, PROPOSED. The split hands each approved piece its own words.
+            if let Some((p, c)) = inserted {
+                for w in was.iter().filter(|w| {
+                    w.state != SpanState::Proposed && w.start < p && p < w.end
+                }) {
+                    let (start, end, p) = (w.start as usize, w.end as usize, p as usize);
+                    let kept = views.iter().find(|v| v.uid == w.uid).unwrap();
+                    proptest::prop_assert_eq!(&kept.text, &now[start..p]);
+                    proptest::prop_assert_ne!(kept.state, SpanState::Proposed);
+                    let after = views.iter().find(|v| {
+                        v.text == now[p..end] && !words.contains_key(&v.uid)
+                    });
+                    proptest::prop_assert!(
+                        after.is_some_and(|a| a.state != SpanState::Proposed),
+                        "the words after the insertion lost their approval: {:?}", views
+                    );
+                    proptest::prop_assert!(
+                        views.iter().any(|v| v.text == c.to_string() && v.state == SpanState::Proposed),
+                        "the inserted text is not a PROPOSED span: {:?}", views
+                    );
+                    words.insert(w.uid.clone(), now[start..p].to_owned());
+                    words.insert(after.unwrap().uid.clone(), now[p..end].to_owned());
+                }
+            }
+            // Approved if and only if its text is exactly its approved words — a span with none
+            // (the inserted text) never reads approved.
+            for v in &views {
+                proptest::prop_assert!(
+                    v.state == SpanState::Proposed || !v.text.chars().any(|c| c.is_ascii_uppercase()),
+                    "inserted text reads approved: {:?}", v
+                );
+                match words.get(&v.uid) {
+                    Some(approved) if v.anchored => proptest::prop_assert_eq!(
+                        v.state != SpanState::Proposed,
+                        &v.text == approved,
+                        "approved words {:?}: {:?}", approved, v
+                    ),
+                    Some(_) => {}
+                    None => proptest::prop_assert_eq!(v.state, SpanState::Proposed, "{:?}", v),
+                }
             }
         }
     }
@@ -2578,21 +3014,54 @@ fn approval_counts_surrogate_pairs_in_utf16_units() {
     assert_eq!(v.state, SpanState::Approved, "{v:?}");
     assert_eq!(v.text, "Keep 🦀 Ferris here.");
     let w = edit_at(&db, &uid, &token(&db, &uid), insert_after("Keep 🦀", "🦀")).unwrap();
-    assert_eq!(w.demoted, vec![s.clone()]);
-    let v = view_of(&db, &uid, &s);
-    // The pieces split exactly at the inserted pair: an offset counted in anything but UTF-16
-    // units lands elsewhere. Every piece of a demoted span reads PROPOSED.
-    let split: Vec<&str> = v.pieces.iter().map(|p| p.text.as_str()).collect();
-    assert_eq!(split, ["Keep 🦀", "🦀", " Ferris here."]);
+    assert!(w.demoted.is_empty(), "{w:?}");
+    // The span splits exactly at the inserted pair: an offset counted in anything but UTF-16 units
+    // lands elsewhere, and a split there would leave an approved word in the PROPOSED span.
+    let [SpanSplit {
+        span,
+        inserted,
+        approved,
+    }] = &w.split[..]
+    else {
+        panic!("one split: {w:?}");
+    };
+    assert_eq!(span, &s);
+    let texts = |uids: &[String]| -> Vec<(String, SpanState)> {
+        uids.iter()
+            .map(|u| {
+                let v = view_of(&db, &uid, u);
+                (v.text, v.state)
+            })
+            .collect()
+    };
+    assert_eq!(
+        texts(&[s.clone(), inserted[0].clone(), approved[0].clone()]),
+        [
+            ("Keep 🦀".to_owned(), SpanState::Approved),
+            ("🦀".to_owned(), SpanState::Proposed),
+            (" Ferris here.".to_owned(), SpanState::Approved),
+        ]
+    );
+    // An insertion beside the approved pair inside the after-span demotes it, the pieces told
+    // apart by provenance (`added`) and every piece PROPOSED; the span before stays approved.
+    let w = edit_at(
+        &db,
+        &uid,
+        &token(&db, &uid),
+        replace(" Ferris", " Ferris🦀"),
+    )
+    .unwrap();
+    assert_eq!(w.demoted, vec![approved[0].clone()]);
+    let v = view_of(&db, &uid, &approved[0]);
     assert!(v.pieces.iter().all(|p| p.state == SpanState::Proposed));
-    // …and the words added since the approval are still told apart, by provenance (`added`).
     let added: Vec<&str> = v
         .pieces
         .iter()
         .filter(|p| p.added)
         .map(|p| p.text.as_str())
         .collect();
-    assert_eq!(added, ["🦀"]);
+    assert_eq!(added, [" Ferris🦀"]);
+    assert_eq!(view_of(&db, &uid, &s).state, SpanState::Approved);
 }
 
 // ---- review rounds 3-4: the design-only creation guard -----------------------------------------

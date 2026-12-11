@@ -47,12 +47,17 @@ import {
 import type * as NodePty from "node-pty";
 
 import { BRIDGE_CHANNELS, type AppInfo } from "../shared/bridge";
-import type { TerminalResult, TerminalRoots } from "../shared/terminal";
+import type { TerminalEnd, TerminalResult, TerminalRoots } from "../shared/terminal";
+import type { CloseQuestion } from "./closeGuard";
+import { TerminalExits, viewMenu } from "./sessionEnds";
 import { ContainerKit, machineKit } from "./container";
+import { ContainerRuns } from "./containerRuns";
 import { DaemonClient } from "./daemon";
 import { DesignFeeds } from "./designFeeds";
 import { ExecFeed } from "./execFeed";
+import { PreviewPrefetcher } from "./execPrefetch";
 import { ExecRunner, bootId, machineBase, machineDiff, machineFindProgram, machinePin, readFullLog, readProgramFile } from "./execRun";
+import { SessionSweeper } from "./sessionSweep";
 import { rendererSource } from "./devRenderer";
 import { gitPlace } from "./gitPlace";
 import { NotifyFeed } from "./notifyFeed";
@@ -142,6 +147,7 @@ const execRunner = new ExecRunner({
   pin: machinePin(accountHome(), machineRunner(accountHome(), process.env)),
   // The base is verified on the host: `git ls-remote` on the audited remote URL, else Code Factory's
   // own clean clone — never the request repository's `origin/main`, which the container can write.
+  // The prefetch asks it `--offline` (no network); opening the review asks it live, as before.
   base: machineBase(accountHome(), machineRunner(accountHome(), process.env), join(accountHome(), APP_SRC_IN_HOME)),
   diff: machineDiff(accountHome(), machineRunner(accountHome(), process.env), join(accountHome(), APP_SRC_IN_HOME)),
   readProgram: readProgramFile,
@@ -172,6 +178,58 @@ const execRunner = new ExecRunner({
   log: (message) => process.stderr.write(`code-factory: ${message}\n`),
 });
 
+/**
+ * The container's session sweep (`jkb notify sweep`), run headless in the container on the run
+ * requests' path: each time the container is seen coming up (`SessionSweeper.watch`), and on the
+ * Sessions tab's *Check again*. Every window hears the first kind, and re-reads.
+ */
+const sessionSweeper = new SessionSweeper({
+  roots: terminalRoots,
+  runHeadless: (spec, run) => terminals.runHeadless(spec, run),
+  containerRunning: async () => containerRunning(await containerKit.status()),
+  onSwept: (answer) => {
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (!w.webContents.isDestroyed()) w.webContents.send(BRIDGE_CHANNELS.sessionsSwept, answer);
+    }
+  },
+  log: (message) => process.stderr.write(`code-factory: ${message}\n`),
+});
+
+/**
+ * The one way the app's terminals die (sessionEnds.ts): every close, window close, quit, reload and
+ * crash below goes through it, so the sessions it ends are asked about where they can be, and always
+ * recorded ended. Nothing else calls `terminals.closeAll`.
+ */
+const terminalExits = new TerminalExits({
+  sessions: (owner) => terminals.sessions(owner),
+  closeAll: (owner) => terminals.closeAll(owner),
+  closeOne: (owner, id) => terminals.closeOne(owner, id),
+  ask: (question, owner) => {
+    const win = owner === undefined ? BrowserWindow.getFocusedWindow() : BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && w.webContents.id === owner) ?? null;
+    return askToEnd(question, win);
+  },
+  op: (request) => daemon.op(request),
+  log: (message) => process.stderr.write(`code-factory: ${message}\n`),
+});
+
+/** The Container tab's actions, run headless on the run requests' path; every window hears them. */
+const containerRuns = new ContainerRuns({
+  spec: (action) => containerKit.spec(action),
+  runHeadless: (spec, run) => terminals.runHeadless(spec, run),
+  emit: (event) => {
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (!w.webContents.isDestroyed()) w.webContents.send(BRIDGE_CHANNELS.containerEvent, event);
+    }
+  },
+  // A build, stop or restart may replace the container's boot: its next running answer is swept.
+  changing: () => sessionSweeper.changing(),
+});
+
+/** Whether a `--status` answer says the container runs. */
+function containerRunning(s: Awaited<ReturnType<ContainerKit["status"]>>): boolean {
+  return s.ok && s.value.container?.state === "running";
+}
+
 /** Set by an update that staged a build: install it as this process quits, relaunching or not. */
 let installOnQuit: { relaunch: boolean } | undefined;
 
@@ -194,10 +252,23 @@ const notifyFeed = new NotifyFeed(
   { log: (message) => process.stderr.write(`code-factory: ${message}\n`) },
 );
 
+/**
+ * Each pending request's preview, computed ahead of *Review & run* (the Executions design): main
+ * learns of requests from the feed below, and reads the pending list at startup and when a window
+ * starts listening or the feed had a gap.
+ */
+const prefetcher = new PreviewPrefetcher({
+  op: (request) => daemon.op(request),
+  runner: execRunner,
+  log: (message) => process.stderr.write(`code-factory: ${message}\n`),
+});
+
 /** The run-request feed: the app's own (operator) group on `exec/requests`, one for every window. */
 const execFeed = new ExecFeed(
   (request, options) => daemon.op(request, options),
   (owner, event) => {
+    if (event.kind === "changed") prefetcher.learn(event.id, event.state);
+    else if (event.kind === "gap") void prefetcher.sync();
     const contents = webContents.fromId(owner);
     if (contents !== undefined && !contents.isDestroyed()) contents.send(BRIDGE_CHANNELS.execEvent, event);
   },
@@ -290,9 +361,17 @@ function registerBridge(): void {
   ipcMain.on(BRIDGE_CHANNELS.terminalAck, (event, id: unknown, chars: unknown) => {
     if (isTrusted(event)) terminals.ack(event.sender.id, id, chars);
   });
-  ipcMain.handle(BRIDGE_CHANNELS.terminalClose, (event, id: unknown) => {
+  ipcMain.handle(BRIDGE_CHANNELS.terminalClose, async (event, id: unknown): Promise<TerminalResult<TerminalEnd>> => {
     assertTrusted(event);
-    return terminals.close(event.sender.id, id);
+    // The renderer asked first (*End session…*, a busy shell's ×); the exit records a session it ended.
+    const done = await terminalExits.exit({ owner: event.sender.id, id: typeof id === "number" ? id : -1 }, "close");
+    if (done.kind === "kept") return { ok: false, error: "kept" };
+    const one = done.ended[0];
+    return one === undefined ? { ok: false, error: done.problem ?? "no such terminal" } : { ok: true, value: one.end };
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.terminalForeground, (event, id: unknown) => {
+    assertTrusted(event);
+    return terminals.foreground(event.sender.id, id);
   });
 
 
@@ -308,17 +387,30 @@ function registerBridge(): void {
 
   // The dev container, through the kit's run.sh (D53.8). The renderer names an action; main finds
   // the kit, checks it, and builds the terminal spec that runs the action's one flag.
-  ipcMain.handle(BRIDGE_CHANNELS.containerStatus, (event) => {
+  ipcMain.handle(BRIDGE_CHANNELS.containerStatus, async (event) => {
     assertTrusted(event);
-    return containerKit.status();
-  });
-  ipcMain.handle(BRIDGE_CHANNELS.containerSpec, async (event, action: unknown) => {
-    assertTrusted(event);
-    const answer = await containerKit.spec(action);
-    // Main built this host spec from the kit it located and the action's one flag, not from
-    // anything the renderer sent: the one kind of host program a window may open.
-    if (answer.ok) terminals.issueHost(event.sender.id, answer.value);
+    const answer = await containerKit.status();
+    // Every answer is an observation: a container seen coming up is swept (`SessionSweeper`).
+    sessionSweeper.observe(containerRunning(answer));
     return answer;
+  });
+  // A button's action runs headless in main (`ContainerRuns`): the renderer names it, and hears its
+  // row and output; no window opens a terminal for it.
+  ipcMain.handle(BRIDGE_CHANNELS.containerRun, (event, action: unknown) => {
+    assertTrusted(event);
+    return containerRuns.start(action);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.containerStop, (event, id: unknown) => {
+    assertTrusted(event);
+    return containerRuns.stop(id);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.containerRuns, (event) => {
+    assertTrusted(event);
+    return containerRuns.list();
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.containerOutput, (event, id: unknown) => {
+    assertTrusted(event);
+    return containerRuns.output(id);
   });
 
   // The Sessions tab (D53.9): the needs-input feed — `claude/notify` and nothing else, with the
@@ -334,12 +426,25 @@ function registerBridge(): void {
     assertTrusted(event);
     return gitPlace(cwd, terminalRoots);
   });
+  // The container's session sweep, now (*Check again*), or the one running.
+  ipcMain.handle(BRIDGE_CHANNELS.sessionsSweep, (event) => {
+    assertTrusted(event);
+    return sessionSweeper.sweep();
+  });
 
   // Run requests: the renderer names an id; main does the rest (`execRun.ts`) and runs the program
   // headless, in a PTY no window owns.
   ipcMain.handle(BRIDGE_CHANNELS.execPreview, (event, id: unknown) => {
     assertTrusted(event);
     return execRunner.preview(id);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.execPrefetched, (event, id: unknown) => {
+    assertTrusted(event);
+    return execRunner.prefetched(id);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.execRecheck, (event, id: unknown, nonce: unknown) => {
+    assertTrusted(event);
+    return execRunner.recheck(id, nonce);
   });
   ipcMain.handle(BRIDGE_CHANNELS.execRun, (event, id: unknown, shown: unknown) => {
     assertTrusted(event);
@@ -350,9 +455,12 @@ function registerBridge(): void {
     // The path is main's own (`logPathFor`), from a validated id: the renderer names a request only.
     return readFullLog(accountHome(), id);
   });
-  ipcMain.handle(BRIDGE_CHANNELS.execSubscribe, (event) => {
+  ipcMain.handle(BRIDGE_CHANNELS.execSubscribe, async (event) => {
     assertTrusted(event);
-    return execFeed.join(event.sender.id);
+    const joined = await execFeed.join(event.sender.id);
+    // Main hears every change from here on: read what is pending now, and prefetch it.
+    if (joined.ok) void prefetcher.sync();
+    return joined;
   });
   ipcMain.on(BRIDGE_CHANNELS.execUnsubscribe, (event) => {
     if (isTrusted(event)) execFeed.leave(event.sender.id);
@@ -380,21 +488,38 @@ function createWindow(): void {
   });
   const id = win.webContents.id;
   windows.add(id);
+  // Every way this window's terminals die goes through `terminalExits.exit` (sessionEnds.ts). Closing
+  // the window with Claude sessions running asks once, listing them, and records the ones it ends; a
+  // quit already asked for every window.
+  let closing: "no" | "asking" | "done" = "no";
+  win.on("close", (event) => {
+    if (quitAsked || closing === "done") return;
+    // No Claude session to ask about: the window closes now, and "closed" ends its shells.
+    if (closing === "no" && terminals.sessions(id).length === 0) return;
+    event.preventDefault();
+    if (closing === "asking") return;
+    closing = "asking";
+    void terminalExits.exit({ owner: id }, "window").then((done) => {
+      closing = done.kind === "kept" ? "no" : "done";
+      if (done.kind !== "kept" && !win.isDestroyed()) win.close();
+    });
+  });
   win.on("closed", () => {
     windows.delete(id);
-    terminals.closeAll(id);
+    void terminalExits.exit({ owner: id }, "gone");
     closeFeeds(id);
   });
-  // A reload starts a renderer that knows none of the old page's terminals: end them rather than
-  // leave processes nobody can see or type into.
+  // A reload starts a renderer that knows none of the old page's terminals: end them, and record the
+  // sessions among them, rather than leave processes nobody can see or type into. The packaged menu
+  // offers no Reload (`installMenu`), so this is a dev build's reload, or a navigation.
   win.webContents.on("did-start-navigation", (details) => {
     if (details.isMainFrame && !details.isSameDocument) {
-      terminals.closeAll(id);
+      void terminalExits.exit({ owner: id }, "navigate");
       closeFeeds(id);
     }
   });
   win.webContents.on("render-process-gone", () => {
-    terminals.closeAll(id);
+    void terminalExits.exit({ owner: id }, "crash");
     closeFeeds(id);
   });
   win.once("ready-to-show", () => win.show());
@@ -409,6 +534,24 @@ function createWindow(): void {
   } else {
     void win.loadFile(RENDERER_FILE);
   }
+}
+
+/** Set once a quit has asked about the running sessions and was told to end them: nothing asks again. */
+let quitAsked = false;
+
+/** Ask `question` (`closeQuestion`) over `win`: whether to end the sessions. Escape keeps them. */
+async function askToEnd(question: CloseQuestion, win: BrowserWindow | null): Promise<boolean> {
+  const options: MessageBoxOptions = {
+    type: "warning",
+    message: question.message,
+    detail: question.detail,
+    buttons: [...question.buttons],
+    defaultId: question.keep,
+    cancelId: question.keep,
+    noLink: true,
+  };
+  const { response } = win === null || win.isDestroyed() ? await dialog.showMessageBox(options) : await dialog.showMessageBox(win, options);
+  return response === question.end;
 }
 
 /** A message box, over the focused window when there is one. */
@@ -519,7 +662,7 @@ function installMenu(): void {
     ...(mac ? [{ role: "appMenu" as const }] : []),
     jkb,
     { role: "editMenu" },
-    { role: "viewMenu" },
+    viewMenu(app.isPackaged) as MenuItemConstructorOptions,
     { role: "windowMenu" },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
@@ -541,6 +684,11 @@ if (refusal !== undefined) {
     void notePendingInstall();
     // Runs a quit or a crash left `running`: their PTYs died with that app.
     void execRunner.reconcile();
+    // Each pending request's preview, ready before the operator opens it.
+    void prefetcher.sync();
+    // ...and the sessions their terminals ran: a killed `claude` sends no `SessionEnd`, so the
+    // container's sweep proves them ended once it is up (now, or later), and Resume appears at once.
+    sessionSweeper.watch();
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
@@ -552,8 +700,32 @@ const LEAVE_WAIT_MS = 1500;
 let leftNotify = false;
 let installerStarted = false;
 
+// Quitting with Claude sessions running in any window asks once, listing them all; the windows'
+// own close then asks nothing.
+let quitAsking = false;
+app.on("before-quit", (event) => {
+  if (quitAsked) return;
+  // No Claude session to ask about: the quit goes on, and will-quit ends the rest.
+  if (!quitAsking && terminals.sessions().length === 0) return;
+  event.preventDefault();
+  if (quitAsking) return;
+  quitAsking = true;
+  // Asks when Claude sessions run; ended, they are recorded before the quit goes on.
+  void terminalExits.exit({}, "quit").then((done) => {
+    quitAsking = false;
+    if (done.kind === "kept") return;
+    quitAsked = true;
+    app.quit();
+  });
+});
+
+/** How long quitting waits for the last terminals' ends to be recorded. */
+const SHUTDOWN_WAIT_MS = 6_000;
+
 app.on("will-quit", (event) => {
-  terminals.closeAll();
+  // Whatever is left (headless runs; anything a quit's own exit did not reach) ends here, recorded.
+  const shutdown = terminalExits.exit({}, "shutdown");
+  sessionSweeper.stop();
   closeFeeds();
   // The staged build goes in once this process — and every other copy — has exited. Started on the
   // first pass, before the notify leave below holds the quit: it is a detached spawn that returns at
@@ -580,7 +752,8 @@ app.on("will-quit", (event) => {
   if (leftNotify) return;
   leftNotify = true;
   event.preventDefault();
-  void Promise.allSettled([notifyFeed.leaveAll(LEAVE_WAIT_MS), execFeed.leaveAll(LEAVE_WAIT_MS)]).finally(() => app.exit(0));
+  const bounded = Promise.race([shutdown, new Promise((resolve) => setTimeout(resolve, SHUTDOWN_WAIT_MS))]);
+  void Promise.allSettled([notifyFeed.leaveAll(LEAVE_WAIT_MS), execFeed.leaveAll(LEAVE_WAIT_MS), bounded]).finally(() => app.exit(0));
 });
 
 app.on("window-all-closed", () => {

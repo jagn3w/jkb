@@ -2,6 +2,9 @@ import { useEffect, useRef } from "react";
 
 import { templatesActingAs, toggleMarks, type AgentTemplate, type RoleInfo, type RolesView, type ToggleMark } from "@jkb/core";
 
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
+
 /** What a role with no agent template and no mapped agent type reads as. */
 export const NO_AGENT = "no agent: done by hand";
 
@@ -38,9 +41,11 @@ function Grants({
           <li key={g}>
             {g}
             {by !== undefined && (
-              <span className="role-toggle" data-on="true" title={by.label}>
-                {by.toggle}
-              </span>
+              <Explained text={EXPLAIN.workflows.toggle(by.label)}>
+                <span className="role-toggle" data-on="true">
+                  {by.toggle}
+                </span>
+              </Explained>
             )}
           </li>
         );
@@ -48,9 +53,9 @@ function Grants({
       {off.map((m) => (
         <li key={`off:${m.toggle}`} className="muted" data-off="true">
           {m.controls.join(", ")}
-          <span className="role-toggle" data-on="false" title={m.label}>
-            {`${m.toggle} (off in this strategy)`}
-          </span>
+          <Explained text={EXPLAIN.workflows.toggleOff(m.label)}>
+            <span className="role-toggle" data-on="false">{`${m.toggle} (off in this strategy)`}</span>
+          </Explained>
         </li>
       ))}
     </ul>
@@ -89,14 +94,17 @@ function Agents({
       )}
       {templates.map((a) => (
         <li key={`${a.workflow}/${a.name}`}>
-          <button type="button" className="link-button" title={`${a.workflow}: ${a.describe}`} onClick={() => onOpenAgent(a.name, a.workflow)}>
+          <button type="button" className="link" aria-description={`${a.workflow}: ${a.describe}`} onClick={() => onOpenAgent(a.name, a.workflow)}>
             {a.name}
           </button>
         </li>
       ))}
       {role.agent_types.map((t) => (
-        <li key={`type:${t}`} title="An attested agent type the operator maps to this role">
-          <code>{t}</code> <span className="muted">(agent type)</span>
+        <li key={`type:${t}`}>
+          <code>{t}</code>{" "}
+          <span className="muted">
+            <Explained text={EXPLAIN.workflows.agentType}>(agent type)</Explained>
+          </span>
         </li>
       ))}
     </ul>
@@ -129,11 +137,21 @@ export function RolesTable({
       <thead>
         <tr>
           <th scope="col">Role</th>
-          <th scope="col">May run in jkb</th>
-          <th scope="col">May fire</th>
-          <th scope="col">Lands</th>
-          <th scope="col">Acts next in</th>
-          <th scope="col">Agents</th>
+          <th scope="col">
+            <Explained text={EXPLAIN.workflows.columns.mayRun}>May run in jkb</Explained>
+          </th>
+          <th scope="col">
+            <Explained text={EXPLAIN.workflows.columns.mayFire}>May fire</Explained>
+          </th>
+          <th scope="col">
+            <Explained text={EXPLAIN.workflows.columns.lands}>Lands</Explained>
+          </th>
+          <th scope="col">
+            <Explained text={EXPLAIN.workflows.columns.actsNext}>Acts next in</Explained>
+          </th>
+          <th scope="col">
+            <Explained text={EXPLAIN.workflows.columns.agents}>Agents</Explained>
+          </th>
         </tr>
       </thead>
       <tbody>
@@ -142,7 +160,7 @@ export function RolesTable({
           return (
             <tr key={r.name} data-role={r.name} data-selected={selected === r.name ? "true" : undefined}>
               <th scope="row">
-                <button type="button" className="link-button" aria-pressed={selected === r.name} title={r.describe} onClick={() => onSelect(r.name)}>
+                <button type="button" className="link" aria-pressed={selected === r.name} aria-description={r.describe} onClick={() => onSelect(r.name)}>
                   {r.name}
                 </button>
               </th>
@@ -152,8 +170,8 @@ export function RolesTable({
                 ) : (
                   <ul className="role-grants">
                     {r.ops.map((o) => (
-                      <li key={o.name} title={o.describe}>
-                        {o.name}
+                      <li key={o.name}>
+                        <Explained text={o.describe}>{o.name}</Explained>
                       </li>
                     ))}
                   </ul>
@@ -228,7 +246,7 @@ export function RolePanel({
       }}
     >
       <header className="pane-bar">
-        <h2 title={title} ref={heading} tabIndex={-1}>
+        <h2 ref={heading} tabIndex={-1}>
           {title}
         </h2>
         <span className="spacer" />
@@ -321,7 +339,7 @@ export function RolePending({
       }}
     >
       <header className="pane-bar">
-        <h2 title={title} ref={heading} tabIndex={-1}>
+        <h2 ref={heading} tabIndex={-1}>
           {title}
         </h2>
         <span className="spacer" />

@@ -105,24 +105,42 @@ export function byStart(a: Pick<SessionRow, "startedAt" | "session">, b: Pick<Se
 }
 
 /**
- * The strip's chips and the live sessions past them: the first `STRIP_SHOWN` live sessions in start
- * order (and the selected one, wherever it falls), then the ended ones the operator added from *More
- * sessions*, in the order they were added.
+ * Whether a live session has gone unseen too long to hold a place in the strip: last seen more than
+ * `STALE_AFTER_MS` ago. Such a session is NOT ended — nothing proves it (a process that died without
+ * a `SessionEnd`, with no pid or directory a sweep could judge) — so it stays live, picking it shows
+ * *Live elsewhere*, and *Resume here anyway* stays behind its confirm. A session never seen (one the
+ * app just launched) is not stale. A sweep-proved end still wins: an ended row is not live at all.
+ */
+export function isStale(row: Pick<SessionRow, "live" | "seenAt">, now: number): boolean {
+  return row.live && row.seenAt !== null && now - row.seenAt > STALE_AFTER_MS;
+}
+
+/** How long a live session may go unseen before it leaves the strip for *More sessions*' "Not seen since". */
+export const STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * The strip's chips and the sessions past them: the first `STRIP_SHOWN` live sessions seen in the
+ * last 7 days, in start order (and the selected one, wherever it falls), then the sessions the
+ * operator added from *More sessions* — ended, or live but not seen for 7 days (`isStale`) — in the
+ * order they were added. `more` is the recent live sessions past the strip; `stale` the live ones not
+ * seen for 7 days, most recently seen first, which *More sessions* lists under "Not seen since".
  */
 export function stripOf(
   rows: readonly SessionRow[],
   pinned: readonly string[],
   selected: string | undefined,
-): { readonly strip: readonly SessionRow[]; readonly more: readonly SessionRow[] } {
-  const live = rows.filter((r) => r.live).sort(byStart);
+  now: number,
+): { readonly strip: readonly SessionRow[]; readonly more: readonly SessionRow[]; readonly stale: readonly SessionRow[] } {
+  const live = rows.filter((r) => r.live && !isStale(r, now)).sort(byStart);
+  const stale = rows.filter((r) => isStale(r, now)).sort((a, b) => (b.seenAt ?? 0) - (a.seenAt ?? 0));
   const shown = live.slice(0, STRIP_SHOWN);
   const more = live.slice(STRIP_SHOWN);
-  const picked = more.find((r) => r.session === selected);
+  const picked = [...more, ...stale].find((r) => r.session === selected);
   const strip = picked === undefined ? shown : [...shown, picked];
-  const ended = pinned
+  const added = pinned
     .map((s) => rows.find((r) => r.session === s))
     .filter((r): r is SessionRow => r !== undefined && !strip.includes(r) && !live.includes(r));
-  return { strip: [...strip, ...ended], more: more.filter((r) => r !== picked) };
+  return { strip: [...strip, ...added], more: more.filter((r) => r !== picked), stale: stale.filter((r) => r !== picked) };
 }
 
 // ---- *More sessions* ---------------------------------------------------------------------------
@@ -182,6 +200,10 @@ export function endedWhy(reason: string | null): string {
       return "was closed";
     case "gone":
       return "its process is gone (a rebuild?)";
+    // The app ended it (*End session…*, a window's close, a quit): what main records
+    // (`main/sessionEnds.ts`), and what `withAppEnded` shows before the registry is read again.
+    case "ended_here":
+      return "you ended it here";
     default:
       return reason;
   }
@@ -239,6 +261,11 @@ export function paneToShow(area: Area, pane: number | undefined): number | undef
 export type PaneStep =
   /** The pane moved: the strip follows it, to the session (or terminal) it now shows. */
   | { readonly kind: "follow"; readonly pane: number | undefined }
+  /**
+   * The pane moved only because the terminal it showed closed (*End session…*): the selection stays
+   * on the session that ended, which now shows Ended with *Resume here*, and the move is only noted.
+   */
+  | { readonly kind: "stay"; readonly pane: number | undefined }
   /** The pane did not move and the selected session is Here in another terminal: bring that one forward, taking no focus. */
   | { readonly kind: "bring"; readonly key: number }
   | { readonly kind: "none" };
@@ -252,9 +279,13 @@ export type PaneStep =
  * owner forward moves the pane to the selected session's own terminal, so the follow after it
  * selects the same session again. A batch that both relaunches the selected session and opens
  * another (the Container tab's re-attach) therefore settles on the one the pane shows.
+ *
+ * `seenGone`: the terminal the pane showed at the last step is closed. The pane then moved to a
+ * neighbour by itself, not because anyone opened or picked one, so the strip does not follow it:
+ * ending a session leaves it selected, showing *Ended*, rather than jumping to another session.
  */
-export function paneStep(seen: number | undefined, pane: number | undefined, owner: number | undefined): PaneStep {
-  if (pane !== seen) return { kind: "follow", pane };
+export function paneStep(seen: number | undefined, pane: number | undefined, owner: number | undefined, seenGone = false): PaneStep {
+  if (pane !== seen) return seen !== undefined && seenGone ? { kind: "stay", pane } : { kind: "follow", pane };
   if (owner !== undefined && owner !== pane) return { kind: "bring", key: owner };
   return { kind: "none" };
 }
@@ -277,7 +308,8 @@ export function dirTail(dir: string): string {
 
 /**
  * A session's name: the rung `session.summary` chose, or — before it has answered, or for a session
- * it did not name — its design prompt's title, else its directory's tail. Never its id.
+ * it did not name — its design prompt's title, else its directory's tail. Never its id, and never a
+ * *New prompt*'s recorded title, which is the launch button's word (it named a session "New: New").
  */
 export function nameOf(
   row: Pick<SessionRow, "cwd" | "prompt">,
@@ -286,7 +318,7 @@ export function nameOf(
   promptTitle?: string,
 ): string {
   if (card !== undefined) return sessionLabel(card, time);
-  if (row.prompt !== null) return promptTitle ?? row.prompt.title;
+  if (row.prompt !== null && row.prompt.launch !== "new") return promptTitle ?? row.prompt.title;
   return row.cwd === "" ? "session" : dirTail(row.cwd);
 }
 
@@ -354,7 +386,7 @@ export function reviewGateWords(s: Pick<StrategyFacts, "repeated_rounds" | "repe
 export function roleFromWords(a: Pick<AgentFacts, "role_from" | "grant" | "agent_type">): string {
   switch (a.role_from) {
     case "credential":
-      return a.grant === null ? "the container credential, attested per call" : `role token (grant ${a.grant})`;
+      return a.grant === null ? "the container credential, checked on each call" : `role token (grant ${a.grant})`;
     case "container_default":
       return "the container credential — assumed: no tool call is in flight, and a session started with a role token acts as that token's role on its next call";
     case "agent_type":

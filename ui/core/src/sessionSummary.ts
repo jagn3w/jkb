@@ -28,6 +28,8 @@ export interface SessionHint {
 
 /** `jkb_core::timeline::SessionName`: the first rung of the ladder that exists. */
 export type SessionName =
+  /** The name the operator gave it (`session.rename`). */
+  | { readonly rung: "operator"; readonly name: string }
   | { readonly rung: "task"; readonly uid: string; readonly title: string; readonly more: number }
   | {
       readonly rung: "prompt";
@@ -40,6 +42,10 @@ export type SessionName =
       /** The start of the passage a *Discuss* was started on; null when none was recorded. */
       readonly quote: string | null;
     }
+  /** Claude Code's own title: the operator's `/rename` inside Claude, else the one Claude generated. */
+  | { readonly rung: "claude_title"; readonly title: string }
+  /** The first line of the operator's first message. */
+  | { readonly rung: "first_message"; readonly text: string }
   | { readonly rung: "branch"; readonly branch: string }
   | { readonly rung: "started"; readonly repo: string | null; readonly started_at_ms: number | null }
   /** A rung a newer daemon added. */
@@ -81,6 +87,18 @@ export interface Hold {
   readonly strategy: StrategyFacts | null;
   /** Why its strategy could not be read; never replaced by a guess. */
   readonly unreadable: string | null;
+  /** The branch its work is on (its one `branch=` facet); `null` when none, and from an older daemon. */
+  readonly branch: string | null;
+  /** Where that work lands, as most recently recorded: a staging or integration branch. */
+  readonly onto: string | null;
+  /** Its swarm group's lead task (its `swarm-lead=` facet). */
+  readonly lead: string | null;
+  /** The newest pull request its history records. */
+  readonly pr: number | null;
+  /** The dependencies it waits on: those not yet settled, in id order. */
+  readonly waits_on: readonly { readonly uid: string; readonly title: string }[];
+  /** How many review rounds are recorded for it. */
+  readonly review_rounds: number;
 }
 
 /** `jkb_core::timeline::AgentFacts`. */
@@ -119,6 +137,14 @@ export interface SessionCard {
   readonly agents: readonly AgentFacts[];
 }
 
+/**
+ * `session.rename`: the operator names a session, the first rung of its name, kept with the session.
+ * An empty name clears it, and the rung below names the session again.
+ */
+export function sessionRenameOp(session: string, name: string): { readonly op: "session.rename"; readonly session: string; readonly name: string } {
+  return { op: "session.rename", session, name };
+}
+
 /** The request, as `jkb_api::Request` serializes it: the sessions named, or every live one. */
 export function sessionSummaryOp(sessions: readonly SessionHint[]): { readonly op: "session.summary"; readonly sessions?: readonly SessionHint[] } {
   return sessions.length === 0 ? { op: "session.summary" } : { op: "session.summary", sessions };
@@ -150,6 +176,12 @@ function all<T>(v: unknown, one: (x: unknown) => T | undefined): T[] | undefined
 function name(v: unknown): SessionName | undefined {
   if (!isObject(v) || !isString(v["rung"])) return undefined;
   switch (v["rung"]) {
+    case "operator":
+      return isString(v["name"]) ? { rung: "operator", name: v["name"] } : undefined;
+    case "claude_title":
+      return isString(v["title"]) ? { rung: "claude_title", title: v["title"] } : undefined;
+    case "first_message":
+      return isString(v["text"]) ? { rung: "first_message", text: v["text"] } : undefined;
     case "task":
       return isString(v["uid"]) && isString(v["title"]) && isNumber(v["more"])
         ? { rung: "task", uid: v["uid"], title: v["title"], more: v["more"] }
@@ -231,6 +263,22 @@ function hold(v: unknown): Hold | undefined {
   }
   const s = strategy(v["strategy"]);
   if (s === undefined) return undefined;
+  // Added later, each left out when it says nothing, and absent from an older daemon: read as none.
+  const waits = v["waits_on"] ?? [];
+  const refs =
+    Array.isArray(waits) && waits.every((w) => isObject(w) && isString(w["uid"]) && isString(w["title"]))
+      ? waits.map((w: Rec) => ({ uid: w["uid"] as string, title: w["title"] as string }))
+      : undefined;
+  if (
+    refs === undefined ||
+    !optString(v["branch"]) ||
+    !optString(v["onto"]) ||
+    !optString(v["lead"]) ||
+    !optNumber(v["pr"]) ||
+    !optNumber(v["review_rounds"])
+  ) {
+    return undefined;
+  }
   return {
     uid: v["uid"],
     title: v["title"],
@@ -241,6 +289,12 @@ function hold(v: unknown): Hold | undefined {
     bound_agents: v["bound_agents"],
     strategy: s,
     unreadable: nul(v["unreadable"]),
+    branch: nul(v["branch"]),
+    onto: nul(v["onto"]),
+    lead: nul(v["lead"]),
+    pr: nul(v["pr"]),
+    waits_on: refs,
+    review_rounds: v["review_rounds"] ?? 0,
   };
 }
 
@@ -302,6 +356,12 @@ export function decodeSessionSummaries(o: Outcome<OpResponse>): Outcome<readonly
 export function sessionLabel(c: Pick<SessionCard, "name" | "summary">, time: (ms: number) => string): string {
   const n = c.name;
   switch (n.rung) {
+    case "operator":
+      return n.name;
+    case "claude_title":
+      return n.title;
+    case "first_message":
+      return n.text;
     case "task":
       return n.more > 0 ? `${n.title} +${n.more}` : n.title;
     case "prompt":
@@ -313,7 +373,8 @@ export function sessionLabel(c: Pick<SessionCard, "name" | "summary">, time: (ms
         case "task":
           return `Task: ${n.title}`;
         default:
-          return `New: ${n.title}`;
+          // Never chosen now: a *New prompt*'s title is the button's word, not a name.
+          return n.title;
       }
     case "branch":
       return n.branch;

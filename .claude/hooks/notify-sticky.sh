@@ -89,9 +89,19 @@ if [ "${1:-}" = "--events" ]; then
   exit 0
 fi
 
-# `jkb` carries the request, but a hook inherits the session's PATH, and a GUI-launched terminal
-# routinely lacks ~/.cargo/bin.
+# Which `jkb` carries the request. **In the dev container, only the pinned one**: `$JKB_HOOK_BIN`, the
+# image's ENV (root-owned, /usr/local/lib/jkb-hook/jkb). This shim runs OUTSIDE the sandbox with the
+# container credential readable, and a `jkb` on PATH or in ~/.cargo/bin is a file sandboxed agents can
+# replace — the reason the managed hooks run the pinned binary (.container/README.md). So when
+# JKB_HOOK_BIN is set but not executable, nothing runs: never a fallback to a writable binary.
+#
+# Off the container (JKB_HOOK_BIN unset): the first `jkb` on PATH, else ~/.cargo/bin — a hook inherits
+# the session's PATH, and a GUI-launched terminal routinely lacks ~/.cargo/bin.
 find_jkb() {
+  if [ -n "${JKB_HOOK_BIN:-}" ]; then
+    if [ -x "$JKB_HOOK_BIN" ]; then printf '%s' "$JKB_HOOK_BIN"; fi
+    return
+  fi
   local c
   for c in "$(command -v jkb 2>/dev/null || true)" \
     "${CARGO_HOME:-$HOME/.cargo}/bin/jkb"; do
@@ -112,9 +122,11 @@ jkb_bin=$(find_jkb)
 # with status 2, stops the session dead. That is exactly what happened the first time this shim
 # ran. Whatever jkb does, this exits 0.
 #
-# `$PPID` here is the process that invoked the hook, and measurement says that is `claude`
-# itself — a process that outlives this shim by the whole session. jkb cannot ask for it: its own
-# parent is THIS script, which exits milliseconds later, and recording that made every record read
-# as provably dead, so the next session's sweep withdrew a live session's pending prompt.
+# `JKB_HOOK_OWNER` is read on the macOS host only. Claude Code runs a hook as `/bin/sh -c '<command>'`
+# (measured in 2.1.332). macOS's `/bin/sh` is bash, which `exec`s the one command, so `$PPID` here is
+# `claude` itself. The container's `/bin/sh` is dash, which does not: `$PPID` there is that `sh`, which
+# exits with the hook. Recorded as the owner, every event added a dead row to the session registry, and
+# a closed session read as live elsewhere. So on Linux `jkb` ignores this and walks up past the shells
+# to the `claude` process itself (crates/jkb-cli/src/notify/owner.rs).
 JKB_HOOK_OWNER="$PPID" "$jkb_bin" notify hook >/dev/null 2>&1
 exit 0

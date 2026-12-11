@@ -21,7 +21,33 @@ pub fn run(ops: &Ops<'_>, cmd: TimelineCmd) -> Result<()> {
         TimelineCmd::Task { uid, after } => task(ops, uid, after),
         TimelineCmd::Plan { uid } => plan(ops, uid),
         TimelineCmd::Summary { sessions } => summary(ops, sessions),
+        TimelineCmd::Rename { session, name } => rename(ops, session, &name.join(" ")),
     }
+}
+
+/// `jkb timeline rename`: `session.rename`, then what the session is now called.
+fn rename(ops: &Ops<'_>, session: String, name: &str) -> Result<()> {
+    match ops.call(Request::SessionRename {
+        session: session.clone(),
+        name: name.to_owned(),
+    })? {
+        Response::Applied {} => {}
+        other => return unexpected("session.rename", &other),
+    }
+    let card = summaries(
+        ops,
+        vec![SessionHint {
+            session,
+            ..SessionHint::default()
+        }],
+    )?;
+    if ops.json {
+        return print_json(&card.first().map(|c| &c.name));
+    }
+    if let Some(c) = card.first() {
+        println!("{}", c.name.label(when));
+    }
+    Ok(())
 }
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
@@ -128,7 +154,12 @@ fn sessions(ops: &Ops<'_>) -> Result<()> {
 }
 
 fn session_of(ops: &Ops<'_>, session: String, after: Option<String>) -> Result<()> {
-    let timeline = match ops.call(Request::TimelineSession { session, after })? {
+    let timeline = match ops.call(Request::TimelineSession {
+        session,
+        after,
+        before: None,
+        newest: false,
+    })? {
         Response::TimelineSession { timeline } => timeline,
         other => return unexpected("timeline.session", &other),
     };

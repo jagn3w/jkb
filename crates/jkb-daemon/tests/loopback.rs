@@ -1144,6 +1144,7 @@ fn a_notification_event_wakes_a_long_poll_like_a_send() {
                 cwd: "/w/wt".into(),
                 owner: "4242".into(),
                 instance: "host".into(),
+                inbox: None,
             })
             .unwrap()
     });

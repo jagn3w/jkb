@@ -21,6 +21,8 @@ import {
   type WorkflowGraph,
 } from "@jkb/core";
 
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { AgentGraphView } from "../workflows/AgentGraphView";
 import { AgentPanel } from "../workflows/AgentPanel";
 import { LifecyclePane } from "../workflows/LifecyclePane";
@@ -204,7 +206,7 @@ export function WorkflowsTab(): React.JSX.Element {
       <header className="design-bar">
         <h1>Workflows</h1>
         <label className="picker">
-          <span>Agent set</span>
+          <Explained text={EXPLAIN.workflows.agentSet}>Agent set</Explained>
           <select value={activeAgentSet ?? ""} disabled={agentSets.length === 0} onChange={(e) => pickAgentSet(e.target.value)} aria-label="Agent set">
             {agentSets.map((w) => (
               <option key={w} value={w}>
@@ -214,7 +216,7 @@ export function WorkflowsTab(): React.JSX.Element {
           </select>
         </label>
         <label className="picker">
-          <span>Strategy</span>
+          <Explained text={EXPLAIN.workflows.strategy}>Strategy</Explained>
           <select
             value={strategyValue}
             disabled={strategies === undefined}
@@ -222,7 +224,7 @@ export function WorkflowsTab(): React.JSX.Element {
             aria-label="Strategy"
           >
             {(strategies?.strategies ?? []).map((s) => (
-              <option key={s.name} value={s.name} title={s.describe}>
+              <option key={s.name} value={s.name}>
                 {strategyOption(s, strategies?.default ?? "")}
               </option>
             ))}
@@ -275,9 +277,9 @@ export function WorkflowsTab(): React.JSX.Element {
               <span className="spacer" />
               {!showingRoles && fragments.length > 0 && (
                 <span className="muted lifecycle-note">
-                  fragments:{" "}
+                  <Explained text={EXPLAIN.workflows.fragments}>fragments</Explained>:{" "}
                   {fragments.map((f) => (
-                    <button key={f.name} type="button" className="link-button" onClick={() => pick(f.name)}>
+                    <button key={f.name} type="button" className="link" onClick={() => pick(f.name)}>
                       {f.name}
                     </button>
                   ))}

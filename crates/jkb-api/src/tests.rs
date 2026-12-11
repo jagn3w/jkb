@@ -101,6 +101,7 @@ fn samples() -> Vec<Request> {
             cwd: String::new(),
             owner: String::new(),
             instance: String::new(),
+            inbox: None,
         },
         Request::NotifyOpenSessions {},
         Request::NotifyGone {
@@ -127,9 +128,25 @@ fn samples() -> Vec<Request> {
             pid: "1".into(),
             instance: "h".into(),
         },
+        Request::SessionGoneMany {
+            rows: vec![super::GoneRow {
+                session: "s".into(),
+                pid: "1".into(),
+                instance: "h".into(),
+            }],
+        },
         Request::SessionList {
             all: false,
             after: None,
+        },
+        Request::SessionObserve {
+            session: "s".into(),
+            first_message: Some("hello".into()),
+            claude_title: None,
+        },
+        Request::SessionRename {
+            session: "s".into(),
+            name: "Mine".into(),
         },
         Request::KbAmbient {
             cwd: "/".into(),
@@ -593,6 +610,8 @@ fn samples() -> Vec<Request> {
         Request::TimelineSession {
             session: "s".into(),
             after: None,
+            before: None,
+            newest: false,
         },
         Request::TimelineTask {
             uid: "task:x".into(),
@@ -3575,6 +3594,63 @@ fn the_session_ops_drive_the_registry() {
     assert_eq!(err.code, ErrorCode::Invalid, "{err:?}");
 }
 
+/// **`session.gone_many` is many `session.gone`**, in one round trip: each row is the same
+/// compare-and-set — a live row ends, a row already ended or never recorded does not — answered in the
+/// order sent, and a request over the page size is refused whole.
+#[test]
+fn session_gone_many_ends_each_live_row_it_names() {
+    let b = backend();
+    for (session, pid) in [("s1", "10"), ("s2", "11"), ("s3", "12")] {
+        call(
+            &b,
+            json!({ "op": "session.started", "session": session, "source": "startup",
+                    "pid": pid, "instance": "h" }),
+        )
+        .unwrap();
+    }
+    call(
+        &b,
+        json!({ "op": "session.ended", "session": "s2", "reason": "other",
+                "pid": "11", "instance": "h" }),
+    )
+    .unwrap();
+    let row = |s: &str, p: &str| json!({ "session": s, "pid": p, "instance": "h" });
+    let answer = call(
+        &b,
+        json!({ "op": "session.gone_many", "rows": [
+            row("s1", "10"), row("s2", "11"), row("s9", "99"), row("s3", "12"),
+        ] }),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&answer).unwrap(),
+        json!({ "result": "session_gone_many", "ended": [true, false, false, true] })
+    );
+    let live = match b
+        .call(Request::SessionList {
+            all: false,
+            after: None,
+        })
+        .unwrap()
+    {
+        Response::ClaudeSessions { sessions, .. } => sessions,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(live.is_empty(), "{live:?}");
+
+    let too_many: Vec<_> = (0..=jkb_core::claude_session::LIST_CAP)
+        .map(|i| row(&format!("s{i}"), "1"))
+        .collect();
+    let err = call(&b, json!({ "op": "session.gone_many", "rows": too_many })).unwrap_err();
+    assert_eq!(err.code, ErrorCode::TooLarge, "{err:?}");
+    // A row is held to its fields like a request: one from a newer peer is refused, not ignored.
+    let unknown = serde_json::from_value::<Request>(json!({
+        "op": "session.gone_many",
+        "rows": [{ "session": "s1", "pid": "1", "instance": "h", "x": 1 }],
+    }));
+    assert!(unknown.is_err(), "an unknown row field: {unknown:?}");
+}
+
 /// **A lost start is repaired by the next hook event**: a `notify.event` from a process marks it
 /// running in the registry — reviving a row that had ended — except the `session_ended` event, which
 /// the hook follows with `session.ended` and which must not revive what it is ending.
@@ -4034,6 +4110,49 @@ fn the_timeline_ops_are_reads_anyone_may_ask_and_answer_through_the_wire() {
     );
 }
 
+/// Newest first: `newest` for the first page, `before` for the next; never with `after`.
+#[test]
+fn a_sessions_timeline_pages_newest_first_by_before_and_never_both_ways() {
+    let b = backend();
+    let s = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    let Response::TimelineSession { timeline } = call(
+        &b,
+        json!({"op": "timeline.session", "session": s, "newest": true}),
+    )
+    .unwrap() else {
+        panic!("not timeline_session");
+    };
+    assert!(timeline.events.is_empty() && timeline.next.is_none());
+    assert!(call(
+        &b,
+        json!({"op": "timeline.session", "session": s, "before": "5.exec.1"})
+    )
+    .is_ok());
+    for bad in [
+        json!({"op": "timeline.session", "session": s, "after": "5.status.1", "newest": true}),
+        json!({"op": "timeline.session", "session": s, "after": "5.status.1", "before": "5.exec.1"}),
+        json!({"op": "timeline.session", "session": s, "before": "garbage"}),
+    ] {
+        assert_eq!(
+            call(&b, bad.clone()).unwrap_err().code,
+            ErrorCode::Invalid,
+            "{bad}"
+        );
+    }
+    let wire = serde_json::to_value(Request::TimelineSession {
+        session: s.into(),
+        after: None,
+        before: None,
+        newest: false,
+    })
+    .unwrap();
+    assert_eq!(
+        wire,
+        json!({"op": "timeline.session", "session": s}),
+        "an older daemon reads an oldest-first ask unchanged"
+    );
+}
+
 /// `session.summary` is a read anyone may ask, served on the reader, and answers through the wire with
 /// each session's agents as the live tickets and the records say.
 #[test]
@@ -4135,8 +4254,11 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("session.started", "session registry"),
     ("session.ended", "session registry"),
     ("session.gone", "session registry"),
+    ("session.gone_many", "session registry"),
     ("session.list", "session registry"),
     ("session.state", "session registry"),
+    ("session.observe", "session registry"),
+    ("session.rename", "rename sessions"),
     ("kb.ambient", "knowledge base"),
     ("kb.query", "items"),
     ("kb.ls", "items"),

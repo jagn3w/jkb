@@ -3,35 +3,61 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   decodeSessionSummaries,
   joinSessions,
+  sessionRenameOp,
   sessionSummaryOp,
   type ExecView,
   type GitPlace,
+  type RowLink,
   type SessionCard,
   type SessionHint,
   type SessionRow,
 } from "@jkb/core";
 
-import { RequestsPanel, OutputView, ReviewRun } from "../executions/RequestsPane";
+import { NeedsRail, OutputView, ReviewRun } from "../executions/RequestsPane";
 import { useRequests } from "../executions/RequestsProvider";
-import { TimelinePane } from "../executions/TimelinePane";
+import { afterDecline, afterRun, reviewKey, reviewTarget } from "../executions/review";
+import { SessionHistoryPanel, TimelinePane, useHistoryJump } from "../executions/TimelinePane";
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { useNavigation } from "../navigation";
+import { ConfirmEnd } from "../ConfirmEnd";
 import { AgentsRules } from "../sessions/AgentsRules";
+import { activityWords, endConfirm, withAppEnded, type AppEnded } from "../sessions/end";
 import { MAX_PAGES, loadHolders, loadPrompts, promptName, type Holders, type Prompts } from "../sessions/data";
 import { useJump } from "../sessions/jump";
 import { useNeedsInput } from "../sessions/NeedsInputProvider";
 import { owningTerminals } from "../sessions/resume";
 import { containerPathOf } from "../../../shared/terminal";
+import { checkAgain, registryReread } from "../sessions/sweep";
 import { TerminalArea } from "../sessions/TerminalArea";
-import type { TerminalEntry } from "../terminal/state";
+import { WorkPage } from "../sessions/WorkPage";
+import {
+  SUB_TABS,
+  SUB_TAB_LABEL,
+  branchWords,
+  EMPTY_VIEW,
+  afterSessionAsk,
+  afterTimelineAsk,
+  pageOf,
+  railOf,
+  sessionPlace,
+  subTabBadges,
+  subTabFor,
+  subTabOf,
+  withSubTab,
+  type Badge,
+  type PageView,
+  type Rail,
+  type SubTab,
+} from "../sessions/work";
+import { mayBeLive, type TerminalEntry } from "../terminal/state";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { useTerminals } from "../terminal/TerminalProvider";
 import {
-  HOLDS_SHOWN,
   directoryGone,
   distinctNames,
   endedGroups,
   endedWhy,
-  holdLine,
   inkOf,
   matchesSearch,
   nameOf,
@@ -39,7 +65,6 @@ import {
   needWords,
   paneStep,
   roleSummary,
-  shortSpan,
   stripOf,
   whatItDid,
 } from "../sessions/workspace";
@@ -54,12 +79,11 @@ const SELECTED_KEY = "jkb.app.sessions.selected";
 /** What a session's directory says, read from git's files by main: its checkout, or why not. */
 type PlaceRead = { readonly ok: true; readonly place: GitPlace } | { readonly ok: false; readonly gone: boolean };
 
-/** What floats over the terminal: never resizing it. */
+/** What floats over the session's page, never resizing the terminal: a request's review, or a run's output. */
 type Overlay =
-  | { readonly kind: "review"; readonly id: string }
-  | { readonly kind: "output"; readonly id: string }
-  | { readonly kind: "timeline" }
-  | { readonly kind: "holds" };
+  /** `held`: the request as the review last acted on it, shown once it has left the open list. */
+  { readonly kind: "review"; readonly id: string; readonly held?: ExecView } | { readonly kind: "output"; readonly id: string };
+
 
 const clock = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
@@ -67,12 +91,19 @@ const clock = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour
  * The Sessions tab: the session workspace (the Sessions tab design; the Executions tab folded in here
  * on 2026-12-09). A one-row **strip** of chips picks the session, live ones in start order, each
  * named by its work, with the red dot when it needs the operator; *More sessions* floats over the
- * terminal with every other session, ended ones of the last 7 days grouped by day. The main area is
- * the session's terminal, in one of three states (`TerminalArea`), under one fixed header line naming
- * it, its role, its branch and its last event, and its holds. Beside it a fixed side panel holds its
- * run requests (**Requests**) and who it is and what it may do (**Agents & rules**). Overlays — a
- * request's review, a run's output, the timeline — float over the terminal and never resize it.
- * Nothing takes keyboard focus on its own: a new request or a state change only moves a dot.
+ * terminal with every other session, ended ones of the last 7 days grouped by day.
+ *
+ * A selected session is a **page of sub-tabs** ("A session is a page of sub-tabs, and a rail keeps
+ * what needs you beside the terminal"): one fixed header line naming it, its role, its branch and how
+ * many things need the operator, with the `⋯` menu; under it the sub-tab row, **Terminal · Work ·
+ * History · Agents & rules**, each with a count or dot when something there is new or waiting. The
+ * terminal pane is mounted under every sub-tab and covered by the others, never unmounted or
+ * resized: its size depends on the window alone. Beside it a fixed-width **needs-you rail** holds
+ * only what needs the operator now, and keeps its width when it holds nothing. Each session
+ * remembers its sub-tab in the window; a jump to a session's task, run or event opens the sub-tab
+ * that shows it, through `navigation.ts`, recorded for *Back*. Overlays — a request's review, a run's
+ * output — float over the page and never resize the terminal. Nothing takes keyboard focus on its
+ * own: a new request or a state change only moves a dot.
  *
  * The registry is re-read on Refresh and whenever a notification moves, as before; the requests are
  * live by `exec/requests` (`RequestsProvider`).
@@ -92,9 +123,21 @@ export function SessionsTab(): React.JSX.Element {
   const [cards, setCards] = useState<ReadonlyMap<string, SessionCard>>(new Map());
   const [selected, setSelected] = useState<string | undefined>(undefined);
   const [pinned, setPinned] = useState<readonly string[]>([]);
-  const [side, setSide] = useState<"requests" | "agents">("requests");
+  /** Each session's sub-tab, in this window. */
+  /**
+   * Each session's sub-tab, the task each one's Work shows, and the timeline History shows: one
+   * state, moved only by `work.ts`'s pure steps (`afterSessionAsk`, `afterTimelineAsk`).
+   */
+  const [view, setView] = useState<PageView>(EMPTY_VIEW);
+  const { subs, tasks: workTasks, other } = view;
   const [overlay, setOverlay] = useState<Overlay | undefined>(undefined);
   const [more, setMore] = useState(false);
+  /** The sessions this window ended, shown ended at once (`withAppEnded`). */
+  const [appEnded, setAppEnded] = useState<AppEnded>(new Map());
+  /** The session whose *End session…* is asking: its terminal, and the confirm's words. */
+  const [ending, setEnding] = useState<{ readonly session: string; readonly key: number; readonly title: string; readonly detail: string; readonly keep: string; readonly end: string } | undefined>(undefined);
+  /** What an end left to say: it was not confirmed, or the registry was not told. */
+  const [endNotice, setEndNotice] = useState<string | undefined>(undefined);
   const generation = useRef(0);
   const promptGeneration = useRef(0);
   const summaryGeneration = useRef(0);
@@ -113,16 +156,18 @@ export function SessionsTab(): React.JSX.Element {
   paneRef.current = paneTerminals;
   const selectTerminal = terminals.select;
   /**
-   * The person picks a session: it is shown, and the pane terminal running it (if the app runs it)
-   * comes forward in the pane and takes the focus. Nothing else moves the focus.
+   * The person picks a session: it is shown, on the sub-tab it was left on, and the pane terminal
+   * running it (if the app runs it) comes forward in the pane and takes the focus. Nothing else moves
+   * the focus.
    */
   const pick = useCallback(
     (session: string) => {
       setSelected(session);
       setTermPick(undefined);
+      setView((v) => (v.other === undefined ? v : { ...v, other: undefined }));
       const owner = paneRef.current.find((e) => e.spec.sessionUuid === session && (e.status.kind === "starting" || e.status.kind === "running"));
       if (owner !== undefined) selectTerminal(owner.key);
-      setOverlay((o) => (o?.kind === "timeline" ? o : undefined));
+      setOverlay(undefined);
       try {
         window.localStorage.setItem(SELECTED_KEY, session);
       } catch {
@@ -136,9 +181,20 @@ export function SessionsTab(): React.JSX.Element {
     const mine = ++generation.current;
     setListing((l) => (l.kind === "loaded" ? l : { kind: "loading" }));
     const answer = await loadHolders(op, true, pages);
-    if (mine !== generation.current) return;
-    setListing(answer.ok ? { kind: "loaded", value: answer.value } : { kind: "failed", message: answer.error.message });
+    if (mine === generation.current) {
+      setListing(answer.ok ? { kind: "loaded", value: answer.value } : { kind: "failed", message: answer.error.message });
+    }
+    return answer;
   }, [pages]);
+  // Each sweep main runs when the container comes up (at app start, later, or after a rebuild): re-read
+  // once it is done, so a session it proved ended shows Ended with *Resume here* without anyone asking.
+  useEffect(() => window.jkb.sessions.onSwept(() => void load()), [load]);
+  /** *Check again*, from *Live elsewhere*: the sweep, then a re-read; what to say if it is not Ended. */
+  const checkSession = useCallback(
+    async (session: string): Promise<string | undefined> =>
+      (await checkAgain(session, () => window.jkb.sessions.sweep(), load, registryReread(session))).notice,
+    [load],
+  );
   const loadDesignPrompts = useCallback(async () => {
     const mine = ++promptGeneration.current;
     const answer = await loadPrompts(op);
@@ -154,14 +210,19 @@ export function SessionsTab(): React.JSX.Element {
 
   const rows = useMemo(
     () =>
-      joinSessions(listing.kind === "loaded" ? listing.value.holders : [], needs.records, {
-        prompts: prompts.kind === "loaded" ? prompts.value.prompts : [],
-        ended: true,
-      }),
-    [listing, needs.records, prompts],
+      withAppEnded(
+        joinSessions(listing.kind === "loaded" ? listing.value.holders : [], needs.records, {
+          prompts: prompts.kind === "loaded" ? prompts.value.prompts : [],
+          ended: true,
+        }),
+        appEnded,
+      ),
+    [listing, needs.records, prompts, appEnded],
   );
   const now = Date.now();
-  const { strip, more: liveMore } = useMemo(() => stripOf(rows, pinned, selected), [rows, pinned, selected]);
+  // A live session not seen for 7 days leaves the strip for *More sessions*' "Not seen since" (`isStale`),
+  // judged as of the render that read the listing, like the ended groups below.
+  const { strip, more: liveMore, stale } = useMemo(() => stripOf(rows, pinned, selected, Date.now()), [rows, pinned, selected]);
   // A session the app just launched may not be in the registry yet: its terminal stands for it.
   const launched = selected === undefined ? undefined : paneTerminals.find((e) => e.spec.sessionUuid === selected);
   const row =
@@ -183,8 +244,16 @@ export function SessionsTab(): React.JSX.Element {
   const ownerKey = row === undefined ? undefined : owningTerminals(terminals.state.entries).get(row.session)?.key;
   useEffect(() => {
     const key = terminals.state.pane;
-    const step = paneStep(paneSeen.current, key, ownerKey);
+    const seen = paneSeen.current;
+    const step = paneStep(seen, key, ownerKey, seen !== undefined && !paneRef.current.some((e) => e.key === seen));
     if (step.kind === "bring") selectTerminal(step.key, { focus: false });
+    if (step.kind === "stay") {
+      // The terminal it showed closed: the session stays selected (now Ended); a picked terminal
+      // that closed gives way to the selected session.
+      paneSeen.current = key;
+      setTermPick((t) => (t === seen ? undefined : t));
+      return;
+    }
     if (step.kind !== "follow") return;
     paneSeen.current = key;
     const entry = paneRef.current.find((e) => e.key === key);
@@ -201,10 +270,10 @@ export function SessionsTab(): React.JSX.Element {
 
   // The sessions named: the strip's, and the ended ones *More sessions* lists for the last 7 days.
   const named = useMemo(() => {
-    const out: SessionRow[] = [...strip, ...liveMore, ...ended.groups.flatMap((g) => g.rows)];
+    const out: SessionRow[] = [...strip, ...liveMore, ...stale, ...ended.groups.flatMap((g) => g.rows)];
     if (row !== undefined && !out.includes(row)) out.push(row);
     return out;
-  }, [strip, liveMore, ended, row]);
+  }, [strip, liveMore, stale, ended, row]);
 
   // Each named session's checkout, read once per directory: its branch and repo for `session.summary`.
   useEffect(() => {
@@ -242,6 +311,17 @@ export function SessionsTab(): React.JSX.Element {
     void summarize();
   }, [summarize, requests.version]);
 
+  // *Rename…*: the operator's name for a session, then the names read again so every surface shows it.
+  const rename = useCallback(
+    async (session: string, name: string): Promise<string | undefined> => {
+      const done = await op(sessionRenameOp(session, name));
+      if (!done.ok) return done.error.message;
+      await summarize();
+      return undefined;
+    },
+    [summarize],
+  );
+
   const titles = prompts.kind === "loaded" ? prompts.value.titles : new Map<string, string>();
   const names = useMemo(
     () =>
@@ -256,23 +336,57 @@ export function SessionsTab(): React.JSX.Element {
   );
   const nameFor = (r: SessionRow): string => names.get(r.session) ?? nameOf(r, cards.get(r.session), clock);
 
-  // *← Back to session*, and a session another tab asked for.
+  const shownSession = row?.session;
+  const sub: SubTab = subTabOf(subs, shownSession);
+  const workTask = shownSession === undefined ? undefined : workTasks.get(shownSession);
+  const showSub = useCallback((session: string, tab: SubTab) => setView((v) => ({ ...v, subs: withSubTab(v.subs, session, tab) })), []);
+
+  // Where the tab is, for the top bar's *Back*: the session shown, its sub-tab, and the task or the
+  // timeline that sub-tab shows. A session the tab can no longer show (gone from the registry, no
+  // terminal running it) is a place that is gone.
+  const shownName = row === undefined ? undefined : nameFor(row);
+  // The page over the terminal: a sub-tab, or — with no session — a timeline a link asked for.
+  const page = pageOf(row !== undefined, sub, other);
+  const { here } = nav;
+  // Until the registry has been read, nothing is known to be gone.
+  const listed = listing.kind === "loaded";
+  useEffect(() => {
+    const exists = (p: { readonly session?: string }): boolean =>
+      p.session === undefined ||
+      !listed ||
+      rows.some((r) => r.session === p.session) ||
+      paneRef.current.some((e) => e.spec.sessionUuid === p.session);
+    here(sessionPlace({ session: shownSession, sub, page, task: workTask, other, name: shownName }), exists);
+  }, [here, shownSession, shownName, sub, page, workTask, other, rows, listed]);
+
+  // *Back*, and a session another tab (or this tab's rail) asked for: picked, on the sub-tab named.
   const sessionAsked = useRef(0);
+  const viewRef = useRef(view);
+  viewRef.current = view;
   useEffect(() => {
     const req = nav.sessionRequest;
     if (req === undefined || req.seq === sessionAsked.current) return;
     sessionAsked.current = req.seq;
     pick(req.session);
     setPinned((p) => (p.includes(req.session) ? p : [...p, req.session]));
+    // The sub-tab, task and History's timeline are the request's, and no timeline when it names
+    // none: *Back* to a session's History shows its own history again.
+    setView((v) => afterSessionAsk(v, req));
   }, [nav.sessionRequest, pick]);
-  // A timeline link opens the Timeline overlay.
+  // A timeline link opens the History sub-tab: a session's own history, or a task's or plan's.
   const timelineAsked = useRef(0);
   useEffect(() => {
     const req = nav.timelineRequest;
     if (req === undefined || req.seq === timelineAsked.current) return;
     timelineAsked.current = req.seq;
-    setOverlay({ kind: "timeline" });
-  }, [nav.timelineRequest]);
+    const step = afterTimelineAsk(viewRef.current, req, shownSession);
+    if (step.pick !== undefined) {
+      const session = step.pick;
+      pick(session);
+      setPinned((p) => (p.includes(session) ? p : [...p, session]));
+    }
+    setView(step.view);
+  }, [nav.timelineRequest, pick, shownSession]);
 
   useEffect(() => {
     if (overlay === undefined) return;
@@ -295,16 +409,49 @@ export function SessionsTab(): React.JSX.Element {
   const card = row === undefined ? undefined : cards.get(row.session);
   const sessionRequests: readonly ExecView[] = row === undefined ? [] : (requests.open ?? []).filter((v) => v.session === row.session);
   const { openTask } = useJump(row?.session);
+  const historyJump = useHistoryJump();
+  const onHistoryJump = (link: RowLink): void => (link.kind === "run" ? setOverlay({ kind: "output", id: link.id }) : historyJump(link));
   // The session's checkout, as main read it from git's files: where *Shell here* opens.
   const place = row === undefined ? undefined : places.get(row.cwd);
   const shellRoot = place?.ok === true ? place.place.root : undefined;
   const shellAt = (root: string): void => {
     const roots = terminals.roots;
     if (roots === undefined) return;
-    // `root` is the host's spelling (main read git there); the shell runs in the container.
-    terminals.open({ target: "container", cwd: containerPathOf(root, roots) ?? roots.containerRepos, argv: [], title: "shell" }, "drawer");
+    // `root` is the host's spelling (main read git there); the shell runs in the container. It opens
+    // in the Shells tab, a jump recorded for *Back*.
+    terminals.open({ target: "container", cwd: containerPathOf(root, roots) ?? roots.containerRepos, argv: [], title: "shell" }, "shells");
   };
-  const reviewed = overlay?.kind === "review" ? (requests.open ?? []).find((v) => v.id === overlay.id) : undefined;
+  /** *End session…*: the confirm, naming the session and what it is doing; nothing ends until it is answered. */
+  const askEnd = (r: SessionRow, key: number): void => {
+    setEndNotice(undefined);
+    setEnding({ session: r.session, key, ...endConfirm(nameFor(r), activityWords(r, cards.get(r.session), Date.now())) });
+  };
+  /**
+   * The confirm said end: the app's terminal ends the program through main's one exit path, which
+   * records the hold that terminal ran as ended here (`main/sessionEnds.ts`), so the session shows
+   * *Ended* with *Resume here* at once — before the re-read, too (`withAppEnded`).
+   */
+  const endSession = async (session: string, key: number): Promise<void> => {
+    if (!(await terminals.close(key))) {
+      setEndNotice("The session's end was not confirmed: it may still be running. Its terminal says why.");
+      return;
+    }
+    // A terminal no registry row names (*Contribute*) has nothing to show ended.
+    if (session === "") return;
+    setAppEnded((was) => new Map(was).set(session, Date.now()));
+    void load();
+  };
+  const reviewed = overlay?.kind === "review" ? reviewTarget(requests.open, overlay) : undefined;
+  const rail: Rail | undefined =
+    row === undefined ? undefined : railOf({ session: row.session, open: requests.open ?? [], ended: requests.ended, unseen: requests.unseen, card });
+  const badges = rail === undefined ? {} : subTabBadges(rail);
+  // A jump to one of this session's tasks: the Work sub-tab with its detail open, recorded for *Back*.
+  const openWorkTask = (uid: string): void => {
+    if (row !== undefined) nav.openSession(row.session, { sub: subTabFor("task"), task: uid });
+  };
+  const owner = row === undefined ? undefined : owningTerminals(terminals.state.entries).get(row.session);
+  /** A pane terminal picked from its own chip (*Contribute*): no registry row names it. */
+  const pickedTerminal = termPick === undefined ? undefined : paneTerminals.find((e) => e.key === termPick);
 
   return (
     <div className="sessions-tab">
@@ -330,7 +477,6 @@ export function SessionsTab(): React.JSX.Element {
                 role="tab"
                 aria-selected={termPick === e.key}
                 className="chip-pick"
-                title={e.spec.title}
                 onClick={() => {
                   if (e.spec.sessionUuid !== undefined) pick(e.spec.sessionUuid);
                   else {
@@ -339,7 +485,9 @@ export function SessionsTab(): React.JSX.Element {
                   }
                 }}
               >
-                <span className="chip-name">{e.spec.title}</span>
+                <Explained text={EXPLAIN.full.name(e.spec.title)} focusable={false} className="chip-name">
+                  {e.spec.title}
+                </Explained>
               </button>
             </span>
           ))}
@@ -351,6 +499,7 @@ export function SessionsTab(): React.JSX.Element {
           {more && (
             <MoreSessions
               live={liveMore}
+              stale={stale}
               groups={ended.groups}
               older={ended.older}
               cards={cards}
@@ -359,7 +508,8 @@ export function SessionsTab(): React.JSX.Element {
               truncated={listing.kind === "loaded" && listing.value.truncated}
               onFurther={() => setPages((n) => n + MAX_PAGES)}
               onPick={(r) => {
-                if (!r.live) setPinned((p) => (p.includes(r.session) ? p : [...p, r.session]));
+                // An ended session, or a live one not seen for 7 days, takes a chip only once picked.
+                if (!r.live || stale.includes(r)) setPinned((p) => (p.includes(r.session) ? p : [...p, r.session]));
                 pick(r.session);
                 setMore(false);
               }}
@@ -372,8 +522,27 @@ export function SessionsTab(): React.JSX.Element {
           Refresh
         </button>
       </header>
-      {(needs.problem !== undefined || prompts.kind === "failed") && (
+      {ending !== undefined && (
+        <ConfirmEnd
+          title={ending.title}
+          detail={ending.detail}
+          keepLabel={ending.keep}
+          endLabel={ending.end}
+          onKeep={() => setEnding(undefined)}
+          onEnd={() => {
+            const { session, key } = ending;
+            setEnding(undefined);
+            void endSession(session, key);
+          }}
+        />
+      )}
+      {(needs.problem !== undefined || prompts.kind === "failed" || endNotice !== undefined) && (
         <div className="sessions-notices">
+          {endNotice !== undefined && (
+            <p className="design-notice" role="status">
+              {endNotice}
+            </p>
+          )}
           {needs.problem !== undefined && (
             <p className="design-notice" role="status">
               {needs.problem}
@@ -381,32 +550,46 @@ export function SessionsTab(): React.JSX.Element {
           )}
           {prompts.kind === "failed" && (
             <p className="design-notice" role="status">
-              Cannot list the designs' prompts: {prompts.message}
+              Cannot list the designs&apos; prompts: {prompts.message}
             </p>
           )}
         </div>
       )}
-      <div className="sessions-work">
-        <section className="session-main" aria-label="Session">
-          {/* The header's slot is there whether or not a session is: the stage's height never changes. */}
-          <div className="session-header-slot">
-            {row !== undefined && (
-              <SessionHeader
-                row={row}
-                card={card}
-                name={nameFor(row)}
-                need={needOf(row.notify, pendingOf(row.session))}
-                onRole={() => setSide("agents")}
-                onTimeline={() => nav.openTimeline("session", row.session)}
-                onHolds={() => setOverlay({ kind: "holds" })}
-                {...(shellRoot === undefined ? {} : { onShell: () => shellAt(shellRoot) })}
-                onTask={(uid) => void openTask(uid)}
-              />
-            )}
-          </div>
+      <section className="session-main" aria-label="Session">
+        {/* The header's and the sub-tab row's slots are there whether or not a session is: the
+            terminal's height never changes. */}
+        <div className="session-header-slot">
+          {row !== undefined && (
+            <SessionHeader
+              row={row}
+              card={card}
+              name={nameFor(row)}
+              need={needOf(row.notify, 0)}
+              count={rail?.count ?? 0}
+              onRole={() => nav.openSession(row.session, { sub: "agents" })}
+              {...(shellRoot === undefined ? {} : { onShell: () => shellAt(shellRoot) })}
+              {...(owner === undefined ? {} : { onEnd: () => askEnd(row, owner.key) })}
+              onRename={(name) => rename(row.session, name)}
+            />
+          )}
+          {row === undefined && pickedTerminal !== undefined && (
+            <TerminalHeader
+              entry={pickedTerminal}
+              onEnd={() => {
+                setEndNotice(undefined);
+                setEnding({ session: "", key: pickedTerminal.key, ...endConfirm(pickedTerminal.spec.title, "It is a Claude session this app started.") });
+              }}
+            />
+          )}
+        </div>
+        <div className="session-subtabs-slot">
+          {row !== undefined && <SubTabRow sub={sub} badges={badges} onPick={(t) => showSub(row.session, t)} />}
+        </div>
+        <div className="session-body">
           <div className="session-stage">
             {/* Always mounted while the tab is: each session's screen is put in it once and never moved.
-                Everything else in this area covers it, and nothing here unmounts it. */}
+                Everything else in this area covers it — the other sub-tabs included — and nothing here
+                unmounts it. */}
             <TerminalPane />
             {row === undefined && termPick === undefined && (
               <div className="sessions-list stage-cover">
@@ -428,83 +611,367 @@ export function SessionsTab(): React.JSX.Element {
                 requests={sessionRequests}
                 shown={shown}
                 name={nameFor(row)}
-                onTask={(uid) => void openTask(uid)}
+                onTask={openWorkTask}
+                onCheckAgain={() => checkSession(row.session)}
               />
             )}
-            {overlay !== undefined && overlay.kind !== "timeline" && (
-              <div className="session-overlay" role="dialog" aria-label={overlay.kind === "review" ? "Review & run" : overlay.kind === "output" ? "Output" : "Holds"}>
-                {overlay.kind === "review" &&
-                  (reviewed === undefined ? (
-                    <div className="overlay-body">
-                      <p className="muted">That request is no longer waiting.</p>
-                      <button type="button" className="bar-button" onClick={() => setOverlay(undefined)}>
-                        Close
-                      </button>
-                    </div>
-                  ) : (
-                    <ReviewRun request={reviewed} onClose={() => setOverlay(undefined)} />
-                  ))}
-                {overlay.kind === "output" && <OutputView id={overlay.id} onClose={() => setOverlay(undefined)} />}
-                {overlay.kind === "holds" && card !== undefined && (
-                  <HoldsList card={card} onTask={(uid) => void openTask(uid)} onClose={() => setOverlay(undefined)} />
-                )}
-              </div>
+          </div>
+          {/* The rail: a fixed width whatever it holds, so the terminal's size never depends on it. */}
+          <aside className="needs-rail" aria-label="Needs you">
+            {row === undefined || rail === undefined ? (
+              <p className="muted rail-empty">Nothing needs you</p>
+            ) : (
+              <NeedsRail
+                session={row.session}
+                rail={rail}
+                onReview={(id) => setOverlay({ kind: "review", id })}
+                onOutput={(id) => setOverlay({ kind: "output", id })}
+                onTask={openWorkTask}
+                onSession={(s) => {
+                  pick(s);
+                  setPinned((p) => (p.includes(s) ? p : [...p, s]));
+                }}
+              />
             )}
-            <div className="session-overlay" role="dialog" aria-label="Timeline" hidden={overlay?.kind !== "timeline"}>
-              <div className="overlay-head">
-                <span className="spacer" />
-                <button type="button" className="bar-button" onClick={() => setOverlay(undefined)} aria-label="Close the timeline">
-                  ×
-                </button>
-              </div>
-              <div className="overlay-body">
-                <TimelinePane shown={shown && overlay?.kind === "timeline"} />
-              </div>
-            </div>
-          </div>
-        </section>
-        <aside className="session-side" aria-label="Session panel">
-          <div className="segmented session-side-switch" role="radiogroup" aria-label="Panel">
-            {(
-              [
-                ["requests", "Requests"],
-                ["agents", "Agents & rules"],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                role="radio"
-                aria-checked={side === id}
-                className="bar-button"
-                data-active={side === id ? "true" : undefined}
-                onClick={() => setSide(id)}
-              >
-                {label}
-                {id === "requests" && row !== undefined && pendingOf(row.session) > 0 && <span className="needs-dot" aria-label="waiting" />}
-              </button>
-            ))}
-          </div>
-          {row === undefined ? (
-            <p className="muted plan-hint">Pick a session.</p>
-          ) : side === "requests" ? (
-            <RequestsPanel
-              session={row.session}
-              onReview={(id) => setOverlay({ kind: "review", id })}
-              onOutput={(id) => setOverlay({ kind: "output", id })}
-              onSession={(s) => {
-                pick(s);
-                setPinned((p) => (p.includes(s) ? p : [...p, s]));
-              }}
-            />
-          ) : (
-            <div className="session-side-body">
-              <AgentsRules card={card} onTask={(uid) => void openTask(uid)} />
+          </aside>
+          {page !== undefined && (
+            <div className="subtab-page" role="tabpanel" id={`session-sub-${page}`} aria-label={SUB_TAB_LABEL[page]}>
+              {row !== undefined && page === "work" && (
+                <WorkPage
+                  card={card}
+                  selected={workTask}
+                  onSelect={openWorkTask}
+                  onDesign={(uid) => void openTask(uid)}
+                  onTimeline={(uid) => nav.openTimeline("task", uid)}
+                />
+              )}
+              {page === "history" &&
+                (row !== undefined && other === undefined ? (
+                  <SessionHistoryPanel
+                    key={row.session}
+                    session={row.session}
+                    naming={{ name: nameFor(row), card }}
+                    onJump={onHistoryJump}
+                  />
+                ) : (
+                  <div className="history-other">
+                    {row !== undefined && (
+                      <p className="history-other-bar">
+                        <button type="button" className="link" onClick={() => nav.openSession(row.session, { sub: "history" })}>
+                          This session&apos;s history
+                        </button>
+                      </p>
+                    )}
+                    {other !== undefined && (
+                      <TimelinePane
+                        key={`${other.scope}:${other.id}`}
+                        show={other}
+                        shown={shown}
+                        naming={(s) => ({ name: names.get(s), card: cards.get(s) })}
+                        onRun={(id) => setOverlay({ kind: "output", id })}
+                      />
+                    )}
+                  </div>
+                ))}
+              {row !== undefined && page === "agents" && (
+                <div className="agents-page">
+                  <AgentsRules card={card} onTask={openWorkTask} />
+                </div>
+              )}
             </div>
           )}
-        </aside>
-      </div>
+          {overlay !== undefined && (
+            <div className="session-overlay" role="dialog" aria-label={overlay.kind === "review" ? "Review & run" : "Output"}>
+              {overlay.kind === "review" &&
+                (reviewed === undefined ? (
+                  <div className="overlay-body">
+                    <p className="muted">That request is no longer waiting.</p>
+                    <button type="button" className="bar-button" onClick={() => setOverlay(undefined)}>
+                      Close
+                    </button>
+                  </div>
+                ) : (
+                  // Keyed by the request: another request's review starts from nothing.
+                  <ReviewRun
+                    key={reviewKey(overlay)}
+                    request={reviewed}
+                    onClose={() => setOverlay(undefined)}
+                    onStarted={(id) => setOverlay(afterRun(id))}
+                    onDeclined={(v) => setOverlay(afterDecline(v))}
+                  />
+                ))}
+              {overlay.kind === "output" && <OutputView key={reviewKey(overlay)} id={overlay.id} onClose={() => setOverlay(undefined)} />}
+            </div>
+          )}
+        </div>
+      </section>
     </div>
+  );
+}
+
+/** The sub-tab row: Terminal · Work · History · Agents & rules, each with its count or dot. */
+export function SubTabRow({
+  sub,
+  badges,
+  onPick,
+}: {
+  readonly sub: SubTab;
+  readonly badges: Partial<Record<SubTab, Badge>>;
+  readonly onPick: (tab: SubTab) => void;
+}): React.JSX.Element {
+  return (
+    <div className="session-subtabs" role="tablist" aria-label="Session">
+      {SUB_TABS.map((t) => {
+        const b = badges[t];
+        return (
+          <button
+            key={t}
+            type="button"
+            role="tab"
+            aria-selected={sub === t}
+            aria-controls={t === "terminal" ? undefined : `session-sub-${t}`}
+            className="subtab"
+            data-active={sub === t || undefined}
+            onClick={() => onPick(t)}
+          >
+            {SUB_TAB_LABEL[t]}
+            {b !== undefined && (
+              <Explained text={EXPLAIN.sessions.badge(t, b)} focusable={false} mark={b.kind === "dot"}>
+                {b.kind === "count" ? (
+                  <span className="subtab-count" data-alert={b.alert || undefined}>
+                    {b.n}
+                  </span>
+                ) : (
+                  <span className="needs-dot" aria-label="something new" />
+                )}
+              </Explained>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/**
+ * The one fixed header line: name · role summary · branch · "N need you" in the alert colour, then
+ * the `⋯` menu (*Rename*, *Shell here*, *Copy id*, *End session…*). Its height never changes, so it
+ * can never change the terminal's rows from one session to the next. The branch is only what the
+ * session's checkout says; without one, how many branches its tasks are on.
+ */
+export function SessionHeader({
+  row,
+  card,
+  name,
+  need,
+  count,
+  onRole,
+  onShell,
+  onEnd,
+  onRename,
+}: {
+  readonly row: SessionRow;
+  readonly card: SessionCard | undefined;
+  readonly name: string;
+  /** A need the terminal itself shows (its input, a permission prompt), said in words. */
+  readonly need: ReturnType<typeof needOf>;
+  /** How many things need the operator: what the rail holds. */
+  readonly count: number;
+  readonly onRole: () => void;
+  /** *Shell here*: a login shell in the Shells tab, in the session's checkout; absent until it is read. */
+  readonly onShell?: () => void;
+  /**
+   * *End session…*: ask, naming the session and what it is doing, then end the app's terminal running
+   * it; absent when the app runs none.
+   */
+  readonly onEnd?: () => void;
+  /** *Rename…*: `session.rename`; resolves to why it was refused, or `undefined` once renamed. */
+  readonly onRename?: (name: string) => Promise<string | undefined>;
+}): React.JSX.Element {
+  const [menu, setMenu] = useState(false);
+  const [copied, setCopied] = useState(false);
+  // The inline editor: the operator's name so far, or null while the name is shown.
+  const [draft, setDraft] = useState<string | null>(null);
+  const [renameError, setRenameError] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    setCopied(false);
+    setMenu(false);
+    setDraft(null);
+    setRenameError(undefined);
+  }, [row.session]);
+  const branch = card === undefined ? undefined : branchWords(card);
+  const save = (text: string): void => {
+    if (onRename === undefined) return;
+    void onRename(text.trim()).then((refused) => {
+      setRenameError(refused);
+      if (refused === undefined) setDraft(null);
+    });
+  };
+  return (
+    <header className="session-header">
+      <div className="session-header-line">
+        {draft === null ? (
+          <h2>
+            {card === undefined ? (
+              <span className="session-name">{name}</span>
+            ) : (
+              <Explained text={EXPLAIN.sessions.name(card.name, name)} className="session-name">
+                {name}
+              </Explained>
+            )}
+          </h2>
+        ) : (
+          <input
+            className="session-rename"
+            aria-label="Session name"
+            value={draft}
+            placeholder={name}
+            aria-description={EXPLAIN.sessions.renameField}
+            aria-invalid={renameError !== undefined}
+            autoFocus
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") save(draft);
+              if (e.key === "Escape") {
+                setDraft(null);
+                setRenameError(undefined);
+              }
+            }}
+          />
+        )}
+        {renameError !== undefined && draft !== null && <span className="needs-text">{renameError}</span>}
+        <span className="sep">·</span>
+        <button type="button" className="link" aria-description={EXPLAIN.sessions.role} onClick={onRole}>
+          {card === undefined ? "…" : roleSummary(card)}
+        </button>
+        {branch !== undefined && card !== undefined && (
+          <>
+            <span className="sep">·</span>
+            {card.branch !== null ? (
+              <Explained text={EXPLAIN.sessions.branch}>
+                <code className="session-branch">{branch}</code>
+              </Explained>
+            ) : (
+              <Explained text={EXPLAIN.sessions.branches}>{branch}</Explained>
+            )}
+          </>
+        )}
+        {count > 0 && (
+          <>
+            <span className="sep">·</span>
+            <span className="needs-text">
+              <Explained text={EXPLAIN.sessions.need}>{count} need you</Explained>
+            </span>
+          </>
+        )}
+        {need !== undefined && need.kind !== "requests" && (
+          <span className="needs-text">
+            <Explained text={EXPLAIN.sessions.needWords}>{needWords(need)}</Explained>
+          </span>
+        )}
+        <span className="spacer" />
+        <div className="session-menu-anchor">
+          <button type="button" className="bar-button" aria-haspopup="menu" aria-expanded={menu} aria-label="Session menu" onClick={() => setMenu(!menu)}>
+            ⋯
+          </button>
+          {menu && (
+            <div className="session-menu" role="menu" onKeyDown={(e) => e.key === "Escape" && setMenu(false)}>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={onRename === undefined || card === undefined}
+                aria-description={EXPLAIN.sessions.rename}
+                onClick={() => {
+                  setMenu(false);
+                  setRenameError(undefined);
+                  setDraft(card?.name.rung === "operator" ? card.name.name : "");
+                }}
+              >
+                Rename…
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={onShell === undefined}
+                aria-description={EXPLAIN.sessions.shellHere}
+                onClick={() => {
+                  setMenu(false);
+                  onShell?.();
+                }}
+              >
+                Shell here
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                aria-description={EXPLAIN.sessions.copyId}
+                onClick={() =>
+                  void navigator.clipboard.writeText(row.session).then(
+                    () => setCopied(true),
+                    () => undefined,
+                  )
+                }
+              >
+                {copied ? "Copied" : "Copy id"}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={onEnd === undefined}
+                aria-description={onEnd === undefined ? EXPLAIN.sessions.endNoTerminal : EXPLAIN.sessions.endSession}
+                onClick={() => {
+                  setMenu(false);
+                  onEnd?.();
+                }}
+              >
+                End session…
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </header>
+  );
+}
+
+/**
+ * The header of a pane terminal no registry row names (*Contribute*): its title, and the `⋯` menu with
+ * *End session…* while its program may run. A session's own header (`SessionHeader`) is the one the
+ * registry names; this is the same line with only what the terminal knows.
+ */
+export function TerminalHeader({ entry, onEnd }: { readonly entry: TerminalEntry; readonly onEnd: () => void }): React.JSX.Element {
+  const [menu, setMenu] = useState(false);
+  const live = mayBeLive(entry.status);
+  return (
+    <header className="session-header">
+      <div className="session-header-line">
+        <h2>
+          <Explained text={EXPLAIN.full.name(entry.spec.title)}>{entry.spec.title}</Explained>
+        </h2>
+        <span className="spacer" />
+        <div className="session-menu-anchor">
+          <button type="button" className="bar-button" aria-haspopup="menu" aria-expanded={menu} aria-label="Session menu" onClick={() => setMenu(!menu)}>
+            ⋯
+          </button>
+          {menu && (
+            <div className="session-menu" role="menu" onKeyDown={(e) => e.key === "Escape" && setMenu(false)}>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!live}
+                aria-description={live ? EXPLAIN.sessions.endSession : EXPLAIN.sessions.endEnded}
+                onClick={() => {
+                  setMenu(false);
+                  onEnd();
+                }}
+              >
+                End session…
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </header>
   );
 }
 
@@ -539,13 +1006,23 @@ export function Chip({
 }): React.JSX.Element {
   return (
     <span className="session-chip" data-ink={ink.kind} data-selected={selected || undefined}>
-      <button type="button" role="tab" aria-selected={selected} className="chip-pick" onClick={onPick} title={`${name}\n${row.session}`}>
-        {dot && <span className="needs-dot" aria-label="needs you" />}
-        <span className="chip-name">{name}</span>
-        {ink.kind === "stalled" && <span className="chip-stalled">{ink.text}</span>}
+      <button type="button" role="tab" aria-selected={selected} className="chip-pick" onClick={onPick}>
+        {dot && (
+          <Explained text={EXPLAIN.sessions.chipDot} focusable={false} mark>
+            <span className="needs-dot" aria-label="needs you" />
+          </Explained>
+        )}
+        <Explained text={EXPLAIN.full.name(name)} focusable={false} className="chip-name">
+          {name}
+        </Explained>
+        {ink.kind === "stalled" && (
+          <Explained text={EXPLAIN.sessions.chipStalled} focusable={false}>
+            <span className="chip-stalled">{ink.text}</span>
+          </Explained>
+        )}
       </button>
       {onDrop !== undefined && (
-        <button type="button" className="chip-drop" aria-label={`Drop ${name} from the strip`} title="Drop the chip; the session is left as it is" onClick={onDrop}>
+        <button type="button" className="chip-drop" aria-label={`Drop ${name} from the strip`} aria-description={EXPLAIN.sessions.chipDrop} onClick={onDrop}>
           ×
         </button>
       )}
@@ -554,126 +1031,15 @@ export function Chip({
 }
 
 /**
- * The one fixed header line: name · role summary · branch · last event, then the holds, each "title
- * — phase" (bound-only ones dimmed) with "+N" for the rest. Its height never changes, so it can never
- * change the terminal's rows from one session to the next.
- */
-export function SessionHeader({
-  row,
-  card,
-  name,
-  need,
-  onRole,
-  onTimeline,
-  onHolds,
-  onShell,
-  onTask,
-}: {
-  readonly row: SessionRow;
-  readonly card: SessionCard | undefined;
-  readonly name: string;
-  readonly need: ReturnType<typeof needOf>;
-  readonly onRole: () => void;
-  readonly onTimeline: () => void;
-  readonly onHolds: () => void;
-  /** *Shell here*: a login shell in the drawer, in the session's checkout; absent until it is read. */
-  readonly onShell?: () => void;
-  readonly onTask: (uid: string) => void;
-}): React.JSX.Element {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => setCopied(false), [row.session]);
-  const holds = card === undefined ? [] : [...card.holds].sort((a, b) => Number(b.claimed) - Number(a.claimed));
-  const shownHolds = holds.slice(0, HOLDS_SHOWN);
-  const last = card?.summary.last_event_ms ?? null;
-  return (
-    <header className="session-header">
-      <div className="session-header-line">
-        <h2 title={row.session}>{name}</h2>
-        <span className="sep">·</span>
-        <button type="button" className="link" onClick={onRole} title="Agents & rules">
-          {card === undefined ? "…" : roleSummary(card)}
-        </button>
-        {card?.branch !== null && card?.branch !== undefined && (
-          <>
-            <span className="sep">·</span>
-            <code className="session-branch">{card.branch}</code>
-          </>
-        )}
-        <span className="sep">·</span>
-        <span className="muted">{last === null ? "no event yet" : `last event ${shortSpan(Date.now() - last)} ago`}</span>
-        {need !== undefined && <span className="needs-text">{needWords(need)}</span>}
-        <span className="spacer" />
-        {onShell !== undefined && (
-          <button type="button" className="bar-button" onClick={onShell} title="A shell in the container, in this session's checkout (the drawer)">
-            Shell here
-          </button>
-        )}
-        <button type="button" className="bar-button" onClick={onTimeline} title="The tasks this session holds and the events it fired">
-          Timeline
-        </button>
-        <button
-          type="button"
-          className="bar-button"
-          title={row.session}
-          onClick={() =>
-            void navigator.clipboard.writeText(row.session).then(
-              () => setCopied(true),
-              () => undefined,
-            )
-          }
-        >
-          {copied ? "Copied" : "Copy id"}
-        </button>
-      </div>
-      <div className="session-holds" aria-label="Holds">
-        <span className="muted">holds</span>
-        {holds.length === 0 && <span className="muted">nothing</span>}
-        {shownHolds.map((h) => (
-          <button key={h.uid} type="button" className="link hold" data-claimed={h.claimed ? "true" : "false"} title={h.uid} onClick={() => onTask(h.uid)}>
-            {holdLine(h)}
-          </button>
-        ))}
-        {holds.length > HOLDS_SHOWN && (
-          <button type="button" className="link" onClick={onHolds}>
-            {`+${holds.length - HOLDS_SHOWN}`}
-          </button>
-        )}
-      </div>
-    </header>
-  );
-}
-
-function HoldsList({ card, onTask, onClose }: { readonly card: SessionCard; readonly onTask: (uid: string) => void; readonly onClose: () => void }): React.JSX.Element {
-  return (
-    <>
-      <div className="overlay-head">
-        <strong>Holds</strong>
-        <span className="spacer" />
-        <button type="button" className="bar-button" onClick={onClose} aria-label="Close">
-          ×
-        </button>
-      </div>
-      <ul className="overlay-body area-holds">
-        {card.holds.map((h) => (
-          <li key={h.uid} data-claimed={h.claimed ? "true" : "false"}>
-            <button type="button" className="link" onClick={() => onTask(h.uid)} title={h.uid}>
-              {holdLine(h)}
-            </button>
-          </li>
-        ))}
-      </ul>
-    </>
-  );
-}
-
-/**
  * *More sessions*: floats over the terminal and never resizes it. A search box over task title,
- * design, branch and what the session did; the live sessions past the strip; the sessions that ended
- * in the last 7 days, by day; and *Older than 7 days*, which reads further back. A session whose
- * directory is gone is greyed: it cannot be resumed.
+ * design, branch and what the session did; the live sessions past the strip; the live ones not seen
+ * for 7 days, under *Not seen since* with the date each was last seen (not ended: nothing proves it);
+ * the sessions that ended in the last 7 days, by day; and *Older than 7 days*, which reads further
+ * back. A session whose directory is gone is greyed: it cannot be resumed.
  */
 export function MoreSessions({
   live,
+  stale,
   groups,
   older,
   cards,
@@ -685,6 +1051,7 @@ export function MoreSessions({
   onClose,
 }: {
   readonly live: readonly SessionRow[];
+  readonly stale: readonly SessionRow[];
   readonly groups: readonly { readonly label: string; readonly rows: readonly SessionRow[] }[];
   readonly older: readonly SessionRow[];
   readonly cards: ReadonlyMap<string, SessionCard>;
@@ -718,10 +1085,21 @@ export function MoreSessions({
     const did = whatItDid(c?.holds ?? []);
     return (
       <li data-gone={gone || undefined}>
-        <button type="button" className="more-row" onClick={() => onPick(r)} title={r.session}>
+        <button type="button" className="more-row" onClick={() => onPick(r)}>
           <span className="more-name">{name(r)}</span>
           <span className="muted">
-            {r.live ? "live" : `${r.endedAt === null ? "" : clock(r.endedAt)} ${endedWhy(r.endReason)}`}
+            {r.live
+              ? stale.includes(r) && r.seenAt !== null
+                ? `not seen since ${new Date(r.seenAt).toLocaleDateString()}`
+                : "live"
+              : (
+                <>
+                  {r.endedAt === null ? "" : clock(r.endedAt)}{" "}
+                  <Explained text={EXPLAIN.sessions.ended} focusable={false}>
+                    {endedWhy(r.endReason)}
+                  </Explained>
+                </>
+              )}
             {c?.branch !== null && c?.branch !== undefined && ` · ${c.branch}`}
             {gone && " · directory gone: cannot be resumed"}
           </span>
@@ -743,9 +1121,23 @@ export function MoreSessions({
       <div className="more-body">
         {live.filter(hit).length > 0 && (
           <>
-            <h3>Live</h3>
+            <h3>
+              <Explained text={EXPLAIN.sessions.moreLive}>Live</Explained>
+            </h3>
             <ul>
               {live.filter(hit).map((r) => (
+                <Row key={r.session} r={r} />
+              ))}
+            </ul>
+          </>
+        )}
+        {stale.filter(hit).length > 0 && (
+          <>
+            <h3>
+              <Explained text={EXPLAIN.sessions.notSeenSince}>Not seen since…</Explained>
+            </h3>
+            <ul aria-label="Not seen for 7 days">
+              {stale.filter(hit).map((r) => (
                 <Row key={r.session} r={r} />
               ))}
             </ul>

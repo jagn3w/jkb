@@ -72,9 +72,7 @@ export function AgentGraphView({
               className="graph-edge"
               data-back={l.back ? "true" : undefined}
               markerEnd="url(#agent-arrow)"
-            >
-              <title>{`${l.from} hands off to ${l.to}`}</title>
-            </path>
+            />
           );
         })}
         {graph.nodes.map((n) => {
@@ -108,7 +106,6 @@ export function AgentGraphView({
                 {a?.source === "operator" ? " · copy" : ""}
                 {a?.permissions.model ? ` · ${a.permissions.model}` : ""}
               </text>
-              <title>{a?.describe}</title>
             </g>
           );
         })}

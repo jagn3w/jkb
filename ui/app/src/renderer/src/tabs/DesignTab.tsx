@@ -31,6 +31,8 @@ import { UnplannedView } from "../design/UnplannedView";
 import { useUnplanned } from "../design/useUnplanned";
 import { ThreadMargin } from "../design/ThreadMargin";
 import { useSidebarWidth } from "../design/useSidebarWidth";
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { useThreads } from "../design/useThreads";
 import { usePlans } from "../design/usePlans";
 import type { DesignSession, SessionBridge, SyncStatus } from "../design/session";
@@ -282,39 +284,31 @@ function DesignView({
     tasks: plans.listing.kind === "loaded" ? plans.open : undefined,
     prompts,
   };
-  const countTitle: Record<View, string> = {
-    design: "unreviewed passages",
-    plans: "live plans",
-    tasks: "open tasks",
-    prompts: "prompts",
-  };
-
   return (
     <div className="design-view">
       <header className="design-head">
         <div className="design-title-row">
-          <h2 title={design.uid}>{design.title}</h2>
+          <h2>{design.title}</h2>
           <span className="spacer" />
           <ul className="state-legend" aria-label="Span states">
             {SPAN_STATES.map((s) => (
               <li key={s} data-state={s}>
-                {s.toLowerCase()}
+                <Explained text={EXPLAIN.design.spanState[s]}>{s.toLowerCase()}</Explained>
               </li>
             ))}
           </ul>
           {session !== undefined && (
-            <span
-              className="sync-status"
-              data-state={session.status.kind}
-              title={
-                session.status.kind === "retrying" || session.status.kind === "failed"
-                  ? session.status.message
-                  : (session.feedProblem ?? `${design.uid} · ${session.current?.version ?? ""}`)
-              }
+            <Explained
+              text={EXPLAIN.design.sync(
+                session.status.kind,
+                session.status.kind === "retrying" || session.status.kind === "failed" ? session.status.message : session.feedProblem,
+              )}
             >
-              {STATUS_LABEL[session.status.kind]}
-              {session.feedProblem !== undefined && session.status.kind !== "failed" ? " · not live" : ""}
-            </span>
+              <span className="sync-status" data-state={session.status.kind}>
+                {STATUS_LABEL[session.status.kind]}
+                {session.feedProblem !== undefined && session.status.kind !== "failed" ? " · not live" : ""}
+              </span>
+            </Explained>
           )}
           <button
             type="button"
@@ -324,7 +318,7 @@ function DesignView({
               setRetiring((r) => !r);
               setRefusal(undefined);
             }}
-            title="Retire this design: it leaves the list, and nothing is deleted"
+            aria-description={EXPLAIN.design.retire}
           >
             Retire…
           </button>
@@ -385,9 +379,11 @@ function DesignView({
             >
               {VIEW_LABEL[v]}
               {counts[v] !== undefined && (
-                <span className="view-count" data-zero={counts[v] === 0} title={`${counts[v]} ${countTitle[v]}`}>
-                  {counts[v]}
-                </span>
+                <Explained text={EXPLAIN.design.viewCount[v]} focusable={false}>
+                  <span className="view-count" data-zero={counts[v] === 0}>
+                    {counts[v]}
+                  </span>
+                </Explained>
               )}
             </button>
           ))}
@@ -536,11 +532,10 @@ export function DesignTab(): React.JSX.Element {
 
   // A design another tab asked for (*Jump to context*, D53.9): opened once the listing has it. A
   // design newer than the listing is read again once, then said to be missing.
-  const { designRequest, openSession } = useNavigation();
+  const { designRequest, here } = useNavigation();
   const [handled, setHandled] = useState<{ readonly seq: number; readonly reloaded: boolean }>({ seq: 0, reloaded: false });
-  // A jump from a session: where it lands, and the session *← Back to session* returns to.
+  // A jump from another place: where it lands. The way back is the top bar's *Back*.
   const [reveal, setReveal] = useState<Reveal | undefined>(undefined);
-  const [backTo, setBackTo] = useState<string | undefined>(undefined);
   useEffect(() => {
     if (designRequest === undefined || designRequest.seq === handled.seq) return;
     const jump = jumpTo(listing, designRequest.uid, handled.reloaded);
@@ -559,7 +554,6 @@ export function DesignTab(): React.JSX.Element {
                 ...(designRequest.task === undefined ? {} : { task: designRequest.task }),
               },
         );
-        setBackTo(designRequest.back);
         break;
       case "reload":
         setHandled({ seq: handled.seq, reloaded: true });
@@ -579,6 +573,25 @@ export function DesignTab(): React.JSX.Element {
   // sidebar switch.
   const design = unplannedPick === undefined ? listed : undefined;
   const at = design === undefined ? -1 : order.indexOf(design);
+  // Where the tab is, for the top bar's *Back*: the design open, and the passage or task a jump
+  // revealed in it. A design no longer listed (retired since) is a place that is gone.
+  const shownReveal = design !== undefined && reveal?.design === design.uid ? reveal : undefined;
+  const designs = listing.designs;
+  useEffect(() => {
+    const exists = (p: { readonly design?: string }): boolean => p.design === undefined || designs === undefined || designs.some((d) => d.uid === p.design);
+    here(
+      design === undefined
+        ? { tab: "design" }
+        : {
+            tab: "design",
+            design: design.uid,
+            label: design.title,
+            ...(shownReveal?.span === undefined ? {} : { span: shownReveal.span }),
+            ...(shownReveal?.task === undefined ? {} : { task: shownReveal.task }),
+          },
+      exists,
+    );
+  }, [here, design?.uid, design?.title, shownReveal?.span, shownReveal?.task, designs]);
   // *Next* past the last passage skips designs with nothing left to review.
   const nextDesign = at >= 0 ? order.slice(at + 1).find(hasUnreviewed) : undefined;
   const repo = repoOf(design?.namespace);
@@ -694,7 +707,7 @@ export function DesignTab(): React.JSX.Element {
         aria-orientation="vertical"
         aria-label="Resize the design list"
         aria-valuenow={sidebar.width}
-        title="Drag to resize; double-click for the default width"
+        aria-description={EXPLAIN.design.resize}
         style={{ left: sidebar.width }}
         {...sidebar.handle}
       />
@@ -718,23 +731,6 @@ export function DesignTab(): React.JSX.Element {
         onPickUnplanned={setUnplannedPick}
       />
       <div className="design-main">
-        {backTo !== undefined && (
-          <p className="design-notice design-back" role="status">
-            <button
-              type="button"
-              className="bar-button"
-              onClick={() => {
-                setBackTo(undefined);
-                openSession(backTo);
-              }}
-            >
-              ← Back to session
-            </button>
-            <button type="button" className="bar-button" onClick={() => setBackTo(undefined)} aria-label="Dismiss">
-              ×
-            </button>
-          </p>
-        )}
         {notice !== undefined && (
           <p className="design-notice" role="status">
             {notice}

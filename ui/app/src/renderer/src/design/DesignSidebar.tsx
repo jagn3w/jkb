@@ -11,6 +11,8 @@ import {
   type UnplannedRepo,
 } from "@jkb/core";
 
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { createTargets, defaultTarget, type CreateTarget } from "./create";
 import { sidebarRepos } from "./retire";
 
@@ -21,7 +23,8 @@ function StateBar({ counts }: { readonly counts: ReviewCounts }): React.JSX.Elem
   const pct = (n: number): string => `${(100 * n) / total}%`;
   const unreviewed = Math.round((100 * counts.proposed) / total);
   return (
-    <span className="tree-review" title={`${unreviewed}% unreviewed`}>
+    <Explained text={EXPLAIN.design.reviewBar(unreviewed)} mark>
+      <span className="tree-review">
       <span className="tree-bar" aria-hidden="true">
         <span data-state="IMPLEMENTED" style={{ width: pct(counts.implemented) }} />
         <span data-state="STAGED" style={{ width: pct(counts.staged) }} />
@@ -29,7 +32,8 @@ function StateBar({ counts }: { readonly counts: ReviewCounts }): React.JSX.Elem
         <span data-state="PROPOSED" style={{ width: pct(counts.proposed) }} />
       </span>
       {counts.proposed > 0 && <span className="tree-unreviewed">{unreviewed === 0 ? "<1" : unreviewed}%</span>}
-    </span>
+      </span>
+    </Explained>
   );
 }
 
@@ -109,7 +113,6 @@ function DesignRow({
           type="button"
           className="tree-label"
           aria-current={design.uid === active ? "page" : undefined}
-          title={design.uid}
           onClick={() => onPick(design.uid)}
         >
           {design.title}
@@ -155,7 +158,7 @@ function RetiredRow({
     <li role="treeitem" aria-selected={false}>
       <div className="tree-row tree-retired" style={{ paddingLeft: `calc(var(--space-2) + ${depth} * var(--space-3))` }}>
         <span className="tree-fold" aria-hidden="true" />
-        <span className="tree-label muted" title={design.uid}>
+        <span className="tree-label muted">
           {design.title}
         </span>
         {top && (
@@ -165,7 +168,7 @@ function RetiredRow({
             disabled={busy}
             onClick={() => onRestore(design.uid)}
             aria-label={`Restore ${design.title}`}
-            title={children.length > 0 ? "Restore it and the designs retired under it" : "Restore it"}
+            aria-description={EXPLAIN.design.restore(children.length > 0)}
           >
             Restore
           </button>
@@ -271,7 +274,6 @@ function UnplannedFold({
                     type="button"
                     className="tree-label tree-unplanned-task"
                     aria-current={chosen ? "page" : undefined}
-                    title={task.uid}
                     onClick={() => onPick({ repo: entry.repo, uid: task.uid })}
                   >
                     {task.title}
@@ -478,8 +480,8 @@ export function DesignSidebar({
           onClick={() => setCreating((c) => !c)}
           disabled={tree === undefined}
           aria-label="New design"
+          aria-description={EXPLAIN.design.newDesign}
           aria-expanded={creating}
-          title="New design"
         >
           +
         </button>
@@ -518,11 +520,13 @@ export function DesignSidebar({
                   </button>
                   <span className="tree-repo-name">{r.repo}</span>
                   {loose !== undefined && loose.count > 0 && (
-                    <span className="tree-unplanned" title={`${loose.count} open task(s) under no plan step`}>
-                      unplanned {loose.count}
-                    </span>
+                    <Explained text={EXPLAIN.design.unplanned(loose.count)}>
+                      <span className="tree-unplanned">unplanned {loose.count}</span>
+                    </Explained>
                   )}
-                  <span className="tree-count muted">{r.designs.length}</span>
+                  <Explained text={EXPLAIN.design.designCount}>
+                    <span className="tree-count muted">{r.designs.length}</span>
+                  </Explained>
                 </div>
                 {open && (
                   <ul role="group">
@@ -566,9 +570,9 @@ export function DesignSidebar({
               <div className="tree-row tree-repo">
                 <span className="tree-fold" aria-hidden="true" />
                 <span className="tree-repo-name">{NO_REPO_LABEL}</span>
-                <span className="tree-unplanned" title={`${elsewhere.count} open task(s) in no repo and under no plan step`}>
-                  unplanned {elsewhere.count}
-                </span>
+                <Explained text={EXPLAIN.design.unplannedElsewhere(elsewhere.count)}>
+                  <span className="tree-unplanned">unplanned {elsewhere.count}</span>
+                </Explained>
               </div>
               <ul role="group">
                 <UnplannedFold

@@ -42,7 +42,12 @@ fn written(ops: &Ops<'_>, op: &str, request: Request) -> Result<Written> {
 
 fn span_answer(ops: &Ops<'_>, op: &str, request: Request) -> Result<Span> {
     match ops.call(request)? {
-        Response::DesignSpan { span } => Ok(*span),
+        Response::DesignSpan { span, warnings } => {
+            for w in warnings {
+                eprintln!("warning: {w}");
+            }
+            Ok(*span)
+        }
         other => unexpected(op, &other),
     }
 }
@@ -60,6 +65,22 @@ fn print_written(ops: &Ops<'_>, w: &Written) -> Result<()> {
         println!("span:    {span}");
     }
     println!("version: {}", w.version);
+    for s in &w.split {
+        println!(
+            "split:   {} — text was inserted inside it: it keeps its approval over the words \
+             before the insertion",
+            s.span
+        );
+        for span in &s.inserted {
+            println!("  new:   {span} — the inserted text, PROPOSED until approved");
+        }
+        for span in &s.approved {
+            println!(
+                "  new:   {span} — the approved words after it, carrying its approval (and its \
+                 staging, if it had any)"
+            );
+        }
+    }
     for span in &w.demoted {
         println!(
             "demoted: {span} — its approved words changed, so it is PROPOSED again until re-approved"

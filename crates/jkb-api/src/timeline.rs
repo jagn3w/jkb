@@ -36,17 +36,52 @@ pub fn sessions(conn: &Connection, now_ms: i64) -> Result<Overview, ApiError> {
     Ok(core::sessions(conn, now_ms)?)
 }
 
-/// `timeline.session`, one page after `after`, judged at `now_ms`.
+/// Which page of a session's events `timeline.session` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionPage<'a> {
+    /// Oldest first, after the cursor (the first page when `None`): the five logged sources.
+    After(Option<&'a str>),
+    /// Newest first, before the cursor (the newest page when `None`), with the session's run
+    /// requests and design prompt among them.
+    Before(Option<&'a str>),
+}
+
+impl<'a> SessionPage<'a> {
+    /// The page a request's `after`, `before` and `newest` ask for: `before` or `newest` pages newest
+    /// first, and neither may be asked with `after`, which pages the other way.
+    ///
+    /// # Errors
+    /// [`crate::ErrorCode::Invalid`] for `after` with `before` or `newest`.
+    pub fn of(
+        after: Option<&'a str>,
+        before: Option<&'a str>,
+        newest: bool,
+    ) -> Result<Self, ApiError> {
+        match (after, before.is_some() || newest) {
+            (Some(_), true) => Err(ApiError::with_code(
+                crate::ErrorCode::Invalid,
+                "`after` pages oldest first, and `before`/`newest` newest first: ask one",
+            )),
+            (after, false) => Ok(Self::After(after)),
+            (None, true) => Ok(Self::Before(before)),
+        }
+    }
+}
+
+/// `timeline.session`, one page, judged at `now_ms`.
 ///
 /// # Errors
 /// [`crate::ErrorCode::Invalid`] for a malformed session id or cursor; a database error.
 pub fn session(
     conn: &Connection,
     session: &str,
-    after: Option<&str>,
+    page: SessionPage<'_>,
     now_ms: i64,
 ) -> Result<SessionTimeline, ApiError> {
-    Ok(core::session(conn, session, after, now_ms)?)
+    Ok(match page {
+        SessionPage::After(after) => core::session(conn, session, after, now_ms)?,
+        SessionPage::Before(before) => core::session_newest(conn, session, before, now_ms)?,
+    })
 }
 
 /// `timeline.task`, one page after `after`.

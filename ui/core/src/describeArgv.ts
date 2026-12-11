@@ -9,9 +9,9 @@
 // from the session's own reason: a session could describe `git push --force` as a harmless push.
 //
 // What the references name (a span's design and words, a task's title and phase) is looked up by
-// `exec.describe`, which resolves tokens exactly as written and parses nothing; a transition's target
-// phase is the task's own workflow graph (`workflow.graph {uid}`). A reference the lookups did not
-// resolve is shown by its escaped uid, never guessed at.
+// `exec.describe`, which resolves tokens exactly as written (its one parse, `approve`, is not read
+// here); a transition's target phase is the task's own workflow graph (`workflow.graph {uid}`). A
+// reference the lookups did not resolve is shown by its escaped uid, never guessed at.
 
 import { escapeArg, type ExecDescription, type ExecSpanRef, type ExecTaskRef } from "./exec.js";
 import type { WorkflowGraph } from "./workflows.js";

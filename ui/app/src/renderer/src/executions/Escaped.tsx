@@ -1,5 +1,7 @@
 import { escapeSegments, type Segment } from "@jkb/core";
 
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { diffLineKinds } from "./queue";
 
 /**
@@ -12,9 +14,9 @@ export function Segments({ segments }: { readonly segments: readonly Segment[] }
     <>
       {segments.map((s, i) =>
         s.escaped ? (
-          <span key={i} className="esc" title="a character that may not show as itself">
-            {s.text}
-          </span>
+          <Explained key={i} text={EXPLAIN.requests.escaped}>
+            <span className="esc">{s.text}</span>
+          </Explained>
         ) : (
           <span key={i}>{s.text}</span>
         ),

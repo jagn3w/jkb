@@ -19,6 +19,8 @@ import {
   type TaskDetail,
 } from "@jkb/core";
 
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { useNavigation } from "../navigation";
 
 type Detail =
@@ -155,14 +157,9 @@ export function TaskPane({
   return (
     <section className="task-pane">
       <header className="pane-bar">
-        <h2 title={task.uid}>{task.title}</h2>
+        <h2>{task.title}</h2>
         <span className="spacer" />
-        <button
-          type="button"
-          className="bar-button"
-          onClick={() => nav.openTimeline("task", task.uid)}
-          title="Its path through its strategy, in the Sessions tab's timeline"
-        >
+        <button type="button" className="link" data-leaves onClick={() => nav.openTimeline("task", task.uid)} aria-description={EXPLAIN.design.timeline}>
           Timeline
         </button>
         <button
@@ -170,7 +167,7 @@ export function TaskPane({
           className="bar-button play-button"
           disabled={busy || isTerminal(task.status)}
           onClick={() => onPlay(task)}
-          title={repin ? `Pins the task to ${pick?.listed}, then opens its worktree with Claude` : "Opens its worktree with Claude"}
+          aria-description={EXPLAIN.design.play(repin ? pick?.listed : undefined)}
         >
           ▶ Play
         </button>
@@ -181,18 +178,29 @@ export function TaskPane({
           <dd>
             <code>{task.uid}</code>
           </dd>
-          <dt>Status</dt>
+          <dt>
+            <Explained text={EXPLAIN.design.taskStatus}>Status</Explained>
+          </dt>
           <dd>
             <span className="task-status" data-status={task.status ?? "unknown"}>
               {loaded?.status ?? task.status ?? "?"}
             </span>
           </dd>
-          <dt>Claim</dt>
-          <dd>{task.claimed_by ?? <span className="muted">unclaimed</span>}</dd>
-          <dt>Strategy</dt>
+          <dt>
+            <Explained text={EXPLAIN.design.claim}>Claimed by</Explained>
+          </dt>
+          <dd>{task.claimed_by ?? <span className="muted">no one</span>}</dd>
+          <dt>
+            <Explained text={EXPLAIN.design.workflow}>Strategy</Explained>
+          </dt>
           <dd>
             {task.strategy}
-            {repin && <span className="muted"> · Play pins it to {pick?.listed}</span>}
+            {repin && (
+              <span className="muted">
+                {" · "}
+                <Explained text={EXPLAIN.design.playPins(pick?.listed)}>Play pins it to {pick?.listed}</Explained>
+              </span>
+            )}
           </dd>
         </dl>
         {loaded !== undefined && loaded.found_in.length > 0 && (
@@ -202,11 +210,11 @@ export function TaskPane({
               <span key={t.uid}>
                 {i > 0 ? ", " : ""}
                 {listed(t.uid) ? (
-                  <button type="button" className="link-button" onClick={() => onSelect(t.uid)} title={t.uid}>
+                  <button type="button" className="link" onClick={() => onSelect(t.uid)}>
                     {t.title}
                   </button>
                 ) : (
-                  <span title={t.uid}>{t.title}</span>
+                  <span>{t.title}</span>
                 )}
               </span>
             ))}
@@ -249,7 +257,7 @@ export function TaskPane({
                 type="button"
                 className="bar-button"
                 disabled={saving}
-                title="Merge what you need from the text above into your draft first: the next Save replaces it"
+                aria-description={EXPLAIN.design.keepDraft}
                 onClick={() => {
                   setDraft(rebaseDraft(draft, loaded.content));
                   setConflict(undefined);
@@ -347,18 +355,24 @@ function ReviewFindings({
 }): React.JSX.Element {
   return (
     <section className="task-findings" aria-label="Review findings">
-      <h3 className="task-subhead">Review findings</h3>
+      <h3 className="task-subhead">
+        <Explained text={EXPLAIN.design.round}>Review findings</Explained>
+      </h3>
       {findingsByRound(findings, rounds).map((g) => (
         <div key={g.round} className="finding-round">
-          <h4 title={g.round}>{g.round === "" ? "No round" : g.round}</h4>
+          <h4>{g.round === "" ? "No round" : g.round}</h4>
           <ul>
             {g.findings.map((f) => (
               <li key={f.uid}>
-                <button type="button" className="plan-task" onClick={() => onOpen(f)} title={f.uid}>
+                <button type="button" className="plan-task" onClick={() => onOpen(f)}>
                   <span className="task-status" data-status={f.status ?? "unknown"}>
                     {f.status ?? "?"}
                   </span>
-                  {f.must_fix && <span className="finding-must-fix">must-fix</span>}
+                  {f.must_fix && (
+                    <Explained text={EXPLAIN.work.mustFix} focusable={false}>
+                      <span className="finding-must-fix">must-fix</span>
+                    </Explained>
+                  )}
                   <span className="task-title">{f.title}</span>
                   {(f.step_title ?? f.step) !== null && <span className="finding-step muted">{f.step_title ?? f.step}</span>}
                 </button>

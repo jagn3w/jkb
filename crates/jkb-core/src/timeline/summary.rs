@@ -2,10 +2,14 @@
 //! strategy each runs, and who acts in it with which role — a batch form of the joins the rest of
 //! [`super`] does, so a client draws a session's header and its *Agents & rules* view from one read.
 //!
-//! **The name is decided here, once.** The first of these that exists: the title of the task it
-//! claims (with a count of the others), its design prompt, its branch, or its repo and start time.
+//! **The name is decided here, once** ([`name_of`]). The first of these that exists: the name the
+//! operator gave it, the title of the task it claims (with a count of the others), its *Discuss* or
+//! *Play* prompt, Claude Code's own title for it, the first line of the operator's first message, its
+//! branch, or its repo and start time. A *New prompt* launch's recorded title is never a name: it is
+//! the button's own word, and named a session "New: New" (operator feedback, 2026-12-10).
 //! [`SessionName`] carries the rung and its parts; a client formats them (a start time is shown in
-//! the reader's own time zone, which only the client knows), but never chooses another rung.
+//! the reader's own time zone, which only the client knows), but never chooses another rung. The
+//! notification a session posts is subtitled with the same name ([`name_for_notification`]).
 //!
 //! **Every role is derived from what enforces it**, never guessed: the main agent acts as the role of
 //! the credential that mints its tickets — a live ticket's minter, else the dev container's, which is
@@ -17,8 +21,12 @@
 //!
 //! **What the database cannot know, the caller says** (as every session op's caller does): a
 //! session's branch and repo are read from its checkout, which an op never reads. A caller that read
-//! them passes them as a [`SessionHint`]; without one, the branch is the one branch the session's
-//! claimed tasks record (else its bound tasks'), when they record exactly one.
+//! them passes them as a [`SessionHint`]. **The branch is only ever the caller's reading**: a
+//! session's tasks each record their own branch ([`Hold::branch`]), and a coordinator's tasks land
+//! one after another, so "the one branch its tasks record" flipped as they did. Without a reading
+//! the card has no branch, and a client says how many its tasks name instead. The repo is the
+//! caller's reading, else the one repo the session's claimed tasks record (else its bound tasks'),
+//! when they record exactly one: a repo does not change as tasks land.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -28,12 +36,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{invalid, last_events, ms, split_claims, summarize, Bindings, Held, SessionSummary};
 use crate::claude_session;
-use crate::design::{self, prompts};
+use crate::design::{self, prompts, TaskRef};
 use crate::location::{FACET_BRANCH, FACET_REPO};
 use crate::roles::{self, Role};
 use crate::workflow::store as wf;
 use crate::workflow::strategy::TOGGLES;
-use crate::{item, tag, Result};
+use crate::{edge, item, tag, transition, Result};
 
 /// The most sessions one `session.summary` names.
 pub const MAX_SUMMARY_SESSIONS: usize = 64;
@@ -76,6 +84,11 @@ pub struct LiveAgent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "rung", rename_all = "snake_case")]
 pub enum SessionName {
+    /// The name the operator gave it (`session.rename`).
+    Operator {
+        /// The name.
+        name: String,
+    },
     /// The task it claims.
     Task {
         /// The task.
@@ -101,6 +114,17 @@ pub enum SessionName {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quote: Option<String>,
     },
+    /// Claude Code's own title for it: the operator's `/rename` inside Claude, else the title
+    /// Claude generated (the one `claude --resume` lists).
+    ClaudeTitle {
+        /// The title.
+        title: String,
+    },
+    /// The first line of the operator's first message, until Claude has a title.
+    FirstMessage {
+        /// That line, cut to fit.
+        text: String,
+    },
     /// The branch it works on.
     Branch {
         /// The branch.
@@ -121,7 +145,10 @@ impl SessionName {
     pub fn label(&self, fmt_time: impl Fn(i64) -> String) -> String {
         match self {
             Self::Task { title, more, .. } if *more > 0 => format!("{title} +{more}"),
-            Self::Task { title, .. } => title.clone(),
+            Self::Operator { name: line }
+            | Self::ClaudeTitle { title: line }
+            | Self::FirstMessage { text: line }
+            | Self::Task { title: line, .. } => line.clone(),
             Self::Prompt {
                 launch,
                 design_title,
@@ -133,7 +160,8 @@ impl SessionName {
                 ("discuss", None) => format!("Discuss: {design_title}"),
                 ("play", _) => format!("Play: {title}"),
                 ("task", _) => format!("Task: {title}"),
-                _ => format!("New: {title}"),
+                // Never chosen (a *New prompt* is not a name); an older answer's, spelled bare.
+                _ => title.clone(),
             },
             Self::Branch { branch } => branch.clone(),
             Self::Started {
@@ -207,7 +235,38 @@ pub struct Hold {
     /// Why its strategy could not be read: a stored spec from a newer jkb, say. Refused, never
     /// replaced by a guess.
     pub unreadable: Option<String>,
+    /// The branch its work is on: its one `branch=` facet. Absent when it records none (or, never
+    /// guessed, several), and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Where that work lands, as most recently recorded ([`transition::land_target`]): a staging or
+    /// integration branch. Absent when none is, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onto: Option<String>,
+    /// The swarm group it belongs to: its one `swarm-lead=` facet, the group's lead task. Absent
+    /// when it has none, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    /// The newest pull request its history records. Absent when none is, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<i64>,
+    /// Its `depends_on` targets that are not yet settled ([`crate::task::is_blocked`]'s rule), in
+    /// id order: what it waits on. Absent when none, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits_on: Vec<TaskRef>,
+    /// How many review rounds are recorded for it. Absent when none, and from an older daemon.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub review_rounds: usize,
 }
+
+/// `serde`'s skip for a count of nothing.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// The facet naming a task's swarm group by its lead task (the coordinator's `swarm-lead=`).
+pub const FACET_SWARM_LEAD: &str = "swarm-lead";
 
 /// One agent acting in a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,7 +301,7 @@ pub struct SessionCard {
     pub summary: SessionSummary,
     /// What it is called.
     pub name: SessionName,
-    /// The branch it works on: its caller's reading, else the one its tasks record.
+    /// The branch its checkout is on, as its caller read it; never taken from its tasks.
     pub branch: Option<String>,
     /// The repo key: its caller's reading, else the one its tasks record.
     pub repo: Option<String>,
@@ -362,6 +421,7 @@ fn card(
     }
     let metas = item::get_many(conn, &order)?;
     let tags = tag::applications_for(conn, &order)?;
+    let reviews = crate::reviews::state_for(conn, &order)?;
     let mut holds = Vec::new();
     for id in &order {
         let Some(meta) = metas.get(id) else { continue };
@@ -388,11 +448,20 @@ fn card(
                 .collect(),
             strategy,
             unreadable,
+            branch: only(tags.get(id), FACET_BRANCH),
+            onto: transition::land_target(conn, *id)?,
+            lead: only(tags.get(id), FACET_SWARM_LEAD),
+            pr: transition::history(conn, *id)?
+                .into_iter()
+                .rev()
+                .find_map(|r| r.labels.pr_number),
+            waits_on: waits_on(conn, *id)?,
+            review_rounds: reviews.get(id).map_or(0, |r| r.namespaces.len()),
         });
     }
 
-    // What the tasks record, for a caller that read nothing: the one value the claimed tier records,
-    // else the one the bound tier does.
+    // The repo the tasks record, for a caller that read nothing: the one value the claimed tier
+    // records, else the one the bound tier does. Never the branch: see the module's doc.
     let recorded = |facet: &str| -> Option<String> {
         for claimed in [true, false] {
             let values: BTreeSet<&str> = order
@@ -411,12 +480,13 @@ fn card(
         }
         None
     };
-    let branch = hint.branch.clone().or_else(|| recorded(FACET_BRANCH));
+    let branch = hint.branch.clone();
     let repo = hint.repo.clone().or_else(|| recorded(FACET_REPO));
 
     let prompt = prompts::of_session(conn, session)?;
     let name = name_of(
         conn,
+        session,
         &holds,
         prompt.as_ref(),
         branch.as_deref(),
@@ -435,16 +505,49 @@ fn card(
     })
 }
 
-/// The ladder: the first claimed task (and how many others), the design prompt, the branch, the repo
-/// and start time — the first that exists.
+/// The one value `facet` carries in `tags`; `None` for none, and for several (never guessed).
+fn only(tags: Option<&Vec<(String, String)>>, facet: &str) -> Option<String> {
+    let mut values = tags
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|(f, _)| f == facet)
+        .map(|(_, v)| v);
+    let first = values.next()?;
+    values.all(|v| v == first).then(|| first.clone())
+}
+
+/// The `depends_on` targets of `task` that are not yet settled, as uid and title, in id order.
+fn waits_on(conn: &Connection, task: ItemId) -> Result<Vec<TaskRef>> {
+    let deps = edge::dependencies(conn, task)?;
+    let metas = item::get_many(conn, &deps)?;
+    Ok(deps
+        .iter()
+        .filter_map(|d| metas.get(d))
+        .filter(|m| !jkb_types::TaskStatus::is_terminal_str(m.status.as_deref()))
+        .map(|m| TaskRef {
+            uid: m.uid.clone(),
+            title: item::title_of(m),
+        })
+        .collect())
+}
+
+/// The ladder, first match wins: the operator's name, the first claimed task (and how many others),
+/// a *Discuss* or *Play* prompt, Claude's title, the first message's first line, the branch, the repo
+/// and start time. The one place a session's name is chosen.
 fn name_of(
     conn: &Connection,
+    session: &str,
     holds: &[Hold],
     prompt: Option<&prompts::PromptRecord>,
     branch: Option<&str>,
     repo: Option<&str>,
     started_at_ms: Option<i64>,
 ) -> Result<SessionName> {
+    let names = claude_session::names::get(conn, session)?;
+    if let Some(name) = &names.operator {
+        return Ok(SessionName::Operator { name: name.clone() });
+    }
     let mut claimed = holds.iter().filter(|h| h.claimed);
     if let Some(first) = claimed.next() {
         return Ok(SessionName::Task {
@@ -453,7 +556,8 @@ fn name_of(
             more: claimed.count(),
         });
     }
-    if let Some(p) = prompt {
+    // A *New prompt*'s recorded title is the launch button's word, never a name.
+    if let Some(p) = prompt.filter(|p| p.launch != prompts::Launch::New) {
         let design_title = match design::row(conn, &p.design) {
             Ok(d) => d.title,
             Err(crate::Error::Types(_)) => p.design.clone(),
@@ -468,6 +572,14 @@ fn name_of(
             quote: p.quote.clone(),
         });
     }
+    if let Some(title) = &names.claude_title {
+        return Ok(SessionName::ClaudeTitle {
+            title: title.clone(),
+        });
+    }
+    if let Some(text) = &names.first_message {
+        return Ok(SessionName::FirstMessage { text: text.clone() });
+    }
     Ok(match branch {
         Some(b) => SessionName::Branch {
             branch: b.to_owned(),
@@ -476,6 +588,36 @@ fn name_of(
             repo: repo.map(str::to_owned),
             started_at_ms,
         },
+    })
+}
+
+/// The name a notification from `session` is subtitled with: the ladder's, as [`summaries`] chooses
+/// it, so the banner and the Sessions tab call a session the same thing. `None` for a session named
+/// only by its repo and start time (a time the daemon would have to spell in a zone it does not know),
+/// or one that cannot be summarized: the caller keeps its own subtitle then.
+///
+/// # Errors
+/// A database error.
+pub fn name_for_notification(
+    conn: &Connection,
+    session: &str,
+    now_ms: i64,
+) -> Result<Option<String>> {
+    if !is_session_id(session) {
+        return Ok(None);
+    }
+    let hint = SessionHint {
+        session: session.to_owned(),
+        ..SessionHint::default()
+    };
+    let name = match summaries(conn, &[hint], &[], now_ms) {
+        Ok(mut cards) if !cards.is_empty() => cards.swap_remove(0).name,
+        Ok(_) | Err(crate::Error::Types(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(match name {
+        SessionName::Started { .. } => None,
+        named => Some(named.label(|_| String::new())),
     })
 }
 

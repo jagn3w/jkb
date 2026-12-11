@@ -178,6 +178,10 @@ test("a container terminal is docker exec -it -w <cwd> <container> <wrapper> <ar
         file: "/usr/local/bin/docker",
         args: ["exec", "jkb-dev", "/bin/sh", "-c", main.END_SCRIPT, "jkb-terminal-end", "/tmp/jkb-terminals/t-0123.pid"],
       },
+      foreground: {
+        file: "/usr/local/bin/docker",
+        args: ["exec", "jkb-dev", "/bin/sh", "-c", main.FOREGROUND_SCRIPT, "jkb-terminal-foreground", "/tmp/jkb-terminals/t-0123.pid"],
+      },
     },
   });
   const shell = main.commandFor(spec(), environment(), TAG);
@@ -493,12 +497,104 @@ test("closing a window sends every container program its end", { skip: !hasSetsi
   const { docker, log } = fakeDocker("docker-closeall");
   const runDir = path.join(work, "run-closeall");
   const { h, events, until } = host({ docker: () => docker, roots: { ...ROOTS, hostHome: work }, containerRunDir: runDir });
-  const id = h.open(6, spec({ argv: ["/bin/sh", "-c", "echo UP; exec sleep 300"] }), 80, 24).value.id;
+  const uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  const id = h.open(6, spec({ argv: ["/bin/sh", "-c", "echo UP; exec sleep 300"], sessionUuid: uuid }), 80, 24).value.id;
   await until((ev) => output(ev, id).includes("UP"), "the program");
   const leader = Number(fs.readFileSync(path.join(runDir, fs.readdirSync(runDir)[0]), "utf8"));
-  h.closeAll(6);
+  const pidns = fs.readlinkSync(`/proc/${leader}/ns/pid`);
+  const ended = await h.closeAll(6);
   await poll(() => !alive(leader), "the program to end");
   assert.match(log(), /<jkb-terminal-end>/);
+  // What the end proved: the process it ended, by the pid the wrapper recorded and its pid namespace —
+  // what the session registry's hold names, so the exit path records exactly that hold.
+  assert.equal(ended.length, 1);
+  assert.equal(ended[0].spec.sessionUuid, uuid);
+  assert.equal(ended[0].end.confirmed, true);
+  assert.deepEqual(ended[0].proof, { pid: String(leader), pidns });
+});
+
+test("an end proves its process only by END_SCRIPT's line, and an unconfirmed end proves nothing", () => {
+  assert.deepEqual(main.parseEndProof("jkb-end 4242 pid:[4026531836]\n"), { pid: "4242", pidns: "pid:[4026531836]" });
+  assert.deepEqual(main.parseEndProof("noise\njkb-end 7 pid:[1]\n"), { pid: "7", pidns: "pid:[1]" });
+  assert.equal(main.parseEndProof("process 7 is still running"), undefined);
+  assert.equal(main.parseEndProof("jkb-end x y"), undefined, "a pid is digits");
+});
+
+// ---- what runs in a shell (a shell's × asks only when a program runs) -------------------------
+
+test("FOREGROUND_SCRIPT names the program in a shell's foreground, and nothing while the shell sits at its prompt", async () => {
+  // Measured against a real interactive bash in a real PTY, which is what the wrapper records inside
+  // the container: the script reads the recorded pid's terminal's foreground group from /proc.
+  const record = path.join(work, "fg.pid");
+  const p = pty.spawn("/bin/bash", ["--norc", "--noprofile", "-i"], { name: "xterm-256color", cols: 80, rows: 24, cwd: work, env: { ...process.env, PS1: "$ " } });
+  let seen = "";
+  p.onData((d) => (seen += d));
+  try {
+    fs.writeFileSync(record, `${p.pid}\n`);
+    const ask = () => main.runToEnd(process.env)("/bin/sh", ["-c", main.FOREGROUND_SCRIPT, "jkb-terminal-foreground", record], 5000);
+    await poll(() => seen.includes("$ "), "the prompt");
+    assert.deepEqual(await ask(), { code: 0, output: "" }, "idle at its prompt: nothing");
+    p.write("sleep 30\r");
+    let answer;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      answer = await ask();
+      if (answer.output !== "") break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.deepEqual(answer, { code: 0, output: "sleep" }, "a job in the foreground: its name");
+    fs.writeFileSync(path.join(work, "fg-bad.pid"), "nope\n");
+    const bad = await main.runToEnd(process.env)("/bin/sh", ["-c", main.FOREGROUND_SCRIPT, "x", path.join(work, "fg-bad.pid")], 5000);
+    assert.equal(bad.code, 3, "a record that is not a pid is an error, never an answer");
+  } finally {
+    p.kill("SIGKILL");
+  }
+});
+
+test("a host shell's foreground is its own while idle and a program's while one runs", async () => {
+  const { h, events, until } = host({ hostShell: "/bin/bash", env: { ...process.env, PS1: "READY> " } });
+  const id = h.open(8, spec({ target: "host", cwd: work, argv: [] }), 80, 24).value.id;
+  await until((ev) => output(ev, id).length > 0, "the shell");
+  // A login bash may print before its prompt; the foreground is the shell's own either way.
+  let fg = await h.foreground(8, id);
+  const deadline = Date.now() + 5_000;
+  while (fg.ok && fg.value !== null && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50));
+    fg = await h.foreground(8, id);
+  }
+  assert.deepEqual(fg, { ok: true, value: null }, "idle: the shell itself");
+  h.write(8, id, "sleep 30\n");
+  let running = await h.foreground(8, id);
+  const until2 = Date.now() + 10_000;
+  while (running.ok && running.value === null && Date.now() < until2) {
+    await new Promise((r) => setTimeout(r, 50));
+    running = await h.foreground(8, id);
+  }
+  assert.deepEqual(running, { ok: true, value: "sleep" });
+  assert.deepEqual(await h.foreground(9, id), { ok: false, error: "no such terminal" }, "only its window may ask");
+  h.closeAll(8);
+});
+
+test("a process's name is its last path part, without a login shell's dash", () => {
+  assert.equal(main.processName("/bin/zsh"), "zsh");
+  assert.equal(main.processName("-zsh"), "zsh");
+  assert.equal(main.processName("make"), "make");
+  assert.equal(main.processName(""), undefined);
+  assert.equal(main.processName(undefined), undefined);
+});
+
+test("the Claude sessions a window runs are the terminals that name a session, never a shell", () => {
+  const h = new main.TerminalHost(
+    () => ({ pid: 1, onData: () => ({ dispose() {} }), onExit: () => ({ dispose() {} }), write() {}, resize() {}, kill() {}, pause() {}, resume() {} }),
+    environment(),
+    () => {},
+  );
+  const uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  h.open(1, spec({ argv: ["claude", "--session-id", uuid], title: "Fix argv root", sessionUuid: uuid }), 80, 24);
+  h.open(1, spec({ title: "shell" }), 80, 24);
+  h.open(2, spec({ argv: ["claude"], title: "Other window", sessionUuid: "1f8fad5b-d9cb-469f-a165-70867728950e" }), 80, 24);
+  assert.deepEqual(h.sessions(1).map((s) => s.title), ["Fix argv root"]);
+  assert.deepEqual(h.sessions().map((s) => s.title).sort(), ["Fix argv root", "Other window"]);
 });
 
 test("the host runs the login shell or a spec main issued, never a renderer's argv", () => {
@@ -656,100 +752,77 @@ test("a container terminal enters the container run.sh names: its own ${JKB_CONT
 
 const S = state;
 
-test("opening a terminal puts it in front and opens the drawer", () => {
-  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec(), placement: "drawer" });
-  s = S.reduce(s, { type: "open", key: 2, spec: spec({ title: "two" }), placement: "drawer" });
-  assert.equal(s.active, 2);
-  assert.equal(s.drawerOpen, true);
+test("opening a terminal puts it in front of its placement", () => {
+  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec(), placement: "shells" });
+  s = S.reduce(s, { type: "open", key: 2, spec: spec({ title: "two" }), placement: "shells" });
+  assert.equal(s.shell, 2);
   assert.deepEqual(s.entries.map((e) => e.status.kind), ["starting", "starting"]);
   s = S.reduce(s, { type: "status", key: 1, status: { kind: "exited", exitCode: 1 } });
   assert.equal(S.statusLabel(s.entries[0].status), "exit 1");
   assert.equal(S.statusLabel({ kind: "running" }), "");
-});
-
-test("a terminal opened to run once may not run again; every other may", () => {
-  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec({ target: "host", cwd: "/h", argv: ["/k/run.sh", "--rm"] }), placement: "drawer", once: true });
-  s = S.reduce(s, { type: "open", key: 2, spec: spec(), placement: "drawer" });
-  s = S.reduce(s, { type: "status", key: 1, status: { kind: "exited", exitCode: 0 } });
-  assert.equal(S.canRerun(s.entries[0]), false, "the Container tab's run.sh --rm: no Restart, no relaunch");
-  assert.equal(S.canRerun(s.entries[1]), true);
-  // The reducer is the rule: a restart of a run-once terminal (Restart and every relaunch
-  // all dispatch it) is a no-op that returns the very same state, which is how the provider knows not
-  // to start its program again.
+  s = S.reduce(s, { type: "restart", key: 1, spec: spec() });
   const before = s;
-  s = S.reduce(s, { type: "restart", key: 1, spec: { ...s.entries[0].spec, target: "container", cwd: "/home/vscode/repos" } });
-  assert.equal(s, before, "a restart of a run-once terminal changes nothing");
-  assert.deepEqual(s.entries[0].status, { kind: "exited", exitCode: 0 }, "it stays exited");
-  assert.equal(S.reduce(s, { type: "restart", key: 99, spec: spec() }), s, "nor does a restart of a terminal that is gone");
-  const restarted = S.reduce(s, { type: "restart", key: 2, spec: spec({ title: "again" }) });
-  assert.notEqual(restarted, s);
-  assert.equal(restarted.entries[1].status.kind, "starting", "any other terminal restarts");
-  assert.equal("once" in S.reduce(S.INITIAL_STATE, { type: "open", key: 3, spec: spec(), placement: "drawer", once: false }).entries[0], false);
+  assert.equal(S.reduce(s, { type: "restart", key: 99, spec: spec() }), before, "a restart of a terminal that is gone changes nothing");
 });
 
-test("closing the front terminal brings its neighbour forward, and the last one folds the drawer", () => {
+test("closing the front shell brings its neighbour forward", () => {
   let s = S.INITIAL_STATE;
-  for (const key of [1, 2, 3]) s = S.reduce(s, { type: "open", key, spec: spec(), placement: "drawer" });
+  for (const key of [1, 2, 3]) s = S.reduce(s, { type: "open", key, spec: spec(), placement: "shells" });
   s = S.reduce(s, { type: "select", key: 2 });
   s = S.reduce(s, { type: "close", key: 2 });
-  assert.equal(s.active, 3, "the one after");
+  assert.equal(s.shell, 3, "the one after");
   s = S.reduce(s, { type: "close", key: 3 });
-  assert.equal(s.active, 1, "else the one before");
+  assert.equal(s.shell, 1, "else the one before");
   s = S.reduce(s, { type: "close", key: 1 });
-  assert.equal(s.active, undefined);
-  assert.equal(s.drawerOpen, false);
+  assert.equal(s.shell, undefined);
 });
 
-test("a session opens in the pane, selected, and never opens the drawer or moves into it", () => {
+test("a session opens in the pane and a shell in the Shells tab, each selected in its own, and neither moves", () => {
   let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec(), placement: "pane" });
   assert.equal(s.pane, 1, "selected in the pane");
-  assert.equal(s.drawerOpen, false, "the drawer stays folded");
-  assert.deepEqual(S.drawerEntries(s), []);
+  assert.deepEqual(S.shellEntries(s), []);
   assert.deepEqual(S.paneEntries(s).map((e) => e.key), [1]);
   assert.equal(S.visibleIn(s, "pane"), 1);
-  assert.equal(S.visibleIn(s, "drawer"), undefined);
+  assert.equal(S.visibleIn(s, "shells"), undefined);
   s = S.reduce(s, { type: "open", key: 2, spec: spec(), placement: "pane" });
   assert.equal(s.pane, 2, "the newest is selected");
   assert.deepEqual(S.paneEntries(s).map((e) => e.key), [1, 2], "the first is kept, hidden");
   s = S.reduce(s, { type: "select", key: 1 });
   assert.equal(s.pane, 1);
-  assert.equal(s.active, undefined, "a pane terminal is not a drawer tab");
-  assert.equal(s.drawerOpen, false, "selecting it does not open the drawer either");
-  // A shell in the drawer beside them: the pane keeps its selection.
-  s = S.reduce(s, { type: "open", key: 3, spec: spec(), placement: "drawer" });
+  assert.equal(s.shell, undefined, "a pane terminal is not a shell tab");
+  // A shell beside them: the pane keeps its selection.
+  s = S.reduce(s, { type: "open", key: 3, spec: spec(), placement: "shells" });
   assert.equal(s.pane, 1);
-  assert.equal(s.active, 3);
-  assert.equal(s.drawerOpen, true, "a shell the person asked for shows the drawer");
-  assert.ok(s.entries.every((e) => e.placement === (e.key === 3 ? "drawer" : "pane")), "nothing changed placement");
-  // Closing the selected pane terminal selects its neighbour, and leaves the drawer alone.
+  assert.equal(s.shell, 3);
+  assert.equal(S.visibleIn(s, "shells"), 3);
+  assert.ok(s.entries.every((e) => e.placement === (e.key === 3 ? "shells" : "pane")), "nothing changed placement");
+  // Closing the selected pane terminal selects its neighbour, and leaves the shells alone.
   s = S.reduce(s, { type: "select", key: 2 });
   s = S.reduce(s, { type: "close", key: 2 });
   assert.equal(s.pane, 1, "else the one before");
-  assert.equal(s.active, 3);
-  assert.equal(s.drawerOpen, true);
+  assert.equal(s.shell, 3);
   s = S.reduce(s, { type: "close", key: 1 });
   assert.equal(s.pane, undefined);
-  assert.equal(s.drawerOpen, true, "the last pane terminal closing does not fold the drawer");
+  assert.equal(s.shell, 3, "the last pane terminal closing leaves the shell in front");
 });
 
-test("every session the app launches opens in the pane; the drawer gets only shells and the Container tab's actions", () => {
+test("every session the app launches opens in the pane; the Shells tab gets only login shells", () => {
   // The tabs are not rendered here, so their calls are read: each names its placement (the
-  // parameter has no default), and only these two open the drawer.
+  // parameter has no default), and only *Shell here* opens a shell outside the provider's own "+".
   const renderer = path.join(src, "renderer", "src");
   const files = fs.readdirSync(renderer, { recursive: true }).filter((f) => /\.tsx?$/.test(f) && !f.startsWith(`terminal${path.sep}`));
   const opens = [];
   for (const f of files) {
     const text = fs.readFileSync(path.join(renderer, f), "utf8");
     assert.doesNotMatch(text, /"popover"/, `${f}: there is no popover placement`);
-    for (const m of text.matchAll(/\.open\(([^;]*?), "(drawer|pane)"/g)) opens.push({ file: f.split(path.sep).join("/"), args: m[1], placement: m[2] });
+    assert.doesNotMatch(text, /"drawer"/, `${f}: there is no drawer placement`);
+    for (const m of text.matchAll(/\.open\(([^;]*?), "(shells|pane)"/g)) opens.push({ file: f.split(path.sep).join("/"), args: m[1], placement: m[2] });
   }
-  const drawer = opens.filter((o) => o.placement === "drawer");
-  assert.deepEqual(
-    drawer.map((o) => o.file).sort(),
-    ["tabs/ContainerTab.tsx", "tabs/SessionsTab.tsx"],
-    "the Container tab's run.sh actions and *Shell here*",
-  );
-  assert.equal(drawer.find((o) => o.file === "tabs/SessionsTab.tsx").args.includes('argv: [], title: "shell"'), true, "*Shell here* is a login shell");
+  const shells = opens.filter((o) => o.placement === "shells");
+  assert.deepEqual(shells.map((o) => o.file), ["tabs/SessionsTab.tsx"], "*Shell here*");
+  assert.equal(shells[0].args.includes('argv: [], title: "shell"'), true, "*Shell here* is a login shell");
+  const provider = fs.readFileSync(path.join(renderer, "terminal", "TerminalProvider.tsx"), "utf8");
+  assert.match(provider, /open\(\{ target, cwd: defaultCwd\(target, roots\), argv: \[\], title: "shell" \}, "shells"\)/, "the Shells tab's + and New terminal");
   const pane = opens.filter((o) => o.placement === "pane").map((o) => o.file).sort();
   for (const launcher of [
     "design/usePlans.ts", // *Play*, a plan's or a task's
@@ -768,6 +841,18 @@ test("every session the app launches opens in the pane; the drawer gets only she
   assert.equal(container.match(/t\.open\(step\.spec, "pane", \{ focus: false \}\)/g).length, 2);
 });
 
+test("opening a terminal the person asked for brings its tab forward, and that is a jump recorded for Back", () => {
+  // The provider calls `onShow` with the placement on every asked-for open and select; the app maps
+  // it to the tab and jumps there, so *Shell here* from a session's menu leaves a place for *Back*.
+  const renderer = path.join(src, "renderer", "src");
+  const provider = fs.readFileSync(path.join(renderer, "terminal", "TerminalProvider.tsx"), "utf8");
+  assert.equal(provider.match(/if \(asked\) show\.current\?\.\((entry\.)?placement\)/g)?.length, 2, "open and select both show the tab");
+  const app = fs.readFileSync(path.join(renderer, "App.tsx"), "utf8");
+  assert.match(app, /jump\(placement === "pane" \? "sessions" : "shells"\)/);
+  assert.match(app, /<TerminalProvider onShow=\{showTerminal\}>/);
+  assert.doesNotMatch(app, /TerminalDrawer/, "no drawer below the tabs");
+});
+
 test("focus moves only when the person selects a terminal, and again on each selection", () => {
   let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec(), placement: "pane" });
   assert.equal(s.focus.key, 1, "Play (an open the person asked for) selects and focuses");
@@ -778,9 +863,6 @@ test("focus moves only when the person selects a terminal, and again on each sel
   s = S.reduce(s, { type: "status", key: 1, status: { kind: "running" } });
   s = S.reduce(s, { type: "restart", key: 1, spec: spec() });
   assert.equal(s.focus, first, "a status change or a relaunch never moves it");
-  s = S.reduce(s, { type: "drawer", open: true });
-  s = S.reduce(s, { type: "toggleDrawer" });
-  assert.equal(s.focus, first, "nor does the drawer's toggle");
   s = S.reduce(s, { type: "select", key: 1 });
   assert.equal(s.focus.key, 1);
   assert.ok(s.focus.seq > first.seq, "selecting the focused terminal again focuses it again");
@@ -790,11 +872,33 @@ test("focus moves only when the person selects a terminal, and again on each sel
   assert.equal(s.focus, undefined, "a closed terminal's focus is forgotten");
 });
 
+test("a shell's × closes at once while the shell is idle, and asks first, naming it, while a program runs", () => {
+  const running = { status: { kind: "running" } };
+  assert.deepEqual(S.closePlan(running, null), { kind: "close" }, "idle at its prompt: no question");
+  assert.deepEqual(S.closePlan(running, "make"), { kind: "ask", program: "make" });
+  assert.deepEqual(S.closePlan(running, undefined), { kind: "ask", program: undefined }, "could not tell: ask, since closing ends whatever runs");
+  assert.deepEqual(S.closePlan({ status: { kind: "exited", exitCode: 0 } }, "make"), { kind: "close" }, "its program has ended: nothing to end");
+  assert.deepEqual(S.closePlan({ status: { kind: "starting" } }, undefined), { kind: "close" }, "nothing runs in it yet");
+  assert.equal(S.closeShellWords("shell", "make"), "Close shell? make is running in it, and closing ends it.");
+  assert.match(S.closeShellWords("shell", undefined), /may be running/);
+  // The tab asks main only for a running shell, and closes through the plan.
+  const tab = fs.readFileSync(path.join(src, "renderer", "src", "tabs", "ShellsTab.tsx"), "utf8");
+  assert.match(tab, /const plan = closePlan\(entry, foreground\);/);
+  assert.match(tab, /if \(plan\.kind === "close"\) void close\(key\);/);
+});
+
+test("the Sessions pane has no × while its program may run", () => {
+  const pane = fs.readFileSync(path.join(src, "renderer", "src", "terminal", "TerminalPane.tsx"), "utf8");
+  const closes = [...pane.matchAll(/className="terminal-close"/g)];
+  assert.equal(closes.length, 1);
+  assert.match(pane, /\{!mayBeLive\(selected\.status\) && \(\s*<button[^]*?className="terminal-close"/, "the one × is behind an ended program");
+});
+
 test("opening a session that is still running shows it; one whose program ended runs the new spec in its tab", () => {
   const uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
   const launch = spec({ argv: ["claude", "--session-id", uuid], title: "Play", sessionUuid: uuid });
   const resume = spec({ argv: ["/bin/bash", "-lc", "resume", "claude", uuid], title: "Resume", sessionUuid: uuid });
-  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: launch, placement: "drawer" });
+  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: launch, placement: "shells" });
   assert.equal(S.planOpen(s, resume).kind, "show", "starting");
   s = S.reduce(s, { type: "status", key: 1, status: { kind: "running" } });
   assert.equal(S.planOpen(s, resume).kind, "show", "running");
@@ -813,7 +917,7 @@ test("opening a session that is still running shows it; one whose program ended 
 
 test("a restart keeps the tab and takes the new spec; a session uuid finds its terminal", () => {
   const uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
-  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec({ sessionUuid: uuid }), placement: "drawer" });
+  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: spec({ sessionUuid: uuid }), placement: "shells" });
   s = S.reduce(s, { type: "status", key: 1, status: { kind: "running" } });
   s = S.reduce(s, { type: "restart", key: 1, spec: spec({ target: "host", cwd: "/Users/me", sessionUuid: uuid }) });
   assert.equal(s.entries[0].spec.target, "host");
@@ -823,12 +927,6 @@ test("a restart keeps the tab and takes the new spec; a session uuid finds its t
   assert.equal(S.findSession(s, "0f8fad5b-d9cb-469f-a165-000000000000"), undefined);
 });
 
-test("the drawer's height is clamped to the window", () => {
-  assert.equal(S.clampHeight(50, 1000), S.DRAWER_HEIGHT.min);
-  assert.equal(S.clampHeight(900, 1000), 800);
-  assert.equal(S.clampHeight(Number.NaN, 1000), S.DRAWER_HEIGHT.default);
-  assert.equal(S.clampHeight(300, Number.NaN), 300, "no window size is no upper bound");
-});
 
 // ---- event routing --------------------------------------------------------------------------
 
@@ -1136,7 +1234,7 @@ test("a size main would refuse is never given to a terminal", () => {
 test("a tab being closed, or whose end was unconfirmed, is shown rather than started beside", () => {
   const uuid = "0f8fad5b-d9cb-469f-a165-70867728950e";
   const resume = spec({ argv: ["claude", "--resume", uuid], title: "Resume", sessionUuid: uuid });
-  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: resume, placement: "drawer" });
+  let s = S.reduce(S.INITIAL_STATE, { type: "open", key: 1, spec: resume, placement: "shells" });
   s = S.reduce(s, { type: "status", key: 1, status: { kind: "closing" } });
   assert.equal(S.planOpen(s, resume).kind, "show", "its end is on its way");
   assert.equal(S.statusLabel(s.entries[0].status), "ending");

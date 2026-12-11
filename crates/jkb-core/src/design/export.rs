@@ -210,7 +210,7 @@ pub fn approved_text(design: &DesignText) -> String {
         let start = start.max(at);
         if end > start {
             if !out.is_empty() && start > at {
-                separate(&mut out, &text[at..start]);
+                separate(&mut out, &text[at..start], &text[start..end]);
             }
             out.push_str(&text[start..end]);
             at = end;
@@ -224,13 +224,15 @@ pub fn approved_text(design: &DesignText) -> String {
 /// break the output already ends in, holds an empty or whitespace-only line, the spans were separate
 /// paragraphs and the output's trailing whitespace becomes exactly one blank line. Otherwise the line structure is kept
 /// without adding any: a line break if the gap had one and the output does not end a line already,
-/// else a space.
+/// else a space — unless the approved words either side already hold one (`next` is the span after
+/// the gap), as they do when an insertion split an approved sentence (D53.5): "We must never not"
+/// with "never " PROPOSED exports "We must not", never "We must  not".
 ///
 /// Each simpler rule broke something: no separator ran spans quoted without their trailing newline
 /// together (`Decided.## D2`, round 2); counting the gap's line ends put a blank line where one table
 /// row was skipped, splitting the table (round 3); adding nothing after a line end merged two
 /// approved paragraphs into one (round 4).
-fn separate(out: &mut String, gap: &str) {
+fn separate(out: &mut String, gap: &str, next: &str) {
     let content = out.trim_end().len();
     let joined = format!("{}{gap}", &out[content..]);
     let lines: Vec<&str> = joined.split('\n').collect();
@@ -248,8 +250,12 @@ fn separate(out: &mut String, gap: &str) {
         // along) is replaced by exactly one blank line.
         out.truncate(out.trim_end().len());
         out.push_str("\n\n");
-    } else if !out.ends_with('\n') {
-        out.push(if gap.contains('\n') { '\n' } else { ' ' });
+    } else if gap.contains('\n') {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    } else if !out.ends_with(char::is_whitespace) && !next.starts_with(char::is_whitespace) {
+        out.push(' ');
     }
 }
 

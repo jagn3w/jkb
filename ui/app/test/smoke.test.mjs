@@ -251,11 +251,13 @@ test("the Sessions tab says why it lists nothing when the daemon is unreachable"
   // A notice coming or going never changes the work area's height: it floats over it.
   assert.equal(await pane.locator(".sessions-notices").evaluate((el) => getComputedStyle(el).position), "absolute");
   assert.equal(await page.locator(".tab .needs-dot").count(), 0, "no dot without a record of one");
-  // The Executions tab folded in here: there is no such tab, and its timeline is the Timeline
-  // overlay, mounted and hidden until a Timeline link opens it.
+  // The Executions tab folded in here: there is no such tab, and a session's history is its History
+  // sub-tab, not an overlay. Beside the terminal, the needs-you rail keeps its width with nothing in it.
   assert.equal(await page.getByRole("tab", { name: "Executions", exact: true }).count(), 0);
-  assert.equal(await pane.locator('[role="dialog"][aria-label="Timeline"]').isHidden(), true);
-  assert.equal(await pane.getByRole("radiogroup", { name: "Panel" }).count(), 1, "Requests and Agents & rules beside the session");
+  assert.equal(await pane.locator('[role="dialog"][aria-label="Timeline"]').count(), 0);
+  const rail = pane.getByRole("complementary", { name: "Needs you" });
+  assert.match(await rail.textContent(), /Nothing needs you/);
+  assert.equal(await rail.evaluate((el) => Math.round(el.getBoundingClientRect().width)), 300, "the rail's width is fixed, even empty");
 });
 
 // The Container tab (D53.8): a button per kit run.sh flag, and an answer from the kit -- on a CI
@@ -272,41 +274,55 @@ test("the Container tab offers the kit's buttons and says what the kit answered"
   await pane.locator(".container-error, .container-findings").first().waitFor();
 });
 
-// The integrated terminal (D53.10). A new terminal is a container terminal, labelled so; "+ host"
-// opens a login shell on the host, where it is a real shell. The container side is not exercised
-// here (no dev container in CI): what it runs is pinned by terminal.test.mjs.
-test("the terminal opens in the container by default, and a host terminal is a login shell", { skip }, async () => {
-  await page.getByRole("button", { name: "New terminal", exact: true }).click();
-  const tab = page.locator(".terminal-tab").first();
+// The integrated terminal (D53.10), in the Shells tab that replaced the bottom drawer. A new terminal
+// is a container terminal, labelled so; "+ host" opens a login shell on the host, where it is a real
+// shell. The container side is not exercised here (no dev container in CI): what it runs is pinned by
+// terminal.test.mjs.
+test("shells open in the Shells tab, in the container by default, and a host shell is a login shell", { skip }, async () => {
+  assert.equal(await page.locator(".drawer-toggle, .terminal-drawer").count(), 0, "there is no bottom drawer");
+  await page.getByRole("tab", { name: "Shells", exact: true }).click();
+  const pane = page.locator("#pane-shells");
+  await pane.getByRole("button", { name: "New terminal", exact: true }).click();
+  const tab = pane.locator(".terminal-tab").first();
   await tab.waitFor();
   assert.equal(await tab.locator(".target-badge").innerText(), "container");
-  assert.equal(await page.locator(".drawer-toggle").getAttribute("aria-expanded"), "true");
   // A terminal's target is fixed when it opens (D53.10): there is no toggle to move it.
   assert.equal(await page.getByRole("group", { name: "Where this terminal runs" }).count(), 0);
 
-  await page.getByRole("button", { name: "New host terminal" }).click();
-  const hostTab = page.locator(".terminal-tab").nth(1);
+  await pane.getByRole("button", { name: "New host terminal" }).click();
+  const hostTab = pane.locator(".terminal-tab").nth(1);
   await hostTab.locator('.target-badge[data-target="host"]').waitFor();
   assert.equal(await hostTab.locator(".target-badge").innerText(), "host");
 
-  const screen = page.locator("#terminal-drawer-body .terminal-panel:not([hidden]) .xterm");
+  const screen = pane.locator(".terminal-panel:not([hidden]) .xterm");
   await screen.click();
   await page.keyboard.type("echo jkb-$((40 + 2))");
   await page.keyboard.press("Enter");
-  await page.locator(".xterm-rows", { hasText: "jkb-42" }).waitFor({ timeout: 15_000 });
+  await pane.locator(".xterm-rows", { hasText: "jkb-42" }).waitFor({ timeout: 15_000 });
 
-  await page.keyboard.press("Control+Backquote");
-  assert.equal(await page.locator(".drawer-toggle").getAttribute("aria-expanded"), "false", "Ctrl+` folds it");
-  await page.keyboard.press("Control+Backquote");
-  assert.equal(await page.locator(".drawer-toggle").getAttribute("aria-expanded"), "true", "and opens it");
+  // A shell's × asks first while a program runs in it, naming the program; Escape keeps it.
+  await page.keyboard.type("sleep 300");
+  await page.keyboard.press("Enter");
+  const ask = page.getByRole("alertdialog");
+  const closeHost = async () => {
+    await hostTab.getByRole("button", { name: /^Close / }).click();
+  };
+  // The foreground is read when × is pressed: until the shell has started sleep, it is idle and closes.
+  await page.waitForTimeout(2_000);
+  await closeHost();
+  await ask.waitFor();
+  assert.match(await ask.innerText(), /sleep is running in it/);
+  await page.keyboard.press("Escape");
+  await ask.waitFor({ state: "detached" });
+  assert.equal(await pane.locator(".terminal-tab").count(), 2, "Escape kept it open");
+  await closeHost();
+  await ask.getByRole("button", { name: "Close and end it" }).click();
+  await page.waitForFunction(() => document.querySelectorAll("#pane-shells .terminal-tab").length === 1, undefined, { timeout: 15_000 });
 
-  // Closing ends each program first; a tab goes once its end is confirmed. There is no dev container
-  // here, so the container terminal's `docker exec` fails by itself; wait for that before closing it.
-  // Closed while that exec is still failing, its end is run inside the container, cannot be
-  // confirmed, and the tab rightly stays ("Close the tab again to forget it") -- the CI flake this
-  // wait removes: the test reaches here ~0.4 s after the open, which a loaded runner's docker
-  // round trip did not always beat.
+  // There is no dev container here, so the container terminal's `docker exec` fails by itself; wait
+  // for that before closing it. Closed while that exec is still failing, its end is run inside the
+  // container, cannot be confirmed, and the tab rightly stays ("Close the tab again to forget it").
   await tab.locator(".terminal-status[data-failed]").waitFor({ timeout: 15_000 });
-  for (const t of [hostTab, tab]) await t.getByRole("button", { name: /^Close / }).click();
-  await page.waitForFunction(() => document.querySelectorAll(".terminal-tab").length === 0, undefined, { timeout: 15_000 });
+  await tab.getByRole("button", { name: /^Close / }).click();
+  await page.waitForFunction(() => document.querySelectorAll("#pane-shells .terminal-tab").length === 0, undefined, { timeout: 15_000 });
 });

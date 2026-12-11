@@ -224,6 +224,23 @@ fn report_claims(kb: &Kb<'_>, fix: bool) -> Result<()> {
     Ok(())
 }
 
+/// The claims no Claude Code session can be found from — a process's (`host:pid`), a worktree opened
+/// outside Claude Code, an unbound agent id — which the Sessions tab's history no longer lists (the
+/// Sessions tab design: "the unattributed-holders list, which moves to Doctor"). Reported, never a
+/// failure; a daemon too old to answer is said, not fatal.
+fn report_unattributed(kb: &Kb<'_>) {
+    match kb.unattributed_claims() {
+        Ok(held) if held.is_empty() => println!("task claims held by no session: none"),
+        Ok(held) => {
+            println!("task claims held by no session: {}", held.len());
+            for h in &held {
+                println!("  {}  {}  by {}", h.uid, h.title, h.owner);
+            }
+        }
+        Err(e) => println!("task claims held by no session: cannot tell ({e})"),
+    }
+}
+
 /// What only the process holding the database has.
 pub(crate) struct Host<'a> {
     pub(crate) db: &'a Db,
@@ -292,6 +309,7 @@ pub(crate) fn run(
     }
 
     report_claims(kb, fix)?;
+    report_unattributed(kb);
 
     let swept = match (host, fix) {
         (Some(h), true) if health.vector_tables > 0 => {

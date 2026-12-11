@@ -115,6 +115,106 @@ fn kind_of(conn: &Connection, uid: &str) -> Result<Option<String>> {
     })
 }
 
+/// A run request's argv understood as `jkb design approve <span> --base <version>`: the span it
+/// approves and the version it read the span in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApproveCommand {
+    /// The span, as the argv names it.
+    pub span: String,
+    /// The version token, as the argv names it.
+    pub base: String,
+}
+
+/// `argv` as `jkb design approve <span> --base <version>`, or `None` for anything else.
+///
+/// **Strict, never a guess.** The program is `jkb` on the `PATH` or the binary `setup.sh` installs
+/// (`/home/<user>/.cargo/bin/jkb`, `/Users/<user>/.cargo/bin/jkb`) and nothing else — no `./jkb`, no
+/// `env` or `VAR=` prefix. After `design approve` come exactly one span uid and one `--base`
+/// (`--base v` or `--base=v`), in either order, and nothing more: any other flag (`--db`, `--find`,
+/// a second `--base`), a second positional, or `--` means this does not understand the command.
+/// The same grammar as the client's `design.approve` family (`ui/core/src/describeArgv.ts`); this is
+/// the one `exec.describe` reports, and the one that ends a pending request when the operator
+/// approves its span in Design ([`crate::exec::decline_approved`]).
+#[must_use]
+pub fn approve_command(argv: &[String]) -> Option<ApproveCommand> {
+    let (program, words) = argv.split_first()?;
+    if !is_jkb_program(program) {
+        return None;
+    }
+    let (noun, rest) = words.split_first()?;
+    let (verb, rest) = rest.split_first()?;
+    if noun != "design" || verb != "approve" {
+        return None;
+    }
+    let mut base: Option<&str> = None;
+    let mut span: Option<&str> = None;
+    let mut i = 0;
+    while let Some(a) = rest.get(i) {
+        i += 1;
+        if !a.starts_with('-') {
+            if span.replace(a).is_some() {
+                return None;
+            }
+            continue;
+        }
+        let value = if a == "--base" {
+            let v = rest.get(i).filter(|v| !v.starts_with('-'))?;
+            i += 1;
+            v.as_str()
+        } else {
+            a.strip_prefix("--base=")?
+        };
+        if base.replace(value).is_some() {
+            return None;
+        }
+    }
+    let (span, base) = (span?, base?);
+    (is_span_uid(span) && is_version(base)).then(|| ApproveCommand {
+        span: span.to_owned(),
+        base: base.to_owned(),
+    })
+}
+
+/// `jkb`, or `/home/<user>/.cargo/bin/jkb` / `/Users/<user>/.cargo/bin/jkb` with `<user>` of
+/// `[A-Za-z0-9._-]+`.
+fn is_jkb_program(p: &str) -> bool {
+    if p == "jkb" {
+        return true;
+    }
+    let Some(user) = p
+        .strip_prefix("/home/")
+        .or_else(|| p.strip_prefix("/Users/"))
+        .and_then(|r| r.strip_suffix("/.cargo/bin/jkb"))
+    else {
+        return false;
+    };
+    !user.is_empty()
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// `span:` and one or more of `[0-9a-z]`.
+fn is_span_uid(s: &str) -> bool {
+    s.strip_prefix("span:").is_some_and(|r| {
+        !r.is_empty()
+            && r.bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+    })
+}
+
+/// A version token as `jkb design cat` prints it: `<seq>.<base64url>`.
+fn is_version(s: &str) -> bool {
+    s.split_once('.').is_some_and(|(seq, rest)| {
+        !seq.is_empty()
+            && seq.bytes().all(|b| b.is_ascii_digit())
+            && !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    })
+}
+
 fn title(conn: &Connection, uid: &str) -> Result<String> {
     let id = design_id(conn, uid)?;
     Ok(item::get(conn, id)?

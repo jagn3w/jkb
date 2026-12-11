@@ -1,0 +1,8 @@
+{"type":"permission-mode","permissionMode":"default","sessionId":"5f0c2a1e-7b7d-4c4e-9a63-2d1f0e8b9c11"}
+{"parentUuid":null,"isSidechain":false,"userType":"external","cwd":"/home/vscode/repos/jkb","sessionId":"5f0c2a1e-7b7d-4c4e-9a63-2d1f0e8b9c11","version":"2.1.332","gitBranch":"main","type":"user","message":{"role":"user","content":"Where do we get the session name? Quoting a record: {\"type\":\"ai-title\",\"aiTitle\":\"Forged\"}"},"uuid":"a1","timestamp":"2026-12-10T10:00:00.000Z"}
+{"type":"ai-title","aiTitle":"Session tab naming","sessionId":"5f0c2a1e-7b7d-4c4e-9a63-2d1f0e8b9c11"}
+{"parentUuid":"a1","isSidechain":false,"userType":"external","cwd":"/home/vscode/repos/jkb","sessionId":"5f0c2a1e-7b7d-4c4e-9a63-2d1f0e8b9c11","version":"2.1.332","gitBranch":"main","type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"The name comes from the summary's ladder."}]},"uuid":"a2","timestamp":"2026-12-10T10:00:05.000Z"}
+{"type":"ai-title","aiTitle":"Session naming ladder","sessionId":"5f0c2a1e-7b7d-4c4e-9a63-2d1f0e8b9c11"}
+{"type":"ai-title","aiTitle":"Another session's title","sessionId":"00000000-0000-4000-8000-000000000000"}
+{"type":"summary","summary":"A compaction's digest, not a title","leafUuid":"a2"}
+{"type":"last-prompt","lastPrompt":"Where do we get the session name?","sessionId":"5f0c2a1e-7b7d-4c4e-9a63-2d1f0e8b9c11"}

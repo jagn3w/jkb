@@ -78,8 +78,6 @@ export class TerminalSession implements Member {
       theme: themeFromTokens(),
     });
     this.term.loadAddon(this.fitAddon);
-    // Ctrl+` belongs to the app (it toggles the drawer), not to the program in the terminal.
-    this.term.attachCustomKeyEventHandler((e) => !(e.ctrlKey && e.key === "`"));
     this.term.onData((data) => this.send(data));
     this.term.onResize(({ cols, rows }) => {
       const id = this.run.id;
@@ -189,6 +187,21 @@ export class TerminalSession implements Member {
    */
   start(spec: TerminalSpec, options: { readonly override?: boolean } = {}): Promise<void> {
     return this.run.start(spec, options);
+  }
+
+  /**
+   * What runs in the terminal's foreground (main's `TerminalHost.foreground`): a program's name,
+   * `null` when the shell itself is, or `undefined` when that could not be told or nothing runs.
+   */
+  async foreground(): Promise<string | null | undefined> {
+    const id = this.run.id;
+    if (id === undefined) return undefined;
+    try {
+      const answer = await window.jkb.terminal.foreground(id);
+      return answer.ok ? answer.value : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /** End the program (the tab is closing), and answer how that went; the screen stays and says so. */

@@ -276,6 +276,23 @@ pub struct Written {
     /// The span a `design.span` made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<String>,
+    /// Approved spans the write split by inserting text strictly inside them. Absent when none, so
+    /// an older reader sees the answer it always did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split: Vec<SpanSplit>,
+}
+
+/// An approved span an insertion split ([`design::SpanSplit`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpanSplit {
+    /// The span split: it keeps its id, approval and staging over the approved words before the
+    /// first insertion.
+    pub span: String,
+    /// The new PROPOSED spans over the inserted text, in text order.
+    pub inserted: Vec<String>,
+    /// The new spans over the approved words after each insertion, carrying a copy of the approval
+    /// and staging, in text order.
+    pub approved: Vec<String>,
 }
 
 fn written(uid: String, w: design::Written) -> Written {
@@ -285,6 +302,15 @@ fn written(uid: String, w: design::Written) -> Written {
         version: w.version.token(),
         demoted: w.demoted,
         span: w.span,
+        split: w
+            .split
+            .into_iter()
+            .map(|s| SpanSplit {
+                span: s.span,
+                inserted: s.inserted,
+                approved: s.approved,
+            })
+            .collect(),
     }
 }
 
@@ -633,6 +659,46 @@ pub fn approve(
         Approver::Claude(principal.label.clone())
     };
     Ok(design::approve(conn, meta, span, base, &approver)?.into())
+}
+
+/// An approval, committed, and then the run requests it answered ended: what `design.approve` and
+/// `design.approve_selection` both run, so neither arm can approve without ending them.
+///
+/// `approve` runs in its own write transaction. Once it has committed and the approver is the
+/// operator — declining is the operator's alone — every pending `jkb design approve` request for
+/// the span it approved is declined in a **second** transaction
+/// ([`jkb_core::exec::decline_approved`]), including when the span was already approved. Two
+/// transactions, so `jkb undo` can still take the approval back: a decline has no undo, and the
+/// bare undo reaches past it to the approval (the decline stays). A decline that fails does not
+/// fail the approval, which stands: it comes back as a warning.
+///
+/// # Errors
+/// The approval's refusal.
+pub fn approve_then_end_requests<F>(
+    db: &jkb_core::Db,
+    actor: &str,
+    principal: &Principal,
+    now: i64,
+    approve: F,
+) -> Result<(Span, Vec<String>), ApiError>
+where
+    F: FnOnce(&Connection, &WriteMeta) -> Result<Span, ApiError> + Send + 'static,
+{
+    let span = db.write_txn_with(actor, approve)?;
+    let mut warnings = Vec::new();
+    if principal.is_operator() {
+        let uid = span.uid.clone();
+        if let Err(e) = db.write_txn_with(actor, move |c, m| -> Result<_, ApiError> {
+            Ok(jkb_core::exec::decline_approved(c, m, &uid, now)?)
+        }) {
+            warnings.push(format!(
+                "{} is approved, but the pending `jkb design approve` requests for it could not \
+                 be declined: {}",
+                span.uid, e.message
+            ));
+        }
+    }
+    Ok((span, warnings))
 }
 
 /// One comment in a thread.

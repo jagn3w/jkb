@@ -25,6 +25,7 @@ import type {
   ThreadAnnouncement,
 } from "@jkb/core";
 
+import type { ContainerOutput, ContainerRunEvent, ContainerRunView } from "./containerRun";
 import type { TerminalEnd, TerminalEvent, TerminalInfo, TerminalResult, TerminalRoots, TerminalSpec } from "./terminal";
 
 /** The IPC channels the bridge uses. One name per call, never built at runtime. */
@@ -37,6 +38,7 @@ export const BRIDGE_CHANNELS = {
   terminalResize: "jkb:terminal:resize",
   terminalClose: "jkb:terminal:close",
   terminalAck: "jkb:terminal:ack",
+  terminalForeground: "jkb:terminal:foreground",
   /** main → renderer: a terminal's output or exit. */
   terminalEvent: "jkb:terminal:event",
   designSubscribe: "jkb:design:subscribe",
@@ -44,14 +46,24 @@ export const BRIDGE_CHANNELS = {
   /** main → renderer: a design topic's update, gap or error. */
   designEvent: "jkb:design:event",
   containerStatus: "jkb:container:status",
-  containerSpec: "jkb:container:spec",
+  containerRun: "jkb:container:run",
+  containerRuns: "jkb:container:runs",
+  containerStop: "jkb:container:stop",
+  containerOutput: "jkb:container:output",
+  /** main → renderer: a Container action's run started, wrote output, or ended. */
+  containerEvent: "jkb:container:event",
   notifySubscribe: "jkb:notify:subscribe",
   notifyUnsubscribe: "jkb:notify:unsubscribe",
   /** main → renderer: a session's notification moved, or the feed's standing changed. */
   notifyEvent: "jkb:notify:event",
   sessionsPlace: "jkb:sessions:place",
+  sessionsSweep: "jkb:sessions:sweep",
+  /** main → renderer: a sweep main ran because the container came up has finished. */
+  sessionsSwept: "jkb:sessions:swept",
   execRun: "jkb:exec:run",
   execPreview: "jkb:exec:preview",
+  execPrefetched: "jkb:exec:prefetched",
+  execRecheck: "jkb:exec:recheck",
   execLog: "jkb:exec:log",
   execSubscribe: "jkb:exec:subscribe",
   execUnsubscribe: "jkb:exec:unsubscribe",
@@ -83,6 +95,11 @@ export interface TerminalBridge {
   close(id: number): Promise<TerminalResult<TerminalEnd>>;
   /** The renderer drew `chars` of the terminal's output (flow control, `FLOW`). */
   ack(id: number, chars: number): void;
+  /**
+   * What runs in the terminal's foreground: a program's name, or `null` when the shell itself is
+   * (idle at its prompt). What a shell's × asks about before it ends anything.
+   */
+  foreground(id: number): Promise<TerminalResult<string | null>>;
   /** Hear every terminal event for this window. Returns the unsubscribe. */
   onEvent(listener: (event: TerminalEvent) => void): () => void;
 }
@@ -126,10 +143,18 @@ export interface ContainerBridge {
   /** `run.sh --status`: what the container is, its image's labels and its drift. */
   status(): Promise<ContainerResult<ContainerStatus>>;
   /**
-   * The host terminal that runs `action` (the kit's `run.sh` with that action's one flag), for the
-   * renderer to open in the integrated terminal so its output streams there.
+   * Run `action` (the kit's `run.sh` with that action's one flag) headless in main: its row once it
+   * started, or why it was not run (no kit, another action running).
    */
-  spec(action: ContainerAction): Promise<ContainerResult<TerminalSpec>>;
+  run(action: ContainerAction): Promise<ContainerResult<ContainerRunView>>;
+  /** *Stop* a running action: SIGTERM, then SIGKILL; its exit ends its row and frees the next action. */
+  stop(id: number): Promise<ContainerResult<ContainerRunView>>;
+  /** The kept runs' rows, newest first. */
+  runs(): Promise<readonly ContainerRunView[]>;
+  /** A run's output as main keeps it, for *Output*. */
+  output(id: number): Promise<ContainerResult<ContainerOutput>>;
+  /** Hear each run start, write output and end. Returns the unsubscribe. */
+  onEvent(listener: (event: ContainerRunEvent) => void): () => void;
 }
 
 /**
@@ -162,7 +187,23 @@ export interface SessionsBridge {
    * read from git's files by main. Only directories under the repos mount are looked at.
    */
   place(cwd: string): Promise<TerminalResult<GitPlace>>;
+  /**
+   * The container's session sweep (`jkb notify sweep`, run headless in the container by main), now
+   * (*Check again*), or the one running. Re-read the registry after it: a session it proved ended is
+   * Ended.
+   */
+  sweep(): Promise<SweepAnswer>;
+  /**
+   * Hear each sweep main runs by itself, when the container comes up (at app start, or later, or after
+   * a rebuild or restart): re-read the registry. Returns the unsubscribe.
+   */
+  onSwept(listener: (answer: SweepAnswer) => void): () => void;
 }
+
+/** What a sweep did: the sessions whose process it proved gone and ended, or why it did not finish. */
+export type SweepAnswer =
+  | { readonly ok: true; readonly ended: readonly string[] }
+  | { readonly ok: false; readonly error: string; readonly ended?: readonly string[] };
 
 /** What Run would do for a request now (main's `ExecRunner.preview`): shown before Run is clicked. */
 export interface ExecPreview {
@@ -203,7 +244,28 @@ export interface ExecPreview {
   readonly verdict?: { readonly state: "match" } | { readonly state: "no_repo" } | { readonly state: "changed"; readonly message: string };
   /** Why Run would not start now, when it would not. Run is disabled while there is one. */
   readonly problem?: string;
+  /**
+   * This preview, as Run must name it: main runs a request only for its latest preview, so a click
+   * cannot act on another request's preview, or on one *Check again* has replaced.
+   */
+  readonly nonce?: string;
+  /**
+   * When main last checked this preview (ms since the epoch): computed in full, or re-checked — the
+   * tree still the one it showed, the program file unchanged.
+   */
+  readonly checkedAt?: number;
+  /** When its base, diff and program file were computed in full; `checkedAt` when it was not re-checked since. */
+  readonly computedAt?: number;
 }
+
+/**
+ * The cheap re-check of a prefetched preview (main's `ExecRunner.recheck`): it `holds` (the same
+ * preview, checked now), or what changed and the preview computed again. Either way `preview` carries
+ * the request's latest nonce, which Run must name.
+ */
+export type ExecRecheck =
+  | { readonly holds: true; readonly preview: ExecPreview }
+  | { readonly holds: false; readonly changed: readonly string[]; readonly preview: ExecPreview };
 
 /** A program file as the queue shows it: read without following a link, capped. */
 export type ProgramFile = (
@@ -258,12 +320,21 @@ export interface ExecBridge {
   /** What Run would do now. Changes nothing. */
   preview(id: string): Promise<TerminalResult<ExecPreview>>;
   /**
+   * The preview main computed ahead of *Review & run* (it prefetches each pending request's), or
+   * `null`. Shown at once, but Run waits for `recheck` to confirm it.
+   */
+  prefetched(id: string): Promise<TerminalResult<ExecPreview | null>>;
+  /** Re-check the preview on screen (`nonce`): the tree and the program file; recomputed if either moved. */
+  recheck(id: string, nonce: string): Promise<TerminalResult<ExecRecheck>>;
+  /**
    * Run request `id`, headless in main: what started, or why nothing did (refused, expired, already
    * run, a spawn that failed).
    * `shown` is what its preview showed (`hostDir`, and `program` for a host run): if the request now
    * resolves to anything else, it is refused rather than run somewhere the operator was not shown.
+   * `preview` is that preview's `nonce`: anything but the request's latest is answered with an error
+   * and nothing runs.
    */
-  run(id: string, shown: { readonly hostDir: string; readonly program?: string }): Promise<TerminalResult<ExecStarted>>;
+  run(id: string, shown: { readonly hostDir: string; readonly program?: string; readonly preview: string }): Promise<TerminalResult<ExecStarted>>;
   /** Request `id`'s whole log (its last 8 MiB), read by main from the path main names: *Open full log*. */
   log(id: string): Promise<TerminalResult<ExecLog>>;
   /**

@@ -105,11 +105,13 @@ STUB
     # THE FORWARDER STUB stands in for `$JKB_HOOK_BIN exec forward`: it records its arguments, prints
     # a line (which must land in the forwarder's log, not on the entrypoint's stdout), and then ends
     # the supervise loop that started it by killing its parent -- the loop is `while :`, and a test
-    # that left one behind per boot would leak a process per row.
+    # that left one behind per boot would leak a process per row. It records that parent, so the test
+    # can see the loop is gone.
     mkdir -p "$t/home"
     cat >"$t/bin/forward" <<'STUB'
 #!/bin/sh
 printf '%s\n' "$*" >>"$JKB_FWD_RECORD"
+printf '%s\n' "$PPID" >>"$JKB_FWD_RECORD.loop"
 echo FORWARDER-OUTPUT
 kill "$PPID"
 STUB
@@ -118,19 +120,31 @@ STUB
     # Waits up to 5s for the backgrounded loop to run the stub once.
     forwarded() { i=0; while [ ! -s "$t/forwarded" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done
                   cat "$t/forwarded" 2>/dev/null; }
+    # Waits up to 5s for every loop the stub ran under to be gone; prints those still running.
+    loops_left() { [ -e "$t/forwarded.loop" ] || return 0; i=0; while [ "$i" -lt 50 ]; do
+                       left=""; while read -r p; do kill -0 "$p" 2>/dev/null && left="$left $p"; done \
+                           <"$t/forwarded.loop"
+                       [ -z "$left" ] && break; sleep 0.1; i=$((i+1)); done; printf '%s' "${left# }"; }
 
-    run_ep() { # run_ep [accept]
+    # NO FORWARDER UNLESS ONE IS NAMED, and never the environment's. A boot that reaches its handover
+    # starts a `while :` loop that outlives this test, so only the rows about the forwarder start one,
+    # with the stub that ends it, and wait for it to end. Every other boot runs with JKB_HOOK_BIN
+    # UNSET: inherited, it would be the image's pinned binary, and the loop it started -- retrying a
+    # real `exec forward` every 10 s against a marker this test deletes -- would run until the
+    # container stops (measured: one such orphan, from init-firewall.sh's self-test, ran for days).
+    run_ep() { # run_ep [accept] [forwarder]
         rm -f "$t/verdict"
-        JKB_EGRESS_VERDICT="$t/verdict" JKB_EGRESS_ACCEPT_UNFILTERED="${1:-0}" \
+        if [ -n "${2:-}" ]; then set -- "${1:-0}" "JKB_HOOK_BIN=$2"; else set -- "${1:-0}" -u JKB_HOOK_BIN; fi
+        JKB_EGRESS_VERDICT="$t/verdict" JKB_EGRESS_ACCEPT_UNFILTERED="$1" \
             JKB_REAPER="$t/bin/reaper" JKB_NS_MARKER="$t/nsmarker" JKB_NS_DIR="$t/ns" \
-            JKB_HOOK_BIN="$t/bin/forward" HOME="$t/home" \
-            PATH="$t/bin:$PATH" bash "$0" echo BECAME-THE-COMMAND 2>"$t/err"
+            HOME="$t/home" PATH="$t/bin:$PATH" \
+            env "${@:2}" bash "$0" echo BECAME-THE-COMMAND 2>"$t/err"
     }
     export JKB_EGRESS_VERDICT="$t/verdict"
 
     stub allowlisted "allowlist raised"
     rm -f "$t/reaped"
-    eq "an allowlisted kernel execs the command"    "$(run_ep)" "BECAME-THE-COMMAND"
+    eq "an allowlisted kernel execs the command"    "$(run_ep 0 "$t/bin/forward")" "BECAME-THE-COMMAND"
     eq "...and says nothing on stderr"              "$(wc -c <"$t/err" | tr -d ' ')" "0"
     # THE HANDOVER GOES THROUGH A REAPER. `sleep` as PID 1 never wait()s, so every orphan
     # reparented to it stayed a zombie for ever (README.md, "The measurements this is built
@@ -148,13 +162,11 @@ STUB
        "$(forwarded)" "exec forward"
     eq "...whose output goes to ~/.jkb/logs/exec-forward.log" \
        "$(grep -c FORWARDER-OUTPUT "$t/home/.jkb/logs/exec-forward.log" 2>/dev/null)" "1"
+    eq "...and leaves no loop behind"               "$(loops_left)" ""
     rm -f "$t/forwarded"
     # Without JKB_HOOK_BIN the boot still hands over -- the forwarder is a convenience the hook path
     # backs up, not a boundary -- and says why no forwarder runs.
-    eq "a boot without JKB_HOOK_BIN still execs the command" \
-       "$(rm -f "$t/verdict"; JKB_EGRESS_VERDICT="$t/verdict" JKB_REAPER="$t/bin/reaper" \
-            JKB_NS_MARKER="$t/nsmarker" JKB_NS_DIR="$t/ns" HOME="$t/home" PATH="$t/bin:$PATH" \
-            env -u JKB_HOOK_BIN bash "$0" echo BECAME-THE-COMMAND 2>"$t/err")" "BECAME-THE-COMMAND"
+    eq "a boot without JKB_HOOK_BIN still execs the command" "$(run_ep)" "BECAME-THE-COMMAND"
     eq "...and says no forwarder runs"              "$(grep -c 'no run-request forwarder' "$t/err")" "1"
 
     # DELETE-FIRST, WHICH IS THE HALF THAT CANNOT BE INFERRED FROM A HAPPY PATH. A marker in the
@@ -165,7 +177,7 @@ STUB
     printf 'pid=pid:[1] mnt=mnt:[1]\n' > "$t/nsmarker"
     stub unfiltered "IPv6 is unfiltered"
     rm -f "$t/forwarded"
-    run_ep >/dev/null 2>&1
+    run_ep 0 "$t/bin/forward" >/dev/null 2>&1
     eq "a boot that REFUSES leaves no stale marker behind" \
        "$([ -e "$t/nsmarker" ] && echo present || echo absent)" "absent"
     # ...and starts no forwarder: it is started after the egress gate, beside the handover.
@@ -213,6 +225,9 @@ STUB
     # was accepted.
     stub "" "irrelevant"
     eq "...but it does not cover an unknown state"  "$(run_ep 1 >/dev/null; echo $?)" "1"
+
+    # Every loop a boot here started has ended: one left behind outlives the test.
+    eq "the self-test leaves no forwarder loop running" "$(loops_left)" ""
 
     echo
     [ "$fails" -eq 0 ] || { printf '\033[31m%d failed\033[0m\n' "$fails"; exit 1; }

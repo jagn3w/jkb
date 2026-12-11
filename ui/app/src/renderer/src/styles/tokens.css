@@ -57,7 +57,7 @@
   --radius: 4px;
   --hairline-width: 1px;
   --topbar-height: 40px;
-  --drawer-bar-height: 30px;
+  --terminal-bar-height: 30px;
 
   /* The integrated terminal: the page's own ground, so a terminal reads as part of the app. */
   --terminal-bg: #ffffff;
@@ -89,6 +89,24 @@
   /* Motion. */
   --motion: 150ms;
   --ease: cubic-bezier(0.2, 0, 0, 1);
+
+  /*
+   * The three interaction looks (the shell design, "A link and an explanation look different, and
+   * nothing else reacts to the pointer"), each used for one thing only; the classes are looks.css's.
+   *   link: goes somewhere. Full ink, a solid underline, the pointer; ↗ when it leaves the tab.
+   *   explanation: waits behind a dotted underline in the muted ink, with the help cursor. The only
+   *     thing that opens a hover card: after --look-explain-delay, and also on keyboard focus.
+   *   button: acts here. Its own frame. It goes nowhere and opens no hover card.
+   */
+  --look-link-ink: var(--ink);
+  --look-link-line: solid;
+  --look-link-cursor: pointer;
+  --look-link-leaves: " ↗";
+  --look-explain-ink: var(--ink-muted);
+  --look-explain-line: dotted;
+  --look-explain-cursor: help;
+  --look-explain-delay: 400ms;
+  --look-button-frame: var(--hairline-width) solid var(--hairline);
 }
 
 @media (prefers-color-scheme: dark) {

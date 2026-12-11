@@ -1,7 +1,7 @@
 //! The tab shell without a window: its navigation rules, and what it renders.
 //
 // The renderer modules are bundled with esbuild (JSX included) and rendered to a string with
-// react-dom/server, so the four tabs and their panes are checked with neither Electron nor a DOM.
+// react-dom/server, so the five tabs and their panes are checked with neither Electron nor a DOM.
 // Clicking through them in the real app is `smoke.test.mjs`'s job.
 
 import assert from "node:assert/strict";
@@ -40,10 +40,10 @@ async function load(entry, contents) {
 const src = path.join(here, "..", "src", "renderer", "src");
 const { TABS, DEFAULT_TAB, isTabId, tabForKey } = await load(path.join(src, "tabs.ts"));
 
-test("four tabs, in the order the design names them: the Executions tab folded into Sessions", () => {
+test("five tabs, in the order the design names them: Executions folded into Sessions, and Shells replaced the drawer", () => {
   assert.deepEqual(
     TABS.map((t) => t.label),
-    ["Design", "Workflows", "Container", "Sessions"],
+    ["Design", "Workflows", "Container", "Sessions", "Shells"],
   );
   assert.equal(isTabId("executions"), false, "a remembered Executions tab opens the default instead");
   assert.equal(DEFAULT_TAB, "design");
@@ -55,18 +55,20 @@ test("four tabs, in the order the design names them: the Executions tab folded i
 test("arrows wrap, Home/End jump, and other keys are not tab keys", () => {
   assert.equal(tabForKey("design", "ArrowRight"), "workflows");
   assert.equal(tabForKey("container", "ArrowRight"), "sessions");
-  assert.equal(tabForKey("sessions", "ArrowRight"), "design", "wraps forward");
-  assert.equal(tabForKey("design", "ArrowLeft"), "sessions", "wraps back");
+  assert.equal(tabForKey("sessions", "ArrowRight"), "shells");
+  assert.equal(tabForKey("shells", "ArrowRight"), "design", "wraps forward");
+  assert.equal(tabForKey("design", "ArrowLeft"), "shells", "wraps back");
   assert.equal(tabForKey("container", "Home"), "design");
-  assert.equal(tabForKey("workflows", "End"), "sessions");
+  assert.equal(tabForKey("workflows", "End"), "shells");
   assert.equal(tabForKey("design", "a"), undefined);
   assert.equal(tabForKey("design", "2"), undefined, "a digit alone is typing, not navigation");
 });
 
-test("Cmd/Ctrl+1…4 picks a tab by position, and nothing past the last", () => {
+test("Cmd/Ctrl+1…5 picks a tab by position, and nothing past the last", () => {
   assert.equal(tabForKey("design", "1", { mod: true }), "design");
   assert.equal(tabForKey("design", "4", { mod: true }), "sessions");
-  assert.equal(tabForKey("design", "5", { mod: true }), undefined);
+  assert.equal(tabForKey("design", "5", { mod: true }), "shells");
+  assert.equal(tabForKey("design", "6", { mod: true }), undefined);
   assert.equal(tabForKey("design", "0", { mod: true }), undefined);
   assert.equal(tabForKey("design", "ArrowRight", { mod: true }), undefined);
 });
@@ -91,7 +93,9 @@ test("the shell renders every tab and pane, with only the active pane shown", as
       },
       container: {
         status: () => assert.fail("container.status during render"),
-        spec: () => assert.fail("container.spec during render"),
+        run: () => assert.fail("container.run during render"),
+        runs: () => assert.fail("container.runs during render"),
+        onEvent: () => assert.fail("container.onEvent during render"),
       },
       notify: {
         subscribe: () => assert.fail("notify.subscribe during render"),
@@ -99,6 +103,8 @@ test("the shell renders every tab and pane, with only the active pane shown", as
       },
       sessions: {
         place: () => assert.fail("sessions.place during render"),
+        sweep: () => assert.fail("sessions.sweep during render"),
+        onSwept: () => assert.fail("sessions.onSwept during render"),
       },
     },
     innerHeight: 800,
@@ -106,30 +112,38 @@ test("the shell renders every tab and pane, with only the active pane shown", as
   };
   try {
     const html = render();
-    for (const id of ["design", "workflows", "container", "sessions"]) {
+    for (const id of ["design", "workflows", "container", "sessions", "shells"]) {
       assert.match(html, new RegExp(`role="tab"[^>]*id="tab-${id}"`), `tab ${id}`);
       assert.match(html, new RegExp(`id="pane-${id}"`), `pane ${id}`);
     }
     assert.match(html, /id="tab-container"[^>]*aria-selected="true"/, "the remembered tab is selected");
+    // The app's one hover card: once, at the root after the shell, outside every pane and scroller.
+    assert.equal((html.match(/class="explain-card"/g) ?? []).length, 1, "one card for the whole app");
+    assert.match(html, /<div class="explain-card" aria-hidden="true" hidden=""><\/div>$/, "the root's last child, outside every pane");
     assert.match(html, /id="pane-container"(?![^>]*hidden)[^>]*>/, "its pane is shown");
     assert.match(html, /id="pane-design"[^>]*hidden/, "the others are hidden");
     assert.match(html, /data-state="checking"/, "the daemon's status starts unknown");
-    // The terminal drawer (D53.10): present and folded, with nothing to start a terminal in until
+    // *Back*, beside it in the top bar: nothing to go back to when the window opens.
+    assert.match(html, /<button type="button" class="back-button" disabled="" title="Nothing to go back to" aria-label="Back">← Back<\/button><button type="button" class="daemon-status"/);
+    // No bottom drawer: shells have their own tab, empty, with nothing to start a shell in until
     // main has said where terminals run.
-    assert.match(html, /class="drawer-toggle"[^>]*aria-expanded="false"/, "the drawer starts folded");
-    assert.match(html, /id="terminal-drawer-body"[^>]*hidden/, "its body is hidden");
+    assert.doesNotMatch(html, /drawer-toggle|terminal-drawer/, "no drawer under the tabs");
+    assert.match(html, /id="pane-shells"[^>]*hidden[^>]*>[\s\S]*<section class="shells-tab terminal-pane" aria-label="Shells">/, "the Shells tab's pane");
+    assert.match(html, /No shells open\./);
     assert.match(html, /aria-label="New terminal"[^>]*disabled/, "no new terminal before the roots are known");
     assert.doesNotMatch(html, /terminal-popover/, "no popover");
     // The Sessions pane, where every session the app launches runs, is in the Sessions tab, empty.
     assert.match(html, /id="pane-sessions"[\s\S]*<section class="terminal-pane" aria-label="Session terminal">/, "the session terminal pane");
     assert.match(html, /No session terminal/);
-    // It is mounted on the stage under the header's fixed slot, with no session yet; what shows
-    // instead (Loading sessions…) covers it, and nothing unmounts it.
+    // It is mounted on the stage under the header's and the sub-tab row's fixed slots, with no
+    // session yet; what shows instead (Loading sessions…) covers it, and nothing unmounts it. Beside
+    // it the needs-you rail, which keeps its width when nothing needs the operator.
     assert.match(
       html,
-      /<div class="session-header-slot"><\/div><div class="session-stage"><section class="terminal-pane"[\s\S]*?<div class="sessions-list stage-cover">/,
+      /<div class="session-header-slot"><\/div><div class="session-subtabs-slot"><\/div><div class="session-body"><div class="session-stage"><section class="terminal-pane"[\s\S]*?<div class="sessions-list stage-cover">/,
       "the pane is on the stage, covered by the empty state",
     );
+    assert.match(html, /<aside class="needs-rail" aria-label="Needs you"><p class="muted rail-empty">Nothing needs you<\/p><\/aside>/);
     assert.doesNotMatch(html, /aria-label="Session terminals"/, "the chip strip selects; the pane has no tab row of its own");
     // The Design tab (D53.4): the design tree on the left, empty until the designs are listed —
     // which the bridge is asked for from an effect, never during render.
@@ -156,12 +170,10 @@ test("the shell renders every tab and pane, with only the active pane shown", as
     assert.doesNotMatch(html, /needs-dot/, "no dot before the records are read");
     assert.doesNotMatch(html, /id="tab-sessions"[^>]*aria-describedby/);
     assert.doesNotMatch(html, /id="tab-executions"/, "no Executions tab: it folded into Sessions");
-    // The Sessions tab's Timeline overlay (the Executions tab's timeline until it folded in): mounted
-    // and hidden, its overview asked for from an effect, never during render.
-    assert.match(html, /role="dialog" aria-label="Timeline" hidden/);
-    assert.match(html, /<section[^>]*class="timeline-pane"[^>]*aria-label="Timeline"/);
-    assert.match(html, /role="radiogroup" aria-label="Scope"/);
-    assert.match(html, /Loading…/);
+    // A session's history is its History sub-tab now, not an overlay: nothing of it is mounted
+    // before a session is picked, and there is no overview of every session nor uid boxes.
+    assert.doesNotMatch(html, /aria-label="Timeline"/, "no history overlay");
+    assert.doesNotMatch(html, /aria-label="Scope"/, "no overview of every session, and no uid boxes: a history opens from its session");
   } finally {
     delete globalThis.window;
   }
@@ -174,13 +186,24 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
     path.join(src, "timeline-entry.tsx"),
     `import { renderToString } from "react-dom/server";
      import { takenByRow } from "@jkb/core";
-     import { PlanChart, SessionLanes, SessionsOverview, TaskTimelineView } from "./executions/TimelinePane";
+     import { PlanChart, SessionHistory, TaskTimelineView, olderNotice } from "./executions/TimelinePane";
      import { MachinePanel } from "./workflows/MachinePanel";
      const panel = (f, selection) =>
        renderToString(<MachinePanel graph={f.task.graph} selection={selection} taken={takenByRow(f.task.timeline.visited)} onSelect={() => {}} />);
+     const history = (f, view) =>
+       renderToString(
+         <SessionHistory timeline={f.session} naming={{ name: "Write the parser", card: undefined }} nowMs={f.now} offsetMin={0} view={view}
+           onView={() => {}} onRefresh={() => {}} onJump={() => {}} onMore={() => {}} />,
+       );
      export const render = (f) => ({
-       overview: renderToString(<SessionsOverview overview={f.overview} onOpen={() => {}} />),
-       session: renderToString(<SessionLanes timeline={f.session} nowMs={f.now} onTask={() => {}} />),
+       older: renderToString(
+         <SessionHistory timeline={f.session} naming={{ name: "Write the parser", card: undefined }} nowMs={f.now} offsetMin={0} view="journal"
+           onView={() => {}} onRefresh={() => {}} onJump={() => {}} onMore={() => {}}
+           notice={olderNotice({ cut: "none" })} moreFailed="the daemon went away" />,
+       ),
+       journal: history(f, "journal"),
+       tasks: history(f, "tasks"),
+       lanes: history(f, "lanes"),
        task: renderToString(<TaskTimelineView view={f.task} />),
        review: panel(f, { kind: "state", machine: "workflow", name: "review" }),
        edge: panel(f, { kind: "edge", machine: "workflow", from: "implement", event: "submit_work" }),
@@ -190,7 +213,7 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
   );
   const H = 3_600_000;
   const T = 1_800_000_000_000;
-  const ev = (over) => ({ at_ms: T, source: "workflow", id: 1, task: "task:a", event: "submit_work", from: "implement", to: "review", actor: "swarm-implementer@agent-x", role: "implementer", reason: null, detail: null, ...over });
+  const ev = (over) => ({ at_ms: T, source: "workflow", id: 1, task: "task:a", event: "submit_work", from: "implement", to: "review", actor: "swarm-implementer@agent-x", role: "implementer", reason: null, detail: null, refused: false, argv: null, outcome: null, exit: null, duration_ms: null, design: null, subject: null, quote: null, ...over });
   const summary = { session: "s-1", state: "live", cwd: "/w", started_at_ms: T - H, ended_at_ms: null, claims: 1, last_event_ms: T, stalled: true, stalled_for_ms: 31 * 60_000 };
   const state = (name, initial = false) => ({ name, initial, settled: false, awaits_input: false, next_role: null, next_step: null });
   const edge = (from, event, to) => ({ from, event, to, reconciled: false, guarded: false, planned: false, roles: [], fired_by: "implementer", guard: null, command: null });
@@ -228,10 +251,11 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
       summary,
       tasks: [{ uid: "task:a", title: "Task A", status: "needs_review", holds_claim: true, claimed_at_ms: T - H, bound_agents: ["agent-x"] }],
       events: [
-        ev({ source: "session", task: null, event: "start", at_ms: T - H, from: null, to: null }),
+        ev({ source: "session", task: null, event: "start", at_ms: T - H, from: null, to: null, actor: "s-1", role: null }),
         ev({}),
-        ev({ source: "exec_request", id: 9, at_ms: T + 1 }),
-      ],
+        ev({ source: "exec", id: 9, task: null, event: "finished", argv: ["./scripts/check.sh"], outcome: "exited", exit: 1, duration_ms: 125_000, at_ms: T + 1 }),
+        ev({ source: "landing_v9", id: 10, at_ms: T + 2 }),
+      ].reverse(),
       next: null,
     },
     task: {
@@ -268,18 +292,38 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
   };
   // React marks where adjacent text nodes meet; the words are what is asserted.
   const html = Object.fromEntries(Object.entries(render(f)).map(([k, v]) => [k, v.replaceAll("<!-- -->", "")]));
-  // The overview: the stalled session says for how long; the process's claim is listed, not dropped.
-  assert.match(html.overview, /data-stalled="true"/);
-  assert.match(html.overview, /stalled 31m/);
-  assert.match(html.overview, /Unattributed holders/);
-  assert.match(html.overview, /build-host:42/);
-  // A session: a lane for its own starts and one per task, and a tick per event.
-  assert.match(html.session, /aria-label="Swimlanes"/);
-  assert.equal((html.session.match(/class="lane-track"/g) ?? []).length, 2);
-  assert.equal((html.session.match(/class="lane-tick"/g) ?? []).length, 3);
-  // A source this app does not know (a newer jkb serve's) is drawn, neutrally.
-  assert.match(html.session, /class="lane-tick" data-source="other"/);
-  assert.match(html.session, /data-holds="true"/);
+  // A session's history: named by its work, never its id; stalled as an explained alert.
+  assert.match(html.journal, /<h2>Write the parser<\/h2>/);
+  assert.doesNotMatch(html.journal, /s-1/, "no session id on screen");
+  assert.match(html.journal, /class="explained"[^>]*><span class="journal-alert">stalled 31m<\/span>/);
+  assert.match(html.journal, /aria-label="Its tasks"[\s\S]*Task A — needs review — since/);
+  // Newest first, each row a sentence: a failed run is an alert with its Output link (in this tab, no ↗:
+  // a link that leaves the tab carries `data-leaves`, and looks.css draws its ↗).
+  const rows = [...html.journal.matchAll(/<li class="journal-row"[^>]*>([\s\S]*?)<\/li>/g)].map((m) => m[0]);
+  assert.equal(rows.length, 4);
+  assert.match(rows[0], /Landing v9: submit work/, "a source this app does not know is kept, by its names");
+  assert.match(rows[1], /data-alert="true"[\s\S]*Ran <\/span><code>\.\/scripts\/check\.sh<\/code><span> — exit 1 in 2m[\s\S]*class="link journal-link">Output<\/button>/);
+  assert.match(rows[2], /Work submitted for review by implementer<\/span><span> — <\/span><em>Task A<\/em>[\s\S]*class="link journal-link" data-leaves="true">Task<\/button>/);
+  assert.match(rows[3], /data-muted="true"[\s\S]*Session started/);
+  // The chips and the view toggle; no hover anywhere but on explained text.
+  for (const chip of ["Moves", "Reviews", "Runs", "Prompts", "Problems"]) assert.match(html.journal, new RegExp(`aria-pressed="true">${chip}</button>`));
+  assert.match(html.journal, /role="radio" aria-checked="true"[^>]*>Journal</);
+  for (const view of ["journal", "tasks", "lanes"]) assert.doesNotMatch(html[view], / title="/, `${view}: no title hovers`);
+  // By task: a block for the held task, and one for the session's own rows.
+  assert.equal((html.tasks.match(/class="journal-block"/g) ?? []).length, 2);
+  // Lanes: a lane per block, a mark per row, a legend, hour ticks and a day band.
+  assert.equal((html.lanes.match(/class="lanes-track"/g) ?? []).length, 2);
+  assert.equal((html.lanes.match(/class="explained explained-mark lane-mark" style="left:[^"]+" data-kind="[^"]+"(?: data-alert="true")? tabindex="0" aria-describedby="[^"]+">/g) ?? []).length, 4, "a mark is explained by its event's sentence, so it has the explanation look");
+  assert.doesNotMatch(html.lanes, /class="lane-mark lane-mark-legend explained-mark"/, "the legend's marks open nothing");
+  assert.match(html.lanes, /aria-label="Legend"/);
+  assert.match(html.lanes, /class="lanes-tick"/);
+  assert.match(html.lanes, /class="lanes-day"/);
+  // Served by an older jkb serve: the history still shows, with one line saying what it lacks; and a
+  // failed *Load older events* says why rather than doing nothing.
+  assert.match(html.older, /class="muted journal-notice" role="status">This jkb serve is older than the app: runs and prompts need a newer jkb serve\.<\/p>/);
+  assert.equal((html.older.match(/<li class="journal-row"/g) ?? []).length, 4);
+  assert.match(html.older, /class="journal-failed" role="status">Cannot read older events: the daemon went away<\/p>/);
+  assert.doesNotMatch(html.journal, /journal-notice|journal-failed/, "a current daemon says nothing");
   // A task: its path inked and counted over its strategy's machine, and the override it took listed.
   assert.match(html.task, /class="machine-edge"[^>]*data-visited="true"/);
   assert.match(html.task, /submit_work ×2/);
@@ -294,8 +338,9 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
   // override — one row whatever its destination — is summed, under the rows the picture omits.
   assert.match(html.review, /aria-label="Not drawn"[\s\S]*review --override--&gt; \(stated\)[\s\S]*taken ×3/);
   assert.match(html.review, /the operator names the destination/);
-  assert.match(html.edge, /<dt>taken<\/dt><dd>×2<\/dd>/);
-  assert.match(html.edge, /<dt>fired by<\/dt><dd>implementer<\/dd>/);
+  // Each fact's label explains itself.
+  assert.match(html.edge, /<dt><span class="explained" tabindex="0" aria-describedby="[^"]+">taken<span id="[^"]+" class="explain-text" hidden="">How many times this task has made this move\.<\/span><\/span><\/dt><dd>×2<\/dd>/);
+  assert.match(html.edge, /<dt><span class="explained" tabindex="0" aria-describedby="[^"]+">fired by<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span><\/dt><dd>implementer<\/dd>/);
   // A folded step is counted against its source on the marker's panel.
   assert.match(html.marker, /review<\/button><span class="muted"> · unguarded · implementer · taken ×1<\/span>/);
   assert.match(html.marker, /implement<\/button><span class="muted"> · unguarded · implementer<\/span>/, "an untaken source has no count");
@@ -303,7 +348,8 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
   assert.match(html.task, /design --approve_design--&gt; implement ×1/);
   // A step folded into an observed marker is inked on the marker, not lost from the picture.
   assert.match(html.task, /class="machine-marker" data-visited="true"/);
-  assert.match(html.task, /observed_landed ← implement, review\ntaken ×1/);
+  // No native hover on the picture: a step's, a move's or a marker's facts are in its panel.
+  assert.doesNotMatch(html.task, /<title>/);
   // A plan: hourly bins, stacked, through now.
   assert.match(html.plan, /aria-label="Plan progress by hour"/);
   assert.equal((html.plan.match(/<g transform="translate/g) ?? []).length, 4, "four hours, the last running to now");
@@ -327,12 +373,12 @@ test("each picker's selection and the drawn graph are described in one sentence,
   assert.match(both, /<p class="muted" data-describes="agent-set"><span class="workflows-describe-label">task-swarm<\/span> A swarm of builders\.<\/p>/);
   assert.match(
     both,
-    /<p class="muted" data-describes="strategy" title="A written design goes straight to implementation\."><span class="workflows-describe-label">mine · v2<\/span> The coordinator lands\.<\/p>/,
+    /<p class="muted" data-describes="strategy"><span class="explained" tabindex="0" aria-describedby="[^"]+"><span class="workflows-describe-label">mine · v2<\/span><span id="[^"]+" class="explain-text" hidden="">How its tasks move: A written design goes straight to implementation\.<\/span><\/span> The coordinator lands\.<\/p>/,
   );
-  // An older daemon: no agent-set sentence and no graph sentence, so no such line and no tooltip.
+  // An older daemon: no agent-set sentence and no graph sentence, so no such line and no explanation.
   const older = strip(sentences({ agentSet: "task-swarm", agentSetLine: undefined, strategy: { ...strategy, graph: undefined } }));
   assert.doesNotMatch(older, /data-describes="agent-set"/);
-  assert.match(older, /data-describes="strategy">/);
+  assert.match(older, /data-describes="strategy"><span class="workflows-describe-label">/);
   assert.equal(sentences({ agentSet: "task-swarm", agentSetLine: undefined, strategy: undefined }), "");
 
   const state = (name, initial = false) => ({ name, initial, settled: false, awaits_input: false, next_role: null, next_step: null });
@@ -349,19 +395,22 @@ test("each picker's selection and the drawn graph are described in one sentence,
     role_ops: {},
   };
   const bar = strip(lifecycle(graph));
-  assert.match(bar, /<span class="muted lifecycle-note" title="design → implement" data-describes="graph">A written design goes straight to implementation\.<\/span>/);
+  assert.match(
+    bar,
+    /<span class="muted lifecycle-note" data-describes="graph"><span class="explained" tabindex="0" aria-describedby="[^"]+">A written design goes straight to implementation\.<span id="[^"]+" class="explain-text" hidden="">The steps a task goes through, in order: design → implement\.<\/span><\/span><\/span>/,
+  );
   assert.match(bar, /<span class="muted lifecycle-note">autonomous<\/span>/);
-  assert.match(strip(lifecycle({ ...graph, path: null })), /<span class="muted lifecycle-note" data-describes="graph">/, "no path, no tooltip");
+  assert.match(strip(lifecycle({ ...graph, path: null })), /<span class="muted lifecycle-note" data-describes="graph">A written design/, "no path, no explanation");
 });
 
 // Which answer may land (the Timeline pane's `asks.ts`), without a window.
 test("asks are numbered per scope, a stale page is dropped, and showing the tab re-reads unless a link shows it", async () => {
   const { ask, latest, newAsks, onLinked, onShown, pageApplies } = await load(path.join(src, "executions", "asks.ts"));
-  // An overview in flight, then a task asked for: the overview's answer still lands.
+  // A session in flight, then a task asked for: the session's answer still lands.
   const asks = newAsks();
-  const overview = ask(asks, "sessions");
+  const session = ask(asks, "session");
   const task = ask(asks, "task");
-  assert.equal(latest(asks, "sessions", overview), true, "another scope's ask does not strand it");
+  assert.equal(latest(asks, "session", session), true, "another scope's ask does not strand it");
   assert.equal(latest(asks, "task", task), true);
   assert.equal(latest(asks, "task", ask(asks, "task") - 1), false, "a newer ask in the same scope does");
 
@@ -394,19 +443,27 @@ test("asks are numbered per scope, a stale page is dropped, and showing the tab 
 
 // The Sessions workspace's pieces, rendered from fixtures of what `session.summary` and `exec.*`
 // answer (the decoders are ui/core's; the rules are sessions-workspace.test.mjs's).
-test("the workspace renders a chip, the fixed header with its holds, Agents & rules, and a review whose Run the keyboard cannot press", async () => {
+test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Agents & rules, the rail, and a review whose Run the keyboard cannot press", async () => {
   const { render } = await load(
     path.join(src, "workspace-entry.tsx"),
     `import { renderToString } from "react-dom/server";
-     import { Chip, MoreSessions, SessionHeader } from "./tabs/SessionsTab";
+     import { Chip, MoreSessions, SessionHeader, SubTabRow } from "./tabs/SessionsTab";
      import { AgentsRules } from "./sessions/AgentsRules";
-     import { ReviewRun } from "./executions/RequestsPane";
+     import { WorkPage } from "./sessions/WorkPage";
+     import { railOf } from "./sessions/work";
+     import { NeedsRail, ReviewRun } from "./executions/RequestsPane";
      export const render = (f) => ({
        chip: renderToString(<Chip row={f.row} name="Write the parser" selected ink={{ kind: "stalled", text: "stalled 40m" }} dot onPick={() => {}} onDrop={undefined} />),
        ended: renderToString(<Chip row={{ ...f.row, live: false }} name="Old" selected={false} ink={{ kind: "ended" }} dot={false} onPick={() => {}} onDrop={() => {}} />),
-       header: renderToString(<SessionHeader row={f.row} card={f.card} name="Write the parser" need={{ kind: "requests", count: 1 }} onRole={() => {}} onTimeline={() => {}} onHolds={() => {}} onTask={() => {}} />),
+       header: renderToString(<SessionHeader row={f.row} card={f.card} name="Write the parser" need={{ kind: "input" }} count={2} onRole={() => {}} />),
+       unread: renderToString(<SessionHeader row={f.row} card={{ ...f.card, branch: null }} name="Write the parser" need={undefined} count={0} onRole={() => {}} />),
+       named: renderToString(<SessionHeader row={f.row} card={{ ...f.card, name: { rung: "operator", name: "Parser work" } }} name="Parser work" need={undefined} count={0} onRole={() => {}} onRename={async () => undefined} />),
+       subtabs: renderToString(<SubTabRow sub="work" badges={{ terminal: { kind: "count", n: 2, alert: true }, history: { kind: "dot" } }} onPick={() => {}} />),
+       work: renderToString(<WorkPage card={f.card} selected={undefined} onSelect={() => {}} onDesign={() => {}} onTimeline={() => {}} />),
        rules: renderToString(<AgentsRules card={f.card} onTask={() => {}} />),
-       more: renderToString(<MoreSessions live={[]} groups={[{ label: "Today", rows: [{ ...f.row, session: "e", live: false, endedAt: 1, endReason: "gone", cwd: "/gone" }] }]} older={[]} cards={new Map()} places={new Map([["/gone", { ok: false, gone: true }]])} name={() => "Ended one"} truncated={false} onFurther={() => {}} onPick={() => {}} onClose={() => {}} />),
+       rail: renderToString(<NeedsRail session={f.row.session} rail={railOf({ session: f.row.session, open: [], ended: [], unseen: () => false, card: f.card })} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
+       empty: renderToString(<NeedsRail session={f.row.session} rail={{ requests: [], tasks: [], failures: [], count: 0 }} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
+       more: renderToString(<MoreSessions live={[]} stale={[{ ...f.row, session: "quiet", seenAt: Date.UTC(2026, 8, 28, 12) }]} groups={[{ label: "Today", rows: [{ ...f.row, session: "e", live: false, endedAt: 1, endReason: "gone", cwd: "/gone" }] }]} older={[]} cards={new Map()} places={new Map([["/gone", { ok: false, gone: true }]])} name={() => "Ended one"} truncated={false} onFurther={() => {}} onPick={() => {}} onClose={() => {}} />),
        review: renderToString(<ReviewRun request={f.request} onClose={() => {}} />),
      });`,
   );
@@ -424,7 +481,10 @@ test("the workspace renders a chip, the fixed header with its holds, Agents & ru
     repeated_rounds: 2,
     repeated_scope: "file",
   };
-  const hold = (uid, title, claimed) => ({ uid, title, status: "in_progress", phase: "implement", claimed, claimed_at_ms: 1, bound_agents: [], strategy, unreadable: null });
+  const hold = (uid, title, claimed, over = {}) => ({
+    uid, title, status: "in_progress", phase: "implement", claimed, claimed_at_ms: 1, bound_agents: [], strategy, unreadable: null,
+    branch: null, onto: null, lead: null, pr: null, waits_on: [], review_rounds: 0, ...over,
+  });
   const f = {
     row: { session: S, live: true, holders: [], cwd: "/w", startedAt: 1, seenAt: 2, endedAt: null, endReason: null, notify: null, needsInput: false, prompt: null },
     card: {
@@ -433,7 +493,11 @@ test("the workspace renders a chip, the fixed header with its holds, Agents & ru
       branch: "task/parser",
       repo: "jkb",
       prompt: null,
-      holds: [hold("task:b", "Bound only", false), hold("task:a", "Write the parser", true), hold("task:c", "Third", true)],
+      holds: [
+        hold("task:b", "Bound only", false, { branch: "swarm-task/g", onto: "fleet/x", lead: "task:a" }),
+        hold("task:a", "Write the parser", true, { branch: "swarm-task/g", onto: "fleet/x", lead: "task:a", pr: 83, waits_on: [{ uid: "task:d", title: "The lexer" }] }),
+        hold("task:c", "Approve me", true, { phase: "design_review", branch: "task/c" }),
+      ],
       agents: [
         { agent_id: null, agent_type: null, role: "coordinator", role_from: "credential", grant: null, task: null, task_title: null, live: false, last_event_ms: null },
         { agent_id: "ag1", agent_type: "implementer", role: "implementer", role_from: "agent_type", grant: null, task: "task:a", task_title: "Write the parser", live: true, last_event_ms: null },
@@ -448,29 +512,89 @@ test("the workspace renders a chip, the fixed header with its holds, Agents & ru
   try {
     // React marks text-node boundaries with comments; the assertions read the text as shown.
     const out = Object.fromEntries(Object.entries(render(f)).map(([k, h]) => [k, h.replaceAll("<!-- -->", "")]));
-    assert.match(out.chip, /needs-dot/, "the dot");
+    // Every explained element says its text to a screen reader: aria-describedby names a node that is there.
+    for (const [k, h] of Object.entries(out)) {
+      const explained = [...h.matchAll(/<span class="explained[^"]*"[^>]*>/g)].map((m) => m[0]);
+      for (const tag of explained) {
+        const id = /aria-describedby="([^"]+)"/.exec(tag)?.[1];
+        assert.ok(id !== undefined, `${k}: ${tag} has no aria-describedby`);
+        assert.ok(h.includes(`<span id="${id}" class="explain-text" hidden="">`), `${k}: ${tag} names no description`);
+      }
+      assert.doesNotMatch(h, /explain-card|role="tooltip"/, `${k}: no card of its own`);
+      // Every description node is `hidden`: no box, and out of every accessible name.
+      for (const m of h.matchAll(/<span id="[^"]+" class="explain-text"([^>]*)>/g)) assert.equal(m[1], ' hidden=""', `${k}: a description that is not hidden`);
+    }
+    // A chip's accessible name is its words, never its explanations: hidden nodes are left out of a
+    // name, so the name is the text with them removed (what the accessibility tree computes).
+    const nameOf = (html) =>
+      html
+        .replace(/<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span>/g, "")
+        .replace(/<[^>]+>/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+    const chipButton = /<button[^>]*class="chip-pick"[^>]*>([\s\S]*?)<\/button>/.exec(out.chip)[1];
+    assert.equal(nameOf(chipButton), "Write the parserstalled 40m", "the chip says its name and state, not the explanations");
+    assert.match(chipButton, /<span class="explained chip-name" aria-describedby="[^"]+">Write the parser<span id/, "the name cuts itself: it is the explained element");
+    const subtabs = nameOf(out.subtabs);
+    assert.doesNotMatch(subtabs, /wait on you|you have not opened/, "a sub-tab's name leaves its badge's explanation out");
+    assert.match(out.chip, /<span class="explained explained-mark" aria-describedby="[^"]+"><span class="needs-dot" aria-label="needs you"><\/span><span id="[^"]+" class="explain-text" hidden="">This session needs you/, "the dot, explained");
     assert.match(out.chip, /data-ink="stalled"/);
-    assert.match(out.chip, /stalled 40m/);
-    assert.match(out.chip, /title="Write the parser\n0f8fad5b/, "the uuid only in a tooltip");
+    assert.match(out.chip, /<span class="explained" aria-describedby="[^"]+"><span class="chip-stalled">stalled 40m<\/span><span id="[^"]+" class="explain-text"/, "stalled, explained");
+    assert.doesNotMatch(out.chip, / title=|0f8fad5b/, "no native tooltip, and no uuid");
     assert.doesNotMatch(out.chip, /chip-drop/, "a live chip has no ×");
     assert.match(out.ended, /aria-label="Drop Old from the strip"/, "an ended chip's × drops the chip");
-    // The header: claimed holds first, two shown, "+N" for the rest; the need said in words.
+    // The header: one line — name · role summary · branch · "N need you" — then the ⋯ menu. No task
+    // rows, no History button: those are sub-tabs now.
     assert.match(out.header, /coordinator, 1 agent, design-reviewed/);
-    assert.match(out.header, /task\/parser/);
-    assert.match(out.header, /1 run request waiting/);
-    assert.match(out.header, /Write the parser — implement[\s\S]*Third — implement[\s\S]*\+1/);
-    assert.doesNotMatch(out.header, /Bound only/, "the bound-only hold is past the two shown");
-    // Agents & rules: the operator read as you; the coordinator lands under this strategy.
-    assert.match(out.rules, /the container credential, attested per call/);
-    assert.match(out.rules, /approves designs: <span><strong class="you">you<\/strong><\/span>/);
-    assert.match(out.rules, /lands: <span><strong class="you">you<\/strong><\/span><span>, coordinator<\/span>/);
-    assert.match(out.rules, /aria-current="step">implement</, "the phase path marks the current phase");
-    assert.match(out.rules, /\(bound only\)/);
-    assert.doesNotMatch(out.rules, /<li>land<\/li>/, "it may land, so it need not ask");
-    assert.match(out.rules, /<li>approve designs<\/li>/);
+    assert.match(out.header, /<code class="session-branch">task\/parser<\/code>/, "the checkout's own branch");
+    assert.match(out.header, /<span class="needs-text"><span class="explained" tabindex="0" aria-describedby="[^"]+">2 need you/);
+    assert.match(out.header, /needs your input/);
+    assert.match(out.header, /aria-label="Session menu">⋯<\/button>/);
+    assert.doesNotMatch(out.header, /session-holds|History/);
+    // The name says where it came from, on hover; the uuid is only in that card and under Copy id.
+    assert.match(out.header, /<h2><span class="explained session-name" tabindex="0" aria-describedby="[^"]+">Write the parser<span id="[^"]+" class="explain-text" hidden="">Write the parser\. Named after the task it claims, with 2 more/, "the full name, then where it came from");
+    assert.doesNotMatch(out.header, new RegExp(S), "the uuid is under Copy id, not on the page");
+    assert.match(out.named, /The name you gave this session/);
+    assert.doesNotMatch(out.named, /Named after/);
+    // Without a reading of the checkout, never one task's branch: how many its claimed tasks are on.
+    assert.match(out.unread, /2 branches/);
+    assert.doesNotMatch(out.unread, /task\/c|swarm-task\/g/);
+    assert.doesNotMatch(out.unread, /need you/);
+    // The sub-tab row, with a count or a dot.
+    assert.match(out.subtabs, /role="tablist" aria-label="Session"/);
+    assert.match(out.subtabs, /Terminal<span class="explained" aria-describedby="[^"]+"><span class="subtab-count" data-alert="true">2<\/span><span id="[^"]+" class="explain-text" hidden="">2 things wait on you/, "a count explains itself");
+    assert.match(out.subtabs, /aria-selected="true"[^>]*>Work</);
+    assert.match(out.subtabs, /History<span class="explained explained-mark" aria-describedby="[^"]+"><span class="needs-dot"/);
+    assert.match(out.subtabs, /Agents &amp; rules<\/button>/);
+    // Work: the landing branch with its PR, the group's branch with its implementer, the task rows.
+    assert.match(out.work, /Lands on<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span> <code>fleet\/x<\/code><span class="muted"> · <span class="explained" tabindex="0" aria-describedby="[^"]+">PR #83<span id="[^"]+" class="explain-text"/);
+    assert.match(out.work, /<code>swarm-task\/g<\/code><span class="muted"> · <span class="explained" tabindex="0" aria-describedby="[^"]+">implementer working ←<span id="[^"]+" class="explain-text"/, "the group's state explains itself");
+    assert.match(out.work, /●[\s\S]*Write the parser[\s\S]*implementing[\s\S]*implementer ←[\s\S]*waits on The lexer/);
+    assert.match(out.work, /○[\s\S]*Bound only/);
+    assert.match(out.work, /Not landing anywhere yet[\s\S]*Approve me[\s\S]*awaiting design approval[\s\S]*waiting on you<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span>: approve its design/);
+    assert.match(out.work, /class="phase-bar"(?:(?!<\/span><\/span>)[\s\S])*data-done="true"/, "the bar marks the steps done");
+    // Agents & rules: each fact once. One strategy block for three tasks, "you" in plain ink.
+    assert.match(out.rules, /<summary>design-reviewed · 3 tasks<\/summary>/);
+    assert.equal((out.rules.match(/<details/g) ?? []).length, 1, "one block per strategy, not per task");
+    assert.match(out.rules, /<details class="rules-block" open="">/, "the only block opens by default");
+    assert.match(out.rules, /approves designs: you</);
+    assert.match(out.rules, /lands: you, coordinator</);
+    assert.doesNotMatch(out.rules, /class="you"/, "red is only for waiting on you");
+    assert.match(out.rules, /designing<\/li><li>awaiting design approval<\/li><li>implementing/, "the phase path in plain words");
+    assert.match(out.rules, /<strong>coordinator<\/strong><span class="muted"> · container credential<\/span> <span class="explained" tabindex="0" aria-describedby="[^"]+">ⓘ<span id="[^"]+" class="explain-text" hidden="">the container credential, checked on each call\./, "the credential on the line, its provenance behind the ⓘ");
+    assert.match(out.rules, /class="agents-grid" role="table"/);
+    assert.match(out.rules, /implementer<span class="agent-live"> ←<\/span>/);
+    assert.match(out.rules, /<p class="must-ask">run requests · approve designs · grant reviewers<\/p>/, "it may land, so it need not ask");
+    // The rail: the task waiting on you; with nothing, it says so.
+    assert.match(out.rail, /Approve me<\/button><span class="needs-text">waiting on you: approve its design/);
+    assert.doesNotMatch(out.rail, /Write the parser/, "nothing else");
+    assert.match(out.empty, /Reading run requests…/, "before the requests are read, it says so rather than that nothing waits");
+    assert.doesNotMatch(out.empty, /Nothing needs you/);
     // More sessions: a session whose directory is gone is greyed and says it cannot be resumed.
     assert.match(out.more, /data-gone="true"/);
     assert.match(out.more, /directory gone: cannot be resumed/);
+    assert.match(out.more, /Not seen since/, "a week-unseen live session is listed apart, not as ended");
+    assert.match(out.more, /not seen since /);
     // The review: the summary from the grammar, the full argv, and Run disabled until the preview
     // loads, out of the tab order.
     assert.match(out.review, /Push task\/parser → origin/);
@@ -480,3 +604,4 @@ test("the workspace renders a chip, the fixed header with its holds, Agents & ru
     delete globalThis.window;
   }
 });
+

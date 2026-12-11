@@ -1,33 +1,5 @@
-/* The integrated terminal (D53.10): the bottom drawer, its tabs, and the Sessions pane. */
+/* The integrated terminal (D53.10): the Sessions pane, the Shells tab, their tabs and chrome. */
 
-.terminal-drawer {
-  position: relative;
-  border-top: var(--hairline-width) solid var(--hairline);
-  background: var(--bg);
-  min-width: 0;
-}
-
-.drawer-resize {
-  position: absolute;
-  top: -3px;
-  left: 0;
-  right: 0;
-  height: 6px;
-  cursor: ns-resize;
-  z-index: 1;
-}
-
-.drawer-bar {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  height: var(--drawer-bar-height);
-  padding: 0 var(--space-2);
-  min-width: 0;
-  font-size: var(--text-sm);
-}
-
-.drawer-toggle,
 .terminal-action,
 .terminal-close {
   appearance: none;
@@ -41,29 +13,10 @@
   white-space: nowrap;
 }
 
-.drawer-toggle:hover,
 .terminal-action:hover:not(:disabled),
 .terminal-close:hover {
   background: var(--surface-hover);
   color: var(--ink);
-}
-
-.drawer-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  font-weight: 500;
-  color: var(--ink);
-}
-
-.drawer-toggle .chevron {
-  width: 10px;
-  color: var(--ink-muted);
-}
-
-.drawer-toggle .count {
-  color: var(--ink-muted);
-  font-weight: 400;
 }
 
 .terminal-action:disabled {
@@ -141,15 +94,6 @@
   color: var(--alert);
 }
 
-.drawer-body {
-  position: relative;
-  border-top: var(--hairline-width) solid var(--hairline);
-}
-
-.drawer-body[hidden] {
-  display: none;
-}
-
 .drawer-empty {
   margin: 0;
   padding: var(--space-3);
@@ -175,24 +119,29 @@
   background: var(--terminal-bg);
 }
 
-
 /*
- * The Sessions pane: a fixed-height bar over a body that fills the rest, so the body's size (and
- * every session's cols and rows) depends on the window alone, never on which session shows.
+ * The Sessions pane and the Shells tab: a fixed-height bar over a body that fills the rest, so the
+ * body's size (and every terminal's cols and rows) depends on the window alone, never on which
+ * terminal shows.
  */
 .terminal-pane {
   display: grid;
-  grid-template-rows: var(--drawer-bar-height) minmax(0, 1fr);
+  grid-template-rows: var(--terminal-bar-height) minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
   background: var(--terminal-bg);
+}
+
+.shells-tab {
+  position: relative;
+  height: 100%;
 }
 
 .pane-terminal-bar {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  height: var(--drawer-bar-height);
+  height: var(--terminal-bar-height);
   padding: 0 var(--space-2);
   min-width: 0;
   overflow: hidden;
@@ -205,6 +154,10 @@
   flex: 1;
 }
 
+.shells-bar .terminal-tabs {
+  flex: 0 1 auto;
+}
+
 .pane-terminal-body {
   position: relative;
   min-width: 0;
@@ -212,3 +165,44 @@
   overflow: hidden;
 }
 
+/*
+ * The confirm before ending something that may be working (`ConfirmEnd`): modal over the window,
+ * so nothing under it resizes.
+ */
+.confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--bg) 40%, transparent);
+}
+
+.confirm-end {
+  max-width: 460px;
+  padding: var(--space-4);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  background: var(--bg);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 18%);
+}
+
+.confirm-title {
+  margin: 0 0 var(--space-2);
+  font-weight: 600;
+}
+
+.confirm-detail {
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.confirm-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.confirm-buttons [data-kind="keep"] {
+  font-weight: 600;
+}

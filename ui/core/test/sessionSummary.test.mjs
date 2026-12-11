@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { decodeExecDescription, decodeSessionSummaries, execOps, ROLE_FROM_CONTAINER_DEFAULT, sessionLabel, sessionSummaryOp } from "../dist/index.js";
+import { decodeExecDescription, decodeSessionSummaries, execOps, ROLE_FROM_CONTAINER_DEFAULT, sessionLabel, sessionRenameOp, sessionSummaryOp } from "../dist/index.js";
 
 const ok = (value) => ({ ok: true, value });
 const S1 = "11111111-aaaa-4bbb-8ccc-000000000001";
@@ -71,6 +71,23 @@ test("session.summary decodes holds, strategies and agents, ignoring a field it 
   assert.equal(c.agents[0].assumed, false, "a live ticket's minter is observed");
   assert.equal(c.agents[1].assumed, false);
 
+  // An older daemon carries no landing facts: each reads as none.
+  assert.deepEqual(
+    [c.holds[0].branch, c.holds[0].onto, c.holds[0].lead, c.holds[0].pr, c.holds[0].waits_on, c.holds[0].review_rounds],
+    [null, null, null, null, [], 0],
+  );
+  const landing = { branch: "swarm-task/a", onto: "fleet/x", lead: "task:lead", pr: 83, waits_on: [{ uid: "task:d", title: "Dep" }], review_rounds: 2 };
+  const withLanding = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ ...card.holds[0], ...landing }] }] }));
+  assert.ok(withLanding.ok);
+  assert.deepEqual(
+    Object.fromEntries(Object.keys(landing).map((k) => [k, withLanding.value[0].holds[0][k]])),
+    landing,
+  );
+  assert.equal(
+    decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ ...card.holds[0], waits_on: [{ uid: 1 }] }] }] })).ok,
+    false,
+    "a malformed dependency is refused",
+  );
   assert.equal(decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ uid: 1 }] }] })).ok, false);
   assert.equal(decodeSessionSummaries(ok({ result: "timeline_sessions", sessions: [] })).ok, false);
   const failedOutcome = { ok: false, error: { code: "invalid", message: "m" } };
@@ -158,4 +175,28 @@ test("exec.describe decodes each reference, and refuses a malformed one", () => 
   assert.equal(decodeExecDescription({ result: "exec_described", description: { ...description, tasks: [{ uid: "task:a" }] } }).ok, false);
   assert.equal(decodeExecDescription({ result: "exec_described", description: { ...description, id: "4" } }).ok, false);
   assert.equal(decodeExecDescription({ result: "exec_request", request: {} }).ok, false);
+});
+
+// Where each name came from is said by the app's `explain.ts` (`nameSource`), tested in the app's
+// explain.test.mjs against these same rungs.
+test("the operator's name, Claude's title and the first message are rungs of their own", () => {
+  const label = (name) => sessionLabel({ name, summary }, () => "");
+  for (const [name, shown] of [
+    [{ rung: "operator", name: "Parser work" }, "Parser work"],
+    [{ rung: "claude_title", title: "Fix the lexer" }, "Fix the lexer"],
+    [{ rung: "first_message", text: "please fix the lexer" }, "please fix the lexer"],
+  ]) {
+    const d = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, name }] }));
+    assert.ok(d.ok, JSON.stringify(d));
+    assert.deepEqual(d.value[0].name, name);
+    assert.equal(label(d.value[0].name), shown);
+  }
+  assert.equal(decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, name: { rung: "operator" } }] })).ok, false);
+  // A *New prompt*'s recorded title is never spelled "New: …" (Rust never chooses it now).
+  assert.equal(label({ rung: "prompt", launch: "new", design: "d", design_title: "Sessions", title: "New", subject: null, quote: null }), "New");
+});
+
+test("session.rename names the session; an empty name clears it", () => {
+  assert.deepEqual(sessionRenameOp(S1, "Parser work"), { op: "session.rename", session: S1, name: "Parser work" });
+  assert.deepEqual(sessionRenameOp(S1, ""), { op: "session.rename", session: S1, name: "" });
 });

@@ -74,7 +74,7 @@ export interface Member {
 }
 
 /**
- * One placement's terminals and their one size: the drawer's, or the Sessions pane's. The provider
+ * One placement's terminals and their one size: the Shells tab's, or the Sessions pane's. The provider
  * says which terminals belong to it and which one is visible; the placement's view reports its
  * area's size changes (`changed`) and each terminal reports its xterm opening (`opened`).
  */

@@ -30,16 +30,27 @@
 //! `SessionEnd` sends `session.ended`, every `notify.event` marks its process running, and the same
 //! sweep ends the processes it proves gone (`session.list`, `session.gone`) — the only way a killed
 //! `claude` or a restarted container, which send no `SessionEnd` (measured), is ever recorded as ended.
+//! `jkb notify sweep` runs that same sweep on request, with no session starting (the app runs it in
+//! the container at its start and from the Sessions tab's *Check again*).
+//!
+//! **And what the session is called** (the Sessions design's name ladder): the main agent's prompt,
+//! turn end and start send `session.observe` last — the prompt's first line, and Claude Code's own
+//! title from the payload's `session_title` or the transcript ([`title`]).
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use jkb_api::{ApiError, Backend, HookEvent, Inbox, Request, Response};
+use jkb_api::{ApiError, Backend, ErrorCode, GoneRow, HookEvent, Inbox, Request, Response};
 use jkb_fsm::Fact;
 
 use crate::NotifyCmd;
+
+mod owner;
+mod title;
+
+pub(crate) use owner::{owner_id, owner_in};
 
 /// How long the hook waits to connect to the daemon.
 pub const CONNECT: Duration = Duration::from_millis(200);
@@ -66,7 +77,8 @@ const LOG_CAP_BYTES: u64 = 256 * 1024;
 /// Run a `jkb notify` verb. `hook` never fails: it logs its failures rather than returning them.
 ///
 /// # Errors
-/// `sessions`: the daemon could not be reached or refused.
+/// `sessions`: the daemon could not be reached or refused. `sweep`: the daemon could not be reached,
+/// or a step of the sweep failed or ran out of time (each is printed on stderr first).
 pub fn run(cmd: &NotifyCmd, json: bool) -> Result<()> {
     match cmd {
         NotifyCmd::Events => {
@@ -77,8 +89,70 @@ pub fn run(cmd: &NotifyCmd, json: bool) -> Result<()> {
         NotifyCmd::Topic => println!("{}", jkb_core::notify::TOPIC),
         NotifyCmd::Hook => hook(),
         NotifyCmd::Sessions { all, live_ids } => sessions(*all, *live_ids, json)?,
+        NotifyCmd::Sweep => sweep_now(json)?,
     }
     Ok(())
+}
+
+/// `jkb notify sweep`: the `SessionStart` sweep, asked for (the session registry design, "A sweep
+/// can be asked for, not only run at a start"). The hook's own [`sweep`] — the same verdicts, the
+/// same compare-and-set `session.gone`, the same budget measured from this command's start, the same
+/// paging — with no session to exempt, because none is starting.
+fn sweep_now(json: bool) -> Result<()> {
+    let began = Instant::now();
+    let url = crate::remote::daemon_url();
+    // The hook's client: the container credential outside the sandbox, the hook's deadlines.
+    let backend = crate::remote::client(&url, crate::remote::Purpose::Hook)
+        .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    let instance = instance();
+    let swept = sweep(
+        &Edge {
+            began,
+            backend: &backend,
+            // A sweep sends nothing in its own name: no owner, no inbox.
+            owner: String::new(),
+            resume: resume_path(&instance),
+            instance,
+            inbox: None,
+            probe: &crate::owner::pid_alive,
+        },
+        None,
+    );
+    print!("{}", swept_text(&swept, json)?);
+    for failure in &swept.failures {
+        eprintln!("jkb notify sweep: {failure}");
+    }
+    if swept.failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "the sweep did not finish cleanly ({} failure(s) above)",
+            swept.failures.len()
+        )
+    }
+}
+
+/// What `jkb notify sweep` prints: each session whose process row it ended, once, one per line, or
+/// `{"ended": [...]}`. A row, not necessarily the session: another process may still hold it.
+fn swept_text(swept: &Swept, json: bool) -> Result<String> {
+    let mut ended: Vec<&str> = Vec::new();
+    for s in &swept.ended {
+        if !ended.contains(&s.as_str()) {
+            ended.push(s);
+        }
+    }
+    if json {
+        return Ok(format!(
+            "{}\n",
+            serde_json::to_string(&serde_json::json!({ "ended": ended }))?
+        ));
+    }
+    let mut out = String::new();
+    for s in ended {
+        out.push_str(s);
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// `jkb notify sessions`: the session registry, as the daemon holds it.
@@ -196,6 +270,37 @@ struct Ask {
     sweep: bool,
     /// The payload's session, sanitized, or empty.
     session: String,
+    /// What the payload says of the session's name, sent as `session.observe` once [`handle`] has
+    /// read Claude's title from the transcript (I/O, so not here).
+    naming: Option<Naming>,
+}
+
+/// What a payload tells of its session's name (the Sessions design's name ladder, rungs 4 and 5).
+#[derive(Debug, Default, PartialEq)]
+struct Naming {
+    /// `UserPromptSubmit`'s prompt, its first line only: the store keeps the session's first.
+    first_message: Option<String>,
+    /// The payload's `session_title`: the operator's `/rename` inside Claude.
+    title: Option<String>,
+    /// The transcript, where Claude's generated title is ([`title`]).
+    transcript: Option<PathBuf>,
+}
+
+impl Naming {
+    /// The `session.observe` this asks for, with Claude's title: the payload's, else the transcript's.
+    /// `None` when there is nothing to say.
+    fn request(self, session: &str) -> Option<Request> {
+        let claude_title = self.title.or_else(|| {
+            self.transcript
+                .as_deref()
+                .and_then(|p| title::from_transcript(p, session))
+        });
+        (self.first_message.is_some() || claude_title.is_some()).then(|| Request::SessionObserve {
+            session: session.to_owned(),
+            first_message: self.first_message,
+            claude_title,
+        })
+    }
 }
 
 /// The payload, read into what it asks for. `owner` and `instance` are handed in, resolved at the
@@ -233,9 +338,27 @@ fn ask(raw: &str, owner: &str, instance: &str, inbox: Option<&Inbox>) -> Result<
         requests: Vec::new(),
         sweep: event.is_none(),
         session: session.clone(),
+        naming: None,
     };
     if session.is_empty() {
         return Ok(out);
+    }
+    // The main agent's prompts, turns and starts carry what the session is called; a subagent's
+    // (`agent_id`) are its own work, never the session's name.
+    let names_session = matches!(
+        event,
+        None | Some(HookEvent::UserActed | HookEvent::TurnEnded)
+    ) && field("agent_id").is_empty();
+    if names_session {
+        let nonempty = |v: String| (!v.trim().is_empty()).then_some(v);
+        let naming = Naming {
+            first_message: (*event == Some(HookEvent::UserActed))
+                .then(|| field("prompt"))
+                .and_then(|p| jkb_core::claude_session::names::one_line(&p)),
+            title: nonempty(field("session_title")),
+            transcript: nonempty(field("transcript_path")).map(PathBuf::from),
+        };
+        out.naming = (naming != Naming::default()).then_some(naming);
     }
     match event {
         None => out.requests.extend(session_start_request(
@@ -253,6 +376,14 @@ fn ask(raw: &str, owner: &str, instance: &str, inbox: Option<&Inbox>) -> Result<
                 cwd: field("cwd"),
                 owner: owner.to_owned(),
                 instance: instance.to_owned(),
+                // Every event but the end makes the process's row live, and may be what creates it:
+                // the row must then carry the inbox, or results reach the session only on the
+                // operator's next prompt. The end's row is about to be ended; it needs none.
+                inbox: if *event == HookEvent::SessionEnded {
+                    None
+                } else {
+                    inbox.cloned()
+                },
             });
             if *event == HookEvent::SessionEnded {
                 out.requests.push(Request::SessionEnded {
@@ -310,48 +441,6 @@ pub fn session_start_request(
         cwd: field("cwd").to_owned(),
         inbox,
     })
-}
-
-/// The process whose existence answers "is this session still alive?".
-///
-/// Refuses anything it cannot tell apart from this invocation's own short-lived ancestry, and
-/// answers with an empty string when there is nothing trustworthy — which the daemon records, and
-/// a sweep then reads as [`Fact::Unknown`] and leaves alone. Getting this wrong in the other
-/// direction takes a live session's notification off the screen, so the default is to do nothing.
-///
-/// The owner is handed over by the shim (`JKB_HOOK_OWNER`), which measurement shows is the
-/// `claude` process itself. **`jkb` cannot ask for it**: its own parent is the shim, a bash script
-/// that exits milliseconds later, so recording that made every record read as *provably dead* and
-/// the next session's sweep withdrew a live session's pending prompt.
-pub(crate) fn owner_id() -> String {
-    owner_from(
-        std::env::var("JKB_HOOK_OWNER").unwrap_or_default().trim(),
-        std::os::unix::process::parent_id(),
-        std::process::id(),
-    )
-}
-
-/// The owner to send from `instance`: none when there is no instance. A pid means nothing without the
-/// instance it belongs to, and the daemon refuses the pair, so the hook names no process rather than
-/// losing the notification.
-pub(crate) fn owner_in(instance: &str, owner: impl FnOnce() -> String) -> String {
-    if instance.is_empty() {
-        String::new()
-    } else {
-        owner()
-    }
-}
-
-/// The decision itself, with the two pids it must reject handed in, so it can be tested.
-pub(crate) fn owner_from(raw: &str, parent: u32, me: u32) -> String {
-    let Ok(pid) = raw.parse::<u32>() else {
-        return String::new();
-    };
-    // The shim is our parent and dies with this call; so does anything claiming to be us.
-    if pid == 0 || pid == parent || pid == me {
-        return String::new();
-    }
-    pid.to_string()
 }
 
 /// Where this process's pids mean something, as `host[#boot][/pidns]`:
@@ -478,16 +567,66 @@ struct Edge<'a> {
     /// This process's inbox, from the environment.
     inbox: Option<Inbox>,
     probe: &'a dyn Fn(u32) -> Fact,
+    /// Where a sweep that runs out of time leaves the registry page it was on, for the next sweep from
+    /// this instance to resume at ([`resume_path`]); `None` keeps nothing, and every sweep starts at
+    /// the first page.
+    resume: Option<PathBuf>,
+}
+
+/// Where a sweep from `instance` keeps the page to resume at: beside the hook's log, one file per
+/// instance — the host and every container boot page the same registry, but each judges only its own
+/// rows, and one's place in the listing is not another's. `None` for an empty instance, which judges
+/// nothing.
+fn resume_path(instance: &str) -> Option<PathBuf> {
+    if instance.is_empty() {
+        return None;
+    }
+    let name: String = instance
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    Some(log_path().with_file_name(format!("notify-sweep.{name}.cursor")))
+}
+
+/// The page a previous sweep stopped on, if it left one.
+fn resume_from(path: Option<&Path>) -> Option<String> {
+    let cursor = std::fs::read_to_string(path?).ok()?;
+    let cursor = cursor.trim();
+    (!cursor.is_empty()).then(|| cursor.to_owned())
+}
+
+/// Leave `after` for the next sweep to resume at, or — with `None`, a sweep that reached the last
+/// page — nothing, so the next one starts at the first page again. Best-effort: a cursor that cannot
+/// be kept costs a sweep from the start, never a wrong verdict, because every end is a
+/// compare-and-set.
+fn leave_resume(path: Option<&Path>, after: Option<&str>) {
+    let Some(path) = path else { return };
+    match after {
+        Some(cursor) => {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, cursor);
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// One hook invocation. Returns the failures to log — never an error, because nothing a hook can
 /// return reaches anyone but the session it would disturb.
 fn handle(raw: &str, edge: &Edge<'_>) -> Vec<String> {
     let started = edge.began;
-    let ask = match ask(raw, &edge.owner, &edge.instance, edge.inbox.as_ref()) {
+    let mut ask = match ask(raw, &edge.owner, &edge.instance, edge.inbox.as_ref()) {
         Ok(ask) => ask,
         Err(e) => return vec![format!("{e:#}")],
     };
+    // Last, after the event and the registry's start: the name is the least urgent thing a hook
+    // sends, and an older daemon that refuses the op costs only a logged line.
+    if let Some(observe) = ask.naming.take().and_then(|n| n.request(&ask.session)) {
+        ask.requests.push(observe);
+    }
     // The first request always goes; a later one only while it can still finish inside the event's
     // budget.
     let last_start = if ask.sweep {
@@ -502,18 +641,53 @@ fn handle(raw: &str, edge: &Edge<'_>) -> Vec<String> {
             failures.push(format!("{op}: out of time; not sent"));
             continue;
         }
-        if let Err(e) = edge.backend.call(request) {
+        if let Err(e) = call_with_inbox_fallback(edge.backend, request) {
             failures.push(failure(op, &e));
         }
     }
     if ask.sweep {
-        failures.extend(sweep(edge, &ask.session));
+        failures.extend(sweep(edge, Some(&ask.session)).failures);
     }
     failures
 }
 
+/// Sends `request`; if a daemon older than its `inbox` field refuses it as unknown
+/// (`deny_unknown_fields`), sends it once more without the inbox. The event and the start must still be
+/// recorded there — a lost one is what leaves a running session recorded as ended — and an older
+/// daemon could not have kept the inbox anyway. Only that refusal is retried: anything else would hit
+/// the second request too.
+pub(crate) fn call_with_inbox_fallback(
+    backend: &dyn Backend,
+    mut request: Request,
+) -> Result<Response, ApiError> {
+    let refused = match backend.call(request.clone()) {
+        Err(e)
+            if e.code == ErrorCode::BadRequest && e.message.contains("unknown field `inbox`") =>
+        {
+            e
+        }
+        other => return other,
+    };
+    match &mut request {
+        Request::NotifyEvent { inbox, .. } | Request::SessionStarted { inbox, .. }
+            if inbox.is_some() =>
+        {
+            *inbox = None;
+        }
+        _ => return Err(refused),
+    }
+    backend.call(request)
+}
+
 fn failure(op: &str, e: &ApiError) -> String {
     format!("{op}: {:?}: {}", e.code, e.message)
+}
+
+/// What a sweep did: the sessions whose row it ended, in order, and what failed.
+#[derive(Debug, Default)]
+struct Swept {
+    ended: Vec<String>,
+    failures: Vec<String>,
 }
 
 const OUT_OF_TIME: &str = "the sweep ran out of time; the next session resumes it";
@@ -526,13 +700,18 @@ const OUT_OF_TIME: &str = "the sweep ran out of time; the next session resumes i
 /// What each verdict was computed from goes back with its request: the daemon acts only if the record
 /// still names that owner in that instance, so a session resumed since the listing is spared.
 ///
-/// **The invoking session's own registry rows are never judged.** It is running — this is its start —
-/// so an earlier process of it proved dead (it was killed, then resumed) must not leave it recorded as
-/// ended if its own `session.started` was just lost (stage-1 review). A later sweep, from another
-/// session, ends that row, by which time this process's own row is live.
-fn sweep(edge: &Edge<'_>, own: &str) -> Vec<String> {
+/// **The starting session's own registry rows are never judged** (`starting`). It is running — this is
+/// its start — so an earlier process of it proved dead (it was killed, then resumed) must not leave it
+/// recorded as ended if its own `session.started` was just lost (stage-1 review). A later sweep, from
+/// another session, ends that row, by which time this process's own row is live. An asked-for sweep
+/// (`jkb notify sweep`) has no session starting, so it passes `None` and exempts none.
+///
+/// Returns the sessions whose row it ended (a `session.gone` the daemon answered `ended`), in order,
+/// and its failures.
+fn sweep(edge: &Edge<'_>, starting: Option<&str>) -> Swept {
     let started = edge.began;
     let mut failures = Vec::new();
+    let mut ended = Vec::new();
     let out_of_time = |failures: &mut Vec<String>, op: &str| {
         let late = started.elapsed() >= TOTAL;
         if late {
@@ -540,9 +719,10 @@ fn sweep(edge: &Edge<'_>, own: &str) -> Vec<String> {
         }
         late
     };
+    let done = |failures: Vec<String>, ended: Vec<String>| Swept { ended, failures };
 
     if out_of_time(&mut failures, "notify.open_sessions") {
-        return failures;
+        return done(failures, ended);
     }
     match edge.backend.call(Request::NotifyOpenSessions {}) {
         Ok(Response::Sessions { sessions }) => {
@@ -552,7 +732,7 @@ fn sweep(edge: &Edge<'_>, own: &str) -> Vec<String> {
                     continue;
                 }
                 if out_of_time(&mut failures, "notify.gone") {
-                    return failures;
+                    return done(failures, ended);
                 }
                 if let Err(e) = edge.backend.call(Request::NotifyGone {
                     session: record.session,
@@ -567,51 +747,165 @@ fn sweep(edge: &Edge<'_>, own: &str) -> Vec<String> {
         Err(e) => failures.push(failure("notify.open_sessions", &e)),
     }
 
+    sweep_registry(edge, starting, &mut failures, &mut ended, &out_of_time);
+    done(failures, ended)
+}
+
+/// The registry half of [`sweep`]: end the rows of processes provably gone, pushing each session whose
+/// row the daemon ended onto `ended`.
+fn sweep_registry(
+    edge: &Edge<'_>,
+    starting: Option<&str>,
+    failures: &mut Vec<String>,
+    ended: &mut Vec<String>,
+    out_of_time: &dyn Fn(&mut Vec<String>, &str) -> bool,
+) {
     // Page by page, so rows this process can never judge — another container's, the host's from here,
     // pid-less ones — cannot fill the one page and hide one it could (stage-1 review, round 2).
-    let mut after = None;
+    //
+    // **From where the last sweep stopped**, not from the first page. The listing is least recently
+    // seen first, so rows no sweep here can judge — every earlier container's, for up to the registry's
+    // 90 days — sort ahead of this instance's, and a sweep that began at the first page every time spent
+    // its whole budget paging past them (measured: tens of thousands of such rows, and the hook log
+    // saying "ran out of time" at every start while this container's dead rows were never reached).
+    //
+    // The listing is walked as a circle: a sweep that resumed mid-listing goes round to the first page
+    // once it reaches the last, and stops at the first page holding a row seen no earlier than the
+    // first row it listed — where it came in. So one with the time for it covers every row once, and
+    // a run of short ones covers every row in turn. The order is by `seen_at`, which is all a client
+    // can compare: the cursor is opaque.
+    let resume = edge.resume.as_deref();
+    let mut after = resume_from(resume);
+    let resumed = after.is_some();
+    let mut came_in: Option<i64> = None;
+    let mut wrapped = false;
+    let mut many = true;
     loop {
-        if out_of_time(&mut failures, "session.list") {
-            return failures;
+        if out_of_time(failures, "session.list") {
+            leave_resume(resume, after.as_deref());
+            return;
         }
-        let next = match edge
-            .backend
-            .call(Request::SessionList { all: false, after })
-        {
-            Ok(Response::ClaudeSessions { sessions, next }) => {
-                for row in sessions {
-                    if row.session == own
-                        || verdict(&row.pid, &row.instance, &edge.instance, edge.probe) != Fact::No
-                    {
-                        continue;
-                    }
-                    if out_of_time(&mut failures, "session.gone") {
-                        return failures;
-                    }
-                    if let Err(e) = edge.backend.call(Request::SessionGone {
-                        session: row.session,
-                        pid: row.pid,
-                        instance: row.instance,
-                    }) {
-                        failures.push(failure("session.gone", &e));
-                    }
-                }
-                next
-            }
+        let page = edge.backend.call(Request::SessionList {
+            all: false,
+            after: after.clone(),
+        });
+        let (sessions, next) = match page {
+            Ok(Response::ClaudeSessions { sessions, next }) => (sessions, next),
             Ok(other) => {
                 failures.push(format!("session.list: unexpected {other:?}"));
-                None
+                return;
             }
             Err(e) => {
                 failures.push(failure("session.list", &e));
-                None
+                // A kept cursor the daemon cannot read names no page: start again from the first.
+                if after.is_some() && matches!(e.code, ErrorCode::Invalid | ErrorCode::BadRequest) {
+                    leave_resume(resume, None);
+                }
+                return;
             }
         };
+        if resumed && !wrapped && came_in.is_none() {
+            came_in = sessions.first().map(|r| r.seen_at);
+        }
+        let round = wrapped && came_in.is_some_and(|at| sessions.iter().any(|r| r.seen_at >= at));
+        let gone: Vec<GoneRow> = sessions
+            .into_iter()
+            .filter(|row| {
+                starting != Some(row.session.as_str())
+                    && verdict(&row.pid, &row.instance, &edge.instance, edge.probe) == Fact::No
+            })
+            .map(|row| GoneRow {
+                session: row.session,
+                pid: row.pid,
+                instance: row.instance,
+            })
+            .collect();
+        if !end_rows(edge, gone, &mut many, failures, ended, out_of_time) {
+            leave_resume(resume, after.as_deref());
+            return;
+        }
         match next {
+            // Round to where it came in: every row has been judged once.
+            _ if round => {
+                leave_resume(resume, None);
+                return;
+            }
             Some(next) => after = Some(next),
-            None => return failures,
+            None if resumed && !wrapped => {
+                wrapped = true;
+                after = None;
+            }
+            None => {
+                leave_resume(resume, None);
+                return;
+            }
         }
     }
+}
+
+/// End `gone` — one page's provably gone rows — pushing each session whose row the daemon ended onto
+/// `ended`. All in one `session.gone_many` while `many` holds; a daemon older than that op refuses it
+/// as a request it cannot read, and then `many` is cleared and these rows, and every later page's, go
+/// as one `session.gone` each. Returns `false` when it stopped because the time ran out.
+fn end_rows(
+    edge: &Edge<'_>,
+    gone: Vec<GoneRow>,
+    many: &mut bool,
+    failures: &mut Vec<String>,
+    ended: &mut Vec<String>,
+    out_of_time: &dyn Fn(&mut Vec<String>, &str) -> bool,
+) -> bool {
+    if gone.is_empty() {
+        return true;
+    }
+    if *many {
+        if out_of_time(failures, "session.gone_many") {
+            return false;
+        }
+        let sessions: Vec<String> = gone.iter().map(|r| r.session.clone()).collect();
+        match edge
+            .backend
+            .call(Request::SessionGoneMany { rows: gone.clone() })
+        {
+            Ok(Response::SessionGoneMany { ended: flags }) => {
+                // A row the daemon did not end moved since the listing (the compare-and-set refused):
+                // it stands.
+                ended.extend(
+                    sessions
+                        .into_iter()
+                        .zip(flags)
+                        .filter_map(|(s, e)| e.then_some(s)),
+                );
+                return true;
+            }
+            Err(e) if e.code == ErrorCode::BadRequest => *many = false,
+            Ok(other) => {
+                failures.push(format!("session.gone_many: unexpected {other:?}"));
+                return true;
+            }
+            Err(e) => {
+                failures.push(failure("session.gone_many", &e));
+                return true;
+            }
+        }
+    }
+    for row in gone {
+        if out_of_time(failures, "session.gone") {
+            return false;
+        }
+        match edge.backend.call(Request::SessionGone {
+            session: row.session.clone(),
+            pid: row.pid,
+            instance: row.instance,
+        }) {
+            Ok(Response::SessionGone { ended: true }) => ended.push(row.session),
+            // The row moved since the listing (the compare-and-set refused): it stands.
+            Ok(Response::SessionGone { ended: false }) => {}
+            Ok(other) => failures.push(format!("session.gone: unexpected {other:?}")),
+            Err(e) => failures.push(failure("session.gone", &e)),
+        }
+    }
+    true
 }
 
 /// Decide and send. This is what the hook shim calls.
@@ -641,6 +935,7 @@ fn hook() {
             began,
             backend: &backend,
             owner,
+            resume: resume_path(&instance),
             instance,
             inbox: inbox_from_env(),
             probe: &crate::owner::pid_alive,
@@ -680,5 +975,7 @@ fn append_log(path: &Path, lines: &[String]) {
     }
 }
 
+#[cfg(test)]
+mod inbox_tests;
 #[cfg(test)]
 mod tests;

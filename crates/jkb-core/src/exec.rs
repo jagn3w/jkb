@@ -15,7 +15,7 @@
 //! |---|---|
 //! | (new) → `pending` | [`request`]; an identical pending request from the same session folds into the existing one |
 //! | `pending` → `running` | [`begin`], which refuses the row (`tree_changed`) instead when the pin differs |
-//! | `pending` → `declined` | [`decline`] |
+//! | `pending` → `declined` | [`decline`]; [`decline_approved`] once the span a `jkb design approve` request names is approved (in its own transaction, after the operator's approval) |
 //! | `pending` → `refused` | [`refuse`] |
 //! | `pending` → `expired` | every function here, lazily, once `expires_at` has passed; [`expire_session`] when the requester's session ended |
 //! | `running` → `finished` | [`finish`], idempotent for identical values, refused to another runner |
@@ -1135,6 +1135,59 @@ pub fn decline(
         now,
     )?
     .ok_or_else(|| not_pending(&row, "decline"))
+}
+
+/// The note on a request [`decline_approved`] ends.
+pub const APPROVED_IN_DESIGN: &str = "already approved in Design";
+
+/// Decline every pending request that is exactly `jkb design approve <span_uid> --base …`
+/// ([`crate::design::lookup::approve_command`]) with [`APPROVED_IN_DESIGN`], once `span_uid` is
+/// approved (or later), returning their ids: running such a request could only fail on a stale base
+/// or approve nothing. Each is an ordinary [`decline`]: its notification is withdrawn and its
+/// requester told through its result. A `running` request is left to finish, and one already past
+/// its expiry is left to expire; an argv the grammar does not fully understand is never matched. A
+/// span still `PROPOSED` (or no span at all) declines nothing.
+///
+/// **Its own transaction, after the approval's.** `jkb-api` calls this in a write transaction of
+/// its own once an operator's `design.approve` or `design.approve_selection` has committed —
+/// never inside the approval's. A declined request has no undo (`exec_requests` is refused by
+/// name), so a decline in the approval's transaction would make the approval itself un-undoable;
+/// apart, `jkb undo` reaches past this transaction to the approval and takes it back, and the
+/// decline stays. Nothing here runs when nothing matches, so an approval that answers no request
+/// writes nothing to `exec_requests` at all — no expiry sweep either.
+///
+/// # Errors
+/// A database error, or a span that names no design.
+pub fn decline_approved(
+    conn: &Connection,
+    meta: &WriteMeta,
+    span_uid: &str,
+    now: i64,
+) -> Result<Vec<i64>> {
+    let approved = crate::design::lookup::span_lookup(conn, span_uid, &[])?
+        .is_some_and(|s| s.state != crate::design::SpanState::Proposed.as_str());
+    if !approved {
+        return Ok(Vec::new());
+    }
+    let pending: Vec<(i64, String)> = conn
+        .prepare_cached(
+            "SELECT id, argv FROM exec_requests WHERE state = 'pending' AND expires_at > ?1 \
+             ORDER BY id",
+        )?
+        .query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut declined = Vec::new();
+    for (id, argv) in pending {
+        // An argv this jkb cannot read is not one it understands: left alone, never matched.
+        let names = serde_json::from_str::<Vec<String>>(&argv).is_ok_and(|argv| {
+            crate::design::lookup::approve_command(&argv).is_some_and(|c| c.span == span_uid)
+        });
+        if names {
+            decline(conn, meta, id, APPROVED_IN_DESIGN, now)?;
+            declined.push(id);
+        }
+    }
+    Ok(declined)
 }
 
 /// Refuse `id`: it cannot run as approved.

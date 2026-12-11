@@ -160,8 +160,9 @@ impl OpPermission {
             Self::ExecRequest => "Ask the operator to run one command.",
             Self::Admin => {
                 "The operator's own: choose and define strategies, edit agent templates, map agent \
-                 types, rotate the container credential, reclaim work, break leases, waive \
-                 reviews, record what ran on the host, remove items, move namespaces, compact the \
+                 types, rotate the container credential, rename sessions, reclaim work, break \
+                 leases, waive reviews, record what ran on the host, remove items, move \
+                 namespaces, compact the \
                  queue and designs, start and resolve design threads, approve selections, retire \
                  and restore designs, and approve, decline, refuse, run and finish run requests."
             }
@@ -330,8 +331,11 @@ impl Request {
             | Self::SessionStarted { .. }
             | Self::SessionEnded { .. }
             | Self::SessionGone { .. }
+            | Self::SessionGoneMany { .. }
             | Self::SessionList { .. }
-            | Self::SessionState { .. } => OpPermission::Hook,
+            | Self::SessionState { .. }
+            // Held to the sessions the caller may vouch for, by the op.
+            | Self::SessionObserve { .. } => OpPermission::Hook,
             Self::TaskSet {
                 status: Some(_), ..
             } => OpPermission::TaskStatus,
@@ -418,6 +422,8 @@ impl Request {
             // instead are the operator's, as choosing a strategy is.
             | Self::WorkflowAgentCopy { .. }
             | Self::WorkflowAgentSet { .. }
+            // A session's name is what the operator calls it.
+            | Self::SessionRename { .. }
             | Self::DesignCompact { .. }
             // Hiding a design from every role is the operator's call, as deleting an item is.
             | Self::DesignRetire { .. }
@@ -497,6 +503,7 @@ impl Request {
             | Self::WorkflowDefine { .. }
             | Self::WorkflowAgentCopy { .. }
             | Self::WorkflowAgentSet { .. }
+            | Self::SessionRename { .. }
             // A design is no one task's.
             | Self::DesignCreate { .. }
             | Self::DesignMove { .. }
@@ -614,8 +621,10 @@ impl Request {
             | Self::SessionStarted { .. }
             | Self::SessionEnded { .. }
             | Self::SessionGone { .. }
+            | Self::SessionGoneMany { .. }
             | Self::SessionList { .. }
             | Self::SessionState { .. }
+            | Self::SessionObserve { .. }
             // A run request is the asking session's own record, whatever task it is bound to — and a
             // bound worker is exactly who asks. Its callee takes the requester from the principal
             // and holds a reader to its own session.

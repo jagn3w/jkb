@@ -47,8 +47,10 @@ fn start(db: &Db, proc_: &Process<'_>, source: &str, now: i64) -> SessionState {
 
 fn see(db: &Db, proc_: &Process<'_>, now: i64) {
     let (s, i, n) = own(proc_);
-    db.write_txn("t", move |c, m| seen(c, m, &p(&s, &i, &n), "/w/seen", now))
-        .unwrap();
+    db.write_txn("t", move |c, m| {
+        seen(c, m, &p(&s, &i, &n), "/w/seen", None, now)
+    })
+    .unwrap();
 }
 
 fn end(db: &Db, proc_: &Process<'_>, reason: &str, now: i64) -> Ended {
@@ -517,6 +519,63 @@ fn a_start_records_its_inbox_and_a_later_start_without_one_keeps_it() {
     assert_eq!(
         listed.iter().map(|r| r.has_inbox).collect::<Vec<_>>(),
         vec![true, false]
+    );
+}
+
+fn see_with(db: &Db, proc_: &Process<'_>, inbox: Option<(&str, &str)>, now: i64) {
+    let (s, i, n) = own(proc_);
+    let inbox = inbox.map(|(sock, tok)| super::Inbox::new(sock, tok).unwrap());
+    db.write_txn("t", move |c, m| {
+        seen(c, m, &p(&s, &i, &n), "/w", inbox.as_ref(), now)
+    })
+    .unwrap();
+}
+
+/// The row the forwarder needs is the one the process's events keep live, whoever created it: a row
+/// first written by an event (its start lost, or sent under another pid) carries the event's inbox,
+/// and an event or a start without one never erases it.
+#[test]
+fn a_row_an_event_created_has_its_inbox_and_nothing_without_one_erases_it() {
+    let db = Db::open_in_memory().unwrap();
+    let a = p("s1", "10", "h#b/ns1");
+    see_with(&db, &a, Some(("/tmp/cc-socks/1.sock", "tok1")), T0);
+    assert!(one(&db, "s1").has_inbox, "the event's inbox is recorded");
+    assert_eq!(
+        targets(&db, "s1", "h#b"),
+        vec![("10".to_owned(), "/tmp/cc-socks/1.sock".to_owned())],
+        "the forwarder finds it"
+    );
+    see_with(&db, &a, None, T0 + SEEN_REFRESH_MS + 1);
+    assert!(one(&db, "s1").has_inbox, "an event with no inbox keeps it");
+    start_with(&db, &a, None, T0 + SEEN_REFRESH_MS + 2);
+    assert!(one(&db, "s1").has_inbox, "a start with no inbox keeps it");
+    end(&db, &a, "exit", T0 + SEEN_REFRESH_MS + 3);
+    see_with(&db, &a, None, T0 + SEEN_REFRESH_MS + 4);
+    assert_eq!(
+        targets(&db, "s1", "h#b").len(),
+        1,
+        "a revival without an inbox keeps the one it had"
+    );
+}
+
+/// A live row first seen without an inbox takes one from its next event at once — not only once
+/// `seen_at` is stale — while an event repeating the inbox the row already has writes nothing.
+#[test]
+fn an_event_adds_an_inbox_to_a_live_row_at_once_and_a_repeat_writes_nothing() {
+    let db = Db::open_in_memory().unwrap();
+    let a = p("s1", "10", "h#b/ns1");
+    see_with(&db, &a, None, T0);
+    assert!(!one(&db, "s1").has_inbox);
+    see_with(&db, &a, Some(("/s/1", "tok1")), T0 + 1);
+    assert!(one(&db, "s1").has_inbox, "added inside the refresh window");
+    assert_eq!(one(&db, "s1").seen_at, T0 + 1);
+    see_with(&db, &a, Some(("/s/1", "tok1")), T0 + 2);
+    assert_eq!(one(&db, "s1").seen_at, T0 + 1, "the same inbox: no write");
+    see_with(&db, &a, Some(("/s/2", "tok2")), T0 + 3);
+    assert_eq!(
+        targets(&db, "s1", "h#b"),
+        vec![("10".to_owned(), "/s/2".to_owned())],
+        "a new inbox replaces the old"
     );
 }
 

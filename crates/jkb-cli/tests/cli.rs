@@ -4046,36 +4046,120 @@ fn notify_hook_runs_under_remote_mode_s_refusals() {
     assert!(request.contains(r#""op":"notify.event""#), "{request}");
 }
 
+/// A stand-in for a `claude` process, running hooks the way Claude Code does in the dev container:
+/// through a shell — `/bin/sh` under the name `claude`, so its `comm` is `claude` — that does not
+/// `exec` the hook, so `jkb notify hook` has to find its owner above its parent's shell rather than
+/// be handed it. One process for its whole life, as a session is: each [`FakeClaude::hook`] runs one
+/// hook under it, and the pid the registry should record is [`FakeClaude::pid`].
+struct FakeClaude {
+    child: std::process::Child,
+    acks: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    payload: std::path::PathBuf,
+    out: std::path::PathBuf,
+}
+
+impl FakeClaude {
+    /// Started in `dir`, running `jkb` as `template` would — its environment, set and removed, carried
+    /// over, so the fixture's isolation covers it.
+    fn start(dir: &Path, name: &str, template: &Command) -> Self {
+        let bin = dir.join(format!("{name}-bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let claude = bin.join("claude");
+        std::os::unix::fs::symlink("/bin/sh", &claude).unwrap();
+        let payload = dir.join(format!("{name}.payload"));
+        let out = dir.join(format!("{name}.out"));
+        // Each hook through its own `sh -c`, as Claude Code starts one, holding two commands so no
+        // shell can `exec` the hook: `claude → sh → jkb`, the chain measured in the container.
+        let mut cmd = Command::new(&claude);
+        cmd.arg("-c")
+            .arg(
+                r#"while read -r _; do /bin/sh -c '"$0" notify hook; exit $?' "$0" <"$1" >"$2"; echo "$?"; done"#,
+            )
+            .arg(template.get_program())
+            .arg(&payload)
+            .arg(&out);
+        for (key, value) in template.get_envs() {
+            match value {
+                Some(v) => cmd.env(key, v),
+                None => cmd.env_remove(key),
+            };
+        }
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let acks = std::io::BufRead::lines(std::io::BufReader::new(child.stdout.take().unwrap()));
+        Self {
+            child,
+            acks,
+            payload,
+            out,
+        }
+    }
+
+    fn pid(&self) -> String {
+        self.child.id().to_string()
+    }
+
+    /// Run one hook with `payload`: it exits 0 and prints nothing, as a hook must.
+    fn hook(&mut self, payload: &serde_json::Value) {
+        use std::io::Write as _;
+        std::fs::write(&self.payload, payload.to_string()).unwrap();
+        writeln!(self.child.stdin.as_mut().unwrap(), "go").unwrap();
+        let status = self.acks.next().expect("an ack").unwrap();
+        assert_eq!(status, "0", "the hook exits 0");
+        assert_eq!(
+            std::fs::read_to_string(&self.out).unwrap(),
+            "",
+            "nothing on stdout"
+        );
+    }
+
+    /// End it, and wait, so its pid is provably gone.
+    fn end(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for FakeClaude {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// **The registry end to end, through the real binaries** (tasks S6.4): the hook, fed a session's
 /// start and end, records both in `jkb serve`'s registry, and `jkb notify sessions` reads it back.
 /// The end's `notify.event` is refused — this database has no `claude/notify` topic — and the
 /// registry end is still sent, so one failing request does not cost the other.
+///
+/// The hooks run under a [`FakeClaude`], behind a shell, and the row names the `claude` — not the
+/// shell, which dies with each hook: recording that gave every event a new dead row.
 #[test]
 fn the_hook_feeds_the_session_registry_that_notify_sessions_lists() {
     let dir = TempDir::new().expect("tempdir");
     let db = dir.path().join("jkb.db");
     let token = dir.path().join("daemon/token");
     let (_serve, url) = Daemon::start(&db, &token);
-    // Any pid the hook accepts as an owner: neither the hook itself nor its parent. The start's own
-    // sweep never judges the session that is starting, so it need not be alive.
-    let owner_pid = "4242".to_owned();
     let client = || {
-        let mut cmd = assert_cmd::Command::from_std(jkb_bare());
+        let mut cmd = jkb_bare();
         cmd.env("HOME", dir.path())
             .env("JKB_REMOTE", &url)
             .env("JKB_REMOTE_TOKEN_FILE", &token)
-            .env("JKB_HOOK_OWNER", &owner_pid)
             .env_remove("JKB_DB");
-        cmd
+        assert_cmd::Command::from_std(cmd)
     };
-    let hook = |payload: serde_json::Value| {
-        client()
-            .args(["notify", "hook"])
-            .write_stdin(payload.to_string())
-            .assert()
-            .success()
-            .stdout("");
-    };
+    let mut template = jkb_bare();
+    template
+        .env("HOME", dir.path())
+        .env("JKB_REMOTE", &url)
+        .env("JKB_REMOTE_TOKEN_FILE", &token)
+        // Never trusted on Linux: the owner is found, not handed over.
+        .env("JKB_HOOK_OWNER", "4242")
+        .env_remove("JKB_DB");
+    let mut claude = FakeClaude::start(dir.path(), "claude", &template);
+    let owner_pid = claude.pid();
+    let mut hook = |payload: serde_json::Value| claude.hook(&payload);
     let listed = |all: bool| -> serde_json::Value {
         let mut cmd = client();
         cmd.args(["--json", "notify", "sessions"]);
@@ -4106,6 +4190,13 @@ fn the_hook_feeds_the_session_registry_that_notify_sessions_lists() {
         human.starts_with("s-1  live (startup)  pid ") && human.trim_end().ends_with("/w"),
         "{human}"
     );
+    // Every later event of the session is the same process: it adds no row.
+    for _ in 0..3 {
+        hook(serde_json::json!({ "hook_event_name": "Stop", "session_id": "s-1" }));
+    }
+    let every = listed(true);
+    assert_eq!(every.as_array().map(Vec::len), Some(1), "one row: {every}");
+    assert_eq!(every[0]["pid"], owner_pid.as_str());
 
     // THE VERB .container/run.sh ACTUALLY CALLS, which nothing invoked. It is a literal in run.sh
     // and a separate literal in the clap derive, compared only by a grep over run.sh — so renaming
@@ -4144,6 +4235,103 @@ fn the_hook_feeds_the_session_registry_that_notify_sessions_lists() {
         .expect("the refused notify.event is logged");
     assert!(log.contains("notify.event: NoSuchTopic"), "{log}");
     assert!(!log.contains("session."), "{log}");
+}
+
+/// **`jkb notify sweep`, through the real binaries**: a session the hook registered under a process
+/// that has since died is ended and printed; one whose process still runs is left live. Both rows
+/// are this machine's, registered by a hook process exactly as the sweep's own instance is computed,
+/// so this is the path the app takes in the container after its terminals were killed.
+#[test]
+fn notify_sweep_ends_and_prints_the_sessions_whose_process_is_gone() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = dir.path().join("jkb.db");
+    let token = dir.path().join("daemon/token");
+    let (_serve, url) = Daemon::start(&db, &token);
+    let client = || {
+        let mut cmd = jkb_bare();
+        cmd.env("HOME", dir.path())
+            .env("JKB_REMOTE", &url)
+            .env("JKB_REMOTE_TOKEN_FILE", &token)
+            .env_remove("JKB_DB");
+        cmd
+    };
+    // Two sessions, each its own `claude`: one that will be ended, and one that runs throughout.
+    let mut dead = FakeClaude::start(dir.path(), "dead", &client());
+    let mut alive = FakeClaude::start(dir.path(), "alive", &client());
+    for (session, claude) in [("s-dead", &mut dead), ("s-alive", &mut alive)] {
+        claude.hook(&serde_json::json!({
+            "hook_event_name": "SessionStart", "session_id": session, "source": "startup",
+            "cwd": "/w",
+        }));
+    }
+    let live = || -> Vec<String> {
+        let out = assert_cmd::Command::from_std(client())
+            .args(["--json", "notify", "sessions"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let v: serde_json::Value = serde_json::from_slice(&out).expect("sessions JSON");
+        let mut ids: Vec<String> = v
+            .as_array()
+            .expect("a list")
+            .iter()
+            .filter_map(|r| r["session"].as_str().map(str::to_owned))
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(live(), ["s-alive", "s-dead"]);
+    // Its `claude` is killed, and sends no `SessionEnd` (measured): only a sweep can end it.
+    dead.end();
+    assert_eq!(live(), ["s-alive", "s-dead"]);
+
+    let out = assert_cmd::Command::from_std(client())
+        .args(["notify", "sweep"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(String::from_utf8(out).unwrap(), "s-dead\n");
+    assert_eq!(live(), ["s-alive"]);
+
+    // Nothing left to end: it prints nothing, and as JSON an empty list.
+    let out = assert_cmd::Command::from_std(client())
+        .args(["--json", "notify", "sweep"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+        serde_json::json!({ "ended": [] })
+    );
+}
+
+/// `jkb notify sweep` is a command, not a hook: a daemon it cannot reach is an error on stderr and a
+/// failing exit, never silence.
+#[test]
+fn notify_sweep_reports_an_unreachable_daemon() {
+    let dir = TempDir::new().expect("tempdir");
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let out = assert_cmd::Command::from_std(jkb_bare())
+        .args(["notify", "sweep"])
+        .env("HOME", dir.path())
+        .env("JKB_REMOTE", closed.to_string())
+        .env_remove("JKB_DB")
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("notify.open_sessions"), "{err}");
 }
 
 /// `subscribe`'s stdout is its event stream, so the `--json` error line every other verb prints is
@@ -6116,25 +6304,22 @@ fn a_design_is_edited_by_quote_against_the_version_read() {
         .stdout(predicate::str::contains(format!(
             "⟦{span} APPROVED⟧It writes via ops.⟦/{span}⟧"
         )));
+    // Replacing an approved word demotes the whole span, and the edit says so. `jkb undo` reverts
+    // the edit as a forward update, so the text is back. (The words it puts back are new text to the
+    // CRDT, so the span stays demoted; an undone insertion is the case that restores the approval,
+    // `a_design_edit_names_the_span_an_insertion_split_and_undo_merges_it_back`.)
     jkb(&db)
         .args(["design", "edit", &uid, "--base", &version()])
-        .args(["--insert-after", "writes ", "--text", "only "])
+        .args(["--find", "via ops", "--replace", "via the daemon"])
         .assert()
         .success()
         .stdout(predicate::str::contains(format!("demoted: {span}")));
-    // `jkb undo` reverts the edit as a forward update: the approved words are back, so the span reads
-    // APPROVED again, with nothing re-approved.
     jkb(&db).args(["undo"]).assert().success();
     jkb(&db)
         .args(["design", "cat", &uid, "--plain"])
         .assert()
         .success()
         .stdout("The app (desktop) reads the database. It writes via ops.");
-    jkb(&db)
-        .args(["design", "spans", &uid])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("APPROVED"));
     // *Discuss* (D53.5): the prompt the app starts Claude with is this command's output.
     jkb(&db)
         .args(["design", "prompt", "discuss", &uid, "--range", "0..7"])
@@ -6149,6 +6334,80 @@ fn a_design_is_edited_by_quote_against_the_version_read() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("<start>..<end>"));
+}
+
+/// D53.5 through the CLI: an insertion inside an approved span splits it, `jkb design edit` names
+/// the span it split and the spans it made, and `jkb undo` merges them back into the one span.
+#[test]
+fn a_design_edit_names_the_span_an_insertion_split_and_undo_merges_it_back() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = jkb(&db).arg("--json").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let uid = json(&[
+        "design",
+        "create",
+        "Factory",
+        "--repo",
+        "jkb",
+        "--body",
+        "It writes via ops.",
+    ])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let version = || {
+        json(&["design", "cat", &uid])["version"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let span = json(&[
+        "design",
+        "span",
+        &uid,
+        "--base",
+        &version(),
+        "--find",
+        "It writes via ops.",
+    ])["span"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    jkb(&db)
+        .args(["design", "approve", &span, "--base", &version()])
+        .assert()
+        .success();
+    let out = jkb(&db)
+        .args(["design", "edit", &uid, "--base", &version()])
+        .args(["--insert-after", "writes ", "--text", "only "])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert!(said.contains(&format!("split:   {span}")), "{said}");
+    assert!(said.contains("the inserted text, PROPOSED"), "{said}");
+    assert!(said.contains("the approved words after it"), "{said}");
+    assert!(!said.contains("demoted:"), "{said}");
+    let marked = json(&["design", "cat", &uid])["marked"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        marked.starts_with(&format!("⟦{span} APPROVED⟧It writes ⟦/{span}⟧")),
+        "{marked}"
+    );
+    assert!(marked.contains("PROPOSED⟧only ⟦/"), "{marked}");
+    assert!(marked.contains("APPROVED⟧via ops.⟦/"), "{marked}");
+    // `jkb undo` reverts the edit and the split with it: one span over the approved words again.
+    jkb(&db).args(["undo"]).assert().success();
+    assert_eq!(
+        json(&["design", "cat", &uid])["marked"].as_str().unwrap(),
+        format!("⟦{span} APPROVED⟧It writes via ops.⟦/{span}⟧")
+    );
 }
 
 /// Execution plans (D53.6) through the CLI: a plan with steps, a span staged into a step, a task

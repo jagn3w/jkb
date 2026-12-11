@@ -1,6 +1,7 @@
 //! *Jump* from a session (the Sessions tab design): to a passage in its design, or to a task in its
-//! design's Tasks pane, each with *← Back to session*. A task with no design — no plan step places it
-//! — opens on the timeline instead, the one other place a task is shown.
+//! design's Tasks pane. A task with no design — no plan step places it — opens on the timeline
+//! instead, the one other place a task is shown. Each is a jump through `navigation.ts`, so the top
+//! bar's *Back* returns to the session it left.
 
 import { useCallback } from "react";
 
@@ -19,8 +20,12 @@ export async function taskTarget(uid: string): Promise<TaskTarget> {
   return shown.ok && shown.value.design !== null ? { kind: "design", design: shown.value.design } : { kind: "timeline" };
 }
 
-/** Jumps from `session`: each returns once the move is asked for. */
-export function useJump(session: string | undefined): {
+/**
+ * Jumps from a session: each returns once the move is asked for. The session is not passed on: the
+ * Sessions tab reports where it is (`Navigation.here`), which is what *Back* returns to. The
+ * argument is accepted, and ignored, for the callers that name it.
+ */
+export function useJump(_from?: string): {
   readonly jump: (to: ArgvJump) => Promise<void>;
   readonly openTask: (uid: string) => Promise<void>;
 } {
@@ -28,17 +33,17 @@ export function useJump(session: string | undefined): {
   const openTask = useCallback(
     async (uid: string) => {
       const target = await taskTarget(uid);
-      if (target.kind === "design") nav.openDesign(target.design, session === undefined ? { task: uid } : { task: uid, back: session });
+      if (target.kind === "design") nav.openDesign(target.design, { task: uid });
       else nav.openTimeline("task", uid);
     },
-    [nav, session],
+    [nav],
   );
   const jump = useCallback(
     async (to: ArgvJump) => {
-      if (to.kind === "span") nav.openDesign(to.design, session === undefined ? { span: to.span } : { span: to.span, back: session });
+      if (to.kind === "span") nav.openDesign(to.design, { span: to.span });
       else await openTask(to.task);
     },
-    [nav, session, openTask],
+    [nav, openTask],
   );
   return { jump, openTask };
 }

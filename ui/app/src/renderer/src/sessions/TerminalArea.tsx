@@ -3,6 +3,8 @@ import { useEffect, useState } from "react";
 import { isSessionUuid, type DesignPromptRecord, type ExecView, type SessionCard, type SessionRow } from "@jkb/core";
 
 import { titled } from "../design/launch";
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
 import { commandLine } from "../executions/command";
 import { useTerminals } from "../terminal/TerminalProvider";
 import { HOST_SESSION_NOTE, owningTerminals, sessionAction } from "./resume";
@@ -34,9 +36,10 @@ function useDirectoryGone(cwd: string, ask: boolean): boolean | undefined {
  *
  * The other two states are drawn as a cover over the pane, never in its place: the pane is never
  * unmounted, so its size, and every session it holds, is never touched by what is shown here.
- * - **Live elsewhere**: the registry holds it live and the app has no terminal for it. Its holds,
- *   requests and agents' last events; Resume is not offered while it has been seen in the last 30
- *   minutes, and after that *Resume here anyway* sits behind a confirm naming its directory.
+ * - **Live elsewhere**: the registry holds it live and the app has no terminal for it. Its tasks,
+ *   requests and agents' last recorded steps; Resume is not offered while it has been seen in the last 30
+ *   minutes, and after that *Resume here anyway* sits behind a confirm naming its directory. *Check
+ *   again* runs the container's session sweep and re-reads: a session it proves ended becomes Ended.
  * - **Ended**: *Resume here*, through `sessionResumeSpec` (`sessionAction`). A session whose directory
  *   is gone is greyed: `claude --resume` finds a session by its directory.
  */
@@ -48,6 +51,7 @@ export function TerminalArea({
   shown,
   name,
   onTask,
+  onCheckAgain,
 }: {
   readonly row: SessionRow;
   readonly card: SessionCard | undefined;
@@ -57,6 +61,11 @@ export function TerminalArea({
   readonly shown: boolean;
   readonly name: string;
   readonly onTask: (uid: string) => void;
+  /**
+   * *Check again*: the container's sweep, then a re-read of the registry (`checkAgain`). Answers what
+   * to say when the session is still live; a session it proved ended comes back Ended.
+   */
+  readonly onCheckAgain: () => Promise<string | undefined>;
 }): React.JSX.Element {
   const terminals = useTerminals();
   // The rule re-attach records by: only a terminal starting or running the session owns it.
@@ -76,7 +85,15 @@ export function TerminalArea({
   const misplaced = paneToShow(area, terminals.state.pane);
   const gone = useDirectoryGone(row.cwd, area.kind === "ended");
   const [notice, setNotice] = useState<string | undefined>(undefined);
+  const [checking, setChecking] = useState(false);
   useEffect(() => setNotice(undefined), [row.session]);
+  const check = (): void => {
+    setChecking(true);
+    setNotice(undefined);
+    void onCheckAgain()
+      .then((note) => setNotice(note))
+      .finally(() => setChecking(false));
+  };
 
   const resume = (anyway: boolean): void => {
     const roots = terminals.roots;
@@ -124,20 +141,31 @@ export function TerminalArea({
       {area.kind === "elsewhere" && (
         <div className="area-elsewhere">
           <p>
-            <strong>Live elsewhere.</strong> The registry holds this session live, and this app has no terminal for it: it runs in a
-            previous run of the app, or another editor.
+            <strong>
+              <Explained text={EXPLAIN.sessions.elsewhere}>Live elsewhere.</Explained>
+            </strong>{" "}
+            This app has no terminal for this session: it runs in a previous run of the app, or another editor.
           </p>
           <Holds card={card} onTask={onTask} />
           <Waiting requests={requests} />
-          <LastEvents card={card} />
+          <LastSteps card={card} />
+          <button
+            type="button"
+            className="bar-button"
+            disabled={checking}
+            onClick={check}
+            aria-description={EXPLAIN.sessions.checkAgain}
+          >
+            {checking ? "Checking…" : "Check again"}
+          </button>
           {area.resumable ? (
             <button type="button" className="bar-button" disabled={!isSessionUuid(row.session)} onClick={() => resume(true)}>
               Resume here anyway…
             </button>
           ) : (
             <p className="muted">
-              Seen {area.quietMs === null ? "at an unknown time" : `${shortSpan(area.quietMs)} ago`}: it may still be running, so Resume is not
-              offered until it has been silent for 30 minutes.
+              <Explained text={EXPLAIN.sessions.seen}>Seen {area.quietMs === null ? "at an unknown time" : `${shortSpan(area.quietMs)} ago`}</Explained>
+              : it may still be running, so Resume is not offered until it has been silent for 30 minutes.
             </p>
           )}
         </div>
@@ -160,7 +188,7 @@ export function TerminalArea({
               className="bar-button primary"
               disabled={!isSessionUuid(row.session)}
               onClick={() => resume(false)}
-              title={isSessionUuid(row.session) ? `claude --resume=${row.session}, in the container` : "Only a session with a lowercase uuid can be resumed"}
+              aria-description={isSessionUuid(row.session) ? EXPLAIN.sessions.resume : EXPLAIN.sessions.resumeNotUuid}
             >
               Resume here
             </button>
@@ -174,12 +202,18 @@ export function TerminalArea({
 function Holds({ card, onTask }: { readonly card: SessionCard | undefined; readonly onTask: (uid: string) => void }): React.JSX.Element | null {
   if (card === undefined || card.holds.length === 0) return null;
   return (
-    <ul className="area-holds" aria-label="Holds">
+    <ul className="area-holds" aria-label="Its tasks">
       {card.holds.map((h) => (
         <li key={h.uid} data-claimed={h.claimed ? "true" : "false"}>
-          <button type="button" className="link" onClick={() => onTask(h.uid)} title={h.uid}>
+          <button type="button" className="link" onClick={() => onTask(h.uid)}>
             {holdLine(h)}
           </button>
+          {!h.claimed && (
+            <>
+              {" "}
+              <Explained text={EXPLAIN.sessions.taskDimmed}>(not claimed)</Explained>
+            </>
+          )}
         </li>
       ))}
     </ul>
@@ -192,20 +226,27 @@ function Waiting({ requests }: { readonly requests: readonly ExecView[] }): Reac
     <ul className="area-requests" aria-label="Its run requests">
       {requests.map((v) => (
         <li key={v.id}>
-          <code>{commandLine(v.argv, undefined, 80)}</code> <span className="muted">{v.state}</span>
+          <code>{commandLine(v.argv, undefined, 80)}</code>{" "}
+          <span className="muted">
+            <Explained text={EXPLAIN.requests.state}>{v.state}</Explained>
+          </span>
         </li>
       ))}
     </ul>
   );
 }
 
-function LastEvents({ card }: { readonly card: SessionCard | undefined }): React.JSX.Element | null {
+function LastSteps({ card }: { readonly card: SessionCard | undefined }): React.JSX.Element | null {
   if (card === undefined) return null;
   const now = Date.now();
   const seen = card.agents.filter((a) => a.last_event_ms !== null);
   return (
-    <ul className="area-events" aria-label="Last events">
-      {card.summary.last_event_ms !== null && <li>last event {shortSpan(now - card.summary.last_event_ms)} ago</li>}
+    <ul className="area-events" aria-label="Last recorded steps">
+      {card.summary.last_event_ms !== null && (
+        <li>
+          <Explained text={EXPLAIN.sessions.lastStep}>last recorded step</Explained> {shortSpan(now - card.summary.last_event_ms)} ago
+        </li>
+      )}
       {seen.map((a) => (
         <li key={a.agent_id ?? "main"}>
           {a.agent_id === null ? "main agent" : (a.agent_type ?? "subagent")}: {shortSpan(now - (a.last_event_ms as number))} ago

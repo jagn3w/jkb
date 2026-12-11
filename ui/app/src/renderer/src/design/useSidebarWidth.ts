@@ -27,7 +27,7 @@ export interface SidebarHandle {
 }
 
 /**
- * The sidebar's width and the handlers of the handle that drags it, as the terminal drawer's height:
+ * The sidebar's width and the handlers of the handle that drags it:
  * clamped to the window as it resizes, saved when a drag ends, and back to the default on a double-click.
  */
 export function useSidebarWidth(): { readonly width: number; readonly handle: SidebarHandle } {
