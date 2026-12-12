@@ -1,8 +1,13 @@
-//! The five tabs, as data: which exist, in what order, and how the keyboard moves between them.
+//! The tabs, as data: which exist, in what order, and how the keyboard moves between them.
 //
 // Pure (no React, no DOM), so the shell's navigation rules are tested without a window.
+//
+// The order is the order of use (the shell design, "Five tabs, in order of use, and Setup"):
+// Sessions · Design · Code · Shells · Setup, and the app opens on Sessions. Code is its own tab,
+// after Design (the design's "A Code tab, read-only, after Design"); until it is built the row is the
+// other four, in that order. Workflows and Container are the two sections of Setup, not tabs.
 
-export type TabId = "design" | "workflows" | "container" | "sessions" | "shells";
+export type TabId = "sessions" | "design" | "shells" | "setup";
 
 export interface TabSpec {
   readonly id: TabId;
@@ -15,11 +20,62 @@ export interface TabSpec {
 
 export const TABS: readonly TabSpec[] = [
   {
+    id: "sessions",
+    label: "Sessions",
+    // The Executions tab folded in here (operator, 2026-12-09): a session's run requests are its
+    // side panel, and the timeline is reached by its *Timeline* link.
+    summary: "Drive one Claude Code session: its terminal, the tasks it holds, its run requests, and who it acts as.",
+    decision: "The Sessions tab is the session workspace, and the Executions tab folds into it",
+  },
+  {
     id: "design",
     label: "Design",
     summary: "Designs as live documents: spans, execution plans, tasks and the prompts that worked them.",
     decision: "D53.4–D53.6",
   },
+  {
+    id: "shells",
+    label: "Shells",
+    // The bottom drawer's replacement (operator, 2026-12-10): login shells get a tab of their own, so
+    // no tab's layout changes height at the bottom.
+    summary: "Login shells in the container, or on this machine: New terminal, Shell here and + open one here.",
+    decision: "The drawer is gone: shells have their own tab, and Container actions run headless",
+  },
+  {
+    id: "setup",
+    label: "Setup",
+    // Workflows and Container, set up once and rarely visited again, as one tab (operator,
+    // 2026-12-12). "Setup", not "Settings": it configures the agents and their sandbox, not the app.
+    summary: "Configure the agents and their sandbox: Workflows (agent templates and strategies) and Container (build, verify, manage).",
+    decision: "Setup: Workflows and Container, one tab",
+  },
+];
+
+/**
+ * The tab every window opens on: Sessions, where the work happens and requests wait for the
+ * operator. Always this one, never the tab a previous window last showed: starting anywhere else
+ * means a click every time the app is opened.
+ */
+export const DEFAULT_TAB: TabId = "sessions";
+
+export function isTabId(value: unknown): value is TabId {
+  return TABS.some((t) => t.id === value);
+}
+
+/** The Setup tab's two sections, each what used to be a tab of its own, unchanged inside. */
+export type SetupSection = "workflows" | "container";
+
+export interface SetupSectionSpec {
+  readonly id: SetupSection;
+  readonly label: string;
+  /** One line on what the section is for. */
+  readonly summary: string;
+  /** The decision in docs/code-factory.md that governs it. */
+  readonly decision: string;
+}
+
+/** The sections, in the order the Setup tab's row draws them. */
+export const SETUP_SECTIONS: readonly SetupSectionSpec[] = [
   {
     id: "workflows",
     label: "Workflows",
@@ -32,34 +88,38 @@ export const TABS: readonly TabSpec[] = [
     summary: "Build, verify and manage the dev container through its installed kit.",
     decision: "D53.8",
   },
-  {
-    id: "sessions",
-    label: "Sessions",
-    // The Executions tab folded in here (operator, 2026-12-09): a session's run requests are its
-    // side panel, and the timeline is reached by its *Timeline* link.
-    summary: "Drive one Claude Code session: its terminal, the tasks it holds, its run requests, and who it acts as.",
-    decision: "The Sessions tab is the session workspace, and the Executions tab folds into it",
-  },
-  {
-    id: "shells",
-    label: "Shells",
-    // The bottom drawer's replacement (operator, 2026-12-10): login shells get a tab of their own, so
-    // no tab's layout changes height at the bottom.
-    summary: "Login shells in the container, or on this machine: New terminal, Shell here and + open one here.",
-    decision: "The drawer is gone: shells have their own tab, and Container actions run headless",
-  },
 ];
 
-export const DEFAULT_TAB: TabId = "design";
+/** The section Setup shows until a click or a jump picks another. */
+export const DEFAULT_SETUP_SECTION: SetupSection = "workflows";
 
-export function isTabId(value: unknown): value is TabId {
-  return TABS.some((t) => t.id === value);
+export function isSetupSection(value: unknown): value is SetupSection {
+  return SETUP_SECTIONS.some((s) => s.id === value);
+}
+
+/** The section an arrow key in Setup's row moves to (wrapping, as the tabs do), or `undefined`. */
+export function sectionForKey(current: SetupSection, key: string): SetupSection | undefined {
+  const index = SETUP_SECTIONS.findIndex((s) => s.id === current);
+  const n = SETUP_SECTIONS.length;
+  const at = (i: number): SetupSection | undefined => SETUP_SECTIONS[((i % n) + n) % n]?.id;
+  switch (key) {
+    case "ArrowRight":
+      return at(index + 1);
+    case "ArrowLeft":
+      return at(index - 1);
+    case "Home":
+      return SETUP_SECTIONS[0]?.id;
+    case "End":
+      return SETUP_SECTIONS[n - 1]?.id;
+    default:
+      return undefined;
+  }
 }
 
 /**
  * The tab a key press moves to from `current`, or `undefined` when the key is not a tab key.
- * Arrows wrap (the WAI-ARIA tabs pattern), Home/End jump to the ends, and Cmd/Ctrl+1…5 picks a
- * tab by position from anywhere in the window.
+ * Arrows wrap (the WAI-ARIA tabs pattern), Home/End jump to the ends, and Cmd/Ctrl+1…n picks a
+ * tab by position from anywhere in the window, so Sessions is Cmd+1.
  */
 export function tabForKey(
   current: TabId,

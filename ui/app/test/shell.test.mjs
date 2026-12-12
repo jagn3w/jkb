@@ -1,7 +1,7 @@
 //! The tab shell without a window: its navigation rules, and what it renders.
 //
 // The renderer modules are bundled with esbuild (JSX included) and rendered to a string with
-// react-dom/server, so the five tabs and their panes are checked with neither Electron nor a DOM.
+// react-dom/server, so the tabs and their panes are checked with neither Electron nor a DOM.
 // Clicking through them in the real app is `smoke.test.mjs`'s job.
 
 import assert from "node:assert/strict";
@@ -38,39 +38,129 @@ async function load(entry, contents) {
 }
 
 const src = path.join(here, "..", "src", "renderer", "src");
-const { TABS, DEFAULT_TAB, isTabId, tabForKey } = await load(path.join(src, "tabs.ts"));
+const { TABS, DEFAULT_TAB, SETUP_SECTIONS, DEFAULT_SETUP_SECTION, isTabId, isSetupSection, tabForKey, sectionForKey } = await load(path.join(src, "tabs.ts"));
 
-test("five tabs, in the order the design names them: Executions folded into Sessions, and Shells replaced the drawer", () => {
+test("the tabs in order of use, opening on Sessions; Workflows and Container are Setup's sections", () => {
+  // Sessions · Design · Code · Shells · Setup (the shell design, "Five tabs, in order of use, and
+  // Setup"); Code is its own tab after Design, and is not built on this row yet.
   assert.deepEqual(
     TABS.map((t) => t.label),
-    ["Design", "Workflows", "Container", "Sessions", "Shells"],
+    ["Sessions", "Design", "Shells", "Setup"],
   );
-  assert.equal(isTabId("executions"), false, "a remembered Executions tab opens the default instead");
-  assert.equal(DEFAULT_TAB, "design");
-  assert.equal(isTabId("sessions"), true);
-  assert.equal(isTabId("settings"), false);
-  assert.equal(isTabId(null), false);
+  assert.equal(DEFAULT_TAB, "sessions", "the app opens on Sessions");
+  assert.deepEqual(SETUP_SECTIONS.map((s) => [s.id, s.label]), [["workflows", "Workflows"], ["container", "Container"]]);
+  assert.equal(DEFAULT_SETUP_SECTION, "workflows");
+  for (const gone of ["executions", "workflows", "container", "settings", null]) assert.equal(isTabId(gone), false, `${gone} is not a tab`);
+  assert.equal(isTabId("setup"), true);
+  assert.equal(isSetupSection("container"), true);
+  assert.equal(isSetupSection("setup"), false);
 });
 
 test("arrows wrap, Home/End jump, and other keys are not tab keys", () => {
-  assert.equal(tabForKey("design", "ArrowRight"), "workflows");
-  assert.equal(tabForKey("container", "ArrowRight"), "sessions");
-  assert.equal(tabForKey("sessions", "ArrowRight"), "shells");
-  assert.equal(tabForKey("shells", "ArrowRight"), "design", "wraps forward");
-  assert.equal(tabForKey("design", "ArrowLeft"), "shells", "wraps back");
-  assert.equal(tabForKey("container", "Home"), "design");
-  assert.equal(tabForKey("workflows", "End"), "shells");
+  assert.equal(tabForKey("sessions", "ArrowRight"), "design");
+  assert.equal(tabForKey("design", "ArrowRight"), "shells");
+  assert.equal(tabForKey("shells", "ArrowRight"), "setup");
+  assert.equal(tabForKey("setup", "ArrowRight"), "sessions", "wraps forward");
+  assert.equal(tabForKey("sessions", "ArrowLeft"), "setup", "wraps back");
+  assert.equal(tabForKey("shells", "Home"), "sessions");
+  assert.equal(tabForKey("design", "End"), "setup");
   assert.equal(tabForKey("design", "a"), undefined);
   assert.equal(tabForKey("design", "2"), undefined, "a digit alone is typing, not navigation");
+  // Setup's own row moves between its two sections the same way.
+  assert.equal(sectionForKey("workflows", "ArrowRight"), "container");
+  assert.equal(sectionForKey("container", "ArrowRight"), "workflows", "wraps");
+  assert.equal(sectionForKey("workflows", "ArrowLeft"), "container");
+  assert.equal(sectionForKey("container", "Home"), "workflows");
+  assert.equal(sectionForKey("workflows", "End"), "container");
+  assert.equal(sectionForKey("workflows", "a"), undefined);
 });
 
-test("Cmd/Ctrl+1…5 picks a tab by position, and nothing past the last", () => {
-  assert.equal(tabForKey("design", "1", { mod: true }), "design");
-  assert.equal(tabForKey("design", "4", { mod: true }), "sessions");
-  assert.equal(tabForKey("design", "5", { mod: true }), "shells");
-  assert.equal(tabForKey("design", "6", { mod: true }), undefined);
+test("Cmd/Ctrl+1…n picks a tab by position, Sessions first, and nothing past the last", () => {
+  assert.equal(tabForKey("design", "1", { mod: true }), "sessions");
+  assert.equal(tabForKey("sessions", "2", { mod: true }), "design");
+  assert.equal(tabForKey("sessions", "4", { mod: true }), "setup");
+  assert.equal(tabForKey("sessions", String(TABS.length + 1), { mod: true }), undefined);
   assert.equal(tabForKey("design", "0", { mod: true }), undefined);
   assert.equal(tabForKey("design", "ArrowRight", { mod: true }), undefined);
+});
+
+// The Setup dots' rule (the shell design, "A dot when the container needs you").
+const { containerNeed } = await load(path.join(src, "setup", "containerNeeds.ts"));
+const running = { docker: "reachable", container: { state: "running" } };
+const verify = (over) => ({ id: 1, action: "verify", label: "Verify", startedAt: 0, endedAt: 1, exitCode: 0, signal: null, error: null, stopped: false, ...over });
+
+test("the container needs you when it does not run, or its last Verify failed; not knowing is not a need", () => {
+  assert.equal(containerNeed(running, []), undefined, "running, nothing verified: nothing");
+  assert.equal(containerNeed(undefined, []), undefined, "no status read: no dot");
+  assert.equal(containerNeed({ docker: "unreachable", container: null }, []), "docker");
+  assert.equal(containerNeed({ docker: "reachable", container: null }, []), "missing");
+  assert.equal(containerNeed({ docker: "reachable", container: { state: "exited" } }, []), "stopped");
+  assert.equal(containerNeed({ docker: "reachable", container: { state: "paused" } }, []), "stopped");
+  assert.equal(containerNeed(running, [verify({ exitCode: 1 })]), "verify");
+  assert.equal(containerNeed(running, [verify({ exitCode: null, signal: 9 })]), "verify", "ended by a signal");
+  assert.equal(containerNeed(undefined, [verify({ exitCode: 1 })]), "verify", "a failed Verify shows without a status");
+  assert.equal(containerNeed({ docker: "reachable", container: { state: "exited" } }, [verify({ exitCode: 1 })]), "stopped", "not running comes first");
+  // Newest first: the last Verify that ended is the one that counts.
+  assert.equal(containerNeed(running, [verify({ id: 2 }), verify({ id: 1, exitCode: 1 })]), undefined, "a later Verify passed");
+  assert.equal(containerNeed(running, [verify({ id: 2, endedAt: null, exitCode: null }), verify({ id: 1, exitCode: 1 })]), "verify", "one still running leaves the last answer");
+  assert.equal(containerNeed(running, [verify({ stopped: true, exitCode: null, signal: 15 })]), undefined, "one you stopped checked nothing");
+  assert.equal(containerNeed(running, [verify({ error: "no kit", exitCode: null })]), undefined, "one that did not start checked nothing");
+  assert.equal(containerNeed(running, [{ ...verify({ exitCode: 1 }), action: "build", label: "Build" }]), undefined, "only a Verify counts");
+});
+
+test("Setup draws its two sections in a row, Workflows shown, with the Container section's dot when the container needs you", async () => {
+  const { render } = await load(
+    path.join(src, "setup-entry.tsx"),
+    `import { renderToString } from "react-dom/server";
+     import { ContainerNeedsContext } from "./setup/containerNeeds";
+     import { SetupTab } from "./tabs/SetupTab";
+     import { TerminalProvider } from "./terminal/TerminalProvider";
+     export const render = (need) =>
+       renderToString(
+         <TerminalProvider onShow={() => {}}>
+           <ContainerNeedsContext.Provider value={{ need, report: () => {} }}><SetupTab /></ContainerNeedsContext.Provider>
+         </TerminalProvider>,
+       );`,
+  );
+  globalThis.window = { jkb: {}, innerHeight: 800, localStorage: { getItem: () => null, setItem: () => {} } };
+  try {
+    const calm = render(undefined);
+    assert.match(calm, /<div class="setup-sections" role="tablist" aria-label="Setup sections">/);
+    assert.match(calm, /id="setup-tab-workflows"[^>]*aria-selected="true"[^>]*>Workflows</, "Workflows first, and shown");
+    assert.match(calm, /id="setup-tab-container"[^>]*aria-selected="false"[^>]*>Container</);
+    assert.match(calm, /id="setup-workflows"(?![^>]*hidden)[^>]*>/, "the Workflows section is shown");
+    assert.match(calm, /id="setup-container"[^>]*hidden/, "the Container section is mounted, hidden");
+    assert.match(calm, /data-action="verify"/, "the Container section is what the Container tab was");
+    assert.doesNotMatch(calm, /needs-dot/, "no dot when nothing needs you");
+    const stopped = render("stopped");
+    assert.match(stopped, /id="setup-tab-container"[^>]*aria-describedby="setup-container-needs"[^>]*>Container<span class="explained explained-mark"[^>]*><span id="setup-container-needs" class="needs-dot"/);
+    assert.match(stopped, /The container needs you: it is not running/, "the dot explains itself");
+    assert.doesNotMatch(stopped, /id="setup-tab-workflows"[^>]*aria-describedby/);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
+test("the Setup tab carries a dot when the container needs you, and Sessions keeps its own", async () => {
+  const { render, hasDot } = await load(
+    path.join(src, "tabdot-entry.tsx"),
+    `import { renderToString } from "react-dom/server";
+     import { TabDot, hasDot } from "./App";
+     export { hasDot };
+     export const render = (tab, dots) => renderToString(<TabDot tab={tab} dots={dots} />);`,
+  );
+  const none = { dotted: new Set(), need: undefined };
+  const verifyFailed = { dotted: new Set(), need: "verify" };
+  const twoSessions = { dotted: new Set(["a", "b"]), need: undefined };
+  assert.equal(render("setup", none), "", "nothing needs you: no dot");
+  assert.equal(hasDot("setup", none), false);
+  assert.equal(hasDot("setup", verifyFailed), true);
+  assert.match(render("setup", verifyFailed), /<span id="tab-setup-needs" class="needs-dot" aria-hidden="true" aria-label="The container needs you">/);
+  assert.match(render("setup", verifyFailed), /The container needs you: the last Verify failed\./, "explained on hover");
+  assert.equal(render("sessions", verifyFailed), "", "the container's need is Setup's dot, not Sessions'");
+  assert.equal(render("setup", twoSessions), "", "and a session's is Sessions', not Setup's");
+  assert.match(render("sessions", twoSessions), /aria-label="2 sessions need you"/);
+  assert.equal(hasDot("design", { dotted: new Set(["a"]), need: "stopped" }), false);
 });
 
 test("the shell renders every tab and pane, with only the active pane shown", async () => {
@@ -108,20 +198,25 @@ test("the shell renders every tab and pane, with only the active pane shown", as
       },
     },
     innerHeight: 800,
-    localStorage: { getItem: () => "container", setItem: () => {} },
+    // What a window once stored as its last tab does not decide where the next one opens.
+    localStorage: { getItem: () => "setup", setItem: () => {} },
   };
   try {
     const html = render();
-    for (const id of ["design", "workflows", "container", "sessions", "shells"]) {
+    for (const id of ["sessions", "design", "shells", "setup"]) {
       assert.match(html, new RegExp(`role="tab"[^>]*id="tab-${id}"`), `tab ${id}`);
       assert.match(html, new RegExp(`id="pane-${id}"`), `pane ${id}`);
     }
-    assert.match(html, /id="tab-container"[^>]*aria-selected="true"/, "the remembered tab is selected");
+    for (const gone of ["workflows", "container"]) assert.doesNotMatch(html, new RegExp(`id="tab-${gone}"`), `no ${gone} tab: it is a section of Setup`);
+    assert.deepEqual([...html.matchAll(/role="tab" id="tab-(\w+)"/g)].map((m) => m[1]), ["sessions", "design", "shells", "setup"], "in order of use");
+    assert.match(html, /id="tab-sessions"[^>]*aria-selected="true"/, "the window opens on Sessions");
     // The app's one hover card: once, at the root after the shell, outside every pane and scroller.
     assert.equal((html.match(/class="explain-card"/g) ?? []).length, 1, "one card for the whole app");
     assert.match(html, /<div class="explain-card" aria-hidden="true" hidden=""><\/div>$/, "the root's last child, outside every pane");
-    assert.match(html, /id="pane-container"(?![^>]*hidden)[^>]*>/, "its pane is shown");
+    assert.match(html, /id="pane-sessions"(?![^>]*hidden)[^>]*>/, "its pane is shown");
     assert.match(html, /id="pane-design"[^>]*hidden/, "the others are hidden");
+    assert.match(html, /id="pane-setup"[^>]*hidden[^>]*>[\s\S]*id="setup-workflows"[\s\S]*id="setup-container"/, "Setup holds both sections");
+    assert.doesNotMatch(html, /id="tab-setup"[^>]*aria-describedby/, "no Setup dot before the container's status is read");
     assert.match(html, /data-state="checking"/, "the daemon's status starts unknown");
     // *Back*, beside it in the top bar: nothing to go back to when the window opens.
     assert.match(html, /<button type="button" class="back-button" disabled="" title="Nothing to go back to" aria-label="Back">← Back<\/button><button type="button" class="daemon-status"/);

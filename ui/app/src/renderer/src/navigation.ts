@@ -1,7 +1,7 @@
 import { createContext, useContext } from "react";
 
 import type { SubTab } from "./sessions/work";
-import { TABS, type TabId } from "./tabs";
+import { SETUP_SECTIONS, TABS, type SetupSection, type TabId } from "./tabs";
 
 /**
  * Moving between tabs from inside one (D53.9's *Jump to context*): show a tab, or open a design in
@@ -64,6 +64,15 @@ export interface SessionRequest extends SessionAt {
   readonly seq: number;
 }
 
+/**
+ * A request to show one of the Setup tab's sections (the shell design, "Jumps land in their
+ * section"): what opened the Workflows or the Container tab opens Setup there. `seq` as for a design.
+ */
+export interface SetupRequest {
+  readonly section: SetupSection;
+  readonly seq: number;
+}
+
 // ---- Back --------------------------------------------------------------------------------------
 //
 // The shell design, "Back is one button for the whole app, in the top bar": every jump to another
@@ -88,6 +97,8 @@ export interface Place {
   readonly sub?: SubTab;
   /** The task's or plan's timeline the History sub-tab shows, when it shows one. */
   readonly timeline?: { readonly scope: TimelineScope; readonly id: string };
+  /** The Setup tab's section. */
+  readonly section?: SetupSection;
   /** What *Back*'s tooltip calls it ("Back to *Fix argv root*"); the tab's name when unset. */
   readonly label?: string;
 }
@@ -105,7 +116,8 @@ export function samePlace(a: Place, b: Place): boolean {
     a.session === b.session &&
     a.sub === b.sub &&
     a.timeline?.scope === b.timeline?.scope &&
-    a.timeline?.id === b.timeline?.id
+    a.timeline?.id === b.timeline?.id &&
+    a.section === b.section
   );
 }
 
@@ -134,9 +146,12 @@ export function backTarget(stack: readonly Place[], exists: (p: Place) => boolea
   return { place: undefined, rest: [] };
 }
 
-/** How a place is named: its label, or its tab's name. */
+/** How a place is named: its label, or its tab's name (and its section's, for one of Setup's). */
 export function placeName(p: Place): string {
-  return p.label ?? TABS.find((t) => t.id === p.tab)?.label ?? p.tab;
+  if (p.label !== undefined) return p.label;
+  const tab = TABS.find((t) => t.id === p.tab)?.label ?? p.tab;
+  const section = SETUP_SECTIONS.find((s) => s.id === p.section)?.label;
+  return section === undefined ? tab : `${tab} · ${section}`;
 }
 
 /** *Back*'s tooltip: the place it returns to, or that there is none. */
@@ -249,6 +264,14 @@ export interface Navigation {
   /** The last session asked for, which the Sessions tab picks. */
   readonly sessionRequest: SessionRequest | undefined;
   /**
+   * Show the Setup tab at this section: a jump, recorded for *Back* when it leaves the tab on screen.
+   * Whatever would have opened the Workflows or the Container tab, before they became Setup's
+   * sections, opens Setup here.
+   */
+  openSetup(section: SetupSection): void;
+  /** The last section asked for, which the Setup tab shows. */
+  readonly setupRequest: SetupRequest | undefined;
+  /**
    * A tab says what it has selected now, and how to tell whether one of its places still exists:
    * what a jump away from it records, and what *Back* skips.
    */
@@ -266,6 +289,8 @@ export const NavigationContext = createContext<Navigation>({
   timelineRequest: undefined,
   openSession: () => undefined,
   sessionRequest: undefined,
+  openSetup: () => undefined,
+  setupRequest: undefined,
   here: () => undefined,
   back: () => undefined,
 });

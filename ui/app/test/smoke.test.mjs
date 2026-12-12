@@ -107,10 +107,40 @@ test("the daemon's status is shown, and an absent daemon reads unreachable", { s
   assert.match(await status.getAttribute("title"), new RegExp(`cannot reach jkb serve at http://127\\.0\\.0\\.1:${port}`));
 });
 
+test("the window opens on Sessions, with the tabs in order of use", { skip }, async () => {
+  // By id: a tab's text would include a dot's hidden explanation (Setup's, on a machine whose
+  // container is stopped).
+  assert.deepEqual(
+    await page.locator('.tablist [role="tab"]').evaluateAll((tabs) => tabs.map((t) => t.id)),
+    ["tab-sessions", "tab-design", "tab-shells", "tab-setup"],
+  );
+  assert.equal(await page.getByRole("tab", { name: "Sessions", exact: true }).getAttribute("aria-selected"), "true");
+});
+
+/** Show one of Setup's sections (the shell design, "Setup: Workflows and Container, one tab"). */
+async function openSection(label) {
+  await page.getByRole("tab", { name: "Setup", exact: true }).click();
+  await page.locator("#pane-setup").getByRole("tab", { name: label, exact: true }).click();
+}
+
 for (const [id, label] of [
-  ["design", "Design"],
   ["workflows", "Workflows"],
   ["container", "Container"],
+]) {
+  test(`Setup's ${label} section opens in Setup, the other section hidden`, { skip }, async () => {
+    await openSection(label);
+    const section = page.locator(`#setup-${id}`);
+    await section.waitFor({ state: "visible" });
+    assert.equal(await page.getByRole("tab", { name: "Setup", exact: true }).getAttribute("aria-selected"), "true");
+    assert.equal(await page.locator(`#setup-tab-${id}`).getAttribute("aria-selected"), "true");
+    assert.equal((await section.getByRole("heading", { level: 1 }).textContent())?.trim(), label);
+    assert.equal(await page.locator('.setup-tab > [role="tabpanel"]:visible').count(), 1, "only one section is shown");
+    assert.equal(await page.locator('.panes > [role="tabpanel"]:visible').count(), 1, "only one pane is shown");
+  });
+}
+
+for (const [id, label] of [
+  ["design", "Design"],
   ["sessions", "Sessions"],
 ]) {
   test(`the ${label} tab opens its pane`, { skip }, async () => {
@@ -131,29 +161,35 @@ for (const [id, label] of [
 // stays put. With no daemon the tabs are near empty, so each region is given a tall block to scroll
 // first. `root` is the tab's own element, `region` what scrolls, `headers` what must stay in view.
 // A pane bar is sticky within its own section (Workflows stacks two), so that one is checked with
-// the block inside its section (`tallIn`), scrolled part way rather than to the end.
-for (const { id, label, root, region, headers, tallIn = region, by } of [
+// the block inside its section (`tallIn`), scrolled part way rather than to the end. A `section` of
+// Setup fills what its pane leaves under Setup's row of sections, down to the pane's bottom.
+for (const { id, label, section, root, region, headers, tallIn = region, by } of [
   { id: "design", label: "Design", root: ".design-tab", region: ".design-sidebar", headers: [".design-sidebar .sidebar-bar"] },
-  { id: "workflows", label: "Workflows", root: ".workflows-tab", region: ".workflows-main", headers: [".workflows-tab > .design-bar"] },
+  { id: "setup", label: "Workflows", section: "workflows", root: ".workflows-tab", region: ".workflows-main", headers: [".workflows-tab > .design-bar"] },
   {
-    id: "workflows",
+    id: "setup",
     label: "Workflows",
+    section: "workflows",
     root: ".workflows-tab",
     region: ".workflows-main",
     headers: [".workflows-tab > .design-bar", ".agents-pane .pane-bar"],
     tallIn: ".agents-pane .pane-body",
     by: 1000,
   },
-  { id: "container", label: "Container", root: ".container-tab", region: ".container-body", headers: [".container-tab > .design-bar"] },
+  { id: "setup", label: "Container", section: "container", root: ".container-tab", region: ".container-body", headers: [".container-tab > .design-bar"] },
   { id: "sessions", label: "Sessions", root: ".sessions-tab", region: ".sessions-list", headers: [".sessions-tab > .design-bar"] },
 ]) {
   const how = by === undefined ? "to the end" : `${by}px within ${tallIn}`;
-  test(`the ${label} tab fills the frame, which never scrolls, and ${headers.join(", ")} stay in view scrolled ${how}`, { skip }, async () => {
-    await page.getByRole("tab", { name: label, exact: true }).click();
-    await page.locator(`#pane-${id}`).waitFor({ state: "visible" });
+  const what = section === undefined ? `the ${label} tab` : `Setup's ${label} section`;
+  test(`${what} fills the frame, which never scrolls, and ${headers.join(", ")} stay in view scrolled ${how}`, { skip }, async () => {
+    if (section === undefined) await page.getByRole("tab", { name: label, exact: true }).click();
+    else await openSection(label);
+    await page.locator(section === undefined ? `#pane-${id}` : `#setup-${section}`).waitFor({ state: "visible" });
     const got = await page.evaluate(
-      ({ id, root, region, headers, tallIn, by }) => {
+      ({ id, section, root, region, headers, tallIn, by }) => {
         const pane = document.getElementById(`pane-${id}`);
+        // What the tab's root fills: its pane, or its section of Setup.
+        const home = section === null ? pane : document.getElementById(`setup-${section}`);
         const panes = document.querySelector(".panes");
         const scroller = pane.querySelector(region);
         const tall = document.createElement("div");
@@ -175,7 +211,9 @@ for (const { id, label, root, region, headers, tallIn = region, by } of [
           paneScrolls: pane.scrollHeight - pane.clientHeight,
           paneHeight: pane.clientHeight,
           framesHeight: panes.clientHeight,
-          rootHeight: pane.querySelector(root).getBoundingClientRect().height,
+          rootHeight: home.querySelector(root).getBoundingClientRect().height,
+          homeHeight: home.getBoundingClientRect().height,
+          homeBottomGap: pane.getBoundingClientRect().bottom - home.getBoundingClientRect().bottom,
           before,
           after,
         };
@@ -183,13 +221,14 @@ for (const { id, label, root, region, headers, tallIn = region, by } of [
         tall.remove();
         return out;
       },
-      { id, root, region, headers, tallIn, by: by ?? null },
+      { id, section: section ?? null, root, region, headers, tallIn, by: by ?? null },
     );
     assert.ok(got.scrolled > 0, `${region} scrolls its own content: ${JSON.stringify(got)}`);
     assert.equal(got.framesScroll, 0, `.panes has nothing to scroll: ${JSON.stringify(got)}`);
     assert.equal(got.paneScrolls, 0, `the pane has nothing to scroll: ${JSON.stringify(got)}`);
     assert.equal(got.paneHeight, got.framesHeight, "the pane fills the row");
-    assert.ok(Math.abs(got.rootHeight - got.paneHeight) <= 1, `the tab fills its pane: ${JSON.stringify(got)}`);
+    assert.ok(Math.abs(got.rootHeight - got.homeHeight) <= 1, `the tab fills its pane or section: ${JSON.stringify(got)}`);
+    assert.ok(Math.abs(got.homeBottomGap) <= 1, `down to the pane's bottom: ${JSON.stringify(got)}`);
     got.after.forEach((a, i) => {
       assert.ok(a.inView, `${headers[i]} is in view scrolled ${how}: ${JSON.stringify(got)}`);
       assert.ok(Math.abs(a.top - got.before[i]) <= 0.5, `${headers[i]} did not move: ${JSON.stringify(got)}`);
@@ -211,9 +250,9 @@ test("the Design tab says why it has no designs when the daemon is unreachable",
 // The Workflows tab (D53.7): with no daemon there are no templates to draw, and the pane says why.
 // The graph, the side panel's save and the lifecycle against a real jkb are pinned by the CLI and
 // API tests over the same ops; Contribute's script by workflows.test.mjs.
-test("the Workflows tab says why it has no agents when the daemon is unreachable", { skip }, async () => {
-  await page.getByRole("tab", { name: "Workflows", exact: true }).click();
-  const pane = page.locator("#pane-workflows");
+test("Setup's Workflows section says why it has no agents when the daemon is unreachable", { skip }, async () => {
+  await openSection("Workflows");
+  const pane = page.locator("#setup-workflows");
   await pane.locator(".plan-hint", { hasText: "Cannot list agent templates" }).waitFor();
   assert.equal(await pane.getByRole("combobox", { name: "Agent set" }).isDisabled(), true);
   // "Workflow" no longer names the agent set: the picker is the only header control it could be.
@@ -224,8 +263,8 @@ test("the Workflows tab says why it has no agents when the daemon is unreachable
 // toggle, which the window remembers. With no daemon there is no graph, so it says nothing about
 // the strategy; that half is pinned with data by lifecycle-smoke.test.mjs.
 test("the Workflows legend defines the terms, and folding it hides them and is remembered", { skip }, async () => {
-  await page.getByRole("tab", { name: "Workflows", exact: true }).click();
-  const legend = page.locator("#pane-workflows").getByRole("region", { name: "Legend", exact: true });
+  await openSection("Workflows");
+  const legend = page.locator("#setup-workflows").getByRole("region", { name: "Legend", exact: true });
   const toggle = legend.getByRole("button", { name: "Legend", exact: true });
   await toggle.waitFor();
   assert.equal(await toggle.getAttribute("aria-expanded"), "true", "open on first visit");
@@ -250,7 +289,7 @@ test("the Sessions tab says why it lists nothing when the daemon is unreachable"
   await pane.locator(".design-notice", { hasText: "claude/notify" }).first().waitFor();
   // A notice coming or going never changes the work area's height: it floats over it.
   assert.equal(await pane.locator(".sessions-notices").evaluate((el) => getComputedStyle(el).position), "absolute");
-  assert.equal(await page.locator(".tab .needs-dot").count(), 0, "no dot without a record of one");
+  assert.equal(await page.locator("#tab-sessions .needs-dot").count(), 0, "no dot without a record of one");
   // The Executions tab folded in here: there is no such tab, and a session's history is its History
   // sub-tab, not an overlay. Beside the terminal, the needs-you rail keeps its width with nothing in it.
   assert.equal(await page.getByRole("tab", { name: "Executions", exact: true }).count(), 0);
@@ -265,9 +304,9 @@ test("the Sessions tab says why it lists nothing when the daemon is unreachable"
 // not the smoke's HOME, so on a machine with a kit this reads that kit's (read-only) --status. What
 // main runs and refuses is pinned by container.test.mjs; run.sh's side by
 // scripts/tests/container-status.test.sh.
-test("the Container tab offers the kit's buttons and says what the kit answered", { skip }, async () => {
-  await page.getByRole("tab", { name: "Container", exact: true }).click();
-  const pane = page.locator("#pane-container");
+test("Setup's Container section offers the kit's buttons and says what the kit answered", { skip }, async () => {
+  await openSection("Container");
+  const pane = page.locator("#setup-container");
   for (const label of ["Build", "Verify", "Install extensions", "Stop", "Remove"]) {
     await pane.getByRole("button", { name: label, exact: true }).waitFor();
   }

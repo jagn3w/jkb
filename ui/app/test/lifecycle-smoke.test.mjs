@@ -148,8 +148,9 @@ before(async () => {
   page.on("console", (m) => said.push(`renderer ${m.type()}: ${m.text()}`));
   page.on("pageerror", (e) => said.push(`renderer error: ${e.message}`));
   await step("tab list", () => page.waitForSelector('[role="tablist"]'));
-  await step("Workflows tab", () => page.getByRole("tab", { name: "Workflows", exact: true }).click());
-  await step("lifecycle picture", () => page.locator("#pane-workflows .lifecycle-pane svg").waitFor());
+  await step("Setup tab", () => page.getByRole("tab", { name: "Setup", exact: true }).click());
+  await step("Workflows section", () => page.locator("#setup-tab-workflows").click());
+  await step("lifecycle picture", () => page.locator("#setup-workflows .lifecycle-pane svg").waitFor());
   await step("fonts", () => page.evaluate(() => document.fonts.ready));
 });
 
@@ -161,18 +162,18 @@ after(async () => {
 
 /** The rendered boxes (`getBBox`, in the SVG's own units) of what the pane drew, once it drew `states`. */
 async function drawn(which, states) {
-  const pane = page.locator("#pane-workflows .lifecycle-pane");
+  const pane = page.locator("#setup-workflows .lifecycle-pane");
   await pane.getByRole("radio", { name: which === "workflow" ? /^Phases/ : "Task status" }).click();
   await page.waitForFunction(
     ({ which, states }) => {
-      const svg = document.querySelector(`#pane-workflows .lifecycle-pane svg[aria-label="The ${which} state machine"]`);
+      const svg = document.querySelector(`#setup-workflows .lifecycle-pane svg[aria-label="The ${which} state machine"]`);
       const names = [...(svg?.querySelectorAll(".machine-state") ?? [])].map((g) => g.getAttribute("data-state"));
       return names.length === states.length && names.every((n, i) => n === states[i]);
     },
     { which, states },
   );
   return page.evaluate(() => {
-    const svg = document.querySelector("#pane-workflows .lifecycle-pane svg");
+    const svg = document.querySelector("#setup-workflows .lifecycle-pane svg");
     const box = (el, id) => {
       const b = el.getBBox();
       return { id, x: b.x, y: b.y, w: b.width, h: b.height };
@@ -190,7 +191,7 @@ async function drawn(which, states) {
  * a check made before the stand-in answered could read the previous strategy's picture.
  */
 async function show(strategy) {
-  const picker = page.locator("#pane-workflows").getByRole("combobox", { name: "Strategy" });
+  const picker = page.locator("#setup-workflows").getByRole("combobox", { name: "Strategy" });
   await picker.and(page.locator(":enabled")).waitFor();
   if ((await picker.inputValue()) === strategy && graphsServed.length > 0) return;
   const asked = graphsServed.length;
@@ -200,7 +201,7 @@ async function show(strategy) {
     assert.ok(Date.now() < deadline, `the app never asked for ${strategy}'s machines: ${JSON.stringify(graphsServed)}`);
     await new Promise((r) => setTimeout(r, 50));
   }
-  await page.locator("#pane-workflows .lifecycle-pane svg").waitFor();
+  await page.locator("#setup-workflows .lifecycle-pane svg").waitFor();
 }
 
 for (const [strategy, graph] of Object.entries(presets)) {
@@ -221,8 +222,8 @@ for (const [strategy, graph] of Object.entries(presets)) {
 
 // ---- the picture as buttons, and the side panel ------------------------------------------------
 
-const lifecycle = () => page.locator("#pane-workflows .lifecycle-pane");
-const side = () => page.locator("#pane-workflows .workflows-side");
+const lifecycle = () => page.locator("#setup-workflows .lifecycle-pane");
+const side = () => page.locator("#setup-workflows .workflows-side");
 const wf = presets[DEFAULT].workflow;
 const row = (from, event) => wf.transitions.find((t) => t.from === from && t.event === event);
 
@@ -234,7 +235,7 @@ async function phases() {
 
 // The legend's second half: jkb's own lines on what the drawn strategy changes from the default.
 test("the legend says the default is the default, and lists what another strategy changes", { skip }, async () => {
-  const legend = page.locator("#pane-workflows").getByRole("region", { name: "Legend", exact: true });
+  const legend = page.locator("#setup-workflows").getByRole("region", { name: "Legend", exact: true });
   await show(DEFAULT);
   assert.equal(presets[DEFAULT].default, DEFAULT, "the fixture names the default");
   await legend.locator('[data-changes="default"]').waitFor();
@@ -251,7 +252,7 @@ test("the legend says the default is the default, and lists what another strateg
 test("there is no transitions table under the graph", { skip }, async () => {
   await phases();
   assert.equal(await lifecycle().locator("table").count(), 0, "no table in the Lifecycle pane");
-  assert.equal(await page.locator("#pane-workflows .machine-table").count(), 0);
+  assert.equal(await page.locator("#setup-workflows .machine-table").count(), 0);
   // Every state, drawn edge and marker is a button instead.
   const buttons = lifecycle().locator("svg [role=button]");
   const marked = (await lifecycle().locator("svg .machine-marker").count()) + (await lifecycle().locator("svg .machine-edge").count());
@@ -291,7 +292,7 @@ test("clicking an edge label shows who fires it", { skip }, async () => {
   // A guarded observation's guard is in jkb's words, and it is fired by observing.
   const repeated = row("review", "review_repeated");
   await lifecycle().locator('.machine-edge[aria-label="review --review_repeated--> systemic_review"] .graph-edge-label').click();
-  await page.waitForFunction(() => document.querySelector("#pane-workflows .machine-panel")?.getAttribute("aria-label") === "review --review_repeated--> systemic_review");
+  await page.waitForFunction(() => document.querySelector("#setup-workflows .machine-panel")?.getAttribute("aria-label") === "review --review_repeated--> systemic_review");
   const guarded = await side().locator(".machine-facts").innerText();
   assert.ok(guarded.includes(repeated.guard), guarded);
   assert.ok(guarded.includes("jkb workflow observe <uid>"), guarded);
@@ -302,7 +303,7 @@ test("clicking beside an edge's thin line selects it", { skip }, async () => {
   const label = "implement --submit_work--> review";
   // A point a few units off the line, where the wide hit stroke and nothing else is under it.
   const at = await page.evaluate(() => {
-    const hit = document.querySelector('#pane-workflows .machine-edge-hit[data-edge="implement|submit_work"]');
+    const hit = document.querySelector('#setup-workflows .machine-edge-hit[data-edge="implement|submit_work"]');
     // elementFromPoint sees only what is on screen; the column above the picture scrolls.
     hit.scrollIntoView({ block: "center", inline: "center" });
     const ctm = hit.getScreenCTM();
@@ -320,7 +321,7 @@ test("clicking beside an edge's thin line selects it", { skip }, async () => {
   });
   assert.ok(at !== null, "some point beside the line hits the edge's wide stroke");
   await page.mouse.click(at.x, at.y);
-  await page.waitForFunction((label) => document.querySelector("#pane-workflows .machine-panel")?.getAttribute("aria-label") === label, label);
+  await page.waitForFunction((label) => document.querySelector("#setup-workflows .machine-panel")?.getAttribute("aria-label") === label, label);
 });
 
 test("clicking the landed marker lists one row per phase", { skip }, async () => {
@@ -336,7 +337,7 @@ test("clicking the landed marker lists one row per phase", { skip }, async () =>
   assert.ok((await panel.innerText()).includes(into[0].guard), "the observation's guard, in jkb's words");
   // A source is a link to its state. Matched whole: `design` is also the start of `design_review`.
   await rows.getByRole("button", { name: into[0].from, exact: true }).click();
-  await page.waitForFunction((name) => document.querySelector("#pane-workflows .machine-panel")?.getAttribute("aria-label") === `State ${name}`, into[0].from);
+  await page.waitForFunction((name) => document.querySelector("#setup-workflows .machine-panel")?.getAttribute("aria-label") === `State ${name}`, into[0].from);
 });
 
 test("Escape returns to the agent panel", { skip }, async () => {
@@ -365,7 +366,7 @@ test("following a link in the panel keeps the keyboard: focus goes to its headin
   await panel.waitFor();
   // A Leaves row is a link to its edge; the body it sat in is replaced.
   await panel.getByRole("region", { name: "Leaves", exact: true }).getByRole("button", { name: "implement --submit_work--> review", exact: true }).click();
-  await page.waitForFunction(() => document.querySelector("#pane-workflows .machine-panel")?.getAttribute("aria-label") === "implement --submit_work--> review");
+  await page.waitForFunction(() => document.querySelector("#setup-workflows .machine-panel")?.getAttribute("aria-label") === "implement --submit_work--> review");
   assert.equal(await page.evaluate(() => document.activeElement?.closest(".machine-panel") !== null && document.activeElement?.tagName === "H2"), true, "focus is on the panel's heading");
   // Escape from there closes the panel and focus returns to the part that was selected.
   await page.keyboard.press("Escape");
@@ -375,7 +376,7 @@ test("following a link in the panel keeps the keyboard: focus goes to its headin
   await page.keyboard.press("Enter");
   await panel.waitFor();
   await panel.getByRole("button", { name: "review", exact: true }).click();
-  await page.waitForFunction(() => document.querySelector("#pane-workflows .machine-panel")?.getAttribute("aria-label") === "State review");
+  await page.waitForFunction(() => document.querySelector("#setup-workflows .machine-panel")?.getAttribute("aria-label") === "State review");
   await panel.getByRole("button", { name: "Close", exact: true }).click();
   await panel.waitFor({ state: "detached" });
   assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-part")), "state:review");
@@ -402,7 +403,7 @@ test("a phase's agent template opens in the agent panel", { skip }, async () => 
 
 test("an agent's panel opens its role in the Roles view, which lists every role and marks where one acts", { skip }, async () => {
   await phases();
-  const pane = page.locator("#pane-workflows .agents-pane");
+  const pane = page.locator("#setup-workflows .agents-pane");
   const views = pane.getByRole("radiogroup", { name: "Agents or roles", exact: true });
   // The agent first, from the phase it acts in; its panel names its role as a link, not a list.
   await lifecycle().getByRole("button", { name: "state implement", exact: true }).click();

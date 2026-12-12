@@ -14,6 +14,7 @@
 import { times, type JournalChip, type SessionName, type SpanState } from "@jkb/core";
 
 import type { Badge, SubTab } from "./sessions/work";
+import type { ContainerNeed } from "./setup/containerNeeds";
 
 /** `ms` as the operator's local clock shows it: `14:02` (as `executions/review.ts` says it). */
 const clock = (ms: number): string => {
@@ -26,6 +27,14 @@ const detail = (said: string | undefined): string => {
   if (said === undefined || said.trim() === "") return "";
   const s = said.trim();
   return ` ${s}${/[.!?]$/.test(s) ? "" : "."}`;
+};
+
+/** What about the container needs the operator, and what to do: the Setup dots' sentence. */
+const CONTAINER_NEED: Record<ContainerNeed, string> = {
+  docker: "Docker is not reachable, so the container cannot run. Start Docker, then press Refresh.",
+  missing: "there is no container, so no agent can run in it. Build creates and starts it.",
+  stopped: "it is not running, so no agent can run in it. Build starts it again.",
+  verify: "the last Verify failed. Its row's Output says what failed; Verify again once it is fixed.",
 };
 
 /** "1 thing" / "2 things". */
@@ -47,6 +56,8 @@ export const EXPLAIN = {
     /** The red dot on the Sessions tab. */
     tabDot: (n: number) =>
       `${count(n, "session needs", "sessions need")} you: a run request waiting for your review, Claude waiting for your answer or permission, or a failed run you have not opened.`,
+    /** The red dot on the Setup tab: the container needs the operator. */
+    setupDot: (need: ContainerNeed) => `The container needs you: ${CONTAINER_NEED[need]} Open Setup's Container section to act on it.`,
   },
 
   // ---- Sessions: the strip and the header --------------------------------------------------------
@@ -289,6 +300,8 @@ export const EXPLAIN = {
 
   // ---- Container ------------------------------------------------------------------------------------------
   container: {
+    /** The red dot on Setup's Container section. */
+    sectionDot: (need: ContainerNeed) => `The container needs you: ${CONTAINER_NEED[need]}`,
     stamped: "When the image was built, as the kit's build recorded it. Not stamped: the image was built some other way.",
     imageId: (id: string) => `The image's own id, shortened here; in full, ${id}. Two images with the same id are the same image.`,
     source: (commit: string | null) =>

@@ -174,6 +174,8 @@ const SAMPLES = {
   "container.imageId": [["sha256:0123456789abcdef"]],
   "container.source": [["0123456789abcdef"], [null]],
   "container.args": [["a1b2c3", "d4e5f6"], [null, "d4e5f6"]],
+  "container.sectionDot": [["docker"], ["missing"], ["stopped"], ["verify"]],
+  "app.setupDot": [["docker"], ["missing"], ["stopped"], ["verify"]],
   "full.name": [["Write the parser"]],
   "full.command": [["git push origin task/parser"]],
   "full.dir": [["/workspaces/jkb"]],

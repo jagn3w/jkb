@@ -68,7 +68,7 @@ export const CONTRIBUTE_SCRIPT = [
   'git commit -m "workflow agents: contribute $name"',
   'git push origin "$branch"',
   "pushed=1",
-  'gh pr create --base main --head "$branch" --title "workflow agents: contribute $name" --body "The operator\'s edited \\`$name\\` agent template, exported from the Code Factory\'s Workflows tab (docs/code-factory.md, D53.7)."',
+  'gh pr create --base main --head "$branch" --title "workflow agents: contribute $name" --body "The operator\'s edited \\`$name\\` agent template, exported from the Workflows section of the Code Factory\'s Setup tab (docs/code-factory.md, D53.7)."',
   'echo "contributed $name on $branch"',
 ].join("; ");
 
