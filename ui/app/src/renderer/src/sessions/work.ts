@@ -20,6 +20,7 @@ import type { AgentFacts, ExecView, Hold, SessionCard } from "@jkb/core";
 
 import type { ReviewOverlay } from "../executions/review";
 import { requestsShown } from "../executions/shown";
+import { runningAgents } from "./workspace";
 
 // ---- the sub-tabs ----------------------------------------------------------------------------------
 
@@ -461,9 +462,12 @@ export function agentName(a: Pick<AgentFacts, "agent_id" | "agent_type" | "role"
   return a.agent_type ?? a.role ?? "subagent";
 }
 
-/** The agent working on `hold`: a subagent bound to it (one in a tool call first), else the main agent when the session claims it. */
+/**
+ * The agent working on `hold`: a running subagent bound to it (one in a tool call first), else the main
+ * agent when the session claims it. A finished subagent's binding stays, but it works on nothing.
+ */
 export function agentOn(hold: Pick<Hold, "uid" | "claimed">, agents: readonly AgentFacts[]): AgentFacts | undefined {
-  const bound = agents.filter((a) => a.agent_id !== null && a.task === hold.uid);
+  const bound = runningAgents(agents).filter((a) => a.task === hold.uid);
   const busy = bound.find((a) => a.live);
   if (busy !== undefined) return busy;
   if (bound[0] !== undefined) return bound[0];
@@ -578,7 +582,8 @@ const isLanded = (h: Hold): boolean => h.phase === "landed" || h.phase === "canc
 export function groupState(holds: readonly Hold[], agents: readonly AgentFacts[]): string {
   if (holds.length > 0 && holds.every(isLanded)) return "landed";
   const uids = new Set(holds.map((h) => h.uid));
-  const on = agents.filter((a) => a.agent_id !== null && a.task !== null && uids.has(a.task));
+  // Only running subagents are on it: a finished reviewer's binding stays, and "no reviewer on it" is then true.
+  const on = runningAgents(agents).filter((a) => a.task !== null && uids.has(a.task));
   const parts: string[] = [];
   if (on.length > 0) {
     for (const a of on) parts.push(`${a.role ?? agentName(a)} ${a.live ? "working ←" : "on it"}`);

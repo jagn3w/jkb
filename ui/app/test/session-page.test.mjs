@@ -184,6 +184,13 @@ test("the Work tree: landing branches, then groups by swarm lead or branch, land
   assert.equal(tree[2].groups[0].rows[0].uid, "loose", "a task with no branch is a group of its own");
   assert.equal(w.groupState([hold("a", { phase: "review" })], [MAIN]), "no reviewer on it");
   assert.equal(w.groupState([hold("a")], [MAIN]), "no implementer on it");
+  // A finished reviewer's binding stays, but it is on nothing: the work says so, and names no one.
+  const doneReviewer = agent({ agent_id: "r1", role: "reviewer", task: "a", ended_ms: 1 });
+  assert.equal(w.groupState([hold("a", { phase: "review" })], [MAIN, doneReviewer]), "no reviewer on it");
+  assert.equal(w.agentOn({ uid: "a", claimed: false }, [MAIN, doneReviewer]), undefined);
+  assert.equal(w.agentOn({ uid: "a", claimed: true }, [MAIN, doneReviewer]), MAIN, "the session's own claim is the main agent's");
+  const busy = agent({ agent_id: "r2", role: "reviewer", task: "a" });
+  assert.equal(w.agentOn({ uid: "a", claimed: false }, [MAIN, doneReviewer, busy]), busy);
   assert.deepEqual(w.workTree({ agents: [], holds: [] }), []);
 });
 

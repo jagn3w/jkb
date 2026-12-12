@@ -13,7 +13,7 @@
 
 import type { SessionCard, SessionRow } from "@jkb/core";
 
-import { shortSpan, WORKING_WITHIN_MS } from "./workspace";
+import { runningAgents, shortSpan, WORKING_WITHIN_MS } from "./workspace";
 
 /** A span as the confirm says it: "12s", "4m", "2h". */
 export function agoWords(ms: number): string {
@@ -33,7 +33,9 @@ export function activityWords(
   const agents = card?.agents ?? [];
   const main = agents.find((a) => a.agent_id === null);
   const lastCall = [main?.last_event_ms ?? null, row.seenAt].filter((t): t is number => t !== null).reduce<number | null>((a, b) => (a === null || b > a ? b : a), null);
-  const subagents = agents.filter((a) => a.agent_id !== null && (a.live || (a.last_event_ms !== null && now - a.last_event_ms <= WORKING_WITHIN_MS))).length;
+  // Of the subagents still running (a finished one with a recent step is not working), those in a
+  // call or with a recent step.
+  const subagents = runningAgents(agents).filter((a) => a.live || (a.last_event_ms !== null && now - a.last_event_ms <= WORKING_WITHIN_MS)).length;
   const working = agents.some((a) => a.live) || subagents > 0 || (lastCall !== null && now - lastCall <= WORKING_WITHIN_MS);
   if (row.needsInput) return "It is waiting for your input.";
   if (!working) return lastCall === null ? "It is idle." : `It is idle: last seen ${agoWords(now - lastCall)} ago.`;
