@@ -17,6 +17,10 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
 import { App } from "./App";
+import { guardFileDrops } from "./terminal/drop";
+
+// A file dropped outside a terminal is refused, never navigated to.
+guardFileDrops(window);
 
 const root = document.getElementById("root");
 if (root === null) throw new Error("index.html has no #root");

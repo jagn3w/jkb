@@ -236,6 +236,9 @@ run "the whole host ~/.jkb is bound again (D52.8)" "the whole ~/.jkb: the operat
 seed; jq_dc '.mounts |= map(sub(",readonly$"; ""))'
 run "the container credential is bound writable" "the container credential mount is not read-only"
 
+seed; jq_dc '.mounts |= map(if test("target=/home/vscode/.jkb/drops,") then sub(",readonly$"; "") else . end)'
+run "the dropped-images folder is bound writable" "the dropped-images mount is not read-only"
+
 # EVERY KEY IN container.json IS APPLIED BY SOMETHING. This replaced four mutations about
 # workspaceFolder and initializeCommand, which were Dev Containers' rules and are gone with it —
 # and it guards the risk the move introduced: VS Code no longer reads this file, so a key nobody
@@ -2666,7 +2669,7 @@ echo "==> coverage"
 settle
 bad_sites="$(sed 's/[[:space:]]#.*$//; s/^#.*$//' "$repo/.container/check-config.sh" \
     | grep -o 'bad "' | grep -c .)"
-PINNED_BAD_SITES=129
+PINNED_BAD_SITES=130
 if [ "$bad_sites" -ne "$PINNED_BAD_SITES" ]; then
     fails=$((fails+1))
     printf '  check-config.sh has %s failure paths, pinned at %s.\n' "$bad_sites" "$PINNED_BAD_SITES"

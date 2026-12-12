@@ -119,7 +119,7 @@ cleanup() {
     return 0
 }
 trap cleanup EXIT
-mkdir -p "$scratch/jkb/claude-memory" "$scratch/jkb/logs" "$scratch/jkb-container" "$scratch/home/Documents"
+mkdir -p "$scratch/jkb/claude-memory" "$scratch/jkb/logs" "$scratch/jkb/drops" "$scratch/jkb-container" "$scratch/home/Documents"
 # THE KNOWLEDGE-BASE BIND MUST BE WRITABLE BY THE CONTAINER'S USER, WHOEVER THAT IS ON THIS HOST.
 # This directory is created here, on the host, and bind-mounted at /home/vscode/.jkb -- so it
 # carries the HOST user's uid, while the container runs as vscode (uid 1000). Those agree on a
@@ -143,6 +143,7 @@ printf '{}' > "$scratch/home/settings.json"
 BASE=(-v "$REPO":/home/vscode/repos/jkb
       -v "$scratch/jkb/claude-memory":/home/vscode/.jkb/claude-memory
       -v "$scratch/jkb/logs":/home/vscode/.jkb/logs
+      -v "$scratch/jkb/drops":/home/vscode/.jkb/drops:ro
       -v "$scratch/jkb-container":/home/vscode/.jkb-container:ro
       -w /home/vscode/repos/jkb
       -e JKB_VERIFY_NO_DAEMON=1)
@@ -478,6 +479,13 @@ without '/home/vscode/\.jkb-container'
 run "the container credential is mounted writable" "the container credential is bound read-only" \
     "${MUT[@]}" \
     -v "$scratch/jkb-container":/home/vscode/.jkb-container
+# The dropped-images folder: missing, and writable. A missing declared mount is not an extra one, so
+# only verify.sh's own assertion sees either.
+without '/home/vscode/\.jkb/drops'
+run "the dropped-images folder is NOT mounted" "the dropped-images folder is bound from the host, read-only" "${MUT[@]}"
+run "the dropped-images folder is mounted writable" "the dropped-images folder is bound from the host, read-only" \
+    "${MUT[@]}" \
+    -v "$scratch/jkb/drops":/home/vscode/.jkb/drops
 run "the host's ~/.claude is mounted in" "is a host mount" \
     "${HEALTHY[@]}" \
     -v "$scratch/home":/home/vscode/.claude

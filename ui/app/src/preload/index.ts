@@ -21,6 +21,7 @@ const bridge: JkbBridge = {
     close: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.terminalClose, id),
     ack: (id, chars) => ipcRenderer.send(BRIDGE_CHANNELS.terminalAck, id, chars),
     foreground: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.terminalForeground, id),
+    drop: (id, bytes, name) => ipcRenderer.invoke(BRIDGE_CHANNELS.terminalDrop, id, bytes, name),
     onEvent: (listener) => {
       // Only the payload reaches the renderer, never the IPC event (whose `sender` is an
       // `ipcRenderer` that could send on any channel).

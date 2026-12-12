@@ -39,6 +39,7 @@ export const BRIDGE_CHANNELS = {
   terminalClose: "jkb:terminal:close",
   terminalAck: "jkb:terminal:ack",
   terminalForeground: "jkb:terminal:foreground",
+  terminalDrop: "jkb:terminal:drop",
   /** main → renderer: a terminal's output or exit. */
   terminalEvent: "jkb:terminal:event",
   designSubscribe: "jkb:design:subscribe",
@@ -100,6 +101,12 @@ export interface TerminalBridge {
    * (idle at its prompt). What a shell's × asks about before it ends anything.
    */
   foreground(id: number): Promise<TerminalResult<string | null>>;
+  /**
+   * An image dropped or pasted on the terminal: main copies `bytes` into `~/.jkb/drops` and answers
+   * the text to type in — the copy's path on the terminal's side, quoted, a space after it, no Enter.
+   * Refused, with why, unless it is a PNG, JPEG, GIF or WebP of at most 20 MB.
+   */
+  drop(id: number, bytes: Uint8Array, name: string): Promise<TerminalResult<string>>;
   /** Hear every terminal event for this window. Returns the unsubscribe. */
   onEvent(listener: (event: TerminalEvent) => void): () => void;
 }

@@ -47,6 +47,7 @@ import {
 import type * as NodePty from "node-pty";
 
 import { BRIDGE_CHANNELS, type AppInfo } from "../shared/bridge";
+import { DROPS_IN_HOME } from "../shared/drops";
 import type { TerminalEnd, TerminalResult, TerminalRoots } from "../shared/terminal";
 import type { CloseQuestion } from "./closeGuard";
 import { TerminalExits, viewMenu } from "./sessionEnds";
@@ -54,6 +55,7 @@ import { ContainerKit, machineKit } from "./container";
 import { ContainerRuns } from "./containerRuns";
 import { DaemonClient } from "./daemon";
 import { DesignFeeds } from "./designFeeds";
+import { DropSweeper, dropInto } from "./drops";
 import { ExecFeed } from "./execFeed";
 import { PreviewPrefetcher } from "./execPrefetch";
 import { ExecRunner, bootId, machineBase, machineDiff, machineFindProgram, machinePin, readFullLog, readProgramFile } from "./execRun";
@@ -122,6 +124,14 @@ const terminals = new TerminalHost(
     if (contents !== undefined && !contents.isDestroyed()) contents.send(BRIDGE_CHANNELS.terminalEvent, event);
   },
 );
+
+/**
+ * Where an image dropped or pasted on a terminal is copied (`drops.ts`): `~/.jkb/drops` under the
+ * ACCOUNT's home, the folder `run.sh` binds into the container read-only. Swept of drops older than
+ * an hour when the app starts and every few minutes after.
+ */
+const dropsDir = join(accountHome(), DROPS_IN_HOME);
+const dropSweeper = new DropSweeper(dropsDir, Date.now, (message) => process.stderr.write(`code-factory: ${message}\n`));
 
 /** The installed container kit (D53.8), under the ACCOUNT's home (`accountHome`). */
 const containerKit = new ContainerKit(machineKit(accountHome(), process.env));
@@ -372,6 +382,12 @@ function registerBridge(): void {
   ipcMain.handle(BRIDGE_CHANNELS.terminalForeground, (event, id: unknown) => {
     assertTrusted(event);
     return terminals.foreground(event.sender.id, id);
+  });
+  // An image dropped or pasted on a terminal: copied into the drops folder, its path answered for
+  // the renderer to type in. Main checks the bytes; the renderer's own check only saves a read.
+  ipcMain.handle(BRIDGE_CHANNELS.terminalDrop, (event, id: unknown, bytes: unknown, name: unknown) => {
+    assertTrusted(event);
+    return dropInto({ dir: dropsDir, target: (owner, tid) => terminals.targetOf(owner, tid) }, event.sender.id, id, bytes, name);
   });
 
 
@@ -689,6 +705,8 @@ if (refusal !== undefined) {
     // ...and the sessions their terminals ran: a killed `claude` sends no `SessionEnd`, so the
     // container's sweep proves them ended once it is up (now, or later), and Resume appears at once.
     sessionSweeper.watch();
+    // Dropped images are only the hand-off to a message: removed once an hour old.
+    dropSweeper.start();
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
@@ -726,6 +744,7 @@ app.on("will-quit", (event) => {
   // Whatever is left (headless runs; anything a quit's own exit did not reach) ends here, recorded.
   const shutdown = terminalExits.exit({}, "shutdown");
   sessionSweeper.stop();
+  dropSweeper.stop();
   closeFeeds();
   // The staged build goes in once this process — and every other copy — has exited. Started on the
   // first pass, before the notify leave below holds the quit: it is a detached spawn that returns at

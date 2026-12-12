@@ -9,6 +9,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ITheme } from "@xterm/xterm";
 
 import { FLOW, chunkWrite, type TerminalEnd, type TerminalEvent, type TerminalSpec } from "../../../shared/terminal";
+import { carriesFiles, filesOf, pastedFiles, takeFiles, type DroppedFile } from "./drop";
 import type { Member, Size } from "./geometry";
 import type { TerminalEventRouter } from "./router";
 import type { TerminalStatus } from "./state";
@@ -85,6 +86,32 @@ export class TerminalSession implements Member {
     });
     this.host = document.createElement("div");
     this.host.className = "terminal-host";
+    // An image dropped here, or pasted while this terminal has the focus, is copied by main and its
+    // path typed in (`drop.ts`). Only a drag carrying files is taken, so a drop never reaches the
+    // window, which would navigate to the file. A paste of text is xterm's own (`pastedFiles`): the
+    // listener runs in the capture phase, before xterm's on its textarea, and steps aside for it.
+    this.host.addEventListener("dragover", (e) => {
+      if (!carriesFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      if (e.dataTransfer !== null) e.dataTransfer.dropEffect = "copy";
+    });
+    this.host.addEventListener("drop", (e) => {
+      if (!carriesFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      void this.take(filesOf(e.dataTransfer));
+    });
+    this.host.addEventListener(
+      "paste",
+      (e) => {
+        const files = pastedFiles(e.clipboardData);
+        if (files.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        void this.take(files);
+      },
+      { capture: true },
+    );
     this.run = new TerminalRun(
       { open: (spec, cols, rows) => window.jkb.terminal.open(spec, cols, rows), close: (id) => window.jkb.terminal.close(id) },
       {
@@ -111,6 +138,18 @@ export class TerminalSession implements Member {
     const id = this.run.id;
     if (id === undefined) return;
     for (const chunk of chunkWrite(data)) window.jkb.terminal.write(id, chunk);
+  }
+
+  /** Copy dropped or pasted images through main and type their paths in (`takeFiles`). */
+  private take(files: readonly DroppedFile[]): Promise<void> {
+    return takeFiles(files, {
+      id: () => (this.disposed ? undefined : this.run.id),
+      drop: (id, bytes, name) => window.jkb.terminal.drop(id, bytes, name),
+      paste: (text) => {
+        if (!this.disposed) this.term.paste(text);
+      },
+      note: (text) => this.writeNote(text),
+    });
   }
 
   /** xterm drew `chars` of `id`'s output: tell main in batches, so it reads the PTY again (`FLOW`). */

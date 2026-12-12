@@ -971,7 +971,7 @@ mode_needs_running() { # mode_needs_running <.State.Status, empty when there is 
 # The narrowed ~/.jkb binds and the credential's directory must exist on the host: a bind whose source
 # is missing is a hard error (D52.8). The credential itself is written by `jkb role rotate-container
 # --write` (setup.sh); without one, the container's jkb cannot reach the daemon at all.
-mkdir -p "$HOME/.jkb/claude-memory" "$HOME/.jkb/logs" "$HOME/.jkb-container"
+mkdir -p "$HOME/.jkb/claude-memory" "$HOME/.jkb/logs" "$HOME/.jkb/drops" "$HOME/.jkb-container"
 chmod 0700 "$HOME/.jkb-container"
 [ -s "$HOME/.jkb-container/credential" ] \
     || echo "warning: no container credential at ~/.jkb-container/credential — run ./scripts/setup.sh on the host (jkb role rotate-container --write)" >&2
