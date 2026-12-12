@@ -293,7 +293,7 @@ pub struct AgentFacts {
     /// Its newest event (Unix ms).
     pub last_event_ms: Option<i64>,
     /// When it finished (Unix ms), or `None` while it runs: a subagent's recorded end (its
-    /// `SubagentStop`, or the end of a process of its session, `claude_session::end_open_subagents`),
+    /// `SubagentStop`, or its session's last process end, `claude_session::end_open_subagents`),
     /// else its session's end; the main agent's is its session's end. No timeout stands in for a lost
     /// stop: jkb records a subagent's steps, not its tool calls, so a quiet one is not a finished one
     /// (the Sessions design, "A helper agent counts while it runs; finished ones fold away").

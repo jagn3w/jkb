@@ -559,10 +559,10 @@ pub fn gone(conn: &Connection, _meta: &WriteMeta, p: &Process<'_>, now: i64) -> 
 /// task, or filing a run request. A pid-less row's own end proves nothing about which ran what, and
 /// records nothing.
 ///
-/// The cost: a pid-less row is never swept ([`gone`] ends only named rows), so while one is live its
-/// session's stop-less subagents read running until their own stop or the session's end. And a session
-/// that has a pid-less row never reads ended ([`state`] says unknown once every row has ended), so for
-/// such a session only a subagent's own stop ends it.
+/// The cost: a pid-less row is never swept ([`gone`] ends only named rows); while one is live the write
+/// is skipped, and its own end writes nothing. So in a session with a pid-less row, stop-less subagents
+/// end at the last named row's end only if the pid-less row ended first; otherwise only their own stop
+/// ends them, since such a session never reads ended either ([`state`] says live, then unknown).
 fn end_open_subagents(conn: &Connection, p: &Process<'_>, now: i64) -> Result<()> {
     if p.pid.is_empty() {
         return Ok(());
