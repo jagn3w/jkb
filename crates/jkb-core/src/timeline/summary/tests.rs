@@ -776,3 +776,98 @@ fn a_notification_is_named_by_the_same_ladder() {
         None
     );
 }
+
+/// A subagent runs until its `SubagentStop` is recorded, or until its session ends; nothing else ends
+/// it. Operator report 2026-12-12: "40 agents" counted every subagent a session had ever started.
+#[test]
+fn a_subagent_has_ended_at_its_stop_or_its_sessions_end_and_no_sooner() {
+    let db = db();
+    let a = new_task(&db, "task:a", "Implement");
+    let b = new_task(&db, "task:b", "Review");
+    with(&db, move |c, _| {
+        registry(c, S1, T0);
+        bind(c, S1, "agent-x", a);
+        bind(c, S1, "agent-y", b);
+    });
+    let ended = |card: SessionCard| -> Vec<(Option<String>, Option<i64>)> {
+        card.agents
+            .into_iter()
+            .map(|g| (g.agent_id, g.ended_ms))
+            .collect()
+    };
+    let x = || Some("agent-x".to_owned());
+    let y = || Some("agent-y".to_owned());
+    assert_eq!(
+        ended(one(&db, hint(S1), Vec::new())),
+        vec![(None, None), (x(), None), (y(), None)],
+        "a live session's agents run, however quiet"
+    );
+
+    // agent-x stops; a second stop for it keeps the first.
+    with(&db, move |c, m| {
+        crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0 + 3 * MIN).unwrap();
+        crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0 + 5 * MIN).unwrap();
+    });
+    assert_eq!(
+        ended(one(&db, hint(S1), Vec::new())),
+        vec![(None, None), (x(), Some(T0 + 3 * MIN)), (y(), None)]
+    );
+
+    // The session ends: agent-y, whose stop was never heard, has ended with it; agent-x keeps its own.
+    with(&db, move |c, _| {
+        c.execute(
+            "UPDATE claude_sessions SET ended_at = ?1, end_reason = 'exit' WHERE session = ?2",
+            params![T0 + 8 * MIN, S1],
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        ended(one(&db, hint(S1), Vec::new())),
+        vec![
+            (None, Some(T0 + 8 * MIN)),
+            (x(), Some(T0 + 3 * MIN)),
+            (y(), Some(T0 + 8 * MIN))
+        ]
+    );
+}
+
+/// A stop is refused for a malformed session or an empty agent id, and pruned with its session.
+#[test]
+fn a_subagent_end_is_checked_and_goes_with_its_session() {
+    let db = db();
+    let bad = db.write_txn("test", |c, m| {
+        crate::claude_session::subagent_ended(c, m, "not a session", "agent-x", T0)
+    });
+    assert!(bad.is_err(), "{bad:?}");
+    let empty = db.write_txn("test", |c, m| {
+        crate::claude_session::subagent_ended(c, m, S1, "", T0)
+    });
+    assert!(empty.is_err(), "{empty:?}");
+
+    with(&db, |c, m| {
+        registry(c, S1, T0);
+        crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0).unwrap();
+    });
+    // A start long after S1 was last seen prunes S1, and its subagent's end with it.
+    with(&db, |c, m| {
+        let p = crate::claude_session::Process {
+            session: S2,
+            pid: "8",
+            instance: "h",
+        };
+        crate::claude_session::started_with_inbox(
+            c,
+            m,
+            &p,
+            "/w",
+            "startup",
+            None,
+            T0 + 400 * 24 * 60 * MIN,
+        )
+        .unwrap();
+    });
+    let left = db
+        .read(|c| crate::claude_session::subagent_ends(c, S1))
+        .unwrap();
+    assert!(left.is_empty(), "{left:?}");
+}

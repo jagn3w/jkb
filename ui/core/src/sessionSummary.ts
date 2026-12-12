@@ -124,6 +124,11 @@ export interface AgentFacts {
   /** A ticket of its is live: it is making a tool call. */
   readonly live: boolean;
   readonly last_event_ms: number | null;
+  /**
+   * When it finished, or `null` while it runs: a subagent's recorded stop, else its session's end. An
+   * older jkb sends none, read as `null`.
+   */
+  readonly ended_ms: number | null;
 }
 
 /** `jkb_core::timeline::SessionCard`. */
@@ -309,7 +314,8 @@ function agent(v: unknown): AgentFacts | undefined {
     !optString(v["task"]) ||
     !optString(v["task_title"]) ||
     !isBool(v["live"]) ||
-    !optNumber(v["last_event_ms"])
+    !optNumber(v["last_event_ms"]) ||
+    !optNumber(v["ended_ms"])
   ) {
     return undefined;
   }
@@ -324,6 +330,7 @@ function agent(v: unknown): AgentFacts | undefined {
     task_title: nul(v["task_title"]),
     live: v["live"],
     last_event_ms: nul(v["last_event_ms"]),
+    ended_ms: nul(v["ended_ms"]),
   };
 }
 

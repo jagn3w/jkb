@@ -292,6 +292,11 @@ pub struct AgentFacts {
     pub live: bool,
     /// Its newest event (Unix ms).
     pub last_event_ms: Option<i64>,
+    /// When it finished (Unix ms), or `None` while it runs: a subagent's recorded `SubagentStop`, else
+    /// its session's end; the main agent's is its session's end. No timeout stands in for a lost
+    /// stop: jkb records a subagent's steps, not its tool calls, so a quiet one is not a finished one
+    /// (the Sessions design, "A helper agent counts while it runs; finished ones fold away").
+    pub ended_ms: Option<i64>,
 }
 
 /// One session, summarized.
@@ -678,6 +683,7 @@ fn agents(
     container: Option<&roles::GrantRow>,
     metas: &HashMap<ItemId, item::ItemMeta>,
 ) -> Result<Vec<AgentFacts>> {
+    let ends = Ends::of(conn, session)?;
     let live: Vec<&LiveAgent> = live.iter().filter(|l| l.session == session).collect();
 
     // The main agent: the role of the credential minting its tickets — a live ticket's minter
@@ -700,6 +706,7 @@ fn agents(
         task_title: None,
         live: live.iter().any(|l| l.agent_id.is_none()),
         last_event_ms: newest(conn, &format!("session:{session}"), None, session)?,
+        ended_ms: ends.session,
     }];
 
     let mut ids: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -741,11 +748,37 @@ fn agents(
                 .iter()
                 .any(|l| l.agent_id.as_deref() == Some(agent.as_str())),
             last_event_ms: newest(conn, "", Some(&agent), session)?,
+            ended_ms: ends.subagents.get(&agent).copied().or(ends.session),
             agent_type: ty,
             agent_id: Some(agent),
         });
     }
     Ok(out)
+}
+
+/// When a session's agents finished: each subagent's recorded stop, and the session's own end.
+struct Ends {
+    subagents: HashMap<String, i64>,
+    session: Option<i64>,
+}
+
+impl Ends {
+    /// `session`'s recorded subagent stops, and its own end: its last process's end, once the registry
+    /// says it has ended ([`claude_session::state`]); `None` while it is live or unknown.
+    fn of(conn: &Connection, session: &str) -> Result<Self> {
+        let ended = claude_session::state(conn, session)? == claude_session::SessionState::Ended;
+        Ok(Self {
+            subagents: claude_session::subagent_ends(conn, session)?,
+            session: if ended {
+                claude_session::holders(conn, session)?
+                    .iter()
+                    .filter_map(|h| h.ended_at)
+                    .max()
+            } else {
+                None
+            },
+        })
+    }
 }
 
 /// Every subagent that filed a run request in `session`, with the type its newest request recorded.

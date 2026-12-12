@@ -4222,6 +4222,7 @@ fn a_session_summary_is_a_read_and_names_its_live_agents() {
             (Some("ag1"), Some("implementer"), true)
         ]
     );
+    assert_eq!(card.agents[1].ended_ms, None, "ag1 runs");
     let wire = serde_json::to_value(Response::SessionSummaries { sessions }).unwrap();
     assert_eq!(wire["result"], "session_summaries");
     assert_eq!(wire["sessions"][0]["name"]["rung"], "branch");
@@ -4234,6 +4235,35 @@ fn a_session_summary_is_a_read_and_names_its_live_agents() {
         .code,
         ErrorCode::Invalid
     );
+
+    // ag1's `SubagentStop`: the release drops its tickets and records its end, so the card no longer
+    // counts it as running (the Sessions design, "A helper agent counts while it runs").
+    call(
+        &hook,
+        json!({ "op": "attest.release", "session": "s-1", "agent_id": "ag1" }),
+    )
+    .unwrap();
+    let Response::SessionSummaries { sessions } = call(
+        &op,
+        json!({"op": "session.summary", "sessions": [{"session": "s-1"}]}),
+    )
+    .unwrap() else {
+        panic!("not session_summaries");
+    };
+    // Known only by its ticket, ag1 leaves the list with it; one bound to a task stays, with its end
+    // (`jkb_core`'s `a_subagent_has_ended_at_its_stop_or_its_sessions_end_and_no_sooner`). Either way
+    // only the main agent still runs.
+    let running: Vec<Option<&str>> = sessions[0]
+        .agents
+        .iter()
+        .filter(|a| a.ended_ms.is_none())
+        .map(|a| a.agent_id.as_deref())
+        .collect();
+    assert_eq!(running, [None], "{:?}", sessions[0].agents);
+    let ends = db
+        .read(|c| jkb_core::claude_session::subagent_ends(c, "s-1"))
+        .unwrap();
+    assert!(ends.contains_key("ag1"), "its end is recorded: {ends:?}");
 }
 
 /// What each op's class sentence must say for that op: the family of ops it belongs to, in the words

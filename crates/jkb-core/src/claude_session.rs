@@ -374,6 +374,12 @@ pub fn started_with_inbox(
     )?
     .execute(params![now.saturating_sub(PRUNE_AFTER_MS), p.session])?;
     names::prune(conn, now.saturating_sub(PRUNE_AFTER_MS), p.session)?;
+    // A subagent's end goes with its session: none is kept for a session the registry no longer has.
+    conn.prepare_cached(
+        "DELETE FROM claude_subagent_ends \
+         WHERE session NOT IN (SELECT session FROM claude_sessions) AND session <> ?1",
+    )?
+    .execute([p.session])?;
     let before = state(conn, p.session)?;
     conn.prepare_cached(concat!(
         "INSERT INTO claude_sessions \
@@ -467,6 +473,49 @@ pub fn ended(
     )?
     .execute(params![p.session, p.pid, p.instance, now, word(reason)])?;
     Ok(Ended::Recorded)
+}
+
+/// Subagent `agent_id` of `session` finished: Claude Code's `SubagentStop`. The first stop is kept.
+/// Observation, not changelogged (`claude_subagent_ends`); the session card counts a subagent as
+/// running until it has one, or its session has ended.
+///
+/// # Errors
+/// A validation error for a malformed session or an empty agent id; or a database error.
+pub fn subagent_ended(
+    conn: &Connection,
+    _meta: &WriteMeta,
+    session: &str,
+    agent_id: &str,
+    now: i64,
+) -> Result<()> {
+    check_session(session)?;
+    if agent_id.is_empty() {
+        return Err(crate::mq::QueueError::Invalid {
+            what: "agent_id",
+            why: "a subagent's id is not empty".to_owned(),
+        }
+        .into());
+    }
+    conn.prepare_cached(
+        "INSERT INTO claude_subagent_ends (session, agent_id, ended_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(session, agent_id) DO NOTHING",
+    )?
+    .execute(params![session, agent_id, now])?;
+    Ok(())
+}
+
+/// When each of `session`'s subagents finished, by agent id: every recorded `SubagentStop`.
+///
+/// # Errors
+/// A database error.
+pub fn subagent_ends(
+    conn: &Connection,
+    session: &str,
+) -> Result<std::collections::HashMap<String, i64>> {
+    conn.prepare_cached("SELECT agent_id, ended_at FROM claude_subagent_ends WHERE session = ?1")?
+        .query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(Into::into)
 }
 
 /// A producer proved `p` gone — no such process exists any more. Ends `p`'s row if it is live; a pid-less

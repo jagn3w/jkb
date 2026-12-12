@@ -679,6 +679,18 @@
   font-weight: 600;
 }
 
+/* The subagents that have finished, folded under the running ones ("N finished"). */
+.agents-finished {
+  margin-top: var(--space-2);
+}
+
+.agents-finished > summary {
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  cursor: pointer;
+  margin-bottom: var(--space-1);
+}
+
 .agents-legend {
   margin-top: var(--space-1);
   font-size: var(--text-xs);

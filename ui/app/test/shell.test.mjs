@@ -547,7 +547,7 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     assert.match(out.ended, /aria-label="Drop Old from the strip"/, "an ended chip's × drops the chip");
     // The header: one line — name · role summary · branch · "N need you" — then the ⋯ menu. No task
     // rows, no History button: those are sub-tabs now.
-    assert.match(out.header, /coordinator, 1 agent, design-reviewed/);
+    assert.match(out.header, /coordinator, 1 agent running, design-reviewed/);
     assert.match(out.header, /<code class="session-branch">task\/parser<\/code>/, "the checkout's own branch");
     assert.match(out.header, /<span class="needs-text"><span class="explained" tabindex="0" aria-describedby="[^"]+">2 need you/);
     assert.match(out.header, /needs your input/);

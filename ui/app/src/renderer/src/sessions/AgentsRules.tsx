@@ -5,7 +5,7 @@ import { decodeRoles, workflowOps, type RolesView, type SessionCard } from "@jkb
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { PHASE_WORDS, agentName, credentialWords, mustAskLine, rulesLine, rulesOf, whoWords } from "./work";
-import { mainAgent, mustAsk, reviewGateWords, roleFromWords, shortSpan } from "./workspace";
+import { finishedAgents, mainAgent, mustAsk, reviewGateWords, roleFromWords, runningAgents, shortSpan } from "./workspace";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
@@ -46,6 +46,10 @@ export function AgentsRules({ card, onTask }: { readonly card: SessionCard | und
   if (card === undefined) return <p className="muted plan-hint">Reading who this session is…</p>;
   const now = Date.now();
   const main = mainAgent(card.agents);
+  // The main agent and the subagents running now; the finished ones fold away below them (the
+  // Sessions design, "A helper agent counts while it runs; finished ones fold away").
+  const running = runningAgents(card.agents);
+  const finished = finishedAgents(card.agents);
   const role = main?.role ?? null;
   const grants = role === null ? undefined : roles?.roles.find((r) => r.name === role)?.may_grant;
   const { blocks, unreadable } = rulesOf(card.holds);
@@ -74,7 +78,7 @@ export function AgentsRules({ card, onTask }: { readonly card: SessionCard | und
               <Explained text={EXPLAIN.agents.lastStep}>Last recorded step</Explained>
             </span>
           </div>
-          {card.agents.map((a) => (
+          {[...(main === undefined ? [] : [main]), ...running].map((a) => (
             <div key={a.agent_id ?? "main"} className="agents-grid-row" role="row">
               <span role="cell" className="agent-name">
                 {agentName(a)}
@@ -98,6 +102,43 @@ export function AgentsRules({ card, onTask }: { readonly card: SessionCard | und
             </div>
           ))}
         </div>
+        {finished.length > 0 && (
+          <details className="agents-finished">
+            <summary>
+              <Explained text={EXPLAIN.agents.finished}>{finished.length} finished</Explained>
+            </summary>
+            <div className="agents-grid" role="table" aria-label="Finished agents">
+              <div className="agents-grid-head" role="row">
+                <span role="columnheader">Agent</span>
+                <span role="columnheader">Role</span>
+                <span role="columnheader">Task</span>
+                <span role="columnheader">Finished</span>
+              </div>
+              {finished.map((a) => (
+                <div key={a.agent_id ?? "main"} className="agents-grid-row" role="row">
+                  <span role="cell" className="agent-name">
+                    {agentName(a)}
+                  </span>
+                  <span role="cell">
+                    <Explained text={EXPLAIN.agents.role(roleFromWords(a))}>{a.role ?? "no role"}</Explained>
+                  </span>
+                  <span role="cell" className="agent-task">
+                    {a.task === null ? (
+                      <span className="muted">—</span>
+                    ) : (
+                      <button type="button" className="link" onClick={() => onTask(a.task as string)}>
+                        {a.task_title ?? a.task}
+                      </button>
+                    )}
+                  </span>
+                  <span role="cell" className="muted">
+                    {`${shortSpan(now - (a.ended_ms ?? now))} ago`}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
         {card.agents.some((a) => a.live) && (
           <p className="muted agents-legend">
             <Explained text={EXPLAIN.agents.toolCall}>← in a tool call</Explained>
