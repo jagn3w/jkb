@@ -803,14 +803,14 @@ fn a_subagent_has_ended_at_its_stop_or_its_sessions_end_and_no_sooner() {
         "a live session's agents run, however quiet"
     );
 
-    // agent-x stops; a second stop for it keeps the first.
+    // agent-x stops, and stops again later: the latest end wins.
     with(&db, move |c, m| {
         crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0 + 3 * MIN).unwrap();
         crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0 + 5 * MIN).unwrap();
     });
     assert_eq!(
         ended(one(&db, hint(S1), Vec::new())),
-        vec![(None, None), (x(), Some(T0 + 3 * MIN)), (y(), None)]
+        vec![(None, None), (x(), Some(T0 + 5 * MIN)), (y(), None)]
     );
 
     // The session ends: agent-y, whose stop was never heard, has ended with it; agent-x keeps its own.
@@ -825,7 +825,7 @@ fn a_subagent_has_ended_at_its_stop_or_its_sessions_end_and_no_sooner() {
         ended(one(&db, hint(S1), Vec::new())),
         vec![
             (None, Some(T0 + 8 * MIN)),
-            (x(), Some(T0 + 3 * MIN)),
+            (x(), Some(T0 + 5 * MIN)),
             (y(), Some(T0 + 8 * MIN))
         ]
     );
@@ -1025,10 +1025,11 @@ fn a_late_sweep_of_a_dead_process_ends_no_subagent_of_the_live_one() {
     assert_eq!(ends.get("late"), None);
 }
 
-/// A recorded end gives way to a later sign of life, for a subagent continued after it had finished:
-/// a tool call now, or a step recorded after the end. Nothing runs in an ended session.
+/// Latest end wins (operator decision 2026-12-12, after review round 4): a recorded end is final, and
+/// later activity does not undo it, so a continued subagent reads finished while it works again. Its
+/// next stop moves the end forward and is never swallowed.
 #[test]
-fn a_recorded_end_gives_way_to_a_later_sign_of_life_while_the_session_lives() {
+fn a_recorded_end_is_final_and_a_later_stop_moves_it_forward() {
     let db = db();
     let a = new_task(&db, "task:a", "Implement");
     with(&db, move |c, m| {
@@ -1047,7 +1048,11 @@ fn a_recorded_end_gives_way_to_a_later_sign_of_life_while_the_session_lives() {
             minted_by: 0,
         }]
     };
-    assert_eq!(x_end(&db, in_call()), None, "continued: in a tool call now");
+    assert_eq!(
+        x_end(&db, in_call()),
+        Some(T0 + 2 * MIN),
+        "continued, in a tool call: still the recorded end"
+    );
 
     // A step after its end.
     with(&db, move |c, _| {
@@ -1064,17 +1069,16 @@ fn a_recorded_end_gives_way_to_a_later_sign_of_life_while_the_session_lives() {
     });
     assert_eq!(
         x_end(&db, Vec::new()),
-        None,
-        "continued: a step after its end"
+        Some(T0 + 2 * MIN),
+        "a step after its end does not undo it"
     );
 
-    // The session ends: nothing runs, a tool call or a late step notwithstanding.
-    with(&db, move |c, _| {
-        c.execute(
-            "UPDATE claude_sessions SET ended_at = ?1, end_reason = 'exit' WHERE session = ?2",
-            params![T0 + 3 * MIN, S1],
-        )
-        .unwrap();
+    // Review round 4's scenario: it stops a second time. The later stop wins, so it reads finished at
+    // the new time, never running.
+    with(&db, move |c, m| {
+        crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0 + 5 * MIN).unwrap();
+        // A stop delivered out of order never moves the end back.
+        crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0 + MIN).unwrap();
     });
-    assert_eq!(x_end(&db, in_call()), Some(T0 + 3 * MIN));
+    assert_eq!(x_end(&db, Vec::new()), Some(T0 + 5 * MIN));
 }

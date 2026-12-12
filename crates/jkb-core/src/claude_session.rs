@@ -476,7 +476,8 @@ pub fn ended(
     Ok(Ended::Recorded)
 }
 
-/// Subagent `agent_id` of `session` finished: Claude Code's `SubagentStop`. The first stop is kept.
+/// Subagent `agent_id` of `session` finished: Claude Code's `SubagentStop`. The latest end wins: a
+/// subagent continued after it finished stops again, and that stop moves its end forward.
 /// Observation, not changelogged (`claude_subagent_ends`); the session card counts a subagent as
 /// running until it has one, or its session has ended.
 ///
@@ -499,7 +500,8 @@ pub fn subagent_ended(
     }
     conn.prepare_cached(
         "INSERT INTO claude_subagent_ends (session, agent_id, ended_at) VALUES (?1, ?2, ?3) \
-         ON CONFLICT(session, agent_id) DO NOTHING",
+         ON CONFLICT(session, agent_id) DO UPDATE \
+             SET ended_at = max(claude_subagent_ends.ended_at, excluded.ended_at)",
     )?
     .execute(params![session, agent_id, now])?;
     Ok(())
@@ -545,8 +547,8 @@ pub fn gone(conn: &Connection, _meta: &WriteMeta, p: &Process<'_>, now: i64) -> 
 /// subagent of the session with no recorded end has ended with it: a subagent never outlives the
 /// process that ran it, and none is left to have run it. Its `SubagentStop` (fail-open, so it can be
 /// lost) is the usual record; this is the one that cannot be lost, so a resume, by a new process or by
-/// the same one reviving its row, brings no subagent back. A later sign of life supersedes it
-/// (`timeline::summary`), for a subagent continued after its end.
+/// the same one reviving its row, brings no subagent back. A subagent that already has an end keeps
+/// it; only its own later stop moves it forward ([`subagent_ended`]).
 ///
 /// While another named process still holds the session, nothing is written: jkb does not know which
 /// process ran which subagent, and the sweep ends a dead process's row late, often after a resume has

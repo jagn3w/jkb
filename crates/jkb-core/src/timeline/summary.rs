@@ -749,7 +749,7 @@ fn agents(
             grant: None,
             task: task_meta.map(|m| m.uid.clone()),
             task_title: task_meta.map(item::title_of),
-            ended_ms: ends.of_subagent(&agent, in_call, last_event_ms),
+            ended_ms: ends.of_subagent(&agent),
             live: in_call,
             last_event_ms,
             agent_type: ty,
@@ -783,15 +783,13 @@ impl Ends {
         })
     }
 
-    /// When subagent `agent` finished, or `None` while it runs. Its recorded end, unless it has shown
-    /// life since: in a tool call now, or a step recorded after the end (a subagent continued after it
-    /// had finished). Else its session's end: nothing runs in an ended session.
-    fn of_subagent(&self, agent: &str, in_call: bool, last_event_ms: Option<i64>) -> Option<i64> {
-        self.subagents
-            .get(agent)
-            .copied()
-            .filter(|end| !in_call && last_event_ms.is_none_or(|t| t <= *end))
-            .or(self.session)
+    /// When subagent `agent` finished, or `None` while it runs: its recorded end, else its session's
+    /// end. A recorded end is final: later activity does not undo it (operator decision 2026-12-12,
+    /// "latest end wins", after review round 4 found that letting a later sign of life override an end
+    /// swallowed the continued subagent's next stop). A subagent continued after it finished reads
+    /// finished until its next stop moves the end forward.
+    fn of_subagent(&self, agent: &str) -> Option<i64> {
+        self.subagents.get(agent).copied().or(self.session)
     }
 }
 

@@ -8,7 +8,8 @@
 -- row is never taken back, so no resume brings a subagent back. The session card counts a subagent as
 -- running until it has a row here or its session has ended (`jkb_core::timeline::summary`).
 --
--- One row per (session, subagent), the first end kept. Observation, like `claude_sessions` beside
+-- One row per (session, subagent): a later stop moves its end forward, and a process end fills in
+-- only a subagent with none. Observation, like `claude_sessions` beside
 -- it: not changelogged, and `jkb undo` never reaches it. Pruned with its session.
 
 CREATE TABLE claude_subagent_ends (
