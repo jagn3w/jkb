@@ -738,19 +738,17 @@ fn agents(
         };
         let task = bound.iter().find(|(a, _)| *a == agent).map(|(_, id)| *id);
         let task_meta = task.and_then(|id| metas.get(&id));
-        let in_call = live
-            .iter()
-            .any(|l| l.agent_id.as_deref() == Some(agent.as_str()));
-        let last_event_ms = newest(conn, "", Some(&agent), session)?;
         out.push(AgentFacts {
             role_from: if role.is_some() { "agent_type" } else { "none" }.to_owned(),
             role: role.map(|r| r.as_str().to_owned()),
             grant: None,
             task: task_meta.map(|m| m.uid.clone()),
             task_title: task_meta.map(item::title_of),
-            ended_ms: ends.of_subagent(&agent, in_call, last_event_ms),
-            live: in_call,
-            last_event_ms,
+            live: live
+                .iter()
+                .any(|l| l.agent_id.as_deref() == Some(agent.as_str())),
+            last_event_ms: newest(conn, "", Some(&agent), session)?,
+            ended_ms: ends.subagents.get(&agent).copied().or(ends.session),
             agent_type: ty,
             agent_id: Some(agent),
         });
@@ -760,64 +758,26 @@ fn agents(
 
 /// When a session's agents finished: each subagent's recorded stop, and the session's own end.
 struct Ends {
-    /// Each subagent's recorded `SubagentStop`.
     subagents: HashMap<String, i64>,
-    /// When each subagent was bound to a task (Unix ms): a sign of life the steps do not carry.
-    bound: HashMap<String, i64>,
-    /// Every end of a process that held the session and could be named (a pid-less row's end is no
-    /// evidence, as [`claude_session::state`] says), oldest first.
-    exits: Vec<i64>,
-    /// The session's own end, once the registry says it has ended; `None` while live or unknown.
     session: Option<i64>,
 }
 
 impl Ends {
+    /// `session`'s recorded subagent stops, and its own end: its last process's end, once the registry
+    /// says it has ended ([`claude_session::state`]); `None` while it is live or unknown.
     fn of(conn: &Connection, session: &str) -> Result<Self> {
-        let holders = claude_session::holders(conn, session)?;
-        let mut exits: Vec<i64> = holders
-            .iter()
-            .filter(|h| !h.pid.is_empty())
-            .filter_map(|h| h.ended_at)
-            .collect();
-        exits.sort_unstable();
         let ended = claude_session::state(conn, session)? == claude_session::SessionState::Ended;
-        let bound = conn
-            .prepare_cached(
-                "SELECT agent_id, CAST((julianday(bound_at) - 2440587.5) * 86400000 AS INTEGER) \
-                 FROM agent_bindings WHERE session = ?1 AND julianday(bound_at) IS NOT NULL",
-            )?
-            .query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
             subagents: claude_session::subagent_ends(conn, session)?,
-            bound,
-            exits,
             session: if ended {
-                holders.iter().filter_map(|h| h.ended_at).max()
+                claude_session::holders(conn, session)?
+                    .iter()
+                    .filter_map(|h| h.ended_at)
+                    .max()
             } else {
                 None
             },
         })
-    }
-
-    /// When subagent `agent` finished, or `None` while it runs. Its recorded stop, first. Else, a
-    /// subagent never outlives the process that ran it: it ended at the first process end at or after
-    /// its newest sign of life (a recorded step, or its binding). So a resume, which makes the session
-    /// live again, does not bring back a subagent whose stop was never recorded (every one from before
-    /// stops were recorded, and any whose fail-open hook lost it). One in a tool call now runs; one with
-    /// no sign of life at all ended with the session. There is no timeout: jkb records a subagent's
-    /// steps, not its tool calls, so a quiet subagent in a live process runs.
-    fn of_subagent(&self, agent: &str, in_call: bool, last_event_ms: Option<i64>) -> Option<i64> {
-        if let Some(stop) = self.subagents.get(agent) {
-            return Some(*stop);
-        }
-        if in_call {
-            return None;
-        }
-        match last_event_ms.max(self.bound.get(agent).copied()) {
-            Some(seen) => self.exits.iter().copied().find(|e| *e >= seen),
-            None => self.session,
-        }
     }
 }
 
