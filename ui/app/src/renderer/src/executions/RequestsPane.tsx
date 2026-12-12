@@ -216,6 +216,9 @@ function RequestCard({ request, session, onReview }: { readonly request: ExecVie
         </Explained>
       </p>
       <p className="request-where">
+        <Explained as="code" className="request-id" text={EXPLAIN.requests.id}>
+          {request.id}
+        </Explained>{" "}
         <Target target={request.target} />{" "}
         <Explained text={EXPLAIN.full.dir(escapeArg(request.dir))}>{dirTailShown(request.dir)}</Explained>
         {view.expiresIn !== undefined && (
@@ -262,6 +265,11 @@ function RunRow({ request, onOpen, unseen = false }: { readonly request: ExecVie
             </Explained>
           )}
         </span>
+        <code className="history-id">
+          <Explained text={EXPLAIN.requests.id} focusable={false}>
+            {request.id}
+          </Explained>
+        </code>
         <code className="history-command">{commandLine(request.argv, summary)}</code>
         <span className="history-status" data-alert={status.alert || undefined}>
           <Explained text={EXPLAIN.requests.status} focusable={false}>

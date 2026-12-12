@@ -421,6 +421,22 @@ test("a request card's second line wraps its actions below the facts, never sque
   assert.ok(!card.includes('className="spacer"'), "no spacer, which wrapped alone and left the buttons on the left");
 });
 
+test("a request card and a run row show the request's number, which sessions name it by", () => {
+  // Operator report 2026-12-12: a session said "approve exec-323" and nothing in the Requests view
+  // showed which request that was.
+  const pane = fs.readFileSync(path.join(renderer, "executions", "RequestsPane.tsx"), "utf8");
+  const card = pane.slice(pane.indexOf("function RequestCard"), pane.indexOf("function RunRow"));
+  const row = pane.slice(pane.indexOf("function RunRow"));
+  assert.match(card, /className="request-id" text=\{EXPLAIN\.requests\.id\}>\s*\{request\.id\}/, "the card shows its number, explained");
+  assert.ok(card.indexOf("request-id") < card.indexOf("request-actions"), "on the facts' line, never in the wrapping action group");
+  assert.match(row, /<code className="history-id">[\s\S]*?\{request\.id\}/, "a run row shows its number");
+  const css = fs.readFileSync(path.join(renderer, "styles", "executions.css"), "utf8");
+  assert.match(css, /grid-template-columns: 10px auto minmax\(0, 1fr\) auto auto;/, "the row has a column for it, and only the command is cut");
+  const ids = /\.history-id,\s*\.request-id \{([^}]*)\}/.exec(css);
+  assert.ok(ids, "the number has a rule");
+  assert.match(ids[1], /white-space: nowrap;/, "never wrapped or cut");
+});
+
 test("an Ended or Live elsewhere session shows its actions before its task list, and the cover scrolls", () => {
   // Measured 2026-12-11: a coordinator session holding dozens of tasks showed "Ended." with no
   // Resume here — the task list came first and pushed the button below the area, which clips.

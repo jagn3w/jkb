@@ -173,6 +173,7 @@ export const EXPLAIN = {
       target === "host"
         ? "Runs on this machine, outside the container, with your account's full access."
         : "Runs inside the dev container, the agents' own sandbox.",
+    id: "This request's number. Sessions name a request by it, as in \"approve exec-323\".",
     expires: "A request not run by then expires: Run is no longer offered, and the session has to ask again.",
     dir: "The directory it runs in, as the session named it.",
     state: "Where this request stands: pending waits for your review, then running, then how it ended.",
