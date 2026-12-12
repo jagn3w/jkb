@@ -1,4 +1,4 @@
-<!-- generated from jkb design design:daemon-and-messaging-18dcdf2a2d45d6f884c253, edit there (version 168.pgGE1J7o0dOTCwGFvsnWyuvJDAGGqJ7W_pWzCQGIoufM5rfTCgGI2LH6w6vJAgGLzITutqDlCAGN3vaWl6OcCQGP8reJgdCwDQGQ6N7RiM3zCAGS6JPyh53sAgGUoJSTyLi_DgGW3ITWkL_ZBQGXvpP-ha-RBQGY7ICV-PWdAQGYto-Wu72vCIICmqip1-2FiQQBm6K33_b0ygkBntKPufi7qwgBn4yey6jliwIBoOSytcfv_gYBobjY8IHJbgGf4P2Nq_a6BwGj7tnA58vEAwGjypmUze6WBAGlvOGdzpKkBAGmmPq7_ZhUAafovvvIl64HAafC2N2noI8IAamgurH98aUHAammxfOC8lsBnrTPuLeh_Q8Bo-jO1Z2JvwEBrfDCzaCi5QwBr4C8qYfGQQGvsqnllKiUCQGxwtflurm9BgGx9qm0nZ34BQG24v6C5vnZAwG34ObC3bzGAQG65vTKrvS1DgG7qtT7jaXqBgG83sCRxOnsAQG8yp7Sl9_eCwG8sPj_4rPSAQG7rsjIhqPMDwHA8NrzsraDCwHC-oCtgpb5DQHGhoiagp3RCQHGwNbdztf4BAHImsHf5OfvDAHI0qC7irmFCAHGjJiGjdC-DwHKgNu3h_CfAgHN1vnAr5mrAwHOqL_vnv_JDgHQ8K3O5pElAdHG-NnzkLkDAdKm8b71uLALAdOs672osBoB06aptKjozwrUHdXYlLqD_bkFAdiKu4qswIkBAdiY04eMk_MPAdrgn4XMtUb5xgja9Nnz1JvQCQHc5tXejfDTCAHc6p2fj-MrAd78l8m4_KkIAd-M1tKx95INAeDo14utzKMJAeG8r9na760OAeDOgryz27wGAd_OpOiH-6sHAdnuw_Hty-cGAejU9vTx_NgIAei8-7Dc4uUCAerShdPUxbcBAerewsLytf4CAe_sw8qQ4vEHAfCw17LO6McCAfKWoP35moMCAfPY8Mqa9bMJAfSq_eDZ6-wCAfKq4_bRxKMDTPKY7eGv1kf2Avq6zd_Fvp8KAfuwoJq684ANAfr8p6bPs8cLAfq6ucSYztECxiWFrZulp-ZsAYXrm8XNnfMHAYfJp5e18MYLAYnb5bT0qC8Bicul5dWkkAYBi7e0kOT15A8Bj9-0lYuc6wMBkPWcjd7ZuQIBmNevt_fduA4BnOPOlbGn7AoBncuemvWPkQkBnvGkyYqXowEBnu3xormPqQ0Bo6npr9e0sA4Bo6ubjffrtQkBo7fZyeiU5gYBpe2d6I_XmwYBo6WSxoD75wwBo93GwMjo9wMBqdvdxIbD0w8Bo4Xr9LPLuw8Br8HUhJfx4Q0BsJHmr4bd5woBr638rcaA4wgBr-_G3JmH-QUBto_tk-CtOwG258DcyIf0BAG46c_Z0tHECwG488qY7b6NBGq99avG_sTaAQG-4d7XwNSsA54BwoXHnPiKjg0Bw53T6NHn1Q8Bw8W4vq2Pkw4Bxf2j_buP1QwBxcHfiO-I1AIBx8my_8jb9QMBxfW13v2u1AUBx9ujm6ymxwEBy6WV97n-IgHLy52vtJ7lAwHNqbze_I9jAc-_xMfcnrsMKdH1jYrBqYsKAdOX3dzF3ZoMAdf3qOWE8YEIAdiV9vnR6ZsCAdrl7sOj66sDAdvb2-jN-bADAd3XkIDI__kHAd2tw-DejPIKAd6ZuczQ4bQCAeCN7rqYnKgCAeCZ56_qx6kGAePTo5LLtpMJAeT_zMLMkfoLAeW5kOixgIwBAeaHh5SLksYJAejZwdiTrPwLAen99-DA-M4MAeqH7c69mvgOAeuH7enlycYFAevT_eTXo9QOAev36_aT6sIJAeuHhpWEvpMNAejxnqOxlvkDAfCVmp6qsewIAfaTgKbL9ZYKAfaxk6315_MEAfjDv5aLyekIAffP_JjAqP0LAfr90_rN5r4NAfqt6rKYnf0BAfz1m4eCz_cBAfzvhb7Jk-0KAffHysbbqdQFAf__28-0zeUIAQ, blake3 ad9f83d86ec85bdffd63c5eb9625d1de97f8e82c787aa8b54ff75900b46c7a6c) -->
+<!-- generated from jkb design design:daemon-and-messaging-18dcdf2a2d45d6f884c253, edit there (version 168.pgGE1J7o0dOTCwGFvsnWyuvJDAGGqJ7W_pWzCQGIoufM5rfTCgGI2LH6w6vJAgGLzITutqDlCAGN3vaWl6OcCQGP8reJgdCwDQGQ6N7RiM3zCAGS6JPyh53sAgGUoJSTyLi_DgGW3ITWkL_ZBQGXvpP-ha-RBQGY7ICV-PWdAQGYto-Wu72vCIICmqip1-2FiQQBm6K33_b0ygkBntKPufi7qwgBn4yey6jliwIBoOSytcfv_gYBobjY8IHJbgGf4P2Nq_a6BwGj7tnA58vEAwGjypmUze6WBAGlvOGdzpKkBAGmmPq7_ZhUAafovvvIl64HAafC2N2noI8IAamgurH98aUHAammxfOC8lsBnrTPuLeh_Q8Bo-jO1Z2JvwEBrfDCzaCi5QwBr4C8qYfGQQGvsqnllKiUCQGxwtflurm9BgGx9qm0nZ34BQG24v6C5vnZAwG34ObC3bzGAQG65vTKrvS1DgG7qtT7jaXqBgG83sCRxOnsAQG8yp7Sl9_eCwG8sPj_4rPSAQG7rsjIhqPMDwHA8NrzsraDCwHC-oCtgpb5DQHGhoiagp3RCQHGwNbdztf4BAHImsHf5OfvDAHI0qC7irmFCAHGjJiGjdC-DwHKgNu3h_CfAgHN1vnAr5mrAwHOqL_vnv_JDgHQ8K3O5pElAdHG-NnzkLkDAdKm8b71uLALAdOs672osBoB06aptKjozwrUHdXYlLqD_bkFAdiKu4qswIkBAdiY04eMk_MPAdrgn4XMtUb5xgja9Nnz1JvQCQHc5tXejfDTCAHc6p2fj-MrAd78l8m4_KkIAd-M1tKx95INAeDo14utzKMJAeG8r9na760OAeDOgryz27wGAd_OpOiH-6sHAdnuw_Hty-cGAejU9vTx_NgIAei8-7Dc4uUCAerShdPUxbcBAerewsLytf4CAe_sw8qQ4vEHAfCw17LO6McCAfKWoP35moMCAfPY8Mqa9bMJAfSq_eDZ6-wCAfKq4_bRxKMDTPKY7eGv1kf2Avq6zd_Fvp8KAfuwoJq684ANAfr8p6bPs8cLAfq6ucSYztECxiWFrZulp-ZsAYXrm8XNnfMHAYfJp5e18MYLAYnb5bT0qC8Bicul5dWkkAYBi7e0kOT15A8Bj9-0lYuc6wMBkPWcjd7ZuQIBmNevt_fduA4BnOPOlbGn7AoBncuemvWPkQkBnvGkyYqXowEBnu3xormPqQ0Bo6npr9e0sA4Bo6ubjffrtQkBo7fZyeiU5gYBpe2d6I_XmwYBo6WSxoD75wwBo93GwMjo9wMBqdvdxIbD0w8Bo4Xr9LPLuw8Br8HUhJfx4Q0BsJHmr4bd5woBr638rcaA4wgBr-_G3JmH-QUBto_tk-CtOwG258DcyIf0BAG46c_Z0tHECwG488qY7b6NBGq99avG_sTaAQG-4d7XwNSsA54BwoXHnPiKjg0Bw53T6NHn1Q8Bw8W4vq2Pkw4Bxf2j_buP1QwBxcHfiO-I1AIBx8my_8jb9QMBxfW13v2u1AUBx9ujm6ymxwEBy6WV97n-IgHLy52vtJ7lAwHNqbze_I9jAc-_xMfcnrsMKdH1jYrBqYsKAdOX3dzF3ZoMAdf3qOWE8YEIAdiV9vnR6ZsCAdrl7sOj66sDAdvb2-jN-bADAd3XkIDI__kHAd2tw-DejPIKAd6ZuczQ4bQCAeCN7rqYnKgCAeCZ56_qx6kGAePTo5LLtpMJAeT_zMLMkfoLAeW5kOixgIwBAeaHh5SLksYJAejZwdiTrPwLAen99-DA-M4MAeqH7c69mvgOAeuH7enlycYFAevT_eTXo9QOAev36_aT6sIJAeuHhpWEvpMNAejxnqOxlvkDAfCVmp6qsewIAfaTgKbL9ZYKAfaxk6315_MEAfjDv5aLyekIAffP_JjAqP0LAfr90_rN5r4NAfqt6rKYnf0BAfz1m4eCz_cBAfzvhb7Jk-0KAffHysbbqdQFAf__28-0zeUIAQ, blake3 a7fa24e5ada0f6efe162c28fc1426c8576c6db5e31a30aa5959fcbfae3ee7eac) -->
 # Daemon and messaging
 
 This design records how processes that must not open `jkb.db` still reach the knowledge base, and
@@ -1276,7 +1276,7 @@ The notification hook feeds a registry of Claude Code sessions (`claude_sessions
 or a lock has ended. The hook sends `session.started` on `SessionStart` and `session.ended` on
 `SessionEnd`, after that event's `notify.event`. `jkb notify sessions [--all]` prints it.
 
-**Each process row records its inbox** (`inbox_socket`, `inbox_token`, V035), from `CLAUDE_CODE_MESSAGING_SOCKET`/`_TOKEN` in the hook's environment. `session.started` carries it as `inbox`. It is honoured only when `exec::vouches_for_end` holds (the operator, the container credential, or the session's own ticket); anyone else's is dropped, a malformed one too, and the start is still recorded. A later start without an inbox keeps the one already registered (`coalesce`). No listing carries the token: `session.list` and `jkb notify sessions` show `inbox: yes|no`. Only `claude_session::inbox_targets` reads the token back, for the live rows of one `host#boot`, newest first, and `Debug` redacts it. The managed attest hook registers a process at `SessionStart` through the same builder as the notification hook (`notify::session_start_request`). It does so only when the hook's parent is not a shell, because a row with no pid would keep the session from ever reading as ended.
+**Each process row records its inbox** (`inbox_socket`, `inbox_token`, V035), from `CLAUDE_CODE_MESSAGING_SOCKET`/`_TOKEN` in the hook's environment. `session.started` carries it as `inbox`. It is honoured only when `exec::vouches_for_end` holds (the operator, the container credential, or the session's own ticket); anyone else's is dropped, a malformed one too, and the start is still recorded.
 
 ### What Claude Code does was measured, not read
 
@@ -1301,8 +1301,7 @@ including right after `/clear`; hooks edited into settings took effect in a runn
 in the project's `.claude/settings.json` did not run for a session started outside the repository
 (which first looked like a killed session that had never started). A first attempt to log the
 `claude` pid from `sh -c '…$PPID…'` recorded a different pid for each event: that `$PPID` is the
-shell Claude Code wraps a hook command in. The shim's single-command form, `bash <script>`, is what
-makes its `$PPID` `claude`. Not measured: whether `other` also covers Ctrl+C/Ctrl+D exits, and
+shell Claude Code wraps a hook command in. The shim's single-command form, `bash <script>`, is what makes its `$PPID` `claude` **on the macOS host only** (superseded 2026-12-11): there `/bin/sh` is bash, which `exec`s a `-c` string's one command. The dev container's `/bin/sh` is dash (0.5.12), which does not (measured: `sh -c 'bash -c "echo \$PPID"'` prints the `sh`'s pid; Claude Code 2.1.332 spawns a `command` hook with `shell: true`), so the container's shim ran as `claude → sh → bash → jkb` and its `$PPID` was a `sh` that exits with the hook. Every event recorded a new, already-dead pid: one session reached 6,804 rows, none naming its real `claude`, and a session the sweep had not yet reached read as live elsewhere. That is why the owner is now found by walking `/proc` ("A hook's owner is found, not handed over", above). Not measured: whether `other` also covers Ctrl+C/Ctrl+D exits, and
 whether Claude Code lets two processes hold one session id at once.
 
 So **a `SessionEnd` proves an end; its absence proves nothing**, and an ended session can come back
@@ -1418,6 +1417,34 @@ claim's owner string. Two containers given the same `--hostname` read as each ot
 and each one's sweep ends the other's live rows until their next hook event revives them. So a
 takeover confirms "ended" against something the taker can observe, the worktree above all, and is a
 compare-and-set on the owner it read.
+
+### A sweep can be asked for, not only run at a start
+
+Operator feedback (2026-12-10): an app update killed its terminals, and their sessions stayed live
+until some later `SessionStart` swept them, so the Sessions tab offered no Resume. `jkb notify sweep`
+runs the container's sweep outside a `SessionStart`: the same verdicts, the same compare-and-set
+`session.gone`, the same time budget and paging, through the code the hook's sweep uses rather than a
+copy. With no session starting, it has none to exempt. It judges only its own instance's rows, so it
+is run where those rows live: the app runs it in the container at start, and from the Sessions tab's
+*Check again*. It prints each session it ended, and nothing else changes.
+
+### A session's names sit beside its rows, observed by the hook and renamed by the operator
+
+The naming ladder (Sessions design) needs three facts the rows do not hold: the name the operator gave
+the session, Claude Code's own title for it, and the first line of the operator's first message.
+They live in one row per session, `claude_session_names` (V037), pruned with the session's rows.
+- **`session.observe`** is sent by `jkb notify hook`, last, on the main agent's `UserPromptSubmit`,
+  `Stop` and `SessionStart`. It is accepted only from a caller that may speak for that session: the
+  operator, the container's credential, or a ticket naming that session (the voucher `session.gone`
+  already uses), so no session can set another's title. The first message is kept once and never
+  replaced; the title is replaced when it changes. Both are cut to 200 characters with control
+  characters dropped.
+- **`session.rename`** is the operator's alone; an empty name clears it (`jkb timeline rename`).
+- Like the rows, these are observations and an operator label, not history: they are not
+  changelogged, because the hook rewrites the same row and the prune deletes it unlogged, so an
+  undo could restore a stale value. Renaming again is the way back.
+- An older `jkb serve` refuses `session.observe` as an unknown op: one logged line per event, and the
+  notification itself is unaffected.
 
 ## Sticky permission notifications: the queue's first consumer
 
