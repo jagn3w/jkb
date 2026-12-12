@@ -363,7 +363,10 @@ export function roleSummary(card: Pick<SessionCard, "agents" | "holds">): string
   return parts.join(", ");
 }
 
-/** The subagents running now: no stop recorded, and their session has not ended. */
+/**
+ * The subagents running now: no recorded end (its stop, or its session's last process end), and their
+ * session has not ended.
+ */
 export function runningAgents<A extends Pick<AgentFacts, "agent_id" | "ended_ms">>(agents: readonly A[]): readonly A[] {
   return agents.filter((a) => a.agent_id !== null && (a.ended_ms ?? null) === null);
 }

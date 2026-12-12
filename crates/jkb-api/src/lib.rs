@@ -5493,7 +5493,9 @@ impl LocalBackend {
                 // session's to hear, at once.
                 // And its end, recorded for the session card: a finished subagent no longer counts
                 // as one running (the Sessions design, "A helper agent counts while it runs").
-                if let (Some(agent), None) = (agent_id, tool_use_id) {
+                // An empty agent id names no subagent: like none, it records nothing (it would fail
+                // `subagent_ended`'s validation after the tickets were released).
+                if let (Some(agent), None) = (agent_id.filter(|a| !a.is_empty()), tool_use_id) {
                     db.write_txn(actor, move |c, m| {
                         jkb_core::claude_session::subagent_ended(c, m, &session, &agent, now)?;
                         jkb_core::exec_delivery::agent_gone(c, &session, &agent, now)

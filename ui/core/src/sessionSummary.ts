@@ -125,8 +125,8 @@ export interface AgentFacts {
   readonly live: boolean;
   readonly last_event_ms: number | null;
   /**
-   * When it finished, or `null` while it runs: a subagent's recorded stop, else its session's end. An
-   * older jkb sends none, read as `null`.
+   * When it finished, or `null` while it runs: a subagent's recorded end (its stop, or its session's
+   * last process end), else its session's end. An older jkb sends none, read as `null`.
    */
   readonly ended_ms: number | null;
 }

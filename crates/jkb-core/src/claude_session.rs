@@ -507,7 +507,8 @@ pub fn subagent_ended(
     Ok(())
 }
 
-/// When each of `session`'s subagents finished, by agent id: every recorded `SubagentStop`.
+/// When each of `session`'s subagents finished, by agent id: its latest recorded `SubagentStop`, or
+/// the end its session's last process end gave it.
 ///
 /// # Errors
 /// A database error.
@@ -550,11 +551,18 @@ pub fn gone(conn: &Connection, _meta: &WriteMeta, p: &Process<'_>, now: i64) -> 
 /// the same one reviving its row, brings no subagent back. A subagent that already has an end keeps
 /// it; only its own later stop moves it forward ([`subagent_ended`]).
 ///
-/// While another named process still holds the session, nothing is written: jkb does not know which
-/// process ran which subagent, and the sweep ends a dead process's row late, often after a resume has
-/// started new subagents. The last one's end ends them all. The subagents are the ones the session's
-/// records name: bound to a task, or filing a run request. A pid-less row is shared by every process
-/// the hook could not name, so its end proves nothing about which ran what, and records nothing.
+/// While any other row of the session is live, nothing is written: jkb does not know which process ran
+/// which subagent, and the sweep ends a dead process's row late, often after a resume has started new
+/// subagents. The last one's end ends them all. A live pid-less row counts as a holder too — the stance
+/// [`state`] takes: every process the hook could not name shares it, so while it is live nothing is
+/// known about who still runs what. The subagents are the ones the session's records name: bound to a
+/// task, or filing a run request. A pid-less row's own end proves nothing about which ran what, and
+/// records nothing.
+///
+/// The cost: a pid-less row is never swept ([`gone`] ends only named rows), so while one is live its
+/// session's stop-less subagents read running until their own stop or the session's end. And a session
+/// that has a pid-less row never reads ended ([`state`] says unknown once every row has ended), so for
+/// such a session only a subagent's own stop ends it.
 fn end_open_subagents(conn: &Connection, p: &Process<'_>, now: i64) -> Result<()> {
     if p.pid.is_empty() {
         return Ok(());
@@ -562,7 +570,7 @@ fn end_open_subagents(conn: &Connection, p: &Process<'_>, now: i64) -> Result<()
     let others_live: bool = conn
         .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM claude_sessions \
-              WHERE session = ?1 AND pid <> '' AND ended_at IS NULL)",
+              WHERE session = ?1 AND ended_at IS NULL)",
         )?
         .query_row([p.session], |r| r.get(0))?;
     if others_live {

@@ -4266,6 +4266,37 @@ fn a_session_summary_is_a_read_and_names_its_live_agents() {
     assert!(ends.contains_key("ag1"), "its end is recorded: {ends:?}");
 }
 
+/// An empty agent id names no subagent: `attest.release` treats it like none, releasing the tickets and
+/// recording no end (review round 5: it failed `subagent_ended`'s validation after the tickets were
+/// released, where it used to be a harmless no-op).
+#[test]
+fn attest_release_with_an_empty_agent_id_records_nothing_and_succeeds() {
+    use crate::rbac::Tickets;
+    use std::sync::Arc;
+    let db = Db::open_in_memory().unwrap();
+    let tickets = Arc::new(Tickets::default());
+    let op = LocalBackend::new(db.clone()).with_tickets(Arc::clone(&tickets));
+    let container = match call(&op, json!({ "op": "role.rotate_container" })).unwrap() {
+        Response::Granted { token, .. } => token,
+        other => panic!("{other:?}"),
+    };
+    let hook = LocalBackend::new(db.clone())
+        .with_tickets(Arc::clone(&tickets))
+        .with_caller(crate::rbac::Caller::Token(container));
+    let released = call(
+        &hook,
+        json!({ "op": "attest.release", "session": "s-1", "agent_id": "" }),
+    );
+    assert!(
+        matches!(released, Ok(Response::TicketsReleased { .. })),
+        "{released:?}"
+    );
+    let ends = db
+        .read(|c| jkb_core::claude_session::subagent_ends(c, "s-1"))
+        .unwrap();
+    assert!(ends.is_empty(), "{ends:?}");
+}
+
 /// What each op's class sentence must say for that op: the family of ops it belongs to, in the words
 /// `OpPermission::describe` uses. One entry per op, so a new op must be worded before this passes.
 const OP_WORDS: &[(&str, &str)] = &[

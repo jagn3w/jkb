@@ -955,6 +955,70 @@ fn a_process_end_ends_its_sessions_subagents_and_no_resume_revives_them() {
     assert!(db2.read(|c| subagent_ends(c, S2)).unwrap().is_empty());
 }
 
+/// A live pid-less row holds the session as a named one does (review round 5): a named process's end
+/// writes nothing while it lives, since a process the hook could not name may still run the subagent.
+/// That row's own end records nothing either, and a session with a pid-less row never reads ended, so
+/// the subagent reads running until its own stop: the cost `end_open_subagents` names.
+#[test]
+fn a_live_pid_less_row_keeps_a_named_ends_sweep_from_ending_subagents() {
+    use crate::claude_session::{ended, started_with_inbox, subagent_ends, Process};
+    let named = Process {
+        session: S1,
+        pid: "7",
+        instance: "h",
+    };
+    let blind = Process {
+        session: S1,
+        pid: "",
+        instance: "h",
+    };
+    let db = db();
+    let a = new_task(&db, "task:a", "Review");
+    with(&db, move |c, m| {
+        started_with_inbox(c, m, &named, "/w", "startup", None, T0).unwrap();
+        started_with_inbox(c, m, &blind, "/w", "startup", None, T0 + MIN).unwrap();
+        bind(c, S1, "rev", a);
+        ended(c, m, &named, "exit", T0 + 2 * MIN).unwrap();
+    });
+    assert!(
+        db.read(|c| subagent_ends(c, S1)).unwrap().is_empty(),
+        "the pid-less process may still run \"rev\""
+    );
+    assert_eq!(
+        db.read(|c| crate::claude_session::state(c, S1)).unwrap(),
+        crate::claude_session::SessionState::Live
+    );
+    assert_eq!(
+        one(&db, hint(S1), Vec::new()).agents[1].ended_ms,
+        None,
+        "\"rev\" reads running"
+    );
+
+    with(&db, move |c, m| {
+        ended(c, m, &blind, "exit", T0 + 3 * MIN).unwrap();
+    });
+    assert!(
+        db.read(|c| subagent_ends(c, S1)).unwrap().is_empty(),
+        "a pid-less end records nothing"
+    );
+    assert_eq!(
+        db.read(|c| crate::claude_session::state(c, S1)).unwrap(),
+        crate::claude_session::SessionState::Unknown
+    );
+    assert_eq!(
+        one(&db, hint(S1), Vec::new()).agents[1].ended_ms,
+        None,
+        "only its own stop ends \"rev\" now"
+    );
+    with(&db, move |c, m| {
+        crate::claude_session::subagent_ended(c, m, S1, "rev", T0 + 4 * MIN).unwrap();
+    });
+    assert_eq!(
+        one(&db, hint(S1), Vec::new()).agents[1].ended_ms,
+        Some(T0 + 4 * MIN)
+    );
+}
+
 /// Review round 3's scenario: a process killed with the container leaves its row live; the session is
 /// resumed in a new process, which starts subagents; a later sweep proves the dead row gone. That end
 /// must not end the new process's subagents. The resumed process's own end does, and a subagent known

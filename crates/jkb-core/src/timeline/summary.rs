@@ -759,14 +759,14 @@ fn agents(
     Ok(out)
 }
 
-/// When a session's agents finished: each subagent's recorded stop, and the session's own end.
+/// When a session's agents finished: each subagent's recorded end, and the session's own end.
 struct Ends {
     subagents: HashMap<String, i64>,
     session: Option<i64>,
 }
 
 impl Ends {
-    /// `session`'s recorded subagent stops, and its own end: its last process's end, once the registry
+    /// `session`'s recorded subagent ends ([`claude_session::subagent_ends`]), and its own end: its last process's end, once the registry
     /// says it has ended ([`claude_session::state`]); `None` while it is live or unknown.
     fn of(conn: &Connection, session: &str) -> Result<Self> {
         let ended = claude_session::state(conn, session)? == claude_session::SessionState::Ended;
