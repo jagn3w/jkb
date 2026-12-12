@@ -472,6 +472,7 @@ pub fn ended(
              ended_at = excluded.ended_at, end_reason = excluded.end_reason",
     )?
     .execute(params![p.session, p.pid, p.instance, now, word(reason)])?;
+    end_open_subagents(conn, p, now)?;
     Ok(Ended::Recorded)
 }
 
@@ -534,7 +535,38 @@ pub fn gone(conn: &Connection, _meta: &WriteMeta, p: &Process<'_>, now: i64) -> 
              WHERE session = ?3 AND pid = ?4 AND instance = ?5 AND ended_at IS NULL",
         )?
         .execute(params![now, GONE, p.session, p.pid, p.instance])?;
+    if changed > 0 {
+        end_open_subagents(conn, p, now)?;
+    }
     Ok(changed > 0)
+}
+
+/// Process `p` of a session ended at `now`: every subagent of the session with no recorded end has
+/// ended with it, since a subagent never outlives the process that ran it. Its `SubagentStop` (fail-open,
+/// so it can be lost) is the usual record; this is the one that cannot be lost, and it is never taken
+/// back, so a resume, by a new process or by the same one reviving its row, brings no subagent back.
+///
+/// The subagents are the ones the session's records name: bound to a task, or filing a run request.
+/// A pid-less row is shared by every process the hook could not name, so its end proves nothing about
+/// which ran what, and records nothing. jkb does not know which process ran which subagent, so when two
+/// processes hold one session at once, the first to end ends the other's subagents too: a limit of the
+/// records, stated in the Sessions design.
+fn end_open_subagents(conn: &Connection, p: &Process<'_>, now: i64) -> Result<()> {
+    if p.pid.is_empty() {
+        return Ok(());
+    }
+    conn.prepare_cached(
+        "INSERT INTO claude_subagent_ends (session, agent_id, ended_at) \
+         SELECT ?1, agent_id, ?2 FROM ( \
+             SELECT agent_id FROM agent_bindings WHERE session = ?1 \
+             UNION \
+             SELECT d.agent_id FROM exec_delivery d JOIN exec_requests r ON r.id = d.request_id \
+              WHERE r.session = ?1 AND d.agent_id IS NOT NULL \
+         ) WHERE length(agent_id) > 0 \
+         ON CONFLICT(session, agent_id) DO NOTHING",
+    )?
+    .execute(params![p.session, now])?;
+    Ok(())
 }
 
 /// Where a session's results can be posted: one live process's inbox.

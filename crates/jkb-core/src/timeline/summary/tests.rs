@@ -871,3 +871,76 @@ fn a_subagent_end_is_checked_and_goes_with_its_session() {
         .unwrap();
     assert!(left.is_empty(), "{left:?}");
 }
+
+/// A process's end records an end for every subagent of its session that has none, and nothing takes
+/// it back: neither a resume by a new process nor the same process reviving its row (review rounds 1
+/// and 2: every subagent whose stop was never recorded read as running again after a resume).
+#[test]
+fn a_process_end_ends_its_sessions_subagents_and_no_resume_revives_them() {
+    use crate::claude_session::{ended, gone, started_with_inbox, subagent_ends, Process};
+    let p7 = Process {
+        session: S1,
+        pid: "7",
+        instance: "h",
+    };
+    let p8 = Process {
+        session: S1,
+        pid: "8",
+        instance: "h",
+    };
+    let db = db();
+    let a = new_task(&db, "task:a", "Before");
+    let b = new_task(&db, "task:b", "After");
+    let ended_ms = |db: &Db| -> Vec<(Option<String>, Option<i64>)> {
+        one(db, hint(S1), Vec::new())
+            .agents
+            .into_iter()
+            .map(|g| (g.agent_id, g.ended_ms))
+            .collect()
+    };
+    let x = || Some("before".to_owned());
+    let y = || Some("after".to_owned());
+
+    with(&db, move |c, m| {
+        started_with_inbox(c, m, &p7, "/w", "startup", None, T0).unwrap();
+        bind(c, S1, "before", a);
+        // The process ends (`/clear`, or `/resume` elsewhere): "before", whose stop was never heard,
+        // ends with it.
+        ended(c, m, &p7, "clear", T0 + 3 * MIN).unwrap();
+        // The same process resumes the session: its row is revived and its end cleared.
+        started_with_inbox(c, m, &p7, "/w", "resume", None, T0 + 4 * MIN).unwrap();
+        bind(c, S1, "after", b);
+    });
+    assert_eq!(
+        ended_ms(&db),
+        vec![(None, None), (y(), None), (x(), Some(T0 + 3 * MIN))],
+        "the revived process runs \"after\"; \"before\" keeps the end it was given"
+    );
+
+    // A second process resumes it too, and is proved gone: "after" ends with it; "before" keeps its
+    // first end.
+    with(&db, move |c, m| {
+        started_with_inbox(c, m, &p8, "/w", "resume", None, T0 + 5 * MIN).unwrap();
+        assert!(gone(c, m, &p8, T0 + 6 * MIN).unwrap());
+    });
+    let ends = db.read(|c| subagent_ends(c, S1)).unwrap();
+    assert_eq!(
+        (ends.get("before").copied(), ends.get("after").copied()),
+        (Some(T0 + 3 * MIN), Some(T0 + 6 * MIN))
+    );
+
+    // A pid-less row's end proves nothing about which process ran what: it records nothing.
+    let db2 = Db::open_in_memory().unwrap();
+    let c2 = new_task(&db2, "task:c", "Pidless");
+    with(&db2, move |c, m| {
+        let blind = Process {
+            session: S2,
+            pid: "",
+            instance: "h",
+        };
+        started_with_inbox(c, m, &blind, "/w", "startup", None, T0).unwrap();
+        bind(c, S2, "z", c2);
+        ended(c, m, &blind, "exit", T0 + MIN).unwrap();
+    });
+    assert!(db2.read(|c| subagent_ends(c, S2)).unwrap().is_empty());
+}
