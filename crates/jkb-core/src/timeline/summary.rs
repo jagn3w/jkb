@@ -739,17 +739,19 @@ fn agents(
         };
         let task = bound.iter().find(|(a, _)| *a == agent).map(|(_, id)| *id);
         let task_meta = task.and_then(|id| metas.get(&id));
+        let in_call = live
+            .iter()
+            .any(|l| l.agent_id.as_deref() == Some(agent.as_str()));
+        let last_event_ms = newest(conn, "", Some(&agent), session)?;
         out.push(AgentFacts {
             role_from: if role.is_some() { "agent_type" } else { "none" }.to_owned(),
             role: role.map(|r| r.as_str().to_owned()),
             grant: None,
             task: task_meta.map(|m| m.uid.clone()),
             task_title: task_meta.map(item::title_of),
-            live: live
-                .iter()
-                .any(|l| l.agent_id.as_deref() == Some(agent.as_str())),
-            last_event_ms: newest(conn, "", Some(&agent), session)?,
-            ended_ms: ends.subagents.get(&agent).copied().or(ends.session),
+            ended_ms: ends.of_subagent(&agent, in_call, last_event_ms),
+            live: in_call,
+            last_event_ms,
             agent_type: ty,
             agent_id: Some(agent),
         });
@@ -779,6 +781,17 @@ impl Ends {
                 None
             },
         })
+    }
+
+    /// When subagent `agent` finished, or `None` while it runs. Its recorded end, unless it has shown
+    /// life since: in a tool call now, or a step recorded after the end (a subagent continued after it
+    /// had finished). Else its session's end: nothing runs in an ended session.
+    fn of_subagent(&self, agent: &str, in_call: bool, last_event_ms: Option<i64>) -> Option<i64> {
+        self.subagents
+            .get(agent)
+            .copied()
+            .filter(|end| !in_call && last_event_ms.is_none_or(|t| t <= *end))
+            .or(self.session)
     }
 }
 

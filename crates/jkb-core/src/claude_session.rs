@@ -541,18 +541,29 @@ pub fn gone(conn: &Connection, _meta: &WriteMeta, p: &Process<'_>, now: i64) -> 
     Ok(changed > 0)
 }
 
-/// Process `p` of a session ended at `now`: every subagent of the session with no recorded end has
-/// ended with it, since a subagent never outlives the process that ran it. Its `SubagentStop` (fail-open,
-/// so it can be lost) is the usual record; this is the one that cannot be lost, and it is never taken
-/// back, so a resume, by a new process or by the same one reviving its row, brings no subagent back.
+/// Process `p` of a session ended at `now`. When it was the session's last live named process, every
+/// subagent of the session with no recorded end has ended with it: a subagent never outlives the
+/// process that ran it, and none is left to have run it. Its `SubagentStop` (fail-open, so it can be
+/// lost) is the usual record; this is the one that cannot be lost, so a resume, by a new process or by
+/// the same one reviving its row, brings no subagent back. A later sign of life supersedes it
+/// (`timeline::summary`), for a subagent continued after its end.
 ///
-/// The subagents are the ones the session's records name: bound to a task, or filing a run request.
-/// A pid-less row is shared by every process the hook could not name, so its end proves nothing about
-/// which ran what, and records nothing. jkb does not know which process ran which subagent, so when two
-/// processes hold one session at once, the first to end ends the other's subagents too: a limit of the
-/// records, stated in the Sessions design.
+/// While another named process still holds the session, nothing is written: jkb does not know which
+/// process ran which subagent, and the sweep ends a dead process's row late, often after a resume has
+/// started new subagents. The last one's end ends them all. The subagents are the ones the session's
+/// records name: bound to a task, or filing a run request. A pid-less row is shared by every process
+/// the hook could not name, so its end proves nothing about which ran what, and records nothing.
 fn end_open_subagents(conn: &Connection, p: &Process<'_>, now: i64) -> Result<()> {
     if p.pid.is_empty() {
+        return Ok(());
+    }
+    let others_live: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM claude_sessions \
+              WHERE session = ?1 AND pid <> '' AND ended_at IS NULL)",
+        )?
+        .query_row([p.session], |r| r.get(0))?;
+    if others_live {
         return Ok(());
     }
     conn.prepare_cached(
