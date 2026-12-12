@@ -4,7 +4,7 @@
 import { targetLabel, type TerminalTarget } from "../../../shared/terminal";
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
-import { statusLabel, type TerminalEntry } from "./state";
+import { mayBeLive, statusLabel, type TerminalEntry } from "./state";
 import { useTerminals } from "./TerminalProvider";
 
 /**
@@ -43,5 +43,37 @@ export function RestartButton({ entry }: { readonly entry: TerminalEntry }): Rea
     <button type="button" className="terminal-action" onClick={() => restart(entry.key)}>
       Restart
     </button>
+  );
+}
+
+/**
+ * What a session's own terminal adds to its header: how its program stands, where it runs, Restart
+ * once it has ended, and the × that takes an ended terminal away. The Sessions pane has no bar of its
+ * own (the integrated terminal design, "The pane has no bar"): the header names the session, and this
+ * is the rest of what the bar held.
+ *
+ * No × while the program may run: a Claude session ends only through *End session…* in the header's
+ * `⋯` menu, behind a confirm ("Ending a working session is never one click"). Once it has ended, ×
+ * only takes the terminal away.
+ */
+export function TerminalFacts({ entry }: { readonly entry: TerminalEntry }): React.JSX.Element {
+  const { close } = useTerminals();
+  return (
+    <span className="terminal-facts">
+      <StatusNote entry={entry} focusable />
+      <TargetBadge target={entry.spec.target} focusable />
+      <RestartButton entry={entry} />
+      {!mayBeLive(entry.status) && (
+        <button
+          type="button"
+          className="terminal-close"
+          aria-label={`Close ${entry.spec.title}`}
+          aria-description={EXPLAIN.terminals.closeEnded}
+          onClick={() => void close(entry.key)}
+        >
+          ×
+        </button>
+      )}
+    </span>
   );
 }

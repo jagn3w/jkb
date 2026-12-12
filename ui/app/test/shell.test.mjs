@@ -133,14 +133,16 @@ test("the shell renders every tab and pane, with only the active pane shown", as
     assert.match(html, /aria-label="New terminal"[^>]*disabled/, "no new terminal before the roots are known");
     assert.doesNotMatch(html, /terminal-popover/, "no popover");
     // The Sessions pane, where every session the app launches runs, is in the Sessions tab, empty.
-    assert.match(html, /id="pane-sessions"[\s\S]*<section class="terminal-pane" aria-label="Session terminal">/, "the session terminal pane");
-    assert.match(html, /No session terminal/);
+    assert.match(html, /id="pane-sessions"[\s\S]*<section class="terminal-pane session-terminal" aria-label="Session terminal">/, "the session terminal pane");
+    // It has no bar of its own: the session header names the session ("The pane has no bar").
+    assert.doesNotMatch(html, /No session terminal/);
+    assert.match(html, /Play, Discuss, Resume and New prompt open their Claude session here\./);
     // It is mounted on the stage under the header's and the sub-tab row's fixed slots, with no
     // session yet; what shows instead (Loading sessions…) covers it, and nothing unmounts it. Beside
     // it the needs-you rail, which keeps its width when nothing needs the operator.
     assert.match(
       html,
-      /<div class="session-header-slot"><\/div><div class="session-subtabs-slot"><\/div><div class="session-body"><div class="session-stage"><section class="terminal-pane"[\s\S]*?<div class="sessions-list stage-cover">/,
+      /<div class="session-header-slot"><\/div><div class="session-subtabs-slot"><\/div><div class="session-body"><div class="session-stage"><section class="terminal-pane session-terminal"[\s\S]*?<div class="sessions-list stage-cover">/,
       "the pane is on the stage, covered by the empty state",
     );
     assert.match(html, /<aside class="needs-rail" aria-label="Needs you"><p class="muted rail-empty">Nothing needs you<\/p><\/aside>/);

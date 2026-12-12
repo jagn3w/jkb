@@ -64,6 +64,7 @@ import {
   type SubTab,
 } from "../sessions/work";
 import { mayBeLive, type TerminalEntry } from "../terminal/state";
+import { TerminalFacts } from "../terminal/TerminalChrome";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { useTerminals } from "../terminal/TerminalProvider";
 import {
@@ -501,6 +502,10 @@ export function SessionsTab(): React.JSX.Element {
     if (row !== undefined) nav.openSession(row.session, { sub: subTabFor("task"), task: uid });
   };
   const owner = row === undefined ? undefined : owningTerminals(terminals.state.entries).get(row.session);
+  // The pane's terminal on screen, when it is this session's: the header carries its status, badge,
+  // Restart and × (the pane has no bar of its own).
+  const shownTerminal =
+    row === undefined ? undefined : terminals.state.entries.find((e) => e.key === terminals.state.pane && e.spec.sessionUuid === row.session);
   /** A pane terminal picked from its own chip (*Contribute*): no registry row names it. */
   const pickedTerminal = termPick === undefined ? undefined : paneTerminals.find((e) => e.key === termPick);
 
@@ -626,6 +631,7 @@ export function SessionsTab(): React.JSX.Element {
               {...(shellRoot === undefined ? {} : { onShell: () => shellAt(shellRoot) })}
               {...(owner === undefined ? {} : { onEnd: () => askEnd(row, owner.key) })}
               onRename={(name) => rename(row.session, name)}
+              {...(shownTerminal === undefined ? {} : { terminal: shownTerminal })}
             />
           )}
           {row === undefined && pickedTerminal !== undefined && (
@@ -908,8 +914,11 @@ export function SessionHeader({
   onShell,
   onEnd,
   onRename,
+  terminal,
 }: {
   readonly row: SessionRow;
+  /** This session's terminal on screen in the pane, if any: its status, badge, Restart and ×. */
+  readonly terminal?: TerminalEntry;
   readonly card: SessionCard | undefined;
   readonly name: string;
   /** A need the terminal itself shows (its input, a permission prompt), said in words. */
@@ -1008,6 +1017,7 @@ export function SessionHeader({
             <Explained text={EXPLAIN.sessions.needWords}>{needWords(need)}</Explained>
           </span>
         )}
+        {terminal !== undefined && <TerminalFacts entry={terminal} />}
         <span className="spacer" />
         <div className="session-menu-anchor">
           <button type="button" className="bar-button" aria-haspopup="menu" aria-expanded={menu} aria-label="Session menu" onClick={() => setMenu(!menu)}>
@@ -1087,6 +1097,7 @@ export function TerminalHeader({ entry, onEnd }: { readonly entry: TerminalEntry
         <h2>
           <Explained text={EXPLAIN.full.name(entry.spec.title)}>{entry.spec.title}</Explained>
         </h2>
+        <TerminalFacts entry={entry} />
         <span className="spacer" />
         <div className="session-menu-anchor">
           <button type="button" className="bar-button" aria-haspopup="menu" aria-expanded={menu} aria-label="Session menu" onClick={() => setMenu(!menu)}>
