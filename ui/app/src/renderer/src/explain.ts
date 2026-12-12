@@ -63,7 +63,7 @@ export const EXPLAIN = {
     branches:
       "This session's checkout was not read, and its tasks are on these branches. One of them is not the session's branch: a coordinator's tasks land one after another.",
     branch: "The git branch checked out where this session runs.",
-    role: "Opens Agents & rules: the role this session acts as, how many helper agents it started, and the strategy its tasks follow.",
+    role: "Opens Agents & rules: the role this session acts as, how many helper agents are running now, and the strategy its tasks follow. Helpers that have finished are listed there, folded.",
     /** Where a session's name came from (Rust picks the source; this only says which). */
     name: (n: SessionName, shown: string) => `${shown}${/[.!?)]$/.test(shown) ? "" : "."} ${nameSource(n)}`,
     needWords: "What Claude in this terminal is waiting for, as it reported it: your answer to a question, or your permission to use a tool.",
@@ -119,6 +119,8 @@ export const EXPLAIN = {
   // ---- Sessions: Agents & rules ----------------------------------------------------------------------
   agents: {
     toolCall: "← this agent is in a tool call right now.",
+    finished:
+      "Helper agents this session started that have finished: Claude Code reported each one's stop, or the session itself ended. They keep their task and their review records.",
     lastStep:
       "When this agent last recorded a step in jkb: a task move, a claim, a review round, a run request. Typing and tool calls in its terminal don't count.",
     /** Where the main agent's role comes from, and what it may grant. */
@@ -173,6 +175,7 @@ export const EXPLAIN = {
       target === "host"
         ? "Runs on this machine, outside the container, with your account's full access."
         : "Runs inside the dev container, the agents' own sandbox.",
+    id: "This request's number. Sessions name a request by it, as in \"approve exec-323\".",
     expires: "A request not run by then expires: Run is no longer offered, and the session has to ask again.",
     dir: "The directory it runs in, as the session named it.",
     state: "Where this request stands: pending waits for your review, then running, then how it ended.",

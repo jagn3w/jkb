@@ -514,11 +514,23 @@ button.lanes-label:disabled {
   text-overflow: ellipsis;
 }
 
-.request-where .spacer {
-  flex: 1;
+/* The second line wraps, and its actions are one group pushed right: in the narrow rail three buttons
+   on one unwrapping line squeezed the target, directory and expiry into run-together ellipses. Wrapped,
+   the facts keep their whole width and the buttons drop to a row of their own, still on the right. */
+.request-where {
+  flex-wrap: wrap;
+  row-gap: var(--space-1);
 }
 
-.request-where > span:not(.spacer):not(.target-badge) {
+.request-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.request-where > span:not(.request-actions):not(.target-badge) {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -570,7 +582,7 @@ button.lanes-label:disabled {
 .history-open {
   appearance: none;
   display: grid;
-  grid-template-columns: 10px minmax(0, 1fr) auto auto;
+  grid-template-columns: 10px auto minmax(0, 1fr) auto auto;
   align-items: center;
   gap: var(--space-2);
   width: 100%;
@@ -590,6 +602,17 @@ button.lanes-label:disabled {
 .history-mark {
   display: flex;
   align-items: center;
+}
+
+/* A request's number, as sessions name it ("approve exec-323"): never cut, so it can be found. */
+.history-id,
+.request-id {
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.history-id {
+  color: var(--ink-muted);
 }
 
 .history-command {

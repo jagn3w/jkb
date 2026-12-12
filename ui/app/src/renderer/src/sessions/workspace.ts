@@ -353,12 +353,27 @@ export function strategiesOf(holds: readonly Hold[]): readonly StrategyFacts[] {
 /** The header's role summary: "coordinator, 2 agents, design-reviewed". */
 export function roleSummary(card: Pick<SessionCard, "agents" | "holds">): string {
   const main = mainAgent(card.agents);
-  const subagents = card.agents.filter((a) => a.agent_id !== null).length;
+  // Only the subagents running now: every one the session ever started made "40 agents" of a session
+  // running none (operator, 2026-12-12).
+  const running = runningAgents(card.agents).length;
   const parts = [main?.role ?? "no role"];
-  if (subagents > 0) parts.push(subagents === 1 ? "1 agent" : `${subagents} agents`);
+  if (running > 0) parts.push(running === 1 ? "1 agent running" : `${running} agents running`);
   const strategies = strategiesOf(card.holds).map((s) => s.name);
   if (strategies.length > 0) parts.push(strategies.join(" + "));
   return parts.join(", ");
+}
+
+/**
+ * The subagents running now: no recorded end (its stop, or its session's last process end), and their
+ * session has not ended.
+ */
+export function runningAgents<A extends Pick<AgentFacts, "agent_id" | "ended_ms">>(agents: readonly A[]): readonly A[] {
+  return agents.filter((a) => a.agent_id !== null && (a.ended_ms ?? null) === null);
+}
+
+/** The subagents that have finished, the newest end first. */
+export function finishedAgents<A extends Pick<AgentFacts, "agent_id" | "ended_ms">>(agents: readonly A[]): readonly A[] {
+  return agents.filter((a) => a.agent_id !== null && (a.ended_ms ?? null) !== null).sort((a, b) => (b.ended_ms ?? 0) - (a.ended_ms ?? 0));
 }
 
 /** A hold as the header lists it: "title — phase". */

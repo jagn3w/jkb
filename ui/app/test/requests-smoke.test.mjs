@@ -143,6 +143,7 @@ test("the session's chip carries the dot, and its request is shown by its comman
   // innerText: the command as shown, without its explanation (a hidden node, for aria-describedby).
   assert.equal(await card.locator(".request-command code").innerText(), "rm -rf\\u{202e} x␠");
   assert.equal(await card.locator('.target-badge[data-target="host"]').textContent(), "HOST");
+  assert.equal(await card.locator(".request-id").innerText(), "exec-1", "its number, as sessions name it");
   assert.equal(await card.getByRole("button", { name: "Run", exact: true }).count(), 0, "Run is only in the review");
 });
 

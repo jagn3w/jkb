@@ -1,4 +1,4 @@
-<!-- generated from jkb design design:code-factory-18dcdf2fb12449281bfddd, edit there (version 216.1QGBvNO6msyoB_rFCIGwstrHwusCAYPk-8DR24cLAYTMr_Tq1_MLAYXq3P7A984LAYiK45y_poUMAYjYpJeL5P4EAYqq0IzWw7kOAYzWtJT0jKoKAY2kkZP5g8oKAYyqsdfz5NAMAY-az8Hcte8GAY-wosv2818BkIC16MGKswMBkoKMuY6DrwQBkvD9lOWmzwcBlMKR7O3w1wEBlIL7sf7LngwBlpCGpdez7QoBl7CU1pPXywoBlura69iFvwUBmOTQrpOipA0BmrLImt2xrQkBm-6Y5rKg_w4Bm_qHj-HcoAkBncjY0p2XjwIBnZCc_peF7A8Bnqzlm7r31wgBoJb0rpKdqQkBn5qZw9iJ4gUBouSgvJLX_ggBo7LWrP71UAGk3s_Mj6_aCAGl1uPKsNK3CwGm5q_AqJiLCQGPpq73wcTTCwGo6v7iroX-BQGp-PTz74oqAai2idLR8doJAaSQnd_drpAPAZ2Uq8DYxc0BAa3khoi2s9ANAa3mopOTioIKAayexM-KrYMHAbDKn_vr9ZINAbCUkd3H-7cGAZbAr4fo8a4F9x2zhriKgZTHCwG00tbkyKfhBQGd0PC7moDXCdkBnt7zobz2ywEBsbC4t_GC_gGVAbmwyeSB3JMJAbmou6TgjY4DAbuW_qOSx_MHAb3Ggr_2q98HAb3G0uLv9NkEAb3m9YyN8-ADAcC0zNfA8ucPAb3yxba3uq8MAcKK99nyxcIBAcCC6NmboDUBvpS8g6LqxAQ6xdSQ-biKmAYByMjAzajB-AYBybDetNK6zAgByoKnjvig7wUBy9yM84-d0QYByqCsgPG1_wf-Bs2Yvrns2bcOAdKK-7GqwaMNAdPypIOgj8ACAdSk_v-Q5KsLAdXMgYT6h4sBAdXUjPH8tKMMAdbKkInukQ8B2Mi9lOzL2QoB2PKYisyruwQB2Ia1iq7d8wsB0s6H1MzwxQvFAdbYooubv8MO6gHXwPbBwYGeC0Te6Mvbo_zfAgHftNWvoefICgHfgqvCrurPAgHe_P-nuY7RCwHf-MWP7ugWAd6G9tHKrrMNAeD6kviFjZsOAePAir77vv8LAeb-mYGw06sHAee0mNWn35IOAeea6MSR2bMNAem27rC6qAEB6Z6g1L3p7wsB6di_-52O6QgB7OjvwNvjzwMB58zVxNPLvQfEAfCMkurR7IcLAfHO7-vu75sFAfCkh9L-76MIAfP265LcprwFAfTKm5T8npIMAfLc0ISpwfEEAfHQ04uniMEHwAP55rusypC2AQH73oXYvPeVDAH7xIrqmfr1DAH9xvbsoOyLCAH-sLH_roupCFL_8KO0wef1CAGA4Y3DypGfCQH9uMn_0vfhCLYBgtGvlOOB_QIBgp_EwpHX_gYB_NTx2r6wngQBhunfxdmz1wEBhoGHrt61kwUBiPf3qNGIpgQBiP2n5ef0_QcBhtPG-N7lVQGL1c7NncmIDgGMo-W_mvSVBwGMpbO_zJCZDwGHmZzP07aUDwGIwZOr5PHvCwGNndHH--bRBgGJjZumgOiUAwGI_bS189_aBQGTwarpwIaoDgGUpfSTw7_LBgGTv9_S46SODQGWp5yB-4BfAZez7obB5-YOAZibzOeQxNwCAZjdgpPFqPgGAY-7kOjTooMFAZmnyJSsl9kOqgScu7vygfWSCwGgx_fhhIX7CAGho8euuPeeDgGio_SXjbvcAgGixdr-v6f0DQGk0dbl4daeAwGlifPBieeuCgGmwcPMy4OZBgGn4dCak4naAQGo66HNmaDjCAGh05vr2YuTCZEQqq3nje-EvQgBq_-wn87ppwUBrfWz2IWCsATNAa7hg_DosIcBAbH1ypD-7pYBAbLzvsO6wJcDAbPN5NOOkYgKAbSHj4LqzuQDAbWVrceF2skOAbbh7OH5rcALAbudv_3B-bYGAb23wrGmkq4EAb6Ju7WF8vgKAb_n9ur-uTQBwPuO4vL-qQEBwM34l6qZxAMBwon7_JfvqgUBw72C6JbttQIBveX7jobuiwkBxenE7qPDyAkBxLvs5ZrSCgHCp5KyxIKlDwHIr87xpbmiAgHJk5La_OcCAcr3wLehsMsNAcmFkc0BAsz508WVndkNAcCJ7IXIqYwC_QLPnamclMe4DgHPt_31qpafDQHSjaj4prbBAgHY0_SmoaLkCQHZ_767vPuKDwHak4CR35iuCgHc4Y7N2oDtCwHd8-SKmajmBQHet9PW9-cNAd_Tl4OO78oEAd7n0pir44wPAeOX1r6DpIkHAebZ2PewwMMEAee5memskYgJAenNwI64_dgOAev1gPis3ucNAez19vL7k4QJAe3NpOLo2OQKAezP7LWwyf0FAe-V0q_826QIAfDzwqn1iN0JAfHtyMy-z4EGAez5o_DHoLUEAfOr8MSEyMwOAfTrk6eOhMQEAfW5yaC9mGIB9JPYqqXO_wYB8_nTgf7Q0QUB-LnphdP34Q0B-dmYotbyzQwB-amGxOLlnwIB-uuQsviU5goB_IXe97mI_AUB-bHH_cTx0QwB_dP3mu2MDQH328C_6tCWDAE, blake3 521fdc46d50b7b49b65a6dc8eba74e6ff4c477550a4c0c947db7b01fb33d9408) -->
+<!-- generated from jkb design design:code-factory-18dcdf2fb12449281bfddd, edit there (version 216.1QGBvNO6msyoB_rFCIGwstrHwusCAYPk-8DR24cLAYTMr_Tq1_MLAYXq3P7A984LAYiK45y_poUMAYjYpJeL5P4EAYqq0IzWw7kOAYzWtJT0jKoKAY2kkZP5g8oKAYyqsdfz5NAMAY-az8Hcte8GAY-wosv2818BkIC16MGKswMBkoKMuY6DrwQBkvD9lOWmzwcBlMKR7O3w1wEBlIL7sf7LngwBlpCGpdez7QoBl7CU1pPXywoBlura69iFvwUBmOTQrpOipA0BmrLImt2xrQkBm-6Y5rKg_w4Bm_qHj-HcoAkBncjY0p2XjwIBnZCc_peF7A8Bnqzlm7r31wgBoJb0rpKdqQkBn5qZw9iJ4gUBouSgvJLX_ggBo7LWrP71UAGk3s_Mj6_aCAGl1uPKsNK3CwGm5q_AqJiLCQGPpq73wcTTCwGo6v7iroX-BQGp-PTz74oqAai2idLR8doJAaSQnd_drpAPAZ2Uq8DYxc0BAa3khoi2s9ANAa3mopOTioIKAayexM-KrYMHAbDKn_vr9ZINAbCUkd3H-7cGAZbAr4fo8a4F9x2zhriKgZTHCwG00tbkyKfhBQGd0PC7moDXCdkBnt7zobz2ywEBsbC4t_GC_gGVAbmwyeSB3JMJAbmou6TgjY4DAbuW_qOSx_MHAb3Ggr_2q98HAb3G0uLv9NkEAb3m9YyN8-ADAcC0zNfA8ucPAb3yxba3uq8MAcKK99nyxcIBAcCC6NmboDUBvpS8g6LqxAQ6xdSQ-biKmAYByMjAzajB-AYBybDetNK6zAgByoKnjvig7wUBy9yM84-d0QYByqCsgPG1_wf-Bs2Yvrns2bcOAdKK-7GqwaMNAdPypIOgj8ACAdSk_v-Q5KsLAdXMgYT6h4sBAdXUjPH8tKMMAdbKkInukQ8B2Mi9lOzL2QoB2PKYisyruwQB2Ia1iq7d8wsB0s6H1MzwxQvFAdbYooubv8MO6gHXwPbBwYGeC0Te6Mvbo_zfAgHftNWvoefICgHfgqvCrurPAgHe_P-nuY7RCwHf-MWP7ugWAd6G9tHKrrMNAeD6kviFjZsOAePAir77vv8LAeb-mYGw06sHAee0mNWn35IOAeea6MSR2bMNAem27rC6qAEB6Z6g1L3p7wsB6di_-52O6QgB7OjvwNvjzwMB58zVxNPLvQfEAfCMkurR7IcLAfHO7-vu75sFAfCkh9L-76MIAfP265LcprwFAfTKm5T8npIMAfLc0ISpwfEEAfHQ04uniMEHwAP55rusypC2AQH73oXYvPeVDAH7xIrqmfr1DAH9xvbsoOyLCAH-sLH_roupCFL_8KO0wef1CAGA4Y3DypGfCQH9uMn_0vfhCLYBgtGvlOOB_QIBgp_EwpHX_gYB_NTx2r6wngQBhunfxdmz1wEBhoGHrt61kwUBiPf3qNGIpgQBiP2n5ef0_QcBhtPG-N7lVQGL1c7NncmIDgGMo-W_mvSVBwGMpbO_zJCZDwGHmZzP07aUDwGIwZOr5PHvCwGNndHH--bRBgGJjZumgOiUAwGI_bS189_aBQGTwarpwIaoDgGUpfSTw7_LBgGTv9_S46SODQGWp5yB-4BfAZez7obB5-YOAZibzOeQxNwCAZjdgpPFqPgGAY-7kOjTooMFAZmnyJSsl9kOqgScu7vygfWSCwGgx_fhhIX7CAGho8euuPeeDgGio_SXjbvcAgGixdr-v6f0DQGk0dbl4daeAwGlifPBieeuCgGmwcPMy4OZBgGn4dCak4naAQGo66HNmaDjCAGh05vr2YuTCZEQqq3nje-EvQgBq_-wn87ppwUBrfWz2IWCsATNAa7hg_DosIcBAbH1ypD-7pYBAbLzvsO6wJcDAbPN5NOOkYgKAbSHj4LqzuQDAbWVrceF2skOAbbh7OH5rcALAbudv_3B-bYGAb23wrGmkq4EAb6Ju7WF8vgKAb_n9ur-uTQBwPuO4vL-qQEBwM34l6qZxAMBwon7_JfvqgUBw72C6JbttQIBveX7jobuiwkBxenE7qPDyAkBxLvs5ZrSCgHCp5KyxIKlDwHIr87xpbmiAgHJk5La_OcCAcr3wLehsMsNAcmFkc0BAsz508WVndkNAcCJ7IXIqYwC_QLPnamclMe4DgHPt_31qpafDQHSjaj4prbBAgHY0_SmoaLkCQHZ_767vPuKDwHak4CR35iuCgHc4Y7N2oDtCwHd8-SKmajmBQHet9PW9-cNAd_Tl4OO78oEAd7n0pir44wPAeOX1r6DpIkHAebZ2PewwMMEAee5memskYgJAenNwI64_dgOAev1gPis3ucNAez19vL7k4QJAe3NpOLo2OQKAezP7LWwyf0FAe-V0q_826QIAfDzwqn1iN0JAfHtyMy-z4EGAez5o_DHoLUEAfOr8MSEyMwOAfTrk6eOhMQEAfW5yaC9mGIB9JPYqqXO_wYB8_nTgf7Q0QUB-LnphdP34Q0B-dmYotbyzQwB-amGxOLlnwIB-uuQsviU5goB_IXe97mI_AUB-bHH_cTx0QwB_dP3mu2MDQH328C_6tCWDAE, blake3 d3358403fc8780e3293a44f335107c0a750c6c6aabda24a333544a26f618bcce) -->
 # Code Factory
 
 Code Factory is the first standalone app on jkb: one place to **design, plan and implement** with
@@ -210,6 +210,109 @@ body, the Tasks list apart from its detail, the session list apart from its prev
 lists and graphs, and the Container body. The Electron smoke pins it per tab: with content taller
 than the window, `.panes` has nothing to scroll and the tab's header is still in the viewport after its
 body is scrolled to the end.
+
+### Back is one button for the whole app, in the top bar
+
+Operator feedback (2026-12-10): after *Jump* from a run request's approval peek, there was no way back.
+The Design tab's *← Back to session* sat in its main column, so a jump that scrolled to a passage took
+it out of view, and the other places a jump lands drew none.
+
+So **Back is one button in the top bar, beside "jkb · schema N"**, with ⌘[ as its shortcut:
+- **Every jump to another place records where the operator was:** a jump from a peek, a history row,
+  a held task, *Discuss* or *Play*, a Timeline link, or a resume that switches tabs. The record is
+  the tab and its selection: the session, the design and passage, the task, or the plan.
+- **Back returns there and drops the record.** Its tooltip names the place ("Back to *Fix argv
+  root*"). It is disabled when there is nothing to go back to.
+- **Moving around within a tab records nothing,** so Back never steps through every click.
+- **The history lives in the window's memory:** at most 50 places, not kept across restarts. A place
+  that no longer exists, such as a session closed since, is skipped.
+
+The rule is in one place (`navigation.ts`). Every jump goes through it, and the per-tab *← Back to
+session* links it replaces are removed.
+
+### Every derived word explains itself, for operators at every level
+
+Operator feedback (2026-12-10): "A lot of this app is designed for the most power user who gets
+everything." The example was "last event 22m ago" on a session that was busy in its terminal. The
+label meant the newest step the session recorded in jkb (a workflow move, a review round, a status
+change, a run request); typing, Claude's replies and tool calls do not count, and nothing said so.
+
+The rule, for every tab: **anything the app derives, counts or names in jkb's own terms explains
+itself on hover**. That covers a time, a count, a state, a phase, a role, a dot, a badge, a glyph, a
+dimmed row and a jkb word (claim, bound, strategy, gate, span state, pin, base). The explanation says, in
+one or two plain sentences:
+- what it means;
+- what it counts, and what it does not;
+- where it comes from;
+- what to do about it, when there is something to do.
+
+The explanations live in one module (`explain.ts`), next to the code that derives each value, so a
+term is explained once and the same everywhere. A hover card opens after 400 ms, and also on focus,
+so a keyboard reaches it. The text stays short: the expert reads past it, and the newcomer is not
+left guessing.
+
+First case: the session header's "last event" becomes **"last recorded step 22m ago"**, with the hover
+"The last time this session or its agents moved a task, recorded a review, or filed a run request.
+Typing and tool calls in the terminal don't count."
+
+A labelled pass over every tab lists each such term and adds its explanation. A term a newcomer cannot
+read even with its explanation is renamed, as "holds" became "Tasks".
+
+### A link and an explanation look different, and nothing else reacts to the pointer
+
+Operator feedback (2026-12-10): "We should make it clear what is a link and what is a hover via a
+design language. Hovers should not be surprising." Three looks, each used for one thing only, in
+every tab:
+- **A link goes somewhere.** Full ink with a solid underline, and the pointer cursor. A link that
+  leaves the current tab ends in `↗`. Clicking it is a jump, recorded for the app-wide Back.
+- **An explanation waits behind a dotted underline.** Text with an explanation from `explain.ts` gets
+  a dotted underline in the muted ink and the help cursor (`?`). Only this text opens a hover card:
+  after 400 ms, and also on keyboard focus. Clicking it does nothing.
+- **A button acts here.** It has its own frame, as today. It does not go anywhere, and it does not
+  open a hover card.
+
+Nothing else reacts to the pointer. Plain text, rows and badges with no explanation open no card and
+change no cursor. A glyph or badge that has an explanation (●, ○, a dot, the phase bar) carries the
+same dotted underline or a dotted ring, so it is marked like text. Where something is both a link
+and explained, such as a task title, the link wins: the explanation moves into the card that the
+link's own hover shows, after the same delay. One element never does two surprising things. An explained
+part inside a button (a chip's dot, a tab's count, a row's status) is allowed: hovering it shows
+its card, and clicking anywhere on the button does the button's action, never opens a card. A
+control holding several explained parts shows one card for all of them when it has keyboard focus.
+
+There is only ever one card on screen, drawn above everything at the app's root from the explained
+element's position, so no scrolling or clipped container can cut it off; every explained element
+also carries its text as a screen-reader description that exists whether or not the card is open.
+What it cost to learn (review round 1): a card drawn inside its element was clipped on the run
+request card, the review header, the Work rows, the Agents & rules grid and the session strip, and a
+focused row opened two to four overlapping cards.
+
+The three looks are design tokens beside the colour tokens, and a test checks that every element
+opening a hover card has the explanation look.
+
+### Five tabs, in order of use, and Setup
+
+The app grew one tab at a time, so their order reflects when each was built rather than how they are used: Design, Workflows, Container, Sessions, Shells. A sixth tab, Code, was coming (operator, 2026-12-12).
+
+**Sessions · Design · Code · Shells · Setup**, and the app opens on Sessions.
+
+- **Sessions first.** Sessions are where the work happens and where requests wait for the operator, so the app opens there.
+- **Design before Code.** The operator mostly works through designs and through agents, and those are the right level for a person to act at. Code is where a change is checked, not where work starts (operator, 2026-12-12).
+- **Shells after them.** A login shell is a way around the app's own surfaces, kept within reach but not in front.
+- **Setup last.** Cmd/Ctrl+1…5 follows this order, so Sessions is Cmd+1.
+
+#### Setup: Workflows and Container, one tab
+
+Workflows (agent templates and strategies) and Container (build, verify, manage) are both set up once and rarely visited again. They become one tab, **Setup**, with two sections in a row of their own: Workflows and Container. Each keeps its own design and behaves as before, inside the section.
+
+- **"Setup", not "Settings".** What is there configures the agents and their sandbox, not the app itself. "Settings" would suggest the app's own preferences and invite them in.
+- **A dot when the container needs you.** The container being stopped, or a failed verify, used to be visible as the Container tab. Inside Setup it would be hidden, so the Setup tab, and the Container section, each carry a dot then, explained on hover like every other dot.
+- **Jumps land in their section.** Anything that opened the Workflows or Container tab opens Setup at that section, and the app-wide Back records the section.
+
+#### Rejected
+
+- **Order by flow (Design, Sessions, Code).** It reads well as a story, but the app is opened to answer sessions, and starting on Design means a click every time.
+- **Keep Workflows and Container separate.** That is seven tabs once Code is added, and two of them are rarely opened.
 
 ## Trust: the app runs from an installed copy, updated from `main`
 
@@ -651,6 +754,29 @@ the edit (round 5); `stateRuns` itself draws a demoted span PROPOSED whatever it
 edit` names the spans it demoted. What it cost to learn (round 4): per-word states had a demoted span's
 untouched words drawn APPROVED.
 
+### An insertion splits an approved span; only changed words demote
+
+Operator decision (2026-12-10): inserting a passage into an approved section demoted the whole
+section, so one new paragraph sent the entire Executions design back for re-approval. **An insertion
+strictly inside an approved span now splits it into three spans:** the approved words before the
+insertion, keeping the original span's id, approval and staging; the inserted text, a new PROPOSED
+span; and the approved words after it, a new span carrying a copy of the same approval, attestation
+and staging. Every span is still wholly in one state, so nothing is half-approved, the concern that
+made "Editing approved text demotes the whole span" demote all of it.
+
+What still demotes: **removing or replacing an approved word** changes what was attested, so the span
+holding that word reads PROPOSED as a whole, as before. An edit that both inserts and removes inside
+one span demotes it and does not split it.
+
+The split is made in the same write as the insertion, by the one function every anchor-moving writer
+already calls (`finish`), so a peer's insert and `design.apply` split the same way. **`jkb undo` never splits:** the words an undo puts back are new characters, so they demote the span holding them like any other change, and the operator re-approves. What it cost to learn (review round 1): a split made by an undo was logged in the undo's own transaction, so the next bare `jkb undo` took back the split instead of the change before it, and undoing an approval after such an undo left the split-off piece reading APPROVED on the revoked approval.
+`jkb design edit` names the span it split and the new span the inserted text became. Undoing the
+insertion merges the three spans back into the original.
+
+Accepted cost: approved words keep their approval although the text around them changed. The new span
+is reviewed in place, with its neighbours visible, and a reviewer who finds the insertion changes their
+meaning edits them, which demotes them.
+
 ### Approval is of the version the reviewer read
 
 `design.approve {span, base}` takes the attested words from `base`, and the approval is refused if they
@@ -683,6 +809,20 @@ task-scoped grant, or an attested subagent) does not write designs; the main ses
 do. **An approval is `Target::Free`**: the engine holds it to the reviewer the span names, and it is how
 a `reviewer`-typed subagent (attested by a harness ticket) signs off a span naming `claude`. Shared,
 that path could never run (round 1; `an_attested_reviewer_subagent_approves_a_span_naming_claude`).
+
+### Every edit is a change to review; spans stay underneath
+
+Operator feedback (2026-12-12): "inserting into an approved passage shouldn't demote the whole thing, that is quite strange", and spans are "underlying, but not something we need to worry about all the time". Both happened in one day. Replacing three words ("last event was") sent the whole Executions section back for re-approval. Moving a passage left an empty proposed span that no command removes. Every approval was asked for by a span id that someone had to create first. This supersedes "Editing approved text demotes the whole span" and the "What still demotes" paragraph of "An insertion splits an approved span".
+
+**A replacement or a removal splits, as an insertion does.** The approved words around the change keep their approval. Words written are a new PROPOSED piece. Words removed become a **removal**: a zero-width PROPOSED piece at the place they were, which keeps the removed text and shows it struck through. A replacement is a removal and an insertion side by side. Approving a removal makes it final, and it then leaves no piece. Rejecting one puts the words back as new text. The accepted cost is the one insertion already takes: approved words keep their approval although the text beside them changed, and the change is reviewed in place with its neighbours visible.
+
+**A span that covers nothing is gone.** A span whose words were all moved or removed is replaced by its removal, and nothing else is left behind. A move is a removal here and an insertion there, reviewed as one change.
+
+**A change inside staged text reaches the plan.** Splitting keeps the untouched words STAGED, so without this an edit would leave the plan step building from words no one reviewed, the concern the whole-span demotion answered. A proposed change inside a staged span marks every step the span is staged into as **changed since staged**: the step shows the change, and each open task under the step is told, by a note on the task naming the design and the change. Approving the change stages the new piece into the same steps as its neighbours, which clears the mark and leaves the tasks to pick it up. Sending the change back clears the mark too. The mark is derived from the pieces and the `stages` edges, never stored, like STAGED itself.
+
+**The operator reviews changes, not spans.** In the Design tab, *Review changes* lists each proposed change in a design as a small diff with its surrounding sentence: added text, struck-through text, or both. Each can be approved or sent back with a note, or all of them at once. Spans are never named. On the command line, `jkb design approve <design> --base <version>` approves every change the reviewer read in that version, and `--change <n>` approves one. A writer never makes spans: new text is a proposed change the moment it is written, and the approval gives it its span.
+
+**What stays.** One state per character, approval attesting to words by their Yjs ids, and STAGED and IMPLEMENTED derived from plan steps and their tasks, all unchanged. `jkb undo` still never splits. A span's id still exists, because plan steps point at spans, but it is shown only where a plan is shown.
 
 ## The Design tab: the Document pane
 
@@ -1361,6 +1501,420 @@ long-poll loop, shared: `designFeeds.ts` and `notifyFeed.ts` are its two kinds),
 and `tabs/SessionsTab.tsx`. The notify state machine and the notifier are the daemon-and-messaging
 design.
 
+### The Sessions tab is the session workspace, and the Executions tab folds into it
+
+Operator request (2026-12-09): combine Sessions and Executions. A list keyed by session id told the
+operator nothing, and the list took the whole tab. The tab now drives a session rather than listing
+them. A one-row **session strip** picks the session. The main area is that session's own Claude
+terminal. One header line above it names the session by its work and the tasks it holds. A fixed
+side panel beside it holds the session's run requests (**Requests**) and who it is and what it may
+do (**Agents & rules**). The Executions tab is removed: the requests move into the side panel, and its
+timeline stays reachable from a session's and a task's *Timeline* link. The top bar goes from five
+tabs to four.
+
+It was designed over three drafts, with two review rounds between them and outside research before
+the first:
+- **Evidence.** The 189 run requests logged under `~/.jkb/logs/exec`, classified by their output:
+  - design approvals and edits, about 45;
+  - git (push, checkout, branch and worktree deletion), about 40;
+  - the check gate and cargo, about 26;
+  - merge-queue landings and leases, about 25;
+  - task transitions, about 17;
+  - container `run.sh`, about 12.
+- **A code audit**, which found:
+  - Run always opens the drawer (`RequestsPane.tsx`);
+  - fit is not debounced, so every pixel of a drawer drag can resize the PTY;
+  - a session is named by its design prompt or by the last two segments of its directory, plus an
+    8-character id.
+- **Outside research:**
+  - Conductor, Claude Code's agent view, Zed and Cursor name a session from its work or its branch,
+    not its transcript;
+  - Claude Code's tracker holds many reports of a resize re-emitting earlier output into scrollback.
+- **Two review rounds:**
+  - a walkthrough of seven scenarios against v1;
+  - a fresh-eyes review of v2 for density, feasibility against the code, and the visual language.
+
+The mock the operator approved is the artifact "Sessions workspace v3".
+
+### The picker is one row of chips, because it spends height and not width
+
+The strip is one fixed-height row of chips, one per live session, in **start-time order**, so nothing
+moves under the pointer when a session's state changes. A chip is the session's name and, when the
+session needs the operator, the red dot. It needs them when it has a pending run request, is
+`awaiting_user`, or shows a permission prompt (`awaiting_tool`). The header says which of these it is,
+in words. Otherwise state is ink weight:
+- **working:** ink;
+- **idle:** muted;
+- **stalled:** muted plus "stalled 40m", using the timeline's rule (claims held, no event for 30
+  minutes).
+
+New requests and state changes only change dots. Nothing takes keyboard focus on its own, so typing
+into one session's terminal is never redirected by another's request.
+
+Rejected (operator, 2026-12-09):
+- **A left rail of names.** It costs about 180px of terminal width beside the 340px side panel, and
+  collapsing it re-flows the terminal.
+- **A header dropdown alone.** It hides which other sessions need the operator.
+
+### *More sessions* finds every other session, and resumes the ended ones
+
+The strip ends in **More sessions**, a popover that floats over the terminal and never resizes it. It
+holds:
+- a search box over task title, design, branch and what the session did;
+- the live sessions past what the strip shows (about six);
+- the sessions that ended in the last 7 days, grouped Today, Yesterday, then by date. Each row says
+  when the session ended, why (it exited, was closed, or the container was rebuilt), its branch, and
+  what it did ("landed: …", "review round 3: clean", "2 passages edited");
+- *Older than 7 days*, which pages further back through `session.list` and the design prompts, which
+  are kept for good.
+
+Picking an ended session adds it to the strip as a muted chip with a ×. Its terminal area shows the
+**Ended** state, with *Resume here*. A resumed session becomes a live chip, and × drops a chip without
+acting on its session. A session whose directory is gone (a task worktree removed after landing) is
+greyed and says it cannot be resumed, because `claude --resume` finds a session by its directory.
+Recreating a landed worktree to resume into is not offered: anything new belongs in a fresh session.
+
+### A session is named by its work, never by its id
+
+One Rust read op, `session.summary`, resolves each session's display name. It is a batch form of
+joins `timeline.rs` already does. The name is the first of these that exists:
+1. the title of the task it claims, with "+N" for more;
+2. its design prompt: "Discuss: <design> — "<quote start>"", or "Play: <plan>";
+3. its branch;
+4. "<repo> session, started 14:02".
+
+Sessions with the same name are told apart by branch, not by an ordinal that shifts as sessions come
+and go. The uuid appears only in a tooltip and under *Copy id*.
+
+### A session is named by what you called it, its work, or what Claude calls it
+
+Operator feedback (2026-12-10): a session started from *New prompt* was named "New: New", because the
+prompt rung used the title the app recorded for that launch, which is the button's own word. The
+ladder is now, first match wins:
+1. **the name the operator gave it**, through *Rename* in the header's `⋯` menu, kept with the session;
+2. the title of the task it claims, with "+N" for more;
+3. its design prompt, for *Discuss* and *Play* only: "Discuss: <design> — "<quote start>"", "Play: <plan>";
+4. **Claude Code's own title for the session**: the one `claude --resume` lists, or the operator's
+   `/rename` inside Claude;
+5. **the first line of the operator's first message**, cut to fit, until Claude has a title;
+6. its branch;
+7. "<repo> session, started 14:02".
+
+The notification hook records rungs 4 and 5 into the session registry. Its `UserPromptSubmit` payload
+carries the first message, and the session's transcript carries Claude's title, read from the
+transcript path the hook is given. **Measured** on Claude Code 2.1.332 (from its writer and listing code):
+the transcript gains `{"type":"custom-title","customTitle":…}` (the operator's `/rename`) and
+`{"type":"ai-title","aiTitle":…}` lines, the last of each winning, re-appended at resume, compaction
+and exit; `claude --resume` shows customTitle, else aiTitle, reading only the first and last 64 KiB.
+The hook payload's `session_title` is the custom title only. So the hook takes `session_title`, else
+the newest `custom-title`, else the newest `ai-title`, reading the same two 64 KiB windows; `summary`
+records are compaction digests, never titles. Notifications are subtitled by the same ladder, except
+that a banner knows no branch, so a session named only by its branch shows its directory there.
+The operator's name is kept beside the registry and, like it, is not changelogged: the same row is
+rewritten by the hook and pruned with the registry, so an undo could restore a stale value; renaming
+again is the way back.
+A *New prompt* launch's recorded title is never a name.
+
+### The header is one fixed line
+
+The header line is: name · role summary ("coordinator, 2 agents, design-reviewed") · branch · last
+event. Below it, **Tasks** lists each claimed task as "title — phase". Bound-only tasks are dimmed,
+and "+N" opens a popover. A task opens in its design's Tasks pane with *← Back to session*. The
+header has a fixed height, so it can never change the terminal's rows from one session to the next.
+
+### The header is three fixed rows, and Agents & rules shows each fact once
+
+Operator feedback (2026-12-10): the task list under the header "could use a better layout", and Agents
+& rules "has a lot of information". A UX review found that:
+- the session's name usually repeated its first task's title, and was the first thing to be cut off;
+- phases showed as raw words (`design_review`), and dimmed rows had no explanation;
+- "needs you" never said which task it was about, and `+N` opened a full overlay;
+- Agents & rules repeated a whole strategy block (description, path, every toggle) for each task;
+- "you" was in `--alert` on every toggle, so red stopped meaning "act now";
+- agent rows wrapped unpredictably at 340px.
+
+This supersedes "The header is one fixed line".
+
+**The header is a fixed 72px: a session line and exactly two task rows.** Nothing in it changes
+height, so the terminal never re-flows (operator, 2026-12-10: 72px accepted over 52px).
+- **The session line** is name · role summary · branch · last event, then *Timeline* and a `⋯` menu
+  (*Shell here*, *Copy id*). When the session's tasks show below, the name falls to the next rung of
+  the name ladder, so the first task's title is not said twice. The name keeps up to 40% of the width
+  before anything else shrinks.
+- **A task row** shows:
+  - ● when the session claims the task, ○ when a subagent works it and the session holds no claim,
+    with the title in full ink either way;
+  - the title, cut with an ellipsis at a fixed column;
+  - a five-step progress bar from the strategy's phases;
+  - the phase in plain words: designing, awaiting design approval, implementing, in review, ready to
+    land, landed (the raw phase goes in the hover card);
+  - on the right, **"waiting on you: <what>"** in `--alert`, only when the current step needs a
+    decision no role but the operator's can make (approve its design, land it), the same derivation
+    as *Must ask you*; otherwise the agent working on it, with ← when that agent is in a tool call.
+- **Order:** waiting on you, then live, then claimed, then bound-only. Rows do not reorder while the
+  operator is looking, as with the chip strip.
+- **Overflow:** a third task or more becomes *+N more* in the last row's right slot. It opens a popover
+  anchored there, floating over the terminal, listing every task in the same row form. If a hidden
+  task is waiting on the operator, the trigger reads "+2 · 1 waiting on you" in `--alert`.
+- **Clicking a task opens it in the side panel**, keeping the terminal in view: its phase path with
+  the current step marked, its review findings and its links. *Open in design* there is a jump,
+  recorded for the app-wide Back. A hover card shows the uid, the phase path, the strategy and *Copy
+  id*.
+- The rows need no "Tasks" label: the claim mark and the bar make them plain.
+
+**Agents & rules shows each fact once** (340px):
+- **Acts as:** the role and its credential on one line, with the provenance behind an ⓘ.
+- **Agents:** an aligned grid of agent, role, task and age, with ← on an agent in a tool call and the
+  provenance in the row's tooltip.
+- **Rules:** one block per distinct strategy, not per task, collapsed to its name and the number of
+  tasks using it ("design-reviewed · 3 tasks"). Opened, it shows the phase path in plain words, who
+  approves designs and who lands, and the review gate. The block opens by default when there is only
+  one. "you" is plain ink there: `--alert` appears only where the header also says "waiting on you".
+- **Must ask you:** one line ("run requests · approve designs · land").
+- A task whose strategy cannot be read shows as its own line under Rules, with the reason.
+
+### A session is a page of sub-tabs, and a rail keeps what needs you beside the terminal
+
+Operator decision (2026-12-10): "maybe there is a category error in how a session is laid out." The
+terminal, the session's work, its requests, its history and its agents & rules were squeezed into a
+340px side panel and a fixed header, as if they were equals of the terminal. A separate tab for work
+in progress "defeats the point of the Sessions tab". So a selected session is a page with four
+sub-tabs: **Terminal · Work · History · Agents & rules**.
+
+This supersedes the side panel and its segments, the two task rows of "The header is three fixed
+rows…" (the header is one line again), and the history overlay, which becomes the History sub-tab.
+- **The header is one fixed line:** name · role summary · branch · a "N need you" count in `--alert`,
+  then the `⋯` menu (*Rename*, *Shell here*, *Copy id*, *End session…*). Under it is the sub-tab row,
+  with a count or dot on any sub-tab that has something new or waiting.
+- **Terminal** is the default sub-tab. The terminal pane stays mounted under the other sub-tabs, which
+  cover it, so switching never resizes it.
+- **The needs-you rail** is a fixed-width column beside the terminal on the Terminal sub-tab only. It
+  holds only what needs the operator now: pending run requests (each with *Review & run*), tasks
+  waiting on the operator (approve a design, land), and unseen failures. Anything else lives in a
+  sub-tab. When nothing needs the operator, the rail says "Nothing needs you" and keeps its width,
+  so the terminal's size never depends on it.
+- **Work** is the session's in-flight tree, full page: each landing branch it works toward (a swarm's
+  integration branch included) with its commits ahead of `main` and its PR, then each group's branch
+  with its implementer or reviewer state, then the tasks. Each task row uses the anatomy of the
+  approved header rows: claim glyph, title, phase bar, plain phase, and "waiting on you" or the agent
+  on it. A task blocked by a dependency says "waits on <task>". Landed groups fold into one line.
+  Clicking a task opens its detail beside the tree: phase path, findings, links.
+- **History** is the one-journal history, unchanged ("A session's history is one journal, drawn three
+  ways"). Finished run requests are read there, under its *Runs* filter. The rail keeps only the
+  pending ones and unseen failures, which supersedes the side panel's "last five finished" list.
+- **Agents & rules** is the approved "each fact once" layout, given the full page.
+
+Each session remembers its sub-tab in the window. A jump to a session's task, run or event opens the
+sub-tab that shows it, and is recorded for the app-wide Back.
+
+**A run request opened for review is a sub-tab of its own.** Operator feedback (2026-12-11): after
+*Review & run*, clicking *Terminal* did nothing visible, because the review was an overlay above every
+sub-tab. Now *Review & run* (and *Output*) opens a temporary sub-tab after *Agents & rules*, named by
+the request ("exec-312 · review", "exec-312 · output") with a close ×. It behaves like the others:
+clicking *Terminal* shows the terminal and the request tab stays where it was, so the operator can go
+back to it; opening it is recorded for Back. At most three request tabs are open per session, the
+oldest closing first; a request tab closes itself once its request has ended and its output has been
+seen. Run still takes the nonce of the preview on screen, so what the operator approves is what runs.
+Nothing else is drawn over the sub-tabs.
+
+Rejected (operator, 2026-12-10): a top-level "In flight" tab, which pulls the work away from its
+session; and a drag-resizable side panel, because every drag resizes Claude and wide views stay
+cramped.
+
+### Agents & rules shows the session's RBAC from the facts that enforce it
+
+Operator request (2026-12-09): see a session's execution strategy, permissions and role. The second
+review round wrongly concluded that a session has no role. It has one:
+- **The session itself** acts as **coordinator**, through the container credential, attested per call.
+- **Its subagents** each act as the role the `agent_type → role` map gives them, and bind to a task on
+  their first write to it (first bind wins).
+- **A session started with a role token** acts as that grant's role, in that grant's scope.
+
+The side panel's **Agents & rules** view shows four things, opened from the header's role summary or
+the panel's segment control:
+- **Acts as:** the role and the credential it came from, with one line on what that role may grant.
+  A coordinator may start designers and implementers inside its own scope, never a reviewer.
+- **Agents:** the main agent and each subagent, with its role, the agent type the role came from, the
+  task it is bound to, and its last event.
+- **Tasks and their strategy:** for each held task:
+  - the strategy pinned at its first move, with its name and one-sentence description;
+  - its phase path (design, design review, implement, review, landable, landed) with the current
+    phase marked;
+  - the toggles in words: who approves the design, who lands, and the review gate. Where the answer
+    is the operator it reads **you**, in `--alert`.
+- **Must ask you to:** run anything outside its sandbox (run requests), approve designs, land, and
+  grant reviewers.
+
+All of it is derived from the role table and the pinned toggles, never guessed. `session.summary`
+carries:
+- the session's agents, from tickets and bindings: `session_id`, `agent_id`, `agent_type` → role,
+  bound task;
+- for each held task, its pinned strategy, phase and toggles.
+
+The role table (`OP_GRANTS`, who-grants-whom) is static, and the client reads it.
+
+### The terminal area has three states, and a live session is never resumed twice
+
+- **Here:** the app runs the session's terminal, and it is attached in the pane.
+- **Live elsewhere:** the registry holds the session live, but the app has no terminal for it (a
+  previous app run, or VS Code). The area shows its tasks, requests and last events. Resume is not offered
+  while the session has been seen in the last 30 minutes. After that, *Resume here anyway* sits
+  behind a confirm naming the directory: a crashed `claude` never ends its registry hold, so silence
+  is the only evidence it is gone.
+- **Ended:** *Resume here*, through `sessionResumeSpec`.
+
+The first walkthrough found that v1 offered Resume on any session the app did not own, which starts
+a second `claude` on a live session. The operator runs sessions mostly in Code Factory, so *Live
+elsewhere* stays minimal, with no VS Code hand-off.
+
+### A dead session is proved ended, so Resume appears without waiting
+
+Operator feedback (2026-12-10): after an app update killed its terminals, the session showed *Live
+elsewhere* with no Resume, and the operator had to go to the Design tab to resume it. A killed
+`claude` sends no `SessionEnd`, and the container's sweep, which proves a process gone from its pid
+(the session registry design), ran only at the next `SessionStart`. So the app asks for the sweep:
+- at app start, once the container is up, it runs `jkb notify sweep` headless in the container, on
+  the run path run requests use, with no terminal;
+- the *Live elsewhere* state has *Check again*, which runs the same sweep and re-reads the session.
+
+A session the sweep proves ended moves to *Ended* and offers *Resume here*. The 30-minute *Resume
+here anyway* stays for what the sweep cannot judge: a pid-less row, or another container's row.
+
+### A session not seen for 7 days leaves the strip
+
+Operator feedback (2026-12-10): two sessions last seen in late September still sat in the strip as
+live. Their processes died without a `SessionEnd`, recorded no working directory, and belong to no
+instance a sweep can judge, so nothing will ever prove them ended; the registry's 90-day prune is the
+only thing that removes them. So the strip holds a live session only while it has been **seen in the
+last 7 days**. An older one moves to *More sessions*, under **Not seen since …**, with its last-seen
+date. It is not called ended, because nothing proves it is: picking it shows *Live elsewhere*, and
+*Resume here anyway* sits behind the confirm naming its directory, as for any quiet session.
+
+### A request is shown by its command, and run from a review that shows everything
+
+Operator request (2026-12-09): "I mostly just need to see the command." A request card is two lines:
+1. the command;
+2. the target (HOST inverted) and the tail of its directory.
+
+The command is a summary when the parser understood every argument, else the argv, ellipsized.
+*Review & run* opens a wide overlay over the terminal, which does not resize it. The overlay holds the
+full escaped argv, the reason, the expiry and today's whole preview: verdict, base, program file,
+outside-the-pin marker, glyph warnings, timeout and diff.
+
+**Run is only in that overlay**, enabled once the preview loads, by pointer only. Nothing auto-advances
+to the next request. Decline needs a note. So what the operator approves is still exactly what runs
+(the Executions design).
+
+History rows show the short command, the exit code (`--alert` when non-zero) and the duration. A
+failure the operator has not opened keeps a red dot on its row, its chip and the tab. "Opened" is the
+window's localStorage, a convenience. Clicking a row opens the **Output overlay**:
+- the log tail;
+- live-following while the run is running;
+- *Open full log* and *Copy*.
+
+A line at the bottom of the panel counts requests waiting in other sessions and selects the first.
+
+### The Requests panel shows what is open, and only the last five finished
+
+Operator feedback (2026-12-10): the history grew into a long list by default. The panel shows, in
+order:
+1. every pending and running request;
+2. every finished failure the operator has not opened;
+3. the five most recent other finished requests.
+
+*Show N more* below them adds twenty at a time. Nothing open, and no unseen failure, is ever behind
+it.
+
+### A session's history is one journal, drawn three ways
+
+Operator feedback (2026-12-10): "The timeline page is very difficult to understand." A UX review of
+`TimelinePane.tsx` found that:
+- the page opened on all sessions, though it was reached from one;
+- sessions were named by uuid;
+- the swimlanes had no axis or legend, and their detail sat only in hovers;
+- the table used jkb's words (`submit_work`, `∅ → design`, `grant:…`), and one action showed as two
+  rows;
+- events ran oldest first, so the latest sat at the bottom of the last page;
+- run requests were missing.
+
+The overlay now opens on **the session it was opened from**. Its header is that session's
+`session.summary` name, state ("stalled 42m" in `--alert`), branch, an "as of" time and *Refresh*.
+Under it, a **strip of held tasks** shows "title — phase — since 14:02"; clicking one filters the
+history to that task.
+
+A toggle, **Journal · By task · Lanes**, draws the same events three ways. The window remembers the
+choice, and the journal is the default:
+- **Journal:** newest first, with day breaks ("Today", "Tue 8 Dec"), HH:MM times, and a "— 42m quiet —"
+  row for any gap of 30 minutes or more (the stall rule). Each row is a sentence: "Design approved by
+  you — *Fix argv root*", "Review round 3: 2 must-fix (ui/)", "Ran `./scripts/check.sh` — exit 1".
+- **By task:** one collapsible block per held task, each with its own journal, newest first.
+- **Lanes:** a full-width time axis with hour ticks and day bands, one lane per task, a legend for the
+  marks, and a hover card with the event's sentence. Clicking a lane filters to its task, the same as
+  the strip. Selecting a time range shows those events as a journal below.
+
+The views share these rules:
+- A workflow move and the status move it caused are one row.
+- Session start, end and claim rows fold into one muted line ("session started · claimed 2 tasks").
+- A refused move and a non-zero exit are in `--alert`.
+- Expanding a row shows the raw event: source, event, from → to, actor, role and detail. Nothing is
+  lost by the wording.
+- Each row links to what it touched: a task opens its design's Tasks view, a run opens its Output
+  overlay, a review opens its round, a prompt opens its passage. Each has *← Back to session*.
+
+**Run requests and design prompts are events too**, so the history answers "what ran, and did it
+fail?" and "why did this session start?". Filter chips (**Moves · Reviews · Runs · Prompts ·
+Problems**) toggle each kind, and *Runs* and *Prompts* can be switched off.
+
+Data:
+- `timeline.session` gains a newest-first page (`before`), so the newest events never wait behind
+  older pages.
+- Two new timeline sources: `exec_requests` (the requesting session, argv, outcome and exit) and the
+  design prompts.
+- The sentences are made in `@jkb/core`, from the events `timeline.rs` already returns.
+
+Removed:
+- the all-sessions overview, because the strip and *More sessions* already list every session;
+- the unattributed-holders list, which moves to *Doctor*;
+- the Task/Plan uid boxes. The task and plan views open only from links.
+
+Rejected (operator, 2026-12-10): a "new since you last looked" marker. Newest first, with quiet gaps,
+is enough.
+
+### Three command families get a summary, and the parser never guesses
+
+`describeArgv` in `@jkb/core` is a strict grammar per family. Any token it does not know (`+ref`,
+`a:b`, `:dst`, `--mirror`, `--delete`, `-c`, `-C`, env prefixes) yields no summary, only the raw
+argv. A summary drawn from the agent's reason was rejected, because a session could describe
+`git push --force` as a harmless push.
+
+The first three families cover about 80 of the 189 logged requests:
+- **`jkb design approve <span>`:** "Approve "<quote start>" in <design>". A *peek* shows the passage
+  at the request's version, flagged *changed since the request* or *already approved*. *Jump* opens
+  the Design tab at the passage, with *← Back to session*. The operator approves by running the request
+  (operator, 2026-12-09), not natively in the Design tab.
+- **`jkb task <transition>` and `jkb task land`:** "<task title>: design_review → implement", or "Land
+  <task> onto <staging>", with *Jump* to the task.
+- **`git push`:** "Push <branch> → <remote>".
+
+The names come from one read op, `exec.describe {id}`. It resolves the span to its design, the quote at
+the request's version and now, and its approval state, and a task uid to its title. The other families
+(the check gate, branch deletion, the container) show their argv until there is a reason to add them.
+
+### What the workspace deferred
+
+- a cross-session request queue;
+- a Timeline sub-view (the link is enough);
+- a ⌘K picker and Ctrl+Tab;
+- command families beyond three;
+- word diffs for `design edit`;
+- search and first-error in the output overlay.
+
+The new reads are:
+- `session.summary`;
+- `exec.list {session}` (`exec_requests.session` is already indexed, V031);
+- `exec.describe`;
+- a title on `task.by_branch`'s rows.
+
 ### The list is the session registry joined with notify state; the dot is `awaiting_user`
 
 The list is `session.list` joined with notify state (`notify_sessions`: `awaiting_user` /
@@ -1509,6 +2063,26 @@ Unmeasured here, stated: the Electron smoke for the tab (no binary in the sandbo
 re-attaching against a real container (no Docker in the sandbox): `reattach.ts`'s plan is what is
 pinned.
 
+### An image dropped or pasted on a session reaches it by path
+
+Operator feedback (2026-12-12): an image could not be dragged into a session to give it context. The app had no drop handling at all. Pasting an image did not work either: Claude Code attaches an image from a file path in the prompt, or from the system clipboard, and a session in the container can reach neither the host's clipboard nor the host's paths.
+
+**The app hands the image over as a file and types its path.** Drop an image file on a session's terminal, or paste an image while the terminal has focus. Main then copies it into `~/.jkb/drops/` under a random name that keeps its extension, and types the path into the session as if the operator had typed it: quoted, followed by a space, never Enter, so the operator finishes the message. A host session gets the host path. A container session gets the same file's path in the container. Only images are taken (PNG, JPEG, GIF, WebP), up to 20 MB. Anything else is refused with a note at the terminal, and the window never navigates to a dropped file.
+
+**`~/.jkb/drops` is a new container mount, read-only.** The container reads drops and never writes them. That is one path, added as the mount list's rule says: one path at a time, recorded in `.container/README.md`'s mount list and asserted by `verify.sh` like every other mount. It needs a container rebuild. Rejected: a folder inside each repository's `.git`, which needs no mount but hides files where no one looks for them, and host sessions only, which leaves out where most sessions run.
+
+**Drops are swept after an hour.** The copy is only the hand-off. When the message is sent, Claude Code reads the image into the conversation, and from there it goes to the model and into the session's transcript, the same as anything typed. So the copy is kept no longer than the time it takes to finish a message: main removes drops older than an hour when it starts and every few minutes after. A message sent later than that names a file that is gone. Claude says so, and dropping the image again fixes it.
+
+### A helper agent counts while it runs; finished ones fold away
+
+Operator feedback (2026-12-12): the header said "coordinator, 40 agents, design-reviewed" with no other agent running, and Agents & rules listed all forty. The count was every subagent the session had ever started: any subagent bound to a task, that filed a run request, or that was in a tool call. A binding never ends, so every reviewer and implementer of a long run stayed in the count, and the number stopped saying anything.
+
+**jkb records when a subagent ends.** Claude Code's `SubagentStop` already reaches jkb, which uses it to route run-request results (`exec_delivery.agent_gone_at`) and to drop tickets. It is now also recorded against the session and agent, as observation (not changelogged, like the session registry). The hook is fail-open, so a stop can be lost. A subagent never outlives the process that ran it, so when the session's last live process ends, jkb records an end for every subagent of the session that has none, and a resume does not take it back. While any other process still holds the session nothing is recorded, since jkb does not know which process ran which subagent. That includes a process the hook could not name (a pid-less row), and a pid-less row's own end records nothing, since the row is shared by every process the hook could not name. It is never swept either, so a stop-less subagent of such a session ends at the last named process's end only if the pid-less row ended first; otherwise only its own stop ends it. The latest end wins: a later stop moves a subagent's end forward, and a recorded end is final, so a subagent continued after it finished reads finished while it works again, until its next stop. In an ended session nothing runs. What it cost to learn: the first rule counted a stop-less subagent finished only while its session read ended, and a resume makes it live again, so every subagent from before stops were recorded read as running again (review round 1). Reconstructing which process ran each subagent from the registry's history failed next, because the same process resuming a session revives its row and erases the end (review round 2). Recording an end at every process end failed after that: the sweep ends a crashed process's row late, often after a resume has started new subagents, and that end ended them while they ran (review round 3). Letting a later sign of life override a recorded end, so a continued subagent would read running, swallowed its next stop, since only the first was kept (review round 4); the operator chose that the latest end wins instead (2026-12-12). There is no timeout: jkb records a subagent's steps (workflow moves, review rounds, run requests) but not its tool calls, and an implementer can edit for an hour without recording a step, so a quiet subagent is not a finished one (read from `timeline::summary::newest`, 2026-12-12).
+
+**The header counts only running agents:** "coordinator, 2 agents running, design-reviewed", and nothing when none run. Its explanation says what a running agent is and that finished ones are in Agents & rules.
+
+**Agents & rules lists the main agent and the running ones**, followed by one folded line, "38 finished", which opens the finished ones in the same grid, newest first, each with its task and when it finished. A subagent's role, its task binding and its review records are unchanged by finishing. Only the counting and the order change.
+
 ## The integrated terminal
 
 One React component used by every tab: a collapsible bottom drawer (and a popover variant for
@@ -1519,6 +2093,77 @@ renderer's is `src/renderer/src/terminal/` (a reducer for what is open where, `r
 terminal starts and ends its programs, one xterm instance per terminal that outlives its view, the
 drawer, the popover, and `useTerminals()`; `open(spec, "drawer" | "popover")` is what a tab calls). The
 drawer folds with Ctrl+` and is resized by its top edge; its height is a per-window convenience.
+
+### Claude sessions live in the Sessions pane; the drawer is for shells
+
+Operator request (2026-12-09): use the bottom drawer as little as possible. It takes screen space, and
+resizing it re-flows Claude's text badly. A new placement, **`pane`**, belongs to the Sessions tab's
+workspace (the Sessions tab design). *Play*, *New prompt*, *Resume*, *Contribute*, re-attach and
+**Discuss** all open their session there and select it. The *Discuss* popover goes (operator,
+2026-12-09: Discuss opens in Sessions like the rest). The drawer stays folded by default and the app
+never opens it on its own. It keeps the login shells (*New terminal*, *Shell here*) and the Container
+tab's `run.sh` buttons. Run requests never use it (the Executions design, "A run is headless").
+
+### The drawer is gone: shells have their own tab, and Container actions run headless
+
+Operator decision (2026-12-10): with Claude sessions in the Sessions pane, the drawer held only shells
+and the Container tab's buttons, and it still took the bottom of every tab. This supersedes the
+drawer half of the passage above.
+- **A top-level Shells tab** replaces the drawer. *New terminal*, *Shell here* and "+" open a login
+  shell there and select it. It reuses the Sessions pane's machinery: one pane per tab, sized by the
+  window alone (the same settle-fit, shared size and open-at-size rules), with a row of shell tabs,
+  status, *Restart* and close. The placement `drawer` is removed, so every caller chooses `pane` or
+  the Shells tab, and no tab's layout changes height at the bottom any more.
+- **The Container tab's actions run headless**, on the run path run requests use (the Executions
+  design, "A run is headless"). Each shows a status row with its exit and duration, with *Output* on
+  demand, live while it runs. The tab never switches on its own.
+- **Opening a shell from elsewhere** (*Shell here* on a task, or a jump) is a jump: it records the
+  place for the app-wide Back (the shell design).
+
+Rejected: keeping a collapsed drawer for quick commands. It is the same strip of height, and a
+shell one ⌘[ away serves the same need.
+
+### Ending a working session is never one click
+
+Operator feedback (2026-12-10): after approving a request, the operator closed the pane and the Claude
+session ended. The pane bar's × called `close`, which ends a running program at once: the
+"confirmed" in "Ending a program is explicit, and confirmed" meant the program confirmed its exit,
+never the operator. On reopening Sessions it showed *Live elsewhere*, with no Resume.
+- **The Sessions pane has no ×.** A Claude session ends only through **End session…** in the header's
+  `⋯` menu. That opens a confirm naming the session by its name and saying what it is doing: "End
+  *Fix argv root*? It is working: last tool call 12s ago, 2 subagents running." The default button is
+  **Keep it running**, and Escape keeps it. An idle session's confirm says so.
+- **What it ends is recorded as ended.** The app records the session's end in the registry itself (it
+  ended the process, so the end is proved), so the session shows *Ended* with *Resume here* at once,
+  never *Live elsewhere*.
+- **A shell in the Shells tab** keeps its ×. It closes at once when the shell is idle at its prompt,
+  and asks first when a program runs in it, naming that program.
+- **Closing the window or quitting the app** with Claude sessions running asks once, listing them.
+
+### The pane's size depends on the window alone, so switching sessions never re-flows Claude
+
+The measurements behind this:
+- **What is broken today.** Every `ResizeObserver` callback calls `fit()`, and `onResize` sends
+  `pty.resize` at once, so a drawer drag delivers a SIGWINCH per pixel.
+- **What Claude Code does with it.** Its tracker holds many reports of a resize re-emitting earlier
+  output into scrollback, as duplicates and stale cells. One report observes that `htop` redraws
+  cleanly in the same terminal, so the fault is what Claude emits after a resize.
+
+The rules:
+- **Fixed chrome.** The strip, the header and the side panel have fixed sizes, and every overlay (Review,
+  Output, peek, More sessions) floats above the pane. So the pane's size is a function of the window
+  only, never of which session or panel is showing.
+- **Fit on settle.** The visible terminal is fitted once the window's resize has settled, after 200 ms
+  with no further change. A fit is skipped when the size is 0 or the cols and rows are unchanged.
+- **One size for every session.** The other owned sessions get the same cols and rows by `term.resize`,
+  with no measuring. A hidden terminal is `display:none`, which `fit()` cannot measure, and every pane
+  is the same size by construction.
+- **Open at size.** Every session opens at the pane's cols and rows. Today it opens at xterm's 80×24,
+  and its first attach re-flows it.
+- **Focus only on select.** Focus moves only when the operator selects a session. Today `attach()` and
+  `TerminalView` both focus on their own.
+- **One host element.** A session's host element is never moved between placements once it is in the
+  pane.
 
 ### A terminal is created from a spec, and its target is fixed when it opens
 
@@ -1725,6 +2370,14 @@ workspace's postinstall and again first in `@jkb/app`'s `package` script, since 
 Linux too. Rejected: a chmod at launch in the main process (it writes into the installed bundle, and
 dev and tests would still differ) and a pnpm patch of node-pty (carried across upgrades for one mode
 bit).
+
+### The pane has no bar: the session header carries what it held
+
+Operator feedback (2026-12-12, from a screenshot): the session's name was on three of four rows in a row: its chip, the session header, and the pane's own bar above the terminal ("Resume · Sessions and executions redesign", then a *container* badge). The bar is older than the session header. It named the selected terminal when nothing else did, and the header has named it since.
+
+**The pane has no bar.** What it held that the header did not moves into the header's line, after the branch: the terminal's status note (starting, ended and how), its *container* or *host* badge, *Restart* once it has ended, and the × that takes an ended terminal away. A terminal no registry row names (*Contribute*) already has a header of its own (`TerminalHeader`), and its bar's parts move there the same way. A session with no terminal in this window shows none of them. The name now appears in two places: the chip, which picks the session, and the header, which is where it is renamed.
+
+"The pane's size depends on the window alone" still holds. The header is fixed chrome, and the pane loses a fixed row rather than gaining a varying one, so the terminal is one row taller in every session.
 
 ## `docs/` is generated from jkb designs
 
@@ -2249,3 +2902,47 @@ The queue was first one file holding a map. Every window watching the directory 
 read-modify-write of that shared file on each delivery, whose lost update is an already-delivered prompt
 resurrected and delivered twice. Replaced by one file per entry. No migration was written and none is
 owed: the branch had not landed, so no released build ever wrote the map.
+
+Review & run shows a request's changes as a list of paths followed by one long patch. That is hard to read: no file can be opened on its own, nothing is coloured by language, and there is no way to see the file around a change (operator, 2026-12-12). Code Factory had no code view at all, so a review could only be read in that one block, and code outside a review could not be read in the app.
+
+## A Code tab, read-only, after Design
+
+Code is a top-level tab, after Design (the order is in "The tabs: their order, and Setup"). It opens one directory under `~/repos`: a repository's checkout or one of its worktrees, picked from a list of the repositories there and their worktrees. Its left pane is the directory's file tree, and its right pane shows the chosen file, or the chosen file's diff.
+
+- **Read-only, for now.** The operator reads and reviews; agents write. Editing is wanted later and is deferred (below), because it brings unsaved state, a file an agent rewrites underneath an edit, and an edit landing in a tree a pending run request has pinned.
+- **Only what the host can see.** The app runs on the host, which sees `~/repos` and nothing under the container's `~/.cache` or `/tmp`. A worktree living only there is not listed. Every run request runs under `~/repos`, so every review can open in Code.
+- **One editor.** Files and diffs are drawn by CodeMirror 6, the editor the Design tab already uses, read-only, with syntax colouring by file type. Diffs use `@codemirror/merge`, from the same author: side by side by default, with a toggle to one unified column, remembered across files.
+
+## What is shown, and who reads it
+
+The window never reads the disk. Main reads every file, and resolves each path inside the chosen directory, refusing one that leads out of it (a symbolic link to `~/.ssh` is not followed out). A file too large, or not text, is named as such and not drawn.
+
+Git is read by the host `jkb`, never by a raw `git` in main, so the repository's own config and hooks are never run on the host (the host never runs container-written code). That is a read command opening no database, like `jkb exec diff`: the worktrees of a repository, the changed files against a base with their status (added, modified, deleted, renamed), and one file's two sides.
+
+A diff is against a **base**. For a branch it is where the branch left the repository's main branch, verified as `jkb exec base` verifies one. In the file tree, changed files carry their status and a filter shows only them.
+
+## Reached from a review
+
+Review & run keeps its verdict and its list of changed paths. Each path opens that file's diff in Code, and *Open in Code* opens the whole change: the request's directory, against the base the review used, with the changed files shown. The long patch remains in the review, folded under *Show the whole patch*.
+
+What Code shows is the directory as it is now, not a copy. A banner at the top says whether the directory still matches the request's pin ("Matches the request's pin, checked 14:02"), or that it has changed since, in which case Run will refuse. Run stays only in the review, gated by its own re-check, as before: nothing in Code can enable it. *Back to exec-N* returns to the request's tab.
+
+## Ask a session about a selection
+
+In Code, and in the Design tab's document, selected text can be sent to a Claude session with a question: *Ask a session…*, then either one of the sessions this app is running or a new one.
+
+- The message is the operator's own words, so it goes in as the operator typing: into that session's terminal, as one prompt. It carries the reference first (the file, its lines and the commit, or the design, its version and the quote), then the selected text, then the question. It does not go through the run-request inbox, which carries jkb's results to a session, not the operator's words.
+- A new session starts in the Sessions tab, in the code's directory or the design's repository, with the message as its first prompt.
+- A session in the middle of a turn reads it when the turn ends, as Claude Code does with anything typed then. The app says so instead of waiting.
+
+## Rejected
+
+- **A sub-tab of a session.** It could read only that session's directory, and code outside any session could not be read at all.
+- **A frozen copy for a review.** It would be exact, but would copy a whole tree for each review, and files git ignores are outside the pin anyway. The live directory and the pin banner say the same thing at no cost, and Run's re-check still decides.
+- **Monaco, or VS Code embedded.** That would be a second editor beside CodeMirror, and a far larger one, for a view that only reads.
+- **Reading through the container.** The container is the agents' sandbox, and the app is a host client. A file shown to the operator is read where it lives.
+
+## Deferred
+
+- **Editing.** Saving, unsaved state, a file changed by an agent underneath, and a pending run request whose pin the edit invalidates (its review then shows the change and re-checks).
+- **Browsing a commit or another branch** without a worktree checked out for it.

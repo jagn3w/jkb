@@ -374,6 +374,12 @@ pub fn started_with_inbox(
     )?
     .execute(params![now.saturating_sub(PRUNE_AFTER_MS), p.session])?;
     names::prune(conn, now.saturating_sub(PRUNE_AFTER_MS), p.session)?;
+    // A subagent's end goes with its session: none is kept for a session the registry no longer has.
+    conn.prepare_cached(
+        "DELETE FROM claude_subagent_ends \
+         WHERE session NOT IN (SELECT session FROM claude_sessions) AND session <> ?1",
+    )?
+    .execute([p.session])?;
     let before = state(conn, p.session)?;
     conn.prepare_cached(concat!(
         "INSERT INTO claude_sessions \
@@ -466,7 +472,54 @@ pub fn ended(
              ended_at = excluded.ended_at, end_reason = excluded.end_reason",
     )?
     .execute(params![p.session, p.pid, p.instance, now, word(reason)])?;
+    end_open_subagents(conn, p, now)?;
     Ok(Ended::Recorded)
+}
+
+/// Subagent `agent_id` of `session` finished: Claude Code's `SubagentStop`. The latest end wins: a
+/// subagent continued after it finished stops again, and that stop moves its end forward.
+/// Observation, not changelogged (`claude_subagent_ends`); the session card counts a subagent as
+/// running until it has one, or its session has ended.
+///
+/// # Errors
+/// A validation error for a malformed session or an empty agent id; or a database error.
+pub fn subagent_ended(
+    conn: &Connection,
+    _meta: &WriteMeta,
+    session: &str,
+    agent_id: &str,
+    now: i64,
+) -> Result<()> {
+    check_session(session)?;
+    if agent_id.is_empty() {
+        return Err(crate::mq::QueueError::Invalid {
+            what: "agent_id",
+            why: "a subagent's id is not empty".to_owned(),
+        }
+        .into());
+    }
+    conn.prepare_cached(
+        "INSERT INTO claude_subagent_ends (session, agent_id, ended_at) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(session, agent_id) DO UPDATE \
+             SET ended_at = max(claude_subagent_ends.ended_at, excluded.ended_at)",
+    )?
+    .execute(params![session, agent_id, now])?;
+    Ok(())
+}
+
+/// When each of `session`'s subagents finished, by agent id: its latest recorded `SubagentStop`, or
+/// the end its session's last process end gave it.
+///
+/// # Errors
+/// A database error.
+pub fn subagent_ends(
+    conn: &Connection,
+    session: &str,
+) -> Result<std::collections::HashMap<String, i64>> {
+    conn.prepare_cached("SELECT agent_id, ended_at FROM claude_subagent_ends WHERE session = ?1")?
+        .query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(Into::into)
 }
 
 /// A producer proved `p` gone — no such process exists any more. Ends `p`'s row if it is live; a pid-less
@@ -485,7 +538,56 @@ pub fn gone(conn: &Connection, _meta: &WriteMeta, p: &Process<'_>, now: i64) -> 
              WHERE session = ?3 AND pid = ?4 AND instance = ?5 AND ended_at IS NULL",
         )?
         .execute(params![now, GONE, p.session, p.pid, p.instance])?;
+    if changed > 0 {
+        end_open_subagents(conn, p, now)?;
+    }
     Ok(changed > 0)
+}
+
+/// Process `p` of a session ended at `now`. When it was the session's last live named process, every
+/// subagent of the session with no recorded end has ended with it: a subagent never outlives the
+/// process that ran it, and none is left to have run it. Its `SubagentStop` (fail-open, so it can be
+/// lost) is the usual record; this is the one that cannot be lost, so a resume, by a new process or by
+/// the same one reviving its row, brings no subagent back. A subagent that already has an end keeps
+/// it; only its own later stop moves it forward ([`subagent_ended`]).
+///
+/// While any other row of the session is live, nothing is written: jkb does not know which process ran
+/// which subagent, and the sweep ends a dead process's row late, often after a resume has started new
+/// subagents. The last one's end ends them all. A live pid-less row counts as a holder too — the stance
+/// [`state`] takes: every process the hook could not name shares it, so while it is live nothing is
+/// known about who still runs what. The subagents are the ones the session's records name: bound to a
+/// task, or filing a run request. A pid-less row's own end proves nothing about which ran what, and
+/// records nothing.
+///
+/// The cost: a pid-less row is never swept ([`gone`] ends only named rows); while one is live the write
+/// is skipped, and its own end writes nothing. So in a session with a pid-less row, stop-less subagents
+/// end at the last named row's end only if the pid-less row ended first; otherwise only their own stop
+/// ends them, since such a session never reads ended either ([`state`] says live, then unknown).
+fn end_open_subagents(conn: &Connection, p: &Process<'_>, now: i64) -> Result<()> {
+    if p.pid.is_empty() {
+        return Ok(());
+    }
+    let others_live: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM claude_sessions \
+              WHERE session = ?1 AND ended_at IS NULL)",
+        )?
+        .query_row([p.session], |r| r.get(0))?;
+    if others_live {
+        return Ok(());
+    }
+    conn.prepare_cached(
+        "INSERT INTO claude_subagent_ends (session, agent_id, ended_at) \
+         SELECT ?1, agent_id, ?2 FROM ( \
+             SELECT agent_id FROM agent_bindings WHERE session = ?1 \
+             UNION \
+             SELECT d.agent_id FROM exec_delivery d JOIN exec_requests r ON r.id = d.request_id \
+              WHERE r.session = ?1 AND d.agent_id IS NOT NULL \
+         ) WHERE length(agent_id) > 0 \
+         ON CONFLICT(session, agent_id) DO NOTHING",
+    )?
+    .execute(params![p.session, now])?;
+    Ok(())
 }
 
 /// Where a session's results can be posted: one live process's inbox.

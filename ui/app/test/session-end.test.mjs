@@ -204,6 +204,11 @@ test("the confirm says what the session is doing: working, waiting on you, or id
     "It is working: last tool call 12s ago, 2 subagents running.",
   );
   assert.equal(end.activityWords(live, undefined, NOW), "It is working: last tool call 12s ago.");
+  // A subagent that finished 5s ago recorded a step just now, but it is not running.
+  assert.equal(
+    end.activityWords(live, { agents: [agent({ last_event_ms: NOW - 12_000 }), agent({ agent_id: "done", last_event_ms: NOW - 5_000, ended_ms: NOW - 5_000 })] }, NOW),
+    "It is working: last tool call 12s ago.",
+  );
   assert.equal(end.activityWords({ seenAt: NOW - 3 * 3_600_000, needsInput: false }, { agents: [agent()] }, NOW), "It is idle: last seen 3h ago.");
   assert.equal(end.activityWords({ seenAt: null, needsInput: false }, undefined, NOW), "It is idle.");
   assert.equal(end.activityWords({ ...live, needsInput: true }, undefined, NOW), "It is waiting for your input.");

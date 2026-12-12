@@ -332,9 +332,27 @@ test("a session is named by its work, never its id; the same name is told apart 
   assert.deepEqual([...names.values()], ["Fix · a", "Fix · b", "Other"]);
 });
 
+test("the header counts only the subagents running; Agents & rules folds the finished ones, newest first", () => {
+  // Operator report 2026-12-12: "coordinator, 40 agents" on a session running none -- the count was
+  // every subagent the session had ever started.
+  const done = (id, at) => agent({ agent_id: id, ended_ms: at });
+  const card = {
+    agents: [agent(), done("old", NOW - 60 * MIN), agent({ agent_id: "busy", ended_ms: null }), done("new", NOW - MIN), agent({ agent_id: "legacy" })],
+    holds: [hold("a")],
+  };
+  assert.equal(ws.roleSummary(card), "coordinator, 2 agents running, design-reviewed", "a field an older jkb leaves out reads as running");
+  assert.deepEqual(ws.runningAgents(card.agents).map((a) => a.agent_id), ["busy", "legacy"], "the main agent is never one of them");
+  assert.deepEqual(ws.finishedAgents(card.agents).map((a) => a.agent_id), ["new", "old"], "the newest end first");
+  assert.equal(ws.roleSummary({ agents: [agent(), done("x", NOW), done("y", NOW)], holds: [hold("a")] }), "coordinator, design-reviewed", "none running: no count at all");
+  assert.equal(ws.roleSummary({ agents: [agent(), agent({ agent_id: "x" })], holds: [] }), "coordinator, 1 agent running");
+  const pane = fs.readFileSync(path.join(renderer, "sessions", "AgentsRules.tsx"), "utf8");
+  assert.match(pane, /\{\[\.\.\.\(main === undefined \? \[\] : \[main\]\), \.\.\.running\]\.map/, "the grid lists the main agent and the running ones");
+  assert.match(pane, /<details className="agents-finished">[\s\S]*?\{finished\.length\} finished/, "the finished ones fold under one line");
+});
+
 test("the header and Agents & rules word the facts session.summary carries, the operator as you", () => {
   const card = { agents: [agent(), agent({ agent_id: "x", agent_type: "implementer", role: "implementer", role_from: "agent_type" }), agent({ agent_id: "y" })], holds: [hold("a"), hold("b")] };
-  assert.equal(ws.roleSummary(card), "coordinator, 2 agents, design-reviewed");
+  assert.equal(ws.roleSummary(card), "coordinator, 2 agents running, design-reviewed");
   assert.equal(ws.roleSummary({ agents: [], holds: [] }), "no role");
   assert.equal(ws.holdLine({ title: "T", phase: null, status: "open" }), "T — open");
   assert.deepEqual(ws.toggleWho({ roles: ["operator", "coordinator"] }), [{ name: "you", you: true }, { name: "coordinator", you: false }]);
@@ -399,6 +417,42 @@ test("the approval peek scrolls inside its own box, so a long passage never draw
   assert.match(body, /overflow-wrap: anywhere;/, "a long unbroken word wraps rather than widening the box");
   const pane = fs.readFileSync(path.join(renderer, "executions", "RequestsPane.tsx"), "utf8");
   assert.match(pane, /<EscapedPre text=\{peek\.text\} className="request-peek-text" \/>/, "the card and the Review & run overlay both draw it through this one class");
+});
+
+test("a request card's second line wraps its actions below the facts, never squeezing the facts", () => {
+  // Operator report 2026-12-11: in the rail, below the command, the target, directory and expiry ran
+  // together as ellipses left of Peek -- one unwrapping line with three buttons on it.
+  const css = fs.readFileSync(path.join(renderer, "styles", "executions.css"), "utf8");
+  const wraps = [...css.matchAll(/\.request-where \{([^}]*)\}/g)].map((m) => m[1]).join("\n");
+  assert.match(wraps, /flex-wrap: wrap;/, "the line wraps");
+  const actions = /\.request-actions \{([^}]*)\}/.exec(css);
+  assert.ok(actions, "the actions have a rule");
+  assert.match(actions[1], /margin-left: auto;/, "pushed right, on the facts' line or a row of their own");
+  const pane = fs.readFileSync(path.join(renderer, "executions", "RequestsPane.tsx"), "utf8");
+  const card = pane.slice(pane.indexOf("function RequestCard"), pane.indexOf("function RunRow"));
+  assert.ok(card.length > 0, "the card is found");
+  const group = card.slice(card.indexOf('<span className="request-actions">'));
+  assert.ok(card.includes('<span className="request-actions">'), "the actions are one group");
+  for (const b of ["Peek", "Jump", "Review &amp; run"]) {
+    assert.ok(group.indexOf(b) < group.indexOf("</span>\n      </p>"), `${b} is inside the group`);
+  }
+  assert.ok(!card.includes('className="spacer"'), "no spacer, which wrapped alone and left the buttons on the left");
+});
+
+test("a request card and a run row show the request's number, which sessions name it by", () => {
+  // Operator report 2026-12-12: a session said "approve exec-323" and nothing in the Requests view
+  // showed which request that was.
+  const pane = fs.readFileSync(path.join(renderer, "executions", "RequestsPane.tsx"), "utf8");
+  const card = pane.slice(pane.indexOf("function RequestCard"), pane.indexOf("function RunRow"));
+  const row = pane.slice(pane.indexOf("function RunRow"));
+  assert.match(card, /className="request-id" text=\{EXPLAIN\.requests\.id\}>\s*\{request\.id\}/, "the card shows its number, explained");
+  assert.ok(card.indexOf("request-id") < card.indexOf("request-actions"), "on the facts' line, never in the wrapping action group");
+  assert.match(row, /<code className="history-id">[\s\S]*?\{request\.id\}/, "a run row shows its number");
+  const css = fs.readFileSync(path.join(renderer, "styles", "executions.css"), "utf8");
+  assert.match(css, /grid-template-columns: 10px auto minmax\(0, 1fr\) auto auto;/, "the row has a column for it, and only the command is cut");
+  const ids = /\.history-id,\s*\.request-id \{([^}]*)\}/.exec(css);
+  assert.ok(ids, "the number has a rule");
+  assert.match(ids[1], /white-space: nowrap;/, "never wrapped or cut");
 });
 
 test("an Ended or Live elsewhere session shows its actions before its task list, and the cover scrolls", () => {

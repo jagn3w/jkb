@@ -132,6 +132,12 @@
   background: var(--terminal-bg);
 }
 
+/* The Sessions pane has no bar: the session header carries what it held ("The pane has no bar").
+   The Shells tab, which shares .terminal-pane, keeps its bar. */
+.session-terminal {
+  grid-template-rows: minmax(0, 1fr);
+}
+
 .shells-tab {
   position: relative;
   height: 100%;
@@ -205,4 +211,12 @@
 
 .confirm-buttons [data-kind="keep"] {
   font-weight: 600;
+}
+
+/* A session's terminal in its header: status, where it runs, Restart, and × once it has ended. */
+.terminal-facts {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: none;
 }

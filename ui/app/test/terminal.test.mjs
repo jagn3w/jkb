@@ -887,11 +887,33 @@ test("a shell's × closes at once while the shell is idle, and asks first, namin
   assert.match(tab, /if \(plan\.kind === "close"\) void close\(key\);/);
 });
 
-test("the Sessions pane has no × while its program may run", () => {
-  const pane = fs.readFileSync(path.join(src, "renderer", "src", "terminal", "TerminalPane.tsx"), "utf8");
-  const closes = [...pane.matchAll(/className="terminal-close"/g)];
+test("a session's terminal has no × while its program may run", () => {
+  // The × moved from the pane's bar into the session header with the rest of the bar (TerminalFacts).
+  const chrome = fs.readFileSync(path.join(src, "renderer", "src", "terminal", "TerminalChrome.tsx"), "utf8");
+  const facts = chrome.slice(chrome.indexOf("export function TerminalFacts"));
+  const closes = [...facts.matchAll(/className="terminal-close"/g)];
   assert.equal(closes.length, 1);
-  assert.match(pane, /\{!mayBeLive\(selected\.status\) && \(\s*<button[^]*?className="terminal-close"/, "the one × is behind an ended program");
+  assert.match(facts, /\{!mayBeLive\(entry\.status\) && \(\s*<button[^]*?className="terminal-close"/, "the one × is behind an ended program");
+});
+
+test("the Sessions pane has no bar: the session header carries its status, badge, Restart and ×", () => {
+  // Operator report 2026-12-12 (a screenshot): the session's name was on three of four rows -- its
+  // chip, its header, and the pane's bar ("Resume · <name>").
+  const pane = fs.readFileSync(path.join(src, "renderer", "src", "terminal", "TerminalPane.tsx"), "utf8");
+  assert.ok(!pane.includes("<header"), "the pane draws no bar");
+  assert.ok(!pane.includes("spec.title"), "and never names the session");
+  const css = fs.readFileSync(path.join(src, "renderer", "src", "styles", "terminal.css"), "utf8");
+  assert.match(pane, /className="terminal-pane session-terminal"/);
+  const grid = /\.session-terminal \{([^}]*)\}/.exec(css);
+  assert.match(grid[1], /grid-template-rows: minmax\(0, 1fr\);/, "the body is the whole pane: one fixed row less, never a varying one");
+  const shared = /\.terminal-pane \{([^}]*)\}/.exec(css);
+  assert.match(shared[1], /grid-template-rows: var\(--terminal-bar-height\) minmax\(0, 1fr\);/, "the Shells tab, which shares the class, keeps its bar's row");
+  const tab = fs.readFileSync(path.join(src, "renderer", "src", "tabs", "SessionsTab.tsx"), "utf8");
+  const session = tab.slice(tab.indexOf("export function SessionHeader"), tab.indexOf("export function TerminalHeader"));
+  assert.match(session, /\{terminal !== undefined && <TerminalFacts entry=\{terminal\} \/>\}/, "a session's header shows its terminal's facts");
+  const terminal = tab.slice(tab.indexOf("export function TerminalHeader"), tab.indexOf("function launchedRow"));
+  assert.match(terminal, /<TerminalFacts entry=\{entry\} \/>/, "and so does a Contribute terminal's");
+  assert.match(tab, /e\.key === terminals\.state\.pane && e\.spec\.sessionUuid === row\.session/, "only the terminal on screen, and only when it is this session's");
 });
 
 test("opening a session that is still running shows it; one whose program ended runs the new spec in its tab", () => {

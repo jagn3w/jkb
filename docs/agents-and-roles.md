@@ -1,4 +1,4 @@
-<!-- generated from jkb design design:agents-and-roles-18dcdf01b7c25370eba53a, edit there (version 167.nwGKxuu-nM74CQGLms6H9aGbAQGK1JWxm8B6AYqSsu6Sl64FAYuk55aS2r8BAZW4zIydqdoJAZfQwr7ppVMBmIbsxZzY0wnZDZySrbWI_zkBncD_tari3wMBncCOvKLiwwMBn7bApaLmwQcBoMC2rNSR4QMBoei65vOuggoBoK7Ivr_MsgcBpP7q1u6X5wMBqoS8rYqHDAGtwOr_i5K3BLcKr7SpmpHD-gwBsOi5gK6qrQGgB7KMlP_U5L4E5wy1_K3Q35y6AQG2lsTjsvz7CgG2juGzlLciAbas4qSk4bYJAbeUt-y31fQIT7rkqLzao94FAcCwi6jIjYUMAcH2t9rLt4wIAcLm5oLy3qoCAcLGutuOk_QOAcPS7umU8ccKAcK-mpumi7sBAcSgpP_smMINAcXGifTyz68KAciIx_GhwdwKAcm8mpOJhHcBx566l__9hwkBy8TMva6yDMELzbTfltS80AEBzsyMtYy9gQUBz8TT3-H3vggBzrrSvNyEzQoBztyFn8e6tg8B1ITw8dfJ_QIB1Ka175-f9Qb3D9aKrJvR-dgIAdfQhonB7sIEAdiM59qgnFgB1szQ7oCjigEB2tbxoPesxAYB2_Kgr4_xvAMB3aqJmZSthwwB4ZyYlteu8gsB4-65j_PfiQIB45bFr7S_-QWIEeWu06XgprEKAeXwv5652rUIAefO2sjjldQHAefQ7ObC-PADAemMkN-ol5EKAer6zvn9vOwMAeXomMT6q6gMAezewL7qy_0HAeXoxJH48VIB7sSt1t3UmgEB6_7b7I_Kzw8B6sbg8sGMmA6eCOusvKq_m5MB8hHzwLCAluoyAfOmwO28ktYPAfneouPj58cHAfma6Nif3NcHAYDvxvmVvYEEAYH9x8nvjNcEAYHf9c_EuYgHAYOnqNvR3IAHAYPRwYiXmKoPAYLfx6SJ5JkKAYXB8fnN4IMMAYLb15TpktMLAYibjZCajeIFAYqjm66NyYMGAYyLhbzn7cYJAY3R3_KZ7MgC_BCPqbL2z_vrDgGP7feEsMDDDdAnkd_i7vX5jQcBk8vIw46wyA4BmKHC56Xn1A0BmrWTrZ2WpAy77AWb1_PjhevWBwGc_4GegvX1CwGbrY_ypczxDwGguZLk2vm7CAGi7bHsstKAAgGjw637m9vkCAGklZm0jpjpAQGj19bE7sDuAQGk2Y6Qo7jdCpgJp9fzpbWjmgEBopvTxJ2yqg7aFKnz_vP_6cYCAarHxMSKxu8KAa6_1M6X_6kFAa_V_fmh2-IOAbDtj4IDBbSDtdvp8s8LAbSRtNeGvJEO8Ai45_S_6OCRDAG524ThmfivBAG6uejL_db6CN8Su8-_78OdkA8BvdfP2-2svggBwL2rrZ2nbQHJ6dbOparDDQHKqZ3J1MnNCAHLz8yJ05acCQHL66Tyz7C8BQHPg5bIi8j0DQHPnY-GsoznBQHR6evZs_GTDAHP-_y95IuWCQHS0Y3O3KG4BwHU56qqh_GtCAHVpe-YwMn7DwHW09_qwM7vBAHXh-GE-KPIAwHW84Gk45eeCAHagfL84rbgDAHc3ZnG55fXBwHemZyGnt7WBAHf-Z6Dt5DoCwHf8d-3rPOYBAHhl-TsstrVCvcN4v_fgYGZmQwB47PXx9qX_QMB5JeqkemK5QQB5LuJ_YyKUAHmj5r1hIqZBQHjsZrDw7zWBQHnwYSkqdjUAwHphYG9vsj8BwHi5d-NkeKoAgHrxbTZl5wOAey9gMffwrAPAeDP3sW6384FqxHwj6fU5eXWAgHxs9S7g6L-AgHz8YeelONVAfWz3Lb_zwUB9ffM0rbq4QUB9-Ggv9XNmgUB9YWu1t-88gkB-YHA_JH84QsB-531iuK-4wIB_Nftr-6m7Q7VB_2f34ettvMOAf_B59fbpZYKsw8, blake3 2bc11c13e30ee1bf338e4e4f0333bc6d5dfff0696c03999a22e86b2b07056172) -->
+<!-- generated from jkb design design:agents-and-roles-18dcdf01b7c25370eba53a, edit there (version 167.nwGKxuu-nM74CQGLms6H9aGbAQGK1JWxm8B6AYqSsu6Sl64FAYuk55aS2r8BAZW4zIydqdoJAZfQwr7ppVMBmIbsxZzY0wnZDZySrbWI_zkBncD_tari3wMBncCOvKLiwwMBn7bApaLmwQcBoMC2rNSR4QMBoei65vOuggoBoK7Ivr_MsgcBpP7q1u6X5wMBqoS8rYqHDAGtwOr_i5K3BLcKr7SpmpHD-gwBsOi5gK6qrQGgB7KMlP_U5L4E5wy1_K3Q35y6AQG2lsTjsvz7CgG2juGzlLciAbas4qSk4bYJAbeUt-y31fQIT7rkqLzao94FAcCwi6jIjYUMAcH2t9rLt4wIAcLm5oLy3qoCAcLGutuOk_QOAcPS7umU8ccKAcK-mpumi7sBAcSgpP_smMINAcXGifTyz68KAciIx_GhwdwKAcm8mpOJhHcBx566l__9hwkBy8TMva6yDMELzbTfltS80AEBzsyMtYy9gQUBz8TT3-H3vggBzrrSvNyEzQoBztyFn8e6tg8B1ITw8dfJ_QIB1Ka175-f9Qb3D9aKrJvR-dgIAdfQhonB7sIEAdiM59qgnFgB1szQ7oCjigEB2tbxoPesxAYB2_Kgr4_xvAMB3aqJmZSthwwB4ZyYlteu8gsB4-65j_PfiQIB45bFr7S_-QWIEeWu06XgprEKAeXwv5652rUIAefO2sjjldQHAefQ7ObC-PADAemMkN-ol5EKAer6zvn9vOwMAeXomMT6q6gMAezewL7qy_0HAeXoxJH48VIB7sSt1t3UmgEB6_7b7I_Kzw8B6sbg8sGMmA6eCOusvKq_m5MB8hHzwLCAluoyAfOmwO28ktYPAfneouPj58cHAfma6Nif3NcHAYDvxvmVvYEEAYH9x8nvjNcEAYHf9c_EuYgHAYOnqNvR3IAHAYPRwYiXmKoPAYLfx6SJ5JkKAYXB8fnN4IMMAYLb15TpktMLAYibjZCajeIFAYqjm66NyYMGAYyLhbzn7cYJAY3R3_KZ7MgC_BCPqbL2z_vrDgGP7feEsMDDDdAnkd_i7vX5jQcBk8vIw46wyA4BmKHC56Xn1A0BmrWTrZ2WpAy77AWb1_PjhevWBwGc_4GegvX1CwGbrY_ypczxDwGguZLk2vm7CAGi7bHsstKAAgGjw637m9vkCAGklZm0jpjpAQGj19bE7sDuAQGk2Y6Qo7jdCpgJp9fzpbWjmgEBopvTxJ2yqg7aFKnz_vP_6cYCAarHxMSKxu8KAa6_1M6X_6kFAa_V_fmh2-IOAbDtj4IDBbSDtdvp8s8LAbSRtNeGvJEO8Ai45_S_6OCRDAG524ThmfivBAG6uejL_db6CN8Su8-_78OdkA8BvdfP2-2svggBwL2rrZ2nbQHJ6dbOparDDQHKqZ3J1MnNCAHLz8yJ05acCQHL66Tyz7C8BQHPg5bIi8j0DQHPnY-GsoznBQHR6evZs_GTDAHP-_y95IuWCQHS0Y3O3KG4BwHU56qqh_GtCAHVpe-YwMn7DwHW09_qwM7vBAHXh-GE-KPIAwHW84Gk45eeCAHagfL84rbgDAHc3ZnG55fXBwHemZyGnt7WBAHf-Z6Dt5DoCwHf8d-3rPOYBAHhl-TsstrVCvcN4v_fgYGZmQwB47PXx9qX_QMB5JeqkemK5QQB5LuJ_YyKUAHmj5r1hIqZBQHjsZrDw7zWBQHnwYSkqdjUAwHphYG9vsj8BwHi5d-NkeKoAgHrxbTZl5wOAey9gMffwrAPAeDP3sW6384FqxHwj6fU5eXWAgHxs9S7g6L-AgHz8YeelONVAfWz3Lb_zwUB9ffM0rbq4QUB9-Ggv9XNmgUB9YWu1t-88gkB-YHA_JH84QsB-531iuK-4wIB_Nftr-6m7Q7VB_2f34ettvMOAf_B59fbpZYKsw8, blake3 125da4cc01f9a597a98717523a30afc3dea8fc69ae874b16b322197a6a7eecea) -->
 # Agents and roles
 
 jkb is driven by agents as much as by people: a task swarm that schedules, implements, reviews
@@ -1647,7 +1647,7 @@ real one behind an unchanged summary. Replaced by judging each template hook whe
 
 ## Executions: the operator's view of sessions at work, and the commands they ask for
 
-Code Factory's Executions tab has two jobs. It shows the lifecycle being applied: which sessions
+Code Factory's Sessions tab (the Executions tab until 2026-12-09, when it was folded into the session workspace) has two jobs here. It shows the lifecycle being applied: which sessions
 hold which tasks, how each task has moved through its strategy's phases, and how a plan progresses
 over time. And it is where a session that is blocked by its own permissions asks the operator to
 run one command for it, somewhere the session cannot reach: on the host, or in the container
@@ -1667,7 +1667,7 @@ with its actor and time), claims (which session holds which task, and since when
 landings and the session registry. It shows them per session (the tasks it holds and the events it
 fired), per task (its path through the strategy's graph, drawn over the same graph the Workflows
 tab draws), and per plan (open, in progress and done over time). A session that has stopped firing
-events while holding claims is shown as stalled, with how long ago its last event was.
+events while holding claims is shown as stalled, with how long ago its last recorded step was.
 
 ### A run request is a typed record, never a shell string
 
@@ -1778,6 +1778,34 @@ the daemon answers, then ends the run as interrupted if it took. Each run has a 
 Run is clicked: at the timeout main sends SIGTERM to the process group and SIGKILL ten seconds later.
 Runs an earlier app instance left `running` are ended as interrupted at the next start.
 
+### A run is headless: its status is shown, its output is opened
+
+Operator request (2026-12-09): "When I run an execution, I probably don't need to see the terminal or
+output myself, just a status." Opening the drawer on every Run cluttered the window and resized
+Claude's terminals.
+
+A run no longer opens a terminal anywhere. Main still builds the spec from the request (`issueHost`),
+recomputes the pin, and runs the program in a PTY. The PTY is fixed at 120×40, so output wraps the
+same way on every run. Its output feeds the same `ExecStream` as today: the 0600 log, the 256 KiB tail
+and `exec.output` on the request's topic. Main acknowledges that output itself, since no xterm reads
+it, so the PTY flow control meant for a renderer cannot pause a run nobody is watching.
+
+This changes main's once-run protocol:
+- **The open.** Today the window opens the run's terminal, and that open supplies the size and
+  resets the 30-second open deadline. A headless run opens in main, and the deadline bounds the
+  spawn.
+- **The gate.** The click's gate and *one run per request* are unchanged.
+
+The **status** is the request's history row in the session's side panel (the Sessions tab design):
+the exit code, `--alert` when non-zero, and the duration. A failure the operator has not opened keeps
+a dot. The **output** opens on demand in an overlay over the session. It replays the log tail
+(`exec.status`), follows `exec.follow` while the run is live, and offers *Open full log* and *Copy*.
+
+This replaces two things:
+- *The terminal runs once (no Restart)* in the section above, as far as it concerns a visible
+  terminal;
+- the Executions tab's history list, which becomes each session's history.
+
 ### Output goes straight to the session
 
 `jkb exec request` waits by default. It subscribes to the request's `mq` topic and prints what
@@ -1805,6 +1833,48 @@ identical pending request from the same session (same argv, directory, target an
 the existing one instead of queueing twice. Editing a request before running it is not offered:
 the operator declines with a note saying what to ask for instead, so that what ran is always
 exactly what a session asked for.
+
+### A request's preview is ready before the operator opens it
+
+Operator feedback (2026-12-10): opening *Review & run* lags. The request is pinned when it is filed
+(its tree and program file are recorded then); what lags is the preview, which re-checks the tree
+against the pin, reads the program file and computes the diff, all only when the review opened.
+- **Main prefetches the preview** of each pending request as soon as the app learns of it, one
+  request at a time, newest first, off the window's critical path.
+- **The review opens on the prefetched preview** at once (in its request sub-tab, which replaced the overlay on 2026-12-11), marked "checked 14:02", and starts a cheap
+  re-check: is the tree still the pinned one, and is the program file unchanged. Run is enabled only
+  when that re-check confirms the preview still holds. If anything changed, the preview is recomputed
+  and the review says what changed. Run takes the nonce of the preview on screen, as before, so
+  what the operator approves is still exactly what runs.
+- **Measured before building** (2026-12-10, in the container against this repository): round trip to
+  `jkb serve` 26–61 ms; tree check (`jkb exec pin`) 362–675 ms; base 28–55 ms; program read under
+  5 ms; diff 1.6–2.7 s against HEAD and 3.2–7.5 s against the merge-base. The whole preview took
+  2.5–8.5 s, almost all of it the diff; the re-check costs 0.4–0.7 s.
+- **The prefetch never touches the network.** It diffs against the base the clean clone already
+  knows (`jkb exec base --offline`) and never shows that base as verified. Opening the review asks
+  the base live exactly once, as before: if it is the commit the prefetched diff used, that diff
+  stands; if not, the diff is recomputed and the review says the base moved. What it cost to learn
+  (review round 2): a background ask made non-interactive still fell back to a stale clone answer
+  shown as verified, overrode the operator's own ssh setting, and could not stop a confirming ssh
+  agent from prompting.
+- A prefetched preview is dropped when its request leaves `pending`. At most the newest 20 are kept.
+- **A review shown again is re-checked the same way** before Run is enabled: Run stays disabled from the first frame it is shown until the re-check confirms.
+
+
+### A pending approval request ends itself when the operator approves the passage in Design
+
+Operator feedback (2026-12-10): a pending `jkb design approve` request should cancel itself when the
+operator approves the same text directly in the Design tab. Running it then could only fail on a
+stale base, or approve nothing. So **`design.approve` ends such requests in its own transaction**:
+- A pending request is ended when its argv is exactly the `jkb design approve` command family's
+  grammar, parsed strictly in Rust by the same parser `exec.describe` uses (no guessing), and every
+  span it names is now approved or later.
+- It moves to `declined` with the note "already approved in Design", attributed to the operator who
+  approved. The approval is the operator's decision, and declining is the operator's alone. Its
+  sticky notification is withdrawn, and the requesting session is told through its result, like any
+  decline.
+- A request naming several spans stays pending while any of them still needs approval.
+- Only `pending` requests are touched. A `running` one is left to finish.
 
 ### Rejected
 

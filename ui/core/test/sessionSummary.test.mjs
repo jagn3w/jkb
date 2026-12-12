@@ -70,6 +70,12 @@ test("session.summary decodes holds, strategies and agents, ignoring a field it 
   assert.equal("from_the_future" in c.agents[1], false);
   assert.equal(c.agents[0].assumed, false, "a live ticket's minter is observed");
   assert.equal(c.agents[1].assumed, false);
+  assert.equal(c.agents[1].ended_ms, null, "an older jkb sends no end: running");
+  const ended = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, agents: [card.agents[0], { ...card.agents[1], ended_ms: 9 }] }] }));
+  assert.ok(ended.ok, JSON.stringify(ended));
+  assert.equal(ended.value[0].agents[1].ended_ms, 9, "a recorded end is kept");
+  const bad = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, agents: [{ ...card.agents[1], ended_ms: "soon" }] }] }));
+  assert.ok(!bad.ok || bad.value[0].agents.length === 0, "an end that is not a number is not read as one");
 
   // An older daemon carries no landing facts: each reads as none.
   assert.deepEqual(

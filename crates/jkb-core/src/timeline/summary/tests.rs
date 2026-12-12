@@ -776,3 +776,373 @@ fn a_notification_is_named_by_the_same_ladder() {
         None
     );
 }
+
+/// A subagent runs until its `SubagentStop` is recorded, or until its session ends; nothing else ends
+/// it. Operator report 2026-12-12: "40 agents" counted every subagent a session had ever started.
+#[test]
+fn a_subagent_has_ended_at_its_stop_or_its_sessions_end_and_no_sooner() {
+    let db = db();
+    let a = new_task(&db, "task:a", "Implement");
+    let b = new_task(&db, "task:b", "Review");
+    with(&db, move |c, _| {
+        registry(c, S1, T0);
+        bind(c, S1, "agent-x", a);
+        bind(c, S1, "agent-y", b);
+    });
+    let ended = |card: SessionCard| -> Vec<(Option<String>, Option<i64>)> {
+        card.agents
+            .into_iter()
+            .map(|g| (g.agent_id, g.ended_ms))
+            .collect()
+    };
+    let x = || Some("agent-x".to_owned());
+    let y = || Some("agent-y".to_owned());
+    assert_eq!(
+        ended(one(&db, hint(S1), Vec::new())),
+        vec![(None, None), (x(), None), (y(), None)],
+        "a live session's agents run, however quiet"
+    );
+
+    // agent-x stops, and stops again later: the latest end wins.
+    with(&db, move |c, m| {
+        crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0 + 3 * MIN).unwrap();
+        crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0 + 5 * MIN).unwrap();
+    });
+    assert_eq!(
+        ended(one(&db, hint(S1), Vec::new())),
+        vec![(None, None), (x(), Some(T0 + 5 * MIN)), (y(), None)]
+    );
+
+    // The session ends: agent-y, whose stop was never heard, has ended with it; agent-x keeps its own.
+    with(&db, move |c, _| {
+        c.execute(
+            "UPDATE claude_sessions SET ended_at = ?1, end_reason = 'exit' WHERE session = ?2",
+            params![T0 + 8 * MIN, S1],
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        ended(one(&db, hint(S1), Vec::new())),
+        vec![
+            (None, Some(T0 + 8 * MIN)),
+            (x(), Some(T0 + 5 * MIN)),
+            (y(), Some(T0 + 8 * MIN))
+        ]
+    );
+}
+
+/// A stop is refused for a malformed session or an empty agent id, and pruned with its session.
+#[test]
+fn a_subagent_end_is_checked_and_goes_with_its_session() {
+    let db = db();
+    let bad = db.write_txn("test", |c, m| {
+        crate::claude_session::subagent_ended(c, m, "not a session", "agent-x", T0)
+    });
+    assert!(bad.is_err(), "{bad:?}");
+    let empty = db.write_txn("test", |c, m| {
+        crate::claude_session::subagent_ended(c, m, S1, "", T0)
+    });
+    assert!(empty.is_err(), "{empty:?}");
+
+    with(&db, |c, m| {
+        registry(c, S1, T0);
+        crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0).unwrap();
+    });
+    // A start long after S1 was last seen prunes S1, and its subagent's end with it.
+    with(&db, |c, m| {
+        let p = crate::claude_session::Process {
+            session: S2,
+            pid: "8",
+            instance: "h",
+        };
+        crate::claude_session::started_with_inbox(
+            c,
+            m,
+            &p,
+            "/w",
+            "startup",
+            None,
+            T0 + 400 * 24 * 60 * MIN,
+        )
+        .unwrap();
+    });
+    let left = db
+        .read(|c| crate::claude_session::subagent_ends(c, S1))
+        .unwrap();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A process's end records an end for every subagent of its session that has none, and nothing takes
+/// it back: neither a resume by a new process nor the same process reviving its row (review rounds 1
+/// and 2: every subagent whose stop was never recorded read as running again after a resume).
+#[test]
+fn a_process_end_ends_its_sessions_subagents_and_no_resume_revives_them() {
+    use crate::claude_session::{ended, gone, started_with_inbox, subagent_ends, Process};
+    let p7 = Process {
+        session: S1,
+        pid: "7",
+        instance: "h",
+    };
+    let p8 = Process {
+        session: S1,
+        pid: "8",
+        instance: "h",
+    };
+    let db = db();
+    let a = new_task(&db, "task:a", "Before");
+    let b = new_task(&db, "task:b", "After");
+    let ended_ms = |db: &Db| -> Vec<(Option<String>, Option<i64>)> {
+        one(db, hint(S1), Vec::new())
+            .agents
+            .into_iter()
+            .map(|g| (g.agent_id, g.ended_ms))
+            .collect()
+    };
+    let x = || Some("before".to_owned());
+    let y = || Some("after".to_owned());
+
+    with(&db, move |c, m| {
+        started_with_inbox(c, m, &p7, "/w", "startup", None, T0).unwrap();
+        bind(c, S1, "before", a);
+        // The process ends (`/clear`, or `/resume` elsewhere): "before", whose stop was never heard,
+        // ends with it.
+        ended(c, m, &p7, "clear", T0 + 3 * MIN).unwrap();
+        // The same process resumes the session: its row is revived and its end cleared.
+        started_with_inbox(c, m, &p7, "/w", "resume", None, T0 + 4 * MIN).unwrap();
+        bind(c, S1, "after", b);
+    });
+    assert_eq!(
+        ended_ms(&db),
+        vec![(None, None), (y(), None), (x(), Some(T0 + 3 * MIN))],
+        "the revived process runs \"after\"; \"before\" keeps the end it was given"
+    );
+
+    // A second process holds it too and is proved gone while the first still lives: nothing ends, since
+    // jkb cannot tell which ran "after" (review round 3: a crashed process's row, ended late by the
+    // sweep, ended the resumed process's running subagents).
+    with(&db, move |c, m| {
+        started_with_inbox(c, m, &p8, "/w", "resume", None, T0 + 5 * MIN).unwrap();
+        assert!(gone(c, m, &p8, T0 + 6 * MIN).unwrap());
+    });
+    let ends = db.read(|c| subagent_ends(c, S1)).unwrap();
+    assert_eq!(
+        (ends.get("before").copied(), ends.get("after").copied()),
+        (Some(T0 + 3 * MIN), None)
+    );
+    // The last one ends: "after" ends with it; "before" keeps its first end.
+    with(&db, move |c, m| {
+        ended(c, m, &p7, "exit", T0 + 7 * MIN).unwrap();
+    });
+    let ends = db.read(|c| subagent_ends(c, S1)).unwrap();
+    assert_eq!(
+        (ends.get("before").copied(), ends.get("after").copied()),
+        (Some(T0 + 3 * MIN), Some(T0 + 7 * MIN))
+    );
+
+    // A pid-less row's end proves nothing about which process ran what: it records nothing.
+    let db2 = Db::open_in_memory().unwrap();
+    let c2 = new_task(&db2, "task:c", "Pidless");
+    with(&db2, move |c, m| {
+        let blind = Process {
+            session: S2,
+            pid: "",
+            instance: "h",
+        };
+        started_with_inbox(c, m, &blind, "/w", "startup", None, T0).unwrap();
+        bind(c, S2, "z", c2);
+        ended(c, m, &blind, "exit", T0 + MIN).unwrap();
+    });
+    assert!(db2.read(|c| subagent_ends(c, S2)).unwrap().is_empty());
+}
+
+/// A live pid-less row holds the session as a named one does (review round 5): a named process's end
+/// writes nothing while it lives, since a process the hook could not name may still run the subagent.
+/// That row's own end records nothing either, and a session with a pid-less row never reads ended, so
+/// the subagent reads running until its own stop: the cost `end_open_subagents` names.
+#[test]
+fn a_live_pid_less_row_keeps_a_named_ends_sweep_from_ending_subagents() {
+    use crate::claude_session::{ended, started_with_inbox, subagent_ends, Process};
+    let named = Process {
+        session: S1,
+        pid: "7",
+        instance: "h",
+    };
+    let blind = Process {
+        session: S1,
+        pid: "",
+        instance: "h",
+    };
+    let db = db();
+    let a = new_task(&db, "task:a", "Review");
+    with(&db, move |c, m| {
+        started_with_inbox(c, m, &named, "/w", "startup", None, T0).unwrap();
+        started_with_inbox(c, m, &blind, "/w", "startup", None, T0 + MIN).unwrap();
+        bind(c, S1, "rev", a);
+        ended(c, m, &named, "exit", T0 + 2 * MIN).unwrap();
+    });
+    assert!(
+        db.read(|c| subagent_ends(c, S1)).unwrap().is_empty(),
+        "the pid-less process may still run \"rev\""
+    );
+    assert_eq!(
+        db.read(|c| crate::claude_session::state(c, S1)).unwrap(),
+        crate::claude_session::SessionState::Live
+    );
+    assert_eq!(
+        one(&db, hint(S1), Vec::new()).agents[1].ended_ms,
+        None,
+        "\"rev\" reads running"
+    );
+
+    with(&db, move |c, m| {
+        ended(c, m, &blind, "exit", T0 + 3 * MIN).unwrap();
+    });
+    assert!(
+        db.read(|c| subagent_ends(c, S1)).unwrap().is_empty(),
+        "a pid-less end records nothing"
+    );
+    assert_eq!(
+        db.read(|c| crate::claude_session::state(c, S1)).unwrap(),
+        crate::claude_session::SessionState::Unknown
+    );
+    assert_eq!(
+        one(&db, hint(S1), Vec::new()).agents[1].ended_ms,
+        None,
+        "only its own stop ends \"rev\" now"
+    );
+    with(&db, move |c, m| {
+        crate::claude_session::subagent_ended(c, m, S1, "rev", T0 + 4 * MIN).unwrap();
+    });
+    assert_eq!(
+        one(&db, hint(S1), Vec::new()).agents[1].ended_ms,
+        Some(T0 + 4 * MIN)
+    );
+}
+
+/// Review round 3's scenario: a process killed with the container leaves its row live; the session is
+/// resumed in a new process, which starts subagents; a later sweep proves the dead row gone. That end
+/// must not end the new process's subagents. The resumed process's own end does, and a subagent known
+/// only by the run request it filed ends with it too. A `gone` on a row already ended writes nothing.
+#[test]
+fn a_late_sweep_of_a_dead_process_ends_no_subagent_of_the_live_one() {
+    use crate::claude_session::{ended, gone, started_with_inbox, subagent_ends, Process};
+    use crate::exec::{self, Ask, ExecTarget, Requester};
+    let dead = Process {
+        session: S1,
+        pid: "100",
+        instance: "h#boot1",
+    };
+    let resumed = Process {
+        session: S1,
+        pid: "200",
+        instance: "h#boot2",
+    };
+    let db = db();
+    let a = new_task(&db, "task:a", "Implement");
+    with(&db, move |c, m| {
+        started_with_inbox(c, m, &dead, "/w", "startup", None, T0).unwrap();
+        started_with_inbox(c, m, &resumed, "/w", "resume", None, T0 + MIN).unwrap();
+        bind(c, S1, "a1", a);
+        let filer = Requester {
+            session: S1.to_owned(),
+            agent_type: Some("implementer".to_owned()),
+            agent_id: Some("filer".to_owned()),
+            role: "implementer".to_owned(),
+            task: None,
+        };
+        let ask = Ask {
+            target: ExecTarget::Host,
+            dir: "/w".to_owned(),
+            dir_side: ExecTarget::Host,
+            argv: vec!["/bin/true".to_owned()],
+            reason: "check".to_owned(),
+            pin: None,
+            timeout_ms: None,
+        };
+        exec::request(c, m, &filer, &ask, T0 + 2 * MIN).unwrap();
+        // The sweep, ten minutes on.
+        assert!(gone(c, m, &dead, T0 + 12 * MIN).unwrap());
+    });
+    let ends = db.read(|c| subagent_ends(c, S1)).unwrap();
+    assert!(
+        ends.is_empty(),
+        "the resumed process still runs them: {ends:?}"
+    );
+
+    with(&db, move |c, m| {
+        ended(c, m, &resumed, "exit", T0 + 20 * MIN).unwrap();
+    });
+    let ends = db.read(|c| subagent_ends(c, S1)).unwrap();
+    assert_eq!(
+        (ends.get("a1").copied(), ends.get("filer").copied()),
+        (Some(T0 + 20 * MIN), Some(T0 + 20 * MIN)),
+        "a bound subagent and one known only by its run request"
+    );
+
+    // A `gone` that ends no row writes nothing, even for a subagent with no end.
+    let b = new_task(&db, "task:b", "Late");
+    with(&db, move |c, m| {
+        bind(c, S1, "late", b);
+        assert!(!gone(c, m, &resumed, T0 + 30 * MIN).unwrap());
+    });
+    let ends = db.read(|c| subagent_ends(c, S1)).unwrap();
+    assert_eq!(ends.get("late"), None);
+}
+
+/// Latest end wins (operator decision 2026-12-12, after review round 4): a recorded end is final, and
+/// later activity does not undo it, so a continued subagent reads finished while it works again. Its
+/// next stop moves the end forward and is never swallowed.
+#[test]
+fn a_recorded_end_is_final_and_a_later_stop_moves_it_forward() {
+    let db = db();
+    let a = new_task(&db, "task:a", "Implement");
+    with(&db, move |c, m| {
+        registry(c, S1, T0);
+        bind(c, S1, "agent-x", a);
+        crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0 + 2 * MIN).unwrap();
+    });
+    let x_end = |db: &Db, live: Vec<LiveAgent>| one(db, hint(S1), live).agents[1].ended_ms;
+    assert_eq!(x_end(&db, Vec::new()), Some(T0 + 2 * MIN), "finished");
+
+    let in_call = || {
+        vec![LiveAgent {
+            session: S1.into(),
+            agent_id: Some("agent-x".into()),
+            agent_type: None,
+            minted_by: 0,
+        }]
+    };
+    assert_eq!(
+        x_end(&db, in_call()),
+        Some(T0 + 2 * MIN),
+        "continued, in a tool call: still the recorded end"
+    );
+
+    // A step after its end.
+    with(&db, move |c, _| {
+        c.execute(
+            &format!(
+                "INSERT INTO workflow_transitions (txn_id, item_id, at, event, from_phase, to_phase,
+                                                   role, actor)
+                 VALUES ('t', ?2, {ISO}, 'submit', 'implement', 'review', 'implementer',
+                         'implementer@agent-x')"
+            ),
+            params![T0 + 4 * MIN, a.get()],
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        x_end(&db, Vec::new()),
+        Some(T0 + 2 * MIN),
+        "a step after its end does not undo it"
+    );
+
+    // Review round 4's scenario: it stops a second time. The later stop wins, so it reads finished at
+    // the new time, never running.
+    with(&db, move |c, m| {
+        crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0 + 5 * MIN).unwrap();
+        // A stop delivered out of order never moves the end back.
+        crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0 + MIN).unwrap();
+    });
+    assert_eq!(x_end(&db, Vec::new()), Some(T0 + 5 * MIN));
+}

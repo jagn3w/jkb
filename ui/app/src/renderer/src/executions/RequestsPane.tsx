@@ -216,6 +216,9 @@ function RequestCard({ request, session, onReview }: { readonly request: ExecVie
         </Explained>
       </p>
       <p className="request-where">
+        <Explained as="code" className="request-id" text={EXPLAIN.requests.id}>
+          {request.id}
+        </Explained>{" "}
         <Target target={request.target} />{" "}
         <Explained text={EXPLAIN.full.dir(escapeArg(request.dir))}>{dirTailShown(request.dir)}</Explained>
         {view.expiresIn !== undefined && (
@@ -224,20 +227,23 @@ function RequestCard({ request, session, onReview }: { readonly request: ExecVie
             <Explained text={EXPLAIN.requests.expires}>{view.expiresIn}</Explained>
           </span>
         )}
-        <span className="spacer" />
-        {summary?.peek !== undefined && (
-          <button type="button" className="bar-button" aria-expanded={peeking} onClick={() => setPeeking(!peeking)}>
-            Peek
+        {/* The actions are one group pushed to the right, and the line wraps: in the narrow rail they
+            drop below the facts rather than squeezing them into run-together ellipses. */}
+        <span className="request-actions">
+          {summary?.peek !== undefined && (
+            <button type="button" className="bar-button" aria-expanded={peeking} onClick={() => setPeeking(!peeking)}>
+              Peek
+            </button>
+          )}
+          {summary?.jump !== undefined && (
+            <button type="button" className="link" data-leaves onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
+              Jump
+            </button>
+          )}
+          <button type="button" className="bar-button primary" onClick={onReview}>
+            Review &amp; run
           </button>
-        )}
-        {summary?.jump !== undefined && (
-          <button type="button" className="link" data-leaves onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
-            Jump
-          </button>
-        )}
-        <button type="button" className="bar-button primary" onClick={onReview}>
-          Review &amp; run
-        </button>
+        </span>
       </p>
       {peeking && summary?.peek !== undefined && <Peek peek={summary.peek} />}
     </article>
@@ -259,6 +265,11 @@ function RunRow({ request, onOpen, unseen = false }: { readonly request: ExecVie
             </Explained>
           )}
         </span>
+        <code className="history-id">
+          <Explained text={EXPLAIN.requests.id} focusable={false}>
+            {request.id}
+          </Explained>
+        </code>
         <code className="history-command">{commandLine(request.argv, summary)}</code>
         <span className="history-status" data-alert={status.alert || undefined}>
           <Explained text={EXPLAIN.requests.status} focusable={false}>
