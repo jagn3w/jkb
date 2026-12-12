@@ -61,6 +61,7 @@ import { PreviewPrefetcher } from "./execPrefetch";
 import { ExecRunner, bootId, machineBase, machineDiff, machineFindProgram, machinePin, readFullLog, readProgramFile } from "./execRun";
 import { SessionSweeper } from "./sessionSweep";
 import { rendererSource } from "./devRenderer";
+import { CodeReads, listCodeDir, machineCodeGit, readCodeFile } from "./codeReads";
 import { gitPlace } from "./gitPlace";
 import { NotifyFeed } from "./notifyFeed";
 import { TerminalHost, accountHome, machineEnvironment, machineRoots, type SpawnPty } from "./terminals";
@@ -146,6 +147,21 @@ const updater = new AppUpdater(accountHome(), machineRunner(accountHome(), proce
   platform: process.platform,
   commit: builtCommit(join(__dirname, "..")),
 });
+
+/**
+ * The Code tab's git reads, by the host's own jkb: the default branch verified as a run request's
+ * base is (`jkb exec base`, the clean clone consulted when the remote cannot be asked), and the
+ * clean clone offered as a source of the base's objects.
+ */
+const codeReads = new CodeReads(
+  machineCodeGit(
+    accountHome(),
+    machineRunner(accountHome(), process.env),
+    join(accountHome(), APP_SRC_IN_HOME),
+    machineBase(accountHome(), machineRunner(accountHome(), process.env), join(accountHome(), APP_SRC_IN_HOME)),
+  ),
+  terminalRoots,
+);
 
 /**
  * Run requests (the Executions design): main reads the request, recomputes its pin with the host's
@@ -480,6 +496,29 @@ function registerBridge(): void {
   });
   ipcMain.on(BRIDGE_CHANNELS.execUnsubscribe, (event) => {
     if (isTrusted(event)) execFeed.leave(event.sender.id);
+  });
+
+  // The Code tab: main reads the files, inside the directory the window names (`codeReads.ts`);
+  // the host jkb reads git (`jkb code`).
+  ipcMain.handle(BRIDGE_CHANNELS.codeList, (event, dir: unknown, rel: unknown) => {
+    assertTrusted(event);
+    return listCodeDir(dir, rel, terminalRoots);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.codeRead, (event, dir: unknown, rel: unknown) => {
+    assertTrusted(event);
+    return readCodeFile(dir, rel, terminalRoots);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.codeWorktrees, (event, dir: unknown) => {
+    assertTrusted(event);
+    return codeReads.worktrees(dir);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.codeChanges, (event, dir: unknown, base: unknown) => {
+    assertTrusted(event);
+    return codeReads.changes(dir, base);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.codeFile, (event, dir: unknown, path: unknown, oldPath: unknown, base: unknown) => {
+    assertTrusted(event);
+    return codeReads.file(dir, path, oldPath, base);
   });
 }
 

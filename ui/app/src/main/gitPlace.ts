@@ -74,12 +74,13 @@ export const machineFs: PlaceFs = {
 /** The most read of `.git`, `HEAD` or `commondir`: a line naming a path or a ref. */
 const MAX_READ = 4096;
 
-function under(path: string, root: string): boolean {
+/** Whether `path` is `root` or under it (both normalized, absolute). */
+export function under(path: string, root: string): boolean {
   return path === root || path.startsWith(`${root}/`);
 }
 
 /** `path` normalized, or `undefined` when it is not absolute or still climbs after normalizing. */
-function clean(path: string): string | undefined {
+export function clean(path: string): string | undefined {
   if (!path.startsWith("/") || path.includes("\0")) return undefined;
   const n = posix.normalize(path).replace(/\/+$/, "");
   return n === "" ? "/" : n;

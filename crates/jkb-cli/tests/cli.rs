@@ -3950,6 +3950,55 @@ fn notify_needs_no_database() {
     assert!(log.contains("notify.event: Unavailable"), "{log}");
 }
 
+/// `jkb code` (the Code tab's host reads) never opens a database and never reaches a daemon: named a
+/// file that is not a database, with remote mode pointed at a closed port, each verb still answers.
+#[test]
+fn code_reads_need_no_database() {
+    let dir = TempDir::new().expect("tempdir");
+    let not_a_db = dir.path().join("not-a-database");
+    std::fs::write(&not_a_db, b"this is not a sqlite file").expect("write");
+    let plain = dir.path().join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let base = "a".repeat(40);
+    let verbs: [&[&str]; 3] = [
+        &["worktrees"],
+        &["changes", "--base", &base],
+        &["file", "--path", "x.txt"],
+    ];
+    for verb in verbs {
+        for remote in [false, true] {
+            let mut cmd = if remote {
+                let mut c = jkb_bare();
+                c.env("JKB_REMOTE", closed.to_string());
+                c
+            } else {
+                jkb(&not_a_db)
+            };
+            let out = cmd
+                .args(["--json", "code"])
+                .args(verb)
+                .arg("--dir")
+                .arg(&plain)
+                .env("HOME", dir.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{verb:?} remote={remote}: {out:?}");
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["repo"], serde_json::Value::Null, "{verb:?}: {v}");
+            assert!(v.get("repo").is_some(), "{verb:?}: {v}");
+        }
+    }
+    assert_eq!(
+        std::fs::read(&not_a_db).unwrap(),
+        b"this is not a sqlite file",
+        "the file named as a database is untouched"
+    );
+}
+
 /// Run `jkb notify hook` on a `Stop` payload with `envs` set and a home holding a token, against a
 /// listener that records the one request it is sent. Returns what the listener received, and the home.
 fn notify_hook_request(

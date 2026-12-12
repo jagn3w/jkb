@@ -1419,7 +1419,8 @@ export function trustedRemotes(home: string): string[] {
 /** The operator's list of trusted remotes, under the account's home. */
 export const TRUSTED_REMOTES_IN_HOME = ".jkb/trusted-remotes";
 
-function hostJkbOk(jkb: string): boolean {
+/** Whether the host `jkb` at `jkb` is an executable file. */
+export function hostJkbOk(jkb: string): boolean {
   try {
     accessSync(jkb, constants.X_OK);
     return statSync(jkb).isFile();
@@ -1428,7 +1429,8 @@ function hostJkbOk(jkb: string): boolean {
   }
 }
 
-function isDir(path: string): boolean {
+/** Whether `path` is a directory (links followed). */
+export function isDir(path: string): boolean {
   try {
     return statSync(path).isDirectory();
   } catch {

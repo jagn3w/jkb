@@ -1,0 +1,668 @@
+//! The Code tab's host reads (the Code tab design, "What is shown, and who reads it"): a
+//! repository's worktrees, a directory's changed files against a verified base with their status,
+//! and one file's two sides. `jkb code` runs them on the host and opens no database.
+//!
+//! **Git is read only through this module's parent**, audited and hooks-off ([`super::checked`],
+//! [`super::git_cmd`]), so nothing a repository's own config or hooks name runs on the host — the app
+//! runs no `git` of its own. And, as for `jkb exec diff`, **nothing in the repository's `.git`
+//! decides what is shown**: the work-tree side is the files themselves, read without following a
+//! link out of the checkout; the base side is objects copied into a throwaway repository
+//! ([`super::DiffRepo`]) where `index-pack` names every object by the hash of its own bytes, so a
+//! forged object makes the base absent, never different.
+//!
+//! **The base.** The caller passes a commit the host verified (`jkb exec base`: the default branch
+//! of a remote the operator trusts). [`code_changes`] diffs against it as given — what a review used
+//! — or, with `fork`, against where the checkout's `HEAD` left it: the merge base, computed in the
+//! throwaway repository over commits copied in by their own hashes, so it is a commit of the verified
+//! tip's genuine history whatever the request repository's refs, grafts or replace refs say.
+
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::ffi::OsStringExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{Context as _, Result};
+
+use super::{
+    checked, git_cmd, has_commit, import_base_from, import_listed, import_pinned, is_oid,
+    pack_into, pin_tree, pinned_names, read_capped, root, DiffRepo, PinnedNames, DIFF_COMMON,
+    IGNORED_STATUS, MAX_DIFF_FILES, NAMES_MAX_BYTES,
+};
+
+// ---- worktrees ----------------------------------------------------------------------------------
+
+/// One checkout of a repository, as `git worktree list --porcelain -z` names it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // git's own flags, one each, as `worktree list` prints them
+pub struct CodeWorktree {
+    /// Its path, as git recorded it — on whichever side of the repos mount made it.
+    pub path: PathBuf,
+    /// The commit checked out, when git names one.
+    pub head: Option<String>,
+    /// The branch checked out (`refs/heads/` dropped), or `None` when detached or bare.
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub bare: bool,
+    pub locked: bool,
+    /// Git cannot find it from here: a worktree another side of the mount made, under a directory
+    /// this side does not see, or one deleted without being removed.
+    pub prunable: bool,
+}
+
+/// Every worktree of the repository containing `dir`, its main checkout first. `Ok(None)` when
+/// `dir` is in no repository.
+///
+/// # Errors
+/// The audit's refusal (a repository whose own config names a program), or git failing.
+pub fn code_worktrees(dir: &Path) -> Result<Option<Vec<CodeWorktree>>> {
+    if root(dir)?.is_none() {
+        return Ok(None);
+    }
+    let args = ["worktree", "list", "--porcelain", "-z"];
+    checked(dir, &args)?;
+    let out = git_cmd(dir, &args)
+        .stdin(Stdio::null())
+        .output()
+        .context("running `git worktree list`")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "`git worktree list` failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(Some(parse_worktree_list(&out.stdout)))
+}
+
+/// `git worktree list --porcelain -z`: NUL-ended lines, a record ended by an empty one. A path is
+/// taken as bytes, so a newline in it cannot start a record.
+fn parse_worktree_list(bytes: &[u8]) -> Vec<CodeWorktree> {
+    let mut out = Vec::new();
+    let mut current: Option<CodeWorktree> = None;
+    for field in bytes.split(|b| *b == 0) {
+        if field.is_empty() {
+            out.extend(current.take());
+            continue;
+        }
+        if let Some(p) = field.strip_prefix(b"worktree ") {
+            out.extend(current.take());
+            current = Some(CodeWorktree {
+                path: PathBuf::from(OsString::from_vec(p.to_vec())),
+                ..CodeWorktree::default()
+            });
+            continue;
+        }
+        let Some(w) = current.as_mut() else {
+            continue;
+        };
+        if let Some(h) = field.strip_prefix(b"HEAD ") {
+            w.head = std::str::from_utf8(h)
+                .ok()
+                .filter(|h| is_oid(h))
+                .map(str::to_owned);
+        } else if let Some(b) = field.strip_prefix(b"branch ") {
+            let b = String::from_utf8_lossy(b);
+            w.branch = Some(b.strip_prefix("refs/heads/").unwrap_or(&b).to_owned());
+        } else if field == b"bare" {
+            w.bare = true;
+        } else if field == b"detached" {
+            w.detached = true;
+        } else if field == b"locked" || field.starts_with(b"locked ") {
+            w.locked = true;
+        } else if field == b"prunable" || field.starts_with(b"prunable ") {
+            w.prunable = true;
+        }
+    }
+    out.extend(current);
+    out
+}
+
+// ---- changed files ------------------------------------------------------------------------------
+
+/// One changed path: its status — `A`dded, `M`odified, `D`eleted, `R`enamed (from `old_path`),
+/// `C`opied, `T` (its type changed), or [`IGNORED_STATUS`] (tracked by the base, outside the pin).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeChange {
+    pub status: String,
+    pub path: String,
+    pub old_path: Option<String>,
+}
+
+/// What [`code_changes`] read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeChanges {
+    /// The repository's top level.
+    pub top: PathBuf,
+    /// The pin of the tree read, as `jkb exec pin` computes it: what a review's banner compares.
+    pub pin: jkb_core::exec::TreePin,
+    /// The verified commit asked with, when the base is where `HEAD` left it.
+    pub tip: Option<String>,
+    /// The commit the files are diffed against.
+    pub base: String,
+    /// Every changed path, sorted by path, complete up to [`MAX_DIFF_FILES`].
+    pub files: Vec<CodeChange>,
+    pub files_truncated: bool,
+}
+
+/// The files the tree at `dir` changes against `base` — the tree a run request's pin covers (every
+/// path the repository's own `.gitignore` files do not ignore, tracked or not), read as
+/// [`super::tree_diff`] reads it — each with its status, renames found. With `fork`, `base` is the
+/// verified tip and the files are diffed against where the checkout's `HEAD` left it
+/// ([`CodeChanges::tip`] is then `base`, and [`CodeChanges::base`] the fork point).
+///
+/// `objects_from` is searched after the repository itself for the base's objects (the clean clone
+/// the base came from). `Ok(None)` when `dir` is in no repository.
+///
+/// # Errors
+/// `base` not a full object id; the pin's refusals; a base whose objects no source holds; a `HEAD`
+/// that shares no history with the tip; the audit's refusal; git failing.
+pub fn code_changes(
+    dir: &Path,
+    base: &str,
+    fork: bool,
+    objects_from: &[PathBuf],
+) -> Result<Option<CodeChanges>> {
+    anyhow::ensure!(
+        is_oid(base),
+        "`{base}` is not a full object id: the base is a commit the host verified, never a name"
+    );
+    let Some(tree) = pin_tree(dir)? else {
+        return Ok(None);
+    };
+    let sha256 = base.len() == 64;
+    let repo = DiffRepo::new(sha256)?;
+    let mut sources = vec![tree.top.clone()];
+    sources.extend(objects_from.iter().cloned());
+    let (tip, base) = if fork {
+        let point = fork_point(&repo, &sources, base, &tree.pin.head, sha256)?;
+        (Some(base.to_owned()), point)
+    } else {
+        (None, base.to_owned())
+    };
+    import_base_from(&repo, &sources, &base, sha256)?;
+    import_pinned(&repo, &tree, sha256)?;
+    let PinnedNames {
+        files: plain,
+        files_truncated,
+        outside,
+        outside_paths,
+    } = pinned_names(&repo, &tree, &base, sha256)?;
+
+    // Read again with renames found, every path outside the pin left out of it: such a path, shown
+    // `D` there, could otherwise be paired with an added file and shown renamed.
+    let mut args = vec!["diff"];
+    args.extend_from_slice(&DIFF_COMMON);
+    args.extend_from_slice(&["--name-status", "-z", "-M", &base, "refs/jkb/pinned"]);
+    if !outside.is_empty() {
+        args.extend_from_slice(&["--", "."]);
+        args.extend(outside.iter().map(String::as_str));
+    }
+    let names = repo
+        .cmd(&args, sha256)?
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("running `git diff --name-status -M`")?;
+    let (names, cut) = read_capped(names, NAMES_MAX_BYTES)?;
+    let (records, renames_truncated) = parse_name_status_renames(&names, cut);
+    let mut files: Vec<CodeChange> = Vec::new();
+    for (status, paths) in records {
+        // A path outside the pin that is not UTF-8 could not be excluded by pathspec above.
+        if paths.iter().any(|p| outside_paths.contains(*p)) {
+            continue;
+        }
+        let status = String::from_utf8_lossy(status);
+        let letter: String = status.chars().take(1).collect();
+        let (old_path, path) = match paths.as_slice() {
+            [old, new] => (
+                Some(String::from_utf8_lossy(old).into_owned()),
+                String::from_utf8_lossy(new).into_owned(),
+            ),
+            [one] => (None, String::from_utf8_lossy(one).into_owned()),
+            _ => continue,
+        };
+        files.push(CodeChange {
+            status: letter,
+            path,
+            old_path,
+        });
+    }
+    files.extend(
+        plain
+            .into_iter()
+            .filter(|(s, _)| s == IGNORED_STATUS)
+            .map(|(status, path)| CodeChange {
+                status,
+                path,
+                old_path: None,
+            }),
+    );
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut files_truncated = files_truncated || renames_truncated;
+    if files.len() > MAX_DIFF_FILES {
+        files.truncate(MAX_DIFF_FILES);
+        files_truncated = true;
+    }
+    Ok(Some(CodeChanges {
+        top: tree.top,
+        pin: tree.pin,
+        tip,
+        base,
+        files,
+        files_truncated,
+    }))
+}
+
+/// One record of `git diff --name-status -z -M`: its status and its one path, or for a rename or a
+/// copy (`R<score>`, `C<score>`) its two, old then new.
+type RenameRecord<'a> = (&'a [u8], Vec<&'a [u8]>);
+
+/// `--name-status -z -M` output as records, and whether the list is incomplete: when the read was
+/// `cut` at its cap, everything after the last whole record is dropped (as
+/// [`super::parse_name_status`]).
+fn parse_name_status_renames(names: &[u8], cut: bool) -> (Vec<RenameRecord<'_>>, bool) {
+    let whole = if cut {
+        names
+            .iter()
+            .rposition(|b| *b == 0)
+            .map_or(&names[..0], |at| &names[..at])
+    } else {
+        names
+    };
+    let mut fields = whole.split(|b| *b == 0).filter(|f| !f.is_empty());
+    let mut records = Vec::new();
+    while let Some(status) = fields.next() {
+        let wanted = if matches!(status.first(), Some(b'R' | b'C')) {
+            2
+        } else {
+            1
+        };
+        let paths: Vec<&[u8]> = fields.by_ref().take(wanted).collect();
+        if paths.len() < wanted {
+            break;
+        }
+        records.push((status, paths));
+    }
+    (records, cut)
+}
+
+/// Where `head` left `tip`'s history: their merge base, computed in `repo` over commits copied in by
+/// their own hashes — every commit reachable from `tip`, from the first of `sources` holding it, and
+/// every commit reachable from `head`, from the request repository (`sources[0]`). The answer is a
+/// commit of `tip`'s genuine history, whatever the request repository's refs, grafts or replace refs
+/// say: a commit only exists in `repo` under the name its bytes hash to, and its parents are named in
+/// those bytes.
+fn fork_point(
+    repo: &DiffRepo,
+    sources: &[PathBuf],
+    tip: &str,
+    head: &str,
+    sha256: bool,
+) -> Result<String> {
+    anyhow::ensure!(
+        is_oid(head),
+        "the checkout's HEAD `{head}` is not an object id"
+    );
+    let mut have_tip = false;
+    for source in sources {
+        if import_listed(repo, source, &["rev-list", tip], sha256)?
+            && has_commit(repo, tip, sha256)?
+        {
+            have_tip = true;
+            break;
+        }
+    }
+    anyhow::ensure!(
+        have_tip,
+        "the base {tip} is not in {} (or its history does not match its names): fetch it on the host",
+        sources
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let request = sources.first().context("no request repository")?;
+    anyhow::ensure!(
+        import_listed(repo, request, &["rev-list", head], sha256)?
+            && has_commit(repo, head, sha256)?,
+        "the history of HEAD ({head}) could not be read from {}",
+        request.display()
+    );
+    let out = repo
+        .cmd(&["merge-base", tip, head], sha256)?
+        .stdin(Stdio::null())
+        .output()
+        .context("running `git merge-base`")?;
+    let point = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    anyhow::ensure!(
+        out.status.success() && is_oid(&point),
+        "HEAD ({head}) shares no history with the base {tip}: there is no point it left it"
+    );
+    Ok(point)
+}
+
+// ---- one file's two sides -----------------------------------------------------------------------
+
+/// One side of a file, as the Code tab is handed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Side {
+    /// UTF-8 text with no NUL byte.
+    Text { text: String, size: u64 },
+    /// Not text: named as such, never drawn.
+    Binary { size: u64 },
+    /// Larger than the cap asked for: named as such, never read.
+    TooLarge { size: u64 },
+    /// A symbolic link: its target, never followed.
+    Link { target: String },
+    /// Nothing at that path.
+    Absent,
+    /// A directory, a submodule, a FIFO, a device — or a path that leads through a link.
+    Other,
+}
+
+/// What [`code_file`] read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeFile {
+    pub top: PathBuf,
+    /// The commit the old side was read from, when one was asked for.
+    pub base: Option<String>,
+    /// The base's side (`old_path`, else `path`), when a base was asked for.
+    pub old: Option<Side>,
+    /// The work tree's side.
+    pub new: Side,
+}
+
+/// The two sides of one file of the checkout containing `dir`: `path` in the work tree now, and —
+/// with `base` — `old_path` (a rename's source), else `path`, in that commit. Each side is at most
+/// `max` bytes, or [`Side::TooLarge`]. Paths are relative to the top level, `/`-separated, with no
+/// empty, `.` or `..` component. `Ok(None)` when `dir` is in no repository.
+///
+/// The work tree's side is opened a component at a time from the top, never following a link
+/// (`openat` with `O_NOFOLLOW`), so a link anywhere along the path — to `~/.ssh`, say — leads
+/// nowhere: a link at the end is shown as its target, one before it as [`Side::Other`].
+///
+/// # Errors
+/// A malformed path or base; an unreadable top level; no source holding the base's objects; the
+/// audit's refusal; git failing.
+pub fn code_file(
+    dir: &Path,
+    path: &str,
+    old_path: Option<&str>,
+    base: Option<&str>,
+    objects_from: &[PathBuf],
+    max: usize,
+) -> Result<Option<CodeFile>> {
+    let parts = rel_parts(path)?;
+    if let Some(old) = old_path {
+        rel_parts(old)?;
+    }
+    if let Some(b) = base {
+        anyhow::ensure!(
+            is_oid(b),
+            "`{b}` is not a full object id: the base is a commit the host verified, never a name"
+        );
+    }
+    let Some(top) = root(dir)? else {
+        return Ok(None);
+    };
+    let new = work_side(&top, &parts, max)?;
+    let old = match base {
+        None => None,
+        Some(b) => {
+            let mut sources = vec![top.clone()];
+            sources.extend(objects_from.iter().cloned());
+            Some(base_side(&sources, b, old_path.unwrap_or(path), max)?)
+        }
+    };
+    Ok(Some(CodeFile {
+        top,
+        base: base.map(str::to_owned),
+        old,
+        new,
+    }))
+}
+
+/// `path`'s components, refused unless it is relative, `/`-separated, and every component a name.
+fn rel_parts(path: &str) -> Result<Vec<&str>> {
+    let parts: Vec<&str> = path.split('/').collect();
+    anyhow::ensure!(
+        !path.is_empty()
+            && !path.contains('\0')
+            && parts.iter().all(|p| !p.is_empty() && *p != "." && *p != ".."),
+        "{path:?} is not a path inside the checkout: relative, `/`-separated, with no empty, `.` or \
+         `..` component"
+    );
+    Ok(parts)
+}
+
+/// Text when it is UTF-8 with no NUL byte, else binary.
+fn classify(bytes: Vec<u8>, size: u64) -> Side {
+    if bytes.contains(&0) {
+        return Side::Binary { size };
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Side::Text { text, size },
+        Err(_) => Side::Binary { size },
+    }
+}
+
+/// The most bytes of a link's target shown.
+const LINK_MAX: usize = 4096;
+
+/// `parts` under `top` in the work tree, opened a directory at a time with `O_NOFOLLOW`.
+fn work_side(top: &Path, parts: &[&str], max: usize) -> Result<Side> {
+    use rustix::fs::{openat, statat, AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut at = rustix::fs::open(top, dir_flags, Mode::empty())
+        .with_context(|| format!("opening {}", top.display()))?;
+    let (last, dirs) = parts.split_last().context("an empty path")?;
+    for part in dirs {
+        match openat(&at, *part, dir_flags, Mode::empty()) {
+            Ok(fd) => at = fd,
+            Err(Errno::NOENT) => return Ok(Side::Absent),
+            // A link (`ELOOP`, or `ENOTDIR` with `O_DIRECTORY`), or not a directory at all.
+            Err(Errno::LOOP | Errno::NOTDIR) => return Ok(Side::Other),
+            Err(e) => {
+                return Err(e).with_context(|| format!("opening {part:?} under {}", top.display()))
+            }
+        }
+    }
+    let st = match statat(&at, *last, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(Side::Absent),
+        Err(e) => return Err(e).with_context(|| format!("reading {last:?}")),
+    };
+    match FileType::from_raw_mode(st.st_mode) {
+        FileType::Symlink => {
+            return Ok(match rustix::fs::readlinkat(&at, *last, Vec::new()) {
+                Ok(target) => {
+                    let mut bytes = target.into_bytes();
+                    bytes.truncate(LINK_MAX);
+                    Side::Link {
+                        target: String::from_utf8_lossy(&bytes).into_owned(),
+                    }
+                }
+                Err(_) => Side::Other,
+            })
+        }
+        FileType::RegularFile => {}
+        _ => return Ok(Side::Other),
+    }
+    // Opened only once it was seen to be a regular file, and held to it after: nothing swapped in
+    // between (a FIFO, a link) is read.
+    let fd = match openat(
+        &at,
+        *last,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(Side::Absent),
+        Err(Errno::LOOP) => return Ok(Side::Other),
+        Err(e) => return Err(e).with_context(|| format!("opening {last:?}")),
+    };
+    let mut file = fs::File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(Side::Other);
+    }
+    let size = meta.len();
+    let cap = u64::try_from(max).unwrap_or(u64::MAX);
+    if size > cap {
+        return Ok(Side::TooLarge { size });
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut file, cap.saturating_add(1)),
+        &mut bytes,
+    )?;
+    if bytes.len() > max {
+        return Ok(Side::TooLarge {
+            size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        });
+    }
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    Ok(classify(bytes, size))
+}
+
+/// `path` in commit `base`, read in a throwaway repository: the commit, its tree, each tree on the
+/// way down and the entry itself are copied from the first of `sources` that holds them, each named
+/// there by its own hash, and the entry is then looked up there — so what the source's own lookup
+/// said is never what is shown.
+fn base_side(sources: &[PathBuf], base: &str, path: &str, max: usize) -> Result<Side> {
+    let sha256 = base.len() == 64;
+    let parts = rel_parts(path)?;
+    let repo = DiffRepo::new(sha256)?;
+    for source in sources {
+        let mut ids = vec![base.to_owned()];
+        if let Some(tree) = object_id(source, &format!("{base}^{{tree}}"))? {
+            ids.push(tree);
+            for k in 1..=parts.len() {
+                match object_id(source, &format!("{base}:{}", parts[..k].join("/")))? {
+                    Some(id) => ids.push(id),
+                    None => break,
+                }
+            }
+        }
+        // The last id may be a submodule's commit, which this repository does not hold: the entry's
+        // mode says what it is, and nothing of it is read.
+        let packed = pack_into(&repo, source, id_list(&ids), sha256)?
+            || (ids.len() > 2 && pack_into(&repo, source, id_list(&ids[..ids.len() - 1]), sha256)?);
+        if !packed {
+            continue;
+        }
+        if let Some(side) = entry_side(&repo, base, path, max, sha256)? {
+            return Ok(side);
+        }
+    }
+    anyhow::bail!(
+        "the base {base} is not in {} (or its objects do not match their names): fetch it on the \
+         host",
+        sources
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn id_list(ids: &[String]) -> Vec<u8> {
+    let mut list = ids.join("\n");
+    list.push('\n');
+    list.into_bytes()
+}
+
+/// The object `spec` names in `source` (replace refs off), or `None`. Untrusted: only a name to
+/// copy by, which the throwaway repository then holds to the object's own hash.
+fn object_id(source: &Path, spec: &str) -> Result<Option<String>> {
+    let args = ["rev-parse", "--verify", "--quiet", spec];
+    checked(source, &args)?;
+    let out = git_cmd(source, &args)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .context("running `git rev-parse`")?;
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    Ok((out.status.success() && is_oid(&id)).then_some(id))
+}
+
+/// `path`'s entry in `base`, looked up in `repo`. `None` when `repo` lacks an object the lookup
+/// needs (ask the next source); [`Side::Absent`] when the base's genuine trees have no such entry.
+fn entry_side(
+    repo: &DiffRepo,
+    base: &str,
+    path: &str,
+    max: usize,
+    sha256: bool,
+) -> Result<Option<Side>> {
+    let ls = repo
+        .cmd(&["ls-tree", "-z", base, "--", path], sha256)?
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .context("running `git ls-tree`")?;
+    if !ls.status.success() {
+        return Ok(None);
+    }
+    // `<mode> <type> <id>\t<path>`, NUL-ended.
+    let entry = ls.stdout.split(|b| *b == 0).find_map(|rec| {
+        let tab = rec.iter().position(|b| *b == b'\t')?;
+        (&rec[tab + 1..] == path.as_bytes())
+            .then(|| String::from_utf8_lossy(&rec[..tab]).into_owned())
+    });
+    let Some(entry) = entry else {
+        return Ok(Some(Side::Absent));
+    };
+    let mut fields = entry.split(' ');
+    let (Some(mode), Some(kind), Some(id)) = (fields.next(), fields.next(), fields.next()) else {
+        return Ok(Some(Side::Other));
+    };
+    if kind != "blob" || !is_oid(id) {
+        return Ok(Some(Side::Other));
+    }
+    let blob = |cap: usize| -> Result<Option<Vec<u8>>> {
+        let out = repo
+            .cmd(&["cat-file", "blob", id], sha256)?
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .context("running `git cat-file`")?;
+        let mut bytes = out.stdout;
+        bytes.truncate(cap);
+        Ok(out.status.success().then_some(bytes))
+    };
+    if mode == "120000" {
+        return Ok(blob(LINK_MAX)?.map(|t| Side::Link {
+            target: String::from_utf8_lossy(&t).into_owned(),
+        }));
+    }
+    let sized = repo
+        .cmd(&["cat-file", "-s", id], sha256)?
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .context("running `git cat-file -s`")?;
+    let Some(size) = sized
+        .status
+        .success()
+        .then(|| {
+            String::from_utf8_lossy(&sized.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    if size > u64::try_from(max).unwrap_or(u64::MAX) {
+        return Ok(Some(Side::TooLarge { size }));
+    }
+    Ok(blob(max)?.map(|bytes| classify(bytes, size)))
+}
+
+#[cfg(test)]
+mod tests;

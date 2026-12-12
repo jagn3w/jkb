@@ -10,6 +10,7 @@ mod agent_cli;
 mod archive;
 mod atomic;
 mod closed_stdout;
+mod code_cli;
 mod commands;
 mod design_cli;
 mod design_export;
@@ -270,6 +271,12 @@ enum Command {
     Exec {
         #[command(subcommand)]
         cmd: exec_cli::ExecCmd,
+    },
+    /// What Code Factory's Code tab reads of git, on the host: a repository's worktrees, a
+    /// checkout's changed files against a verified base, one file's two sides. Opens no database.
+    Code {
+        #[command(subcommand)]
+        cmd: code_cli::CodeCmd,
     },
     /// The message queue: topics, sends, NDJSON subscriptions (design r3.2 Q6).
     Mq {
@@ -1841,6 +1848,11 @@ fn run(cli: Cli) -> Result<()> {
             return done;
         }
     }
+    // `jkb code` is git and the files themselves, likewise: Code Factory's Code tab runs it on the
+    // host.
+    if let Command::Code { cmd } = &cli.command {
+        return code_cli::run(cmd, cli.json);
+    }
 
     // (2) With JKB_REMOTE set this process must never open a database — on the dev container's
     // kernel that is the host's `jkb.db`, which a process on each side of the bind corrupts — so
@@ -2041,7 +2053,7 @@ fn run(cli: Cli) -> Result<()> {
             rbac_cli::workflow(&jkb_api::LocalBackend::new(db).with_actor("cli"), cmd, json)
         }
         Command::Attest { .. } => unreachable!("dispatched before the database is opened"),
-        Command::Serve { .. } | Command::Service { .. } => {
+        Command::Serve { .. } | Command::Service { .. } | Command::Code { .. } => {
             unreachable!("dispatched before the database is opened")
         }
         Command::Guide => {

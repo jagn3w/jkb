@@ -8,7 +8,11 @@
 
 import type {
   BaseAnswer,
+  ChangesAnswer,
   DiffAnswer,
+  FileSide,
+  FileSidesAnswer,
+  WorktreesAnswer,
   ExecPin,
   ExecView,
   ContainerAction,
@@ -70,6 +74,11 @@ export const BRIDGE_CHANNELS = {
   execUnsubscribe: "jkb:exec:unsubscribe",
   /** main → renderer: a run request was made or moved, or the feed's standing changed. */
   execEvent: "jkb:exec:event",
+  codeList: "jkb:code:list",
+  codeRead: "jkb:code:read",
+  codeWorktrees: "jkb:code:worktrees",
+  codeChanges: "jkb:code:changes",
+  codeFile: "jkb:code:file",
 } as const;
 
 /** What the renderer may know about where it runs. Nothing secret: no token, no token path. */
@@ -374,4 +383,45 @@ export interface JkbBridge {
   readonly sessions: SessionsBridge;
   /** Running run requests. */
   readonly exec: ExecBridge;
+  /** The Code tab's reads. */
+  readonly code: CodeBridge;
+}
+
+/** A directory entry, as the file tree shows it. A link says where it leads, and is never listed through. */
+export interface CodeEntry {
+  readonly name: string;
+  readonly kind: "dir" | "file" | "link" | "other";
+  /** For a link: what it resolves to, or `outside` (out of the directory: not followed) or `missing`. */
+  readonly leadsTo?: "dir" | "file" | "other" | "outside" | "missing";
+}
+
+/** A directory's entries, sorted by name. */
+export interface CodeListing {
+  readonly entries: readonly CodeEntry[];
+  readonly truncated: boolean;
+}
+
+/** The changed files and the base they were read against — or why no base could be verified. */
+export type CodeChangesAnswer = ChangesAnswer | { readonly state: "unverified"; readonly message: string };
+
+/**
+ * `window.jkb.code`: what the Code tab reads (the Code tab design). The window never reads the disk:
+ * it names a directory under the repos directory (either side's spelling) and paths in it. Main
+ * reads the files, refusing a path that leads out of the directory; the host `jkb` reads git
+ * (`jkb code`), never a raw `git` in main.
+ */
+export interface CodeBridge {
+  /** The entries of directory `rel` (`""`: the directory itself) of `dir`. */
+  list(dir: string, rel: string): Promise<TerminalResult<CodeListing>>;
+  /** File `rel` of `dir`: its text, or what it is when it is not drawn. */
+  read(dir: string, rel: string): Promise<TerminalResult<FileSide>>;
+  /** The worktrees of the repository `dir` is in. */
+  worktrees(dir: string): Promise<TerminalResult<WorktreesAnswer>>;
+  /**
+   * The files `dir` changes, with their status: against `base` as given (the base a review used),
+   * or, without one, against where its `HEAD` left the verified default branch.
+   */
+  changes(dir: string, base?: string): Promise<TerminalResult<CodeChangesAnswer>>;
+  /** One file's two sides: the work tree's, and `base`'s (at `oldPath` for a rename) when given. */
+  file(dir: string, path: string, oldPath?: string, base?: string): Promise<TerminalResult<FileSidesAnswer>>;
 }

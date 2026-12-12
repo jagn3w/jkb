@@ -95,6 +95,13 @@ const bridge: JkbBridge = {
       };
     },
   },
+  code: {
+    list: (dir, rel) => ipcRenderer.invoke(BRIDGE_CHANNELS.codeList, dir, rel),
+    read: (dir, rel) => ipcRenderer.invoke(BRIDGE_CHANNELS.codeRead, dir, rel),
+    worktrees: (dir) => ipcRenderer.invoke(BRIDGE_CHANNELS.codeWorktrees, dir),
+    changes: (dir, base) => ipcRenderer.invoke(BRIDGE_CHANNELS.codeChanges, dir, base),
+    file: (dir, path, oldPath, base) => ipcRenderer.invoke(BRIDGE_CHANNELS.codeFile, dir, path, oldPath, base),
+  },
 };
 
 contextBridge.exposeInMainWorld("jkb", bridge);

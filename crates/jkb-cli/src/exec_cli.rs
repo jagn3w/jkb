@@ -558,7 +558,7 @@ impl PinRefusal {
 }
 
 /// Whether an error of type `T` is anywhere in `e`'s chain.
-fn in_chain<T: std::error::Error + 'static>(e: &anyhow::Error) -> bool {
+pub(crate) fn in_chain<T: std::error::Error + 'static>(e: &anyhow::Error) -> bool {
     e.chain().any(<dyn std::error::Error>::is::<T>)
 }
 

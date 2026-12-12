@@ -114,7 +114,8 @@ function isStringArray(v: unknown): v is string[] {
   return Array.isArray(v) && v.every((s) => typeof s === "string");
 }
 
-function isPin(v: unknown): v is ExecPin {
+/** Whether `v` is a tree pin as `jkb` prints one. */
+export function isPin(v: unknown): v is ExecPin {
   const p = v as { head?: unknown; changes?: unknown } | null;
   return typeof p === "object" && p !== null && typeof p.head === "string" && typeof p.changes === "string";
 }
