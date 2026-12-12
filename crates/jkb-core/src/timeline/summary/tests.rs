@@ -871,3 +871,56 @@ fn a_subagent_end_is_checked_and_goes_with_its_session() {
         .unwrap();
     assert!(left.is_empty(), "{left:?}");
 }
+
+/// A subagent never outlives the process that ran it, so a resume does not bring one back whose stop
+/// was never recorded (review round 1: every subagent from before stops were recorded read "running"
+/// again once its session was resumed). One bound after the resume runs.
+#[test]
+fn a_resume_does_not_revive_a_subagent_whose_stop_was_never_recorded() {
+    let db = db();
+    let a = new_task(&db, "task:a", "Before");
+    let b = new_task(&db, "task:b", "After");
+    let bind_at = |c: &Connection, agent: &str, id: ItemId, at: i64| {
+        c.execute(
+            &format!(
+                "INSERT INTO agent_bindings (session, agent_id, item_id, bound_at)
+                 VALUES (?1, ?2, ?3, {})",
+                ISO.replace("?1", "?4")
+            ),
+            params![S1, agent, id.get(), at],
+        )
+        .unwrap();
+    };
+    with(&db, move |c, _| {
+        registry(c, S1, T0);
+        bind_at(c, "before", a, T0 + MIN);
+        // The first process ends, and the session is resumed by a second one.
+        c.execute(
+            "UPDATE claude_sessions SET ended_at = ?1, end_reason = 'exit' WHERE session = ?2",
+            params![T0 + 3 * MIN, S1],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO claude_sessions (session, pid, instance, cwd, started_at, start_source, seen_at)
+             VALUES (?1, '8', 'h', '/w', ?2, 'resume', ?2)",
+            params![S1, T0 + 4 * MIN],
+        )
+        .unwrap();
+        bind_at(c, "after", b, T0 + 5 * MIN);
+    });
+    let card = one(&db, hint(S1), Vec::new());
+    let ended: Vec<(Option<&str>, Option<i64>)> = card
+        .agents
+        .iter()
+        .map(|g| (g.agent_id.as_deref(), g.ended_ms))
+        .collect();
+    assert_eq!(
+        ended,
+        vec![
+            (None, None),
+            (Some("after"), None),
+            (Some("before"), Some(T0 + 3 * MIN))
+        ],
+        "the session is live again, but only the subagent bound in the live process runs"
+    );
+}
