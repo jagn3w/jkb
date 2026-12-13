@@ -236,8 +236,64 @@ test("the tab reads only through the bridge, and nothing in it edits", () => {
   const tab = fs.readFileSync(path.join(src, "tabs", "CodeTab.tsx"), "utf8");
   const editor = fs.readFileSync(path.join(src, "code", "editor.ts"), "utf8");
   for (const call of ["list", "read", "worktrees", "changes", "file"]) assert.match(tab, new RegExp(`window\\.jkb\\.code\\.${call}\\(`), call);
-  assert.doesNotMatch(tab, /window\.jkb\.(?!code\.)/, "no other bridge");
+  // The pin banner's check is the one other read: nothing here previews, re-checks or runs a request.
+  assert.match(tab, /window\.jkb\.exec\.pin\(reviewId\)/);
+  assert.doesNotMatch(tab, /window\.jkb\.(?!code\.|exec\.pin\()/, "no other bridge");
   assert.match(editor, /EditorState\.readOnly\.of\(true\)/, "read-only");
   assert.match(editor, /mergeControls: false/, "no accept or reject in the unified diff");
   assert.doesNotMatch(editor, /revertControls/, "nor a revert in the side-by-side one");
+});
+
+// ---- reached from a review ----------------------------------------------------------------------
+
+test("a review's path is found in Code's changes, a rename's old side through the rename", () => {
+  const index = m.indexChanges(changes);
+  assert.equal(m.changeFor(index, "src/main.rs").status, "M");
+  // The review lists renames off: README deleted, README.md added. Both open the rename.
+  assert.equal(m.changeFor(index, "README").path, "README.md");
+  assert.equal(m.changeFor(index, "README.md").status, "R");
+  assert.equal(m.changeFor(index, "Cargo.toml"), undefined, "an unchanged path has no change");
+  assert.deepEqual(m.ancestors("src/new/mod.rs"), ["src", "src/new"]);
+  assert.deepEqual(m.ancestors("README.md"), []);
+});
+
+test("a review's directory names its repository for the picker", () => {
+  assert.equal(m.repoOf("/Users/me/repos/jkb/.claude/worktrees/x", "/Users/me/repos/"), "jkb");
+  assert.equal(m.repoOf("/Users/me/repos/jkb", "/Users/me/repos"), "jkb");
+  assert.equal(m.repoOf("/Users/me/repos", "/Users/me/repos"), undefined);
+  assert.equal(m.repoOf("/Users/me/reposx/jkb", "/Users/me/repos"), undefined, "a sibling folder is not under it");
+});
+
+test("the pin banner says whether the directory still matches, and that Run will refuse when it does not", () => {
+  const at = new Date(2026, 11, 13, 14, 2).getTime();
+  assert.deepEqual(m.pinBanner("exec-7", { kind: "checked", check: { state: "match", checkedAt: at } }), {
+    tone: "match",
+    text: "Matches the request's pin, checked 14:02",
+  });
+  assert.deepEqual(m.pinBanner("exec-7", { kind: "checked", check: { state: "differs", checkedAt: at } }), {
+    tone: "changed",
+    text: "Changed since the request's pin, checked 14:02: Run will refuse it",
+  });
+  assert.match(m.pinBanner("exec-7", { kind: "checked", check: { state: "not_pending", requestState: "finished", checkedAt: at } }).text, /^exec-7 is finished, so nothing waits to run/);
+  assert.match(m.pinBanner("exec-7", { kind: "checked", check: { state: "unchecked", message: "docker not found", checkedAt: at } }).text, /could not be checked at 14:02: docker not found/);
+  assert.equal(m.pinBanner("exec-7", { kind: "checking" }).tone, "unknown", "never green before a check came back");
+  assert.equal(m.pinBanner("exec-7", { kind: "failed", error: "x" }).tone, "unknown");
+});
+
+test("a review opens Code at its directory and base, and Code has no Run", () => {
+  const pane = fs.readFileSync(path.join(src, "executions", "RequestsPane.tsx"), "utf8");
+  // Each changed path opens its diff, and Open in Code the whole change, against the review's base.
+  assert.match(pane, /nav\.openCode\(\{ dir: diff\.top, base: diff\.against, \.\.\.\(path === undefined \? \{\} : \{ path \}\), review: \{ id: request\.id, session: request\.session \} \}\)/);
+  assert.match(pane, /onClick=\{\(\) => onCode\(diff, f\.path\)\}/, "each path");
+  assert.match(pane, /onClick=\{\(\) => onCode\(diff\)\}>\s*Open in Code/, "the whole change");
+  // The whole patch stays in the review, folded: a details element that is not open.
+  assert.match(pane, /<details className="request-patch">\s*<summary>\s*<Explained text=\{EXPLAIN\.requests\.wholePatch\}>Show the whole patch<\/Explained>\s*<\/summary>\s*<DiffPre patch=\{diff\.patch\} \/>/);
+  const tab = fs.readFileSync(path.join(src, "tabs", "CodeTab.tsx"), "utf8");
+  assert.match(tab, /window\.jkb\.code\.changes\(dir, reviewBase\)/, "read against the base the review used");
+  assert.match(tab, /nav\.openSession\(review\.session, \{ request: \{ kind: "review", id: review\.id \} \}\)/, "Back to exec-N opens the review's tab");
+  assert.match(tab, /Back to \{id\}/);
+  assert.doesNotMatch(tab, />\s*Run\s*</, "no Run in Code");
+  // Shown again after Code, the review re-checks its preview before Run is enabled.
+  const sessions = fs.readFileSync(path.join(src, "tabs", "SessionsTab.tsx"), "utf8");
+  assert.match(sessions, /hidden=\{page !== requestKey\(tab\.id\) \|\| !shown\}/);
 });

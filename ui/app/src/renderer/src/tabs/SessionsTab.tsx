@@ -759,7 +759,9 @@ export function SessionsTab(): React.JSX.Element {
               <RequestPage
                 key={tab.id}
                 tab={tab}
-                hidden={page !== requestKey(tab.id)}
+                // Hidden too while another tab is on screen: a review the operator comes back to (from
+                // the Code tab, say) re-checks its preview before Run is enabled again.
+                hidden={page !== requestKey(tab.id) || !shown}
                 open={requests.open}
                 onClose={() => setView((v) => closeRequestTab(v, row.session, tab.id))}
                 onShows={(shows) => setView((v) => withRequestTab(v, row.session, shows))}

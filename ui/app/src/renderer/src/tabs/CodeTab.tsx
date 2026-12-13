@@ -9,19 +9,27 @@ import { CodeViewer, type ViewerContent } from "../code/CodeViewer";
 import {
   DIFF_LAYOUT_KEY,
   NO_CHANGES,
+  PIN_RECHECK_MS,
+  ancestors,
   baseName,
+  changeFor,
   checkoutChoices,
   indexChanges,
   opensAs,
   parseDiffLayout,
+  pinBanner,
   repoChoices,
+  repoOf,
   statusLetter,
   type CheckoutChoice,
   type DiffLayout,
+  type PinState,
   type TreeEntry,
 } from "../code/model";
+import { useNavigation } from "../navigation";
 import { useTerminals } from "../terminal/TerminalProvider";
 import type { CodeChangesAnswer } from "../../../shared/bridge";
+import { hostPathOf } from "../../../shared/terminal";
 
 /** Where the last repository and checkout picked are kept, so the tab reopens on them. */
 const REPO_KEY = "jkb.app.code.repo";
@@ -49,8 +57,26 @@ type Repos = { readonly kind: "loading" } | { readonly kind: "listed"; readonly 
 /** A repository's checkouts, or why they could not be listed. */
 type Checkouts = { readonly kind: "loading" } | { readonly kind: "listed"; readonly choices: readonly CheckoutChoice[] } | { readonly kind: "failed"; readonly error: string };
 
-/** The changed files of the checkout open, or why there are none to show. */
-type Changes = { readonly kind: "loading" } | { readonly kind: "answered"; readonly answer: CodeChangesAnswer } | { readonly kind: "failed"; readonly error: string };
+/**
+ * The changed files of the checkout open, or why there are none to show; `epoch` is the reading the
+ * answer belongs to, so a path asked for by a review is looked up in that reading's changes only.
+ */
+type Changes =
+  | { readonly kind: "loading" }
+  | { readonly kind: "answered"; readonly answer: CodeChangesAnswer; readonly epoch: number }
+  | { readonly kind: "failed"; readonly error: string; readonly epoch: number };
+
+/**
+ * A review's change open in the tab (the Code tab design, "Reached from a review"): the request's
+ * directory, read against the base its review used, until a repository or checkout is picked.
+ */
+interface ReviewOpen {
+  readonly id: string;
+  readonly session: string;
+  /** The directory, in the host's spelling. */
+  readonly dir: string;
+  readonly base: string;
+}
 
 /** The file chosen in the tree, and whether it shows as its diff or the whole file. */
 interface Chosen {
@@ -67,13 +93,23 @@ interface Chosen {
  *
  * The window never reads the disk: main reads the files (`window.jkb.code.list`/`read`), refusing a
  * path that leads out of the directory, and the host jkb reads git (`worktrees`/`changes`/`file`).
+ *
+ * A review opens its change here (`navigation.openCode`): the request's directory against the base
+ * the review used, the changed files shown, and one path's diff when it names one. A banner says
+ * whether the directory still matches the request's pin, checked again while the tab is on screen,
+ * and *Back to exec-N* returns to the review. Run stays in the review: nothing here enables it.
  */
 export function CodeTab(): React.JSX.Element {
   const { roots } = useTerminals();
+  const nav = useNavigation();
   const [repos, setRepos] = useState<Repos>({ kind: "loading" });
   const [repo, setRepo] = useState<string | undefined>(() => stored(REPO_KEY));
   const [checkouts, setCheckouts] = useState<Checkouts>({ kind: "loading" });
-  const [dir, setDir] = useState<string | undefined>(undefined);
+  /** The checkout picked; a review's directory is shown in its place while one is open. */
+  const [picked, setPicked] = useState<string | undefined>(undefined);
+  const [review, setReview] = useState<ReviewOpen | undefined>(undefined);
+  const dir = review?.dir ?? picked;
+  const reviewBase = review?.base;
   const [listings, setListings] = useState<ReadonlyMap<string, ListingState>>(new Map());
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   const [changes, setChanges] = useState<Changes>({ kind: "loading" });
@@ -124,7 +160,7 @@ export function CodeTab(): React.JSX.Element {
         // The checkout open stays open (a Refresh); else the one last picked, else the first.
         const remembered = stored(CHECKOUT_KEY);
         const has = (path: string | undefined): boolean => choices.some((c) => c.path === path);
-        setDir((was) => (has(was) ? was : has(remembered) ? remembered : choices[0]?.path));
+        setPicked((was) => (has(was) ? was : has(remembered) ? remembered : choices[0]?.path));
       },
       (e: unknown) => live && setCheckouts({ kind: "failed", error: String(e) }),
     );
@@ -140,6 +176,28 @@ export function CodeTab(): React.JSX.Element {
   const shownDir = useRef<string | undefined>(undefined);
   const openNow = useRef(open);
   openNow.current = open;
+  /**
+   * The path a review asked to open, found in the changes once they are read: `epoch` is unset until
+   * the reading that will answer it starts, so the last reading's changes are never searched for it.
+   */
+  const want = useRef<{ readonly path: string; epoch?: number } | undefined>(undefined);
+
+  // A review's change asked for (`navigation.openCode`): its directory, against its base, the changed
+  // files shown. Read afresh, as a Refresh would: Code shows the directory as it is now.
+  const seenRequest = useRef<number | undefined>(undefined);
+  const codeRequest = nav.codeRequest;
+  useEffect(() => {
+    if (codeRequest === undefined || roots === undefined || seenRequest.current === codeRequest.seq) return;
+    seenRequest.current = codeRequest.seq;
+    const at = hostPathOf(codeRequest.dir, roots) ?? codeRequest.dir;
+    want.current = codeRequest.path === undefined ? undefined : { path: codeRequest.path };
+    setReview({ id: codeRequest.review.id, session: codeRequest.review.session, dir: at, base: codeRequest.base });
+    setChangedOnly(true);
+    // The repository picker names the review's repository; nothing is remembered for next time.
+    const name = repoOf(at, roots.hostRepos);
+    if (name !== undefined) setRepo(name);
+    setGeneration((g) => g + 1);
+  }, [codeRequest, roots]);
 
   const ensure = useCallback((at: string, path: string) => {
     if (requested.current.has(path)) return;
@@ -171,15 +229,18 @@ export function CodeTab(): React.JSX.Element {
     ensure(dir, "");
     if (!fresh) for (const path of openNow.current) ensure(dir, path);
     let live = true;
+    const mine = epoch.current;
+    if (want.current !== undefined) want.current.epoch = mine;
     setChanges({ kind: "loading" });
-    window.jkb.code.changes(dir).then(
-      (r) => live && setChanges(r.ok ? { kind: "answered", answer: r.value } : { kind: "failed", error: r.error }),
-      (e: unknown) => live && setChanges({ kind: "failed", error: String(e) }),
+    // A review's directory is read against the base its review used; any other against its fork point.
+    window.jkb.code.changes(dir, reviewBase).then(
+      (r) => live && setChanges(r.ok ? { kind: "answered", answer: r.value, epoch: mine } : { kind: "failed", error: r.error, epoch: mine }),
+      (e: unknown) => live && setChanges({ kind: "failed", error: String(e), epoch: mine }),
     );
     return () => {
       live = false;
     };
-  }, [dir, generation, ensure]);
+  }, [dir, reviewBase, generation, ensure]);
 
   // A folder opened is read the first time. Only a change of the open set runs this: a checkout
   // opened afresh shuts every folder first, so the last checkout's are never read in this one.
@@ -192,6 +253,18 @@ export function CodeTab(): React.JSX.Element {
   const listed = changes.kind === "answered" && changes.answer.state === "listed" ? changes.answer : undefined;
   const base = listed?.base;
   const index = useMemo(() => (listed === undefined ? NO_CHANGES : indexChanges(listed.files)), [listed]);
+
+  // The path a review asked for, once this reading's changes are in: its diff (through the rename when
+  // it is a rename's old side), or the file when there is nothing to compare it with.
+  useEffect(() => {
+    const w = want.current;
+    if (w === undefined || w.epoch === undefined || changes.kind === "loading" || changes.epoch !== w.epoch) return;
+    want.current = undefined;
+    const change = changeFor(index, w.path);
+    const path = change?.path ?? w.path;
+    setChosen({ path, change, view: opensAs(change, base) });
+    setOpen((o) => new Set([...o, ...ancestors(path)]));
+  }, [changes, index, base]);
 
   // The chosen file's content: its diff against the base, or the file as it is now.
   useEffect(() => {
@@ -221,15 +294,43 @@ export function CodeTab(): React.JSX.Element {
     };
   }, [dir, chosen, base, generation]);
 
+  // Picking a repository or a checkout leaves a review's change for what was picked.
   const pickRepo = useCallback((name: string) => {
     store(REPO_KEY, name);
+    want.current = undefined;
+    setReview(undefined);
     setRepo(name);
   }, []);
 
   const pickCheckout = useCallback((path: string) => {
     store(CHECKOUT_KEY, path);
-    setDir(path);
+    want.current = undefined;
+    setReview(undefined);
+    setPicked(path);
   }, []);
+
+  // The banner over a review's directory: its pin checked now, and again while the tab is on screen.
+  const [pin, setPin] = useState<PinState>({ kind: "checking" });
+  const reviewId = review?.id;
+  const onScreen = nav.active === "code";
+  useEffect(() => {
+    if (reviewId === undefined || !onScreen) return undefined;
+    let live = true;
+    // Shown again, or another request's: nothing of the last check is shown as this one's.
+    setPin({ kind: "checking" });
+    const check = (): void => {
+      window.jkb.exec.pin(reviewId).then(
+        (r) => live && setPin(r.ok ? { kind: "checked", check: r.value } : { kind: "failed", error: r.error }),
+        (e: unknown) => live && setPin({ kind: "failed", error: String(e) }),
+      );
+    };
+    check();
+    const timer = window.setInterval(check, PIN_RECHECK_MS);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+    };
+  }, [reviewId, onScreen, generation]);
 
   const toggle = useCallback((path: string) => {
     setOpen((s) => {
@@ -289,14 +390,24 @@ export function CodeTab(): React.JSX.Element {
                   {c.main ? `${c.label} (the repository's own)` : `${c.label} — ${baseName(c.path)}`}
                 </option>
               ))}
+            {review !== undefined && !(checkouts.kind === "listed" && checkouts.choices.some((c) => c.path === review.dir)) && (
+              <option value={review.dir}>{`${review.id}'s directory — ${baseName(review.dir)}`}</option>
+            )}
           </select>
         </label>
         <button type="button" className="bar-button" disabled={dir === undefined} onClick={refresh} aria-description={EXPLAIN.code.refresh}>
           Refresh
         </button>
         <span className="spacer" />
-        <ChangesNote changes={changes} />
+        <ChangesNote changes={changes} review={review?.id} />
       </header>
+      {review !== undefined && (
+        <PinBannerBar
+          id={review.id}
+          pin={pin}
+          onBack={() => nav.openSession(review.session, { request: { kind: "review", id: review.id } })}
+        />
+      )}
       {repos.kind === "failed" && <p className="code-note code-error">The repositories could not be listed: {repos.error}</p>}
       {repos.kind === "listed" && repos.names.length === 0 && <p className="code-note muted">There are no repositories in {reposDir}.</p>}
       {checkouts.kind === "failed" && <p className="code-note code-error">Its checkouts could not be listed: {checkouts.error}</p>}
@@ -396,8 +507,26 @@ export function CodeTab(): React.JSX.Element {
   );
 }
 
+/**
+ * The banner over a review's directory (the Code tab design, "Reached from a review"): whether it
+ * still matches the request's pin, and *Back to exec-N*, which opens the request's review. It has no
+ * Run: Run is the review's alone, gated by its own re-check.
+ */
+function PinBannerBar({ id, pin, onBack }: { readonly id: string; readonly pin: PinState; readonly onBack: () => void }): React.JSX.Element {
+  const banner = pinBanner(id, pin);
+  return (
+    <p className="code-pin-banner" data-tone={banner.tone} role="status">
+      <Explained text={EXPLAIN.code.pinBanner(id)}>{banner.text}</Explained>
+      <span className="spacer" />
+      <button type="button" className="link" data-leaves onClick={onBack} aria-description={EXPLAIN.code.backToReview(id)}>
+        Back to {id}
+      </button>
+    </p>
+  );
+}
+
 /** What the changes are against, or why none are shown, at the bar's end. */
-function ChangesNote({ changes }: { readonly changes: Changes }): React.JSX.Element | null {
+function ChangesNote({ changes, review }: { readonly changes: Changes; readonly review: string | undefined }): React.JSX.Element | null {
   if (changes.kind === "loading") return null;
   if (changes.kind === "failed") {
     return (
@@ -410,7 +539,7 @@ function ChangesNote({ changes }: { readonly changes: Changes }): React.JSX.Elem
   switch (a.state) {
     case "listed":
       return (
-        <Explained text={EXPLAIN.code.base(a.base, a.tip !== undefined)} className="muted">
+        <Explained text={EXPLAIN.code.base(a.base, a.tip !== undefined, review)} className="muted">
           against {a.base.slice(0, 10)}
         </Explained>
       );

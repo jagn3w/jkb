@@ -330,6 +330,38 @@ test("a second run of one request is refused while the first is live, and after 
   assert.match(theirs.error, /finished, not pending/);
 });
 
+test("the Code tab's pin check says whether the directory still matches, and leaves the review's preview Run's to name", async () => {
+  const { d, h, runner, issued } = rig();
+  const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  const shown = (await runner.preview(row.id)).value;
+  const before = Date.now();
+  const checked = await runner.pinCheck(row.id);
+  assert.equal(checked.ok, true, checked.error);
+  assert.equal(checked.value.state, "match");
+  assert.ok(checked.value.checkedAt >= before, "checked now");
+  // It issued no nonce: the preview on the review's screen is still the one Run must name.
+  const ran = await runner.run(row.id, { hostDir: shown.hostDir, program: shown.program, preview: shown.nonce });
+  assert.equal(ran.ok, true, ran.error);
+  await until(() => row.state === "finished", "the finish");
+  assert.equal(issued.length, 1);
+  const after = await runner.pinCheck(row.id);
+  assert.deepEqual({ state: after.value.state, requestState: after.value.requestState }, { state: "not_pending", requestState: "finished" });
+  assert.equal((await runner.pinCheck("not an id")).ok, false);
+
+  // A tree that changed since: Run will refuse it, and the check itself refuses nothing.
+  const moved = home({ answer: { pin: OTHER_PIN } });
+  const other = rig({ h: moved });
+  const row2 = other.d.add({ dir: moved.repo, argv: ["/bin/true"] });
+  assert.equal((await other.runner.pinCheck(row2.id)).value.state, "differs");
+  assert.equal(row2.state, "pending", "a pin check changes nothing");
+  // A directory the host cannot reach is not checked, and says why.
+  const gone = other.d.add({ dir: path.join(moved.h, "repos", "nowhere"), argv: ["/bin/true"] });
+  const unchecked = (await other.runner.pinCheck(gone.id)).value;
+  assert.equal(unchecked.state, "unchecked");
+  assert.match(unchecked.message, /not a directory the host can reach/);
+  assert.equal(gone.state, "pending");
+});
+
 test("a pin that differs never opens a terminal, and the request ends refused", async () => {
   const h = home({ answer: { pin: OTHER_PIN } });
   const { d, runner, issued } = rig({ h });

@@ -11,6 +11,7 @@ import {
   backTitle,
   isBackKey,
   opensSubTab,
+  type CodeRequest,
   type DesignAt,
   type DesignRequest,
   type Navigation,
@@ -164,6 +165,7 @@ function Shell({
   const [timelineRequest, setTimelineRequest] = useState<TimelineRequest | undefined>(undefined);
   const [sessionRequest, setSessionRequest] = useState<SessionRequest | undefined>(undefined);
   const [setupRequest, setSetupRequest] = useState<SetupRequest | undefined>(undefined);
+  const [codeRequest, setCodeRequest] = useState<CodeRequest | undefined>(undefined);
   const { records } = useNeedsInput();
   const { need } = useContainerNeeds();
   const requests = useRequests();
@@ -245,10 +247,15 @@ function Shell({
         jump("setup");
       },
       setupRequest,
+      openCode: (at) => {
+        setCodeRequest((r) => ({ ...at, seq: (r?.seq ?? 0) + 1 }));
+        jump("code");
+      },
+      codeRequest,
       here: (place, exists) => history.report(place, exists),
       back,
     }),
-    [active, jump, askDesign, askTimeline, askSession, askSetup, designRequest, timelineRequest, sessionRequest, setupRequest, history, back],
+    [active, jump, askDesign, askTimeline, askSession, askSetup, designRequest, timelineRequest, sessionRequest, setupRequest, codeRequest, history, back],
   );
 
   // ⌘[ from anywhere in the window, ahead of any field or terminal that would take the key.

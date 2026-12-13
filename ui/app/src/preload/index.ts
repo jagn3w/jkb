@@ -83,6 +83,7 @@ const bridge: JkbBridge = {
     preview: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.execPreview, id),
     prefetched: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.execPrefetched, id),
     recheck: (id, nonce) => ipcRenderer.invoke(BRIDGE_CHANNELS.execRecheck, id, nonce),
+    pin: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.execPin, id),
     run: (id, shown) => ipcRenderer.invoke(BRIDGE_CHANNELS.execRun, id, shown),
     log: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.execLog, id),
     subscribe: () => ipcRenderer.invoke(BRIDGE_CHANNELS.execSubscribe),

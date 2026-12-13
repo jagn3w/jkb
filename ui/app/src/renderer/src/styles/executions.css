@@ -744,6 +744,22 @@ button.lanes-label:disabled {
   overflow: auto;
 }
 
+/* A changed path opens its diff in the Code tab: a link, still drawn in the list's monospace. */
+.request-file-open {
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.request-code {
+  margin: var(--space-1) 0;
+}
+
+.request-patch > summary {
+  cursor: pointer;
+  margin-top: var(--space-2);
+}
+
 .history-row {
   border-top: var(--hairline-width) solid var(--hairline);
   padding: var(--space-1) 0;

@@ -53,7 +53,7 @@ import {
   type Outcome,
 } from "@jkb/core";
 
-import type { ExecLog, ExecPreview, ExecRecheck, ExecStarted, ProgramFile } from "../shared/bridge";
+import type { ExecLog, ExecPinCheck, ExecPreview, ExecRecheck, ExecStarted, ProgramFile } from "../shared/bridge";
 import { containerPathOf, hostPathOf, parseSpec, type TerminalResult, type TerminalRoots, type TerminalSpec } from "../shared/terminal";
 import type { RunFile } from "./update";
 import { dockerSearchPath, PATH_KEEP_IN_HOME, type OnceHandle, type OnceRun } from "./terminals";
@@ -472,6 +472,31 @@ export class ExecRunner {
       return stop({ refuse: "tree_changed", error: `the directory moved while it was pinned (${hostDir}, then ${pin.dir})`, request, partial: prepared });
     }
     return { ok: true, value: prepared };
+  }
+
+  /**
+   * Whether request `id`'s directory still matches the pin it was asked with, checked now: the Code
+   * tab's banner over a review's directory (the Code tab design, "Reached from a review"). The
+   * directory is resolved and pinned exactly as Run's preparation does it, and the pin compared with
+   * the request's. Changes nothing: no preview is made and no nonce issued, so the preview on the
+   * review's screen is still the one Run must name, and Run's own re-check still decides.
+   */
+  async pinCheck(rawId: unknown): Promise<TerminalResult<ExecPinCheck>> {
+    const id = execId(rawId);
+    if (id === undefined) return { ok: false, error: `not a run request id: ${JSON.stringify(rawId)}` };
+    const p = await this.prepare(id);
+    const checkedAt = Date.now();
+    if (!p.ok) {
+      const { request, refuse, error } = p.stopped;
+      if (request !== undefined && request.state !== "pending") return { ok: true, value: { state: "not_pending", requestState: request.state, checkedAt } };
+      // The directory moved while it was pinned: Run refuses it as a changed tree.
+      if (refuse === "tree_changed") return { ok: true, value: { state: "differs", checkedAt } };
+      return { ok: true, value: { state: "unchecked", message: error, checkedAt } };
+    }
+    const { pin, request } = p.value;
+    // `prepare` stops on every other kind of pin answer, so this is a pin taken now.
+    const now = pin.kind === "pinned" ? pin.pin : undefined;
+    return { ok: true, value: { state: samePin(now, request.pin) ? "match" : "differs", checkedAt } };
   }
 
   /**

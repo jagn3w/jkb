@@ -7,8 +7,9 @@
 
 import type { CodeChange, CodeWorktree, WorktreesAnswer } from "@jkb/core";
 
-import type { CodeEntry, CodeListing } from "../../../shared/bridge";
+import type { CodeEntry, CodeListing, ExecPinCheck } from "../../../shared/bridge";
 import { hostPathOf, type TerminalRoots } from "../../../shared/terminal";
+import { clock } from "../executions/review";
 
 // ---- the picker -----------------------------------------------------------------------------------
 
@@ -275,4 +276,75 @@ export function parseDiffLayout(stored: string | null): DiffLayout {
  */
 export function opensAs(change: CodeChange | undefined, base: string | undefined): "diff" | "file" {
   return change !== undefined && base !== undefined ? "diff" : "file";
+}
+
+// ---- opened from a review ---------------------------------------------------------------------------
+//
+// The Code tab design, "Reached from a review": each path of a review opens its diff here, and *Open in
+// Code* the whole change — the request's directory, against the base the review used, the changed files
+// shown — under a banner saying whether the directory still matches the request's pin.
+
+/**
+ * The change a review's path is in Code: the change at that path, or the rename whose old side it is.
+ * The review lists paths with renames off (a rename is its old path deleted and its new path added),
+ * and Code finds renames, so a rename's old path is found through the rename.
+ */
+export function changeFor(index: ChangeIndex, path: string): CodeChange | undefined {
+  const at = index.files.get(path);
+  if (at !== undefined) return at;
+  for (const c of index.files.values()) if (c.oldPath === path) return c;
+  return undefined;
+}
+
+/** The folders that hold `path`, outermost first: what is opened so the file shows in the tree. */
+export function ancestors(path: string): readonly string[] {
+  const parts = path.split("/");
+  const out: string[] = [];
+  for (let i = 1; i < parts.length; i++) out.push(parts.slice(0, i).join("/"));
+  return out;
+}
+
+/** The repository a directory under the repos folder `reposDir` is in, as the picker names it. */
+export function repoOf(dir: string, reposDir: string): string | undefined {
+  const root = reposDir.replace(/\/+$/, "");
+  if (!dir.startsWith(`${root}/`)) return undefined;
+  const name = dir.slice(root.length + 1).split("/")[0];
+  return name === undefined || name === "" ? undefined : name;
+}
+
+/** What the banner over a review's directory last found: checking, the check, or why none came back. */
+export type PinState =
+  | { readonly kind: "checking" }
+  | { readonly kind: "checked"; readonly check: ExecPinCheck }
+  | { readonly kind: "failed"; readonly error: string };
+
+/** The banner's words, and its colour: the pin holds, it moved (Run will refuse), or neither is known. */
+export interface PinBanner {
+  readonly tone: "match" | "changed" | "unknown";
+  readonly text: string;
+}
+
+/** How often the banner checks the pin again while the Code tab is on screen. */
+export const PIN_RECHECK_MS = 10_000;
+
+/**
+ * The banner over a directory opened from request `id`'s review: whether the directory as it is now
+ * still matches the request's pin. Run stays the review's, gated by its own re-check: the banner only
+ * says what it found, and nothing in Code can enable Run.
+ */
+export function pinBanner(id: string, state: PinState): PinBanner {
+  if (state.kind === "checking") return { tone: "unknown", text: `Checking this directory against ${id}'s pin…` };
+  if (state.kind === "failed") return { tone: "unknown", text: `The pin could not be checked: ${state.error}` };
+  const c = state.check;
+  const at = clock(c.checkedAt);
+  switch (c.state) {
+    case "match":
+      return { tone: "match", text: `Matches the request's pin, checked ${at}` };
+    case "differs":
+      return { tone: "changed", text: `Changed since the request's pin, checked ${at}: Run will refuse it` };
+    case "not_pending":
+      return { tone: "unknown", text: `${id} is ${c.requestState}, so nothing waits to run: this is the directory as it is now, checked ${at}` };
+    case "unchecked":
+      return { tone: "unknown", text: `The pin could not be checked at ${at}: ${c.message}` };
+  }
 }

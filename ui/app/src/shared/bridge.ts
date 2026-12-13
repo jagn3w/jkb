@@ -69,6 +69,7 @@ export const BRIDGE_CHANNELS = {
   execPreview: "jkb:exec:preview",
   execPrefetched: "jkb:exec:prefetched",
   execRecheck: "jkb:exec:recheck",
+  execPin: "jkb:exec:pin",
   execLog: "jkb:exec:log",
   execSubscribe: "jkb:exec:subscribe",
   execUnsubscribe: "jkb:exec:unsubscribe",
@@ -283,6 +284,19 @@ export type ExecRecheck =
   | { readonly holds: true; readonly preview: ExecPreview }
   | { readonly holds: false; readonly changed: readonly string[]; readonly preview: ExecPreview };
 
+/**
+ * Whether a request's directory still matches the pin it was asked with (main's `ExecRunner.pinCheck`),
+ * as the Code tab's banner says it. Checked at `checkedAt` (ms since the epoch). It changes nothing:
+ * no preview is made, so the review's own preview is still the one Run must name.
+ * - `match`: the tree is the one pinned; `differs`: it changed since, and Run will refuse.
+ * - `not_pending`: the request is no longer waiting (`requestState`), so nothing is left to run.
+ * - `unchecked`: it could not be checked (`message` says why).
+ */
+export type ExecPinCheck =
+  | { readonly state: "match" | "differs"; readonly checkedAt: number }
+  | { readonly state: "not_pending"; readonly requestState: string; readonly checkedAt: number }
+  | { readonly state: "unchecked"; readonly message: string; readonly checkedAt: number };
+
 /** A program file as the queue shows it: read without following a link, capped. */
 export type ProgramFile = (
   | { readonly path: string; readonly kind: "file"; readonly text: string; readonly truncated: boolean }
@@ -342,6 +356,8 @@ export interface ExecBridge {
   prefetched(id: string): Promise<TerminalResult<ExecPreview | null>>;
   /** Re-check the preview on screen (`nonce`): the tree and the program file; recomputed if either moved. */
   recheck(id: string, nonce: string): Promise<TerminalResult<ExecRecheck>>;
+  /** Whether request `id`'s directory still matches its pin, checked now: the Code tab's banner. Changes nothing. */
+  pin(id: string): Promise<TerminalResult<ExecPinCheck>>;
   /**
    * Run request `id`, headless in main: what started, or why nothing did (refused, expired, already
    * run, a spawn that failed).

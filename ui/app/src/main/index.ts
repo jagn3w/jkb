@@ -478,6 +478,11 @@ function registerBridge(): void {
     assertTrusted(event);
     return execRunner.recheck(id, nonce);
   });
+  // The Code tab's pin banner: whether a request's directory still matches its pin. Changes nothing.
+  ipcMain.handle(BRIDGE_CHANNELS.execPin, (event, id: unknown) => {
+    assertTrusted(event);
+    return execRunner.pinCheck(id);
+  });
   ipcMain.handle(BRIDGE_CHANNELS.execRun, (event, id: unknown, shown: unknown) => {
     assertTrusted(event);
     return execRunner.run(id, shown);

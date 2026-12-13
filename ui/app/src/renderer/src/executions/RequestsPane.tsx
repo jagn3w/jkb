@@ -23,6 +23,7 @@ import {
 } from "@jkb/core";
 
 import type { ExecLog, ExecPreview, ExecStarted } from "../../../shared/bridge";
+import { useNavigation } from "../navigation";
 import { useJump } from "../sessions/jump";
 import type { Rail } from "../sessions/work";
 import { commandLine, dirTailShown, historyStatus, runDuration } from "./command";
@@ -321,6 +322,7 @@ export function ReviewRun({
   const requests = useRequests();
   const summary = useArgvSummary(request);
   const { jump } = useJump(request.session);
+  const nav = useNavigation();
   const view = requestView(request, Date.now());
   const [preview, setPreview] = useState<ExecPreview | undefined>(undefined);
   const [previewError, setPreviewError] = useState<string | undefined>(undefined);
@@ -527,7 +529,15 @@ export function ReviewRun({
             </ul>
           </div>
         )}
-        {request.state === "pending" && <Preview preview={preview} error={previewError} />}
+        {request.state === "pending" && (
+          <Preview
+            preview={preview}
+            error={previewError}
+            onCode={(diff, path) =>
+              nav.openCode({ dir: diff.top, base: diff.against, ...(path === undefined ? {} : { path }), review: { id: request.id, session: request.session } })
+            }
+          />
+        )}
         {started !== undefined && (
           <p className="request-started" role="status">
             Started, headless: <code>{started.argv.map(escapeArg).join(" ")}</code>. Its status is its row in the session's history.
@@ -591,10 +601,31 @@ export function ReviewRun({
   );
 }
 
-function Preview({ preview, error }: { readonly preview: ExecPreview | undefined; readonly error: string | undefined }): React.JSX.Element {
+/** A preview's diff as it was shown: what the Code tab opens, at its top and against its commit. */
+type ShownDiff = Extract<NonNullable<ExecPreview["diff"]>, { readonly state: "shown" }>;
+
+/**
+ * The preview: the verdict, the base, the program file and the diff. The diff is its list of changed
+ * paths, each opening its diff in the Code tab (the Code tab design, "Reached from a review"), and
+ * *Open in Code* opening the whole change there, against the base the review used; the whole patch
+ * stays here, folded under *Show the whole patch*.
+ */
+function Preview({
+  preview,
+  error,
+  onCode,
+}: {
+  readonly preview: ExecPreview | undefined;
+  readonly error: string | undefined;
+  /** Open the diff's directory in the Code tab, at one changed path when `path` names one. */
+  readonly onCode: (diff: ShownDiff, path?: string) => void;
+}): React.JSX.Element {
   if (error !== undefined) return <p className="request-said">Could not read what would run: {escapeArg(error)}</p>;
   if (preview === undefined) return <p className="muted">Pinning the tree and reading its diff…</p>;
   const { verdict, base, diff, programFile } = preview;
+  // The Code tab reads the directory the diff was read in, against the commit it was taken against:
+  // a diff that names neither cannot be opened there.
+  const codeable = diff?.state === "shown" && diff.top !== "" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(diff.against);
   return (
     <div className="request-preview">
       {verdict?.state === "changed" && <p className="request-verdict" role="alert">{escapeArg(verdict.message)}</p>}
@@ -643,13 +674,26 @@ function Preview({ preview, error }: { readonly preview: ExecPreview | undefined
             Diff of the <Explained text={EXPLAIN.requests.pin}>pinned tree</Explained> against {diff.against.slice(0, 12)}: {diff.files.length}
             {diff.filesTruncated ? "+" : ""} path{diff.files.length === 1 ? "" : "s"}
           </summary>
+          {codeable && (
+            <p className="request-code">
+              <button type="button" className="bar-button" data-leaves aria-description={EXPLAIN.requests.openInCode} onClick={() => onCode(diff)}>
+                Open in Code
+              </button>
+            </p>
+          )}
           <ul className="request-files">
             {diff.files.map((f, i) => (
               <li key={i}>
                 <Explained text={EXPLAIN.requests.fileStatus}>
                   <code className="file-status">{f.status}</code>
                 </Explained>{" "}
-                <code>{escapeArg(f.path)}</code>
+                {codeable ? (
+                  <button type="button" className="link request-file-open" data-leaves aria-description={EXPLAIN.requests.openPath(escapeArg(f.path))} onClick={() => onCode(diff, f.path)}>
+                    <code>{escapeArg(f.path)}</code>
+                  </button>
+                ) : (
+                  <code>{escapeArg(f.path)}</code>
+                )}
                 {f.status === "I" && <span className="muted"> tracked on the base, ignored here: outside the pin, not shown</span>}
               </li>
             ))}
@@ -665,7 +709,16 @@ function Preview({ preview, error }: { readonly preview: ExecPreview | undefined
               {diff.filesTruncated ? " Neither it nor the list of paths is complete." : " The list of paths above is complete."}
             </p>
           )}
-          {diff.patch === "" ? <p className="muted">No changes against the base.</p> : <DiffPre patch={diff.patch} />}
+          {diff.patch === "" ? (
+            <p className="muted">No changes against the base.</p>
+          ) : (
+            <details className="request-patch">
+              <summary>
+                <Explained text={EXPLAIN.requests.wholePatch}>Show the whole patch</Explained>
+              </summary>
+              <DiffPre patch={diff.patch} />
+            </details>
+          )}
         </details>
       )}
       {diff?.state === "no_repo" && <p className="muted">{NOT_IN_A_REPOSITORY}</p>}

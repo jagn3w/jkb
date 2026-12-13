@@ -65,6 +65,27 @@ export interface SessionRequest extends SessionAt {
 }
 
 /**
+ * Where in the Code tab a review's jump lands (the Code tab design, "Reached from a review"): the
+ * request's directory, against the base the review used, with the changed files shown — and one
+ * changed path's diff open, when `path` names one.
+ */
+export interface CodeAt {
+  /** The directory the review's diff was read in (its repository's top), in either side's spelling. */
+  readonly dir: string;
+  /** The commit the review's diff was taken against: a full commit id. */
+  readonly base: string;
+  /** A changed path, relative to `dir`, whose diff opens. */
+  readonly path?: string;
+  /** The request the review is of: the banner checks its pin, and *Back to exec-N* opens its review. */
+  readonly review: { readonly id: string; readonly session: string };
+}
+
+/** A request to show a review's change in the Code tab; `seq` as for a design. */
+export interface CodeRequest extends CodeAt {
+  readonly seq: number;
+}
+
+/**
  * A request to show one of the Setup tab's sections (the shell design, "Jumps land in their
  * section"): what opened the Workflows or the Container tab opens Setup there. `seq` as for a design.
  */
@@ -272,6 +293,13 @@ export interface Navigation {
   /** The last section asked for, which the Setup tab shows. */
   readonly setupRequest: SetupRequest | undefined;
   /**
+   * Show a review's change in the Code tab: a jump, recorded for *Back*. Its own *Back to exec-N*
+   * returns to the review's tab.
+   */
+  openCode(at: CodeAt): void;
+  /** The last review change asked for, which the Code tab opens. */
+  readonly codeRequest: CodeRequest | undefined;
+  /**
    * A tab says what it has selected now, and how to tell whether one of its places still exists:
    * what a jump away from it records, and what *Back* skips.
    */
@@ -291,6 +319,8 @@ export const NavigationContext = createContext<Navigation>({
   sessionRequest: undefined,
   openSetup: () => undefined,
   setupRequest: undefined,
+  openCode: () => undefined,
+  codeRequest: undefined,
   here: () => undefined,
   back: () => undefined,
 });

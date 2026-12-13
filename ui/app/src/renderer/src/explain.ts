@@ -234,6 +234,11 @@ export const EXPLAIN = {
       "The commit the diff is taken against could not be read from the repository itself, so it is the session's own word for it, which it could have changed.",
     outsidePin: "This file is not in the snapshot, so it can still change between your review and Run.",
     fileStatus: "How the path changed: A added, M modified, D deleted, R renamed, I ignored here but tracked on the base.",
+    /** A changed path in the review, which opens its diff in the Code tab. */
+    openPath: (path: string) => `Opens ${path}'s diff in the Code tab, against the same base, with the file around the change.`,
+    openInCode:
+      "Opens the whole change in the Code tab: this directory against the same base, the changed files listed, each file readable in full. Code shows the files as they are now; a banner says whether they still match the pin. Run stays here.",
+    wholePatch: "Every change as one patch, as the review has always shown it.",
     glyphs: "What the characters look like on screen, where some of them are hidden or look like others.",
     runByClick: "Run takes a click: the keyboard does not press it, so a stray Enter cannot run a command.",
     run: "Runs it, on a click: the keyboard does not press Run.",
@@ -327,11 +332,13 @@ export const EXPLAIN = {
     checkout:
       "Which copy of the repository's files to read: its own folder, or another copy checked out beside it for a branch. Only copies this machine can see are listed; one made in the container's private folders is not.",
     refresh: "Reads the folder, its changed files and the open file again. Code shows the files as they are now, not a copy.",
-    /** What the changes are measured against. */
-    base: (base: string, fork: boolean) =>
-      fork
-        ? `Changes are shown against commit ${base}: where this branch left the repository's main branch, as checked against its remote.`
-        : `Changes are shown against commit ${base}.`,
+    /** What the changes are measured against: for a review's change (`review`, its request), the review's base. */
+    base: (base: string, fork: boolean, review?: string) =>
+      review !== undefined
+        ? `Changes are shown against commit ${base}: the base ${review}'s review compared the run's files with.`
+        : fork
+          ? `Changes are shown against commit ${base}: where this branch left the repository's main branch, as checked against its remote.`
+          : `Changes are shown against commit ${base}.`,
     unverified: (why: string) =>
       `The repository's main branch could not be checked, so no changes are shown: there is nothing trusted to compare against.${detail(why)}`,
     changesFailed: (why: string) => `The changed files could not be read.${detail(why)}`,
@@ -352,6 +359,10 @@ export const EXPLAIN = {
         : "Shows the base on the left and the file now on the right. Remembered for every file.",
     viewDiff: "Shows what changed in this file since the base.",
     viewFile: "Shows the whole file as it is now.",
+    /** The banner over a directory opened from a review. */
+    pinBanner: (id: string) =>
+      `Code shows this directory as it is now, not a copy. When ${id} was asked for, its files were fingerprinted (its pin). This says whether they still match, checked again every few seconds while you look. If they changed, Run refuses the request. Run is only in the review, which checks again itself.`,
+    backToReview: (id: string) => `Opens ${id}'s review again, in its session, where Run is.`,
   },
 
   // ---- Container ------------------------------------------------------------------------------------------
