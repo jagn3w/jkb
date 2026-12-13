@@ -1,10 +1,15 @@
 //! *Ask a session…* (the Code tab design, "Ask a session about a selection"): selected text, in Code
 //! or in a design's document, sent to a Claude session with a question.
 //
-// The message is the operator's own words, so it goes in as the operator typing: into a running
-// session's terminal as one prompt, or as a new session's first prompt. It never goes through the
-// run-request inbox, which carries jkb's results to a session, not the operator's words. It carries
-// the reference first (the file, its lines and the commit, or the design, its version), then the
+// The message is the operator's own words, so it goes in as the operator typing: pasted into a running
+// session's input as one prompt, which the operator sends with their own Enter in its terminal, or as
+// a new session's first prompt. The app never presses Enter in a running session: Claude Code may be
+// showing a choice (a permission prompt, a question of its own) where an Enter picks an answer the
+// operator never saw, and nothing the app can read tells every such choice apart from its input
+// (operator decision, 2026-12-13, after two review rounds of guards that each missed one).
+//
+// It never goes through the run-request inbox, which carries jkb's results to a session, not the
+// operator's words. It carries the reference first (the file, its lines and the commit, or the design, its version), then the
 // selected text, then the question.
 //
 // Pure (no React, no DOM, no bridge), so every rule is pinned by tests.
@@ -21,12 +26,6 @@ import type { TerminalSpec } from "../../../shared/terminal";
  * too long to ask about, and the operator is told to select less rather than have it cut.
  */
 export const ASK_MAX_CHARS = 32_000;
-
-/**
- * How long after the pasted message its Enter is typed. Claude Code reads a paste as one piece of
- * text; the Enter is a key of its own, sent once the paste has arrived, as a person's would be.
- */
-export const ENTER_DELAY_MS = 150;
 
 /** The glyph *Ask a session…* carries beside a selection, in Code and in the Design document alike. */
 export const ASK_GLYPH = "➜";
@@ -138,101 +137,46 @@ export function askMessage(
   return { ok: true, message };
 }
 
-/** How a running session stands for an ask: at its prompt, asking to use a tool, or not known. */
-export type AskWaiting = { readonly kind: "prompt" } | { readonly kind: "permission"; readonly tool: string } | { readonly kind: "unknown" };
-
 /** A session the app is running that a question can be typed into. */
 export interface AskTarget {
   /** Its terminal. */
   readonly key: number;
   readonly session: string;
   readonly title: string;
-  readonly waiting: AskWaiting;
 }
 
 /**
  * The sessions this app is running that can be asked: each terminal of the Sessions pane running a
  * Claude session (it names one), whose program is running. A terminal still starting is left out: what
- * is typed before Claude reads its input would be lost or read by the shell. How each stands comes
- * from its notification, when it has one.
+ * is typed before Claude reads its input would be lost or read by the shell.
  */
-export function askTargets(entries: readonly TerminalEntry[], records: readonly NotifyRecord[]): AskTarget[] {
-  const bySession = new Map(records.map((r) => [r.session, r]));
+export function askTargets(entries: readonly TerminalEntry[]): AskTarget[] {
   return entries.flatMap((e): AskTarget[] => {
     const session = e.spec.sessionUuid;
     if (e.placement !== "pane" || session === undefined || e.status.kind !== "running") return [];
-    const record = bySession.get(session);
-    const waiting: AskWaiting =
-      record?.state === "awaiting_user"
-        ? { kind: "prompt" }
-        : record?.state === "awaiting_tool"
-          ? { kind: "permission", tool: record.tool === "" ? "a tool" : record.tool }
-          : { kind: "unknown" };
-    return [{ key: e.key, session, title: e.spec.title, waiting }];
+    return [{ key: e.key, session, title: e.spec.title }];
   });
 }
 
-/** The window's notification watch as an ask reads it: `useNeedsInput()`'s value, read at the moment. */
-export interface NotifyWatchState {
-  readonly records: readonly NotifyRecord[];
-  readonly loaded: boolean;
-  readonly problem: string | undefined;
+/**
+ * Why `session` is not typed into now, by its latest notification, or `undefined`. A courtesy, not a
+ * guard (the app presses no Enter, so a paste answers nothing): a session asking to allow a tool has
+ * that question up, and the operator answers it before asking another. Read through a getter at the
+ * paste (`typeQuestion`'s `blocked`), not once at the click.
+ */
+export function notifyBlocked(session: string, records: readonly NotifyRecord[]): string | undefined {
+  const record = records.find((r) => r.session === session);
+  return record?.state === "awaiting_tool"
+    ? `It is asking you to allow ${record.tool === "" ? "a tool" : record.tool}: answer that in its terminal first, or ask another session.`
+    : undefined;
 }
 
 /**
- * Why the notifications say `session` cannot be asked now, or `undefined` when they do not. A session
- * asking to use a tool has a choice on its screen, and the Enter that ends the question would answer
- * it: the operator answers that first. While the watch is not read (not loaded yet, or failing), a
- * session not known to be at its prompt may be asking without the app having heard, so it is not
- * typed into either.
- *
- * Read again at each step of typing (`typeQuestion`'s `blocked`), never once at the click: the record
- * of a prompt arrives after the prompt does.
+ * What the dialog says before a running session is asked: the question is typed into its input and
+ * waits there for the operator's own Enter, in its terminal, which the app switches to.
  */
-export function notifyBlocked(session: string, watch: NotifyWatchState): string | undefined {
-  const record = watch.records.find((r) => r.session === session);
-  if (record?.state === "awaiting_tool") {
-    return `It is asking you to allow ${record.tool === "" ? "a tool" : record.tool}: answer that in its terminal first, or ask another session.`;
-  }
-  if (record?.state === "awaiting_user") return undefined;
-  if (!watch.loaded || watch.problem !== undefined) {
-    return "The app is not reading the sessions' notifications now, so it cannot tell whether this session is asking you something: ask a new session, or type into its terminal yourself.";
-  }
-  return undefined;
-}
-
-/**
- * The lines of Claude Code's own choices: a permission prompt ("Do you want to proceed?", "Do you want
- * to make this edit to …?") and the numbered options under it ("❯ 1. Yes", "2. No, and tell Claude …"),
- * or a plan's "Would you like to proceed?". Read off the screen, so a prompt is seen the moment it is
- * drawn, before its notification has made the round trip. Broad on purpose: a line that only looks
- * like one makes the app hold the Enter back, which the operator can press; a missed one lets the
- * Enter pick an answer the operator never saw.
- */
-const CHOICE_LINES: readonly RegExp[] = [
-  /\bDo you want to\b[^?]*\?/,
-  /\bWould you like to proceed\b/,
-  /^[\s│|>❯›]*\d+\.\s+(Yes|No)\b/,
-];
-
-/** Whether `screen` (its visible lines) shows Claude Code asking the operator to choose. */
-export function choiceOnScreen(screen: readonly string[]): boolean {
-  return screen.some((line) => CHOICE_LINES.some((re) => re.test(line)));
-}
-
-/** What the app says when the screen shows a choice. */
-export const CHOICE_ON_SCREEN = "It is asking you to choose something on its screen: answer that in its terminal first, or ask another session.";
-
-/**
- * What the app says once the question is typed in, instead of waiting for an answer. A session at its
- * prompt reads it now; one in the middle of a turn reads it when the turn ends, as Claude Code does
- * with anything typed then.
- */
-export function sentWords(target: Pick<AskTarget, "title" | "waiting">): string {
-  return target.waiting.kind === "prompt"
-    ? `Typed into ${target.title}. It was waiting at its prompt, so it reads your question now.`
-    : `Typed into ${target.title}. If it is in the middle of a turn, it reads your question when that turn ends.`;
-}
+export const TYPED_WAITS =
+  "Your question is typed into the session's input, and the app switches to its terminal: press Enter there to send it. A session in the middle of a turn reads it when that turn ends.";
 
 /**
  * Start Claude with the message as its first prompt: `$1` the session uuid, `$2` the message. Both are
@@ -265,14 +209,7 @@ export interface Keyboard {
   bracketed(): boolean;
   /** Type `data` as keys into the program `id`, if it still runs there. */
   keys(id: number, data: string): void;
-  /** The lines its screen shows now. */
-  screen(): readonly string[];
-  /** Run `fn` after `ms`. */
-  later(fn: () => void, ms: number): void;
 }
-
-/** How the Enter after the paste went: pressed, or held back with why. */
-export type EnterOutcome = { readonly sent: true } | { readonly sent: false; readonly why: string };
 
 /**
  * `text` as a terminal pastes it to a program that asked for bracketed paste (xterm's own spelling):
@@ -284,43 +221,41 @@ export function bracketedPaste(text: string): string {
 }
 
 /**
- * Type `message` into a running session as one prompt: pasted whole, then Enter. The paste and the
- * Enter go only to the program that was asked.
- *
- * Nothing is typed into a program that has not asked for bracketed paste (it is not at Claude Code's
- * input, and would read each line as its own Enter). Bracketed paste cannot tell Claude Code's input
- * from a choice it is asking the operator to make, so before the paste AND again before the Enter —
- * a prompt can appear in between — the screen is read for a choice (`choiceOnScreen`) and `blocked`
- * is asked (the notifications as they stand then, `notifyBlocked`). Either stops the Enter: it would
- * pick an answer the operator never saw. `onEnter` says how the Enter went.
+ * Type `message` into a running session's input as one paste, and nothing else: no Enter, ever. The
+ * operator sends it with their own Enter in the session's terminal. Nothing is typed into a program
+ * that has not asked for bracketed paste (it is not at Claude Code's input, and would read each line
+ * as its own Enter), nor while `blocked` (the latest notifications, `notifyBlocked`) says why not.
  */
 export function typeQuestion(
   keyboard: Keyboard,
   message: string,
   blocked: () => string | undefined,
-  onEnter: (outcome: EnterOutcome) => void,
-): { readonly ok: true } | { readonly ok: false; readonly why: string } {
+): { readonly ok: true; readonly id: number } | { readonly ok: false; readonly why: string } {
   const id = keyboard.id();
   if (id === undefined) return { ok: false, why: "Its terminal is not running." };
   if (!keyboard.bracketed()) {
     return { ok: false, why: "It is not reading a prompt now (its program has not asked for pasted text), so nothing was typed." };
   }
-  const stop = (): string | undefined => (choiceOnScreen(keyboard.screen()) ? CHOICE_ON_SCREEN : blocked());
-  const before = stop();
-  if (before !== undefined) return { ok: false, why: `${before} Nothing was typed.` };
+  const why = blocked();
+  if (why !== undefined) return { ok: false, why: `${why} Nothing was typed.` };
   keyboard.keys(id, bracketedPaste(cleanText(message)));
-  keyboard.later(() => {
-    if (keyboard.id() !== id) {
-      onEnter({ sent: false, why: "Its program ended or was restarted before Enter was pressed, so the question was not sent." });
-      return;
-    }
-    const now = stop();
-    if (now !== undefined) {
-      onEnter({ sent: false, why: `${now} Your question was typed in, but Enter was not pressed: look at its terminal before you press it.` });
-      return;
-    }
-    keyboard.keys(id, "\r");
-    onEnter({ sent: true });
-  }, ENTER_DELAY_MS);
+  return { ok: true, id };
+}
+
+/**
+ * Ask a running session: its terminal's keyboard takes the question as one paste (`typeQuestion`),
+ * then `show` brings that terminal forward, focused, so the operator reads what was typed and presses
+ * Enter there. Nothing is shown when nothing was typed.
+ */
+export function askRunning(
+  target: AskTarget,
+  keyboard: Keyboard,
+  message: string,
+  blocked: () => string | undefined,
+  show: (key: number) => void,
+): { readonly ok: true } | { readonly ok: false; readonly why: string } {
+  const typed = typeQuestion(keyboard, message, blocked);
+  if (!typed.ok) return typed;
+  show(target.key);
   return { ok: true };
 }

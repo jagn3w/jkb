@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useNeedsInput } from "../sessions/NeedsInputProvider";
 import { useTerminals } from "../terminal/TerminalProvider";
-import { askMessage, askNewSpec, askTargets, notifyBlocked, referenceWords, sentWords, typeQuestion, type AskReference } from "./ask";
+import { askMessage, askNewSpec, askRunning, askTargets, notifyBlocked, referenceWords, TYPED_WAITS, type AskReference } from "./ask";
 
 /** What is asked about: where the selection is, the selected text, and where a new session starts. */
 export interface Ask {
@@ -28,35 +28,26 @@ function preview(text: string): string {
 /**
  * *Ask a session…* (the Code tab design, "Ask a session about a selection"): the question, and who
  * is asked — one of the sessions this app is running, or a new one. The message goes in as the
- * operator typing: into that session's terminal as one prompt, or as a new session's first prompt,
- * started in the Sessions tab. A session in the middle of a turn reads it when the turn ends; the
- * dialog says so once it is typed, rather than waiting. Escape closes it, sending nothing.
+ * operator typing: pasted into that session's input, its terminal brought forward, and sent by the
+ * operator's own Enter there (the app never presses it); or as a new session's first prompt, started
+ * in the Sessions tab. The dialog says so before it is pressed, and that a session in the middle of a
+ * turn reads it when the turn ends. Escape closes it, sending nothing.
  */
 export function AskDialog({ ask, onClose }: { readonly ask: Ask; readonly onClose: () => void }): React.JSX.Element {
   const terminals = useTerminals();
   const needs = useNeedsInput();
-  /** The latest notifications, for a check made after this render (`typeQuestion`'s re-checks). */
+  /** The latest notifications, for the check made at the paste. */
   const needsNow = useRef(needs);
   needsNow.current = needs;
-  const targets = useMemo(() => askTargets(terminals.state.entries, needs.records), [terminals.state.entries, needs.records]);
+  const targets = useMemo(() => askTargets(terminals.state.entries), [terminals.state.entries]);
   const [question, setQuestion] = useState("");
   const [pick, setPick] = useState<Pick>({ kind: "new" });
   const [problem, setProblem] = useState<string | undefined>(undefined);
-  /**
-   * Once typed into a running session: what the app says, the terminal to show, and whether its Enter
-   * was held back (a choice appeared on its screen, say).
-   */
-  const [sent, setSent] = useState<{ readonly words: string; readonly key: number; readonly held: boolean } | undefined>(undefined);
   const box = useRef<HTMLTextAreaElement>(null);
-  const close = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     box.current?.focus();
   }, []);
-  // Once typed in, the question box is gone: *Close* takes the focus.
-  useEffect(() => {
-    if (sent !== undefined) close.current?.focus();
-  }, [sent]);
   // Escape from anywhere in the window closes, ahead of anything else that would take the key.
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -72,7 +63,7 @@ export function AskDialog({ ask, onClose }: { readonly ask: Ask; readonly onClos
   // A session picked that has since ended, or left the pane, is no longer offered: back to a new one.
   const picked = pick.kind === "session" ? targets.find((t) => t.key === pick.key) : undefined;
   const choice: Pick = pick.kind === "session" && picked === undefined ? { kind: "new" } : pick;
-  const blocked = picked === undefined ? undefined : notifyBlocked(picked.session, needs);
+  const blocked = picked === undefined ? undefined : notifyBlocked(picked.session, needs.records);
   const canSend = question.trim() !== "" && blocked === undefined && (choice.kind === "session" || ask.newCwd !== undefined);
 
   const send = (): void => {
@@ -102,19 +93,20 @@ export function AskDialog({ ask, onClose }: { readonly ask: Ask; readonly onClos
       setProblem("That session is no longer running here.");
       return;
     }
-    // The notifications as they stand at each step of typing, not as they stood at the click.
+    // The notifications as they stand at the paste, not as they stood when the dialog drew.
     const asked = target.session;
-    const typed = typeQuestion(
+    const done = askRunning(
+      target,
       session.keyboard(),
       built.message,
-      () => notifyBlocked(asked, needsNow.current),
-      (outcome) => setSent({ words: outcome.sent ? sentWords(target) : outcome.why, key: target.key, held: !outcome.sent }),
+      () => notifyBlocked(asked, needsNow.current.records),
+      (key) => terminals.select(key),
     );
-    if (!typed.ok) {
-      setProblem(typed.why);
+    if (!done.ok) {
+      setProblem(done.why);
       return;
     }
-    setSent({ words: "Typing it in…", key: target.key, held: false });
+    onClose();
   };
 
   return (
@@ -125,89 +117,65 @@ export function AskDialog({ ask, onClose }: { readonly ask: Ask; readonly onClos
         </p>
         <p className="confirm-detail muted">{referenceWords(ask.ref)}:</p>
         <pre className="ask-selection">{preview(ask.selection)}</pre>
-        {sent === undefined ? (
-          <>
-            <label className="ask-question">
-              Your question
-              <textarea
-                ref={box}
-                rows={4}
-                value={question}
-                onChange={(e) => setQuestion(e.target.value)}
-                onKeyDown={(e) => {
-                  // ⌘/Ctrl-Enter asks; a plain Enter is a new line of the question.
-                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                    e.preventDefault();
-                    if (canSend) send();
-                  }
-                }}
-              />
+          <label className="ask-question">
+            Your question
+            <textarea
+              ref={box}
+              rows={4}
+              value={question}
+              onChange={(e) => setQuestion(e.target.value)}
+              onKeyDown={(e) => {
+                // ⌘/Ctrl-Enter asks; a plain Enter is a new line of the question.
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                  e.preventDefault();
+                  if (canSend) send();
+                }
+              }}
+            />
+          </label>
+          <fieldset className="ask-targets">
+            <legend>Ask</legend>
+            {targets.map((t) => {
+              const why = notifyBlocked(t.session, needs.records);
+              return (
+                <label key={t.key} className="ask-target" data-blocked={why === undefined ? undefined : "true"}>
+                  <input
+                    type="radio"
+                    name="ask-target"
+                    checked={choice.kind === "session" && choice.key === t.key}
+                    disabled={why !== undefined}
+                    onChange={() => setPick({ kind: "session", key: t.key })}
+                  />
+                  <span>
+                    {t.title}
+                    {why !== undefined && <span className="ask-why muted"> — {why}</span>}
+                  </span>
+                </label>
+              );
+            })}
+            <label className="ask-target" data-blocked={ask.newCwd === undefined ? "true" : undefined}>
+              <input type="radio" name="ask-target" checked={choice.kind === "new"} disabled={ask.newCwd === undefined} onChange={() => setPick({ kind: "new" })} />
+              <span>
+                A new session, in {ask.newWhere}
+                {ask.newCwd === undefined && <span className="ask-why muted"> — not under the repos folder the container sees</span>}
+              </span>
             </label>
-            <fieldset className="ask-targets">
-              <legend>Ask</legend>
-              {targets.map((t) => {
-                const why = notifyBlocked(t.session, needs);
-                return (
-                  <label key={t.key} className="ask-target" data-blocked={why === undefined ? undefined : "true"}>
-                    <input
-                      type="radio"
-                      name="ask-target"
-                      checked={choice.kind === "session" && choice.key === t.key}
-                      disabled={why !== undefined}
-                      onChange={() => setPick({ kind: "session", key: t.key })}
-                    />
-                    <span>
-                      {t.title}
-                      {why !== undefined && <span className="ask-why muted"> — {why}</span>}
-                    </span>
-                  </label>
-                );
-              })}
-              <label className="ask-target" data-blocked={ask.newCwd === undefined ? "true" : undefined}>
-                <input type="radio" name="ask-target" checked={choice.kind === "new"} disabled={ask.newCwd === undefined} onChange={() => setPick({ kind: "new" })} />
-                <span>
-                  A new session, in {ask.newWhere}
-                  {ask.newCwd === undefined && <span className="ask-why muted"> — not under the repos folder the container sees</span>}
-                </span>
-              </label>
-              {targets.length === 0 && <p className="ask-why muted">No session is running in this app, so a new one is started.</p>}
-            </fieldset>
-            {problem !== undefined && (
-              <p className="ask-problem" role="alert">
-                {problem}
-              </p>
-            )}
-            <div className="confirm-buttons">
-              <button type="button" className="bar-button" onClick={onClose}>
-                Cancel
-              </button>
-              <button type="button" className="bar-button" data-kind="keep" disabled={!canSend} onClick={send}>
-                {choice.kind === "new" ? "Start the session" : "Type it in"}
-              </button>
-            </div>
-          </>
-        ) : (
-          <>
-            <p className={sent.held ? "ask-problem" : "confirm-detail"} role={sent.held ? "alert" : "status"}>
-              {sent.words}
+            {targets.length === 0 && <p className="ask-why muted">No session is running in this app, so a new one is started.</p>}
+          </fieldset>
+          {problem !== undefined && (
+            <p className="ask-problem" role="alert">
+              {problem}
             </p>
-            <div className="confirm-buttons">
-              <button
-                type="button"
-                className="bar-button"
-                onClick={() => {
-                  terminals.select(sent.key);
-                  onClose();
-                }}
-              >
-                Show the session
-              </button>
-              <button ref={close} type="button" className="bar-button" data-kind="keep" onClick={onClose}>
-                Close
-              </button>
-            </div>
-          </>
-        )}
+          )}
+        {choice.kind === "session" && <p className="confirm-detail muted">{TYPED_WAITS}</p>}
+        <div className="confirm-buttons">
+          <button type="button" className="bar-button" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="button" className="bar-button" data-kind="keep" disabled={!canSend} onClick={send}>
+            {choice.kind === "new" ? "Start the session" : "Type it into the session"}
+          </button>
+        </div>
       </div>
     </div>
   );
