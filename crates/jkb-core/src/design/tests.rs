@@ -4753,7 +4753,13 @@ fn a_split_is_refused_while_a_moving_span_has_a_pending_change() {
     let uid = create(&db, SPLIT_BODY);
     let alpha = span(&db, &uid, "## Alpha\n\nAlpha text.", Reviewer::Operator).unwrap();
     approve_as(&db, &alpha, Approver::Operator).unwrap();
-    edit_at(&db, &uid, &token(&db, &uid), replace("Alpha text.", "Alpha words.")).unwrap();
+    edit_at(
+        &db,
+        &uid,
+        &token(&db, &uid),
+        replace("Alpha text.", "Alpha words."),
+    )
+    .unwrap();
     let before = rows(&db, &uid);
     let e = split_at(&db, &uid, &token(&db, &uid), 2).unwrap_err();
     assert!(e.to_string().contains("pending change"), "{e}");
