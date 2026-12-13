@@ -20,11 +20,13 @@ import { go } from "@codemirror/legacy-modes/mode/go";
 import { shell } from "@codemirror/legacy-modes/mode/shell";
 import { toml } from "@codemirror/legacy-modes/mode/toml";
 import { MergeView, unifiedMergeView } from "@codemirror/merge";
-import { EditorState, type Extension } from "@codemirror/state";
-import { EditorView, drawSelection, highlightSpecialChars, keymap, lineNumbers } from "@codemirror/view";
+import { EditorState, StateField, type Extension } from "@codemirror/state";
+import { EditorView, drawSelection, highlightSpecialChars, keymap, lineNumbers, showTooltip, type Tooltip } from "@codemirror/view";
 import { defaultKeymap } from "@codemirror/commands";
 import { classHighlighter } from "@lezer/highlight";
 
+import { ASK_GLYPH, selectedLines } from "../ask/ask";
+import { EXPLAIN } from "../explain";
 import { languageKey, type DiffLayout, type LanguageKey } from "./model";
 
 const LANGUAGES: Readonly<Record<LanguageKey, () => Extension>> = {
@@ -53,12 +55,62 @@ export function languageFor(path: string): Extension {
   return key === undefined ? [] : LANGUAGES[key]();
 }
 
+/** Text selected in a file or a side of its diff: what *Ask a session…* is about. */
+export interface CodeSelection {
+  /** `now`: the file as it is in the checkout; `base`: the diff's base side. */
+  readonly side: "now" | "base";
+  readonly text: string;
+  readonly fromLine: number;
+  readonly toLine: number;
+}
+
+/** What a selection is asked about with; `undefined` offers nothing. */
+export type OnAsk = ((selection: CodeSelection) => void) | undefined;
+
+/**
+ * *Ask a session…* beside a selection (the Code tab design, "Ask a session about a selection"): one
+ * button at the right end of the selection's first line, where the Design document offers its
+ * actions. A press keeps the selection and hands it over, with its lines.
+ */
+export function askOnSelection(side: CodeSelection["side"], onAsk: (selection: CodeSelection) => void): Extension {
+  const tooltip = (state: EditorState): Tooltip | null => {
+    const sel = state.selection.main;
+    if (sel.empty) return null;
+    return {
+      pos: state.doc.lineAt(sel.from).to,
+      above: false,
+      create: () => {
+        const dom = document.createElement("div");
+        dom.className = "cm-selection-actions";
+        const button = document.createElement("button");
+        button.type = "button";
+        button.dataset["action"] = "ask";
+        button.textContent = `${ASK_GLYPH} Ask a session…`;
+        button.setAttribute("aria-description", EXPLAIN.code.ask);
+        // Keep the selection: a press on the button must not move the cursor first.
+        button.addEventListener("mousedown", (e) => e.preventDefault());
+        button.addEventListener("click", () => {
+          onAsk({ side, text: state.doc.sliceString(sel.from, sel.to), ...selectedLines(state.doc, sel.from, sel.to) });
+        });
+        dom.appendChild(button);
+        return { dom };
+      },
+    };
+  };
+  return StateField.define<Tooltip | null>({
+    create: tooltip,
+    update: (value, tr) => (tr.docChanged || tr.selection !== undefined ? tooltip(tr.state) : value),
+    provide: (f) => showTooltip.from(f),
+  });
+}
+
 /**
  * What every editor in the Code tab is: read-only (the operator reads; agents write), with line
  * numbers, a selection that can be made and copied, and the file type's colours.
  */
-function readOnly(path: string, label: string): Extension {
+function readOnly(path: string, label: string, side: CodeSelection["side"], onAsk: OnAsk): Extension {
   return [
+    onAsk === undefined ? [] : askOnSelection(side, onAsk),
     lineNumbers(),
     highlightSpecialChars(),
     drawSelection(),
@@ -71,8 +123,8 @@ function readOnly(path: string, label: string): Extension {
 }
 
 /** A file, read-only, in `parent`. Returns what removes it. */
-export function mountFile(parent: HTMLElement, path: string, text: string): () => void {
-  const view = new EditorView({ parent, state: EditorState.create({ doc: text, extensions: readOnly(path, `${path}, read-only`) }) });
+export function mountFile(parent: HTMLElement, path: string, text: string, onAsk?: OnAsk): () => void {
+  const view = new EditorView({ parent, state: EditorState.create({ doc: text, extensions: readOnly(path, `${path}, read-only`, "now", onAsk) }) });
   return () => view.destroy();
 }
 
@@ -82,16 +134,17 @@ const COLLAPSE = { margin: 4, minSize: 8 } as const;
 /**
  * A file's diff in `parent`: `before` (the base's side) against `after` (the work tree's), side by
  * side or as one unified column. Neither side can be edited, and no chunk can be reverted. Returns
- * what removes it.
+ * what removes it. In the unified column only the file as it is now can be selected: the base's
+ * removed lines are drawn between its lines, not part of its text.
  */
-export function mountDiff(parent: HTMLElement, path: string, before: string, after: string, layout: DiffLayout): () => void {
+export function mountDiff(parent: HTMLElement, path: string, before: string, after: string, layout: DiffLayout, onAsk?: OnAsk): () => void {
   if (layout === "unified") {
     const view = new EditorView({
       parent,
       state: EditorState.create({
         doc: after,
         extensions: [
-          readOnly(path, `${path}, changes against the base, read-only`),
+          readOnly(path, `${path}, changes against the base, read-only`, "now", onAsk),
           unifiedMergeView({ original: before, mergeControls: false, collapseUnchanged: COLLAPSE }),
         ],
       }),
@@ -100,8 +153,8 @@ export function mountDiff(parent: HTMLElement, path: string, before: string, aft
   }
   const merge = new MergeView({
     parent,
-    a: { doc: before, extensions: readOnly(path, `${path} at the base, read-only`) },
-    b: { doc: after, extensions: readOnly(path, `${path} now, read-only`) },
+    a: { doc: before, extensions: readOnly(path, `${path} at the base, read-only`, "base", onAsk) },
+    b: { doc: after, extensions: readOnly(path, `${path} now, read-only`, "now", onAsk) },
     collapseUnchanged: COLLAPSE,
   });
   return () => merge.destroy();

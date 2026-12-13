@@ -9,6 +9,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ITheme } from "@xterm/xterm";
 
 import { FLOW, chunkWrite, type TerminalEnd, type TerminalEvent, type TerminalSpec } from "../../../shared/terminal";
+import type { Keyboard } from "../ask/ask";
 import { carriesFiles, filesOf, pastedFiles, takeFiles, type DroppedFile } from "./drop";
 import type { Member, Size } from "./geometry";
 import type { TerminalEventRouter } from "./router";
@@ -150,6 +151,23 @@ export class TerminalSession implements Member {
       },
       note: (text) => this.writeNote(text),
     });
+  }
+
+  /**
+   * This terminal as a keyboard the operator's question is typed on (`ask.ts`'s `typeQuestion`): what
+   * it types goes only to the program it was meant for. A paste is sent as `bracketedPaste` spells it,
+   * not through xterm's `paste`, which needs the terminal to have been drawn: a session in the pane
+   * can be asked before it was ever shown.
+   */
+  keyboard(): Keyboard {
+    return {
+      id: () => (this.disposed ? undefined : this.run.id),
+      bracketed: () => !this.disposed && this.term.modes.bracketedPasteMode,
+      keys: (id, data) => {
+        if (!this.disposed && this.run.id === id) this.send(data);
+      },
+      later: (fn, ms) => void setTimeout(fn, ms),
+    };
   }
 
   /** xterm drew `chars` of `id`'s output: tell main in batches, so it reads the PTY again (`FLOW`). */

@@ -213,6 +213,77 @@
   font-weight: 600;
 }
 
+/* *Ask a session…* over Code or a design: the reference, the selection, the question, and who is asked. */
+.ask-dialog {
+  width: min(640px, calc(100vw - 2 * var(--space-4)));
+  max-height: calc(100vh - 2 * var(--space-4));
+  overflow: auto;
+  padding: var(--space-4);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  background: var(--bg);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 18%);
+}
+
+.ask-selection {
+  max-height: 14em;
+  overflow: auto;
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius);
+}
+
+.ask-question {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-bottom: var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.ask-question textarea {
+  font-family: var(--font-ui);
+  font-size: var(--text-md);
+  resize: vertical;
+}
+
+.ask-targets {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius);
+  font-size: var(--text-sm);
+}
+
+.ask-target {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+.ask-target[data-blocked="true"] {
+  color: var(--ink-muted);
+}
+
+.ask-why {
+  margin: 0;
+  font-size: var(--text-xs);
+}
+
+.ask-problem {
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--alert);
+}
+
 /* A session's terminal in its header: status, where it runs, Restart, and × once it has ended. */
 .terminal-facts {
   display: inline-flex;

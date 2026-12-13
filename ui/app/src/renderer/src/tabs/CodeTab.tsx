@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { CodeChange, WorktreesAnswer } from "@jkb/core";
 
+import { AskDialog, type Ask } from "../ask/AskDialog";
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { CodeTree, type ListingState } from "../code/CodeTree";
 import { CodeViewer, type ViewerContent } from "../code/CodeViewer";
+import type { CodeSelection } from "../code/editor";
 import {
   DIFF_LAYOUT_KEY,
   NO_CHANGES,
@@ -29,7 +31,7 @@ import {
 import { useNavigation } from "../navigation";
 import { useTerminals } from "../terminal/TerminalProvider";
 import type { CodeChangesAnswer } from "../../../shared/bridge";
-import { hostPathOf } from "../../../shared/terminal";
+import { containerPathOf, hostPathOf } from "../../../shared/terminal";
 
 /** Where the last repository and checkout picked are kept, so the tab reopens on them. */
 const REPO_KEY = "jkb.app.code.repo";
@@ -358,8 +360,36 @@ export function CodeTab(): React.JSX.Element {
   const canDiff = current?.change !== undefined && base !== undefined;
   const gone = current?.change !== undefined && statusLetter(current.change.status) === "D";
 
+  /**
+   * *Ask a session…* on a selection: the file (where it was at the base, for a rename's base side), its
+   * lines and the commit — the checkout's HEAD for the file as it is now, the base for the diff's base
+   * side — named as a session in the container sees the checkout. A new session starts in it.
+   */
+  const [asking, setAsking] = useState<Ask | undefined>(undefined);
+  const askAbout = (selection: CodeSelection): void => {
+    if (dir === undefined || current === undefined) return;
+    const inContainer = roots === undefined ? undefined : containerPathOf(dir, roots);
+    const atBase = selection.side === "base";
+    setAsking({
+      ref: {
+        kind: "code",
+        dir: inContainer ?? dir,
+        path: atBase ? (current.change?.oldPath ?? current.path) : current.path,
+        fromLine: selection.fromLine,
+        toLine: selection.toLine,
+        side: selection.side,
+        commit: atBase ? base : listed?.pin.head,
+      },
+      selection: selection.text,
+      newCwd: inContainer,
+      newWhere: dir,
+    });
+  };
+  const closeAsk = useCallback(() => setAsking(undefined), []);
+
   return (
     <div className="code-tab">
+      {asking !== undefined && <AskDialog ask={asking} onClose={closeAsk} />}
       <header className="design-bar code-bar">
         <h1>Code</h1>
         <Explained text={EXPLAIN.code.readOnly} className="muted">
@@ -498,7 +528,7 @@ export function CodeTab(): React.JSX.Element {
                   </div>
                 )}
               </header>
-              <CodeViewer path={current.path} content={content} layout={layout} />
+              <CodeViewer path={current.path} content={content} layout={layout} onAsk={askAbout} />
             </>
           )}
         </section>

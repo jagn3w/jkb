@@ -15,10 +15,12 @@ import {
   type RepoNode,
 } from "@jkb/core";
 
+import { AskDialog, type Ask } from "../ask/AskDialog";
 import { createAndOpen, createDesign, type CreateTarget } from "../design/create";
 import { DesignSidebar, type UnplannedPick } from "../design/DesignSidebar";
 import { DocumentEditor } from "../design/DocumentEditor";
 import { discussSpec, exclusive } from "../design/discuss";
+import { repoDir } from "../design/launch";
 import { jumpTo } from "../design/jump";
 import { INITIAL_LISTING, listingFailed, listingLoaded, listingLoading, type Listing } from "../design/listing";
 import { PlansView } from "../design/PlansView";
@@ -164,6 +166,7 @@ function DesignView({
   revealFirst,
   onRevealed,
   onDiscuss,
+  onAsk,
   onNotice,
   nested,
   onRetire,
@@ -180,6 +183,7 @@ function DesignView({
   readonly revealFirst: boolean;
   readonly onRevealed: () => void;
   readonly onDiscuss: (from: number, to: number, shown: string) => void;
+  readonly onAsk: (from: number, to: number, shown: string) => void;
   readonly onNotice: (message: string) => void;
   /** How many designs are nested under it: what a retire takes with it. */
   readonly nested: number;
@@ -408,6 +412,7 @@ function DesignView({
                   key={design.uid}
                   session={session}
                   onDiscuss={onDiscuss}
+                  onAsk={onAsk}
                   onComment={threads.comment}
                   onApprove={threads.approve}
                   approveBlocked={threads.approveBlocked}
@@ -661,6 +666,49 @@ export function DesignTab(): React.JSX.Element {
   const onDiscuss = useMemo(() => exclusive((from: number, to: number, shown: string) => latestDiscuss.current(from, to, shown)), []);
   const onRevealed = useCallback(() => setRevealIn(undefined), []);
 
+  /**
+   * *Ask a session…* on a selection (the Code tab design, "Ask a session about a selection"): the
+   * design, the version whose text is exactly what was selected in (once every edit is saved, as
+   * *Discuss* waits), and the passage. A new session starts in the design's repository.
+   */
+  const [asking, setAsking] = useState<Ask | undefined>(undefined);
+  const ask = async (from: number, to: number, shown: string): Promise<void> => {
+    if (session === undefined || design === undefined || repo === undefined) return;
+    setNotice(undefined);
+    const roots = terminals.roots;
+    if (roots === undefined) {
+      setNotice("The terminal is not ready yet.");
+      return;
+    }
+    // The selection is offsets into the text on screen; the version named is the one whose text is
+    // exactly that, once every edit has been saved.
+    const settled = await session.settledVersion();
+    if (!settled.ok) {
+      const why = settled.why;
+      // A design left meanwhile says nothing: the operator has moved on, and nothing was asked.
+      if (why.kind === "closed") return;
+      if (why.kind === "failed" || why.kind === "unread") {
+        setNotice(`Cannot ask about the design: ${why.message}`);
+        return;
+      }
+    }
+    if (!settled.ok || settled.doc.text !== shown) {
+      setNotice("The text changed while the selection was being read — select it again.");
+      return;
+    }
+    const cwd = repoDir(roots, repo);
+    setAsking({
+      ref: { kind: "design", uid: design.uid, title: design.title, version: settled.doc.version },
+      selection: shown.slice(Math.min(from, to), Math.max(from, to)),
+      newCwd: cwd,
+      newWhere: `the repository ${repo} (${cwd})`,
+    });
+  };
+  const latestAsk = useRef(ask);
+  latestAsk.current = ask;
+  const onAsk = useMemo(() => exclusive((from: number, to: number, shown: string) => latestAsk.current(from, to, shown)), []);
+  const closeAsk = useCallback(() => setAsking(undefined), []);
+
   // *New design*: one `design.create` (the parent in the same write), then the listing read again
   // and the new design opened. A refusal is the tab's notice, and the sidebar keeps its form.
   const onCreate = useCallback(
@@ -701,6 +749,7 @@ export function DesignTab(): React.JSX.Element {
 
   return (
     <div className="design-tab" style={{ gridTemplateColumns: `${sidebar.width}px minmax(0, 1fr)` }}>
+      {asking !== undefined && <AskDialog ask={asking} onClose={closeAsk} />}
       <div
         className="sidebar-resize"
         role="separator"
@@ -810,6 +859,7 @@ export function DesignTab(): React.JSX.Element {
               revealFirst={revealIn === design.uid}
               onRevealed={onRevealed}
               onDiscuss={(f, t, shown) => void onDiscuss(f, t, shown)}
+              onAsk={(f, t, shown) => void onAsk(f, t, shown)}
               onNotice={setNotice}
               nested={tree === undefined ? 0 : nestedCount(tree, design.uid)}
               onRetire={() => onRetire(design.uid)}

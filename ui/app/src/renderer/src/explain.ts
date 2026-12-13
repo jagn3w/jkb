@@ -60,6 +60,10 @@ function statusWords(status: string): string {
 }
 
 /** "1 thing" / "2 things". */
+/** *Ask a session…* beside a selection, in Code and in a design's document alike. */
+const ASK_SELECTION =
+  "Asks a Claude session about the selected text: one this app is running, or a new one. Your question is typed in as you, after a note of where the text is and the text itself.";
+
 const count = (n: number, one: string, many: string): string => (n === 1 ? `1 ${one}` : `${n} ${many}`);
 
 export const EXPLAIN = {
@@ -299,6 +303,7 @@ export const EXPLAIN = {
       comment: "Starts a comment thread on the selected words.",
       approve: "Approves exactly the selected words.",
       discuss: "Opens a Claude session to discuss the selected text.",
+      ask: ASK_SELECTION,
     },
     previous: "The previous passage still to review.",
     next: (design: string | undefined) => (design === undefined ? "The next passage still to review." : `Opens ${design}, the next design with passages to review.`),
@@ -363,6 +368,7 @@ export const EXPLAIN = {
     pinBanner: (id: string) =>
       `Code shows this directory as it is now, not a copy. When ${id} was asked for, its files were fingerprinted (its pin). This says whether they still match, checked again every few seconds while you look. If they changed, Run refuses the request. Run is only in the review, which checks again itself.`,
     backToReview: (id: string) => `Opens ${id}'s review again, in its session, where Run is.`,
+    ask: ASK_SELECTION,
   },
 
   // ---- Container ------------------------------------------------------------------------------------------

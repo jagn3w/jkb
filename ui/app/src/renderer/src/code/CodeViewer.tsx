@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 
 import type { FileSide } from "@jkb/core";
 
-import { mountDiff, mountFile } from "./editor";
+import { mountDiff, mountFile, type CodeSelection } from "./editor";
 import type { DiffLayout } from "./model";
 
 /** What the viewer shows: being read, a file, a file's two sides, or why it could not be read. */
@@ -48,8 +48,23 @@ export function sizeWords(bytes: number): string {
  * or its diff against the base, side by side or as one unified column. A file too large, or not
  * text, is named as such and not drawn.
  */
-export function CodeViewer({ path, content, layout }: { readonly path: string; readonly content: ViewerContent; readonly layout: DiffLayout }): React.JSX.Element {
+export function CodeViewer({
+  path,
+  content,
+  layout,
+  onAsk,
+}: {
+  readonly path: string;
+  readonly content: ViewerContent;
+  readonly layout: DiffLayout;
+  /** *Ask a session…* on a selection: offered when given. */
+  readonly onAsk?: (selection: CodeSelection) => void;
+}): React.JSX.Element {
   const host = useRef<HTMLDivElement>(null);
+  // The latest handler, read at the press: a new one never redraws the editor.
+  const ask = useRef(onAsk);
+  ask.current = onAsk;
+  const asks = onAsk !== undefined;
   const drawn = drawable(content);
   // What is drawn, as plain values: a new answer with the same text redraws nothing.
   const kind = drawn?.kind;
@@ -59,8 +74,9 @@ export function CodeViewer({ path, content, layout }: { readonly path: string; r
   useEffect(() => {
     const parent = host.current;
     if (parent === null || kind === undefined || first === undefined) return undefined;
-    return kind === "file" ? mountFile(parent, path, first) : mountDiff(parent, path, first, second ?? "", layout);
-  }, [path, kind, first, second, layout]);
+    const handler = asks ? (selection: CodeSelection): void => ask.current?.(selection) : undefined;
+    return kind === "file" ? mountFile(parent, path, first, handler) : mountDiff(parent, path, first, second ?? "", layout, handler);
+  }, [path, kind, first, second, layout, asks]);
 
   if (content.kind === "loading") return <p className="code-viewer-note muted">Reading {path}…</p>;
   if (content.kind === "failed") return <p className="code-viewer-note code-error">{content.error}</p>;

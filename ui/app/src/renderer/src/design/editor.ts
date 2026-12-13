@@ -33,6 +33,7 @@ import { SPAN_STATES, type SpanState, type StateMap } from "@jkb/core";
 
 import { EXPLAIN } from "../explain";
 import { explainedDom } from "../explainedDom";
+import { ASK_GLYPH } from "../ask/ask";
 import { APPROVE_BUSY } from "./approve";
 
 // ---- live preview -----------------------------------------------------------------------------
@@ -303,24 +304,28 @@ export interface SelectionActions {
    */
   readonly approveBlocked?: string | undefined;
   readonly discuss: (from: number, to: number) => void;
+  /** *Ask a session…*: the selection, with a question, to a running Claude session or a new one. */
+  readonly ask: (from: number, to: number) => void;
 }
 
 /** Redraw the selection's actions: dispatched when what they read (`approveBlocked`) changed. */
 export const refreshActions = StateEffect.define<null>();
 
-type Action = "comment" | "approve" | "discuss";
+type Action = "comment" | "approve" | "discuss" | "ask";
 
 /** Each action's glyph and its word: a button says what it does on its face, never in a hover. */
 const ICONS: Record<Action, { readonly glyph: string; readonly word: string }> = {
   comment: { glyph: "💬", word: "Comment" },
   approve: { glyph: "✓", word: "Approve" },
   discuss: { glyph: "✦", word: "Discuss" },
+  ask: { glyph: ASK_GLYPH, word: "Ask a session…" },
 };
 
 /**
  * The selection's actions (operator feedback, 2026-10-11): a short column of icons at the right end
  * of the selection's first line, like Google Docs — *Comment*, *Approve* (the operator's) and
- * *Discuss*, which used to be a button floating over the selection. Not offered while `enabled()`
+ * *Discuss*, which used to be a button floating over the selection, then *Ask a session…* (the Code
+ * tab design, "Ask a session about a selection"). Not offered while `enabled()`
  * is false — before the design has loaded, and once its session has stopped. Approve is shown to
  * everyone, disabled with the reason said under the actions while `approveBlocked` says why; a
  * [`refreshActions`] effect redraws it when that changes.
@@ -336,7 +341,7 @@ export function selectionActions(actions: () => SelectionActions, enabled: () =>
         const dom = document.createElement("div");
         dom.className = "cm-selection-actions";
         const now = actions();
-        for (const key of ["comment", "approve", "discuss"] as const) {
+        for (const key of ["comment", "approve", "discuss", "ask"] as const) {
           const run = now[key];
           const blocked = key === "approve" ? now.approveBlocked : undefined;
           const button = document.createElement("button");
