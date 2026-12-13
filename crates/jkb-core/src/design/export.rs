@@ -206,7 +206,10 @@ pub fn approved_text(design: &DesignText) -> String {
             super::crdt::utf16_to_byte(text, s.end),
         );
         let start = start.max(at);
-        let words: String = if start == super::crdt::utf16_to_byte(text, s.start) {
+        // An emptied span sits at a point, which a neighbour widened over the text written in its
+        // place may cover the start of: its removed words are still its own to write.
+        let whole = start == super::crdt::utf16_to_byte(text, s.start) || s.start == s.end;
+        let words: String = if whole {
             s.pieces
                 .iter()
                 .filter(|p| !p.added)

@@ -8,3 +8,4 @@ cc ee2e4451e563e236de700c50daaf7929fed186652d9495d4ef9760470e46fa00 # shrinks to
 cc fa44e2ce138999a2c3c09a786c6c0f6b939a302bc3cbedc99cc44be784350d1f # shrinks to len = 6, lo = 4, width = 2, ops = [Reanchor(0, 0), Insert(0, 'A'), Reanchor(33, 20)]
 cc 53667171f25a3408e40d160a224ba84aad62f3bb0476bc79235ca586258f2f47 # shrinks to len = 6, lo = 0, width = 1, ops = [Reanchor(22, 22), Insert(0, 'A'), Undo, Insert(0, 'A'), Insert(0, 'A'), Delete(29, 2)]
 cc 4e752afd9d8678fac38a40d212787b30355ec209dfcf4e040e3e4797e2a59408 # shrinks to len = 6, lo = 12, width = 1, ops = [Replace(30, 1, 'A'), Reanchor(1, 1), SendBack]
+cc 1695a97a5c2e091d794f1c2ac76de65e0d488c945d1e6f7a23686285a0ad267a # shrinks to cut = 4, ops = [Insert(11, 'A'), Replace(28, 2, 'A'), Insert(49, 'A'), Insert(0, 'A')]

@@ -649,6 +649,7 @@ fn sending_a_change_back_restores_the_words_and_needs_no_approval() {
         let (uid, s) = approved_design(&db, "It must never write.");
         edit_at(&db, &uid, &token(&db, &uid), replace(find, with)).unwrap();
         let c = one_change(&db, &uid, &s);
+        let read = token(&db, &uid);
         let Settled::Now((design, w)) = send_back_now(&db, &uid, &c).unwrap() else {
             panic!("{find:?}: sent back now");
         };
@@ -669,9 +670,17 @@ fn sending_a_change_back_restores_the_words_and_needs_no_approval() {
             "{find:?}: {v:?}"
         );
         assert_eq!(approved(&db, &uid), "It must never write.", "{find:?}");
-        // The handle is settled: asked again, it answers so.
-        assert_eq!(send_back_now(&db, &uid, &c).unwrap(), Settled::Already);
-        assert_eq!(approve_now(&db, &uid, &c).unwrap(), Settled::Already);
+        // The handle is settled: asked again at the version it was read at, it answers so.
+        let (sp, word, base) = (c.span.clone(), c.word.clone(), read.clone());
+        let again = db
+            .write_txn("t", move |cn, m| send_back(cn, m, &sp, &word, &base))
+            .unwrap();
+        assert_eq!(again, Settled::Already, "{find:?}");
+        assert_eq!(
+            approve_change_at(&db, &c.span, &c.word, &read, Approver::Operator).unwrap(),
+            Settled::Already,
+            "{find:?}"
+        );
     }
 }
 
@@ -4767,4 +4776,266 @@ fn a_split_is_refused_while_a_moving_span_has_a_pending_change() {
     send_back_now(&db, &uid, &one_change(&db, &uid, &alpha)).unwrap();
     let split = split_at(&db, &uid, &token(&db, &uid), 2).unwrap();
     assert_eq!(split.carried, 1);
+}
+
+// ---- review round 1: one span per inserted run; a handle answers settled only when it is -------
+
+/// `body` with an approved span over each of `parts` (which, joined, are `body`'s middle).
+fn adjacent(db: &Db, head: &str, parts: &[&str], tail: &str) -> (String, Vec<String>) {
+    let body = format!("{head}{}{tail}", parts.concat());
+    let uid = create(db, &body);
+    let spans: Vec<String> = parts
+        .iter()
+        .map(|p| span(db, &uid, p, Reviewer::Operator).unwrap())
+        .collect();
+    for s in &spans {
+        approve_as(db, s, Approver::Operator).unwrap();
+    }
+    (uid, spans)
+}
+
+/// Replace `find` with `with` as a peer would, through `design.apply`.
+fn peer_replace(db: &Db, uid: &str, find: &str, with: &str) -> Result<Written> {
+    let now = text(db, uid);
+    let at = u32::try_from(now.find(find).unwrap()).unwrap();
+    let len = crdt::utf16_len(find).unwrap();
+    let peer = peer_of(db, uid);
+    let with = with.to_owned();
+    let ((), u) = peer
+        .change(|txn, body, _| {
+            body.remove_range(txn, at, len);
+            if !with.is_empty() {
+                body.insert(txn, at, &with);
+            }
+            Ok(())
+        })
+        .unwrap();
+    apply_bytes(db, uid, u.unwrap())
+}
+
+/// Every pending change's added text across the design, in text order.
+fn all_added(db: &Db, uid: &str) -> String {
+    cat(db, uid)
+        .spans
+        .iter()
+        .flat_map(|v| v.changes.iter().map(|c| c.added.clone()))
+        .collect()
+}
+
+/// Review round 1, must-fix 1: replacing text across two or three adjacent approved spans — all of
+/// it or part of each — is written, never refused as an overlap: the replacement goes to exactly
+/// one span, and the approved words all stay in the export. `jkb undo` is never refused either and
+/// keeps the export. (Undoing a replacement that emptied more than one span puts their words back
+/// as one run, which only one of them can hold — its tombstones must stay inside it — so that span
+/// reads the run as a change and the others keep their pending removals.)
+#[test]
+fn a_replacement_across_adjacent_spans_is_written_and_goes_to_one_span() {
+    let cases: [(&[&str], &str, &str); 6] = [
+        (
+            &["First one. ", "Second two."],
+            "First one. Second two.",
+            "Hello.",
+        ),
+        (&["First one. ", "Second two."], "one. Second", "X"),
+        (&["First one. ", "Second two."], "First one. Second", "Y"),
+        (
+            &["A one. ", "B two. ", "C three."],
+            "A one. B two. C three.",
+            "All.",
+        ),
+        (&["A one. ", "B two. ", "C three."], "one. B two. C", "mid"),
+        (&["A one. ", "B two. ", "C three."], "B two. ", ""),
+    ];
+    for (parts, find, with) in cases {
+        for by_peer in [false, true] {
+            let what = format!("{find:?} -> {with:?}, peer {by_peer}");
+            let db = db();
+            let (uid, _) = adjacent(&db, "Head. ", parts, " Tail.");
+            let middle = parts.concat();
+            let w = if by_peer {
+                peer_replace(&db, &uid, find, with)
+            } else {
+                edit_at(&db, &uid, &token(&db, &uid), replace(find, with))
+            }
+            .unwrap_or_else(|e| panic!("{what}: refused: {e}"));
+            assert!(w.demoted.is_empty(), "{what}: {w:?}");
+            assert_eq!(approved(&db, &uid), middle, "{what}");
+            assert_eq!(
+                all_added(&db, &uid),
+                with,
+                "{what}: {:?}",
+                cat(&db, &uid).spans
+            );
+            undo_last(&db);
+            assert_eq!(text(&db, &uid), format!("Head. {middle} Tail."), "{what}");
+            let views = cat(&db, &uid).spans;
+            assert!(
+                views
+                    .iter()
+                    .all(|v| !v.demoted && v.state == SpanState::Approved),
+                "{what}: {views:?}"
+            );
+            assert_eq!(approved(&db, &uid), middle, "{what}");
+        }
+    }
+}
+
+/// An emptied neighbour beside a span whose first or last word is replaced: the write is never
+/// refused, the replacement goes to one span — the one whose removed words it was written beside,
+/// which, when the neighbour's removed words lie between, is the neighbour — the approved words all
+/// stay in the export, and undo puts both back approved.
+#[test]
+fn an_emptied_neighbour_beside_a_replaced_edge_word_never_refuses_the_write() {
+    for (parts, emptied, find, with) in [
+        (["One. ", "Two three."], "One. ", "Two", "2"),
+        (["Two three.", " Four."], " Four.", "three.", "3."),
+    ] {
+        for by_peer in [false, true] {
+            let what = format!("{find:?}, peer {by_peer}");
+            let db = db();
+            let (uid, _) = adjacent(&db, "Head. ", &parts, " Tail.");
+            edit_at(&db, &uid, &token(&db, &uid), replace(emptied, "")).unwrap();
+            let w = if by_peer {
+                peer_replace(&db, &uid, find, with)
+            } else {
+                edit_at(&db, &uid, &token(&db, &uid), replace(find, with))
+            }
+            .unwrap_or_else(|e| panic!("{what}: refused: {e}"));
+            assert!(w.demoted.is_empty(), "{what}: {w:?}");
+            assert_eq!(all_added(&db, &uid), with, "{what}");
+            assert_eq!(approved(&db, &uid), parts.concat(), "{what}");
+            undo_last(&db);
+            undo_last(&db);
+            let views = cat(&db, &uid).spans;
+            assert!(
+                views.iter().all(|v| v.changes.is_empty()),
+                "{what}: {views:?}"
+            );
+            assert_eq!(approved(&db, &uid), parts.concat(), "{what}");
+        }
+    }
+}
+
+/// Review round 1, must-fix 2: a handle answers settled only when the change it named at the
+/// version read is settled. Edited since — another first word, or other words under the same one —
+/// it is refused as stale, by `approve_change` and `send_back` alike; a word that named no change
+/// in the version read is refused too.
+#[test]
+fn a_handle_is_settled_only_when_its_change_is() {
+    let db = db();
+    let (uid, s) = approved_design(&db, "It must never write.");
+    edit_at(
+        &db,
+        &uid,
+        &token(&db, &uid),
+        insert_after("never ", "really "),
+    )
+    .unwrap();
+    let read = token(&db, &uid);
+    let c = one_change(&db, &uid, &s);
+    // Its first word replaced: the change sits where it was under another first word.
+    edit_at(&db, &uid, &token(&db, &uid), replace("really ", "eally ")).unwrap();
+    let e = approve_change_at(&db, &s, &c.word, &read, Approver::Operator).unwrap_err();
+    assert!(e.to_string().contains("not the change"), "{e}");
+    let (sp, word, base) = (s.clone(), c.word.clone(), read.clone());
+    let e = db
+        .write_txn("t", move |cn, m| send_back(cn, m, &sp, &word, &base))
+        .unwrap_err();
+    assert!(e.to_string().contains("not the change"), "{e}");
+    // Other words under the same first word.
+    let read = token(&db, &uid);
+    let c = one_change(&db, &uid, &s);
+    edit_at(&db, &uid, &token(&db, &uid), insert_after("eal", "LY")).unwrap();
+    let e = approve_change_at(&db, &s, &c.word, &read, Approver::Operator).unwrap_err();
+    assert!(e.to_string().contains("not the change"), "{e}");
+    // A word that named no change.
+    let e = approve_change_at(&db, &s, "1.1", &token(&db, &uid), Approver::Operator).unwrap_err();
+    assert!(e.to_string().contains("names no pending change"), "{e}");
+    let (sp, base) = (s.clone(), token(&db, &uid));
+    let e = db
+        .write_txn("t", move |cn, m| send_back(cn, m, &sp, "1.1", &base))
+        .unwrap_err();
+    assert!(e.to_string().contains("names no pending change"), "{e}");
+    // Settled — approved — is answered so, from the version it was read at.
+    let read = token(&db, &uid);
+    let c = one_change(&db, &uid, &s);
+    assert!(matches!(
+        approve_change_at(&db, &s, &c.word, &read, Approver::Operator).unwrap(),
+        Settled::Now(_)
+    ));
+    assert_eq!(
+        approve_change_at(&db, &s, &c.word, &read, Approver::Operator).unwrap(),
+        Settled::Already
+    );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+    /// Review round 1: over **adjacent approved spans** covering the whole body, no edit, peer
+    /// replacement or undo is refused, and the export stays the approved body — whichever span a
+    /// replacement goes to, each run of it goes to one.
+    #[test]
+    fn edits_across_adjacent_spans_are_never_refused_and_keep_the_export(
+        cut in 1usize..9,
+        ops in proptest::collection::vec(op(), 1..10),
+    ) {
+        let body = "abcdefghij";
+        let db = db();
+        let (uid, _) = adjacent(&db, "", &[&body[..cut], &body[cut..]], "");
+        let last_txn = |db: &Db| -> i64 {
+            db.read(|c| Ok(c.query_row("SELECT MAX(txn_id) FROM changelog", [], |r| r.get(0))?))
+                .unwrap()
+        };
+        let mut edits: Vec<i64> = Vec::new();
+        for o in ops {
+            let n = u32::try_from(text(&db, &uid).len()).unwrap();
+            let change = |db: &Db, p: u32, k: u32, c: Option<char>| {
+                let peer = peer_of(db, &uid);
+                let ((), u) = peer
+                    .change(|txn, body, _| {
+                        if k > 0 {
+                            body.remove_range(txn, p, k);
+                        }
+                        if let Some(c) = c {
+                            body.insert(txn, p, &c.to_string());
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                u.map(|u| apply_bytes(db, &uid, u))
+            };
+            let wrote = match o {
+                Op::Insert(p, c) => {
+                    let p = u32::try_from(p).unwrap() % (n + 1);
+                    change(&db, p, 0, Some(c))
+                }
+                Op::Delete(p, k) | Op::Replace(p, k, _) if n > 0 => {
+                    let p = u32::try_from(p).unwrap() % n;
+                    let k = u32::try_from(k).unwrap().min(n - p);
+                    let c = if let Op::Replace(_, _, c) = o { Some(c) } else { None };
+                    change(&db, p, k, c)
+                }
+                Op::Undo => {
+                    if let Some(txn) = edits.pop() {
+                        db.write_txn("t", move |c, m| crate::undo::undo(c, m, txn))
+                            .map_err(|e| proptest::test_runner::TestCaseError::fail(e.to_string()))?;
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some(w) = wrote {
+                proptest::prop_assert!(w.is_ok(), "refused: {:?}", w);
+                edits.push(last_txn(&db));
+            }
+            // Each span's approved words in order — what the export writes, its separators aside.
+            let words: String = cat(&db, &uid)
+                .spans
+                .iter()
+                .flat_map(|v| v.pieces.iter().filter(|p| !p.added).map(|p| p.text.clone()))
+                .collect();
+            proptest::prop_assert_eq!(words, body);
+        }
+    }
 }

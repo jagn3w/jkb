@@ -1401,35 +1401,99 @@ fn settle_anchors<'a>(
     clear: bool,
 ) -> Result<(Option<Vec<u8>>, Vec<&'a SpanItem>)> {
     let text = doc.text();
-    let ranges: Vec<(&str, u32, u32)> = items
+    // What each span holds as the widenings are chosen: its range, widened once one is chosen. A
+    // run of inserted text goes to one span only — two spans emptied side by side both reach for
+    // the replacement written in their place (review round 1).
+    let mut held: Vec<(&str, u32, u32)> = items
         .iter()
         .filter_map(|s| doc.range(&s.uid).map(|(a, b)| (s.uid.as_str(), a, b)))
         .collect();
-    let mut widen: Vec<(&str, Option<u32>, Option<u32>)> = Vec::new();
-    let mut gone = Vec::new();
+    // Each span's reach: `(span, start widened to, end widened to)`, and the spans that cover
+    // nothing with nothing pending.
+    let mut reach: Vec<(&str, u32, u32)> = Vec::new();
+    let mut empty: Vec<&SpanItem> = Vec::new();
     for span in items {
         let Some((s, e)) = doc.range(&span.uid) else {
             continue;
         };
         let (view, raw) = view_full(conn, span, doc, &text)?;
-        let mut widened = (s, e);
         if view.state != SpanState::Proposed && !inserted.is_empty() {
             if let Some(attested) = span.attested() {
                 if let Some((a, b)) = doc.widened(&span.uid, &attested, inserted)? {
-                    let clear_of_others = ranges
-                        .iter()
-                        .all(|(u, os, oe)| *u == span.uid || os >= oe || *oe <= a || *os >= b);
-                    if clear_of_others {
-                        widen.push((&span.uid, (a != s).then_some(a), (b != e).then_some(b)));
-                        widened = (a, b);
-                    }
+                    reach.push((&span.uid, a.min(s), b.max(e)));
                 }
             }
         }
-        if clear && widened.0 >= widened.1 && raw.is_empty() {
-            gone.push(span);
+        if s >= e && raw.is_empty() {
+            empty.push(span);
         }
     }
+    // Text before a span's first removed word is claimed first, then text after a last one: an
+    // undo puts a span's first words back just before their tombstones, which is also just after
+    // an emptied neighbour's — the words are the span's whose edge they were taken from.
+    for start_edge in [true, false] {
+        let mut wants: Vec<(&str, u32, u32)> = Vec::new();
+        for (uid, a, b) in &reach {
+            let Some((_, s, e)) = held.iter().find(|(u, _, _)| u == uid) else {
+                continue;
+            };
+            let (x, y) = if start_edge { (*a, *s) } else { (*e, *b) };
+            if x < y {
+                wants.push((uid, x, y));
+            }
+        }
+        for (uid, x, y) in wants {
+            let Some(h) = held.iter().position(|(u, _, _)| *u == uid) else {
+                continue;
+            };
+            let (_, s, e) = held[h];
+            if x >= y {
+                continue;
+            }
+            let (ns, ne) = if start_edge { (x, e) } else { (s, y) };
+            let clear_of_others = held.iter().all(|(u, os, oe)| {
+                *u == uid
+                    || if os < oe {
+                        *oe <= x || *os >= y
+                    } else {
+                        // Another span at a point — an emptied neighbour, its removed words
+                        // there: never strictly inside the range the span would cover.
+                        *os <= ns || *os >= ne
+                    }
+            });
+            if clear_of_others {
+                held[h] = (uid, ns, ne);
+            }
+        }
+    }
+    let mut widen: Vec<(&str, Option<u32>, Option<u32>)> = Vec::new();
+    for span in items {
+        let (Some((s, e)), Some((_, hs, he))) = (
+            doc.range(&span.uid),
+            held.iter().find(|(u, _, _)| *u == span.uid),
+        ) else {
+            continue;
+        };
+        if (*hs, *he) != (s, e) {
+            widen.push((
+                &span.uid,
+                (*hs != s).then_some(*hs),
+                (*he != e).then_some(*he),
+            ));
+        }
+    }
+    let gone: Vec<&SpanItem> = if clear {
+        empty
+            .into_iter()
+            .filter(|span| {
+                held.iter()
+                    .find(|(u, _, _)| *u == span.uid)
+                    .is_some_and(|(_, hs, he)| hs >= he)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     if widen.is_empty() && gone.is_empty() {
         return Ok((None, gone));
     }
@@ -2192,7 +2256,7 @@ fn analyse_items(
             },
         ));
     }
-    keyed.sort_by_key(|(seq, a)| (!a.view.anchored, a.view.start, a.view.end, *seq));
+    keyed.sort_by_key(|(seq, a)| (!a.view.anchored, a.view.start, *seq, a.view.end));
     let mut out: Vec<Analysed> = keyed.into_iter().map(|(_, a)| a).collect();
     pair_moves(conn, design, doc, &mut out)?;
     Ok(out)
@@ -2591,21 +2655,20 @@ pub fn approve_change(
 /// (`(source span index, start, end, ids)`); each checked to be the change read in `read`.
 #[allow(clippy::type_complexity)] // two lists of plain indices, read once by the caller
 fn resolve_picks(
+    conn: &Connection,
     picks: &[(String, String)],
-    now: &[Analysed],
-    read: &[Analysed],
+    (now, now_doc): (&[Analysed], &Crdt),
+    (read, read_doc): (&[Analysed], &Crdt),
 ) -> Result<(Vec<(usize, usize)>, Vec<(usize, u32, u32, yrs::IdSet)>)> {
     let mut chosen: Vec<(usize, usize)> = Vec::new();
     let mut uncovered = Vec::new();
-    let find = |set: &[Analysed], span: &str, word: &str| -> Option<(usize, usize)> {
-        let i = set.iter().position(|a| a.item.uid == span)?;
-        let k = set[i].view.changes.iter().position(|c| c.word == word)?;
-        Some((i, k))
-    };
-    let mut queue: Vec<(usize, usize)> = picks
-        .iter()
-        .filter_map(|(span, word)| find(now, span, word))
-        .collect();
+    let find = find_change;
+    let mut queue: Vec<(usize, usize)> = Vec::new();
+    for (span, word) in picks {
+        if let Some(at) = settle_target(conn, span, word, (now, now_doc), (read, read_doc))? {
+            queue.push(at);
+        }
+    }
     while let Some((i, k)) = queue.pop() {
         if chosen.contains(&(i, k)) {
             continue;
@@ -2644,6 +2707,136 @@ fn resolve_picks(
     Ok((chosen, uncovered))
 }
 
+/// The pending change a handle (`span`, `word`) read at a version names now, as `(span index,
+/// change index)` in `now` — or `None` when the change it named then is **settled**: approved, sent
+/// back, or edited into no change, with no pending change in its place. Everything else is refused,
+/// never answered as settled: a handle naming no change in the version read (a made-up word, or one
+/// read at the wrong version), and a **stale** one — its change edited since, so a pending change
+/// sits where it was under another first word, or under the same word with other words.
+///
+/// "In its place" is the change's slot: the approved words either side of it (or the span's edge),
+/// which a change between them keeps whatever is typed or deleted inside it.
+fn settle_target(
+    conn: &Connection,
+    span: &str,
+    word: &str,
+    (now, now_doc): (&[Analysed], &Crdt),
+    (read, read_doc): (&[Analysed], &Crdt),
+) -> Result<Option<(usize, usize)>> {
+    let find = find_change;
+    if let Some(at) = find(now, span, word) {
+        // Checked against the version read by the caller, which refuses it when it differs.
+        return Ok(Some(at));
+    }
+    // The change the handle named at the version read: under the span's approval now, or — when an
+    // approval since moved the attestation, as approving this change does — under one it had then.
+    let mut named: Option<((u32, u32), u32, u32)> = find(read, span, word).map(|(ri, rk)| {
+        let (v, c) = (&read[ri].view, &read[ri].raw[rk]);
+        ((v.start, v.end), c.start, c.end)
+    });
+    if named.is_none() {
+        if let Some(a) = read.iter().find(|a| a.item.uid == span) {
+            for attested in past_attestations(conn, a.item.id)? {
+                let Some(diff) = read_doc.span_diff(span, &attested)? else {
+                    continue;
+                };
+                if let Some(c) = crdt::changes(&diff)?
+                    .into_iter()
+                    .find(|c| !c.is_noop() && c.word() == word)
+                {
+                    named = Some((diff.range, c.start, c.end));
+                    break;
+                }
+            }
+        }
+    }
+    let Some((range, start, end)) = named else {
+        return Err(invalid(format!(
+            "{span} {word} names no pending change in the version you read — use a change \
+             `jkb design cat` listed at that version"
+        )));
+    };
+    let was = slot(read_doc, range, start, end);
+    if let Some(i) = now.iter().position(|a| a.item.uid == span) {
+        let v = &now[i].view;
+        if v.changes
+            .iter()
+            .any(|c| slot(now_doc, (v.start, v.end), c.start, c.end) == was)
+        {
+            return Err(invalid(format!(
+                "the change at {span} {word} is not the change in the version you read — re-read \
+                 with `jkb design cat` and settle the version you read"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// The pending change `word` of span `span` in `set`, as `(span index, change index)`.
+fn find_change(set: &[Analysed], span: &str, word: &str) -> Option<(usize, usize)> {
+    let i = set.iter().position(|a| a.item.uid == span)?;
+    let k = set[i].view.changes.iter().position(|c| c.word == word)?;
+    Some((i, k))
+}
+
+/// A change's slot in a span over `range`: the approved characters either side of `[start, end)`,
+/// or `None` at the span's edge. A change keeps its slot whatever is typed or deleted inside it.
+fn slot(doc: &Crdt, range: (u32, u32), start: u32, end: u32) -> (Option<yrs::ID>, Option<yrs::ID>) {
+    let left = (start > range.0)
+        .then(|| doc.ids(start - 1, start).first().copied())
+        .flatten();
+    let right = (end < range.1)
+        .then(|| doc.ids(end, end + 1).first().copied())
+        .flatten();
+    (left, right)
+}
+
+/// Every attestation span item `span` has recorded, from its metadata's changelog — what a handle
+/// read before an approval is looked up under, since the approval moved the words it attests to.
+fn past_attestations(conn: &Connection, span: ItemId) -> Result<Vec<yrs::Snapshot>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT before, after FROM changelog WHERE entity_type = ?1 AND entity_id = ?2
+          ORDER BY id DESC",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![Entity::Items.as_str(), span.get().to_string()],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for state in rows.into_iter().flat_map(|(b, a)| [b, a]).flatten() {
+        let Some(metadata) = serde_json::from_str::<Value>(&state)
+            .ok()
+            .and_then(|v| v.get("metadata").and_then(Value::as_str).map(str::to_owned))
+            .and_then(|m| serde_json::from_str::<Value>(&m).ok())
+        else {
+            continue;
+        };
+        let Some(b64) = metadata["approval"]["attested"].as_str() else {
+            continue;
+        };
+        if seen.iter().any(|s| s == b64) {
+            continue;
+        }
+        seen.push(b64.to_owned());
+        if let Some(snap) = STANDARD
+            .decode(b64)
+            .ok()
+            .and_then(|bytes| crdt::decode_snapshot(&bytes).ok())
+        {
+            out.push(snap);
+        }
+    }
+    Ok(out)
+}
+
 /// Approve the pending changes `picks` names, with the other half of each move among them, as read
 /// at `base` ([`approve_change`]).
 fn approve_changes(
@@ -2660,7 +2853,8 @@ fn approve_changes(
     let analysed = analyse(conn, design, &now)?;
     let read = load_base(conn, design, base, &now)?;
     let read_analysed = analyse(conn, design, &read)?;
-    let (chosen, uncovered) = resolve_picks(picks, &analysed, &read_analysed)?;
+    let (chosen, uncovered) =
+        resolve_picks(conn, picks, (&analysed, &now), (&read_analysed, &read))?;
     if chosen.is_empty() {
         return Ok(Settled::Already);
     }
@@ -2810,7 +3004,8 @@ pub fn send_back(
     let read = load_base(conn, design, &base, &now)?;
     let read_analysed = analyse(conn, design, &read)?;
     let picks = [(span_uid.to_owned(), word.to_owned())];
-    let (chosen, uncovered) = resolve_picks(&picks, &analysed, &read_analysed)?;
+    let (chosen, uncovered) =
+        resolve_picks(conn, &picks, (&analysed, &now), (&read_analysed, &read))?;
     if chosen.is_empty() {
         return Ok(Settled::Already);
     }
