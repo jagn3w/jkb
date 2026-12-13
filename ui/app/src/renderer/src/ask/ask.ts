@@ -172,16 +172,56 @@ export function askTargets(entries: readonly TerminalEntry[], records: readonly 
   });
 }
 
-/**
- * Why `target` cannot be asked now, or `undefined` when it can. A session asking to use a tool has a
- * choice on its screen, and the Enter that ends the question would answer it: the operator answers
- * that first.
- */
-export function askBlocked(target: AskTarget): string | undefined {
-  return target.waiting.kind === "permission"
-    ? `It is asking you to allow ${target.waiting.tool}: answer that in its terminal first, or ask another session.`
-    : undefined;
+/** The window's notification watch as an ask reads it: `useNeedsInput()`'s value, read at the moment. */
+export interface NotifyWatchState {
+  readonly records: readonly NotifyRecord[];
+  readonly loaded: boolean;
+  readonly problem: string | undefined;
 }
+
+/**
+ * Why the notifications say `session` cannot be asked now, or `undefined` when they do not. A session
+ * asking to use a tool has a choice on its screen, and the Enter that ends the question would answer
+ * it: the operator answers that first. While the watch is not read (not loaded yet, or failing), a
+ * session not known to be at its prompt may be asking without the app having heard, so it is not
+ * typed into either.
+ *
+ * Read again at each step of typing (`typeQuestion`'s `blocked`), never once at the click: the record
+ * of a prompt arrives after the prompt does.
+ */
+export function notifyBlocked(session: string, watch: NotifyWatchState): string | undefined {
+  const record = watch.records.find((r) => r.session === session);
+  if (record?.state === "awaiting_tool") {
+    return `It is asking you to allow ${record.tool === "" ? "a tool" : record.tool}: answer that in its terminal first, or ask another session.`;
+  }
+  if (record?.state === "awaiting_user") return undefined;
+  if (!watch.loaded || watch.problem !== undefined) {
+    return "The app is not reading the sessions' notifications now, so it cannot tell whether this session is asking you something: ask a new session, or type into its terminal yourself.";
+  }
+  return undefined;
+}
+
+/**
+ * The lines of Claude Code's own choices: a permission prompt ("Do you want to proceed?", "Do you want
+ * to make this edit to …?") and the numbered options under it ("❯ 1. Yes", "2. No, and tell Claude …"),
+ * or a plan's "Would you like to proceed?". Read off the screen, so a prompt is seen the moment it is
+ * drawn, before its notification has made the round trip. Broad on purpose: a line that only looks
+ * like one makes the app hold the Enter back, which the operator can press; a missed one lets the
+ * Enter pick an answer the operator never saw.
+ */
+const CHOICE_LINES: readonly RegExp[] = [
+  /\bDo you want to\b[^?]*\?/,
+  /\bWould you like to proceed\b/,
+  /^[\s│|>❯›]*\d+\.\s+(Yes|No)\b/,
+];
+
+/** Whether `screen` (its visible lines) shows Claude Code asking the operator to choose. */
+export function choiceOnScreen(screen: readonly string[]): boolean {
+  return screen.some((line) => CHOICE_LINES.some((re) => re.test(line)));
+}
+
+/** What the app says when the screen shows a choice. */
+export const CHOICE_ON_SCREEN = "It is asking you to choose something on its screen: answer that in its terminal first, or ask another session.";
 
 /**
  * What the app says once the question is typed in, instead of waiting for an answer. A session at its
@@ -225,9 +265,14 @@ export interface Keyboard {
   bracketed(): boolean;
   /** Type `data` as keys into the program `id`, if it still runs there. */
   keys(id: number, data: string): void;
+  /** The lines its screen shows now. */
+  screen(): readonly string[];
   /** Run `fn` after `ms`. */
   later(fn: () => void, ms: number): void;
 }
+
+/** How the Enter after the paste went: pressed, or held back with why. */
+export type EnterOutcome = { readonly sent: true } | { readonly sent: false; readonly why: string };
 
 /**
  * `text` as a terminal pastes it to a program that asked for bracketed paste (xterm's own spelling):
@@ -239,19 +284,43 @@ export function bracketedPaste(text: string): string {
 }
 
 /**
- * Type `message` into a running session as one prompt: pasted whole, then Enter. A program that has
- * not asked for bracketed paste is not at Claude Code's input (it would read each line as its own
- * Enter), so nothing is typed. The paste and the Enter go only to the program that was asked.
+ * Type `message` into a running session as one prompt: pasted whole, then Enter. The paste and the
+ * Enter go only to the program that was asked.
+ *
+ * Nothing is typed into a program that has not asked for bracketed paste (it is not at Claude Code's
+ * input, and would read each line as its own Enter). Bracketed paste cannot tell Claude Code's input
+ * from a choice it is asking the operator to make, so before the paste AND again before the Enter —
+ * a prompt can appear in between — the screen is read for a choice (`choiceOnScreen`) and `blocked`
+ * is asked (the notifications as they stand then, `notifyBlocked`). Either stops the Enter: it would
+ * pick an answer the operator never saw. `onEnter` says how the Enter went.
  */
-export function typeQuestion(keyboard: Keyboard, message: string): { readonly ok: true } | { readonly ok: false; readonly why: string } {
+export function typeQuestion(
+  keyboard: Keyboard,
+  message: string,
+  blocked: () => string | undefined,
+  onEnter: (outcome: EnterOutcome) => void,
+): { readonly ok: true } | { readonly ok: false; readonly why: string } {
   const id = keyboard.id();
   if (id === undefined) return { ok: false, why: "Its terminal is not running." };
   if (!keyboard.bracketed()) {
     return { ok: false, why: "It is not reading a prompt now (its program has not asked for pasted text), so nothing was typed." };
   }
+  const stop = (): string | undefined => (choiceOnScreen(keyboard.screen()) ? CHOICE_ON_SCREEN : blocked());
+  const before = stop();
+  if (before !== undefined) return { ok: false, why: `${before} Nothing was typed.` };
   keyboard.keys(id, bracketedPaste(cleanText(message)));
   keyboard.later(() => {
-    if (keyboard.id() === id) keyboard.keys(id, "\r");
+    if (keyboard.id() !== id) {
+      onEnter({ sent: false, why: "Its program ended or was restarted before Enter was pressed, so the question was not sent." });
+      return;
+    }
+    const now = stop();
+    if (now !== undefined) {
+      onEnter({ sent: false, why: `${now} Your question was typed in, but Enter was not pressed: look at its terminal before you press it.` });
+      return;
+    }
+    keyboard.keys(id, "\r");
+    onEnter({ sent: true });
   }, ENTER_DELAY_MS);
   return { ok: true };
 }

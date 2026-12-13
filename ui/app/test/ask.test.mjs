@@ -133,57 +133,142 @@ test("the sessions offered are the running Claude sessions of the Sessions pane,
   ]);
 });
 
-test("a session asking to use a tool is not typed into; the app says when the others read the question", () => {
+
+const watch = (records = [], over = {}) => ({ records, loaded: true, problem: undefined, ...over });
+
+test("the notifications block a session asking to use a tool, and every one not at its prompt while unread", () => {
+  const rec = (state, tool = "Bash") => ({ session: UUID, tool, state, updatedAt: 1 });
+  assert.match(a.notifyBlocked(UUID, watch([rec("awaiting_tool")])), /asking you to allow Bash: answer that in its terminal first/);
+  assert.match(a.notifyBlocked(UUID, watch([rec("awaiting_tool", "")])), /allow a tool/);
+  assert.equal(a.notifyBlocked(UUID, watch([rec("awaiting_user")])), undefined);
+  assert.equal(a.notifyBlocked(UUID, watch()), undefined, "no record, watch read: nothing known against it");
+  // A watch not read yet, or failing, cannot say a prompt is not there.
+  for (const w of [watch([], { loaded: false }), watch([], { problem: "unreachable" })]) {
+    assert.match(a.notifyBlocked(UUID, w), /not reading the sessions' notifications/);
+    assert.equal(a.notifyBlocked(UUID, { ...w, records: [rec("awaiting_user")] }), undefined, "known to be at its prompt");
+    assert.match(a.notifyBlocked(UUID, { ...w, records: [rec("awaiting_tool")] }), /allow Bash/);
+  }
+});
+
+test("the app says when a session reads the question", () => {
   const at = (waiting) => ({ key: 1, session: UUID, title: "Play · Build", waiting });
-  assert.match(a.askBlocked(at({ kind: "permission", tool: "Bash" })), /asking you to allow Bash: answer that in its terminal first/);
-  assert.equal(a.askBlocked(at({ kind: "prompt" })), undefined);
-  assert.equal(a.askBlocked(at({ kind: "unknown" })), undefined);
   assert.equal(a.sentWords(at({ kind: "prompt" })), "Typed into Play · Build. It was waiting at its prompt, so it reads your question now.");
   assert.equal(a.sentWords(at({ kind: "unknown" })), "Typed into Play · Build. If it is in the middle of a turn, it reads your question when that turn ends.");
 });
 
-/** A terminal's keyboard that records what is typed, with time run by hand. */
+/** Claude Code's permission prompt, as its screen draws it. */
+const PERMISSION = [
+  " Bash command",
+  "   rm -rf build",
+  " Do you want to proceed?",
+  " ❯ 1. Yes",
+  "   2. Yes, and don't ask again for rm commands in /repo",
+  "   3. No, and tell Claude what to do differently (esc)",
+];
+const INPUT = ["● Done.", "", "╭────────────╮", "│ > Try again │", "╰────────────╯", "  ? for shortcuts"];
+
+test("Claude Code's choices are seen on its screen; its input and its transcript are not taken for one", () => {
+  assert.equal(a.choiceOnScreen(PERMISSION), true);
+  assert.equal(a.choiceOnScreen([" Do you want to make this edit to main.rs?"]), true);
+  assert.equal(a.choiceOnScreen(["│ ❯ 1. Yes"]), true);
+  assert.equal(a.choiceOnScreen(["  2. No"]), true);
+  assert.equal(a.choiceOnScreen([" Would you like to proceed?"]), true);
+  assert.equal(a.choiceOnScreen(INPUT), false);
+  assert.equal(a.choiceOnScreen(["1. Yesterday's build", "Do you want this", "step 1. run it"]), false);
+});
+
+/** A terminal's keyboard that records what is typed, with its screen and time run by hand. */
 function keyboard({ id = 7, bracketed = true } = {}) {
   const typed = [];
   const timers = [];
   const kb = {
     now: id,
+    shown: INPUT,
     id: () => kb.now,
     bracketed: () => bracketed,
     keys: (to, data) => typed.push([to, data]),
+    screen: () => kb.shown,
     later: (fn, ms) => timers.push({ fn, ms }),
   };
   return { kb, typed, timers, tick: () => timers.splice(0).forEach((t) => t.fn()) };
 }
 
+/** `typeQuestion` with nothing blocking it but what is passed, recording how the Enter went. */
+function type(kb, message, blocked = () => undefined) {
+  const outcomes = [];
+  const answer = a.typeQuestion(kb, message, blocked, (o) => outcomes.push(o));
+  return { answer, outcomes };
+}
+
 test("a question is typed into a running session as one prompt: pasted whole, then Enter", () => {
   const { kb, typed, timers, tick } = keyboard();
-  assert.deepEqual(a.typeQuestion(kb, "About x:\r\n\nq\x1b[201~\r"), { ok: true });
+  const { answer, outcomes } = type(kb, "About x:\r\n\nq\x1b[201~\r");
+  assert.deepEqual(answer, { ok: true });
   // The paste first, cleaned (the escape that would end it early is gone), its lines as Returns
   // between the markers, and no Enter yet.
   assert.deepEqual(typed, [[7, "\x1b[200~About x:\r\rq[201~\r\x1b[201~"]]);
+  assert.deepEqual(outcomes, []);
   assert.equal(timers[0].ms, a.ENTER_DELAY_MS);
   tick();
   assert.deepEqual(typed.at(-1), [7, "\r"]);
+  assert.deepEqual(outcomes, [{ sent: true }]);
   assert.equal(a.bracketedPaste("a\nb\r\nc"), "\x1b[200~a\rb\rc\x1b[201~");
+});
+
+test("a permission prompt that appears between the paste and the Enter keeps the Enter back", () => {
+  const { kb, typed, tick } = keyboard();
+  const { answer, outcomes } = type(kb, "q");
+  assert.equal(answer.ok, true);
+  kb.shown = PERMISSION; // Drawn within the delay, before its notification has arrived.
+  tick();
+  assert.deepEqual(typed, [[7, "\x1b[200~q\x1b[201~"]], "no Enter: it would have picked Yes");
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].sent, false);
+  assert.match(outcomes[0].why, /asking you to choose something on its screen.*Enter was not pressed/);
+});
+
+test("a notification that a prompt is up, arriving between the paste and the Enter, keeps the Enter back", () => {
+  const { kb, typed, tick } = keyboard();
+  let state = watch();
+  const { outcomes } = type(kb, "q", () => a.notifyBlocked(UUID, state));
+  // Read at the Enter, not at the click: the record arrives meanwhile.
+  state = watch([{ session: UUID, tool: "Bash", state: "awaiting_tool", updatedAt: 2 }]);
+  tick();
+  assert.deepEqual(typed, [[7, "\x1b[200~q\x1b[201~"]]);
+  assert.match(outcomes[0].why, /allow Bash.*Enter was not pressed/);
+});
+
+test("nothing is typed while a choice is on the screen, or the notifications block it", () => {
+  const shown = keyboard();
+  shown.kb.shown = PERMISSION;
+  const r = type(shown.kb, "q");
+  assert.equal(r.answer.ok, false);
+  assert.match(r.answer.why, /asking you to choose something.*Nothing was typed/);
+  assert.deepEqual(shown.typed, []);
+  const told = keyboard();
+  const t = type(told.kb, "q", () => "It is asking you to allow Bash.");
+  assert.equal(t.answer.ok, false);
+  assert.deepEqual(told.typed, []);
+  assert.deepEqual(told.timers, []);
 });
 
 test("the Enter goes only to the program the paste went to", () => {
   const { kb, typed, tick } = keyboard();
-  a.typeQuestion(kb, "q");
+  const { outcomes } = type(kb, "q");
   kb.now = 8; // The terminal was restarted meanwhile.
   tick();
   assert.deepEqual(typed, [[7, "\x1b[200~q\x1b[201~"]]);
+  assert.equal(outcomes[0].sent, false);
 });
 
 test("nothing is typed into a program that is not at Claude's input, or into a terminal not running", () => {
   const off = keyboard({ bracketed: false });
-  assert.equal(a.typeQuestion(off.kb, "q").ok, false);
-  assert.match(a.typeQuestion(off.kb, "q").why, /not reading a prompt now/);
+  assert.equal(type(off.kb, "q").answer.ok, false);
+  assert.match(type(off.kb, "q").answer.why, /not reading a prompt now/);
   assert.deepEqual(off.typed, []);
   const gone = keyboard();
   gone.kb.now = undefined;
-  assert.deepEqual(a.typeQuestion(gone.kb, "q"), { ok: false, why: "Its terminal is not running." });
+  assert.deepEqual(type(gone.kb, "q").answer, { ok: false, why: "Its terminal is not running." });
   assert.deepEqual(gone.typed, []);
 });
 

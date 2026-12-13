@@ -166,6 +166,17 @@ export class TerminalSession implements Member {
       keys: (id, data) => {
         if (!this.disposed && this.run.id === id) this.send(data);
       },
+      // What the screen shows now, read from xterm's buffer (kept whether or not it was ever drawn):
+      // the visible rows of the active buffer, the alternate one under Claude's fullscreen renderer.
+      screen: () => {
+        if (this.disposed) return [];
+        const buffer = this.term.buffer.active;
+        const lines: string[] = [];
+        for (let row = buffer.viewportY; row < buffer.viewportY + this.term.rows; row += 1) {
+          lines.push(buffer.getLine(row)?.translateToString(true) ?? "");
+        }
+        return lines;
+      },
       later: (fn, ms) => void setTimeout(fn, ms),
     };
   }

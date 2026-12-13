@@ -59,11 +59,11 @@ function statusWords(status: string): string {
   }
 }
 
-/** "1 thing" / "2 things". */
 /** *Ask a session…* beside a selection, in Code and in a design's document alike. */
 const ASK_SELECTION =
   "Asks a Claude session about the selected text: one this app is running, or a new one. Your question is typed in as you, after a note of where the text is and the text itself.";
 
+/** "1 thing" / "2 things". */
 const count = (n: number, one: string, many: string): string => (n === 1 ? `1 ${one}` : `${n} ${many}`);
 
 export const EXPLAIN = {

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useNeedsInput } from "../sessions/NeedsInputProvider";
 import { useTerminals } from "../terminal/TerminalProvider";
-import { askBlocked, askMessage, askNewSpec, askTargets, referenceWords, sentWords, typeQuestion, type AskReference } from "./ask";
+import { askMessage, askNewSpec, askTargets, notifyBlocked, referenceWords, sentWords, typeQuestion, type AskReference } from "./ask";
 
 /** What is asked about: where the selection is, the selected text, and where a new session starts. */
 export interface Ask {
@@ -35,12 +35,18 @@ function preview(text: string): string {
 export function AskDialog({ ask, onClose }: { readonly ask: Ask; readonly onClose: () => void }): React.JSX.Element {
   const terminals = useTerminals();
   const needs = useNeedsInput();
+  /** The latest notifications, for a check made after this render (`typeQuestion`'s re-checks). */
+  const needsNow = useRef(needs);
+  needsNow.current = needs;
   const targets = useMemo(() => askTargets(terminals.state.entries, needs.records), [terminals.state.entries, needs.records]);
   const [question, setQuestion] = useState("");
   const [pick, setPick] = useState<Pick>({ kind: "new" });
   const [problem, setProblem] = useState<string | undefined>(undefined);
-  /** Once typed into a running session: what the app says, and the terminal to show. */
-  const [sent, setSent] = useState<{ readonly words: string; readonly key: number } | undefined>(undefined);
+  /**
+   * Once typed into a running session: what the app says, the terminal to show, and whether its Enter
+   * was held back (a choice appeared on its screen, say).
+   */
+  const [sent, setSent] = useState<{ readonly words: string; readonly key: number; readonly held: boolean } | undefined>(undefined);
   const box = useRef<HTMLTextAreaElement>(null);
   const close = useRef<HTMLButtonElement>(null);
 
@@ -66,7 +72,7 @@ export function AskDialog({ ask, onClose }: { readonly ask: Ask; readonly onClos
   // A session picked that has since ended, or left the pane, is no longer offered: back to a new one.
   const picked = pick.kind === "session" ? targets.find((t) => t.key === pick.key) : undefined;
   const choice: Pick = pick.kind === "session" && picked === undefined ? { kind: "new" } : pick;
-  const blocked = picked === undefined ? undefined : askBlocked(picked);
+  const blocked = picked === undefined ? undefined : notifyBlocked(picked.session, needs);
   const canSend = question.trim() !== "" && blocked === undefined && (choice.kind === "session" || ask.newCwd !== undefined);
 
   const send = (): void => {
@@ -96,17 +102,19 @@ export function AskDialog({ ask, onClose }: { readonly ask: Ask; readonly onClos
       setProblem("That session is no longer running here.");
       return;
     }
-    const why = askBlocked(target);
-    if (why !== undefined) {
-      setProblem(why);
-      return;
-    }
-    const typed = typeQuestion(session.keyboard(), built.message);
+    // The notifications as they stand at each step of typing, not as they stood at the click.
+    const asked = target.session;
+    const typed = typeQuestion(
+      session.keyboard(),
+      built.message,
+      () => notifyBlocked(asked, needsNow.current),
+      (outcome) => setSent({ words: outcome.sent ? sentWords(target) : outcome.why, key: target.key, held: !outcome.sent }),
+    );
     if (!typed.ok) {
       setProblem(typed.why);
       return;
     }
-    setSent({ words: sentWords(target), key: target.key });
+    setSent({ words: "Typing it in…", key: target.key, held: false });
   };
 
   return (
@@ -138,7 +146,7 @@ export function AskDialog({ ask, onClose }: { readonly ask: Ask; readonly onClos
             <fieldset className="ask-targets">
               <legend>Ask</legend>
               {targets.map((t) => {
-                const why = askBlocked(t);
+                const why = notifyBlocked(t.session, needs);
                 return (
                   <label key={t.key} className="ask-target" data-blocked={why === undefined ? undefined : "true"}>
                     <input
@@ -180,7 +188,7 @@ export function AskDialog({ ask, onClose }: { readonly ask: Ask; readonly onClos
           </>
         ) : (
           <>
-            <p className="confirm-detail" role="status">
+            <p className={sent.held ? "ask-problem" : "confirm-detail"} role={sent.held ? "alert" : "status"}>
               {sent.words}
             </p>
             <div className="confirm-buttons">
