@@ -141,6 +141,7 @@ for (const [id, label] of [
 
 for (const [id, label] of [
   ["design", "Design"],
+  ["code", "Code"],
   ["sessions", "Sessions"],
 ]) {
   test(`the ${label} tab opens its pane`, { skip }, async () => {
@@ -178,6 +179,7 @@ for (const { id, label, section, root, region, headers, tallIn = region, by } of
   },
   { id: "setup", label: "Container", section: "container", root: ".container-tab", region: ".container-body", headers: [".container-tab > .design-bar"] },
   { id: "sessions", label: "Sessions", root: ".sessions-tab", region: ".sessions-list", headers: [".sessions-tab > .design-bar"] },
+  { id: "code", label: "Code", root: ".code-tab", region: ".code-files", headers: [".code-tab > .design-bar", ".code-files > .pane-bar"] },
 ]) {
   const how = by === undefined ? "to the end" : `${by}px within ${tallIn}`;
   const what = section === undefined ? `the ${label} tab` : `Setup's ${label} section`;

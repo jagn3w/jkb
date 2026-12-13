@@ -4,10 +4,10 @@
 //
 // The order is the order of use (the shell design, "Five tabs, in order of use, and Setup"):
 // Sessions · Design · Code · Shells · Setup, and the app opens on Sessions. Code is its own tab,
-// after Design (the design's "A Code tab, read-only, after Design"); until it is built the row is the
-// other four, in that order. Workflows and Container are the two sections of Setup, not tabs.
+// after Design (the Code tab design, "A Code tab, read-only, after Design"). Workflows and Container
+// are the two sections of Setup, not tabs.
 
-export type TabId = "sessions" | "design" | "shells" | "setup";
+export type TabId = "sessions" | "design" | "code" | "shells" | "setup";
 
 export interface TabSpec {
   readonly id: TabId;
@@ -32,6 +32,12 @@ export const TABS: readonly TabSpec[] = [
     label: "Design",
     summary: "Designs as live documents: spans, execution plans, tasks and the prompts that worked them.",
     decision: "D53.4–D53.6",
+  },
+  {
+    id: "code",
+    label: "Code",
+    summary: "Read a repository's files and their changes, read-only: a checkout under the repos folder, its file tree, and each changed file's diff.",
+    decision: "The Code tab: code and diffs, reached from a review",
   },
   {
     id: "shells",

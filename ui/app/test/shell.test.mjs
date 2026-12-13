@@ -42,10 +42,10 @@ const { TABS, DEFAULT_TAB, SETUP_SECTIONS, DEFAULT_SETUP_SECTION, isTabId, isSet
 
 test("the tabs in order of use, opening on Sessions; Workflows and Container are Setup's sections", () => {
   // Sessions · Design · Code · Shells · Setup (the shell design, "Five tabs, in order of use, and
-  // Setup"); Code is its own tab after Design, and is not built on this row yet.
+  // Setup"); Code is its own tab after Design (the Code tab design).
   assert.deepEqual(
     TABS.map((t) => t.label),
-    ["Sessions", "Design", "Shells", "Setup"],
+    ["Sessions", "Design", "Code", "Shells", "Setup"],
   );
   assert.equal(DEFAULT_TAB, "sessions", "the app opens on Sessions");
   assert.deepEqual(SETUP_SECTIONS.map((s) => [s.id, s.label]), [["workflows", "Workflows"], ["container", "Container"]]);
@@ -58,7 +58,8 @@ test("the tabs in order of use, opening on Sessions; Workflows and Container are
 
 test("arrows wrap, Home/End jump, and other keys are not tab keys", () => {
   assert.equal(tabForKey("sessions", "ArrowRight"), "design");
-  assert.equal(tabForKey("design", "ArrowRight"), "shells");
+  assert.equal(tabForKey("design", "ArrowRight"), "code");
+  assert.equal(tabForKey("code", "ArrowRight"), "shells");
   assert.equal(tabForKey("shells", "ArrowRight"), "setup");
   assert.equal(tabForKey("setup", "ArrowRight"), "sessions", "wraps forward");
   assert.equal(tabForKey("sessions", "ArrowLeft"), "setup", "wraps back");
@@ -78,7 +79,8 @@ test("arrows wrap, Home/End jump, and other keys are not tab keys", () => {
 test("Cmd/Ctrl+1…n picks a tab by position, Sessions first, and nothing past the last", () => {
   assert.equal(tabForKey("design", "1", { mod: true }), "sessions");
   assert.equal(tabForKey("sessions", "2", { mod: true }), "design");
-  assert.equal(tabForKey("sessions", "4", { mod: true }), "setup");
+  assert.equal(tabForKey("sessions", "3", { mod: true }), "code");
+  assert.equal(tabForKey("sessions", "5", { mod: true }), "setup");
   assert.equal(tabForKey("sessions", String(TABS.length + 1), { mod: true }), undefined);
   assert.equal(tabForKey("design", "0", { mod: true }), undefined);
   assert.equal(tabForKey("design", "ArrowRight", { mod: true }), undefined);
@@ -191,6 +193,13 @@ test("the shell renders every tab and pane, with only the active pane shown", as
         subscribe: () => assert.fail("notify.subscribe during render"),
         onEvent: () => assert.fail("notify.onEvent during render"),
       },
+      code: {
+        list: () => assert.fail("code.list during render"),
+        read: () => assert.fail("code.read during render"),
+        worktrees: () => assert.fail("code.worktrees during render"),
+        changes: () => assert.fail("code.changes during render"),
+        file: () => assert.fail("code.file during render"),
+      },
       sessions: {
         place: () => assert.fail("sessions.place during render"),
         sweep: () => assert.fail("sessions.sweep during render"),
@@ -203,12 +212,12 @@ test("the shell renders every tab and pane, with only the active pane shown", as
   };
   try {
     const html = render();
-    for (const id of ["sessions", "design", "shells", "setup"]) {
+    for (const id of ["sessions", "design", "code", "shells", "setup"]) {
       assert.match(html, new RegExp(`role="tab"[^>]*id="tab-${id}"`), `tab ${id}`);
       assert.match(html, new RegExp(`id="pane-${id}"`), `pane ${id}`);
     }
     for (const gone of ["workflows", "container"]) assert.doesNotMatch(html, new RegExp(`id="tab-${gone}"`), `no ${gone} tab: it is a section of Setup`);
-    assert.deepEqual([...html.matchAll(/role="tab" id="tab-(\w+)"/g)].map((m) => m[1]), ["sessions", "design", "shells", "setup"], "in order of use");
+    assert.deepEqual([...html.matchAll(/role="tab" id="tab-(\w+)"/g)].map((m) => m[1]), ["sessions", "design", "code", "shells", "setup"], "in order of use");
     assert.match(html, /id="tab-sessions"[^>]*aria-selected="true"/, "the window opens on Sessions");
     // The app's one hover card: once, at the root after the shell, outside every pane and scroller.
     assert.equal((html.match(/class="explain-card"/g) ?? []).length, 1, "one card for the whole app");
@@ -248,6 +257,12 @@ test("the shell renders every tab and pane, with only the active pane shown", as
     assert.match(html, /<button(?=[^>]*aria-label="Refresh designs")(?=[^>]*disabled)/, "its refresh waits for the listing");
     assert.doesNotMatch(html, /aria-label="Repo"/, "no repo dropdown");
     assert.match(html, /Loading designs…/);
+    // The Code tab (the Code tab design): its pickers wait for the repositories, which are listed
+    // from an effect once main has said where the repos folder is, never during render.
+    assert.match(html, /id="pane-code"[^>]*hidden[^>]*>[\s\S]*<div class="code-tab">/, "the Code tab's pane");
+    assert.match(html, /<select aria-label="Repository"[^>]*disabled/, "the repository picker waits for the listing");
+    assert.match(html, /<select aria-label="Checkout"[^>]*disabled/, "and so does the checkout picker");
+    assert.match(html, /Waiting for the app to say where the repos folder is…/);
     // The Workflows tab (D53.7): its pickers wait for the agents and strategies, asked for from
     // effects, never during render.
     assert.match(html, /<select(?=[^>]*aria-label="Agent set")(?=[^>]*disabled)/, "the agent-set picker waits for the agents");

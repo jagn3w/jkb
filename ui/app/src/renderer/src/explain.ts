@@ -37,6 +37,28 @@ const CONTAINER_NEED: Record<ContainerNeed, string> = {
   verify: "the last Verify failed. Its row's Output says what failed; Verify again once it is fixed.",
 };
 
+/** What a changed file's status letter means (`jkb code changes`' statuses). */
+function statusWords(status: string): string {
+  switch ((status[0] ?? "").toUpperCase()) {
+    case "A":
+      return "Added: a new file, not in the base.";
+    case "M":
+      return "Modified: changed since the base.";
+    case "D":
+      return "Deleted: in the base, and no longer here. Open it to see what was removed.";
+    case "R":
+      return "Renamed: moved from another path since the base, and perhaps changed too.";
+    case "C":
+      return "Copied: a new file copied from another one, and perhaps changed too.";
+    case "T":
+      return "Type changed: it was a file and is now a link, or the other way around.";
+    case "I":
+      return "Ignored here: the base has this file, but this copy's ignore rules hide it, so it is left out of what a run would use.";
+    default:
+      return `Changed since the base, as git says it: ${status}.`;
+  }
+}
+
 /** "1 thing" / "2 things". */
 const count = (n: number, one: string, many: string): string => (n === 1 ? `1 ${one}` : `${n} ${many}`);
 
@@ -296,6 +318,40 @@ export const EXPLAIN = {
     dimmedParent: "Dimmed: listed only as the parent of the task under it, which is the one that matches.",
     unreviewed:
       "Passages still proposed: written, and not yet approved. Previous and Next step through them, and so do the keys p and n.",
+  },
+
+  // ---- Code -----------------------------------------------------------------------------------------------
+  code: {
+    readOnly: "Code is for reading and reviewing: nothing here changes a file. Agents write the code; you read it here.",
+    repo: "The repositories in your repos folder on this machine. Pick one to read its files.",
+    checkout:
+      "Which copy of the repository's files to read: its own folder, or another copy checked out beside it for a branch. Only copies this machine can see are listed; one made in the container's private folders is not.",
+    refresh: "Reads the folder, its changed files and the open file again. Code shows the files as they are now, not a copy.",
+    /** What the changes are measured against. */
+    base: (base: string, fork: boolean) =>
+      fork
+        ? `Changes are shown against commit ${base}: where this branch left the repository's main branch, as checked against its remote.`
+        : `Changes are shown against commit ${base}.`,
+    unverified: (why: string) =>
+      `The repository's main branch could not be checked, so no changes are shown: there is nothing trusted to compare against.${detail(why)}`,
+    changesFailed: (why: string) => `The changed files could not be read.${detail(why)}`,
+    changedOnly: "Shows only the files changed against the base, deleted ones included, with the folders that hold them.",
+    truncated: "There are more changed files than are listed here: only the first ones are shown.",
+    dirTruncated: "This folder holds more entries than are listed here: only the first ones are shown.",
+    /** A changed file's one-letter status in the tree, and where a rename or copy came from. */
+    status: (status: string, from?: string) => `${statusWords(status)}${from === undefined ? "" : ` From ${from}.`}`,
+    holdsChanges: "This folder holds changed files.",
+    /** A link the tree does not follow: one that leads out of the folder, or to nothing. */
+    link: (where: "outside" | "missing") =>
+      where === "outside"
+        ? "A link that leads out of this folder. It is not followed, so nothing outside the folder is read."
+        : "A link to something that does not exist.",
+    layout: (unified: boolean) =>
+      unified
+        ? "Shows the change as one column: removed lines above the lines that replaced them. Remembered for every file."
+        : "Shows the base on the left and the file now on the right. Remembered for every file.",
+    viewDiff: "Shows what changed in this file since the base.",
+    viewFile: "Shows the whole file as it is now.",
   },
 
   // ---- Container ------------------------------------------------------------------------------------------

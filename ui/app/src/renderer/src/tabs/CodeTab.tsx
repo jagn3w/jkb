@@ -1,0 +1,438 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import type { CodeChange, WorktreesAnswer } from "@jkb/core";
+
+import { Explained } from "../Explained";
+import { EXPLAIN } from "../explain";
+import { CodeTree, type ListingState } from "../code/CodeTree";
+import { CodeViewer, type ViewerContent } from "../code/CodeViewer";
+import {
+  DIFF_LAYOUT_KEY,
+  NO_CHANGES,
+  baseName,
+  checkoutChoices,
+  indexChanges,
+  opensAs,
+  parseDiffLayout,
+  repoChoices,
+  statusLetter,
+  type CheckoutChoice,
+  type DiffLayout,
+  type TreeEntry,
+} from "../code/model";
+import { useTerminals } from "../terminal/TerminalProvider";
+import type { CodeChangesAnswer } from "../../../shared/bridge";
+
+/** Where the last repository and checkout picked are kept, so the tab reopens on them. */
+const REPO_KEY = "jkb.app.code.repo";
+const CHECKOUT_KEY = "jkb.app.code.checkout";
+
+function stored(key: string): string | undefined {
+  try {
+    return window.localStorage.getItem(key) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function store(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Not kept: the tab still works, and opens on the first repository next time.
+  }
+}
+
+/** The repositories, or why they could not be listed. */
+type Repos = { readonly kind: "loading" } | { readonly kind: "listed"; readonly names: readonly string[] } | { readonly kind: "failed"; readonly error: string };
+
+/** A repository's checkouts, or why they could not be listed. */
+type Checkouts = { readonly kind: "loading" } | { readonly kind: "listed"; readonly choices: readonly CheckoutChoice[] } | { readonly kind: "failed"; readonly error: string };
+
+/** The changed files of the checkout open, or why there are none to show. */
+type Changes = { readonly kind: "loading" } | { readonly kind: "answered"; readonly answer: CodeChangesAnswer } | { readonly kind: "failed"; readonly error: string };
+
+/** The file chosen in the tree, and whether it shows as its diff or the whole file. */
+interface Chosen {
+  readonly path: string;
+  readonly change: CodeChange | undefined;
+  readonly view: "diff" | "file";
+}
+
+/**
+ * The Code tab (the Code tab design): one directory under the repos folder, a repository's checkout
+ * or one of the checkouts made beside it, picked from a list. The left pane is its file tree, each
+ * changed file carrying its status, with a filter to only those; the right pane shows the chosen file
+ * or its diff against the base, read-only.
+ *
+ * The window never reads the disk: main reads the files (`window.jkb.code.list`/`read`), refusing a
+ * path that leads out of the directory, and the host jkb reads git (`worktrees`/`changes`/`file`).
+ */
+export function CodeTab(): React.JSX.Element {
+  const { roots } = useTerminals();
+  const [repos, setRepos] = useState<Repos>({ kind: "loading" });
+  const [repo, setRepo] = useState<string | undefined>(() => stored(REPO_KEY));
+  const [checkouts, setCheckouts] = useState<Checkouts>({ kind: "loading" });
+  const [dir, setDir] = useState<string | undefined>(undefined);
+  const [listings, setListings] = useState<ReadonlyMap<string, ListingState>>(new Map());
+  const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
+  const [changes, setChanges] = useState<Changes>({ kind: "loading" });
+  const [changedOnly, setChangedOnly] = useState(false);
+  const [chosen, setChosen] = useState<Chosen | undefined>(undefined);
+  const [content, setContent] = useState<ViewerContent>({ kind: "loading" });
+  const [layout, setLayout] = useState<DiffLayout>(() => parseDiffLayout(stored(DIFF_LAYOUT_KEY) ?? null));
+  /** Bumped by Refresh: every read of the open checkout is made again. */
+  const [generation, setGeneration] = useState(0);
+
+  const reposDir = roots?.hostRepos;
+
+  // The repositories under the repos folder, once main has said where it is.
+  useEffect(() => {
+    if (reposDir === undefined) return undefined;
+    let live = true;
+    setRepos({ kind: "loading" });
+    window.jkb.code.list(reposDir, "").then(
+      (r) => {
+        if (!live) return;
+        if (!r.ok) return setRepos({ kind: "failed", error: r.error });
+        const names = repoChoices(r.value);
+        setRepos({ kind: "listed", names });
+        setRepo((was) => (was !== undefined && names.includes(was) ? was : names[0]));
+      },
+      (e: unknown) => live && setRepos({ kind: "failed", error: String(e) }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [reposDir, generation]);
+
+  // The picked repository's checkouts; the one last open, else the repository's own.
+  useEffect(() => {
+    if (reposDir === undefined || roots === undefined || repo === undefined) return undefined;
+    let live = true;
+    const repoDir = `${reposDir.replace(/\/+$/, "")}/${repo}`;
+    setCheckouts({ kind: "loading" });
+    window.jkb.code.worktrees(repoDir).then(
+      (r) => {
+        if (!live) return;
+        if (!r.ok) return setCheckouts({ kind: "failed", error: r.error });
+        const answer: WorktreesAnswer = r.value;
+        if (answer.state === "error") return setCheckouts({ kind: "failed", error: answer.message });
+        // A folder that is not a repository is still read: it is its own only checkout.
+        const choices = answer.state === "no_repo" ? [{ path: repoDir, label: "not a repository", main: true }] : checkoutChoices(answer, roots);
+        setCheckouts({ kind: "listed", choices });
+        // The checkout open stays open (a Refresh); else the one last picked, else the first.
+        const remembered = stored(CHECKOUT_KEY);
+        const has = (path: string | undefined): boolean => choices.some((c) => c.path === path);
+        setDir((was) => (has(was) ? was : has(remembered) ? remembered : choices[0]?.path));
+      },
+      (e: unknown) => live && setCheckouts({ kind: "failed", error: String(e) }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [reposDir, roots, repo, generation]);
+
+  // The folders read for the checkout open, and which reading they belong to: an answer for another
+  // checkout, or from before a Refresh, is dropped.
+  const requested = useRef(new Set<string>());
+  const epoch = useRef(0);
+  const shownDir = useRef<string | undefined>(undefined);
+  const openNow = useRef(open);
+  openNow.current = open;
+
+  const ensure = useCallback((at: string, path: string) => {
+    if (requested.current.has(path)) return;
+    requested.current.add(path);
+    const mine = epoch.current;
+    const answer = (state: ListingState): void => {
+      if (epoch.current === mine) setListings((m) => new Map(m).set(path, state));
+    };
+    answer({ kind: "loading" });
+    window.jkb.code.list(at, path).then(
+      (r) => answer(r.ok ? { kind: "listed", listing: r.value } : { kind: "failed", error: r.error }),
+      (e: unknown) => answer({ kind: "failed", error: String(e) }),
+    );
+  }, []);
+
+  // A checkout opened afresh: its top folder and its changed files are read, and the tree folds shut.
+  // A Refresh of the same checkout reads them again, and every folder it has open.
+  useEffect(() => {
+    if (dir === undefined) return undefined;
+    epoch.current += 1;
+    requested.current = new Set();
+    setListings(new Map());
+    const fresh = shownDir.current !== dir;
+    shownDir.current = dir;
+    if (fresh) {
+      setOpen(new Set());
+      setChosen(undefined);
+    }
+    ensure(dir, "");
+    if (!fresh) for (const path of openNow.current) ensure(dir, path);
+    let live = true;
+    setChanges({ kind: "loading" });
+    window.jkb.code.changes(dir).then(
+      (r) => live && setChanges(r.ok ? { kind: "answered", answer: r.value } : { kind: "failed", error: r.error }),
+      (e: unknown) => live && setChanges({ kind: "failed", error: String(e) }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [dir, generation, ensure]);
+
+  // A folder opened is read the first time. Only a change of the open set runs this: a checkout
+  // opened afresh shuts every folder first, so the last checkout's are never read in this one.
+  useEffect(() => {
+    const at = shownDir.current;
+    if (at === undefined) return;
+    for (const path of open) ensure(at, path);
+  }, [open, ensure]);
+
+  const listed = changes.kind === "answered" && changes.answer.state === "listed" ? changes.answer : undefined;
+  const base = listed?.base;
+  const index = useMemo(() => (listed === undefined ? NO_CHANGES : indexChanges(listed.files)), [listed]);
+
+  // The chosen file's content: its diff against the base, or the file as it is now.
+  useEffect(() => {
+    if (dir === undefined || chosen === undefined) return undefined;
+    let live = true;
+    setContent({ kind: "loading" });
+    const failed = (error: string): void => {
+      if (live) setContent({ kind: "failed", error });
+    };
+    if (chosen.view === "diff" && chosen.change !== undefined && base !== undefined) {
+      window.jkb.code.file(dir, chosen.path, chosen.change.oldPath, base).then((r) => {
+        if (!live) return;
+        if (!r.ok) return failed(r.error);
+        const a = r.value;
+        if (a.state === "error") return failed(a.message);
+        if (a.state === "no_repo") return failed(`${dir} is not in a repository, so there is no base to compare against.`);
+        setContent({ kind: "diff", old: a.old ?? { kind: "absent" }, now: a.new });
+      }, (e: unknown) => failed(String(e)));
+    } else {
+      window.jkb.code.read(dir, chosen.path).then(
+        (r) => (r.ok ? live && setContent({ kind: "file", side: r.value }) : failed(r.error)),
+        (e: unknown) => failed(String(e)),
+      );
+    }
+    return () => {
+      live = false;
+    };
+  }, [dir, chosen, base, generation]);
+
+  const pickRepo = useCallback((name: string) => {
+    store(REPO_KEY, name);
+    setRepo(name);
+  }, []);
+
+  const pickCheckout = useCallback((path: string) => {
+    store(CHECKOUT_KEY, path);
+    setDir(path);
+  }, []);
+
+  const toggle = useCallback((path: string) => {
+    setOpen((s) => {
+      const next = new Set(s);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }, []);
+
+  const pick = useCallback(
+    (entry: TreeEntry) => setChosen({ path: entry.path, change: entry.change, view: opensAs(entry.change, base) }),
+    [base],
+  );
+
+  const pickLayout = useCallback((next: DiffLayout) => {
+    store(DIFF_LAYOUT_KEY, next);
+    setLayout(next);
+  }, []);
+
+  const refresh = useCallback(() => setGeneration((g) => g + 1), []);
+
+  // A refreshed change list may have changed the chosen file's change: keep the choice, with its new one.
+  const current = chosen === undefined ? undefined : { ...chosen, change: index.files.get(chosen.path) ?? chosen.change };
+  const canDiff = current?.change !== undefined && base !== undefined;
+  const gone = current?.change !== undefined && statusLetter(current.change.status) === "D";
+
+  return (
+    <div className="code-tab">
+      <header className="design-bar code-bar">
+        <h1>Code</h1>
+        <Explained text={EXPLAIN.code.readOnly} className="muted">
+          read-only
+        </Explained>
+        <label className="picker">
+          <Explained text={EXPLAIN.code.repo}>Repository</Explained>
+          <select
+            aria-label="Repository"
+            value={repo ?? ""}
+            disabled={repos.kind !== "listed" || repos.names.length === 0}
+            onChange={(e) => pickRepo(e.target.value)}
+          >
+            {repos.kind === "listed" && repos.names.map((n) => <option key={n} value={n}>{n}</option>)}
+          </select>
+        </label>
+        <label className="picker">
+          <Explained text={EXPLAIN.code.checkout}>Checkout</Explained>
+          <select
+            aria-label="Checkout"
+            value={dir ?? ""}
+            disabled={checkouts.kind !== "listed" || checkouts.choices.length === 0}
+            onChange={(e) => pickCheckout(e.target.value)}
+          >
+            {checkouts.kind === "listed" &&
+              checkouts.choices.map((c) => (
+                <option key={c.path} value={c.path}>
+                  {c.main ? `${c.label} (the repository's own)` : `${c.label} — ${baseName(c.path)}`}
+                </option>
+              ))}
+          </select>
+        </label>
+        <button type="button" className="bar-button" disabled={dir === undefined} onClick={refresh} aria-description={EXPLAIN.code.refresh}>
+          Refresh
+        </button>
+        <span className="spacer" />
+        <ChangesNote changes={changes} />
+      </header>
+      {repos.kind === "failed" && <p className="code-note code-error">The repositories could not be listed: {repos.error}</p>}
+      {repos.kind === "listed" && repos.names.length === 0 && <p className="code-note muted">There are no repositories in {reposDir}.</p>}
+      {checkouts.kind === "failed" && <p className="code-note code-error">Its checkouts could not be listed: {checkouts.error}</p>}
+      <div className="code-split">
+        <nav className="code-files" aria-label="Files">
+          <header className="pane-bar">
+            <label className="code-filter">
+              <input type="checkbox" checked={changedOnly && listed !== undefined} disabled={listed === undefined} onChange={(e) => setChangedOnly(e.target.checked)} />
+              <Explained text={EXPLAIN.code.changedOnly}>Changed only</Explained>
+              {listed !== undefined && <span className="muted"> ({listed.files.length}{listed.filesTruncated ? "+" : ""})</span>}
+            </label>
+            {listed?.filesTruncated === true && (
+              <Explained text={EXPLAIN.code.truncated} className="muted">
+                not all listed
+              </Explained>
+            )}
+          </header>
+          {dir === undefined ? (
+            <p className="code-tree-note muted">{reposDir === undefined ? "Waiting for the app to say where the repos folder is…" : "Pick a repository."}</p>
+          ) : (
+            <CodeTree
+              listings={listings}
+              open={open}
+              changes={index}
+              changedOnly={changedOnly && listed !== undefined}
+              selected={current?.path}
+              onToggle={toggle}
+              onPick={pick}
+            />
+          )}
+        </nav>
+        <section className="code-view" aria-label="File">
+          {current === undefined ? (
+            <p className="code-viewer-note muted">Pick a file to read it{listed !== undefined ? ", or a changed one to see its diff" : ""}.</p>
+          ) : (
+            <>
+              <header className="pane-bar">
+                <h2 className="code-path">{current.path}</h2>
+                {current.change !== undefined && (
+                  <Explained text={EXPLAIN.code.status(current.change.status, current.change.oldPath)} className="code-status" data={{ "data-status": statusLetter(current.change.status) }}>
+                    {statusLetter(current.change.status)}
+                  </Explained>
+                )}
+                <span className="spacer" />
+                {canDiff && (
+                  <div className="segmented" role="radiogroup" aria-label="Show">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={current.view === "diff"}
+                      className="bar-button"
+                      data-active={current.view === "diff" ? "true" : undefined}
+                      aria-description={EXPLAIN.code.viewDiff}
+                      onClick={() => setChosen({ ...current, view: "diff" })}
+                    >
+                      Diff
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={current.view === "file"}
+                      className="bar-button"
+                      data-active={current.view === "file" ? "true" : undefined}
+                      disabled={gone}
+                      aria-description={EXPLAIN.code.viewFile}
+                      onClick={() => setChosen({ ...current, view: "file" })}
+                    >
+                      File
+                    </button>
+                  </div>
+                )}
+                {canDiff && current.view === "diff" && (
+                  <div className="segmented" role="radiogroup" aria-label="Diff layout">
+                    {(["split", "unified"] as const).map((l) => (
+                      <button
+                        key={l}
+                        type="button"
+                        role="radio"
+                        aria-checked={layout === l}
+                        className="bar-button"
+                        data-active={layout === l ? "true" : undefined}
+                        aria-description={EXPLAIN.code.layout(l === "unified")}
+                        onClick={() => pickLayout(l)}
+                      >
+                        {l === "split" ? "Side by side" : "Unified"}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </header>
+              <CodeViewer path={current.path} content={content} layout={layout} />
+            </>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
+
+/** What the changes are against, or why none are shown, at the bar's end. */
+function ChangesNote({ changes }: { readonly changes: Changes }): React.JSX.Element | null {
+  if (changes.kind === "loading") return null;
+  if (changes.kind === "failed") {
+    return (
+      <Explained text={EXPLAIN.code.changesFailed(changes.error)} className="code-error">
+        changes not read
+      </Explained>
+    );
+  }
+  const a = changes.answer;
+  switch (a.state) {
+    case "listed":
+      return (
+        <Explained text={EXPLAIN.code.base(a.base, a.tip !== undefined)} className="muted">
+          against {a.base.slice(0, 10)}
+        </Explained>
+      );
+    case "unverified":
+      return (
+        <Explained text={EXPLAIN.code.unverified(a.message)} className="code-error">
+          no base
+        </Explained>
+      );
+    case "refused":
+      return (
+        <Explained text={EXPLAIN.code.changesFailed(a.message === "" ? a.reason : a.message)} className="code-error">
+          changes not read
+        </Explained>
+      );
+    case "error":
+      return (
+        <Explained text={EXPLAIN.code.changesFailed(a.message)} className="code-error">
+          changes not read
+        </Explained>
+      );
+    case "no_repo":
+      return null;
+  }
+}
