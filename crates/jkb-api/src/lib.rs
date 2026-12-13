@@ -1279,6 +1279,28 @@ pub enum Request {
         /// the span's words changed since (D53.4: read-version, never read-latest).
         base: String,
     },
+    /// Approve one pending change to approved text, as the reviewer its span names, at the version
+    /// the reviewer read ([`designs::approve_change`]).
+    #[serde(rename = "design.approve_change")]
+    DesignApproveChange {
+        /// The span it changes.
+        span: String,
+        /// The change's word (`design.cat`'s `changes[].word`).
+        change: String,
+        /// The version token the change was read at. Refused when the change differs now.
+        base: String,
+    },
+    /// Send one pending change back — its added words deleted, its removed words written back —
+    /// as an ordinary text write ([`designs::send_back`]).
+    #[serde(rename = "design.send_back")]
+    DesignSendBack {
+        /// The span it changes.
+        span: String,
+        /// The change's word.
+        change: String,
+        /// The version token the change was read at. Refused when the change differs now.
+        base: String,
+    },
     /// Stage an approved span into a plan step ([`designs::stage`]).
     #[serde(rename = "design.stage")]
     DesignStage {
@@ -2149,6 +2171,8 @@ impl Request {
         "design.edit",
         "design.span",
         "design.approve",
+        "design.approve_change",
+        "design.send_back",
         "design.stage",
         "design.plan_create",
         "design.plan_step",
@@ -2307,6 +2331,8 @@ impl Request {
             Self::DesignEdit { .. } => "design.edit",
             Self::DesignSpan { .. } => "design.span",
             Self::DesignApprove { .. } => "design.approve",
+            Self::DesignApproveChange { .. } => "design.approve_change",
+            Self::DesignSendBack { .. } => "design.send_back",
             Self::DesignStage { .. } => "design.stage",
             Self::DesignPlanCreate { .. } => "design.plan_create",
             Self::DesignPlanStep { .. } => "design.plan_step",
@@ -2536,6 +2562,8 @@ impl Request {
             | Self::DesignEdit { .. }
             | Self::DesignSpan { .. }
             | Self::DesignApprove { .. }
+            | Self::DesignApproveChange { .. }
+            | Self::DesignSendBack { .. }
             | Self::DesignStage { .. }
             | Self::DesignPlanCreate { .. }
             | Self::DesignPlanStep { .. }
@@ -3278,6 +3306,11 @@ pub enum Response {
         /// What it did.
         written: designs::Written,
     },
+    /// A `design.approve_change` or `design.send_back`.
+    DesignSettled {
+        /// What it did.
+        settled: designs::Settled,
+    },
     /// A `design.approve` or `design.stage`.
     DesignSpan {
         /// The span after it.
@@ -3481,6 +3514,7 @@ impl Response {
             | Self::DesignThread { .. }
             | Self::DesignThreadList { .. }
             | Self::DesignWritten { .. }
+            | Self::DesignSettled { .. }
             | Self::DesignSpan { .. }
             | Self::DesignPrompt { .. }
             | Self::DesignWorkPrompt { .. }
@@ -3547,6 +3581,8 @@ impl Response {
             Self::Notified { sent, .. } => *sent > 0,
             // Every stored design update is announced on `design/<uid>` (D53.4).
             Self::DesignWritten { written } => written.seq.is_some(),
+            // An approval announces each span it moved; a send-back stores an update.
+            Self::DesignSettled { settled } => !settled.already,
             Self::DesignCreated { design } => design.seq > 0,
             // A recorded prompt is announced on its design's topic (D53.6), when it wrote.
             Self::DesignPromptRecorded { wrote, .. } => *wrote,
@@ -5311,6 +5347,19 @@ impl LocalBackend {
                     warnings,
                 }
             }
+            Request::DesignApproveChange { span, change, base } => {
+                let who = principal.clone();
+                Response::DesignSettled {
+                    settled: db.write_txn_with(actor, move |c, m| {
+                        designs::approve_change(c, m, &span, &change, &base, &who)
+                    })?,
+                }
+            }
+            Request::DesignSendBack { span, change, base } => Response::DesignSettled {
+                settled: db.write_txn_with(actor, move |c, m| {
+                    designs::send_back(c, m, &span, &change, &base)
+                })?,
+            },
             Request::DesignStage { span, step } => Response::DesignSpan {
                 span: Box::new(
                     db.write_txn_with(actor, move |c, m| designs::stage(c, m, &span, &step))?,

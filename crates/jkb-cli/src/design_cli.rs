@@ -65,25 +65,19 @@ fn print_written(ops: &Ops<'_>, w: &Written) -> Result<()> {
         println!("span:    {span}");
     }
     println!("version: {}", w.version);
-    for s in &w.split {
-        println!(
-            "split:   {} — text was inserted inside it: it keeps its approval over the words \
-             before the insertion",
-            s.span
-        );
-        for span in &s.inserted {
-            println!("  new:   {span} — the inserted text, PROPOSED until approved");
-        }
-        for span in &s.approved {
-            println!(
-                "  new:   {span} — the approved words after it, carrying its approval (and its \
-                 staging, if it had any)"
-            );
-        }
+    for c in &w.changes {
+        print_change(c);
+    }
+    for span in &w.gone {
+        println!("gone:    {span} — it covered nothing any more, so it was removed");
+    }
+    for task in &w.noted {
+        println!("noted:   {task} — the text its plan step stages has a proposed change");
     }
     for span in &w.demoted {
         println!(
-            "demoted: {span} — its approved words changed, so it is PROPOSED again until re-approved"
+            "demoted: {span} — its anchors no longer hold its approved words, so it is PROPOSED \
+             again until re-approved"
         );
     }
     Ok(())
@@ -123,7 +117,30 @@ fn print_span(ops: &Ops<'_>, s: &Span) -> Result<()> {
     } else if !s.text.is_empty() {
         println!("  {:?}", s.text);
     }
+    for c in &s.changes {
+        print_change(c);
+    }
     Ok(())
+}
+
+/// One pending change: its handle, and what it removes and adds.
+fn print_change(c: &jkb_api::designs::Change) {
+    println!(
+        "change:  {} {} — PROPOSED until approved or sent back",
+        c.span, c.word
+    );
+    if !c.removed.is_empty() {
+        println!("  removes {:?}", c.removed);
+    }
+    if !c.added.is_empty() {
+        println!("  adds    {:?}", c.added);
+    }
+    if let Some(m) = &c.moved {
+        match &m.span {
+            Some(span) => println!("  moved   with {span} {}, settled together", m.word),
+            None => println!("  moved   to text no span covers ({}..{})", m.start, m.end),
+        }
+    }
 }
 
 /// `<start>..<end>`, UTF-16 offsets.

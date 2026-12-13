@@ -380,6 +380,8 @@ impl Request {
             | Self::DesignThreadReply { .. }
             | Self::DesignApply { .. }
             | Self::DesignEdit { .. }
+            // Sending a change back is an ordinary text write (D53.5).
+            | Self::DesignSendBack { .. }
             | Self::DesignSpan { .. }
             | Self::DesignStage { .. }
             | Self::DesignPlanCreate { .. }
@@ -387,7 +389,9 @@ impl Request {
             | Self::DesignPromptRecord { .. }
             | Self::DesignTarget { .. }
             | Self::DesignSources { .. } => OpPermission::Design,
-            Self::DesignApprove { .. } => OpPermission::DesignApprove,
+            Self::DesignApprove { .. } | Self::DesignApproveChange { .. } => {
+                OpPermission::DesignApprove
+            }
             // Handing a session its results reads their messages and holds them for delivery: the
             // harness's job, as attesting is, so a session cannot swallow another's — or its own
             // subagent's — before they are heard.
@@ -514,6 +518,7 @@ impl Request {
             | Self::DesignApproveSelection { .. }
             | Self::DesignApply { .. }
             | Self::DesignEdit { .. }
+            | Self::DesignSendBack { .. }
             | Self::DesignSpan { .. }
             | Self::DesignStage { .. }
             | Self::DesignPlanCreate { .. }
@@ -534,6 +539,7 @@ impl Request {
             // and is how a mapped `reviewer` subagent — attested, so held to one task for shared
             // writes — signs off a span naming `claude` (D53.5). Shared, it could never run.
             Self::DesignApprove { .. }
+            | Self::DesignApproveChange { .. }
             // Held by their own callee: a filing writes only a namespace nobody holds, and becomes
             // a task's round only when recorded; recording holds a scoped caller to its task
             // (`review::record`); revoking holds a grant to what it minted; attesting is the

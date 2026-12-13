@@ -100,6 +100,10 @@ pub struct StepView {
     pub text: String,
     /// The spans staged into it, in text order.
     pub spans: Vec<SpanView>,
+    /// **Changed since staged** (D53.5): a span staged into it has a pending change — words no one
+    /// has reviewed in the text it builds from. Derived from the spans' changes, never stored;
+    /// approving the change or sending it back clears it.
+    pub changed_since_staged: bool,
     /// Its tasks, depth first in containment order.
     pub tasks: Vec<PlanTask>,
 }
@@ -344,12 +348,14 @@ fn view(
     for (step, step_uid, text) in step_items(conn, plan_item)? {
         archived &= step_tasks(conn, step)?.finished();
         let tasks = tasks_under(conn, step)?;
+        let staged: Vec<SpanView> = spans
+            .iter()
+            .filter(|s| s.steps.contains(&step_uid))
+            .cloned()
+            .collect();
         steps.push(StepView {
-            spans: spans
-                .iter()
-                .filter(|s| s.steps.contains(&step_uid))
-                .cloned()
-                .collect(),
+            changed_since_staged: staged.iter().any(|s| !s.changes.is_empty()),
+            spans: staged,
             uid: step_uid,
             text,
             tasks,

@@ -6282,7 +6282,7 @@ fn a_quote_that_begins_with_a_dash_is_a_value() {
 }
 
 /// The design edit loop an agent runs (D53.4): `cat` for the text and its version token, `edit` by
-/// quote against that token — merged over an edit made since — then a span approved and demoted.
+/// quote against that token — merged over an edit made since — then a span approved and changed.
 #[test]
 fn a_design_is_edited_by_quote_against_the_version_read() {
     let dir = TempDir::new().unwrap();
@@ -6353,16 +6353,18 @@ fn a_design_is_edited_by_quote_against_the_version_read() {
         .stdout(predicate::str::contains(format!(
             "⟦{span} APPROVED⟧It writes via ops.⟦/{span}⟧"
         )));
-    // Replacing an approved word demotes the whole span, and the edit says so. `jkb undo` reverts
-    // the edit as a forward update, so the text is back. (The words it puts back are new text to the
-    // CRDT, so the span stays demoted; an undone insertion is the case that restores the approval,
-    // `a_design_edit_names_the_span_an_insertion_split_and_undo_merges_it_back`.)
+    // Replacing approved words is a pending change, and the edit names it (D53.5). `jkb undo`
+    // reverts the edit as a forward update, so the text is back — and, the words put back being the
+    // words removed, approved again with nothing to approve.
     jkb(&db)
         .args(["design", "edit", &uid, "--base", &version()])
         .args(["--find", "via ops", "--replace", "via the daemon"])
         .assert()
         .success()
-        .stdout(predicate::str::contains(format!("demoted: {span}")));
+        .stdout(predicate::str::contains(format!("change:  {span}")))
+        .stdout(predicate::str::contains("removes \"via ops\""))
+        .stdout(predicate::str::contains("adds    \"via the daemon\""))
+        .stdout(predicate::str::contains("demoted:").not());
     jkb(&db).args(["undo"]).assert().success();
     jkb(&db)
         .args(["design", "cat", &uid, "--plain"])
@@ -6385,10 +6387,10 @@ fn a_design_is_edited_by_quote_against_the_version_read() {
         .stderr(predicate::str::contains("<start>..<end>"));
 }
 
-/// D53.5 through the CLI: an insertion inside an approved span splits it, `jkb design edit` names
-/// the span it split and the spans it made, and `jkb undo` merges them back into the one span.
+/// D53.5 through the CLI: an insertion inside an approved span is a pending change — no split, no
+/// demotion — `jkb design edit` names it, `design cat` marks it, and `jkb undo` takes it back.
 #[test]
-fn a_design_edit_names_the_span_an_insertion_split_and_undo_merges_it_back() {
+fn a_design_edit_names_the_change_it_made_and_undo_takes_it_back() {
     let dir = TempDir::new().unwrap();
     let db = db_path(&dir);
     let json = |args: &[&str]| -> serde_json::Value {
@@ -6437,21 +6439,17 @@ fn a_design_edit_names_the_span_an_insertion_split_and_undo_merges_it_back() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let said = String::from_utf8(out.stdout).unwrap();
-    assert!(said.contains(&format!("split:   {span}")), "{said}");
-    assert!(said.contains("the inserted text, PROPOSED"), "{said}");
-    assert!(said.contains("the approved words after it"), "{said}");
+    assert!(said.contains(&format!("change:  {span}")), "{said}");
+    assert!(said.contains("adds    \"only \""), "{said}");
     assert!(!said.contains("demoted:"), "{said}");
     let marked = json(&["design", "cat", &uid])["marked"]
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(
-        marked.starts_with(&format!("⟦{span} APPROVED⟧It writes ⟦/{span}⟧")),
-        "{marked}"
+    assert_eq!(
+        marked,
+        format!("⟦{span} APPROVED⟧It writes ⟦+⟧only ⟦/+⟧via ops.⟦/{span}⟧")
     );
-    assert!(marked.contains("PROPOSED⟧only ⟦/"), "{marked}");
-    assert!(marked.contains("APPROVED⟧via ops.⟦/"), "{marked}");
-    // `jkb undo` reverts the edit and the split with it: one span over the approved words again.
     jkb(&db).args(["undo"]).assert().success();
     assert_eq!(
         json(&["design", "cat", &uid])["marked"].as_str().unwrap(),

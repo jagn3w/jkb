@@ -562,6 +562,16 @@ fn samples() -> Vec<Request> {
             span: "span:x".into(),
             base: "0.".into(),
         },
+        Request::DesignApproveChange {
+            span: "span:x".into(),
+            change: "1.0".into(),
+            base: "0.".into(),
+        },
+        Request::DesignSendBack {
+            span: "span:x".into(),
+            change: "1.0".into(),
+            base: "0.".into(),
+        },
         Request::DesignStage {
             span: "span:x".into(),
             step: "step:x".into(),
@@ -4428,6 +4438,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("design.thread_reply", "reply to threads"),
     ("design.apply", "apply changes"),
     ("design.edit", "edit"),
+    ("design.send_back", "edit"),
     ("design.span", "parts"),
     ("design.stage", "stage"),
     ("design.plan_create", "plans"),
@@ -4436,6 +4447,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("design.target", "targets"),
     ("design.sources", "sources"),
     ("design.approve", "approve a part of a design"),
+    ("design.approve_change", "approve a part of a design"),
     ("role.grant", "hand out"),
     ("role.revoke", "revoke"),
     ("attest.mint", "vouch"),

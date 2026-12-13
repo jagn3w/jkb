@@ -194,6 +194,64 @@ pub struct Span {
     pub approved_at: Option<String>,
     /// The plan steps it is staged into.
     pub steps: Vec<String>,
+    /// Its pending changes, in text order: what edits did to its approved words that its reviewer
+    /// has not approved or sent back (D53.5). Absent from a daemon older than the field.
+    #[serde(default)]
+    pub changes: Vec<Change>,
+}
+
+/// A pending change to approved text ([`design::Change`]): its handle is `span` and `word`, read at
+/// a version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    /// The span it changes.
+    pub span: String,
+    /// Its first word's Yjs id, `<client>.<clock>`.
+    pub word: String,
+    /// UTF-16 start in the text.
+    pub start: u32,
+    /// UTF-16 end: the end of its added words, or `start` for a removal alone.
+    pub end: u32,
+    /// The approved words it removes.
+    pub removed: String,
+    /// The words it adds.
+    pub added: String,
+    /// The other half, when one write moved these words: settled with it by either handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<MoveEnd>,
+}
+
+/// The other half of a move ([`design::MoveEnd`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveEnd {
+    /// The span holding it; absent for text no span covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<String>,
+    /// Its first word's id.
+    pub word: String,
+    /// UTF-16 start in the text.
+    pub start: u32,
+    /// UTF-16 end.
+    pub end: u32,
+}
+
+impl From<design::Change> for Change {
+    fn from(c: design::Change) -> Self {
+        Self {
+            span: c.span,
+            word: c.word,
+            start: c.start,
+            end: c.end,
+            removed: c.removed,
+            added: c.added,
+            moved: c.moved.map(|m| MoveEnd {
+                span: m.span,
+                word: m.word,
+                start: m.start,
+                end: m.end,
+            }),
+        }
+    }
 }
 
 impl From<SpanView> for Span {
@@ -222,6 +280,7 @@ impl From<SpanView> for Span {
             approved_by: v.approved_by,
             approved_at: v.approved_at,
             steps: v.steps,
+            changes: v.changes.into_iter().map(Change::from).collect(),
         }
     }
 }
@@ -271,28 +330,22 @@ pub struct Written {
     pub seq: Option<i64>,
     /// The design's version after it.
     pub version: String,
-    /// Approved spans whose words this write changed.
+    /// Approved spans whose anchors this write moved off their approved words: reviewed whole
+    /// again. An edit to the words never demotes; it is a change.
     pub demoted: Vec<String>,
     /// The span a `design.span` made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<String>,
-    /// Approved spans the write split by inserting text strictly inside them. Absent when none, so
-    /// an older reader sees the answer it always did.
+    /// The changes the write made or altered, in text order. Absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub split: Vec<SpanSplit>,
-}
-
-/// An approved span an insertion split ([`design::SpanSplit`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpanSplit {
-    /// The span split: it keeps its id, approval and staging over the approved words before the
-    /// first insertion.
-    pub span: String,
-    /// The new PROPOSED spans over the inserted text, in text order.
-    pub inserted: Vec<String>,
-    /// The new spans over the approved words after each insertion, carrying a copy of the approval
-    /// and staging, in text order.
-    pub approved: Vec<String>,
+    pub changes: Vec<Change>,
+    /// Spans the write left covering nothing, which are gone. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<String>,
+    /// Open tasks told by a note that the text their plan step stages has a proposed change.
+    /// Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub noted: Vec<String>,
 }
 
 fn written(uid: String, w: design::Written) -> Written {
@@ -302,15 +355,9 @@ fn written(uid: String, w: design::Written) -> Written {
         version: w.version.token(),
         demoted: w.demoted,
         span: w.span,
-        split: w
-            .split
-            .into_iter()
-            .map(|s| SpanSplit {
-                span: s.span,
-                inserted: s.inserted,
-                approved: s.approved,
-            })
-            .collect(),
+        changes: w.changes.into_iter().map(Change::from).collect(),
+        gone: w.gone,
+        noted: w.noted,
     }
 }
 
@@ -659,6 +706,97 @@ pub fn approve(
         Approver::Claude(principal.label.clone())
     };
     Ok(design::approve(conn, meta, span, base, &approver)?.into())
+}
+
+/// What settling one pending change did (`design.approve_change`, `design.send_back`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settled {
+    /// It was settled already — approved, sent back, or edited until it is no change — and nothing
+    /// was written. A handle that named a change once is answered so, never "not found".
+    pub already: bool,
+    /// The spans an approval moved, as they read now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<Span>,
+    /// Spans whose last words' removal was approved: gone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<String>,
+    /// Spans an approval made for moved text no span covered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made: Vec<String>,
+    /// The text write a send-back made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<Written>,
+}
+
+impl Settled {
+    fn already() -> Self {
+        Self {
+            already: true,
+            spans: Vec::new(),
+            gone: Vec::new(),
+            made: Vec::new(),
+            written: None,
+        }
+    }
+}
+
+fn approver_of(principal: &Principal) -> Approver {
+    if principal.is_operator() {
+        Approver::Operator
+    } else {
+        Approver::Claude(principal.label.clone())
+    }
+}
+
+/// `design.approve_change`, as `principal`: approve the pending change `span` + `word` as read at
+/// `base`, held to the reviewer the span names ([`design::approve_change`]).
+///
+/// # Errors
+/// The engine's refusal.
+pub fn approve_change(
+    conn: &Connection,
+    meta: &WriteMeta,
+    span: &str,
+    word: &str,
+    base: &str,
+    principal: &Principal,
+) -> Result<Settled, ApiError> {
+    Ok(
+        match design::approve_change(conn, meta, span, word, base, &approver_of(principal))? {
+            design::Settled::Already => Settled::already(),
+            design::Settled::Now(done) => Settled {
+                already: false,
+                spans: done.spans.into_iter().map(Span::from).collect(),
+                gone: done.gone,
+                made: done.made,
+                written: None,
+            },
+        },
+    )
+}
+
+/// `design.send_back`: send the pending change `span` + `word`, read at `base`, back — an ordinary
+/// text write ([`design::send_back`]).
+///
+/// # Errors
+/// The engine's refusal.
+pub fn send_back(
+    conn: &Connection,
+    meta: &WriteMeta,
+    span: &str,
+    word: &str,
+    base: &str,
+) -> Result<Settled, ApiError> {
+    Ok(match design::send_back(conn, meta, span, word, base)? {
+        design::Settled::Already => Settled::already(),
+        design::Settled::Now((uid, w)) => Settled {
+            already: false,
+            spans: Vec::new(),
+            gone: Vec::new(),
+            made: Vec::new(),
+            written: Some(written(uid, w)),
+        },
+    })
 }
 
 /// An approval, committed, and then the run requests it answered ended: what `design.approve` and

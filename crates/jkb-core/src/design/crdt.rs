@@ -105,6 +105,160 @@ pub enum PieceKind {
     Removed,
 }
 
+/// One run of a span's diff against its approval ([`Crdt::span_diff`]): a [`Piece`] that also
+/// knows the Yjs id of its first character, so a change made of it can be named and settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    /// The piece.
+    pub piece: Piece,
+    /// The id of its first character, for added and removed words; `None` for approved words (the
+    /// diff does not carry their ids, and nothing needs them).
+    pub first: Option<ID>,
+}
+
+/// A span's text against its approval, run by run, unmerged ([`Crdt::span_diff`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanDiff {
+    /// The span's UTF-16 range now.
+    pub range: (u32, u32),
+    /// Its runs, in sequence order — removed words where their tombstones are.
+    pub runs: Vec<Run>,
+    /// As [`Pieces::displaced`].
+    pub displaced: bool,
+}
+
+/// One change in a span (design D53.5, "A change is the difference between the text and its
+/// approved words"): a maximal run of added and removed words between two approved words, read from
+/// the attestation against the current text ([`changes`]). Nothing about it is stored.
+#[derive(Debug, Clone)]
+pub struct RawChange {
+    /// The id of its first word, added or removed — with the span, its handle.
+    pub first: ID,
+    /// UTF-16 start of the change now.
+    pub start: u32,
+    /// UTF-16 end: the end of its added words, or `start` for a removal alone.
+    pub end: u32,
+    /// The attested words it removes.
+    pub removed: IdSet,
+    /// The words it adds.
+    pub added: IdSet,
+    /// The removed words' text, in sequence order.
+    pub removed_text: String,
+    /// The added words' text, in text order.
+    pub added_text: String,
+    /// Which of the diff's runs it is made of.
+    pub runs: std::ops::Range<usize>,
+}
+
+impl RawChange {
+    /// **The one rule**: a change whose removed text equals its added text is not a change — it
+    /// reads approved, so sending a change back (or undoing an edit, which puts the words back as
+    /// new characters) needs no approval.
+    #[must_use]
+    pub fn is_noop(&self) -> bool {
+        self.removed_text == self.added_text
+    }
+
+    /// The handle's word: the first word's id as `<client>.<clock>`.
+    #[must_use]
+    pub fn word(&self) -> String {
+        word_of(&self.first)
+    }
+
+    /// Whether `other` is this same change: the same words removed and added.
+    #[must_use]
+    pub fn same_as(&self, other: &Self) -> bool {
+        same_ids(&self.removed, &other.removed) && same_ids(&self.added, &other.added)
+    }
+}
+
+/// A Yjs id as a change handle's word: `<client>.<clock>`.
+#[must_use]
+pub fn word_of(id: &ID) -> String {
+    format!("{}.{}", id.client, id.clock)
+}
+
+/// The id a handle's word names.
+///
+/// # Errors
+/// A word not of the shape [`word_of`] writes.
+pub fn parse_word(word: &str) -> Result<ID> {
+    let bad = || {
+        invalid(format!(
+            "`{word}` is not a change's word — use the one `jkb design spans` printed for it"
+        ))
+    };
+    let (client, clock) = word.split_once('.').ok_or_else(bad)?;
+    // A Yjs client id is 53 bits; `ClientID::new` asserts it.
+    let client = client
+        .parse::<u64>()
+        .ok()
+        .filter(|c| *c < 1 << 53)
+        .ok_or_else(bad)?;
+    Ok(ID::new(
+        ClientID::new(client),
+        clock.parse().map_err(|_| bad())?,
+    ))
+}
+
+/// Whether two id sets name the same ids.
+#[must_use]
+pub fn same_ids(a: &IdSet, b: &IdSet) -> bool {
+    no_ids(&a.diff(b)) && no_ids(&b.diff(a))
+}
+
+/// Whether an id set names no id — `IdSet::is_empty` asks only whether it has a client entry, and
+/// a difference can leave one holding no range.
+#[must_use]
+pub fn no_ids(set: &IdSet) -> bool {
+    set.iter()
+        .all(|(_, ranges)| ranges.iter().all(std::ops::Range::is_empty))
+}
+
+/// The changes in a span's diff, in sequence order ([`RawChange`]): each maximal run of added and
+/// removed words with no approved word inside it. No-op changes ([`RawChange::is_noop`]) are
+/// included, so a reader can tell their words apart; whoever asks what is pending skips them.
+///
+/// # Errors
+/// A document past what UTF-16 offsets address.
+pub fn changes(diff: &SpanDiff) -> Result<Vec<RawChange>> {
+    let mut out: Vec<RawChange> = Vec::new();
+    let mut open: Option<RawChange> = None;
+    for (i, run) in diff.runs.iter().enumerate() {
+        let Some(first) = run.first.filter(|_| run.piece.kind != PieceKind::Approved) else {
+            if let Some(c) = open.take() {
+                out.push(c);
+            }
+            continue;
+        };
+        let c = open.get_or_insert_with(|| RawChange {
+            first,
+            start: run.piece.start,
+            end: run.piece.start,
+            removed: IdSet::new(),
+            added: IdSet::new(),
+            removed_text: String::new(),
+            added_text: String::new(),
+            runs: i..i,
+        });
+        let len = utf16_len(&run.piece.text)?;
+        if run.piece.kind == PieceKind::Removed {
+            c.removed.insert(first, len);
+            c.removed_text.push_str(&run.piece.text);
+        } else {
+            c.added.insert(first, len);
+            c.added_text.push_str(&run.piece.text);
+            c.end = c.end.max(run.piece.end);
+        }
+        c.start = c.start.min(run.piece.start);
+        c.runs.end = i + 1;
+    }
+    if let Some(c) = open {
+        out.push(c);
+    }
+    Ok(out)
+}
+
 /// A span's text against its approval ([`Crdt::pieces`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pieces {
@@ -398,25 +552,6 @@ impl Crdt {
         ))
     }
 
-    /// The part of an attestation (`attested`, from [`Crdt::attest`]) that is the words now in
-    /// UTF-16 `[start, end)`: the same record, naming only those of its words. What an approved span
-    /// split by an insertion keeps for each approved piece, so each piece's approval attests to its
-    /// own words and no other — a piece holding the whole record would read its siblings' words as
-    /// moved out from under it (`displaced`). Words in the range the record does not name (text
-    /// written since) are left out: a piece of the record is never more than the record.
-    ///
-    /// # Errors
-    /// A document past what UTF-16 offsets address.
-    pub fn attest_within(&self, attested: &Snapshot, start: u32, end: u32) -> Result<Snapshot> {
-        let mut txn = self.doc.transact_mut();
-        let now = txn.snapshot();
-        let here = self.words_in(&mut txn, &now, start, end)?;
-        let all = everything(&attested.state_map);
-        let named = all.diff(&attested.delete_set);
-        let words = here.intersect(&named);
-        Ok(Snapshot::new(attested.state_map.clone(), all.diff(&words)))
-    }
-
     /// The Yjs ids of the visible characters in UTF-16 `[start, end)` of `now`, as an id set.
     fn words_in(
         &self,
@@ -462,73 +597,284 @@ impl Crdt {
     /// # Errors
     /// A document past what UTF-16 offsets address.
     pub fn pieces(&self, uid: &str, attested: &Snapshot) -> Result<Option<Pieces>> {
+        let Some(diff) = self.span_diff(uid, attested)? else {
+            return Ok(None);
+        };
+        let mut out = Pieces {
+            pieces: Vec::new(),
+            displaced: diff.displaced,
+        };
+        for run in diff.runs {
+            push_merged(&mut out.pieces, run.piece);
+        }
+        Ok(Some(out))
+    }
+
+    /// [`Crdt::pieces`], run by run and unmerged, each added or removed run carrying the id of its
+    /// first character — what [`changes`] reads a span's changes from.
+    ///
+    /// # Errors
+    /// A document past what UTF-16 offsets address.
+    pub fn span_diff(&self, uid: &str, attested: &Snapshot) -> Result<Option<SpanDiff>> {
         let Some((start, end)) = self.range(uid) else {
             return Ok(None);
         };
+        let mut out = SpanDiff {
+            range: (start, end),
+            runs: Vec::new(),
+            displaced: false,
+        };
+        for chunk in self.chunks(attested)? {
+            if chunk.kind == PieceKind::Removed {
+                // Removed words sit where their tombstones are, which is inside the anchors unless
+                // the anchors were rewritten elsewhere: then they no longer hold the words that
+                // were approved, removed or not.
+                if chunk.at < start || chunk.at > end {
+                    out.displaced = true;
+                }
+                let p = chunk.at.clamp(start, end);
+                out.runs.push(Run {
+                    piece: Piece {
+                        start: p,
+                        end: p,
+                        kind: PieceKind::Removed,
+                        text: chunk.text,
+                    },
+                    first: chunk.first,
+                });
+                continue;
+            }
+            let len = utf16_len(&chunk.text)?;
+            let at = chunk.at;
+            // Attested words outside the span's range: its anchors no longer hold the words that
+            // were approved, which only a rewrite of the anchors does.
+            if chunk.kind == PieceKind::Approved && (at < start || at + len > end) {
+                out.displaced = true;
+            }
+            let (lo, hi) = (at.max(start), (at + len).min(end));
+            if lo < hi {
+                let from = utf16_to_byte(&chunk.text, lo - at);
+                let to = utf16_to_byte(&chunk.text, hi - at);
+                out.runs.push(Run {
+                    piece: Piece {
+                        start: lo,
+                        end: hi,
+                        kind: chunk.kind,
+                        text: chunk.text[from..to].to_owned(),
+                    },
+                    first: chunk
+                        .first
+                        .map(|id| ID::new(id.client, id.clock + (lo - at))),
+                });
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// The whole body diffed against `attested`, chunk by chunk in sequence order: every visible
+    /// character (approved when `attested` names it, added otherwise) and every attested character
+    /// deleted since (removed, at the offset its tombstone sits at). Added and removed chunks are
+    /// one Yjs item each, so their characters' ids run on from `first`.
+    fn chunks(&self, attested: &Snapshot) -> Result<Vec<Chunk>> {
         let mut txn = self.doc.transact_mut();
         let now = txn.snapshot();
         let diff = self
             .body
             .diff_range(&mut txn, Some(&now), Some(attested), YChange::identity);
-        let mut out = Pieces {
-            pieces: Vec::new(),
-            displaced: false,
-        };
+        let mut out = Vec::new();
         let mut at = 0u32;
         for chunk in diff {
             let Out::Any(Any::String(s)) = &chunk.insert else {
                 continue;
             };
-            let len = utf16_len(s)?;
-            match chunk.ychange {
+            let (kind, first) = match chunk.ychange {
                 Some(YChange {
                     kind: ChangeKind::Removed,
-                    ..
-                }) => {
-                    let p = at.clamp(start, end);
-                    out.pieces.push(Piece {
-                        start: p,
-                        end: p,
-                        kind: PieceKind::Removed,
-                        text: s.to_string(),
-                    });
+                    id,
+                }) => (PieceKind::Removed, Some(id)),
+                Some(YChange {
+                    kind: ChangeKind::Added,
+                    id,
+                }) => (PieceKind::Added, Some(id)),
+                None => (PieceKind::Approved, None),
+            };
+            out.push(Chunk {
+                kind,
+                at,
+                text: s.to_string(),
+                first,
+            });
+            if kind != PieceKind::Removed {
+                at += utf16_len(s)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The words an attestation names ([`Crdt::attest`]): every id its state vector covers that it
+    /// does not count deleted.
+    #[must_use]
+    pub fn attested_words(attested: &Snapshot) -> IdSet {
+        everything(&attested.state_map).diff(&attested.delete_set)
+    }
+
+    /// An attestation of exactly `words`, as [`Crdt::attest`] records one: the state vector now,
+    /// with every other id counted deleted. What approving a change writes — the old words less the
+    /// change's removed words plus its added words — so the record is never anything but words.
+    #[must_use]
+    pub fn attestation(&self, words: &IdSet) -> Snapshot {
+        let sv = self.doc.transact().state_vector();
+        let all = everything(&sv);
+        let words = words.intersect(&all);
+        Snapshot::new(sv, all.diff(&words))
+    }
+
+    /// Every visible character's id and UTF-16 offset, in text order, as maximal runs of
+    /// consecutive ids: `(offset, first id, text)`.
+    ///
+    /// # Errors
+    /// A document past what UTF-16 offsets address.
+    pub fn visible_runs(&self) -> Result<Vec<(u32, ID, String)>> {
+        Ok(self
+            .chunks(&Snapshot::default())?
+            .into_iter()
+            .filter_map(|c| c.first.map(|id| (c.at, id, c.text)))
+            .collect())
+    }
+
+    /// **The edge rule** (D53.5): text that replaces a span's first or last words lands just
+    /// outside its anchors — a Yjs insertion goes before the tombstones at its index, and the start
+    /// anchor sits on the first (now deleted) word. So the span's range is widened over the text
+    /// `inserted` (the write's own insertions) that touches a removed attested word at the span's
+    /// edge, with nothing visible between. Answers the widened `(start, end)`, or `None` when no
+    /// edge moves. The one place anchors and ids can disagree, so it asks the ids, never the text.
+    ///
+    /// # Errors
+    /// A document past what UTF-16 offsets address.
+    pub fn widened(
+        &self,
+        uid: &str,
+        attested: &Snapshot,
+        inserted: &IdSet,
+    ) -> Result<Option<(u32, u32)>> {
+        let Some((start, end)) = self.range(uid) else {
+            return Ok(None);
+        };
+        let chunks = self.chunks(attested)?;
+        let attested_at = |c: &Chunk| c.kind != PieceKind::Added;
+        let (Some(first), Some(last)) = (
+            chunks.iter().position(attested_at),
+            chunks.iter().rposition(attested_at),
+        ) else {
+            return Ok(None);
+        };
+        // The inserted characters of `chunk` that run up to its end (`back`) or from its start, as
+        // a UTF-16 count — the whole chunk, a part of it, or none.
+        let run_of = |chunk: &Chunk, back: bool| -> Result<u32> {
+            let Some(id) = chunk.first.filter(|_| chunk.kind == PieceKind::Added) else {
+                return Ok(0);
+            };
+            let len = utf16_len(&chunk.text)?;
+            let mut n = 0;
+            while n < len {
+                let i = if back { len - 1 - n } else { n };
+                if !inserted.contains(&ID::new(id.client, id.clock + i)) {
+                    break;
                 }
-                change => {
-                    let kind = if matches!(
-                        change,
-                        Some(YChange {
-                            kind: ChangeKind::Added,
-                            ..
-                        })
-                    ) {
-                        PieceKind::Added
-                    } else {
-                        PieceKind::Approved
-                    };
-                    // Attested words outside the span's range: its anchors no longer hold the
-                    // words that were approved, which only a rewrite of the anchors does.
-                    if kind == PieceKind::Approved && (at < start || at + len > end) {
-                        out.displaced = true;
-                    }
-                    let (lo, hi) = (at.max(start), (at + len).min(end));
-                    if lo < hi {
-                        let from = utf16_to_byte(s, lo - at);
-                        let to = utf16_to_byte(s, hi - at);
-                        push_merged(
-                            &mut out.pieces,
-                            Piece {
-                                start: lo,
-                                end: hi,
-                                kind,
-                                text: s[from..to].to_owned(),
-                            },
-                        );
-                    }
-                    at += len;
+                n += 1;
+            }
+            Ok(n)
+        };
+        let mut new_start = start;
+        if chunks[first].kind == PieceKind::Removed && chunks[first].at == start {
+            for chunk in chunks[..first].iter().rev() {
+                let len = utf16_len(&chunk.text)?;
+                let n = run_of(chunk, true)?;
+                new_start -= n;
+                if n < len {
+                    break;
                 }
             }
         }
-        Ok(Some(out))
+        let mut new_end = end;
+        if chunks[last].kind == PieceKind::Removed && chunks[last].at == end {
+            for chunk in &chunks[last + 1..] {
+                let len = utf16_len(&chunk.text)?;
+                let n = run_of(chunk, false)?;
+                new_end += n;
+                if n < len {
+                    break;
+                }
+            }
+        }
+        Ok(((new_start, new_end) != (start, end)).then_some((new_start, new_end)))
+    }
+
+    /// Re-anchor a span's start at `start` and its end at `end` (UTF-16), leaving an edge given as
+    /// `None` where it is — an edge left alone keeps its anchor's bytes, so a span whose end sits
+    /// on a removed word's tombstone keeps it there.
+    ///
+    /// # Errors
+    /// An offset past the end of the text.
+    pub fn set_edges(
+        txn: &mut TransactionMut<'_>,
+        body: &TextRef,
+        spans: &MapRef,
+        uid: &str,
+        start: Option<u32>,
+        end: Option<u32>,
+    ) -> Result<()> {
+        let Some(Out::Any(Any::Map(entry))) = spans.get(txn, uid) else {
+            return Err(invalid(format!("span {uid} is not anchored")));
+        };
+        let mut entry = (*entry).clone();
+        if let Some(s) = start {
+            let s = body
+                .sticky_index(txn, s, Assoc::After)
+                .ok_or_else(|| invalid("the span runs past the end of the text"))?;
+            entry.insert(START.to_owned(), Any::Buffer(Arc::from(s.encode_v1())));
+        }
+        if let Some(e) = end {
+            let e = body
+                .sticky_index(txn, e, Assoc::Before)
+                .ok_or_else(|| invalid("the span runs past the end of the text"))?;
+            entry.insert(END.to_owned(), Any::Buffer(Arc::from(e.encode_v1())));
+        }
+        spans.insert(txn, uid, Any::Map(Arc::new(entry)));
+        Ok(())
+    }
+
+    /// Where a span's start anchor sits in the whole sequence of characters, deleted ones included:
+    /// what orders two spans at one offset (two emptied spans side by side) as their words were.
+    #[must_use]
+    pub fn sequence_key(&self, uid: &str) -> Option<u64> {
+        let (start, _) = self.anchors(uid)?;
+        let id = *start.id()?;
+        // Against a snapshot that sees every item, every character — tombstones too — reads as
+        // added, item by item, in sequence order.
+        let sv = self.doc.transact().state_vector();
+        let all = Snapshot::new(sv, IdSet::new());
+        let mut txn = self.doc.transact_mut();
+        let diff = self.body.diff_range(
+            &mut txn,
+            Some(&all),
+            Some(&Snapshot::default()),
+            YChange::identity,
+        );
+        let mut n = 0u64;
+        for chunk in diff {
+            let (Out::Any(Any::String(s)), Some(YChange { id: first, .. })) =
+                (&chunk.insert, chunk.ychange)
+            else {
+                continue;
+            };
+            let len = utf16_len(s).ok()?;
+            if first.client == id.client && (first.clock..first.clock + len).contains(&id.clock) {
+                return Some(n + u64::from(id.clock - first.clock));
+            }
+            n += u64::from(len);
+        }
+        None
     }
 
     /// One forward update that reverts the update `bytes` — deletes what it inserted, puts back what
@@ -591,6 +937,16 @@ fn everything(sv: &StateVector) -> IdSet {
 /// `Snapshot::is_visible`, which `yrs` keeps crate-private.
 fn visible(snap: &Snapshot, id: &ID) -> bool {
     snap.state_map.get(&id.client) > id.clock && !snap.delete_set.contains(id)
+}
+
+/// One chunk of the body diffed against an attestation ([`Crdt::chunks`]).
+struct Chunk {
+    kind: PieceKind,
+    /// UTF-16 offset in the current text; a removed chunk has no width there.
+    at: u32,
+    text: String,
+    /// Its first character's id (added and removed chunks only).
+    first: Option<ID>,
 }
 
 /// Append `piece`, joining it to the last one when they touch and are the same kind — the diff
