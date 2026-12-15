@@ -2032,17 +2032,8 @@ fn the_coordinator_lands_through_a_container_run_request_one_at_a_time() {
         }
     }
 
-    // One at a time: the next is filed only once the last one's result has arrived, and a rebuild
-    // after a compaction counts a pending request as in flight.
     let flat5 = squash(step5);
-    assert!(flat5.contains("never file a merge-queue request while another is pending or running"));
-    assert!(flat5.contains("File the next only once the last one's result has arrived."));
-    let flat = squash(coord);
-    assert!(flat.contains(
-        "`jkb exec list` shows your run requests, and a merge-queue one still pending or running \
-         is in flight, so file none other until its result arrives"
-    ));
-    assert!(flat.contains("no merge-queue request of yours still pending or running"));
+    one_merge_queue_request_at_a_time(&squash(coord), &flat5);
     // The result is read, not guessed, and a request that never ran is a stall.
     assert!(flat5.contains("`jkb exec status exec-N` prints its output"));
     assert!(flat5.contains("(declined, refused, expired or interrupted) is a stall"));
@@ -2068,6 +2059,12 @@ fn the_coordinator_lands_through_a_container_run_request_one_at_a_time() {
             < arm.find("jkb exec request --target host").unwrap()
     );
     assert!(landed.contains("`jkb task tag set <uid> swarm-landing=unrecorded`"));
+    // What is forbidden is a hand-set `done`, not the record the `lands: yes` arm makes.
+    assert!(landed.contains(
+        "Only `jkb task landed` closes them: never set a group task's status to `done` by hand \
+         instead."
+    ));
+    assert!(!landed.contains("Do not close them yourself"));
     assert!(flat5.contains("one LANDED, UNRECORDED, and a stalled one, are SETTLED"));
 
     // No previewable command is wrapped in a shell or shares a request: each is one of its own.
@@ -2095,4 +2092,38 @@ fn the_coordinator_lands_through_a_container_run_request_one_at_a_time() {
             }
         }
     }
+}
+
+/// One at a time: the next merge-queue request is filed only once the last one's result has
+/// arrived, checked before every filing and every retry, and a rebuild after a compaction counts a
+/// pending request as in flight and reads a finished one's result before filing again. `flat` and
+/// `flat5` are the coordinator and its step 5 with whitespace collapsed.
+fn one_merge_queue_request_at_a_time(flat: &str, flat5: &str) {
+    assert!(flat5.contains("never file a merge-queue request while another is pending or running"));
+    assert!(flat5.contains("File the next only once the last one's result has arrived."));
+    assert!(flat.contains(
+        "`jkb exec list` shows your run requests, and a merge-queue one still pending or running \
+         is in flight, so file none other until its result arrives"
+    ));
+    assert!(flat.contains("no merge-queue request of yours still pending or running"));
+    // The check comes before EVERY filing, and before any retry of a filing whose outcome is
+    // unknown, which may already have filed one.
+    let check = flat5
+        .find("CHECK BEFORE EVERY FILING, not only after a compaction: run `jkb exec list` first")
+        .unwrap();
+    assert!(flat5[check..].contains(
+        "file only if it shows none of your merge-queue requests pending or running. A filing call \
+         that failed, timed out or printed no exec id may still have filed one, so before any retry \
+         of it, run `jkb exec list` again and retry only if it shows none."
+    ));
+    assert!(
+        check < flat5.find("Its result arrives as").unwrap(),
+        "the check is part of the filing, before the result is read"
+    );
+    // A rebuild reads a finished request's result before filing that branch again.
+    assert!(flat.contains(
+        "One that FINISHED for a group not yet SETTLED may have a result you never acted on: read \
+         it with `jkb exec status exec-N` and act on its outcome (step 5) before you file that \
+         branch again"
+    ));
 }
