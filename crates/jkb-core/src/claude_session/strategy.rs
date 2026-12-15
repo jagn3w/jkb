@@ -7,7 +7,13 @@
 //! - pins it at once to every task the session holds that has not landed ([`changes`] names them,
 //!   and what each runs now, for the confirmation a client shows first);
 //! - pins it later to each task the session or any of its agents files or claims that has no
-//!   strategy of its own yet ([`inherit`], [`inherit_by_claimant`]).
+//!   strategy of its own yet ([`inherit`], [`inherit_on_claim`]).
+//!
+//! **Which session a later pin is for is decided by who vouched for the call, never by a string the
+//! caller sent.** A claim's owner is the caller's to write, so a session's agent could name another
+//! session's worktree, or another session's subagent, as the owner. [`inherit_on_claim`] therefore
+//! takes the caller's [`Vouch`]: a harness ticket's session inherits only a claim the owner
+//! attributes to that same session; only the operator's own call may let the owner decide.
 //!
 //! It never pins a task another session holds, a landed (or cancelled) one, or one the operator
 //! pinned by hand since a session's strategy pinned it ([`wf::hand_pinned_since_session`]). A pin is
@@ -235,20 +241,44 @@ pub fn inherit(conn: &Connection, meta: &WriteMeta, session: &str, task: ItemId)
     }
 }
 
-/// [`inherit`] for a claim just taken by `owner`: the session its claim speaks for, when exactly
-/// one does (a session's worktree claim, or a subagent bound in one session).
+/// Who vouched for a call that may have claimed a task: what decides whose strategy it inherits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Vouch {
+    /// A harness ticket of this Claude Code session (its main agent or one of its subagents).
+    Session(String),
+    /// The operator's own call: nobody's session is vouched for, so the claim's owner names it.
+    Operator,
+    /// Anyone else (a grant token): no session, so nothing is inherited.
+    Nobody,
+}
+
+/// [`inherit`] for `task` once a call vouched for by `vouch` has claimed it: the session the ticket
+/// names, and only when the claim now held is attributed to that session (its worktree claim, or a
+/// subagent bound in it) — an owner naming another session pins nothing. For the operator, the one
+/// session the claim's owner speaks for, when exactly one does.
 ///
 /// # Errors
 /// A database error.
-pub(crate) fn inherit_by_claimant(
+pub fn inherit_on_claim(
     conn: &Connection,
     meta: &WriteMeta,
-    owner: &str,
     task: ItemId,
+    vouch: &Vouch,
 ) -> Result<bool> {
-    match timeline::claimant_sessions(conn, owner)?.as_slice() {
-        [session] => inherit(conn, meta, session, task),
-        _ => Ok(false),
+    if *vouch == Vouch::Nobody {
+        return Ok(false);
+    }
+    let Some(owner) = crate::claim::holder(conn, task)? else {
+        return Ok(false);
+    };
+    let sessions = timeline::claimant_sessions(conn, &owner)?;
+    match vouch {
+        Vouch::Session(s) if sessions.contains(s) => inherit(conn, meta, s, task),
+        Vouch::Operator => match sessions.as_slice() {
+            [session] => inherit(conn, meta, session, task),
+            _ => Ok(false),
+        },
+        Vouch::Session(_) | Vouch::Nobody => Ok(false),
     }
 }
 

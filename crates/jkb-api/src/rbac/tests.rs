@@ -2264,6 +2264,112 @@ fn only_the_operator_renames_a_session_and_only_its_voucher_observes_it() {
     assert_eq!(names("s2").claude_title.as_deref(), Some("Its own"));
 }
 
+/// Whose strategy a claim inherits is the ticket's to say, never the owner string's: a call from
+/// session s2 naming s1's worktree, or a subagent bound in s1, as the owner leaves the task on the
+/// default — through `task.claim`, `task.start` and `task.take` alike — while s1's own main agent and
+/// its bound subagent inherit s1's strategy.
+#[test]
+fn a_claim_inherits_the_strategy_of_the_session_its_ticket_names_never_its_owner_string() {
+    let kb = Kb::new();
+    let container = match ok(&kb.op, json!({ "op": "role.rotate_container" })) {
+        Response::Granted { token, .. } => token,
+        other => panic!("{other:?}"),
+    };
+    ok(
+        &kb.op,
+        json!({ "op": "role.map", "agent_type": "jkb-implementer", "role": "implementer" }),
+    );
+    for (session, strategy) in [("s1", "autonomous"), ("s2", "coordinated")] {
+        ok(
+            &kb.op,
+            json!({ "op": "session.strategy", "session": session, "strategy": strategy }),
+        );
+    }
+    let hook = kb.as_token(&container);
+    let mint = |session: &str, agent: Option<&str>, tool: &str| match ok(
+        &hook,
+        json!({ "op": "attest.mint", "session": session, "agent_id": agent,
+                "agent_type": agent.map(|_| "jkb-implementer"), "tool_use_id": tool }),
+    ) {
+        Response::Ticket { token } => kb.as_token(&token),
+        other => panic!("{other:?}"),
+    };
+    let runs = |uid: &str| {
+        let uid = uid.to_owned();
+        kb.db
+            .read(move |c| {
+                let id = jkb_core::item::id_for_uid(c, &uid)?.expect("task");
+                Ok(jkb_core::workflow::store::current(c, id)?.source)
+            })
+            .unwrap()
+    };
+    let s1_owner = "session:12@s1:/tmp/wt";
+    let place = |branch: &str| json!({ "branch": branch, "repo": "proj", "onto": "batch" });
+
+    // s1's subagent binds to its task with its first write.
+    let bound = add(&kb.op, "bound in s1");
+    let s1_agent = mint("s1", Some("ag1"), "t-1");
+    ok(
+        &s1_agent,
+        json!({ "op": "task.set", "uid": bound, "priority": 2 }),
+    );
+
+    // s2 names s1 as the owner, three ways, and s1's bound agent once: nothing is inherited.
+    let s2 = mint("s2", None, "t-2");
+    let claimed = add(&kb.op, "claimed");
+    ok(
+        &s2,
+        json!({ "op": "task.claim", "uid": claimed, "owner": s1_owner }),
+    );
+    let started = add(&kb.op, "started");
+    ok(
+        &s2,
+        json!({ "op": "task.start", "uid": started, "take": { "owner": s1_owner },
+                "place": place("feat/started") }),
+    );
+    let taken = add(&kb.op, "taken");
+    ok(
+        &s2,
+        json!({ "op": "task.take", "uid": taken, "take": { "owner": s1_owner },
+                "place": place("feat/taken") }),
+    );
+    let as_agent = add(&kb.op, "as s1's agent");
+    ok(
+        &s2,
+        json!({ "op": "task.claim", "uid": as_agent, "owner": "agent:ag1" }),
+    );
+    for uid in [&claimed, &started, &taken, &as_agent] {
+        assert_eq!(runs(uid), "default:design-reviewed", "{uid}");
+    }
+    // Released, the task is still on the default: no pin was left behind.
+    ok(
+        &s2,
+        json!({ "op": "task.release", "uid": claimed, "owner": s1_owner }),
+    );
+    assert_eq!(runs(&claimed), "default:design-reviewed");
+
+    // s1's own main agent, and its bound subagent, inherit s1's strategy.
+    let s1 = mint("s1", None, "t-3");
+    let s1_own = add(&kb.op, "s1's own");
+    ok(
+        &s1,
+        json!({ "op": "task.claim", "uid": s1_own, "owner": s1_owner }),
+    );
+    assert_eq!(runs(&s1_own), "autonomous");
+    let s1_started = add(&kb.op, "s1 started");
+    ok(
+        &s1,
+        json!({ "op": "task.start", "uid": s1_started, "take": { "owner": s1_owner },
+                "place": place("feat/s1_own") }),
+    );
+    assert_eq!(runs(&s1_started), "autonomous");
+    ok(
+        &s1_agent,
+        json!({ "op": "task.claim", "uid": bound, "owner": "agent:ag1" }),
+    );
+    assert_eq!(runs(&bound), "autonomous");
+}
+
 /// A session's strategy is the operator's to choose, as a task's is (`workflow.set`): the container's
 /// credential, a coordinator's grant, the session's own main agent and its subagents are all refused
 /// it — the preview too. A task the session then files runs it; one the operator files does not.

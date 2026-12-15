@@ -1124,6 +1124,19 @@ impl Principal {
         }
     }
 
+    /// Who vouches for this call, as a claim's strategy inheritance asks it
+    /// ([`jkb_core::claude_session::strategy::inherit_on_claim`]): the ticket's session, the
+    /// operator, or nobody.
+    #[must_use]
+    pub fn vouch(&self) -> jkb_core::claude_session::strategy::Vouch {
+        use jkb_core::claude_session::strategy::Vouch;
+        match &self.kind {
+            PrincipalKind::Ticket(t) => Vouch::Session(t.session.clone()),
+            PrincipalKind::Operator => Vouch::Operator,
+            PrincipalKind::Grant(_) => Vouch::Nobody,
+        }
+    }
+
     /// The attested subagent this is, if it is one: `(session, agent_id)`.
     fn attested_agent(&self) -> Option<(&str, &str)> {
         match &self.kind {

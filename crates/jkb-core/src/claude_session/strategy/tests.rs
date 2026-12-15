@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection};
 
-use super::{changes, get, inherit, set, Change};
+use super::{changes, get, inherit, inherit_on_claim, set, Change, Vouch};
 use crate::roles::Role;
 use crate::task::{create, NewTask, Under};
 use crate::timeline::{summaries, SessionHint};
@@ -28,11 +28,20 @@ fn owner(session: &str) -> String {
     format!("session:12@{session}:/tmp/wt")
 }
 
+/// `owner` claims `id` in a call `vouch` vouches for, as a claim op does: the claim, then the
+/// inheritance, in one transaction.
+fn claim_by(db: &Db, id: ItemId, owner: &str, vouch: Vouch) {
+    let who = owner.to_owned();
+    db.write_txn("test", move |c, m| {
+        assert!(claim::claim(c, m, id, &who)?);
+        inherit_on_claim(c, m, id, &vouch)
+    })
+    .unwrap();
+}
+
+/// `session`'s main agent claims `id` with its own worktree owner.
 fn claim_as(db: &Db, id: ItemId, session: &str) {
-    let who = owner(session);
-    assert!(db
-        .write_txn("test", move |c, m| claim::claim(c, m, id, &who))
-        .unwrap());
+    claim_by(db, id, &owner(session), Vouch::Session(session.to_owned()));
 }
 
 fn bind(db: &Db, session: &str, agent: &str, id: ItemId) {
@@ -183,18 +192,21 @@ fn a_task_the_session_later_files_or_claims_inherits_its_strategy() {
         ("coordinated".to_owned(), PinFrom::Session(S1.to_owned()))
     );
 
-    // A subagent's claim speaks for the sessions it is bound in.
+    // A bound subagent's claim, vouched for by its session's ticket.
     let by_agent = task(&db, "task:by-agent");
     bind(&db, S1, "ag1", by_agent);
-    assert!(db
-        .write_txn("test", move |c, m| claim::claim(
-            c,
-            m,
-            by_agent,
-            "agent:ag1"
-        ))
-        .unwrap());
+    claim_by(&db, by_agent, "agent:ag1", Vouch::Session(S1.to_owned()));
     assert_eq!(runs(&db, by_agent).1, PinFrom::Session(S1.to_owned()));
+
+    // The operator's own call: the owner names the session.
+    let by_operator = task(&db, "task:by-operator");
+    claim_by(&db, by_operator, &owner(S1), Vouch::Operator);
+    assert_eq!(runs(&db, by_operator).1, PinFrom::Session(S1.to_owned()));
+
+    // A grant token vouches for no session: nothing is inherited.
+    let by_grant = task(&db, "task:by-grant");
+    claim_by(&db, by_grant, &owner(S1), Vouch::Nobody);
+    assert_eq!(runs(&db, by_grant).1, PinFrom::Default);
 
     let filed = task(&db, "task:filed");
     assert!(db
@@ -216,6 +228,31 @@ fn a_task_the_session_later_files_or_claims_inherits_its_strategy() {
     assert!(!db
         .write_txn("test", move |c, m| inherit(c, m, S2, other))
         .unwrap());
+}
+
+/// A claim's owner is the caller's to write, so it never decides whose strategy is inherited: a call
+/// vouched for by S2 that names S1's worktree, or a subagent bound in S1, as the owner pins nothing —
+/// not S1's strategy, and not S2's either.
+#[test]
+fn an_owner_naming_another_session_inherits_nothing() {
+    let db = db();
+    choose(&db, S1, Some("autonomous"));
+    choose(&db, S2, Some("coordinated"));
+
+    let forged = task(&db, "task:forged");
+    claim_by(&db, forged, &owner(S1), Vouch::Session(S2.to_owned()));
+    assert_eq!(runs(&db, forged).1, PinFrom::Default);
+
+    let s1_agent = task(&db, "task:s1-agent");
+    bind(&db, S1, "ag1", s1_agent);
+    claim_by(&db, s1_agent, "agent:ag1", Vouch::Session(S2.to_owned()));
+    assert_eq!(runs(&db, s1_agent).1, PinFrom::Default);
+
+    // Released, it stays on the default: no pin was left behind.
+    let who = owner(S1);
+    db.write_txn("test", move |c, m| claim::release(c, m, forged, &who))
+        .unwrap();
+    assert_eq!(runs(&db, forged).1, PinFrom::Default);
 }
 
 /// A task the operator pinned by hand after the session's strategy pinned it is never re-pinned by

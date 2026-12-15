@@ -3952,6 +3952,22 @@ fn task_write<T: Send + 'static>(
     })
 }
 
+/// A claim op's last step: the task it claimed runs the strategy the operator chose for the session
+/// `vouch` names, when it has none of its own yet
+/// ([`jkb_core::claude_session::strategy::inherit_on_claim`]). Every claim op calls it, after the
+/// claim, in the claim's transaction.
+fn inherit_on_claim(
+    c: &rusqlite::Connection,
+    m: &jkb_core::WriteMeta,
+    uid: &str,
+    vouch: &jkb_core::claude_session::strategy::Vouch,
+) -> Result<(), ApiError> {
+    if let Some(id) = jkb_core::item::id_for_uid(c, uid)? {
+        claude_session::strategy::inherit_on_claim(c, m, id, vouch)?;
+    }
+    Ok(())
+}
+
 impl From<jkb_core::Error> for ApiError {
     fn from(e: jkb_core::Error) -> Self {
         let message = e.to_string();
@@ -4890,9 +4906,12 @@ impl LocalBackend {
             }
             Request::TaskClaim { uid, owner } => {
                 let roots = self.file_roots.clone();
+                let vouch = principal.vouch();
                 Response::Claimed {
                     claimed: task_write(db, actor, uid, move |c, m, uid| {
-                        tasks::claim(c, m, uid, &owner, roots.as_ref())
+                        let claimed = tasks::claim(c, m, uid, &owner, roots.as_ref())?;
+                        inherit_on_claim(c, m, uid, &vouch)?;
+                        Ok(claimed)
                     })?,
                 }
             }
@@ -4919,18 +4938,24 @@ impl LocalBackend {
             Request::TaskStart(ask) => {
                 let roots = self.file_roots.clone();
                 let uid = ask.uid.clone();
+                let vouch = principal.vouch();
                 Response::Taken {
-                    taken: task_write(db, actor, uid, move |c, m, _| {
-                        sessions::start(c, m, &ask, roots.as_ref())
+                    taken: task_write(db, actor, uid, move |c, m, uid| {
+                        let taken = sessions::start(c, m, &ask, roots.as_ref())?;
+                        inherit_on_claim(c, m, uid, &vouch)?;
+                        Ok(taken)
                     })?,
                 }
             }
             Request::TaskTake(ask) => {
                 let roots = self.file_roots.clone();
                 let uid = ask.uid.clone();
+                let vouch = principal.vouch();
                 Response::Taken {
-                    taken: task_write(db, actor, uid, move |c, m, _| {
-                        sessions::take(c, m, &ask, roots.as_ref())
+                    taken: task_write(db, actor, uid, move |c, m, uid| {
+                        let taken = sessions::take(c, m, &ask, roots.as_ref())?;
+                        inherit_on_claim(c, m, uid, &vouch)?;
+                        Ok(taken)
                     })?,
                 }
             }
