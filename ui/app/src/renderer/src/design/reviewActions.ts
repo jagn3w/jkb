@@ -45,10 +45,24 @@ function warned(s: DesignSettled): string {
   return w.length === 0 ? "" : ` ${w.join(" ")}`;
 }
 
+/**
+ * What a refusal as `stale` says: what was read was edited since. jkb words its own message for the
+ * command line; the screen says it in its own plain words, and reads the list again (the caller's
+ * pull), so no span or handle ever reaches the reviewer.
+ */
+export const STALE = "This change was edited after you opened the list, so nothing was done. The list has been read again.";
+
 async function run<T>(args: ReviewAction, doing: Doing, request: OpRequest, decode: (o: Outcome<OpResponse>) => Outcome<T>): Promise<T | undefined> {
   args.onBusy?.(true);
   try {
-    return await settle(async () => decode(await args.op(request)), doing, args.onNotice);
+    return await settle(
+      async () => {
+        const answer = decode(await args.op(request));
+        return !answer.ok && answer.error.code === "stale" ? { ok: false, error: { ...answer.error, message: STALE } } : answer;
+      },
+      doing,
+      args.onNotice,
+    );
   } finally {
     args.onBusy?.(false);
   }
@@ -57,11 +71,16 @@ async function run<T>(args: ReviewAction, doing: Doing, request: OpRequest, deco
 const ALREADY = "That change was settled already, so nothing was written. The list is read again.";
 
 /**
- * Approve the change `item` shows, as read at `base`: a change to approved text by its handle, new
- * text by approving exactly its words.
+ * Approve the change `item` shows, as read at `base`: a change to approved text by its handle, a
+ * passage edited since approved whole, new text by approving exactly its words.
  */
 export async function approveChange(args: ReviewAction & { readonly item: ReviewItem }): Promise<boolean> {
   const { item } = args;
+  if (item.kind === "edited" && item.span !== undefined) {
+    const span = await run(args, APPROVING_CHANGE, designOps.approve(item.span, args.base), decodeDesignSpan);
+    if (span !== undefined) args.onNotice("Approved the passage as it reads now.");
+    return span !== undefined;
+  }
   if (item.change === undefined) {
     const span = await run(args, APPROVING_CHANGE, threadOps.approveSelection(args.design, args.base, item.from, item.to), decodeDesignSpan);
     if (span !== undefined) args.onNotice("Approved the new text.");
@@ -104,6 +123,12 @@ export async function requestChangesAll(args: ReviewAction & { readonly note: st
 
 /** Undo the change `item` shows: back to its approved words, or new text removed; `note` a thread. */
 export async function undoChange(args: ReviewAction & { readonly item: ReviewItem; readonly note: string }): Promise<boolean> {
+  if (args.item.kind === "edited") {
+    // Not offered: a passage edited since approval has no approved words to go back to here, and
+    // removing it would remove words once approved.
+    args.onNotice("A passage edited since it was approved cannot be undone here: approve it, or request changes on it.");
+    return false;
+  }
   const p = await run(args, UNDOING, designOps.undoChange(args.design, args.base, pushTarget(args.item), args.note), decodeDesignPushed);
   if (p !== undefined) {
     const what = args.item.change === undefined ? "Removed the new text." : "Undid the change: the text reads as it was approved.";

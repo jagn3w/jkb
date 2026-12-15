@@ -105,7 +105,7 @@ pub fn approve_design(
         .iter()
         .map(|c| (c.span.clone(), c.word.clone()))
         .collect();
-    let proposed: Vec<String> = proposed.into_iter().map(|(uid, _)| uid).collect();
+    let proposed: Vec<String> = proposed.into_iter().map(|(uid, ..)| uid).collect();
 
     let mut out = ChangesApproved {
         spans: Vec::new(),
@@ -163,8 +163,9 @@ pub fn approve_design(
 pub(super) struct Pending {
     /// Each pending change of an approved span, as read (offsets into `read`).
     pub changes: Vec<Change>,
-    /// Each span reading PROPOSED in `read`, with its range there.
-    pub proposed: Vec<(String, (u32, u32))>,
+    /// Each span reading PROPOSED in `read`, with its range there and whether it was approved once
+    /// (edited since, not new text).
+    pub proposed: Vec<(String, (u32, u32), bool)>,
     /// Each run of new text no span covers in `read` ([`new_text`]).
     pub runs: Vec<(u32, u32)>,
 }
@@ -185,7 +186,13 @@ pub(super) fn pending(
         .filter(|a| {
             a.view.anchored && a.view.start < a.view.end && a.view.state == SpanState::Proposed
         })
-        .map(|a| (a.item.uid.clone(), (a.view.start, a.view.end)))
+        .map(|a| {
+            (
+                a.item.uid.clone(),
+                (a.view.start, a.view.end),
+                a.item.has_approval(),
+            )
+        })
         .collect();
     let runs = new_text(conn, design, &analysed, (now, read))?;
     Ok(Pending {
@@ -265,7 +272,7 @@ fn approve_new_text(
             .map(|(a, b)| after.ids(a, b))
             .unwrap_or_default();
         if covers != selected {
-            return Err(invalid(format!(
+            return Err(crate::Error::Stale(format!(
                 "the new text {:?} changed after the version you read — re-read with `jkb design \
                  cat` and approve the version you read",
                 slice(&read.text(), start, end)

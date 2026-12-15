@@ -1,12 +1,12 @@
 //! *Review changes* (D53.5, "The operator reviews changes, not spans"): each proposed change in a
 //! design as a small diff in its sentence — added words, struck-through words, or both — read from
 //! the changes `design.cat` answers on each span. Nothing here derives a change: the engine does
-//! (`Crdt::pieces` against the attestation). This only lays out what it answered, and lists the text
-//! no approval covers yet, from the same `unreviewedPassages` the review bar walks. Pure, so the app
-//! and its tests read the same answers.
+//! (`Crdt::pieces` against the attestation). This only lays out what it answered, and the text no
+//! approval covers yet as `design.cat` answers it too (`unapproved`), each said by jkb to be new or
+//! edited since approved — never decided here, so the screen offers only what jkb will accept. Pure,
+//! so the app and its tests read the same answers.
 
-import type { Change, PushTarget, Span } from "./design.js";
-import { unreviewedPassages } from "./navigate.js";
+import type { Change, PushTarget, Span, Unapproved } from "./design.js";
 
 /** The other half of a moved change, in its own sentence. */
 export interface MovedHalf {
@@ -22,10 +22,15 @@ export interface MovedHalf {
 export interface ReviewItem {
   /** Stable across re-reads while the item lasts: a change's handle, or where new text starts. */
   readonly key: string;
-  /** `change`: an edit to approved words. `new`: text written and never approved. */
-  readonly kind: "change" | "new";
+  /**
+   * `change`: an edit to approved words. `new`: text written and never approved, which an undo
+   * removes. `edited`: a passage edited since its approval, reviewed whole; it cannot be undone.
+   */
+  readonly kind: "change" | "new" | "edited";
   /** The change, for a `change`: what approving, requesting changes on or undoing it names. */
   readonly change?: Change;
+  /** For an `edited` passage: the span approving it whole names. Never shown. */
+  readonly span?: string;
   /** The range of the document the item is at, to show it in the editor. */
   readonly from: number;
   readonly to: number;
@@ -98,46 +103,16 @@ function context(text: string, from: number, to: number): { before: string; afte
 }
 
 /**
- * The parts of passage `p` outside every range of `shown`, each trimmed of whitespace; a part of
- * whitespace alone is none. A passage can run from a change's added words into new text beside
- * them (the review bar joins proposed runs that only whitespace separates): the change shows the
- * first, and the rest is still listed.
- */
-function outside(text: string, p: { from: number; to: number }, shown: readonly { from: number; to: number }[]): { from: number; to: number }[] {
-  let parts = [{ from: p.from, to: p.to }];
-  for (const s of shown) {
-    if (s.to <= s.from) continue;
-    parts = parts.flatMap((q) =>
-      s.to <= q.from || q.to <= s.from
-        ? [q]
-        : [
-            { from: q.from, to: Math.max(q.from, s.from) },
-            { from: Math.min(q.to, s.to), to: q.to },
-          ],
-    );
-  }
-  const out: { from: number; to: number }[] = [];
-  for (let { from, to } of parts) {
-    while (from < to && SPACE.test(text.charAt(from))) from += 1;
-    while (to > from && SPACE.test(text.charAt(to - 1))) to -= 1;
-    if (to > from) out.push({ from, to });
-  }
-  return out;
-}
-
-/**
- * Every proposed change in a design whose text is `text`, in text order, from `design.cat`'s spans
- * (their offsets are into `text`, so pass only an answer whose text is the one on screen):
+ * Every proposed change in a design whose text is `text`, in text order, from `design.cat`'s answer
+ * (its offsets are into `text`, so pass only an answer whose text is the one on screen):
  *
- * - each pending change of an approved span, as its removed and added words in their sentence. A
- *   move is listed once, with its other half: approving or sending back either settles both;
- * - each passage no approval covers (new text, or a passage whose approval no longer holds), as
- *   added words, from [`unreviewedPassages`] less the words a change above already shows.
+ * - each pending change of an approved span (`spans[].changes`), as its removed and added words in
+ *   their sentence. A move is listed once, with its other half: settling either settles both;
+ * - each passage no approval covers (`unapproved`), new or edited since approved as jkb says, as
+ *   added words in their sentence.
  */
-export function reviewItems(text: string, spans: readonly Span[]): ReviewItem[] {
+export function reviewItems(text: string, spans: readonly Span[], unapproved: readonly Unapproved[] = []): ReviewItem[] {
   const items: ReviewItem[] = [];
-  // Ranges a change already shows, so a passage of new text does not list them a second time.
-  const shown: { from: number; to: number }[] = [];
   const listed: Change[] = [];
   for (const span of spans) {
     for (const c of span.changes ?? []) {
@@ -152,9 +127,7 @@ export function reviewItems(text: string, spans: readonly Span[]): ReviewItem[] 
         const words = removal ? c.added : text.slice(m.start, m.end);
         const around = context(text, m.start, m.end);
         moved = { before: around.before, words, after: around.after, removal };
-        if (!removal) shown.push({ from: m.start, to: m.end });
       }
-      shown.push({ from: c.start, to: c.end });
       items.push({
         key: c.handle,
         kind: "change",
@@ -170,18 +143,19 @@ export function reviewItems(text: string, spans: readonly Span[]): ReviewItem[] 
       });
     }
   }
-  for (const p of unreviewedPassages(text, spans).flatMap((p) => outside(text, p, shown))) {
-    const { before, after } = context(text, p.from, p.to);
+  for (const u of unapproved) {
+    const { before, after } = context(text, u.start, u.end);
     items.push({
-      key: `new:${p.from}`,
-      kind: "new",
-      from: p.from,
-      to: p.to,
+      key: `${u.edited ? "edited" : "new"}:${u.start}`,
+      kind: u.edited ? "edited" : "new",
+      from: u.start,
+      to: u.end,
       before,
       removed: "",
-      added: text.slice(p.from, p.to),
+      added: text.slice(u.start, u.end),
       after,
       staged: false,
+      ...(u.edited && u.span !== undefined ? { span: u.span } : {}),
     });
   }
   return items.sort((a, b) => a.from - b.from || a.to - b.to);

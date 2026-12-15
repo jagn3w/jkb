@@ -314,6 +314,26 @@ pub struct Change {
     pub moved: Option<MoveEnd>,
 }
 
+impl Change {
+    /// The change said by its words, never its span: `"old" → "new"`, `adding "new"` or
+    /// `removing "old"`, each quote cut to 40 characters — how a refusal names it.
+    #[must_use]
+    pub fn words(&self) -> String {
+        let cut = |s: &str| {
+            let mut w: String = s.chars().take(40).collect();
+            if w.len() < s.len() {
+                w.push('…');
+            }
+            w
+        };
+        match (self.removed.is_empty(), self.added.is_empty()) {
+            (false, false) => format!("{:?} → {:?}", cut(&self.removed), cut(&self.added)),
+            (true, _) => format!("adding {:?}", cut(&self.added)),
+            (false, true) => format!("removing {:?}", cut(&self.removed)),
+        }
+    }
+}
+
 /// The other half of a move ([`Change::moved`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoveEnd {
@@ -351,6 +371,27 @@ pub struct DesignText {
     pub version: Version,
     /// Its spans, in text order.
     pub spans: Vec<SpanView>,
+    /// Its text no approval covers, in text order, each said to be new or edited since approved
+    /// ([`Unapproved`]) — what every pending change that is not a change of approved words is.
+    pub unapproved: Vec<Unapproved>,
+}
+
+/// A passage no approval covers (D53.5): **new** text — written and never approved, whether a span
+/// covers it or not — or a passage **edited since** its approval took it off its words, which reads
+/// PROPOSED whole. Derived in one place ([`by_change::pending`]), so a screen that lists them asks
+/// rather than deciding for itself which is which: only new text can be undone (removed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unapproved {
+    /// UTF-16 start in the text.
+    pub start: u32,
+    /// UTF-16 end.
+    pub end: u32,
+    /// Its text.
+    pub text: String,
+    /// Approved once and edited since — not new text.
+    pub edited: bool,
+    /// The span over it, when one covers it: what approving it whole names.
+    pub span: Option<String>,
 }
 
 /// How much of a design's text is in each state: non-whitespace characters (UTF-16 units), so a
@@ -1090,12 +1131,34 @@ pub fn read(conn: &Connection, uid: &str) -> Result<DesignText> {
         .unwrap_or_default();
     let (doc, version) = load(conn, id)?;
     let spans = span_views(conn, id, &doc)?;
+    let text = doc.text();
+    let pending = by_change::pending(conn, id, (&doc, &doc))?;
+    let mut unapproved: Vec<Unapproved> = pending
+        .proposed
+        .into_iter()
+        .map(|(span, (start, end), edited)| Unapproved {
+            start,
+            end,
+            text: slice(&text, start, end),
+            edited,
+            span: Some(span),
+        })
+        .chain(pending.runs.into_iter().map(|(start, end)| Unapproved {
+            start,
+            end,
+            text: slice(&text, start, end),
+            edited: false,
+            span: None,
+        }))
+        .collect();
+    unapproved.sort_by_key(|u| (u.start, u.end));
     Ok(DesignText {
         uid: uid.to_owned(),
         title,
-        text: doc.text(),
+        text,
         version,
         spans,
+        unapproved,
     })
 }
 
@@ -2678,10 +2741,10 @@ fn resolve_picks(
         }
         let change = &now[i].view.changes[k];
         let stale = || {
-            invalid(format!(
-                "the change at {} {} is not the change in the version you read — re-read with \
-                 `jkb design cat` and settle the version you read",
-                change.span, change.word
+            Error::Stale(format!(
+                "the change {} is not the change in the version you read — it was edited since; \
+                 re-read with `jkb design cat` and settle the version you read",
+                change.words()
             ))
         };
         let (ri, rk) = find(read, &change.span, &change.word).ok_or_else(stale)?;
@@ -2755,8 +2818,9 @@ fn settle_target(
     }
     let Some((range, start, end)) = named else {
         return Err(invalid(format!(
-            "{span} {word} names no pending change in the version you read — use a change \
-             `jkb design cat` listed at that version"
+            "change {} names no pending change in the version you read — use a change `jkb \
+             design cat` listed at that version",
+            by_change::handle(span, word)
         )));
     };
     let was = slot(read_doc, range, start, end);
@@ -2766,10 +2830,11 @@ fn settle_target(
             .iter()
             .any(|c| slot(now_doc, (v.start, v.end), c.start, c.end) == was)
         {
-            return Err(invalid(format!(
-                "the change at {span} {word} is not the change in the version you read — re-read \
-                 with `jkb design cat` and settle the version you read"
-            )));
+            return Err(Error::Stale(
+                "that change is not the change in the version you read — it was edited since; \
+                 re-read with `jkb design cat` and settle the version you read"
+                    .to_owned(),
+            ));
         }
     }
     Ok(None)

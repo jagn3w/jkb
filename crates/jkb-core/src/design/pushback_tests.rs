@@ -218,7 +218,11 @@ fn requesting_changes_on_all_threads_every_change_read_in_one_write_or_none() {
     let read = token(&db, &uid);
     // Edited after the read: the whole request is refused, and no thread is left behind.
     replace(&db, &uid, "the daemon", "jkb serve");
-    assert!(request(&db, &uid, &read, None, Some("all")).is_err());
+    let e = request(&db, &uid, &read, None, Some("all")).unwrap_err();
+    // A typed refusal, worded by the change's words: a span is never named to the reviewer.
+    assert!(matches!(e, crate::Error::Stale(_)), "{e:?}");
+    assert!(!e.to_string().contains("span:"), "{e}");
+    assert!(e.to_string().contains("\"via ops\" → "), "{e}");
     assert!(threads_of(&db, &uid).is_empty());
 
     let read = token(&db, &uid);

@@ -77,7 +77,7 @@ export interface Span {
   readonly steps: readonly string[];
   /**
    * Its pending changes, in text order: what edits did to its approved words that its reviewer has
-   * not approved or sent back. Absent from a daemon older than the field.
+   * not approved or undone. Absent from a daemon older than the field.
    */
   readonly changes?: readonly Change[];
 }
@@ -137,6 +137,25 @@ export interface DesignDoc {
   readonly seq: number;
   readonly topic: string;
   readonly spans: readonly Span[];
+  /**
+   * Its text no approval covers, each new or edited since approved, as jkb decides it. Absent from
+   * a daemon older than the field.
+   */
+  readonly unapproved?: readonly Unapproved[];
+}
+
+/**
+ * `jkb_api::designs::Unapproved`: a passage no approval covers — new text, or one `edited` since its
+ * approval. Only new text can be undone (removed).
+ */
+export interface Unapproved {
+  readonly start: number;
+  readonly end: number;
+  readonly text: string;
+  /** Approved once and edited since: not new text. */
+  readonly edited: boolean;
+  /** The span over it, when one covers it: what approving it whole names. Never shown. */
+  readonly span?: string;
 }
 
 /** `design.state`: what a peer lacks, base64, and the version it brings the peer to. */
@@ -215,6 +234,8 @@ export const designOps = {
     base,
     ...(change === undefined ? {} : { change }),
   }),
+  /** Approve a span whole, as read at `base`: a passage edited since its approval. */
+  approve: (span: string, base: string) => ({ op: "design.approve", span, base }),
   /**
    * Request changes, as read at `base`: the text is left as written, and a comment thread holding
    * `note` starts on the change `target` names — or, without one, on every change read.
@@ -335,9 +356,21 @@ function isDesign(v: unknown): v is Design {
   );
 }
 
+function isUnapproved(v: unknown): v is Unapproved {
+  return (
+    isObject(v) &&
+    isNumber(v["start"]) &&
+    isNumber(v["end"]) &&
+    isString(v["text"]) &&
+    typeof v["edited"] === "boolean" &&
+    (v["span"] === undefined || isString(v["span"]))
+  );
+}
+
 function isDoc(v: unknown): v is DesignDoc {
   return (
     isObject(v) &&
+    (v["unapproved"] === undefined || (Array.isArray(v["unapproved"]) && v["unapproved"].every(isUnapproved))) &&
     isString(v["uid"]) &&
     isString(v["title"]) &&
     isString(v["text"]) &&

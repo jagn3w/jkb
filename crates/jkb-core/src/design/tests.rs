@@ -2917,6 +2917,45 @@ fn moving_an_approved_spans_anchors_over_other_text_demotes_it() {
     );
 }
 
+/// Review changes, round 1: `read` says which unapproved text is new and which was edited since
+/// its approval, so a screen listing them decides nothing itself — a passage edited since approval
+/// cannot be undone as new text, and is not offered so.
+#[test]
+fn reading_a_design_says_which_unapproved_text_is_new_and_which_was_edited_since_approved() {
+    let db = db();
+    let uid = create(&db, "alpha beta gamma. Fresh.");
+    let b = span(&db, &uid, "alpha beta", Reviewer::Operator).unwrap();
+    approve_as(&db, &b, Approver::Operator).unwrap();
+    reanchor(&db, &uid, &b, 0, 5).unwrap();
+    let never = {
+        let u = uid.clone();
+        db.read(move |c| read(c, &u)).unwrap()
+    };
+    let said: Vec<(&str, bool, Option<&str>)> = never
+        .unapproved
+        .iter()
+        .map(|u| (u.text.as_str(), u.edited, u.span.as_deref()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("alpha", true, Some(b.as_str())),
+            ("beta gamma. Fresh.", false, None)
+        ]
+    );
+    // A span never approved is new text, though a span covers it.
+    let fresh = span(&db, &uid, "Fresh.", Reviewer::Operator).unwrap();
+    let u = uid.clone();
+    let now = db.read(move |c| read(c, &u)).unwrap();
+    assert!(
+        now.unapproved
+            .iter()
+            .any(|u| u.span.as_deref() == Some(fresh.as_str()) && !u.edited),
+        "{:?}",
+        now.unapproved
+    );
+}
+
 /// Must-fix 1: the overlap rule holds for a span written through `design.apply`, too.
 #[test]
 fn an_applied_update_that_makes_spans_overlap_is_refused() {

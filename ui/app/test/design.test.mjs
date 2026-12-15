@@ -1320,6 +1320,41 @@ test("a refused or failed review action says why once, is no longer busy, and re
   assert.equal(odd.notices.length, 1);
 });
 
+test("a stale request on the screen says so plainly, naming no span, whatever jkb's message says", async () => {
+  const STALE_FROM_JKB = async () => err("stale", 'the change "ops" → "new" at span:18f0abc 7.3 is not the change in the version you read');
+  for (const [act, extra] of [
+    [requestChanges, { item: changeItem, note: "Why?" }],
+    [approveChange, { item: changeItem }],
+    [undoChange, { item: changeItem, note: "" }],
+    [requestChangesAll, { note: "" }],
+    [approveAll, {}],
+  ]) {
+    const { out, notices, busy } = await reviewWith(act, extra, STALE_FROM_JKB);
+    assert.equal(out, false);
+    assert.equal(notices.length, 1);
+    assert.doesNotMatch(notices[0], /span:/);
+    assert.match(notices[0], /^This change was edited after you opened the list/);
+    assert.deepEqual(busy, [true, false]);
+  }
+});
+
+const editedItem = { key: "edited:0", kind: "edited", span: "span:e1", from: 0, to: 5, before: "", removed: "", added: "alpha", after: "", staged: false };
+
+test("a passage edited since approval is approved whole by its span, and is never undone", async () => {
+  const approved = await reviewWith(approveChange, { item: editedItem }, async () => ok({ result: "design_span", span: { uid: "span:e1", reviewer: "operator", anchored: true, start: 0, end: 5, state: "APPROVED", pieces: [] } }));
+  assert.deepEqual(approved.asked, [{ op: "design.approve", span: "span:e1", base: "7.1" }]);
+  assert.deepEqual(approved.notices, ["Approved the passage as it reads now."]);
+  const undone = await reviewWith(undoChange, { item: editedItem, note: "" });
+  assert.deepEqual(undone.asked, []);
+  assert.equal(undone.out, false);
+  const requested = await reviewWith(requestChanges, { item: editedItem, note: "" }, PUSHED());
+  assert.deepEqual(requested.asked, [{ op: "design.request_changes", uid: "design:d", base: "7.1", start: 0, end: 5 }]);
+  // The screen offers no Undo on such a row, and labels it honestly.
+  const screen = fs.readFileSync(path.join(src, "renderer", "src", "design", "ReviewChanges.tsx"), "utf8");
+  assert.match(screen, /item\.kind !== "edited" && \(/);
+  assert.match(screen, />\s*Edited since approval\s*</);
+});
+
 test("no review notice names a span, and no screen text offers to send a change back", async () => {
   const said = [];
   for (const [act, extra, answer] of [

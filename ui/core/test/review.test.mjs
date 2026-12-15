@@ -78,40 +78,37 @@ test("a change in staged text says so: approving it reaches the plan", () => {
   assert.equal(item.staged, true);
 });
 
-test("text no approval covers is listed as new text, and the words a change shows are not listed twice", () => {
+test("text no approval covers is listed as jkb says it: new text, or a passage edited since approved", () => {
   const head = "It writes via the daemon.";
-  const text = `${head}\n\nA new paragraph.\n`;
+  const text = `${head}\n\nA new paragraph.\n\nOld words.`;
   const at = head.indexOf("the daemon");
   const s = replaced("span:d4", head, at, "ops", "the daemon");
-  const items = reviewItems(text, [s]);
+  const fresh = text.indexOf("A new");
+  const old = text.indexOf("Old");
+  const unapproved = [
+    { start: fresh, end: fresh + 16, text: "A new paragraph.", edited: false },
+    { start: old, end: text.length, text: "Old words.", edited: true, span: "span:o1" },
+  ];
+  const items = reviewItems(text, [s], unapproved);
   assert.deepEqual(
-    items.map((i) => [i.kind, i.added]),
+    items.map((i) => [i.kind, i.added, i.key]),
     [
-      ["change", "the daemon"],
-      ["new", "A new paragraph."],
+      ["change", "the daemon", s.changes[0].handle],
+      ["new", "A new paragraph.", `new:${fresh}`],
+      ["edited", "Old words.", `edited:${old}`],
     ],
   );
-  const fresh = items[1];
-  assert.equal(fresh.removed, "");
-  assert.equal(fresh.from, text.indexOf("A new"));
-  assert.equal(fresh.key, `new:${fresh.from}`);
+  // What approving the edited passage whole names, never shown; new text names no span.
+  assert.equal(items[2].span, "span:o1");
+  assert.equal(items[1].span, undefined);
+  assert.equal(items[1].removed, "");
 });
 
-test("new text that only whitespace separates from a change's added words is still listed", () => {
-  // The review bar joins proposed runs across whitespace; the change shows its words, the rest stays.
-  const head = "It writes via the daemon";
-  const text = `${head} and more besides.`;
-  const at = head.indexOf("the daemon");
-  const s = replaced("span:e5", head, at, "ops", "the daemon");
-  // The span ends at the change's last word: the new words after it are covered by nothing.
-  const items = reviewItems(text, [s]);
-  assert.deepEqual(
-    items.map((i) => [i.kind, i.added]),
-    [
-      ["change", "the daemon"],
-      ["new", "and more besides."],
-    ],
-  );
+test("nothing is listed as new text that jkb did not say is: the screen derives none of it", () => {
+  // A span whose pieces all read PROPOSED (a demoted span) is not new text by itself here.
+  const text = "Demoted words.";
+  const demoted = span("span:x1", text, 0, text.length, { state: "PROPOSED", demoted: true, pieces: [piece(text, 0, text.length, "PROPOSED")] });
+  assert.deepEqual(reviewItems(text, [demoted]), []);
 });
 
 test("a move is listed once, with its other half: either handle settles both", () => {
@@ -151,7 +148,7 @@ test("a move is listed once, with its other half: either handle settles both", (
   assert.deepEqual(item.moved, { before: "Gamma delta ", words: "beta", after: ".", removal: false });
 });
 
-test("a move into text no span covers lists its insertion with the move, not as new text", () => {
+test("a move into text no span covers lists its insertion with the move", () => {
   const text = "Alpha. Moved words";
   const at = text.indexOf("Moved");
   const removal = {
@@ -164,7 +161,8 @@ test("a move into text no span covers lists its insertion with the move, not as 
     added: "",
     moved: { word: "9.3", start: at, end: text.length },
   };
-  const items = reviewItems(text, [span("span:h8", text, 0, 6, { changes: [removal] })]);
+  // jkb leaves a move's insertion out of `unapproved`: its move's approval gives it a span.
+  const items = reviewItems(text, [span("span:h8", text, 0, 6, { changes: [removal] })], []);
   assert.deepEqual(
     items.map((i) => i.kind),
     ["change"],
@@ -199,6 +197,9 @@ test("changes and their handles decode from design.cat, and a daemon older than 
   const at = text.indexOf("the daemon");
   const s = replaced("span:k1", text, at, "ops", "the daemon");
   const doc = { uid: "design:x", title: "X", text, marked: text, version: "1.v", seq: 1, topic: "design/x", spans: [s] };
+  const withNew = decodeDesignDoc({ ok: true, value: { result: "design_text", design: { ...doc, unapproved: [{ start: 0, end: 2, text: "It", edited: false }] } } });
+  assert.ok(withNew.ok && withNew.value.unapproved[0].edited === false);
+  assert.ok(!decodeDesignDoc({ ok: true, value: { result: "design_text", design: { ...doc, unapproved: [{ start: 0 }] } } }).ok);
   const read = decodeDesignDoc({ ok: true, value: { result: "design_text", design: doc } });
   assert.ok(read.ok);
   assert.equal(read.value.spans[0].changes[0].handle, s.changes[0].handle);
@@ -223,8 +224,9 @@ test("approving, requesting changes and undoing are the change ops, by handle or
   assert.deepEqual(designOps.undoChange("design:x", "1.v", { start: 4, end: 9 }), { op: "design.undo_change", uid: "design:x", base: "1.v", start: 4, end: 9 });
   const text = "It writes via the daemon.\n\nNew.";
   const at = text.indexOf("the daemon");
-  const items = reviewItems(text, [replaced("span:k1", text.slice(0, 25), at, "ops", "the daemon")]);
-  assert.deepEqual(items.map(pushTarget), [{ change: `k1.7.${at}` }, { start: text.indexOf("New."), end: text.length }]);
+  const n = text.indexOf("New.");
+  const items = reviewItems(text, [replaced("span:k1", text.slice(0, 25), at, "ops", "the daemon")], [{ start: n, end: text.length, text: "New.", edited: false }]);
+  assert.deepEqual(items.map(pushTarget), [{ change: `k1.7.${at}` }, { start: n, end: text.length }]);
   const pushed = decodeDesignPushed({ ok: true, value: { result: "design_pushed", pushed: { already: false, threads: ["thread:a"] } } });
   assert.ok(pushed.ok && pushed.value.threads[0] === "thread:a");
   assert.ok(!decodeDesignPushed({ ok: true, value: { result: "design_settled", settled: { already: true } } }).ok);

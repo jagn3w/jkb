@@ -134,6 +134,11 @@ export function ReviewChanges({
                       New text
                     </Explained>
                   )}
+                  {item.kind === "edited" && (
+                    <Explained text={EXPLAIN.design.review.edited} className="review-change-label">
+                      Edited since approval
+                    </Explained>
+                  )}
                   {item.moved !== undefined && (
                     <Explained text={EXPLAIN.design.review.moved} className="review-change-label">
                       Moved
@@ -166,7 +171,9 @@ export function ReviewChanges({
                       className="bar-button"
                       disabled={busy}
                       onClick={() => onApprove(item)}
-                      aria-description={item.kind === "new" ? EXPLAIN.design.review.approveNew : EXPLAIN.design.review.approve}
+                      aria-description={
+                        item.kind === "new" ? EXPLAIN.design.review.approveNew : item.kind === "edited" ? EXPLAIN.design.review.approveEdited : EXPLAIN.design.review.approve
+                      }
                     >
                       Approve
                     </button>
@@ -179,15 +186,18 @@ export function ReviewChanges({
                     >
                       Request changes
                     </button>
-                    <button
-                      type="button"
-                      className="bar-button"
-                      disabled={busy}
-                      onClick={() => open({ key: item.key, act: "undo" })}
-                      aria-description={item.kind === "new" ? EXPLAIN.design.review.undoNew : EXPLAIN.design.review.undo}
-                    >
-                      Undo
-                    </button>
+                    {/* A passage edited since approval has nothing jkb would undo it to: not offered. */}
+                    {item.kind !== "edited" && (
+                      <button
+                        type="button"
+                        className="bar-button"
+                        disabled={busy}
+                        onClick={() => open({ key: item.key, act: "undo" })}
+                        aria-description={item.kind === "new" ? EXPLAIN.design.review.undoNew : EXPLAIN.design.review.undo}
+                      >
+                        Undo
+                      </button>
+                    )}
                   </div>
                 ) : (
                   noteBox(here, () => send(here === "request" ? onRequestChanges(item, note) : onUndo(item, note)))

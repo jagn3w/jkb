@@ -496,6 +496,52 @@ fn a_change_is_pushed_back_on_by_a_thread_or_undone() {
     assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
 }
 
+/// A push-back on a change edited since the read is refused as `stale`, worded without a span, so a
+/// screen can say so plainly and read the list again; `design.cat` says which unapproved text is new.
+#[test]
+fn a_stale_push_back_is_refused_as_stale_and_names_no_span() {
+    let kb = Kb::new();
+    let uid = create(&kb.op, "It must never write. Fresh words.");
+    let span = written(ok(
+        &kb.op,
+        json!({ "op": "design.span", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "find": "It must never write." }),
+    ))
+    .span
+    .unwrap();
+    ok(
+        &kb.op,
+        json!({ "op": "design.approve", "span": span, "base": cat(&kb.op, &uid).version }),
+    );
+    let doc = cat(&kb.op, &uid);
+    let [fresh] = &doc.unapproved[..] else {
+        panic!("one passage: {:?}", doc.unapproved);
+    };
+    assert_eq!((fresh.text.as_str(), fresh.edited), ("Fresh words.", false));
+    for (find, with) in [("never", "always"), ("always", "seldom")] {
+        ok(
+            &kb.op,
+            json!({ "op": "design.edit", "uid": uid, "base": cat(&kb.op, &uid).version,
+                    "edit": { "how": "replace", "find": find, "with": with } }),
+        );
+    }
+    let read = cat(&kb.op, &uid);
+    let c = read.spans[0].changes[0].clone();
+    ok(
+        &kb.op,
+        json!({ "op": "design.edit", "uid": uid, "base": read.version,
+                "edit": { "how": "replace", "find": "seldom", "with": "rarely" } }),
+    );
+    let e = call(
+        &kb.op,
+        json!({ "op": "design.request_changes", "uid": uid, "base": read.version,
+                "change": c.handle }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Stale, "{e:?}");
+    assert!(!e.message.contains("span:"), "{e:?}");
+}
+
 /// D55.5–6 over the wire: a designer records a doc target and sources, the listing carries both,
 /// and `design.export` answers the generated file — for one design, or every one with a target.
 #[test]

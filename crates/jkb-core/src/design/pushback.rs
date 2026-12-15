@@ -69,7 +69,7 @@ fn span_of(conn: &Connection, span: &str, design: ItemId, uid: &str) -> Result<O
     };
     if of != design {
         return Err(invalid(format!(
-            "the change at {span} is a change of {of_uid}, not of {uid}"
+            "that change is a change of {of_uid}, not of {uid}"
         )));
     }
     Ok(Some(()))
@@ -160,9 +160,10 @@ fn still_there(read: &Crdt, now: &Crdt, (s, e): (u32, u32)) -> Result<bool> {
     {
         return Ok(false);
     }
-    Err(invalid(
+    Err(crate::Error::Stale(
         "the text was edited after the version you read — re-read with `jkb design cat` and \
-         review the version you read",
+         review the version you read"
+            .to_owned(),
     ))
 }
 
@@ -259,7 +260,7 @@ pub fn request_changes(
                 listed.push(c);
                 ranges.push(on_change(&text, c)?);
             }
-            for range in proposed.into_iter().map(|(_, r)| r).chain(runs) {
+            for range in proposed.into_iter().map(|(_, r, _)| r).chain(runs) {
                 if still_there(&read, &now, range)? {
                     ranges.push(range);
                 }

@@ -253,10 +253,10 @@ function DesignView({
   const passages = useMemo(() => (current === undefined ? undefined : unreviewedPassages(current.text, current.spans)), [current]);
   const [head, setHead] = useState(0);
 
-  // *Review changes*: the changes of the answer on screen, each approved or sent back against that
-  // answer's version — the words the reviewer saw, never the latest.
+  // *Review changes*: the changes of the answer on screen, each approved, asked about or undone
+  // against that answer's version — the words the reviewer saw, never the latest.
   const [reviewing, setReviewing] = useState(false);
-  const changes = useMemo(() => (current === undefined ? undefined : reviewItems(current.text, current.spans)), [current]);
+  const changes = useMemo(() => (current === undefined ? undefined : reviewItems(current.text, current.spans, current.unapproved)), [current]);
   const [reviewBusy, setReviewBusy] = useState(false);
   const [reviewFlight] = useState(() => inFlight(setReviewBusy));
   /** Run one review action against the answer on screen; whether it was done. */

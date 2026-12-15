@@ -308,6 +308,39 @@ pub struct DesignDoc {
     pub topic: String,
     /// Its spans, in text order.
     pub spans: Vec<Span>,
+    /// Its text no approval covers, in text order, each new or edited since approved
+    /// ([`design::Unapproved`]). Absent from a daemon older than the field.
+    #[serde(default)]
+    pub unapproved: Vec<Unapproved>,
+}
+
+/// A passage no approval covers ([`design::Unapproved`]): new text, or a passage edited since its
+/// approval. Only new text can be undone (removed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unapproved {
+    /// UTF-16 start in the text.
+    pub start: u32,
+    /// UTF-16 end.
+    pub end: u32,
+    /// Its text.
+    pub text: String,
+    /// Approved once and edited since — not new text.
+    pub edited: bool,
+    /// The span over it, when one covers it: what approving it whole names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<String>,
+}
+
+impl From<design::Unapproved> for Unapproved {
+    fn from(u: design::Unapproved) -> Self {
+        Self {
+            start: u.start,
+            end: u.end,
+            text: u.text,
+            edited: u.edited,
+            span: u.span,
+        }
+    }
 }
 
 impl From<DesignText> for DesignDoc {
@@ -321,6 +354,7 @@ impl From<DesignText> for DesignDoc {
             title: d.title,
             text: d.text,
             spans: d.spans.into_iter().map(Span::from).collect(),
+            unapproved: d.unapproved.into_iter().map(Unapproved::from).collect(),
         }
     }
 }

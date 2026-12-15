@@ -317,6 +317,7 @@ export const EXPLAIN = {
         "Leaves every change listed here as written and still waiting for review, and starts a comment thread on each with your note, so the writer revises them. Nothing in the text changes.",
       approve: "Approves this change as shown: its added words become approved text, and its removed words are gone for good.",
       approveNew: "Approves this new text exactly as shown: it becomes approved text.",
+      approveEdited: "Approves this passage as it reads now, all of it: it becomes approved text again.",
       request:
         "Leaves the text exactly as written and still waiting for review, and starts a comment thread on it with your note, so the writer revises it. Nothing in the text changes.",
       undo: "Puts the text back as it was approved: the added words are deleted and the removed words written back. A note becomes a comment thread beside it.",
@@ -325,6 +326,8 @@ export const EXPLAIN = {
       show: "Shows this change in the document.",
       close: "Closes the list of changes.",
       newText: "Text written here and not yet approved. Approve it, ask for changes to it, or remove it.",
+      edited:
+        "This passage was approved once and edited since in a way that is reviewed as a whole. Approve it as it reads now, or ask for changes to it; it cannot be undone from here.",
       moved: "These words were moved from one place to another. Approving or undoing settles both places together.",
       staged:
         "This change is in text a plan step is building. Until it is approved or undone, the step shows it as changed, and the step's open tasks are told. Approving it adds it to what the step builds.",
