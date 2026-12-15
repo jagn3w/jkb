@@ -6361,7 +6361,10 @@ fn a_design_is_edited_by_quote_against_the_version_read() {
         .args(["--find", "via ops", "--replace", "via the daemon"])
         .assert()
         .success()
-        .stdout(predicate::str::contains(format!("change:  {span}")))
+        .stdout(predicate::str::contains(format!(
+            "change:  {}.",
+            span.trim_start_matches("span:")
+        )))
         .stdout(predicate::str::contains("removes \"via ops\""))
         .stdout(predicate::str::contains("adds    \"via the daemon\""))
         .stdout(predicate::str::contains("demoted:").not());
@@ -6439,7 +6442,10 @@ fn a_design_edit_names_the_change_it_made_and_undo_takes_it_back() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let said = String::from_utf8(out.stdout).unwrap();
-    assert!(said.contains(&format!("change:  {span}")), "{said}");
+    assert!(
+        said.contains(&format!("change:  {}.", span.trim_start_matches("span:"))),
+        "{said}"
+    );
     assert!(said.contains("adds    \"only \""), "{said}");
     assert!(!said.contains("demoted:"), "{said}");
     let marked = json(&["design", "cat", &uid])["marked"]
@@ -6454,6 +6460,106 @@ fn a_design_edit_names_the_change_it_made_and_undo_takes_it_back() {
     assert_eq!(
         json(&["design", "cat", &uid])["marked"].as_str().unwrap(),
         format!("⟦{span} APPROVED⟧It writes via ops.⟦/{span}⟧")
+    );
+}
+
+/// D53.5 through the CLI: `jkb design cat` lists each pending change by its handle, `jkb design
+/// approve <design> --change <handle>` approves that one, and `--base` alone approves the rest of
+/// what was read — new text given a passage of its own — with no span named anywhere.
+#[test]
+fn a_design_is_approved_by_its_changes_through_the_cli() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = jkb(&db).arg("--json").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let uid = json(&[
+        "design",
+        "create",
+        "Factory",
+        "--repo",
+        "jkb",
+        "--body",
+        "It writes via ops. It reads rows.",
+    ])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let version = || {
+        json(&["design", "cat", &uid])["version"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    // Nothing approved yet: the whole text is new, and approving the design gives it its passage.
+    jkb(&db)
+        .args(["design", "approve", &uid, "--base", &version()])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("approved:"))
+        .stdout(predicate::str::contains("new text"));
+    jkb(&db)
+        .args(["design", "edit", &uid, "--base", &version()])
+        .args(["--find", "via ops", "--replace", "via the daemon"])
+        .assert()
+        .success();
+    jkb(&db)
+        .args(["design", "edit", &uid, "--base", &version()])
+        .args(["--find", "rows", "--replace", "items"])
+        .assert()
+        .success();
+    let (read, doc) = (version(), json(&["design", "cat", &uid]));
+    let handles: Vec<String> = doc["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["changes"].as_array().unwrap().iter())
+        .map(|c| c["handle"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(handles.len(), 2, "{doc}");
+    let shown = jkb(&db).args(["design", "cat", &uid]).output().unwrap();
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    assert!(shown.contains("changes:"), "{shown}");
+    for h in &handles {
+        assert!(shown.contains(&format!("change:  {h} ")), "{shown}");
+    }
+    // The second change by its handle, then the rest with the same read.
+    jkb(&db)
+        .args([
+            "design",
+            "approve",
+            &uid,
+            "--base",
+            &read,
+            "--change",
+            &handles[1],
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!("change:  {}", handles[0])));
+    jkb(&db)
+        .args(["design", "approve", &uid, "--base", &read])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("approved:"));
+    jkb(&db)
+        .args(["design", "approve", &uid, "--base", &read])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("nothing to approve"));
+    let marked = json(&["design", "cat", &uid])["marked"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        !marked.contains("⟦+⟧") && !marked.contains("⟦-"),
+        "{marked}"
+    );
+    assert!(
+        marked.contains("APPROVED⟧It writes via the daemon. It reads items."),
+        "{marked}"
     );
 }
 

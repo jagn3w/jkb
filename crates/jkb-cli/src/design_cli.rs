@@ -8,7 +8,7 @@
 
 use anyhow::{bail, Context as _, Result};
 use jkb_api::designs::plans::{Plan, PlanTask};
-use jkb_api::designs::{DesignDoc, EditAsk, PromptAsk, Span, Thread, Written};
+use jkb_api::designs::{DesignDoc, EditAsk, PromptAsk, Settled, Span, Thread, Written};
 use jkb_api::{Request, Response};
 
 use crate::ops_cli::{unexpected, Ops};
@@ -123,11 +123,49 @@ fn print_span(ops: &Ops<'_>, s: &Span) -> Result<()> {
     Ok(())
 }
 
+/// What approving changes did.
+fn print_settled(ops: &Ops<'_>, s: &Settled) -> Result<()> {
+    for w in &s.warnings {
+        eprintln!("warning: {w}");
+    }
+    if ops.json {
+        println!("{}", serde_json::to_string_pretty(s)?);
+        return Ok(());
+    }
+    if s.already {
+        println!("nothing to approve: every change you read is settled already");
+        return Ok(());
+    }
+    // Passages by their words, never their span ids: the reviewer approves text (`--json` has them).
+    for v in &s.spans {
+        let new = if s.made.contains(&v.uid) {
+            "  (new text)"
+        } else {
+            ""
+        };
+        let mut words: String = v.text.chars().take(60).collect();
+        if words.len() < v.text.len() {
+            words.push('…');
+        }
+        println!("approved: {words:?}  {}{new}", v.state);
+        for c in &v.changes {
+            print_change(c);
+        }
+    }
+    if !s.gone.is_empty() {
+        println!(
+            "removed:  {} passage(s) whose words' removal was approved",
+            s.gone.len()
+        );
+    }
+    Ok(())
+}
+
 /// One pending change: its handle, and what it removes and adds.
 fn print_change(c: &jkb_api::designs::Change) {
     println!(
-        "change:  {} {} — PROPOSED until approved or sent back",
-        c.span, c.word
+        "change:  {} — PROPOSED until approved or sent back",
+        c.handle
     );
     if !c.removed.is_empty() {
         println!("  removes {:?}", c.removed);
@@ -166,6 +204,18 @@ fn print_doc(ops: &Ops<'_>, d: &DesignDoc, plain: bool) -> Result<()> {
         println!("version: {}", d.version);
         println!();
         println!("{}", d.marked);
+        let changes: Vec<_> = d.spans.iter().flat_map(|s| &s.changes).collect();
+        if !changes.is_empty() {
+            println!();
+            println!(
+                "changes: (approve one with `jkb design approve {} --base <version> --change \
+                 <handle>`, or all with no --change)",
+                d.uid
+            );
+            for c in changes {
+                print_change(c);
+            }
+        }
     }
     Ok(())
 }
@@ -715,19 +765,35 @@ pub(crate) fn run(ops: &Ops<'_>, cmd: DesignCmd, global: bool) -> Result<()> {
             Ok(())
         }
         DesignCmd::Approve {
-            span,
+            uid,
             base,
+            change: None,
             find: None,
             ..
-        } => {
-            let s = span_answer(ops, "design.approve", Request::DesignApprove { span, base })?;
+        } if uid.starts_with("span:") => {
+            let s = span_answer(
+                ops,
+                "design.approve",
+                Request::DesignApprove { span: uid, base },
+            )?;
             print_span(ops, &s)
         }
         DesignCmd::Approve {
-            span: uid,
+            uid,
+            base,
+            change,
+            find: None,
+            ..
+        } => match ops.call(Request::DesignApproveChanges { uid, base, change })? {
+            Response::DesignSettled { settled } => print_settled(ops, &settled),
+            other => unexpected("design.approve_changes", &other),
+        },
+        DesignCmd::Approve {
+            uid,
             base,
             find: Some(find),
             occurrence,
+            ..
         } => {
             let s = span_answer(
                 ops,

@@ -389,9 +389,9 @@ impl Request {
             | Self::DesignPromptRecord { .. }
             | Self::DesignTarget { .. }
             | Self::DesignSources { .. } => OpPermission::Design,
-            Self::DesignApprove { .. } | Self::DesignApproveChange { .. } => {
-                OpPermission::DesignApprove
-            }
+            Self::DesignApprove { .. }
+            | Self::DesignApproveChange { .. }
+            | Self::DesignApproveChanges { .. } => OpPermission::DesignApprove,
             // Handing a session its results reads their messages and holds them for delivery: the
             // harness's job, as attesting is, so a session cannot swallow another's — or its own
             // subagent's — before they are heard.
@@ -540,6 +540,7 @@ impl Request {
             // writes — signs off a span naming `claude` (D53.5). Shared, it could never run.
             Self::DesignApprove { .. }
             | Self::DesignApproveChange { .. }
+            | Self::DesignApproveChanges { .. }
             // Held by their own callee: a filing writes only a namespace nobody holds, and becomes
             // a task's round only when recorded; recording holds a scoped caller to its task
             // (`review::record`); revoking holds a grant to what it minted; attesting is the

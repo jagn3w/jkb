@@ -1290,6 +1290,19 @@ pub enum Request {
         /// The version token the change was read at. Refused when the change differs now.
         base: String,
     },
+    /// Approve a design by its changes, as read at `base` ([`designs::approve_changes`]): the one
+    /// change `change` names by its handle, or — without it — every change still pending of those
+    /// read, each run of new text no span covers given a span naming the approver.
+    #[serde(rename = "design.approve_changes")]
+    DesignApproveChanges {
+        /// The design.
+        uid: String,
+        /// The version token the changes were read at (`design.cat`'s `version`).
+        base: String,
+        /// One change's handle (`design.cat`'s `changes[].handle`); absent: all of them.
+        #[serde(default)]
+        change: Option<String>,
+    },
     /// Send one pending change back — its added words deleted, its removed words written back —
     /// as an ordinary text write ([`designs::send_back`]).
     #[serde(rename = "design.send_back")]
@@ -2172,6 +2185,7 @@ impl Request {
         "design.span",
         "design.approve",
         "design.approve_change",
+        "design.approve_changes",
         "design.send_back",
         "design.stage",
         "design.plan_create",
@@ -2332,6 +2346,7 @@ impl Request {
             Self::DesignSpan { .. } => "design.span",
             Self::DesignApprove { .. } => "design.approve",
             Self::DesignApproveChange { .. } => "design.approve_change",
+            Self::DesignApproveChanges { .. } => "design.approve_changes",
             Self::DesignSendBack { .. } => "design.send_back",
             Self::DesignStage { .. } => "design.stage",
             Self::DesignPlanCreate { .. } => "design.plan_create",
@@ -2563,6 +2578,7 @@ impl Request {
             | Self::DesignSpan { .. }
             | Self::DesignApprove { .. }
             | Self::DesignApproveChange { .. }
+            | Self::DesignApproveChanges { .. }
             | Self::DesignSendBack { .. }
             | Self::DesignStage { .. }
             | Self::DesignPlanCreate { .. }
@@ -3306,7 +3322,7 @@ pub enum Response {
         /// What it did.
         written: designs::Written,
     },
-    /// A `design.approve_change` or `design.send_back`.
+    /// A `design.approve_change`, `design.approve_changes` or `design.send_back`.
     DesignSettled {
         /// What it did.
         settled: designs::Settled,
@@ -5354,6 +5370,14 @@ impl LocalBackend {
                         designs::approve_change(c, m, &span, &change, &base, &who)
                     })?,
                 }
+            }
+            Request::DesignApproveChanges { uid, base, change } => {
+                let who = principal.clone();
+                let mut settled = db.write_txn_with(actor, move |c, m| {
+                    designs::approve_changes(c, m, &uid, &base, change.as_deref(), &who)
+                })?;
+                settled.warnings = designs::end_requests(db, actor, principal, now, &settled.spans);
+                Response::DesignSettled { settled }
             }
             Request::DesignSendBack { span, change, base } => Response::DesignSettled {
                 settled: db.write_txn_with(actor, move |c, m| {

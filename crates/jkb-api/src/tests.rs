@@ -567,6 +567,11 @@ fn samples() -> Vec<Request> {
             change: "1.0".into(),
             base: "0.".into(),
         },
+        Request::DesignApproveChanges {
+            uid: "design:x".into(),
+            base: "0.".into(),
+            change: None,
+        },
         Request::DesignSendBack {
             span: "span:x".into(),
             change: "1.0".into(),
@@ -4448,6 +4453,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("design.sources", "sources"),
     ("design.approve", "approve a part of a design"),
     ("design.approve_change", "approve a part of a design"),
+    ("design.approve_changes", "approve a part of a design"),
     ("role.grant", "hand out"),
     ("role.revoke", "revoke"),
     ("attest.mint", "vouch"),

@@ -654,14 +654,20 @@ enum DesignCmd {
         /// The design.
         uid: String,
     },
-    /// Approve a span — as the reviewer it names, at the version you read it in.
+    /// Approve a design's changes as you read them: every change still pending of those `jkb
+    /// design cat` showed at `--base`, new text included (it gets a span naming you as its
+    /// reviewer), or `--change` one of them. Each change is held to the reviewer its passage names,
+    /// and refused if it changed since `--base`, so you re-read. Naming a span approves that span.
     Approve {
-        /// The span — or, with `--find`, the design whose quoted words to approve.
-        span: String,
-        /// The version token `jkb design cat` printed when you read the span. Refused when the
-        /// span's words changed since: an approval is of the words you read, never of the latest.
+        /// The design — or a span to approve that span alone.
+        uid: String,
+        /// The version token `jkb design cat` printed when you read it. Refused when the words
+        /// changed since: an approval is of the words you read, never of the latest.
         #[arg(long)]
         base: String,
+        /// Approve this one change: its handle, as `jkb design cat` printed it under `changes:`.
+        #[arg(long, conflicts_with = "find")]
+        change: Option<String>,
         /// Approve exactly these words of the design (the operator's alone): the span that is
         /// exactly them, or a new span over them. A quote crossing a span's edge is refused.
         #[arg(long)]

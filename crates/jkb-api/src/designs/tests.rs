@@ -271,6 +271,50 @@ fn an_edit_inside_an_approved_span_answers_its_change() {
     assert!(old.changes.is_empty() && old.gone.is_empty() && old.noted.is_empty());
 }
 
+/// `design.approve_changes` is the reviewer's (`design_approve`): an implementer is refused, and a
+/// coordinator approving a design gives its new text a passage naming Claude as its reviewer. The
+/// answer and `design.cat` carry each change's handle, which `change` takes.
+#[test]
+fn a_design_is_approved_by_its_changes_over_the_wire() {
+    let kb = Kb::new();
+    let uid = create(&kb.op, "Fresh words.");
+    let version = cat(&kb.op, &uid).version;
+    let ask = json!({ "op": "design.approve_changes", "uid": uid, "base": version });
+    let e = call(&kb.as_role("implementer"), ask.clone()).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Forbidden, "{e:?}");
+    let done = settled(ok(&kb.as_role("coordinator"), ask.clone()));
+    let [span] = &done.spans[..] else {
+        panic!("one span: {done:?}");
+    };
+    assert_eq!(done.made, vec![span.uid.clone()]);
+    assert_eq!(
+        (span.reviewer.as_str(), span.state.as_str()),
+        ("claude", "APPROVED")
+    );
+    assert!(settled(ok(&kb.as_role("coordinator"), ask)).already);
+
+    ok(
+        &kb.op,
+        json!({ "op": "design.edit", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "edit": { "how": "replace", "find": "Fresh", "with": "Stale" } }),
+    );
+    let doc = cat(&kb.op, &uid);
+    let c = doc.spans[0].changes[0].clone();
+    assert_eq!(
+        c.handle,
+        format!("{}.{}", c.span.trim_start_matches("span:"), c.word)
+    );
+    let done = settled(ok(
+        &kb.op,
+        json!({ "op": "design.approve_changes", "uid": uid, "base": doc.version,
+                "change": c.handle }),
+    ));
+    assert!(
+        !done.already && done.spans[0].changes.is_empty(),
+        "{done:?}"
+    );
+}
+
 /// `design.approve_change` is the reviewer's (`design_approve`, held to the reviewer the span
 /// names); `design.send_back` is an ordinary text write (`design`). A handle once settled answers
 /// `already`, never "not found".

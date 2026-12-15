@@ -204,6 +204,9 @@ pub struct Span {
 /// a version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change {
+    /// Its handle as one token, `<span>.<client>.<clock>` ([`design::Change::handle`]): what `jkb
+    /// design approve <design> --change` takes.
+    pub handle: String,
     /// The span it changes.
     pub span: String,
     /// Its first word's Yjs id, `<client>.<clock>`.
@@ -238,6 +241,7 @@ pub struct MoveEnd {
 impl From<design::Change> for Change {
     fn from(c: design::Change) -> Self {
         Self {
+            handle: c.handle(),
             span: c.span,
             word: c.word,
             start: c.start,
@@ -726,6 +730,10 @@ pub struct Settled {
     /// The text write a send-back made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written: Option<Written>,
+    /// What went wrong after the write without undoing it: an approval that stands, whose pending
+    /// `jkb design approve` requests could not be declined.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl Settled {
@@ -736,6 +744,7 @@ impl Settled {
             gone: Vec::new(),
             made: Vec::new(),
             written: None,
+            warnings: Vec::new(),
         }
     }
 }
@@ -761,18 +770,82 @@ pub fn approve_change(
     base: &str,
     principal: &Principal,
 ) -> Result<Settled, ApiError> {
-    Ok(
-        match design::approve_change(conn, meta, span, word, base, &approver_of(principal))? {
-            design::Settled::Already => Settled::already(),
-            design::Settled::Now(done) => Settled {
-                already: false,
-                spans: done.spans.into_iter().map(Span::from).collect(),
-                gone: done.gone,
-                made: done.made,
-                written: None,
-            },
+    Ok(settled(design::approve_change(
+        conn,
+        meta,
+        span,
+        word,
+        base,
+        &approver_of(principal),
+    )?))
+}
+
+/// `design.approve_changes`, as `principal`: approve design `uid` as read at `base` — the change
+/// the handle `change` names, or every change still pending of those read, new text no span covers
+/// given a span naming the approver ([`design::approve_design`]).
+///
+/// # Errors
+/// The engine's refusal.
+pub fn approve_changes(
+    conn: &Connection,
+    meta: &WriteMeta,
+    uid: &str,
+    base: &str,
+    change: Option<&str>,
+    principal: &Principal,
+) -> Result<Settled, ApiError> {
+    Ok(settled(design::approve_design(
+        conn,
+        meta,
+        uid,
+        base,
+        change,
+        &approver_of(principal),
+    )?))
+}
+
+fn settled(s: design::Settled<design::ChangesApproved>) -> Settled {
+    match s {
+        design::Settled::Already => Settled::already(),
+        design::Settled::Now(done) => Settled {
+            already: false,
+            spans: done.spans.into_iter().map(Span::from).collect(),
+            gone: done.gone,
+            made: done.made,
+            written: None,
+            warnings: Vec::new(),
         },
-    )
+    }
+}
+
+/// End the pending `jkb design approve` requests for each span an operator's approval left
+/// approved, in a transaction of its own after the approval's ([`jkb_core::exec::decline_approved`]),
+/// as [`approve_then_end_requests`] does for one span. Answers what could not be declined.
+#[must_use]
+pub fn end_requests(
+    db: &jkb_core::Db,
+    actor: &str,
+    principal: &Principal,
+    now: i64,
+    spans: &[Span],
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !principal.is_operator() {
+        return warnings;
+    }
+    for span in spans {
+        let uid = span.uid.clone();
+        if let Err(e) = db.write_txn_with(actor, move |c, m| -> Result<_, ApiError> {
+            Ok(jkb_core::exec::decline_approved(c, m, &uid, now)?)
+        }) {
+            warnings.push(format!(
+                "{} is approved, but the pending `jkb design approve` requests for it could not \
+                 be declined: {}",
+                span.uid, e.message
+            ));
+        }
+    }
+    warnings
 }
 
 /// `design.send_back`: send the pending change `span` + `word`, read at `base`, back — an ordinary
@@ -795,6 +868,7 @@ pub fn send_back(
             gone: Vec::new(),
             made: Vec::new(),
             written: Some(written(uid, w)),
+            warnings: Vec::new(),
         },
     })
 }

@@ -31,6 +31,7 @@ macro_rules! step_kind {
     };
 }
 
+mod by_change;
 pub mod crdt;
 mod discuss;
 pub mod export;
@@ -54,6 +55,7 @@ use crate::changelog::{self, Entity, Op};
 use crate::mq::{self, Draft, QueueError, TopicSpec};
 use crate::store::WriteMeta;
 use crate::{containment, edge, item, ns, placement, Error, Result};
+pub use by_change::{approve_design, handle as change_handle, parse_handle};
 use crdt::{Crdt, PieceKind, RawChange, SpanDiff};
 pub use discuss::{discussion, Discussion, Touched, MAX_DISCUSS_UNITS};
 pub use export::{DesignMeta, Exported, Source};
@@ -3502,3 +3504,6 @@ mod found_in_tests;
 
 #[cfg(test)]
 mod approve_requests_tests;
+
+#[cfg(test)]
+mod by_change_tests;
