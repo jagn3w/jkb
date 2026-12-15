@@ -222,12 +222,17 @@ Then switch:
 git switch "$INTEG"
 ```
 
-Claims are owned by a live process, so a crashed run's claims can be told from this one's. Start a
-keepalive with the Bash tool's `run_in_background: true`, and use its pid:
+Claims are owned by this Claude session. Every `jkb` call you make is attested, and `jkb serve` holds
+a claim made through an attested call to the session that made it, refusing any other `--owner`, so
+start no keepalive: a keepalive's pid in the sandbox is always 2 and names no session. The session
+registry says when this session has ended, which is how a crashed run's claims are told from a live
+one's. The owner is:
 
 ```sh
-sleep 86400 & echo "OWNER=$(hostname):$!"
+echo "OWNER=claude-session:$CLAUDE_CODE_SESSION_ID"
 ```
+
+`jkb role whoami --json` names the same owner as its `owner`; if the two differ, use that one.
 
 ## 6. Become the coordinator
 
@@ -257,7 +262,7 @@ jkb workflow agent show swarm-coordinator \
 
 ## 7. When it is done
 
-Stop the keepalive (`kill <its pid>`) and relay the coordinator's report, its tasks awaiting your
+Relay the coordinator's report, its tasks awaiting your
 design approval first: approve each with `jkb workflow fire <uid> approve_design` (or reject it
 with `reject_design --reason <notes>`, and a designer answers the notes). An approval or rejection
 given while the run is going is picked up by its next frontier. Then tell the user how to finish:

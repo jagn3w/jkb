@@ -4964,6 +4964,7 @@ impl LocalBackend {
                 Response::Applied {}
             }
             Request::TaskClaim { uid, owner } => {
+                principal.check_claim_owner(&owner, false)?;
                 let roots = self.file_roots.clone();
                 let vouch = principal.vouch();
                 Response::Claimed {
@@ -4975,6 +4976,7 @@ impl LocalBackend {
                 }
             }
             Request::TaskRelease { uid, owner } => {
+                principal.check_claim_owner(&owner, false)?;
                 let roots = self.file_roots.clone();
                 Response::Released {
                     released: task_write(db, actor, uid, move |c, m, uid| {
@@ -4995,6 +4997,9 @@ impl LocalBackend {
                 tasks: db.read_with(move |c| sessions::by_branch(c, &repo))?,
             },
             Request::TaskStart(ask) => {
+                if let Some(take) = &ask.take {
+                    principal.check_claim_owner(&take.owner, true)?;
+                }
                 let roots = self.file_roots.clone();
                 let uid = ask.uid.clone();
                 let vouch = principal.vouch();
@@ -5007,6 +5012,7 @@ impl LocalBackend {
                 }
             }
             Request::TaskTake(ask) => {
+                principal.check_claim_owner(&ask.take.owner, true)?;
                 let roots = self.file_roots.clone();
                 let uid = ask.uid.clone();
                 let vouch = principal.vouch();

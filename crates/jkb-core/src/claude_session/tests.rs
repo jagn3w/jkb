@@ -667,3 +667,84 @@ fn an_inbox_and_a_target_never_show_their_token() {
     assert_eq!(targets[0].inbox.token(), "sekrit-token");
     assert!(!format!("{targets:?}").contains("sekrit"));
 }
+
+/// A claim made through an attested call lives by the registry: live while its session has a live
+/// process row, gone once every row has ended, unknown with none — and a subagent's claim is its
+/// session's, so its own stop does not free it. The lifecycle reads the same answer, so a take-over
+/// needs the session proven ended.
+#[test]
+fn a_claude_session_claim_lives_while_its_session_does() {
+    use jkb_fsm::Fact;
+    use jkb_types::AgentId;
+    let db = Db::open_in_memory().unwrap();
+    let main = AgentId::claude_session("s1", None).unwrap();
+    let sub = AgentId::claude_session("s1", Some("sub-1")).unwrap();
+    let alive = |db: &Db, id: &AgentId| {
+        let id = id.clone();
+        db.read(move |c| super::owner_alive(c, &id)).unwrap()
+    };
+    assert_eq!(
+        alive(&db, &main),
+        Some(Fact::Unknown),
+        "no row: nothing is known"
+    );
+    start(&db, &p("s1", "10", "h"), "startup", T0);
+    start(&db, &p("s1", "11", "h"), "resume", T0);
+    db.write_txn("t", |c, m| {
+        super::subagent_ended(c, m, "s1", "sub-1", T0 + 1)
+    })
+    .unwrap();
+    for id in [&main, &sub] {
+        assert_eq!(
+            alive(&db, id),
+            Some(Fact::Yes),
+            "a subagent's stop frees nothing"
+        );
+    }
+    end(&db, &p("s1", "10", "h"), "other", T0 + 2);
+    assert_eq!(
+        alive(&db, &sub),
+        Some(Fact::Yes),
+        "one process of two ended"
+    );
+    end(&db, &p("s1", "11", "h"), "other", T0 + 3);
+    for id in [&main, &sub] {
+        assert_eq!(alive(&db, id), Some(Fact::No), "every process has ended");
+    }
+    for other in ["host:1", "agent:x", "session:1:/w"] {
+        let id = AgentId::parse(other);
+        assert_eq!(
+            alive(&db, &id),
+            None,
+            "{other} is not the registry's to answer"
+        );
+    }
+
+    // The lifecycle reads it: a task held by an ended session's claim is observed as owner-gone.
+    let task = db
+        .write_txn("t", |c, m| {
+            crate::task::create(
+                c,
+                m,
+                &crate::task::NewTask::new("task:x", "x", crate::task::Under::inbox_of("t")),
+            )
+        })
+        .unwrap();
+    db.write_txn("t", move |c, _| {
+        c.execute(
+            "UPDATE items SET claimant_id = 'claude-session:s1:sub-1' WHERE id = ?1",
+            [task.get()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let facts = db.read(move |c| crate::task::observe(c, task)).unwrap();
+    assert_eq!(facts.owner_alive, Fact::No);
+    start(&db, &p("s1", "12", "h"), "resume", T0 + 4);
+    let facts = db.read(move |c| crate::task::observe(c, task)).unwrap();
+    assert_eq!(
+        facts.owner_alive,
+        Fact::Yes,
+        "a resumed session holds it again"
+    );
+}

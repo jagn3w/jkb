@@ -1386,7 +1386,9 @@ enum TaskCmd {
     Claim {
         /// The task uid.
         uid: String,
-        /// The liveness-checkable owner id (default: this process's `host:pid`).
+        /// The liveness-checkable owner id (default: through an attested call, its Claude
+        /// session, the only owner `jkb serve` then accepts; else `JKB_AGENT_ID`, else
+        /// `host:pid`).
         #[arg(long)]
         owner: Option<String>,
     },
@@ -1417,7 +1419,9 @@ enum TaskCmd {
         /// The repo key (default: the basename of this git repo's root).
         #[arg(long)]
         repo: Option<String>,
-        /// The liveness-checkable owner id (default: this process's `host:pid`).
+        /// The liveness-checkable owner id (default: through an attested call, its Claude
+        /// session, the only owner `jkb serve` then accepts; else `JKB_AGENT_ID`, else
+        /// `host:pid`).
         #[arg(long)]
         owner: Option<String>,
     },
@@ -1541,7 +1545,9 @@ enum TaskCmd {
     Release {
         /// The task uid.
         uid: String,
-        /// The owner id whose claim to release (default: this process's `host:pid`).
+        /// The owner id whose claim to release (default: through an attested call, its Claude
+        /// session, the only owner `jkb serve` then accepts; else `JKB_AGENT_ID`, else
+        /// `host:pid`).
         #[arg(long)]
         owner: Option<String>,
     },

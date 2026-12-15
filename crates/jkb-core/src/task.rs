@@ -856,9 +856,18 @@ pub fn observe(conn: &Connection, task: ItemId) -> Result<crate::lifecycle::Task
         .as_deref()
         .and_then(TaskStatus::from_db_str)
         .unwrap_or(TaskStatus::Open);
+    let claimant = claimant.as_deref().map(jkb_types::AgentId::parse);
+    // The one liveness the database itself proves: a Claude session's claim is live while the
+    // registry shows the session live, and gone once every process of it has ended. Every other shape
+    // stays `Unknown` here; only a probe where its owner lives can answer it.
+    let owner_alive = match &claimant {
+        Some(c) => crate::claude_session::owner_alive(conn, c)?.unwrap_or_default(),
+        None => jkb_fsm::Fact::Unknown,
+    };
     Ok(crate::lifecycle::TaskFacts {
         status,
-        claimant: claimant.as_deref().map(jkb_types::AgentId::parse),
+        claimant,
+        owner_alive,
         file_backed: jkb_fsm::Fact::from(
             binding.as_deref().is_some_and(|u| u.starts_with("file://")),
         ),

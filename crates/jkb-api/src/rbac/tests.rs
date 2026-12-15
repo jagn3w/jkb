@@ -2314,12 +2314,18 @@ fn a_claim_inherits_the_strategy_of_the_session_its_ticket_names_never_its_owner
         json!({ "op": "task.set", "uid": bound, "priority": 2 }),
     );
 
-    // s2 names s1 as the owner, three ways, and s1's bound agent once: nothing is inherited.
+    // s2 names s1 as the owner, four ways, and s1's bound agent once. A ticketed `task.claim` is its
+    // own session's, so those are refused; the worktree claim `task.start` and `task.take` may name
+    // keeps its meaning, and is taken — and in every case nothing is inherited.
     let s2 = mint("s2", None, "t-2");
     let claimed = add(&kb.op, "claimed");
-    ok(
+    refused(
         &s2,
         json!({ "op": "task.claim", "uid": claimed, "owner": s1_owner }),
+    );
+    refused(
+        &s2,
+        json!({ "op": "task.claim", "uid": claimed, "owner": "claude-session:s1" }),
     );
     let started = add(&kb.op, "started");
     ok(
@@ -2334,26 +2340,30 @@ fn a_claim_inherits_the_strategy_of_the_session_its_ticket_names_never_its_owner
                 "place": place("feat/taken") }),
     );
     let as_agent = add(&kb.op, "as s1's agent");
-    ok(
+    refused(
         &s2,
         json!({ "op": "task.claim", "uid": as_agent, "owner": "agent:ag1" }),
     );
     for uid in [&claimed, &started, &taken, &as_agent] {
         assert_eq!(runs(uid), "default:design-reviewed", "{uid}");
     }
-    // Released, the task is still on the default: no pin was left behind.
+    // s2's own claim pins s2's strategy, and is released as its own.
     ok(
         &s2,
-        json!({ "op": "task.release", "uid": claimed, "owner": s1_owner }),
+        json!({ "op": "task.claim", "uid": claimed, "owner": "claude-session:s2" }),
     );
-    assert_eq!(runs(&claimed), "default:design-reviewed");
+    assert_eq!(runs(&claimed), "coordinated");
+    ok(
+        &s2,
+        json!({ "op": "task.release", "uid": claimed, "owner": "claude-session:s2" }),
+    );
 
     // s1's own main agent, and its bound subagent, inherit s1's strategy.
     let s1 = mint("s1", None, "t-3");
     let s1_own = add(&kb.op, "s1's own");
     ok(
         &s1,
-        json!({ "op": "task.claim", "uid": s1_own, "owner": s1_owner }),
+        json!({ "op": "task.claim", "uid": s1_own, "owner": "claude-session:s1" }),
     );
     assert_eq!(runs(&s1_own), "autonomous");
     let s1_started = add(&kb.op, "s1 started");
@@ -2365,9 +2375,187 @@ fn a_claim_inherits_the_strategy_of_the_session_its_ticket_names_never_its_owner
     assert_eq!(runs(&s1_started), "autonomous");
     ok(
         &s1_agent,
-        json!({ "op": "task.claim", "uid": bound, "owner": "agent:ag1" }),
+        json!({ "op": "task.claim", "uid": bound, "owner": "claude-session:s1:ag1" }),
     );
     assert_eq!(runs(&bound), "autonomous");
+}
+
+/// An operator backend with the container credential and the implementer type mapped, for tests
+/// whose calls are attested: [`Attested::mint`] gives one tool call's backend.
+struct Attested {
+    kb: Kb,
+    hook: LocalBackend,
+}
+
+impl Attested {
+    fn new() -> Self {
+        let kb = Kb::new();
+        let container = match ok(&kb.op, json!({ "op": "role.rotate_container" })) {
+            Response::Granted { token, .. } => token,
+            other => panic!("{other:?}"),
+        };
+        ok(
+            &kb.op,
+            json!({ "op": "role.map", "agent_type": "jkb-implementer", "role": "implementer" }),
+        );
+        let hook = kb.as_token(&container);
+        Self { kb, hook }
+    }
+
+    fn mint(&self, session: &str, agent: Option<&str>, tool: &str) -> LocalBackend {
+        match ok(
+            &self.hook,
+            json!({ "op": "attest.mint", "session": session, "agent_id": agent,
+                    "agent_type": agent.map(|_| "jkb-implementer"), "tool_use_id": tool }),
+        ) {
+            Response::Ticket { token } => self.kb.as_token(&token),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn holder(&self, uid: &str) -> Option<String> {
+        let uid = uid.to_owned();
+        self.kb
+            .db
+            .read(move |c| {
+                let id = jkb_core::item::id_for_uid(c, &uid)?.expect("task");
+                jkb_core::claim::holder(c, id)
+            })
+            .unwrap()
+    }
+}
+
+fn whoami_owner(b: &LocalBackend) -> Option<String> {
+    match ok(b, json!({ "op": "role.whoami" })) {
+        Response::WhoAmI { whoami } => whoami.owner,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A claim made through an attested call is owned by its Claude session — by the subagent's id within
+/// it when a subagent made the call — whatever owner the caller sent: `task.claim` and
+/// `task.release` refuse any other owner. `role.whoami` names the owner, so a client that was not
+/// told one claims as it. The operator still names any owner.
+#[test]
+fn a_ticketed_claim_is_owned_by_its_claude_session_whatever_owner_it_names() {
+    let at = Attested::new();
+    let op = &at.kb.op;
+    let main = at.mint("sess-1", None, "t-1");
+    assert_eq!(
+        whoami_owner(&main).as_deref(),
+        Some("claude-session:sess-1")
+    );
+    assert_eq!(whoami_owner(op), None, "the operator names its own owner");
+
+    // The keepalive a swarm owned its claims by, an agent id, another session: all refused.
+    let a = add(op, "a");
+    for owner in [
+        "fdbcfccee41c:2",
+        "agent:x",
+        "claude-session:sess-2",
+        "claude-session:sess-1:x",
+        "session:12@sess-1:/tmp/wt",
+    ] {
+        let e = refused(
+            &main,
+            json!({ "op": "task.claim", "uid": a, "owner": owner }),
+        );
+        assert!(e.message.contains("claude-session:sess-1"), "{e:?}");
+        assert_eq!(at.holder(&a), None, "{owner}");
+    }
+    ok(
+        &main,
+        json!({ "op": "task.claim", "uid": a, "owner": "claude-session:sess-1" }),
+    );
+    assert_eq!(at.holder(&a).as_deref(), Some("claude-session:sess-1"));
+    // Its release is held to the same owner: it cannot drop another's claim by naming it.
+    let other = add(op, "held by a process");
+    ok(
+        op,
+        json!({ "op": "task.claim", "uid": other, "owner": "build-host:4242" }),
+    );
+    refused(
+        &main,
+        json!({ "op": "task.release", "uid": other, "owner": "build-host:4242" }),
+    );
+    assert_eq!(at.holder(&other).as_deref(), Some("build-host:4242"));
+    ok(
+        &main,
+        json!({ "op": "task.release", "uid": a, "owner": "claude-session:sess-1" }),
+    );
+    assert_eq!(at.holder(&a), None);
+
+    // A subagent's claim is its own id within the session.
+    let sub = at.mint("sess-1", Some("ag-7"), "t-2");
+    assert_eq!(
+        whoami_owner(&sub).as_deref(),
+        Some("claude-session:sess-1:ag-7")
+    );
+    let b = add(op, "b");
+    refused(
+        &sub,
+        json!({ "op": "task.claim", "uid": b, "owner": "claude-session:sess-1" }),
+    );
+    ok(
+        &sub,
+        json!({ "op": "task.claim", "uid": b, "owner": "claude-session:sess-1:ag-7" }),
+    );
+    assert_eq!(at.holder(&b).as_deref(), Some("claude-session:sess-1:ag-7"));
+}
+
+/// The claim `task.start` and `task.take` take through an attested call is held to the ticket too:
+/// its session's owner, or the `session:` worktree claim `jkb task work` takes, which keeps its
+/// meaning — a subagent's included, whose recorded opener is its own session id, not its ticket's.
+#[test]
+fn a_ticketed_start_or_take_claims_as_its_session_or_as_a_worktree_session() {
+    let at = Attested::new();
+    let op = &at.kb.op;
+    let place = |branch: &str| json!({ "branch": branch, "repo": "proj", "onto": "batch" });
+    let main = at.mint("sess-1", None, "t-1");
+    let started = add(op, "started");
+    refused(
+        &main,
+        json!({ "op": "task.start", "uid": started, "take": { "owner": "h:9" },
+                "place": place("feat/started") }),
+    );
+    ok(
+        &main,
+        json!({ "op": "task.start", "uid": started, "take": { "owner": "claude-session:sess-1" },
+                "place": place("feat/started") }),
+    );
+    assert_eq!(
+        at.holder(&started).as_deref(),
+        Some("claude-session:sess-1")
+    );
+    let taken = add(op, "taken");
+    for owner in ["claude-session:sess-2", "agent:x", "h:9"] {
+        refused(
+            &main,
+            json!({ "op": "task.take", "uid": taken, "take": { "owner": owner },
+                    "place": place("feat/taken") }),
+        );
+    }
+    ok(
+        &main,
+        json!({ "op": "task.take", "uid": taken, "take": { "owner": "session:12@sess-1:/tmp/wt" },
+                "place": place("feat/taken") }),
+    );
+    assert_eq!(
+        at.holder(&taken).as_deref(),
+        Some("session:12@sess-1:/tmp/wt")
+    );
+    let sub_taken = add(op, "a subagent's session");
+    let sub = at.mint("sess-1", Some("ag-8"), "t-2");
+    ok(
+        &sub,
+        json!({ "op": "task.take", "uid": sub_taken,
+                "take": { "owner": "session:13@sub-own-id:/tmp/wt2" },
+                "place": place("feat/sub") }),
+    );
+    assert_eq!(
+        at.holder(&sub_taken).as_deref(),
+        Some("session:13@sub-own-id:/tmp/wt2")
+    );
 }
 
 /// A session's strategy is the operator's to choose, as a task's is (`workflow.set`): the container's

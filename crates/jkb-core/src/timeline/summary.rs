@@ -890,8 +890,10 @@ fn principal_type(conn: &Connection, agent: &str) -> Result<Option<String>> {
 }
 
 /// The newest event an agent of `session` fired (Unix ms): the main agent's principal
-/// (`session:<id>`) and the worktree claims it opened, or a subagent's (`<type>@<agent>`,
-/// `agent:<agent>`) — across the workflow log, review rounds, the status log, and its run requests.
+/// (`session:<id>`), the worktree claims it opened and the claims its attested calls made
+/// (`claude-session:<id>`), or a subagent's (`<type>@<agent>`, `agent:<agent>`,
+/// `claude-session:<id>:<agent>`) — across the workflow log, review rounds, the status log, and its
+/// run requests.
 fn newest(
     conn: &Connection,
     principal: &str,
@@ -911,7 +913,9 @@ fn newest(
             SELECT {t} FROM task_transitions
              WHERE (?2 IS NULL AND agent_id LIKE 'session:%'
                     AND instr(agent_id, '@' || ?3 || ':') > 0)
+                OR (?2 IS NULL AND agent_id = 'claude-session:' || ?3)
                 OR agent_id = 'agent:' || ?2
+                OR agent_id = 'claude-session:' || ?3 || ':' || ?2
             UNION ALL
             SELECT r.created_at FROM exec_requests r
               LEFT JOIN exec_delivery d ON d.request_id = r.id

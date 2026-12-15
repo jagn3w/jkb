@@ -426,7 +426,10 @@ fn edit(
 }
 
 fn claim(ops: &Ops<'_>, uid: &str, owner: Option<String>, acquire: bool) -> Result<()> {
-    let owner = owner.unwrap_or_else(super::owner::preferred_owner);
+    let owner = match owner {
+        Some(o) => o,
+        None => crate::session_cli::Kb::from_ops(ops).default_owner()?,
+    };
     let ok = if acquire {
         match ops.call(Request::TaskClaim {
             uid: uid.to_owned(),

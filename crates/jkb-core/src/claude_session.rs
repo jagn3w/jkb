@@ -236,6 +236,36 @@ pub fn state(conn: &Connection, session: &str) -> Result<SessionState> {
     })
 }
 
+impl SessionState {
+    /// Whether the session is still there, as a claim's liveness asks it
+    /// ([`jkb_types::Liveness::Registry`]): `Yes` while a process row is live, `No` once every row
+    /// has ended, `Unknown` with no row — and for a session whose pid-less row has ended ([`state`]
+    /// says why that is not an end).
+    #[must_use]
+    pub const fn alive(self) -> jkb_fsm::Fact {
+        match self {
+            Self::Live => jkb_fsm::Fact::Yes,
+            Self::Ended => jkb_fsm::Fact::No,
+            Self::Unknown => jkb_fsm::Fact::Unknown,
+        }
+    }
+}
+
+/// Whether the holder of a claim is still there, when the registry is what proves it: `Some` for a
+/// [`jkb_types::AgentId::ClaudeSession`] owner ([`SessionState::alive`]), `None` for every other
+/// shape, which only a probe where the owner lives can answer.
+///
+/// # Errors
+/// A database error.
+pub fn owner_alive(conn: &Connection, owner: &jkb_types::AgentId) -> Result<Option<jkb_fsm::Fact>> {
+    match owner.liveness() {
+        jkb_types::Liveness::Registry { session } => Ok(Some(state(conn, &session)?.alive())),
+        jkb_types::Liveness::Process { .. }
+        | jkb_types::Liveness::Worktree(_)
+        | jkb_types::Liveness::External => Ok(None),
+    }
+}
+
 /// Every process that has held `session`, most recently seen first.
 ///
 /// # Errors

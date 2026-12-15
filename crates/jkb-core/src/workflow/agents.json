@@ -149,7 +149,7 @@
     },
     {
       "name": "swarm-coordinator",
-      "version": 9,
+      "version": 10,
       "workflow": "task-swarm",
       "role": "coordinator",
       "fragment": false,
@@ -184,7 +184,7 @@
         "                        worktree holding {{integration}} is in the way — this one holding it is the",
         "                        run. Never switch another worktree to {{integration}}, never",
         "                        `--ignore-other-worktrees`, never a bare `git worktree prune`)",
-        "  claim owner           {{owner}} (a live process; a crashed run's claims are reclaimed by liveness)",
+        "  claim owner           {{owner}} (this Claude session; a crashed run's claims are reclaimed once the registry shows it ended)",
         "  work-group size       at most {{group_cap}} tasks",
         "  attempts per group    {{retry_cap}} per run (a review that sends the work back and a merge-queue eject both use one)",
         "  designer budget       {{designers}} tasks designed in this whole run, not at once (0 designs",

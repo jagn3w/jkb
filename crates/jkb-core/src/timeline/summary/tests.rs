@@ -81,6 +81,36 @@ fn one(db: &Db, h: SessionHint, live: Vec<LiveAgent>) -> SessionCard {
         .remove(0)
 }
 
+/// The session card lists a claim its attested calls made — its main agent's and a subagent's — as
+/// claimed, straight from the owner: no binding, and no process row matched.
+#[test]
+fn a_claude_session_claim_is_a_claimed_hold_on_its_card() {
+    let db = db();
+    let a = new_task(&db, "task:a", "Alpha");
+    let b = new_task(&db, "task:b", "Beta");
+    with(&db, move |c, _| {
+        registry(c, S1, T0);
+        for (id, owner) in [
+            (a, format!("claude-session:{S1}")),
+            (b, format!("claude-session:{S1}:sub-1")),
+        ] {
+            c.execute(
+                &format!("UPDATE items SET claimant_id = ?2, claimed_at = {ISO} WHERE id = ?3"),
+                params![T0, owner, id.get()],
+            )
+            .unwrap();
+        }
+    });
+    let card = one(&db, hint(S1), vec![]);
+    let holds: Vec<(&str, bool)> = card
+        .holds
+        .iter()
+        .map(|h| (h.uid.as_str(), h.claimed))
+        .collect();
+    assert_eq!(holds, vec![("task:a", true), ("task:b", true)]);
+    assert!(one(&db, hint(S2), vec![]).holds.is_empty());
+}
+
 /// The first rung that exists names the session: the task it claims (with a count of the others),
 /// then its design prompt, then its branch, then its repo and start time.
 #[test]

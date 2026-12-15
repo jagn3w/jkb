@@ -244,9 +244,21 @@ fn alive_in(owner: &str, home: Option<&Path>) -> Fact {
         // the only anchor available is the path's own parent — see [`present_here`].
         Liveness::Worktree(dir) => present_here(&resolve_home(&dir, home)),
         // An owner on another host and an external agent are the same answer for the same
-        // reason: nothing here can establish it. Never "dead" — see the module docs.
-        Liveness::Process { .. } | Liveness::External => Fact::Unknown,
+        // reason: nothing here can establish it. Never "dead" — see the module docs. A Claude
+        // session's claim is the registry's to answer, which lives in the database, not here: a
+        // caller holding a client asks it (`doctor::probe`, and `task.reclaim` itself).
+        Liveness::Process { .. } | Liveness::Registry { .. } | Liveness::External => Fact::Unknown,
     }
+}
+
+/// Whether `owner` is a process owner whose pid is 1 or 2: what every command run in the agent
+/// sandbox's own PID namespace records (its init and itself), so it names no process anyone can
+/// probe. `jkb doctor` and `jkb task reclaim` report such an owner as unverifiable, never as proven
+/// alive or gone ([`crate::doctor`]'s probe). [`is_alive`] itself still answers the kernel's word for
+/// the pid: it is the raw probe, and a caller that takes over a claim only on `No` loses nothing by it.
+#[must_use]
+pub fn namespaced_pid(owner: &str) -> bool {
+    matches!(AgentId::parse(owner), AgentId::Process { pid: 1 | 2, .. })
 }
 
 /// Whether a process with this pid exists, asked of the kernel rather than of a program:
@@ -352,8 +364,8 @@ mod tests {
     }
 
     use super::{
-        alive_in, home_from, home_relative, hostname, is_alive, resolve_home, self_owner,
-        session_owner, session_owner_in, session_worktree,
+        alive_in, home_from, home_relative, hostname, is_alive, namespaced_pid, resolve_home,
+        self_owner, session_owner, session_owner_in, session_worktree,
     };
     use jkb_fsm::Fact;
     use jkb_types::AgentId;
@@ -363,8 +375,36 @@ mod tests {
     fn owner_pid(owner: &str) -> Option<u32> {
         match AgentId::parse(owner) {
             AgentId::Process { pid, .. } | AgentId::Session { pid, .. } => Some(pid),
-            AgentId::Agent { .. } | AgentId::Unrecognized { .. } => None,
+            AgentId::Agent { .. }
+            | AgentId::ClaudeSession { .. }
+            | AgentId::Unrecognized { .. } => None,
         }
+    }
+
+    /// A pid of 1 or 2 is what every command in the agent sandbox's own PID namespace records: the
+    /// shape `jkb doctor` holds unverifiable.
+    #[test]
+    fn a_pid_of_one_or_two_is_the_namespaced_shape() {
+        for pid in [1, 2] {
+            let owner = format!("{}:{pid}", hostname());
+            assert!(namespaced_pid(&owner));
+            assert!(namespaced_pid(&format!("{owner}:run-1")));
+        }
+        for owner in [
+            format!("{}:3", hostname()),
+            "session:2:/tmp/w".to_owned(),
+            "agent:2".to_owned(),
+        ] {
+            assert!(!namespaced_pid(&owner), "{owner}");
+        }
+    }
+
+    /// A Claude session's claim is the registry's to answer, which this probe cannot read: unknown
+    /// here, never dead.
+    #[test]
+    fn a_claude_session_owner_is_unknown_to_a_local_probe() {
+        assert_eq!(is_alive("claude-session:s-1"), Fact::Unknown);
+        assert_eq!(is_alive("claude-session:s-1:a9f"), Fact::Unknown);
     }
 
     #[test]

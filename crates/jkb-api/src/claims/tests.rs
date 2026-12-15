@@ -178,3 +178,57 @@ fn the_claims_are_paged() {
     assert_eq!(last, None);
     assert_eq!(second[0].uid, format!("task:t{}", super::CLAIMS_PAGE));
 }
+
+/// A Claude session's claim is judged by the registry in this database, never on the client's word:
+/// freed once every process of the session has ended, and refused while one runs or none is known.
+#[test]
+fn a_claude_session_claim_is_reclaimed_only_once_the_registry_shows_its_session_ended() {
+    use jkb_core::claude_session::{ended, started, Process};
+    let db = Db::open_in_memory().unwrap();
+    let b = LocalBackend::new(db.clone());
+    let (live, gone, unknown) = (add(&b, "live"), add(&b, "gone"), add(&b, "unknown"));
+    claim(&b, &live, "claude-session:s-live:ag-1");
+    claim(&b, &gone, "claude-session:s-gone");
+    claim(&b, &unknown, "claude-session:s-none");
+    db.write_txn("t", |c, m| {
+        for s in ["s-live", "s-gone"] {
+            let p = Process {
+                session: s,
+                pid: "7",
+                instance: "h",
+            };
+            started(c, m, &p, "/w", "startup", 1)?;
+        }
+        let p = Process {
+            session: "s-gone",
+            pid: "7",
+            instance: "h",
+        };
+        ended(c, m, &p, "other", 2)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let got = reclaim(
+        &b,
+        &[
+            "claude-session:s-live:ag-1",
+            "claude-session:s-gone",
+            "claude-session:s-none",
+        ],
+    );
+    assert_eq!(
+        got.cleared,
+        vec![super::Claim {
+            uid: gone.clone(),
+            owner: "claude-session:s-gone".to_owned()
+        }]
+    );
+    let refused: Vec<&str> = got.refused.iter().map(|r| r.owner.as_str()).collect();
+    assert_eq!(
+        refused,
+        vec!["claude-session:s-live:ag-1", "claude-session:s-none"]
+    );
+    assert!(got.refused[0].reason.contains("still running"), "{got:?}");
+    assert_eq!(held(&b).len(), 2);
+}

@@ -47,7 +47,40 @@ impl Probed {
 /// # Errors
 /// The op's failure.
 pub(crate) fn probe(kb: &Kb<'_>, keep: &[String]) -> Result<Probed> {
-    probe_with(kb, keep, crate::owner::is_alive)
+    probe_with(kb, keep, |owner| alive(kb, owner))
+}
+
+/// Whether `owner` is still there, asked where it can be answered: a Claude session's claim of the
+/// registry, through the op (the database is where it lives); anything else by the local probe
+/// ([`crate::owner::is_alive`]). A registry that could not be asked is unestablished, never gone.
+///
+/// A process owner of pid 1 or 2 is unverifiable, never probed ([`crate::owner::namespaced_pid`]):
+/// inside the agent sandbox every command runs in its own PID namespace, so a claim taken there
+/// records pid 2, and a probe of it here answers about this machine's init or kernel thread —
+/// alive whatever became of the owner, or, on the host, the wrong process entirely.
+fn alive(kb: &Kb<'_>, owner: &str) -> Fact {
+    if crate::owner::namespaced_pid(owner) {
+        return Fact::Unknown;
+    }
+    match jkb_types::AgentId::parse(owner).liveness() {
+        jkb_types::Liveness::Registry { session } => match kb.session_state(&session) {
+            Ok(jkb_api::SessionStateIs::Live) => Fact::Yes,
+            Ok(jkb_api::SessionStateIs::Ended) => Fact::No,
+            Ok(jkb_api::SessionStateIs::Unknown) | Err(_) => Fact::Unknown,
+        },
+        jkb_types::Liveness::Process { .. }
+        | jkb_types::Liveness::Worktree(_)
+        | jkb_types::Liveness::External => crate::owner::is_alive(owner),
+    }
+}
+
+/// Why nothing here can check `owner`, as the reports say it.
+fn unverifiable_why(owner: &str) -> &'static str {
+    if crate::owner::namespaced_pid(owner) {
+        "pid 1 or 2: probably a sandbox's own PID namespace, so it names no process this can check"
+    } else {
+        "liveness cannot be checked from here"
+    }
 }
 
 fn probe_with(kb: &Kb<'_>, keep: &[String], alive: impl Fn(&str) -> Fact) -> Result<Probed> {
@@ -166,9 +199,13 @@ pub(crate) fn reclaim(kb: &Kb<'_>, keep: &[String], json: bool) -> Result<()> {
     // Reported, never freed: of the two ways to be wrong, this is the one that costs a command.
     for c in &freed.probed.unknown {
         println!(
-            "  {} still held by {} — liveness cannot be checked from here; \
+            "  {} still held by {} — {}; \
              `jkb task release {} --owner {}` if you know it is gone",
-            c.uid, c.owner, c.uid, c.owner
+            c.uid,
+            c.owner,
+            unverifiable_why(&c.owner),
+            c.uid,
+            c.owner
         );
     }
     Ok(())
@@ -214,7 +251,16 @@ fn report_claims(kb: &Kb<'_>, fix: bool) -> Result<()> {
             unknown.len(),
         );
         for c in &unknown {
-            println!("  {} claimed by {}", c.uid, c.owner);
+            if crate::owner::namespaced_pid(&c.owner) {
+                println!(
+                    "  {} claimed by {} ({})",
+                    c.uid,
+                    c.owner,
+                    unverifiable_why(&c.owner)
+                );
+            } else {
+                println!("  {} claimed by {}", c.uid, c.owner);
+            }
         }
         println!(
             "  these are NOT auto-reclaimed — `jkb task release <uid> --owner <owner>` once you \
@@ -657,5 +703,85 @@ mod tests {
         assert_eq!(cleared, [uids[0].as_str(), uids[1].as_str()]);
         assert!(freed.held_back.is_empty());
         assert_eq!(kb.claims().unwrap().len(), 3);
+    }
+
+    /// The real probe: a Claude session's claim is judged by the registry (gone once every process
+    /// ended, held while one runs or none is known), and a process owner of pid 1 or 2 — what every
+    /// command in a sandboxed PID namespace records — is unverifiable, on this host as on another.
+    #[test]
+    fn the_registry_judges_a_claude_session_s_claim_and_pid_one_or_two_is_unverifiable() {
+        use jkb_core::claude_session::{ended, started, Process};
+        let db = crate::known_repo_t_db();
+        let backend = LocalBackend::new(db.clone());
+        let here = crate::owner::hostname_for_test();
+        let owners = [
+            "claude-session:s-gone".to_owned(),
+            "claude-session:s-live:ag-1".to_owned(),
+            "claude-session:s-none".to_owned(),
+            format!("{here}:2"),
+            "fdbcfccee41c:2".to_owned(),
+            format!("{here}:1:run-1"),
+        ];
+        let mut uids = Vec::new();
+        for (n, owner) in owners.iter().enumerate() {
+            let jkb_api::Response::Added { added } = backend
+                .call(
+                    serde_json::from_value(serde_json::json!({
+                        "op": "task.add", "text": format!("t{n}"), "managed": true,
+                        "home": "tasks/repos/t/inbox"
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+            else {
+                panic!("added")
+            };
+            backend
+                .call(
+                    serde_json::from_value(serde_json::json!({
+                        "op": "task.claim", "uid": added.uid, "owner": owner
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            uids.push(added.uid);
+        }
+        db.write_txn("t", |c, m| {
+            for s in ["s-gone", "s-live"] {
+                let p = Process {
+                    session: s,
+                    pid: "7",
+                    instance: "h",
+                };
+                started(c, m, &p, "/w", "startup", 1)?;
+            }
+            let p = Process {
+                session: "s-gone",
+                pid: "7",
+                instance: "h",
+            };
+            ended(c, m, &p, "other", 2)?;
+            Ok(())
+        })
+        .unwrap();
+        let kb = Kb::new(&backend);
+        let probed = super::probe(&kb, &[]).unwrap();
+        assert_eq!(probed.dead_owners(), ["claude-session:s-gone"]);
+        let mut unknown: Vec<&str> = probed.unknown.iter().map(|c| c.owner.as_str()).collect();
+        unknown.sort_unstable();
+        let mut want = vec![
+            "claude-session:s-none".to_owned(),
+            format!("{here}:2"),
+            "fdbcfccee41c:2".to_owned(),
+            format!("{here}:1:run-1"),
+        ];
+        want.sort_unstable();
+        assert_eq!(unknown, want);
+        for owner in [format!("{here}:2"), "fdbcfccee41c:2".to_owned()] {
+            assert!(super::unverifiable_why(&owner).contains("PID namespace"));
+        }
+        let freed = free(&kb, probed).unwrap();
+        let cleared: Vec<&str> = freed.cleared.iter().map(|c| c.uid.as_str()).collect();
+        assert_eq!(cleared, [uids[0].as_str()]);
     }
 }

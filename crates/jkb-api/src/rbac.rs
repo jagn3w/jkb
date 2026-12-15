@@ -1144,6 +1144,58 @@ impl Principal {
         }
     }
 
+    /// The owner a claim made through this call is held to: its ticket's Claude session, and the
+    /// subagent when a subagent made the call ([`jkb_types::AgentId::ClaudeSession`]). `None` when no
+    /// ticket vouches for the call (the operator, a grant token), whose owner stays the caller's to
+    /// name.
+    ///
+    /// # Errors
+    /// [`ErrorCode::Invalid`] for a ticket whose ids could not be stored as an owner that reads back
+    /// as itself (a session id of only digits).
+    pub fn claim_owner(&self) -> Result<Option<jkb_types::AgentId>, ApiError> {
+        let PrincipalKind::Ticket(t) = &self.kind else {
+            return Ok(None);
+        };
+        jkb_types::AgentId::claude_session(&t.session, t.agent_id.as_deref())
+            .map(Some)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "this call's session {:?} cannot own a claim: its id would not read back as itself",
+                    t.session
+                ))
+            })
+    }
+
+    /// Hold the owner a claim op writes (`task.claim`, `task.release`, the claim `task.take` and
+    /// `task.start` take) to this call's ticket: a ticketed call's claims are its session's, whatever
+    /// the caller sent, so an `owner` naming anything else is refused ([`Principal::claim_owner`]).
+    ///
+    /// `worktree` admits, besides, the one other owner a ticketed call writes: the
+    /// `session:<pid>[@<opener>]:<worktree>` claim `jkb task work` takes, an owner of the other
+    /// shape that keeps its meaning — its worktree is how land, abandon and a resume find the work,
+    /// and its liveness. Its opener is not held to the ticket's session: a subagent's
+    /// `CLAUDE_CODE_SESSION_ID` is its own, not the session its tickets name, so that check would
+    /// refuse every subagent's `jkb task work`; whose strategy the claim inherits is still the
+    /// ticket's to say ([`Principal::vouch`]).
+    ///
+    /// # Errors
+    /// [`ErrorCode::Forbidden`] for any other owner; [`Principal::claim_owner`]'s error.
+    pub fn check_claim_owner(&self, owner: &str, worktree: bool) -> Result<(), ApiError> {
+        let Some(mine) = self.claim_owner()? else {
+            return Ok(());
+        };
+        if owner == mine.as_str() {
+            return Ok(());
+        }
+        if worktree && jkb_types::AgentId::parse(owner).worktree().is_some() {
+            return Ok(());
+        }
+        Err(forbidden(format!(
+            "a claim made through an attested call is owned by its Claude session, `{mine}` — not \
+             `{owner}`; leave out `--owner`, or pass that one"
+        )))
+    }
+
     /// The attested subagent this is, if it is one: `(session, agent_id)`.
     fn attested_agent(&self) -> Option<(&str, &str)> {
         match &self.kind {
@@ -1674,6 +1726,11 @@ pub struct WhoAmI {
     pub roles: Vec<String>,
     /// The task it is scoped to, by uid.
     pub task: Option<String>,
+    /// The owner its claims are held to, when a ticket vouches for the call
+    /// ([`Principal::claim_owner`]): what a client claims as when it is not told an owner. Absent for
+    /// the operator and a grant token, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// `role.whoami`.
@@ -1692,6 +1749,8 @@ pub fn whoami(conn: &Connection, principal: &Principal) -> Result<WhoAmI, ApiErr
             Some(id) => jkb_core::item::get(conn, id)?.map(|m| m.uid),
             None => None,
         },
+        // An unrepresentable session is reported by the claim it refuses, not by `whoami`.
+        owner: principal.claim_owner().ok().flatten().map(|o| o.as_str()),
     })
 }
 

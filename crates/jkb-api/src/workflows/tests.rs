@@ -757,7 +757,9 @@ fn setup_role_maps() -> Vec<(String, String)> {
     maps
 }
 
-const OWNER: &str = "box:1";
+/// The run's claim owner: the coordinator's own Claude session, which its ticketed claims are held to
+/// (no keepalive's `host:pid`).
+const OWNER: &str = "claude-session:swarm";
 const BRANCH: &str = "swarm-task/lead";
 const REPO: &str = "r";
 

@@ -72,6 +72,20 @@ impl<'a> Kb<'a> {
             .map_err(|e| op_error(e, self.remote, op))
     }
 
+    /// The owner to claim as when none was named: the one `jkb serve` holds this call's claims to when
+    /// an attestation ticket vouches for it (its Claude session's, `role.whoami`), else this process's
+    /// own ([`owner::preferred_owner`]). In-process there is no ticket, so nothing is asked.
+    pub(crate) fn default_owner(&self) -> Result<String> {
+        if self.remote {
+            if let Response::WhoAmI { whoami } = self.call(Request::RoleWhoami {})? {
+                if let Some(owner) = whoami.owner {
+                    return Ok(owner);
+                }
+            }
+        }
+        Ok(owner::preferred_owner())
+    }
+
     /// `task.facts`.
     pub(crate) fn facts(&self, uid: &str) -> Result<TaskState> {
         match self.call(Request::TaskFacts {
@@ -602,7 +616,10 @@ pub(crate) fn start(kb: &Kb<'_>, uid: &str, where_: StartWhere, json: bool) -> R
     } = land_target_for(ours, &branch, onto.as_deref())?;
 
     let facts = kb.facts(uid)?;
-    let owner = owner.unwrap_or_else(owner::preferred_owner);
+    let owner = match owner {
+        Some(o) => o,
+        None => kb.default_owner()?,
+    };
     let held = facts.claim.clone();
     let keep_claim = judge_existing_claim(held.as_deref(), &owner, uid, &cwd)?;
     // One op, one transaction: the claim (unless kept), the location facets through the one writer
@@ -2824,6 +2841,51 @@ mod tests {
 
     fn ops(d: &Daemon) -> Vec<&'static str> {
         d.sent.borrow().iter().map(jkb_api::Request::op).collect()
+    }
+
+    /// A daemon that answers `role.whoami` with `owner`, as `jkb serve` does for a ticketed call.
+    struct Whoami(Option<&'static str>);
+
+    impl jkb_api::Backend for Whoami {
+        fn call(&self, request: jkb_api::Request) -> Result<jkb_api::Response, jkb_api::ApiError> {
+            assert!(
+                matches!(request, jkb_api::Request::RoleWhoami {}),
+                "{request:?}"
+            );
+            Ok(jkb_api::Response::WhoAmI {
+                whoami: jkb_api::rbac::WhoAmI {
+                    label: "session:s".to_owned(),
+                    roles: vec![],
+                    task: None,
+                    owner: self.0.map(str::to_owned),
+                },
+            })
+        }
+    }
+
+    /// Not told an owner, a client of `jkb serve` claims as the one its ticket holds it to; with no
+    /// ticket (or a daemon too old to say), as this process; in-process it asks nothing.
+    #[test]
+    fn an_unnamed_owner_is_the_one_the_ticket_holds_the_claim_to() {
+        let d = Whoami(Some("claude-session:s"));
+        let kb = Kb {
+            backend: &d,
+            remote: true,
+        };
+        assert_eq!(kb.default_owner().unwrap(), "claude-session:s");
+        let d = Whoami(None);
+        let kb = Kb {
+            backend: &d,
+            remote: true,
+        };
+        assert_eq!(kb.default_owner().unwrap(), crate::owner::preferred_owner());
+        // In-process: asked, this backend would answer `never`.
+        let d = Whoami(Some("never"));
+        let kb = Kb {
+            backend: &d,
+            remote: false,
+        };
+        assert_eq!(kb.default_owner().unwrap(), crate::owner::preferred_owner());
     }
 
     /// A daemon one build older does not know `removal.cancel_task`: the cancel is sent again as the
