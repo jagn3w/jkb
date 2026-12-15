@@ -1170,13 +1170,14 @@ impl Principal {
     /// `task.start` take) to this call's ticket: a ticketed call's claims are its session's, whatever
     /// the caller sent, so an `owner` naming anything else is refused ([`Principal::claim_owner`]).
     ///
-    /// `worktree` admits, besides, the one other owner a ticketed call writes: the
-    /// `session:<pid>[@<opener>]:<worktree>` claim `jkb task work` takes, an owner of the other
-    /// shape that keeps its meaning — its worktree is how land, abandon and a resume find the work,
-    /// and its liveness. Its opener is not held to the ticket's session: a subagent's
-    /// `CLAUDE_CODE_SESSION_ID` is its own, not the session its tickets name, so that check would
-    /// refuse every subagent's `jkb task work`; whose strategy the claim inherits is still the
-    /// ticket's to say ([`Principal::vouch`]).
+    /// `worktree` admits, besides, the one other owner a ticketed call writes and frees (`task.take`,
+    /// `task.start`, `task.release`): the `session:<pid>@<opener>:<worktree>` claim `jkb task work`
+    /// takes, whose worktree is how land, abandon and a resume find the work — and only when its
+    /// opener is **this ticket's session**. One naming another session would be shown as that
+    /// session's, and one naming none as no one's, so both are refused. A subagent's
+    /// `CLAUDE_CODE_SESSION_ID` is its parent's (measured: a reviewer subagent's was its
+    /// coordinator's session, its ticket bound under it), so a subagent's `jkb task work` records the
+    /// ticket's session as its opener.
     ///
     /// # Errors
     /// [`ErrorCode::Forbidden`] for any other owner; [`Principal::claim_owner`]'s error.
@@ -1187,7 +1188,9 @@ impl Principal {
         if owner == mine.as_str() {
             return Ok(());
         }
-        if worktree && jkb_types::AgentId::parse(owner).worktree().is_some() {
+        let parsed = jkb_types::AgentId::parse(owner);
+        if worktree && parsed.worktree().is_some() && parsed.opened_by() == mine.claude_session_id()
+        {
             return Ok(());
         }
         Err(forbidden(format!(

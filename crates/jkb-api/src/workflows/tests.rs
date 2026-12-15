@@ -689,11 +689,11 @@ impl Read {
         match self {
             Self::Build => "phase:implement,review,landable,systemic_review".to_owned(),
             Self::Redesign => {
-                format!("phase:design tag:swarm-designed={OWNER} -tag:design-failed={OWNER}")
+                format!("phase:design tag:swarm-designed={RUN} -tag:design-failed={RUN}")
             }
-            Self::Legacy => format!("phase:design tag:design=approved -tag:swarm-designed={OWNER}"),
+            Self::Legacy => format!("phase:design tag:design=approved -tag:swarm-designed={RUN}"),
             Self::Design => {
-                format!("phase:design -tag:design=approved -tag:swarm-designed={OWNER}")
+                format!("phase:design -tag:design=approved -tag:swarm-designed={RUN}")
             }
         }
     }
@@ -705,7 +705,7 @@ const DEFAULT_DESIGNERS: usize = 3;
 /// The terms every read adds: nothing this run settled, no review finding, and no work an earlier
 /// run grafted without recording the landing.
 fn every_read() -> String {
-    format!("-tag:swarm-settled={OWNER} -tag:finding=review -tag:swarm-landing=unrecorded")
+    format!("-tag:swarm-settled={RUN} -tag:finding=review -tag:swarm-landing=unrecorded")
 }
 
 /// What step 1b reads of a task the frontier offered: its phase and its last history line (`jkb
@@ -760,6 +760,9 @@ fn setup_role_maps() -> Vec<(String, String)> {
 /// The run's claim owner: the coordinator's own Claude session, which its ticketed claims are held to
 /// (no keepalive's `host:pid`).
 const OWNER: &str = "claude-session:swarm";
+/// The run's key, `<session>@<start time>`: what its bookkeeping tags carry, never the claim owner, so
+/// a second run in the same session takes up what this one gave up.
+const RUN: &str = "swarm@1800000000";
 const BRANCH: &str = "swarm-task/lead";
 const REPO: &str = "r";
 
@@ -961,7 +964,7 @@ impl Swarm {
     fn coordinator_designs(&self, agent: &str, design: &str) {
         self.coordinator(json!({ "op": "task.claim", "uid": self.lead, "owner": OWNER }));
         self.coordinator(json!({ "op": "task.tag", "uid": self.lead,
-                                 "facet_value": format!("swarm-designed={OWNER}"), "mode": "set" }));
+                                 "facet_value": format!("swarm-designed={RUN}"), "mode": "set" }));
         self.designer_designs(agent, design);
         self.coordinator(json!({ "op": "task.set", "uid": self.lead, "status": "open" }));
         self.coordinator(json!({ "op": "task.release", "uid": self.lead, "owner": OWNER }));
@@ -974,8 +977,8 @@ impl Swarm {
     fn coordinator_finishes_failed(&self, released: bool) {
         assert_eq!(self.phase(), "design", "judged by the phase first");
         for tag in [
-            format!("design-failed={OWNER}"),
-            format!("swarm-settled={OWNER}"),
+            format!("design-failed={RUN}"),
+            format!("swarm-settled={RUN}"),
         ] {
             self.coordinator(json!({ "op": "task.tag", "uid": self.lead,
                                      "facet_value": tag, "mode": "set" }));
@@ -1159,7 +1162,7 @@ impl Swarm {
     /// The designer budget's count: the tasks this run tagged as given a designer.
     fn designed(&self) -> usize {
         match self.coordinator(json!({ "op": "kb.query", "count": true,
-            "dsl": format!("kind:task tag:swarm-designed={OWNER}") }))
+            "dsl": format!("kind:task tag:swarm-designed={RUN}") }))
         {
             Response::Count { count } => count,
             other => panic!("{other:?}"),
@@ -1369,7 +1372,7 @@ fn a_task_an_earlier_run_left_at_systemic_review_is_taken_up_by_the_next() {
     assert_eq!(s.coordinator_observes(), "landable");
 }
 
-/// A designer that cannot finish tags its task `design-failed=<run owner>` before it reports, as
+/// A designer that cannot finish tags its task `design-failed=<run key>` before it reports, as
 /// `swarm-designer` says — a write its role may make on its bound task — so a coordinator that lost
 /// the report to a compaction reads the failure from jkb rather than waiting for it.
 #[test]
@@ -1381,7 +1384,7 @@ fn a_designer_records_its_failure_on_its_task() {
     ok(
         &des(),
         json!({ "op": "task.tag", "uid": s.lead,
-                "facet_value": format!("design-failed={OWNER}"), "mode": "set" }),
+                "facet_value": format!("design-failed={RUN}"), "mode": "set" }),
     );
     // The compaction rebuild: claimed by the run, no `swarm-lead=`, still at `design`, and tagged.
     assert_eq!(s.phase(), "design");
@@ -1391,7 +1394,7 @@ fn a_designer_records_its_failure_on_its_task() {
             let tags = &task.item.tags;
             assert!(tags
                 .iter()
-                .any(|t| t.facet == "design-failed" && t.value == OWNER));
+                .any(|t| t.facet == "design-failed" && t.value == RUN));
             assert!(!tags.iter().any(|t| t.facet == "swarm-lead"));
         }
         other => panic!("{other:?}"),
@@ -1410,15 +1413,15 @@ fn the_coordinator_records_a_lost_designers_failure() {
     assert_eq!(s.admission(&s.lead, Gate::On), Some(Path::Design));
     s.coordinator(json!({ "op": "task.claim", "uid": s.lead, "owner": OWNER }));
     s.coordinator(json!({ "op": "task.tag", "uid": s.lead,
-                          "facet_value": format!("swarm-designed={OWNER}"), "mode": "set" }));
+                          "facet_value": format!("swarm-designed={RUN}"), "mode": "set" }));
     // The designer is no longer LIVE and left nothing in jkb.
-    assert!(!s.tagged("design-failed", OWNER));
+    assert!(!s.tagged("design-failed", RUN));
     s.coordinator_finishes_failed(false);
     // The compaction: still claimed, no `swarm-lead=`, at `design`, and tagged failed.
     assert!(s.claimed_by(OWNER));
     assert_eq!(s.phase(), "design");
-    assert!(s.tagged("design-failed", OWNER));
-    assert!(s.tagged("swarm-settled", OWNER));
+    assert!(s.tagged("design-failed", RUN));
+    assert!(s.tagged("swarm-settled", RUN));
     match s.coordinator(json!({ "op": "task.show", "uid": s.lead })) {
         Response::Task { task, .. } => {
             assert!(!task.item.tags.iter().any(|t| t.facet == "swarm-lead"));
@@ -1434,7 +1437,7 @@ fn the_coordinator_records_a_lost_designers_failure() {
     }
     // The REPORT finds it from jkb when the report is gone.
     match s.coordinator(json!({ "op": "kb.query", "count": true,
-        "dsl": format!("kind:task tag:design-failed={OWNER}") }))
+        "dsl": format!("kind:task tag:design-failed={RUN}") }))
     {
         Response::Count { count } => assert_eq!(count, 1),
         other => panic!("{other:?}"),
@@ -1451,19 +1454,19 @@ fn a_failed_design_released_before_it_was_settled_is_not_redesigned() {
     assert_eq!(s.budget.get(), 3);
     s.coordinator(json!({ "op": "task.claim", "uid": s.lead, "owner": OWNER }));
     s.coordinator(json!({ "op": "task.tag", "uid": s.lead,
-                          "facet_value": format!("swarm-designed={OWNER}"), "mode": "set" }));
+                          "facet_value": format!("swarm-designed={RUN}"), "mode": "set" }));
     let des = || s.as_agent(Some(("d1", "jkb-designer")));
     ok(&des(), json!({ "op": "role.bind", "uid": s.lead }));
     ok(
         &des(),
         json!({ "op": "task.tag", "uid": s.lead,
-                "facet_value": format!("design-failed={OWNER}"), "mode": "set" }),
+                "facet_value": format!("design-failed={RUN}"), "mode": "set" }),
     );
     let left = s.designers_left();
     // Released without the SETTLED tag: the compaction.
     s.coordinator(json!({ "op": "task.set", "uid": s.lead, "status": "open" }));
     s.coordinator(json!({ "op": "task.release", "uid": s.lead, "owner": OWNER }));
-    assert!(!s.tagged("swarm-settled", OWNER));
+    assert!(!s.tagged("swarm-settled", RUN));
     assert_eq!(s.phase(), "design");
     assert!(
         !s.read(Read::Redesign, 100).contains(&s.lead),

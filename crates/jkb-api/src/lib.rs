@@ -4976,7 +4976,7 @@ impl LocalBackend {
                 }
             }
             Request::TaskRelease { uid, owner } => {
-                principal.check_claim_owner(&owner, false)?;
+                principal.check_claim_owner(&owner, true)?;
                 let roots = self.file_roots.clone();
                 Response::Released {
                     released: task_write(db, actor, uid, move |c, m, uid| {

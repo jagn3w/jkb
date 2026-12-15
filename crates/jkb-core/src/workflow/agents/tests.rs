@@ -174,7 +174,7 @@ fn the_packaged_templates_are_what_the_coordinators_fill() {
     assert_eq!(des.def.permissions.writes, Writes::Kb);
     assert_eq!(
         placeholders(&des.def.template).unwrap(),
-        ["feedback_block", "owner", "repo", "task_title", "task_uid"]
+        ["feedback_block", "repo", "run", "task_title", "task_uid"]
     );
     // The systemic reviewer the coordinator starts when review repeats an area: it records the cause
     // in the task (the KB) and reads the branch in a worktree of its own.
@@ -214,6 +214,7 @@ fn the_packaged_templates_are_what_the_coordinators_fill() {
             "owner",
             "repo",
             "retry_cap",
+            "run",
             "scope_block"
         ]
     );
@@ -349,7 +350,7 @@ fn the_swarm_designs_what_the_gate_holds_back_and_leaves_it_to_the_operator() {
         &coord[at("\nDESIGNING A TASK, one designer per task")..at("GROUP what you build")];
     for step in [
         "jkb task claim <uid> --owner '{{owner}}'",
-        "jkb task tag set <uid> swarm-designed={{owner}}",
+        "jkb task tag set <uid> swarm-designed={{run}}",
         "jkb workflow agent show swarm-designer",
         "subagent type `jkb-designer`",
         "RESULT: submitted <uid>",
@@ -418,7 +419,7 @@ fn the_coordinator_reads_the_frontier_by_phase() {
         .template;
     let at = |s: &str| coord.find(s).unwrap_or_else(|| panic!("{s}"));
     let step = &coord[at("1. READ THE FRONTIER, BY PHASE")..at("1b. ROUTE BY PHASE")];
-    let every = "-tag:swarm-settled={{owner}} -tag:finding=review -tag:swarm-landing=unrecorded";
+    let every = "-tag:swarm-settled={{run}} -tag:finding=review -tag:swarm-landing=unrecorded";
     assert!(step.contains(&format!("\n  {every}\n")), "{step}");
     let reads = [
         (
@@ -428,17 +429,17 @@ fn the_coordinator_reads_the_frontier_by_phase() {
         ),
         (
             "  R, re-design  ",
-            "phase:design tag:swarm-designed={{owner}} -tag:design-failed={{owner}}",
+            "phase:design tag:swarm-designed={{run}} -tag:design-failed={{run}}",
             "--limit 100",
         ),
         (
             "  B, legacy     ",
-            "phase:design tag:design=approved -tag:swarm-designed={{owner}}",
+            "phase:design tag:design=approved -tag:swarm-designed={{run}}",
             "--limit 100",
         ),
         (
             "  C, design     ",
-            "phase:design -tag:design=approved -tag:swarm-designed={{owner}}",
+            "phase:design -tag:design=approved -tag:swarm-designed={{run}}",
             "--limit <DESIGNERS LEFT>",
         ),
     ];
@@ -452,17 +453,19 @@ fn the_coordinator_reads_the_frontier_by_phase() {
         assert!(step.find(label).unwrap() > last, "reads in order: {label}");
         last = step.find(label).unwrap();
         // jkb parses the read as the coordinator will send it.
-        let q = crate::query::parse(&format!("{terms} {every}").replace("{{owner}}", "box:1"))
-            .unwrap_or_else(|e| panic!("{terms}: {e}"));
+        let q =
+            crate::query::parse(&format!("{terms} {every}").replace("{{run}}", "s-1@1800000000"))
+                .unwrap_or_else(|e| panic!("{terms}: {e}"));
         // R and the two it is carved out of never offer the same task.
         let designed =
-            |t: &crate::query::TagPred| t.facet == "swarm-designed" && t.value == "box:1";
+            |t: &crate::query::TagPred| t.facet == "swarm-designed" && t.value == "s-1@1800000000";
         // A failed design gets no second designer this run, so read R leaves it out even when a
         // compaction released it before it was settled. Only read R: read A must still offer a task
         // whose design was approved despite a stray `design-failed=` (its phase governs). The edge
         // this leaves — a design submitted, tagged failed, then rejected — is not re-designed in this
-        // run; the tag is per-owner, so the next run's reads offer it as usual.
-        let failed = |t: &crate::query::TagPred| t.facet == "design-failed" && t.value == "box:1";
+        // run; the tag is per run, so the next run's reads offer it as usual.
+        let failed =
+            |t: &crate::query::TagPred| t.facet == "design-failed" && t.value == "s-1@1800000000";
         if label.starts_with("  R") {
             assert!(q.tags.iter().any(designed), "{terms}");
             assert!(q.exclude_tags.iter().any(failed), "{terms}");
@@ -485,7 +488,7 @@ fn the_coordinator_reads_the_frontier_by_phase() {
     }
     assert!(step.contains("Read A first, so approved work is never hidden"));
     assert!(step.contains("Read R next, at\nany budget"));
-    assert!(step.contains("but never one whose designer failed (`design-failed={{owner}}`)"));
+    assert!(step.contains("but never one whose designer failed (`design-failed={{run}}`)"));
     assert!(step.contains("Read C only while DESIGNERS LEFT is above 0."));
     assert!(coord.contains(
         "Every task of\n                                read R is one: it goes to a designer"
@@ -495,7 +498,7 @@ fn the_coordinator_reads_the_frontier_by_phase() {
     assert!(
         coord.contains("  designer budget       {{designers}} tasks designed in this whole run")
     );
-    assert!(coord.contains("'kind:task tag:swarm-designed={{owner}}'"));
+    assert!(coord.contains("'kind:task tag:swarm-designed={{run}}'"));
     let routing = &coord[at("1b. ROUTE BY PHASE")..at("\nDESIGNING A TASK, one designer per task")];
     assert!(routing.contains("THE BUDGET REFUSES a designer when DESIGNERS LEFT is 0"));
     assert!(routing.contains("tag it SETTLED, or that read offers it again"));
@@ -686,17 +689,16 @@ fn a_failed_designer_leaves_a_tag_the_rebuild_reads() {
     let get = |n: &str| agents.iter().find(|a| a.name == n).unwrap();
     let des = &get("swarm-designer").def.template;
     let tag = des
-        .find("`jkb task tag set {{task_uid}}\ndesign-failed={{owner}}`")
+        .find("`jkb task tag set {{task_uid}}\ndesign-failed={{run}}`")
         .expect("the designer tags its failure");
     assert!(tag > des.find("jkb role attach {{task_uid}}").unwrap());
     assert!(tag < des.find("RESULT: failed <reason>").unwrap());
     let coord = &get("swarm-coordinator").def.template;
-    assert!(coord.contains("--var owner={{owner}} --var feedback_block="));
+    assert!(coord.contains("--var run={{run}} --var feedback_block="));
     let continuing =
         &coord[coord.find("\nCONTINUING\n").unwrap()..coord.find("\nREPORT\n").unwrap()];
     assert!(
-        continuing
-            .contains("and tagged `design-failed={{owner}}` it\nfailed whatever you remember"),
+        continuing.contains("and tagged `design-failed={{run}}` it\nfailed whatever you remember"),
         "{continuing}"
     );
     assert!(continuing.contains(
@@ -721,7 +723,7 @@ fn a_designer_no_longer_live_is_finished_not_waited_on() {
     let at = |s: &str| coord.find(s).unwrap_or_else(|| panic!("{s}"));
     let designing = &coord[at("\nDESIGNING A TASK, one designer per task")..at("\nGROUP ")];
     assert!(designing.contains("A designer is LIVE while you know its agent id"));
-    assert!(designing.contains("jkb task tag set <uid> design-failed={{owner}}"));
+    assert!(designing.contains("jkb task tag set <uid> design-failed={{run}}"));
     assert!(designing.contains("names it as designed late"));
     assert!(designing.contains("When the designer reports, or is no longer LIVE"));
     let continuing = &coord[at("\nCONTINUING\n")..at("\nREPORT\n")];
@@ -775,8 +777,8 @@ fn a_failed_design_is_settled_before_it_is_released() {
     );
     // The failed bullet: the failure, then SETTLED, then reopen and release.
     let fail = &designing[failed..];
-    let tagged = at_in(fail, "`jkb task tag set <uid> design-failed={{owner}}`");
-    let settled = at_in(fail, "`jkb task tag set <uid> swarm-settled={{owner}}`");
+    let tagged = at_in(fail, "`jkb task tag set <uid> design-failed={{run}}`");
+    let settled = at_in(fail, "`jkb task tag set <uid> swarm-settled={{run}}`");
     let open = at_in(fail, "`jkb task set <uid> --status open`");
     let release = at_in(fail, "`jkb task release <uid> --owner '{{owner}}'`");
     assert!(
@@ -790,12 +792,12 @@ fn a_failed_design_is_settled_before_it_is_released() {
         "{designing}"
     );
     let report = &coord[at("\nREPORT\n")..];
-    assert!(report.contains("`jkb query --global 'kind:task tag:design-failed={{owner}}'`"));
+    assert!(report.contains("`jkb query --global 'kind:task tag:design-failed={{run}}'`"));
 }
 
 /// Attempts are counted per run, like `swarm-settled=`: a bare count an earlier run left on a task
 /// gave the next run's group up early and misled its compaction rebuild. Every attempt tag names the
-/// run's owner, and the value is one the query parser reads back.
+/// run key, and the value is one the query parser reads back.
 #[test]
 fn the_coordinator_counts_attempts_per_run() {
     let agents = packaged().unwrap();
@@ -806,29 +808,29 @@ fn the_coordinator_counts_attempts_per_run() {
         .def
         .template;
     let at = |s: &str| coord.find(s).unwrap_or_else(|| panic!("{s}"));
-    assert!(coord.contains("`jkb task tag set <uid> swarm-attempt={{owner}}/<n>`"));
+    assert!(coord.contains("`jkb task tag set <uid> swarm-attempt={{run}}/<n>`"));
     let uses: Vec<_> = coord.match_indices("swarm-attempt=").collect();
     assert!(uses.len() >= 3, "{uses:?}");
     for (i, _) in uses {
         assert!(
-            coord[i + "swarm-attempt=".len()..].starts_with("{{owner}}/"),
+            coord[i + "swarm-attempt=".len()..].starts_with("{{run}}/"),
             "an attempt count not keyed on the run: {}",
             &coord[i..(i + 40).min(coord.len())]
         );
     }
     let give_up = &coord[at("6. GIVING UP AND RELEASING")..at("\nNEVER\n")];
-    assert!(give_up.contains("swarm-attempt={{owner}}/"), "{give_up}");
+    assert!(give_up.contains("swarm-attempt={{run}}/"), "{give_up}");
     assert!(
-        give_up.contains("another owner's tag\ncounts as 0"),
+        give_up.contains("another run's tag\ncounts as 0"),
         "{give_up}"
     );
     let continuing = &coord[at("\nCONTINUING\n")..at("\nREPORT\n")];
     assert!(
-        continuing.contains("swarm-attempt={{owner}}/<n>"),
+        continuing.contains("swarm-attempt={{run}}/<n>"),
         "{continuing}"
     );
     assert!(
-        continuing.contains("another owner is an earlier run's"),
+        continuing.contains("another run key is an earlier run's"),
         "{continuing}"
     );
     let q = crate::query::parse("tag:swarm-attempt=box:1/2").unwrap();
@@ -967,10 +969,13 @@ fn the_slash_command_reads_the_frontier_by_phase_with_a_designer_budget() {
     assert!(md.contains("- `--designers <n>` → `DESIGNERS=<n>`"));
     assert!(md.contains("Default 3; `0` designs nothing."));
     assert!(md.contains("A paused group's redesign (below) is\n  exempt"));
-    assert!(md.contains("(tagged `swarm-designed=<owner>`, and not\n  `design-failed=<owner>`: a failed design gets no second designer; a re-design uses no\n  budget, so this read is never limited by it)"));
+    assert!(md.contains("(tagged `swarm-designed=<run key>`, and not\n  `design-failed=<run key>`: a failed design gets no second designer; a re-design uses no\n  budget, so this read is never limited by it)"));
     assert!(md.contains("with the tasks on its\n  branch in its group"));
     assert!(md.contains("(always\n  started, whatever the designer budget has left)"));
     assert!(md.contains("--var designers=\"${DESIGNERS:-3}\""));
+    // The bookkeeping tags carry a run key of their own, never the claim owner (the Claims design).
+    assert!(md.contains("echo \"RUN=$CLAUDE_CODE_SESSION_ID@$(date +%s)\""));
+    assert!(md.contains("--var run=\"$RUN\""));
     assert!(md.contains(
         "the designer budget (`DESIGNERS`), how many tasks at `design` the gate holds back"
     ));
@@ -1092,7 +1097,7 @@ fn every_filing_instruction_names_a_step() {
     for needle in [
         "place.step.uid",
         "--under step:inbox@",
-        "swarm-settled={{owner}}",
+        "swarm-settled={{run}}",
     ] {
         assert!(section.contains(needle), "FILING FOLLOW-UPS: {needle}");
     }

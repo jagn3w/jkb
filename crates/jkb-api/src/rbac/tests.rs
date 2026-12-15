@@ -2314,9 +2314,9 @@ fn a_claim_inherits_the_strategy_of_the_session_its_ticket_names_never_its_owner
         json!({ "op": "task.set", "uid": bound, "priority": 2 }),
     );
 
-    // s2 names s1 as the owner, four ways, and s1's bound agent once. A ticketed `task.claim` is its
-    // own session's, so those are refused; the worktree claim `task.start` and `task.take` may name
-    // keeps its meaning, and is taken — and in every case nothing is inherited.
+    // s2 names s1 as the owner, four ways, and s1's bound agent once: a ticketed call's claim is its
+    // own session's (a worktree claim only when s2 opened it), so each is refused, and nothing is
+    // inherited.
     let s2 = mint("s2", None, "t-2");
     let claimed = add(&kb.op, "claimed");
     refused(
@@ -2328,13 +2328,13 @@ fn a_claim_inherits_the_strategy_of_the_session_its_ticket_names_never_its_owner
         json!({ "op": "task.claim", "uid": claimed, "owner": "claude-session:s1" }),
     );
     let started = add(&kb.op, "started");
-    ok(
+    refused(
         &s2,
         json!({ "op": "task.start", "uid": started, "take": { "owner": s1_owner },
                 "place": place("feat/started") }),
     );
     let taken = add(&kb.op, "taken");
-    ok(
+    refused(
         &s2,
         json!({ "op": "task.take", "uid": taken, "take": { "owner": s1_owner },
                 "place": place("feat/taken") }),
@@ -2504,20 +2504,24 @@ fn a_ticketed_claim_is_owned_by_its_claude_session_whatever_owner_it_names() {
 }
 
 /// The claim `task.start` and `task.take` take through an attested call is held to the ticket too:
-/// its session's owner, or the `session:` worktree claim `jkb task work` takes, which keeps its
-/// meaning — a subagent's included, whose recorded opener is its own session id, not its ticket's.
+/// its session's owner, or the `session:` worktree claim `jkb task work` takes when its opener is
+/// the ticket's session — a subagent's included, whose `CLAUDE_CODE_SESSION_ID` is its parent's. A
+/// worktree claim naming another session's opener, or none, is refused; `task.release` frees the
+/// worktree claim it took, so `jkb task work`'s failure paths do not leak it.
 #[test]
-fn a_ticketed_start_or_take_claims_as_its_session_or_as_a_worktree_session() {
+fn a_ticketed_start_or_take_claims_as_its_session_or_as_its_own_worktree_session() {
     let at = Attested::new();
     let op = &at.kb.op;
     let place = |branch: &str| json!({ "branch": branch, "repo": "proj", "onto": "batch" });
     let main = at.mint("sess-1", None, "t-1");
     let started = add(op, "started");
-    refused(
-        &main,
-        json!({ "op": "task.start", "uid": started, "take": { "owner": "h:9" },
-                "place": place("feat/started") }),
-    );
+    for owner in ["h:9", "session:12@sess-2:/tmp/wt", "session:12:/tmp/wt"] {
+        refused(
+            &main,
+            json!({ "op": "task.start", "uid": started, "take": { "owner": owner },
+                    "place": place("feat/started") }),
+        );
+    }
     ok(
         &main,
         json!({ "op": "task.start", "uid": started, "take": { "owner": "claude-session:sess-1" },
@@ -2528,12 +2532,19 @@ fn a_ticketed_start_or_take_claims_as_its_session_or_as_a_worktree_session() {
         Some("claude-session:sess-1")
     );
     let taken = add(op, "taken");
-    for owner in ["claude-session:sess-2", "agent:x", "h:9"] {
+    for owner in [
+        "claude-session:sess-2",
+        "agent:x",
+        "h:9",
+        "session:12@sess-2:/tmp/wt",
+        "session:12:/tmp/wt",
+    ] {
         refused(
             &main,
             json!({ "op": "task.take", "uid": taken, "take": { "owner": owner },
                     "place": place("feat/taken") }),
         );
+        assert_eq!(at.holder(&taken), None, "{owner}");
     }
     ok(
         &main,
@@ -2544,18 +2555,35 @@ fn a_ticketed_start_or_take_claims_as_its_session_or_as_a_worktree_session() {
         at.holder(&taken).as_deref(),
         Some("session:12@sess-1:/tmp/wt")
     );
+
+    // A subagent's `jkb task work`: its opener is the ticket's session, and it releases what it took.
     let sub_taken = add(op, "a subagent's session");
     let sub = at.mint("sess-1", Some("ag-8"), "t-2");
     ok(
         &sub,
         json!({ "op": "task.take", "uid": sub_taken,
-                "take": { "owner": "session:13@sub-own-id:/tmp/wt2" },
+                "take": { "owner": "session:13@sess-1:/tmp/wt2" },
                 "place": place("feat/sub") }),
     );
     assert_eq!(
         at.holder(&sub_taken).as_deref(),
-        Some("session:13@sub-own-id:/tmp/wt2")
+        Some("session:13@sess-1:/tmp/wt2")
     );
+    // Another session cannot release that worktree claim by naming it.
+    let other = at.mint("sess-2", None, "t-3");
+    refused(
+        &other,
+        json!({ "op": "task.release", "uid": sub_taken, "owner": "session:13@sess-1:/tmp/wt2" }),
+    );
+    assert!(at.holder(&sub_taken).is_some());
+    match ok(
+        &sub,
+        json!({ "op": "task.release", "uid": sub_taken, "owner": "session:13@sess-1:/tmp/wt2" }),
+    ) {
+        Response::Released { released } => assert!(released),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(at.holder(&sub_taken), None);
 }
 
 /// A session's strategy is the operator's to choose, as a task's is (`workflow.set`): the container's

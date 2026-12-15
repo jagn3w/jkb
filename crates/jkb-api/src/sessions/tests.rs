@@ -1109,3 +1109,39 @@ fn the_start_refusal_is_the_machines_verdict_on_the_state() {
         "another owner's claim is the guard's to judge at the write"
     );
 }
+
+/// A take never frees a Claude session's claim on the caller's word: displacing it needs the
+/// registry to show that session ended — while it runs, or while nothing is known of it, the take is
+/// refused and the claim stays.
+#[test]
+fn a_take_displaces_a_claude_session_s_claim_only_once_the_registry_shows_it_ended() {
+    use jkb_core::claude_session::{ended, started, Process};
+    let db = Db::open_in_memory().unwrap();
+    let b = LocalBackend::new(db.clone());
+    let uid = add(&b, "held by a session");
+    let holder = "claude-session:s-a";
+    assert!(start(&b, &uid, holder, None).unwrap());
+    let p = || Process {
+        session: "s-a",
+        pid: "7",
+        instance: "h",
+    };
+    for (live, why) in [(false, "unknown"), (true, "live")] {
+        if live {
+            db.write_txn("t", move |c, m| {
+                started(c, m, &p(), "/w", "startup", 1).map(|_| ())
+            })
+            .unwrap();
+        }
+        let e = start(&b, &uid, "box:9", Some(holder)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+        assert!(e.message.contains(why), "{e:?}");
+        assert_eq!(facts(&b, &uid).claim.as_deref(), Some(holder));
+    }
+    // Its own re-take is not a displacement.
+    assert!(start(&b, &uid, holder, Some(holder)).unwrap());
+    db.write_txn("t", move |c, m| ended(c, m, &p(), "other", 2).map(|_| ()))
+        .unwrap();
+    assert!(start(&b, &uid, "box:9", Some(holder)).unwrap());
+    assert_eq!(facts(&b, &uid).claim.as_deref(), Some("box:9"));
+}

@@ -2187,11 +2187,11 @@ pub(crate) fn task_on(tasks: &[BranchTask]) -> Option<&BranchTask> {
 ///
 /// Refused only when both are established: the opener is `live` in the registry, and so is the
 /// session asking. A process with no session of its own (a person at a terminal) and a session the
-/// registry does not know are let through, as before. That second case includes a subagent: it has an
-/// id of its own (measured: `CLAUDE_CODE_SESSION_ID` differs from its parent's, and
-/// `CLAUDE_CODE_CHILD_SESSION` is set in top-level sessions' shells too, so it tells nothing apart), and
-/// refusing one would refuse its own parent's work. Whether a subagent's start ever reaches the
-/// registry is not measured; if it does, a subagent resuming its parent's checkout is refused.
+/// registry does not know are let through, as before. A subagent is neither: its
+/// `CLAUDE_CODE_SESSION_ID` is its parent's (measured 2026-12-15: a reviewer subagent's was its
+/// coordinator's session, and its ticket was bound under it), so resuming its parent's checkout is
+/// `mine == opener` and is let through. (An earlier note here said a subagent's id was its own; that
+/// measurement was wrong.)
 fn refuse_a_running_opener(kb: &Kb<'_>, uid: &str, held: &str, worktree: &Path) -> Result<()> {
     let prev = AgentId::parse(held);
     let Some(opener) = prev.opened_by() else {
