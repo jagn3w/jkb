@@ -32,7 +32,7 @@ import { SessionRegistry, type RegistryNotice } from "../design/registry";
 import { inFlight } from "../design/approve";
 import { ReviewBar } from "../design/ReviewBar";
 import { ReviewChanges } from "../design/ReviewChanges";
-import { approveAll, approveChange, sendBackChange, type ReviewAction } from "../design/reviewActions";
+import { approveAll, approveChange, requestChanges, requestChangesAll, undoChange, type ReviewAction } from "../design/reviewActions";
 import { TasksView } from "../design/TasksView";
 import { UnplannedView } from "../design/UnplannedView";
 import { useUnplanned } from "../design/useUnplanned";
@@ -259,11 +259,16 @@ function DesignView({
   const changes = useMemo(() => (current === undefined ? undefined : reviewItems(current.text, current.spans)), [current]);
   const [reviewBusy, setReviewBusy] = useState(false);
   const [reviewFlight] = useState(() => inFlight(setReviewBusy));
-  const review = (act: (args: ReviewAction) => Promise<unknown>): void => {
-    if (current === undefined || reviewFlight.busy) return;
+  /** Run one review action against the answer on screen; whether it was done. */
+  const review = async (act: (args: ReviewAction) => Promise<boolean>): Promise<boolean> => {
+    if (current === undefined || reviewFlight.busy) return false;
     const args: ReviewAction = { design: design.uid, base: current.version, op: (r) => window.jkb.op(r), onNotice, onBusy: reviewFlight.track() };
-    // Whatever it did — or why not, a change edited since included — the list is read again.
-    void act(args).finally(() => void session?.pull());
+    try {
+      return await act(args);
+    } finally {
+      // Whatever it did — or why not, a change edited since included — the list is read again.
+      void session?.pull();
+    }
   };
   const showChange = (item: ReviewItem): void => {
     const v = editor.current;
@@ -436,9 +441,11 @@ function DesignView({
                 items={changes}
                 busy={reviewBusy}
                 onShow={showChange}
-                onApprove={(item) => review((a) => approveChange({ ...a, item }))}
-                onSendBack={(item) => review((a) => sendBackChange({ ...a, item }))}
-                onApproveAll={() => review(approveAll)}
+                onApprove={(item) => void review((a) => approveChange({ ...a, item }))}
+                onRequestChanges={(item, note) => review((a) => requestChanges({ ...a, item, note }))}
+                onUndo={(item, note) => review((a) => undoChange({ ...a, item, note }))}
+                onApproveAll={() => void review(approveAll)}
+                onRequestChangesAll={(note) => review((a) => requestChangesAll({ ...a, note }))}
                 onClose={() => setReviewing(false)}
               />
             )}

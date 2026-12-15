@@ -1,16 +1,32 @@
-// *Review changes*' actions (D53.5, "The operator reviews changes, not spans"): approve one change,
-// send one back, or approve every change read — each against the version the list was read in, so
-// an approval is of the words on screen, never of the latest. Pure steps over the op seam, so each
-// way they can end is tested without React. Each ends with exactly one notice, and none names a
-// span: the reviewer reviews words.
+// *Review changes*' actions (D53.5, "The operator reviews changes, not spans", and "Pushing back on a
+// change is a comment, not a revert"): approve a change, request changes on it (the text left as
+// written, a comment thread started on it), or undo it (back to its approved words, or new text
+// removed) — one at a time, or approve or request changes on every change read, each in one write.
+// Each runs against the version the list was read in, so it acts on the words on screen, never the
+// latest. Pure steps over the op seam, so each way they can end is tested without React. Each ends
+// with exactly one notice, and none names a span: the reviewer reviews words.
 
-import { decodeDesignSettled, designOps, type DesignSettled, type OpRequest, type ReviewItem } from "@jkb/core";
+import {
+  decodeDesignPushed,
+  decodeDesignSettled,
+  decodeDesignSpan,
+  designOps,
+  pushTarget,
+  threadOps,
+  type DesignPushed,
+  type DesignSettled,
+  type OpRequest,
+  type Outcome,
+  type OpResponse,
+  type ReviewItem,
+} from "@jkb/core";
 
 import { settle, type Doing, type Notice, type Op } from "./approve";
 
 export const APPROVING_CHANGE: Doing = { during: "the approval was being sent", verb: "approve the change" };
 export const APPROVING_ALL: Doing = { during: "the approval was being sent", verb: "approve the changes" };
-export const SENDING_BACK: Doing = { during: "the change was being sent back", verb: "send the change back" };
+export const REQUESTING: Doing = { during: "the request for changes was being sent", verb: "request changes" };
+export const UNDOING: Doing = { during: "the undo was being sent", verb: "undo the change" };
 
 export interface ReviewAction {
   /** The design. */
@@ -29,10 +45,10 @@ function warned(s: DesignSettled): string {
   return w.length === 0 ? "" : ` ${w.join(" ")}`;
 }
 
-async function run(args: ReviewAction, doing: Doing, request: OpRequest): Promise<DesignSettled | undefined> {
+async function run<T>(args: ReviewAction, doing: Doing, request: OpRequest, decode: (o: Outcome<OpResponse>) => Outcome<T>): Promise<T | undefined> {
   args.onBusy?.(true);
   try {
-    return await settle(async () => decodeDesignSettled(await args.op(request)), doing, args.onNotice);
+    return await settle(async () => decode(await args.op(request)), doing, args.onNotice);
   } finally {
     args.onBusy?.(false);
   }
@@ -40,33 +56,58 @@ async function run(args: ReviewAction, doing: Doing, request: OpRequest): Promis
 
 const ALREADY = "That change was settled already, so nothing was written. The list is read again.";
 
-/** Approve the one change `item` shows, by its handle, as read at `base`. */
-export async function approveChange(args: ReviewAction & { readonly item: ReviewItem }): Promise<DesignSettled | undefined> {
-  const change = args.item.change;
-  if (change === undefined) {
-    args.onNotice("Only a change to approved text is approved on its own here: use Approve all, or select the text and choose Approve.");
-    return undefined;
+/**
+ * Approve the change `item` shows, as read at `base`: a change to approved text by its handle, new
+ * text by approving exactly its words.
+ */
+export async function approveChange(args: ReviewAction & { readonly item: ReviewItem }): Promise<boolean> {
+  const { item } = args;
+  if (item.change === undefined) {
+    const span = await run(args, APPROVING_CHANGE, threadOps.approveSelection(args.design, args.base, item.from, item.to), decodeDesignSpan);
+    if (span !== undefined) args.onNotice("Approved the new text.");
+    return span !== undefined;
   }
-  const s = await run(args, APPROVING_CHANGE, designOps.approveChanges(args.design, args.base, change.handle));
+  const s = await run(args, APPROVING_CHANGE, designOps.approveChanges(args.design, args.base, item.change.handle), decodeDesignSettled);
   if (s !== undefined) args.onNotice(s.already ? ALREADY : `Approved the change.${warned(s)}`);
-  return s;
-}
-
-/** Send the one change `item` shows back, as read at `base`: its words as they were approved. */
-export async function sendBackChange(args: ReviewAction & { readonly item: ReviewItem }): Promise<DesignSettled | undefined> {
-  const change = args.item.change;
-  if (change === undefined) {
-    args.onNotice("Only a change to approved text can be sent back: new text has no approved words to go back to.");
-    return undefined;
-  }
-  const s = await run(args, SENDING_BACK, designOps.sendBack(change, args.base));
-  if (s !== undefined) args.onNotice(s.already ? ALREADY : `Sent the change back: the text reads as it was approved.${warned(s)}`);
-  return s;
+  return s !== undefined;
 }
 
 /** Approve every change still pending of those read at `base`, new text included, all or none. */
-export async function approveAll(args: ReviewAction): Promise<DesignSettled | undefined> {
-  const s = await run(args, APPROVING_ALL, designOps.approveChanges(args.design, args.base));
+export async function approveAll(args: ReviewAction): Promise<boolean> {
+  const s = await run(args, APPROVING_ALL, designOps.approveChanges(args.design, args.base), decodeDesignSettled);
   if (s !== undefined) args.onNotice(s.already ? "Nothing to approve: every change you read is settled already." : `Approved every change you read.${warned(s)}`);
-  return s;
+  return s !== undefined;
+}
+
+const threadsSaid = (p: DesignPushed): number => p.threads?.length ?? 0;
+
+/** Request changes on the change `item` shows: the text stays as written, and a thread holds `note`. */
+export async function requestChanges(args: ReviewAction & { readonly item: ReviewItem; readonly note: string }): Promise<boolean> {
+  const p = await run(args, REQUESTING, designOps.requestChanges(args.design, args.base, pushTarget(args.item), args.note), decodeDesignPushed);
+  if (p !== undefined) args.onNotice(p.already ? ALREADY : "Requested changes: the text is left as written, and a comment thread asks for them.");
+  return p !== undefined;
+}
+
+/** Request changes on every change read at `base`, each given a thread holding `note`, all or none. */
+export async function requestChangesAll(args: ReviewAction & { readonly note: string }): Promise<boolean> {
+  const p = await run(args, REQUESTING, designOps.requestChanges(args.design, args.base, undefined, args.note), decodeDesignPushed);
+  if (p !== undefined) {
+    const n = threadsSaid(p);
+    args.onNotice(
+      p.already
+        ? "Nothing to ask about: every change you read is settled already."
+        : `Requested changes on ${n === 1 ? "1 change" : `${n} changes`}: the text is left as written, with a comment thread on each.`,
+    );
+  }
+  return p !== undefined;
+}
+
+/** Undo the change `item` shows: back to its approved words, or new text removed; `note` a thread. */
+export async function undoChange(args: ReviewAction & { readonly item: ReviewItem; readonly note: string }): Promise<boolean> {
+  const p = await run(args, UNDOING, designOps.undoChange(args.design, args.base, pushTarget(args.item), args.note), decodeDesignPushed);
+  if (p !== undefined) {
+    const what = args.item.change === undefined ? "Removed the new text." : "Undid the change: the text reads as it was approved.";
+    args.onNotice(p.already ? ALREADY : threadsSaid(p) > 0 ? `${what} Your note is a comment thread beside it.` : what);
+  }
+  return p !== undefined;
 }

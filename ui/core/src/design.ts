@@ -93,7 +93,7 @@ export interface MoveEnd {
 
 /**
  * `jkb_api::designs::Change`: a pending change to approved text. `handle` names it as one token for
- * `design.approve_changes`; `span` and `word` name it for `design.send_back`. Neither is shown: the
+ * `design.approve_changes`; `span` and `word` are its two halves. Neither is shown: the
  * reviewer reviews words, never spans.
  */
 export interface Change {
@@ -215,14 +215,45 @@ export const designOps = {
     base,
     ...(change === undefined ? {} : { change }),
   }),
-  /** Send one change back, as read at `base`: its added words deleted, its removed words written back. */
-  sendBack: (change: Pick<Change, "span" | "word">, base: string) => ({
-    op: "design.send_back",
-    span: change.span,
-    change: change.word,
+  /**
+   * Request changes, as read at `base`: the text is left as written, and a comment thread holding
+   * `note` starts on the change `target` names — or, without one, on every change read.
+   */
+  requestChanges: (uid: string, base: string, target?: PushTarget, note?: string) => ({
+    op: "design.request_changes",
+    uid,
     base,
+    ...(target ?? {}),
+    ...(note === undefined || note.trim() === "" ? {} : { note }),
+  }),
+  /**
+   * Undo the change `target` names, as read at `base`: back to its approved words, or new text
+   * removed; a `note` becomes a comment thread on what is left.
+   */
+  undoChange: (uid: string, base: string, target: PushTarget, note?: string) => ({
+    op: "design.undo_change",
+    uid,
+    base,
+    ...target,
+    ...(note === undefined || note.trim() === "" ? {} : { note }),
   }),
 } as const;
+
+/**
+ * What a push-back names: a change to approved text by its handle, or new text by its UTF-16 range
+ * in the version read.
+ */
+export type PushTarget = { readonly change: string } | { readonly start: number; readonly end: number };
+
+/** `jkb_api::designs::Pushed`: what `design.request_changes` and `design.undo_change` did. */
+export interface DesignPushed {
+  /** Nothing read was pending any more, and nothing was written. */
+  readonly already: boolean;
+  /** The comment threads it started. */
+  readonly threads?: readonly string[];
+  /** The text write an undo made. */
+  readonly written?: DesignWritten;
+}
 
 // ---- decoding answers -------------------------------------------------------------------------
 
@@ -373,6 +404,17 @@ export function decodeDesignWritten(o: Outcome<OpResponse>): Outcome<DesignWritt
 }
 
 const isStrings = (v: unknown): boolean => v === undefined || (Array.isArray(v) && v.every(isString));
+
+/** What pushing back on a change did (`design.request_changes`, `design.undo_change`). */
+export function decodeDesignPushed(o: Outcome<OpResponse>): Outcome<DesignPushed> {
+  return field(
+    o,
+    "design_pushed",
+    (r) => r["pushed"],
+    (v): v is DesignPushed =>
+      isObject(v) && typeof v["already"] === "boolean" && isStrings(v["threads"]) && (v["written"] === undefined || isWritten(v["written"])),
+  );
+}
 
 /** What settling a change did (`design.approve_changes`, `design.send_back`). */
 export function decodeDesignSettled(o: Outcome<OpResponse>): Outcome<DesignSettled> {

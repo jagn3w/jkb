@@ -201,10 +201,37 @@ pub fn start(
              them again",
         ));
     }
-    let quote = super::slice(&read.text(), s, e);
+    let thread = start_in(
+        conn,
+        meta,
+        (design, uid),
+        (&read, &now_doc),
+        (s, e),
+        by,
+        &text,
+    )?;
+    show(conn, &thread)
+}
+
+/// Start a thread on UTF-16 `[s, e)` of `on` — the version read, or a document a write in this
+/// same transaction has just made — merging its anchors into `now`, the design's document, with
+/// `text` (non-empty) as its first comment by `by`. Answers the thread's uid. What starts a thread
+/// in the same write as something else (*Request changes*, *Undo* with a note) starts it here, so
+/// there is one way a thread is made.
+pub(super) fn start_in(
+    conn: &Connection,
+    meta: &WriteMeta,
+    (design, uid): (ItemId, &str),
+    (on, now_doc): (&Crdt, &Crdt),
+    (s, e): (u32, u32),
+    by: &str,
+    text: &str,
+) -> Result<String> {
+    let text = clean(text)?;
+    let quote = super::slice(&on.text(), s, e);
     let thread = mint("thread", &quote)?;
     let ((), update) =
-        read.change_threads(|txn, body, threads| Crdt::anchor(txn, body, threads, &thread, s, e))?;
+        on.change_threads(|txn, body, threads| Crdt::anchor(txn, body, threads, &thread, s, e))?;
     let update = update.ok_or_else(|| invalid("anchoring the thread wrote nothing"))?;
     now_doc.apply(&update)?;
     let id = item::upsert(
@@ -229,7 +256,7 @@ pub fn start(
     append_row(conn, meta, design, uid, &update)?;
     add_comment(conn, meta, id, by, &text)?;
     announce(conn, meta, uid, &thread, "started")?;
-    show(conn, &thread)
+    Ok(thread)
 }
 
 /// Reply `text` in `thread`, as `by`. A resolved thread takes no reply until it is reopened by a

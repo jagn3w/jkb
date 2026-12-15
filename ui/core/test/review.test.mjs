@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { decodeDesignDoc, decodeDesignSettled, designOps, reviewItems, sentenceAround } from "../dist/index.js";
+import { decodeDesignDoc, decodeDesignPushed, decodeDesignSettled, designOps, pushTarget, reviewItems, sentenceAround } from "../dist/index.js";
 
 /** An approved span over `start`..`end` of `text`, its pieces given or one APPROVED piece. */
 const span = (uid, text, start, end, over = {}) => ({
@@ -208,10 +208,26 @@ test("changes and their handles decode from design.cat, and a daemon older than 
   assert.ok(!decodeDesignDoc({ ok: true, value: { result: "design_text", design: { ...doc, spans: [bad] } } }).ok);
 });
 
-test("approving and sending back are the change ops, by handle and by span and word", () => {
+test("approving, requesting changes and undoing are the change ops, by handle or by new text's range", () => {
   assert.deepEqual(designOps.approveChanges("design:x", "1.v", "k1.7.3"), { op: "design.approve_changes", uid: "design:x", base: "1.v", change: "k1.7.3" });
   assert.deepEqual(designOps.approveChanges("design:x", "1.v"), { op: "design.approve_changes", uid: "design:x", base: "1.v" });
-  assert.deepEqual(designOps.sendBack({ span: "span:k1", word: "7.3" }, "1.v"), { op: "design.send_back", span: "span:k1", change: "7.3", base: "1.v" });
+  assert.deepEqual(designOps.requestChanges("design:x", "1.v", { change: "k1.7.3" }, "Why?"), {
+    op: "design.request_changes",
+    uid: "design:x",
+    base: "1.v",
+    change: "k1.7.3",
+    note: "Why?",
+  });
+  // On all of them, and a blank note is no note: the thread then says changes were requested.
+  assert.deepEqual(designOps.requestChanges("design:x", "1.v", undefined, "  "), { op: "design.request_changes", uid: "design:x", base: "1.v" });
+  assert.deepEqual(designOps.undoChange("design:x", "1.v", { start: 4, end: 9 }), { op: "design.undo_change", uid: "design:x", base: "1.v", start: 4, end: 9 });
+  const text = "It writes via the daemon.\n\nNew.";
+  const at = text.indexOf("the daemon");
+  const items = reviewItems(text, [replaced("span:k1", text.slice(0, 25), at, "ops", "the daemon")]);
+  assert.deepEqual(items.map(pushTarget), [{ change: `k1.7.${at}` }, { start: text.indexOf("New."), end: text.length }]);
+  const pushed = decodeDesignPushed({ ok: true, value: { result: "design_pushed", pushed: { already: false, threads: ["thread:a"] } } });
+  assert.ok(pushed.ok && pushed.value.threads[0] === "thread:a");
+  assert.ok(!decodeDesignPushed({ ok: true, value: { result: "design_settled", settled: { already: true } } }).ok);
   const settled = decodeDesignSettled({ ok: true, value: { result: "design_settled", settled: { already: true } } });
   assert.ok(settled.ok && settled.value.already);
   assert.ok(!decodeDesignSettled({ ok: true, value: { result: "design_span", span: {} } }).ok);

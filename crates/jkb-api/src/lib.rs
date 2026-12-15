@@ -1331,6 +1331,51 @@ pub enum Request {
         /// The version token the change was read at. Refused when the change differs now.
         base: String,
     },
+    /// Request changes on a change (D53.5, "Pushing back on a change is a comment, not a revert"):
+    /// the text is left as written and stays pending, and a comment thread holding `note` starts on
+    /// it in the same write ([`designs::request_changes`]). Without `change`, `start` and `end`:
+    /// on every change still pending of those read at `base`, all in one write or none.
+    #[serde(rename = "design.request_changes")]
+    DesignRequestChanges {
+        /// The design.
+        uid: String,
+        /// The version token the changes were read at.
+        base: String,
+        /// One change to approved text, by its handle (`design.cat`'s `changes[].handle`) …
+        #[serde(default)]
+        change: Option<String>,
+        /// … or new text, by its UTF-16 start in the version read …
+        #[serde(default)]
+        start: Option<u32>,
+        /// … and end.
+        #[serde(default)]
+        end: Option<u32>,
+        /// The reviewer's note; a thread says "Changes requested." without one.
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /// Undo a change: write it back to its approved words, or remove new text, as an ordinary text
+    /// write; a `note` becomes a comment thread on what is left, in the same write
+    /// ([`designs::undo_change`]).
+    #[serde(rename = "design.undo_change")]
+    DesignUndoChange {
+        /// The design.
+        uid: String,
+        /// The version token the change was read at. Refused when it differs now.
+        base: String,
+        /// A change to approved text, by its handle …
+        #[serde(default)]
+        change: Option<String>,
+        /// … or new text, by its UTF-16 start in the version read …
+        #[serde(default)]
+        start: Option<u32>,
+        /// … and end.
+        #[serde(default)]
+        end: Option<u32>,
+        /// The reviewer's note: starting a thread is the operator's, so a note asks for it.
+        #[serde(default)]
+        note: Option<String>,
+    },
     /// Stage an approved span into a plan step ([`designs::stage`]).
     #[serde(rename = "design.stage")]
     DesignStage {
@@ -2275,6 +2320,8 @@ impl Request {
         "design.approve_change",
         "design.approve_changes",
         "design.send_back",
+        "design.request_changes",
+        "design.undo_change",
         "design.stage",
         "design.plan_create",
         "design.plan_step",
@@ -2438,6 +2485,8 @@ impl Request {
             Self::DesignApproveChange { .. } => "design.approve_change",
             Self::DesignApproveChanges { .. } => "design.approve_changes",
             Self::DesignSendBack { .. } => "design.send_back",
+            Self::DesignRequestChanges { .. } => "design.request_changes",
+            Self::DesignUndoChange { .. } => "design.undo_change",
             Self::DesignStage { .. } => "design.stage",
             Self::DesignPlanCreate { .. } => "design.plan_create",
             Self::DesignPlanStep { .. } => "design.plan_step",
@@ -2674,6 +2723,8 @@ impl Request {
             | Self::DesignApproveChange { .. }
             | Self::DesignApproveChanges { .. }
             | Self::DesignSendBack { .. }
+            | Self::DesignRequestChanges { .. }
+            | Self::DesignUndoChange { .. }
             | Self::DesignStage { .. }
             | Self::DesignPlanCreate { .. }
             | Self::DesignPlanStep { .. }
@@ -3427,6 +3478,11 @@ pub enum Response {
         /// What it did.
         settled: designs::Settled,
     },
+    /// A `design.request_changes` or `design.undo_change`.
+    DesignPushed {
+        /// What it did.
+        pushed: designs::Pushed,
+    },
     /// A `design.approve` or `design.stage`.
     DesignSpan {
         /// The span after it.
@@ -3642,6 +3698,7 @@ impl Response {
             | Self::DesignThreadList { .. }
             | Self::DesignWritten { .. }
             | Self::DesignSettled { .. }
+            | Self::DesignPushed { .. }
             | Self::DesignSpan { .. }
             | Self::DesignPrompt { .. }
             | Self::DesignWorkPrompt { .. }
@@ -3711,6 +3768,8 @@ impl Response {
             Self::DesignWritten { written } => written.seq.is_some(),
             // An approval announces each span it moved; a send-back stores an update.
             Self::DesignSettled { settled } => !settled.already,
+            // A thread started, and an undo's text write, are each announced on the design's topic.
+            Self::DesignPushed { pushed } => !pushed.already,
             Self::DesignCreated { design } => design.seq > 0,
             // A recorded prompt is announced on its design's topic (D53.6), when it wrote.
             Self::DesignPromptRecorded { wrote, .. } => *wrote,
@@ -5570,6 +5629,53 @@ impl LocalBackend {
                 })?;
                 settled.warnings = designs::end_requests(db, actor, principal, now, &settled.spans);
                 Response::DesignSettled { settled }
+            }
+            Request::DesignRequestChanges {
+                uid,
+                base,
+                change,
+                start,
+                end,
+                note,
+            } => {
+                let target = designs::push_target(change.as_deref(), start, end)?;
+                let who = principal.clone();
+                Response::DesignPushed {
+                    pushed: db.write_txn_with(actor, move |c, m| {
+                        designs::request_changes(
+                            c,
+                            m,
+                            &uid,
+                            &base,
+                            target.as_ref(),
+                            note.as_deref(),
+                            &who,
+                        )
+                    })?,
+                }
+            }
+            Request::DesignUndoChange {
+                uid,
+                base,
+                change,
+                start,
+                end,
+                note,
+            } => {
+                let target =
+                    designs::push_target(change.as_deref(), start, end)?.ok_or_else(|| {
+                        ApiError::with_code(
+                        ErrorCode::Invalid,
+                        "name the change to undo: `change` (its handle), or `start` and `end` for \
+                         new text — there is no undo of every change",
+                    )
+                    })?;
+                let who = principal.clone();
+                Response::DesignPushed {
+                    pushed: db.write_txn_with(actor, move |c, m| {
+                        designs::undo_change(c, m, &uid, &base, &target, note.as_deref(), &who)
+                    })?,
+                }
             }
             Request::DesignSendBack { span, change, base } => Response::DesignSettled {
                 settled: db.write_txn_with(actor, move |c, m| {

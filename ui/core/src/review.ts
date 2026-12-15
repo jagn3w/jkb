@@ -5,7 +5,7 @@
 //! no approval covers yet, from the same `unreviewedPassages` the review bar walks. Pure, so the app
 //! and its tests read the same answers.
 
-import type { Change, Span } from "./design.js";
+import type { Change, PushTarget, Span } from "./design.js";
 import { unreviewedPassages } from "./navigate.js";
 
 /** The other half of a moved change, in its own sentence. */
@@ -24,7 +24,7 @@ export interface ReviewItem {
   readonly key: string;
   /** `change`: an edit to approved words. `new`: text written and never approved. */
   readonly kind: "change" | "new";
-  /** The change, for a `change`: what approving or sending it back names. */
+  /** The change, for a `change`: what approving, requesting changes on or undoing it names. */
   readonly change?: Change;
   /** The range of the document the item is at, to show it in the editor. */
   readonly from: number;
@@ -185,4 +185,12 @@ export function reviewItems(text: string, spans: readonly Span[]): ReviewItem[] 
     });
   }
   return items.sort((a, b) => a.from - b.from || a.to - b.to);
+}
+
+/**
+ * What pushing back on `item` names: a change to approved text by its handle, new text by its range
+ * in the version the list was read in.
+ */
+export function pushTarget(item: ReviewItem): PushTarget {
+  return item.change === undefined ? { start: item.from, end: item.to } : { change: item.change.handle };
 }

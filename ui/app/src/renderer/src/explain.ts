@@ -309,18 +309,25 @@ export const EXPLAIN = {
     },
     /** *Review changes*: every proposed change, each in its sentence. */
     review: {
-      open: "Lists every change to this design still waiting for your review, each in its sentence, to approve or send back.",
+      open: "Lists every change to this design still waiting for your review, each in its sentence, to approve, ask about or undo.",
       count: "Changes waiting for your review: edits to approved text, and new text not yet approved. Added words are underlined and removed words struck through.",
       approveAll:
         "Approves every change listed here, as you see them now, new text included. If any of them changed since this list was read, nothing is approved and you read them again.",
+      requestAll:
+        "Leaves every change listed here as written and still waiting for review, and starts a comment thread on each with your note, so the writer revises them. Nothing in the text changes.",
       approve: "Approves this change as shown: its added words become approved text, and its removed words are gone for good.",
-      sendBack: "Sends this change back: its added words are deleted and its removed words are written back, as they were approved.",
+      approveNew: "Approves this new text exactly as shown: it becomes approved text.",
+      request:
+        "Leaves the text exactly as written and still waiting for review, and starts a comment thread on it with your note, so the writer revises it. Nothing in the text changes.",
+      undo: "Puts the text back as it was approved: the added words are deleted and the removed words written back. A note becomes a comment thread beside it.",
+      undoNew: "Removes this new text from the design. A note becomes a comment thread beside the place it was.",
+      note: "Optional. Your note starts the comment thread the writer answers in.",
       show: "Shows this change in the document.",
       close: "Closes the list of changes.",
-      newText: "Text written here and not yet approved. Approve all approves it; to approve it alone, select it in the document and choose Approve.",
-      moved: "These words were moved from one place to another. Approving or sending back settles both places together.",
+      newText: "Text written here and not yet approved. Approve it, ask for changes to it, or remove it.",
+      moved: "These words were moved from one place to another. Approving or undoing settles both places together.",
       staged:
-        "This change is in text a plan step is building. Until it is approved or sent back, the step shows it as changed, and the step's open tasks are told. Approving it adds it to what the step builds.",
+        "This change is in text a plan step is building. Until it is approved or undone, the step shows it as changed, and the step's open tasks are told. Approving it adds it to what the step builds.",
     },
     previous: "The previous passage still to review.",
     next: (design: string | undefined) => (design === undefined ? "The next passage still to review." : `Opens ${design}, the next design with passages to review.`),

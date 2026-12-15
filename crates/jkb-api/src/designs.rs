@@ -873,6 +873,120 @@ pub fn send_back(
     })
 }
 
+/// What pushing back on a change did (`design.request_changes`, `design.undo_change`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pushed {
+    /// Nothing read is pending any more, and nothing was written.
+    pub already: bool,
+    /// The comment threads it started, one per change (`design.threads` lists them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<String>,
+    /// The text write an undo made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<Written>,
+}
+
+/// The change a push-back names: a handle (`change`), or new text by `start` and `end` in the
+/// version read — or, where the op allows it, neither (every change read).
+///
+/// # Errors
+/// Both named, half a range, or a malformed handle.
+pub fn push_target(
+    change: Option<&str>,
+    start: Option<u32>,
+    end: Option<u32>,
+) -> Result<Option<design::pushback::Target>, ApiError> {
+    use design::pushback::Target;
+    match (change, start, end) {
+        (None, None, None) => Ok(None),
+        (Some(handle), None, None) => {
+            let (span, word) = design::parse_handle(handle)?;
+            Ok(Some(Target::Change { span, word }))
+        }
+        (None, Some(start), Some(end)) => Ok(Some(Target::NewText { start, end })),
+        _ => Err(invalid(
+            "name the change once: `change` (its handle), or `start` and `end` for new text",
+        )),
+    }
+}
+
+/// `design.request_changes`, as `principal`: leave `target` (or, with `None`, every change read at
+/// `base`) as written and start a comment thread on each holding `note`, in one write
+/// ([`design::pushback::request_changes`]).
+///
+/// # Errors
+/// The engine's refusal.
+pub fn request_changes(
+    conn: &Connection,
+    meta: &WriteMeta,
+    uid: &str,
+    base: &str,
+    target: Option<&design::pushback::Target>,
+    note: Option<&str>,
+    principal: &Principal,
+) -> Result<Pushed, ApiError> {
+    Ok(
+        match design::pushback::request_changes(
+            conn,
+            meta,
+            uid,
+            base,
+            target,
+            note,
+            &author(principal),
+        )? {
+            design::Settled::Already => Pushed {
+                already: true,
+                threads: Vec::new(),
+                written: None,
+            },
+            design::Settled::Now(threads) => Pushed {
+                already: false,
+                threads,
+                written: None,
+            },
+        },
+    )
+}
+
+/// `design.undo_change`, as `principal`: write `target` back to its approved words, or remove new
+/// text, its `note` a thread on what is left, in one write ([`design::pushback::undo_change`]).
+///
+/// # Errors
+/// The engine's refusal.
+pub fn undo_change(
+    conn: &Connection,
+    meta: &WriteMeta,
+    uid: &str,
+    base: &str,
+    target: &design::pushback::Target,
+    note: Option<&str>,
+    principal: &Principal,
+) -> Result<Pushed, ApiError> {
+    Ok(
+        match design::pushback::undo_change(
+            conn,
+            meta,
+            uid,
+            base,
+            target,
+            note,
+            &author(principal),
+        )? {
+            design::Settled::Already => Pushed {
+                already: true,
+                threads: Vec::new(),
+                written: None,
+            },
+            design::Settled::Now(u) => Pushed {
+                already: false,
+                threads: u.thread.into_iter().collect(),
+                written: Some(written(u.design, u.written)),
+            },
+        },
+    )
+}
+
 /// An approval, committed, and then the run requests it answered ended: what `design.approve` and
 /// `design.approve_selection` both run, so neither arm can approve without ending them.
 ///

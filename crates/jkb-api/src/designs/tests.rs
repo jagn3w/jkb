@@ -391,6 +391,111 @@ fn a_change_is_approved_or_sent_back_by_its_handle() {
     );
 }
 
+fn pushed(r: Response) -> crate::designs::Pushed {
+    match r {
+        Response::DesignPushed { pushed } => pushed,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// D53.5, "Pushing back on a change is a comment, not a revert", over the wire: requesting changes
+/// starts a thread and leaves the text pending — the operator's, since starting a thread is — on
+/// one change, on new text by its range, or on all of them; an undo is a designer's text write,
+/// and its note (a thread) the operator's.
+#[test]
+fn a_change_is_pushed_back_on_by_a_thread_or_undone() {
+    let kb = Kb::new();
+    let uid = create(&kb.op, "It must never write.");
+    let span = written(ok(
+        &kb.op,
+        json!({ "op": "design.span", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "find": "It must never write." }),
+    ))
+    .span
+    .unwrap();
+    ok(
+        &kb.op,
+        json!({ "op": "design.approve", "span": span, "base": cat(&kb.op, &uid).version }),
+    );
+    ok(
+        &kb.op,
+        json!({ "op": "design.edit", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "edit": { "how": "replace", "find": "never write", "with": "always write" } }),
+    );
+    ok(
+        &kb.op,
+        json!({ "op": "design.edit", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "edit": { "how": "insert_after", "find": "write.", "text": " New words." } }),
+    );
+    let doc = cat(&kb.op, &uid);
+    let c = doc.spans[0].changes[0].clone();
+    let designer = kb.as_role("designer");
+
+    let one = json!({ "op": "design.request_changes", "uid": uid, "base": doc.version,
+                      "change": c.handle, "note": "Why always?" });
+    let e = call(&designer, one.clone()).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Forbidden, "{e:?}");
+    let p = pushed(ok(&kb.op, one));
+    assert_eq!(
+        (p.already, p.threads.len(), p.written.is_none()),
+        (false, 1, true)
+    );
+    assert_eq!(
+        cat(&kb.op, &uid).text,
+        doc.text,
+        "the text is left as written"
+    );
+
+    // New text by its range, in the version read.
+    let start = u32::try_from(doc.text.find("New words.").unwrap()).unwrap();
+    let p = pushed(ok(
+        &kb.op,
+        json!({ "op": "design.request_changes", "uid": uid, "base": doc.version,
+                "start": start, "end": start + 10 }),
+    ));
+    assert_eq!(p.threads.len(), 1);
+    // All of them, in one write: both changes read get a thread each.
+    let p = pushed(ok(
+        &kb.op,
+        json!({ "op": "design.request_changes", "uid": uid, "base": doc.version }),
+    ));
+    assert_eq!(p.threads.len(), 2, "{p:?}");
+    // A handle and a range at once names nothing.
+    let e = call(
+        &kb.op,
+        json!({ "op": "design.request_changes", "uid": uid, "base": doc.version,
+                "change": c.handle, "start": 0, "end": 1 }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+
+    // An undo with a note starts a thread: the operator's. Without one it is a designer's edit.
+    let undo = json!({ "op": "design.undo_change", "uid": uid, "base": doc.version,
+                       "start": start, "end": start + 10, "note": "Not needed." });
+    let e = call(&designer, undo).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Forbidden, "{e:?}");
+    let p = pushed(ok(
+        &designer,
+        json!({ "op": "design.undo_change", "uid": uid, "base": doc.version,
+                "start": start, "end": start + 10 }),
+    ));
+    assert!(p.threads.is_empty() && p.written.is_some(), "{p:?}");
+    let p = pushed(ok(
+        &kb.op,
+        json!({ "op": "design.undo_change", "uid": uid, "base": doc.version,
+                "change": c.handle, "note": "Keep never." }),
+    ));
+    assert_eq!(p.threads.len(), 1);
+    assert_eq!(cat(&kb.op, &uid).text, "It must never write. ");
+    // There is no undo of every change.
+    let e = call(
+        &kb.op,
+        json!({ "op": "design.undo_change", "uid": uid, "base": doc.version }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+}
+
 /// D55.5–6 over the wire: a designer records a doc target and sources, the listing carries both,
 /// and `design.export` answers the generated file — for one design, or every one with a target.
 #[test]

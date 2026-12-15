@@ -38,6 +38,7 @@ pub mod export;
 pub mod lookup;
 pub mod plan;
 pub mod prompts;
+pub mod pushback;
 pub mod threads;
 pub mod tree;
 
@@ -2995,6 +2996,33 @@ pub fn send_back(
     word: &str,
     base: &str,
 ) -> Result<Settled<(String, Written)>> {
+    Ok(match sent_back(conn, meta, span_uid, word, base)? {
+        Settled::Already => Settled::Already,
+        Settled::Now(s) => Settled::Now((s.design_uid, s.written)),
+    })
+}
+
+/// What [`sent_back`] did, with what an *Undo* with a note anchors its thread by.
+struct SentBack {
+    design_uid: String,
+    written: Written,
+    /// The version read, with the write applied: offsets into its text address the result.
+    read: Crdt,
+    /// The design's document after the write.
+    now: Crdt,
+    /// Where the change's removed words were written back in `read`'s text, and how many UTF-16
+    /// units they are (0 for an insertion sent back: nothing is written back, only removed).
+    restored: (u32, u32),
+}
+
+/// [`send_back`], answering what the write left as well.
+fn sent_back(
+    conn: &Connection,
+    meta: &WriteMeta,
+    span_uid: &str,
+    word: &str,
+    base: &str,
+) -> Result<Settled<SentBack>> {
     crdt::parse_word(word)?;
     let Some((_, design, design_uid)) = span_or_gone(conn, span_uid)? else {
         return Ok(Settled::Already);
@@ -3044,6 +3072,22 @@ pub fn send_back(
             .ok_or_else(|| invalid("the moved text is not in the version you read"))?;
         ops.push((s, e - s, String::new()));
     }
+    // The change asked for is the first chosen; the rest are its move's other half. Where its
+    // removed words land once every op is applied: shifted by each op before it.
+    let restored = match ops.first() {
+        Some((at, _, text)) => {
+            let mut shift: i64 = 0;
+            for (o, len, t) in &ops {
+                if o < at {
+                    shift += i64::from(crdt::utf16_len(t)?) - i64::from(*len);
+                }
+            }
+            let at = u32::try_from(i64::from(*at) + shift)
+                .map_err(|_| invalid("the change's place is outside the text"))?;
+            (at, crdt::utf16_len(text)?)
+        }
+        None => (0, 0),
+    };
     // Right to left, so each position still holds when it is reached.
     ops.sort_by_key(|op| std::cmp::Reverse(op.0));
     let ((), update) = read.change(|txn, body, _| {
@@ -3061,7 +3105,7 @@ pub fn send_back(
         return Ok(Settled::Already);
     };
     now.apply(&update)?;
-    commit(
+    let written = commit(
         conn,
         meta,
         (design, &design_uid),
@@ -3069,8 +3113,14 @@ pub fn send_back(
         &before,
         update,
         Write::Edit(None),
-    )
-    .map(|w| Settled::Now((design_uid, w)))
+    )?;
+    Ok(Settled::Now(SentBack {
+        design_uid,
+        written,
+        read,
+        now,
+        restored,
+    }))
 }
 
 /// Approve exactly the words `words` names in design `uid` as read at `base` — the operator's
@@ -3507,3 +3557,5 @@ mod approve_requests_tests;
 
 #[cfg(test)]
 mod by_change_tests;
+#[cfg(test)]
+mod pushback_tests;

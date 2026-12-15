@@ -96,20 +96,16 @@ pub fn approve_design(
     let version = Version::parse(base)?;
     let (now, _) = load(conn, design)?;
     let read = load_base(conn, design, &version, &now)?;
-    let analysed = analyse(conn, design, &read)?;
-    let picks: Vec<(String, String)> = analysed
+    let Pending {
+        changes,
+        proposed,
+        runs,
+    } = pending(conn, design, (&now, &read))?;
+    let picks: Vec<(String, String)> = changes
         .iter()
-        .flat_map(|a| a.view.changes.iter())
         .map(|c| (c.span.clone(), c.word.clone()))
         .collect();
-    let proposed: Vec<String> = analysed
-        .iter()
-        .filter(|a| {
-            a.view.anchored && a.view.start < a.view.end && a.view.state == SpanState::Proposed
-        })
-        .map(|a| a.item.uid.clone())
-        .collect();
-    let runs = new_text(conn, design, &analysed, (&now, &read))?;
+    let proposed: Vec<String> = proposed.into_iter().map(|(uid, _)| uid).collect();
 
     let mut out = ChangesApproved {
         spans: Vec::new(),
@@ -159,6 +155,44 @@ pub fn approve_design(
         return Ok(Settled::Already);
     }
     Ok(Settled::Now(out))
+}
+
+/// Everything pending in `read`, the version a reviewer read, as `approve_design` and
+/// [`super::pushback`] both settle it — one answer, so *Approve all* and *Request changes on all*
+/// cannot disagree about what "all" is.
+pub(super) struct Pending {
+    /// Each pending change of an approved span, as read (offsets into `read`).
+    pub changes: Vec<Change>,
+    /// Each span reading PROPOSED in `read`, with its range there.
+    pub proposed: Vec<(String, (u32, u32))>,
+    /// Each run of new text no span covers in `read` ([`new_text`]).
+    pub runs: Vec<(u32, u32)>,
+}
+
+/// What is pending in `read` (the version read), against `now` ([`Pending`]).
+pub(super) fn pending(
+    conn: &Connection,
+    design: ItemId,
+    (now, read): (&Crdt, &Crdt),
+) -> Result<Pending> {
+    let analysed = analyse(conn, design, read)?;
+    let changes = analysed
+        .iter()
+        .flat_map(|a| a.view.changes.iter().cloned())
+        .collect();
+    let proposed = analysed
+        .iter()
+        .filter(|a| {
+            a.view.anchored && a.view.start < a.view.end && a.view.state == SpanState::Proposed
+        })
+        .map(|a| (a.item.uid.clone(), (a.view.start, a.view.end)))
+        .collect();
+    let runs = new_text(conn, design, &analysed, (now, read))?;
+    Ok(Pending {
+        changes,
+        proposed,
+        runs,
+    })
 }
 
 /// The runs of new text in `read` (the version read): text no span covers there, less each move's

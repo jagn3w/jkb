@@ -357,6 +357,22 @@
   margin: 0;
 }
 
+/* The optional note a request for changes or an undo carries. */
+.review-note {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.review-note-text {
+  font: inherit;
+  color: var(--ink);
+  background: var(--bg);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  padding: var(--space-1) var(--space-2);
+  resize: vertical;
+}
+
 .review-count {
   color: var(--accent-proposed);
   font-weight: 600;

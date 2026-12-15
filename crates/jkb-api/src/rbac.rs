@@ -381,8 +381,10 @@ impl Request {
             | Self::DesignThreadReply { .. }
             | Self::DesignApply { .. }
             | Self::DesignEdit { .. }
-            // Sending a change back is an ordinary text write (D53.5).
+            // Sending a change back is an ordinary text write (D53.5), and so is an undo with no
+            // note; a note starts a thread, which is the operator's (below).
             | Self::DesignSendBack { .. }
+            | Self::DesignUndoChange { note: None, .. }
             | Self::DesignSpan { .. }
             | Self::DesignStage { .. }
             | Self::DesignPlanCreate { .. }
@@ -408,7 +410,10 @@ impl Request {
             | Self::ExecInboxClaim { .. }
             | Self::ExecInboxReport { .. } => OpPermission::Attest,
             // Threads are started and resolved by the operator, who alone approves a selection.
+            // Requesting changes starts a thread on each change; an undo with a note starts one.
             Self::DesignThreadStart { .. }
+            | Self::DesignRequestChanges { .. }
+            | Self::DesignUndoChange { note: Some(_), .. }
             | Self::DesignThreadResolve { .. }
             | Self::DesignApproveSelection { .. }
             // Waiving the review gate is the operator's escape hatch, whoever the strategy lets land.
@@ -524,6 +529,8 @@ impl Request {
             | Self::DesignApply { .. }
             | Self::DesignEdit { .. }
             | Self::DesignSendBack { .. }
+            | Self::DesignRequestChanges { .. }
+            | Self::DesignUndoChange { .. }
             | Self::DesignSpan { .. }
             | Self::DesignStage { .. }
             | Self::DesignPlanCreate { .. }
