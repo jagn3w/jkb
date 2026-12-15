@@ -137,6 +137,9 @@ pub fn claim(conn: &Connection, meta: &WriteMeta, item: ItemId, owner: &str) -> 
             "claimed_at": claimed_at,
         })),
     )?;
+    // A task a session claims with no strategy of its own yet runs the one the operator chose for
+    // that session's work, if any — here, so every claim path pins it (the Sessions design).
+    crate::claude_session::strategy::inherit_by_claimant(conn, meta, owner, item)?;
     Ok(true)
 }
 

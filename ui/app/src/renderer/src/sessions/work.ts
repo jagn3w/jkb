@@ -16,7 +16,7 @@
 // Nothing here decides a phase, a role or a strategy: `session.summary` carries them (Rust's). What is
 // decided here is presentation: order, grouping, wording.
 
-import type { AgentFacts, ExecView, Hold, SessionCard } from "@jkb/core";
+import type { AgentFacts, ExecView, Hold, SessionCard, Strategy, StrategyChange, ToggleFacts } from "@jkb/core";
 
 import type { ReviewOverlay } from "../executions/review";
 import { requestsShown } from "../executions/shown";
@@ -709,7 +709,9 @@ export interface RulesBlock {
 
 /**
  * Rules shows each strategy once, not once per task: the distinct strategies in hold order, each with
- * its tasks; and apart, each task whose strategy cannot be read, with the reason.
+ * its tasks; and apart, each task whose strategy cannot be read, with the reason. A strategy that
+ * came from two places (this session's choice for one task, the app default for another) is two
+ * blocks, so each block names one origin.
  */
 export function rulesOf(holds: readonly Hold[]): { readonly blocks: readonly RulesBlock[]; readonly unreadable: readonly Hold[] } {
   const blocks = new Map<string, { strategy: NonNullable<Hold["strategy"]>; tasks: Hold[] }>();
@@ -719,16 +721,83 @@ export function rulesOf(holds: readonly Hold[]): { readonly blocks: readonly Rul
       unreadable.push(h);
       continue;
     }
-    const b = blocks.get(h.strategy.name);
-    if (b === undefined) blocks.set(h.strategy.name, { strategy: h.strategy, tasks: [h] });
+    const key = `${h.strategy.name}\u0000${h.strategy.from}\u0000${h.strategy.from_session ?? ""}`;
+    const b = blocks.get(key);
+    if (b === undefined) blocks.set(key, { strategy: h.strategy, tasks: [h] });
     else b.tasks.push(h);
   }
   return { blocks: [...blocks.values()], unreadable };
 }
 
-/** A strategy's collapsed line: "design-reviewed · 3 tasks". */
-export function rulesLine(b: RulesBlock): string {
-  return `${b.strategy.name} · ${b.tasks.length === 1 ? "1 task" : `${b.tasks.length} tasks`}`;
+/**
+ * Where a strategy came from, in the words a Rules block names it by, read from `session`'s page:
+ * "this session", "app default", "pinned by you", or "another session" for one pinned by a different
+ * session's choice. A word a newer jkb added is shown as sent.
+ */
+export function fromWords(s: { readonly from: string; readonly from_session: string | null }, session: string): string {
+  switch (s.from) {
+    case "default":
+      return "app default";
+    case "operator":
+      return "pinned by you";
+    case "session":
+      return s.from_session === session ? "this session" : "another session";
+    default:
+      return s.from;
+  }
+}
+
+/** A strategy's collapsed line: "design-reviewed · 3 tasks · this session". */
+export function rulesLine(b: RulesBlock, session: string): string {
+  return `${b.strategy.name} · ${b.tasks.length === 1 ? "1 task" : `${b.tasks.length} tasks`} · ${fromWords(b.strategy, session)}`;
+}
+
+/**
+ * Who approves designs and who lands under a strategy, in plain words for the picker:
+ * "Approves designs: you, coordinator. Lands: you." Empty when the listing carries no toggles (an
+ * older jkb).
+ */
+export function togglesWords(toggles: readonly ToggleFacts[] | undefined): string {
+  if (toggles === undefined) return "";
+  return toggles
+    .map((t) => {
+      const label = t.label.charAt(0).toUpperCase() + t.label.slice(1);
+      return `${label}: ${whoWords(t.roles)}.`;
+    })
+    .join(" ");
+}
+
+/** A picker entry's line: the strategy's name, its sentence, and who approves designs and lands. */
+export function strategyOptionWords(s: Pick<Strategy, "name" | "describe" | "toggles">): string {
+  const who = togglesWords(s.toggles);
+  return who === "" ? `${s.name} — ${s.describe}` : `${s.name} — ${s.describe} ${who}`;
+}
+
+/**
+ * The confirmation before a session's strategy is chosen: how many tasks change and from what, or
+ * that none does now and what its new work will run. `strategy` is `null` for the app default,
+ * shown as `defaultName`.
+ */
+export function strategyConfirmWords(
+  strategy: string | null,
+  defaultName: string,
+  changes: readonly StrategyChange[],
+  session: string,
+): string {
+  const to = strategy === null ? `the app default (${defaultName})` : strategy;
+  const later =
+    strategy === null
+      ? "Tasks it files or claims from now on run the app default."
+      : `Tasks it files or claims from now on, with no strategy of their own, run ${strategy}.`;
+  if (changes.length === 0) return `No task of this session changes now. ${later}`;
+  const counts = new Map<string, number>();
+  for (const c of changes) {
+    const from = `${c.from} (${fromWords({ from: c.from_source, from_session: c.from_session }, session)})`;
+    counts.set(from, (counts.get(from) ?? 0) + 1);
+  }
+  const froms = [...counts].map(([from, n]) => `${n} from ${from}`).join(", ");
+  const tasks = changes.length === 1 ? "1 task" : `${changes.length} tasks`;
+  return `Pin ${to} to ${tasks} of this session that ${changes.length === 1 ? "has" : "have"} not landed: ${froms}. ${later}`;
 }
 
 /** Who holds a toggle, in words, the operator read as "you" (plain ink: red is only for "waiting on you"). */

@@ -212,6 +212,19 @@ pub struct StrategyFacts {
     pub repeated_rounds: u32,
     /// The area those rounds must share: `file` or `directory`.
     pub repeated_scope: String,
+    /// Where it came from ([`wf::PinFrom`]): `default` (the app default), `session` (a session's
+    /// strategy, pinned for [`Self::from_session`]) or `operator` (pinned by hand). `default` from an
+    /// older daemon.
+    #[serde(default = "from_default")]
+    pub from: String,
+    /// The session whose strategy it is, when [`Self::from`] is `session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_session: Option<String>,
+}
+
+/// [`StrategyFacts::from`] when an older daemon sent none.
+fn from_default() -> String {
+    wf::PinFrom::Default.as_str().to_owned()
 }
 
 /// A task a session holds or is bound to.
@@ -320,6 +333,10 @@ pub struct SessionCard {
     pub holds: Vec<Hold>,
     /// Its main agent first, then its subagents by id.
     pub agents: Vec<AgentFacts>,
+    /// The strategy the operator chose for its work ([`crate::claude_session::strategy`]), or
+    /// `None` for the app default (and from an older daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
 }
 
 /// `session.summary`: `hints`' sessions, in the order asked (when `hints` is empty, the live sessions
@@ -396,6 +413,7 @@ fn container_grant(conn: &Connection) -> Result<Option<roles::GrantRow>> {
 }
 
 #[allow(clippy::too_many_arguments)] // one card's inputs, read once for the batch
+#[allow(clippy::too_many_lines)] // one card's facts, each read where it is set
 fn card(
     conn: &Connection,
     bindings: &Bindings,
@@ -511,6 +529,7 @@ fn card(
         prompt: prompt.map(|p| p.uid),
         holds,
         agents,
+        strategy: claude_session::strategy::get(conn, session)?,
     })
 }
 
@@ -640,6 +659,7 @@ fn strategy_facts(conn: &Connection, cur: &wf::Current) -> Result<StrategyFacts>
     let describe =
         wf::describe_of(conn, &cur.source)?.unwrap_or_else(|| wf::undescribed(cur.spec.graph));
     let area = cur.spec.attributes.repeated_area;
+    let from = cur.from();
     Ok(StrategyFacts {
         name,
         pinned,
@@ -652,17 +672,29 @@ fn strategy_facts(conn: &Connection, cur: &wf::Current) -> Result<StrategyFacts>
             .iter()
             .map(|p| p.as_str().to_owned())
             .collect(),
-        toggles: TOGGLES
-            .iter()
-            .map(|t| ToggleFacts {
-                name: t.name.to_owned(),
-                label: t.label.to_owned(),
-                roles: with_operator(cur.spec.toggles.get(t.name)),
-            })
-            .collect(),
+        toggles: toggle_facts(&cur.spec),
         repeated_rounds: area.rounds,
         repeated_scope: area.scope.unit().to_owned(),
+        from: from.as_str().to_owned(),
+        from_session: match from {
+            wf::PinFrom::Session(s) => Some(s),
+            wf::PinFrom::Default | wf::PinFrom::Operator => None,
+        },
     })
+}
+
+/// `spec`'s permission toggles, each with the roles that hold it, the operator first: what the Rules
+/// view and the strategy picker say about who approves designs and who lands.
+#[must_use]
+pub fn toggle_facts(spec: &crate::workflow::strategy::StrategySpec) -> Vec<ToggleFacts> {
+    TOGGLES
+        .iter()
+        .map(|t| ToggleFacts {
+            name: t.name.to_owned(),
+            label: t.label.to_owned(),
+            roles: with_operator(spec.toggles.get(t.name)),
+        })
+        .collect()
 }
 
 /// A toggle's roles with the operator, who always holds it, first and once.

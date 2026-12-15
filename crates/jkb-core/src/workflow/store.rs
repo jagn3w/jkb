@@ -370,6 +370,106 @@ impl Current {
     pub fn pinned(&self) -> bool {
         self.history.iter().any(|r| r.spec.is_some())
     }
+
+    /// Where the strategy it runs came from ([`PinFrom::of`]).
+    #[must_use]
+    pub fn from(&self) -> PinFrom {
+        PinFrom::of(&self.history)
+    }
+}
+
+/// The event of the row a session's strategy pins a task with
+/// ([`crate::claude_session::strategy`]).
+pub const SESSION_STRATEGY_EVENT: &str = "session_strategy";
+
+/// The event of the row the operator pins a task with by hand ([`set_strategy`]).
+pub const SET_STRATEGY_EVENT: &str = "set_strategy";
+
+/// Where a task's strategy came from: what the Sessions tab's Rules blocks name ("app default",
+/// "this session", "pinned by you").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinFrom {
+    /// The app default: nothing pinned yet, a first move's pin of the default, or a session's choice
+    /// of "App default".
+    Default,
+    /// A session's strategy, pinned to the task for that session.
+    Session(String),
+    /// The operator, by hand (`jkb workflow set`).
+    Operator,
+}
+
+impl PinFrom {
+    /// Read from a task's history: the newest row carrying a spec decides, as it decides the
+    /// strategy itself ([`current`]).
+    #[must_use]
+    pub fn of(history: &[WorkflowRow]) -> Self {
+        let Some(row) = history.iter().rev().find(|r| r.spec.is_some()) else {
+            return Self::Default;
+        };
+        let default = row
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("default:"));
+        match row.event.as_str() {
+            SET_STRATEGY_EVENT => Self::Operator,
+            SESSION_STRATEGY_EVENT if !default => row
+                .evidence
+                .as_deref()
+                .and_then(|e| serde_json::from_str::<serde_json::Value>(e).ok())
+                .and_then(|e| e.get("session")?.as_str().map(str::to_owned))
+                .map_or(Self::Default, Self::Session),
+            _ => Self::Default,
+        }
+    }
+
+    /// The stored word: `default`, `session` or `operator`.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Session(_) => "session",
+            Self::Operator => "operator",
+        }
+    }
+}
+
+/// Whether the operator pinned `history`'s task by hand after a session's strategy pinned it: such a
+/// task is never pinned by a session again (the Sessions design).
+#[must_use]
+pub fn hand_pinned_since_session(history: &[WorkflowRow]) -> bool {
+    let session = history
+        .iter()
+        .rposition(|r| r.event == SESSION_STRATEGY_EVENT);
+    let hand = history.iter().rposition(|r| r.event == SET_STRATEGY_EVENT);
+    matches!((session, hand), (Some(s), Some(h)) if h > s)
+}
+
+/// Pin `task` to `spec` (resolved from `source`) for `session`: a row at the current phase, recorded
+/// as the operator's choice (actor `operator`) with the session it was made for in its evidence
+/// (`{"session": <id>}`), which [`PinFrom::of`] reads back. Not the session's own principal
+/// (`session:<id>`): the session did not act, and its history and newest event would count it. The
+/// caller decides whether the task may be pinned ([`crate::claude_session::strategy`]).
+pub(crate) fn pin_for_session(
+    conn: &Connection,
+    meta: &WriteMeta,
+    task: ItemId,
+    session: &str,
+    source: &str,
+    spec: &StrategySpec,
+) -> Result<()> {
+    let phase = current(conn, task)?.phase;
+    append(
+        conn,
+        meta,
+        task,
+        SESSION_STRATEGY_EVENT,
+        Some(phase),
+        phase,
+        &Actor::operator(),
+        Some(source),
+        Some(&spec.to_json()?),
+        Some(&json!({ "session": session }).to_string()),
+    )
 }
 
 /// Who is acting on a workflow: the roles held, and the principal to record.
@@ -700,7 +800,7 @@ pub fn set_strategy(
         conn,
         meta,
         task,
-        "set_strategy",
+        SET_STRATEGY_EVENT,
         Some(phase),
         phase,
         actor,

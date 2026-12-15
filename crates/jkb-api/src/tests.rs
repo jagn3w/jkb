@@ -148,6 +148,11 @@ fn samples() -> Vec<Request> {
             session: "s".into(),
             name: "Mine".into(),
         },
+        Request::SessionStrategy {
+            session: "s".into(),
+            strategy: Some("autonomous".into()),
+            preview: true,
+        },
         Request::KbAmbient {
             cwd: "/".into(),
             home: String::new(),
@@ -4496,6 +4501,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("session.state", "session registry"),
     ("session.observe", "session registry"),
     ("session.rename", "rename sessions"),
+    ("session.strategy", "a session's work"),
     ("kb.ambient", "knowledge base"),
     ("kb.query", "items"),
     ("kb.ls", "items"),

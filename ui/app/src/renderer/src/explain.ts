@@ -166,6 +166,8 @@ export const EXPLAIN = {
     role: (from: string) => `Where this role comes from: ${from}.`,
     rules:
       "A task's strategy is its workflow: it decides who approves its design, who lands it, and what its reviews must show first. Each strategy is shown once, with how many of this session's tasks follow it.",
+    sessionStrategy:
+      "The strategy this session's work runs. Choosing one pins it now to every task this session holds that has not landed, and later to each task it or its helper agents file or claim that has no strategy of its own. It never changes a task another session holds, a landed one, or one you pinned by hand since. App default clears the choice; the app-wide default is changed in Setup › Workflows.",
     mustAsk: "What this session cannot do itself and has to ask you for: a run request outside its sandbox, and each decision its strategies leave to you alone.",
     reviewGate: "What the reviews must show before the task can land: the last review round found nothing, and an area flagged again and again goes to you.",
   },

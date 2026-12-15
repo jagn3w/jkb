@@ -174,6 +174,9 @@ entities! {
     /// A run request (the Executions design), keyed by its `id`. Logged as the audit record of what
     /// a session asked to run and what became of it; never undone ([`InsertInverse::Irreversible`]).
     ExecRequests => "exec_requests",
+    /// A session's strategy for its new work (V040), keyed by the row's `id`: the operator's choice,
+    /// undone like any other.
+    ClaudeSessionStrategies => "claude_session_strategies",
     /// `undo` markers, whose `entity_id` is the reverted transaction's id.
     Changelog => "changelog",
 }
@@ -253,7 +256,8 @@ impl Entity {
             | Self::Ingestions
             | Self::Containment
             | Self::DesignDocTargets
-            | Self::DesignSources => InsertInverse::DeleteRow,
+            | Self::DesignSources
+            | Self::ClaudeSessionStrategies => InsertInverse::DeleteRow,
             Self::DesignUpdates => InsertInverse::ForwardUpdate,
             Self::ExecRequests => InsertInverse::Irreversible,
             // Keyed by a uri, a transaction id and a content hash respectively, so a rowid

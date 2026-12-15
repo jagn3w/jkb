@@ -47,6 +47,8 @@ const strategy = (name, approves = ["operator"], lands = ["operator"]) => ({
   ],
   repeated_rounds: 2,
   repeated_scope: "file",
+  from: "default",
+  from_session: null,
 });
 const hold = (uid, over = {}) => ({
   uid,
@@ -263,7 +265,7 @@ test("Agents & rules: each strategy once with its task count, the unreadable apa
     hold("c"),
     hold("d", { strategy: null, unreadable: "a newer spec" }),
   ]);
-  assert.deepEqual(blocks.map((b) => w.rulesLine(b)), ["design-reviewed · 2 tasks", "autonomous · 1 task"]);
+  assert.deepEqual(blocks.map((b) => w.rulesLine(b, "s1")), ["design-reviewed · 2 tasks · app default", "autonomous · 1 task · app default"]);
   assert.deepEqual(unreadable.map((h) => h.uid), ["d"]);
   assert.equal(w.whoWords(["operator", "coordinator"]), "you, coordinator");
   assert.equal(w.whoWords([]), "nobody");
@@ -276,6 +278,60 @@ test("Agents & rules: each strategy once with its task count, the unreadable apa
     w.mustAskLine(["run anything outside its sandbox (run requests)", "approve designs", "land", "grant reviewers"]),
     "run requests · approve designs · land · grant reviewers",
   );
+});
+
+test("Agents & rules: each Rules block names where its strategy came from, one origin a block", () => {
+  const mine = { ...strategy("autonomous"), from: "session", from_session: "s1" };
+  const { blocks } = w.rulesOf([
+    hold("a", { strategy: mine }),
+    hold("b", { strategy: { ...strategy("autonomous"), from: "default" } }),
+    hold("c", { strategy: { ...strategy("coordinated"), from: "operator" } }),
+    hold("d", { strategy: { ...strategy("coordinated"), from: "session", from_session: "s2" } }),
+    hold("e", { strategy: mine }),
+  ]);
+  assert.deepEqual(blocks.map((b) => w.rulesLine(b, "s1")), [
+    "autonomous · 2 tasks · this session",
+    "autonomous · 1 task · app default",
+    "coordinated · 1 task · pinned by you",
+    "coordinated · 1 task · another session",
+  ]);
+});
+
+test("the strategy picker says who approves designs and who lands, and the confirmation how many tasks change and from what", () => {
+  const toggles = [
+    { name: "approves_design", label: "approves designs", roles: ["operator", "coordinator"] },
+    { name: "lands", label: "lands", roles: ["operator"] },
+  ];
+  assert.equal(w.togglesWords(toggles), "Approves designs: you, coordinator. Lands: you.");
+  assert.equal(w.togglesWords(undefined), "", "an older jkb lists no toggles");
+  assert.equal(w.strategyOptionWords({ name: "coordinated", describe: "The coordinator approves.", toggles }), "coordinated — The coordinator approves. Approves designs: you, coordinator. Lands: you.");
+  const changes = [
+    { uid: "a", title: "A", from: "design-reviewed", from_source: "default", from_session: null },
+    { uid: "b", title: "B", from: "design-reviewed", from_source: "default", from_session: null },
+    { uid: "c", title: "C", from: "coordinated", from_source: "operator", from_session: null },
+  ];
+  assert.equal(
+    w.strategyConfirmWords("autonomous", "design-reviewed", changes, "s1"),
+    "Pin autonomous to 3 tasks of this session that have not landed: 2 from design-reviewed (app default), 1 from coordinated (pinned by you). Tasks it files or claims from now on, with no strategy of their own, run autonomous.",
+  );
+  assert.equal(
+    w.strategyConfirmWords(null, "design-reviewed", [{ uid: "a", title: "A", from: "autonomous", from_source: "session", from_session: "s1" }], "s1"),
+    "Pin the app default (design-reviewed) to 1 task of this session that has not landed: 1 from autonomous (this session). Tasks it files or claims from now on run the app default.",
+  );
+  assert.equal(
+    w.strategyConfirmWords("autonomous", "design-reviewed", [], "s1"),
+    "No task of this session changes now. Tasks it files or claims from now on, with no strategy of their own, run autonomous.",
+  );
+});
+
+test("the strategy picker asks jkb what a choice changes, confirms it, and only then records it", () => {
+  const view = read("sessions", "AgentsRules.tsx");
+  const preview = view.indexOf("sessionStrategyOp(session, next, true)");
+  const confirm = view.indexOf("window.confirm(strategyConfirmWords(");
+  const apply = view.indexOf("sessionStrategyOp(session, next, false)");
+  assert.ok(preview > 0 && confirm > preview && apply > confirm, "preview, then confirm, then apply");
+  assert.match(view, /<StrategyPicker card=\{card\} onChanged=\{onChanged\} \/>/, "Rules opens with the picker");
+  assert.match(view, /<strong>App default<\/strong>/, "App default stays an entry");
 });
 
 // ---- the page, as drawn -------------------------------------------------------------------------

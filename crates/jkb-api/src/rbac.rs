@@ -159,7 +159,8 @@ impl OpPermission {
             }
             Self::ExecRequest => "Ask the operator to run one command.",
             Self::Admin => {
-                "The operator's own: choose and define strategies, edit agent templates, map agent \
+                "The operator's own: choose and define strategies, for a task or a session's work, \
+                 edit agent templates, map agent \
                  types, rotate the container credential, rename sessions, reclaim work, break \
                  leases, waive reviews, record what ran on the host, remove items, move \
                  namespaces, compact the \
@@ -429,6 +430,8 @@ impl Request {
             | Self::WorkflowAgentSet { .. }
             // A session's name is what the operator calls it.
             | Self::SessionRename { .. }
+            // A session's strategy is the operator's, as a task's is (`workflow.set`).
+            | Self::SessionStrategy { .. }
             | Self::DesignCompact { .. }
             // Hiding a design from every role is the operator's call, as deleting an item is.
             | Self::DesignRetire { .. }
@@ -509,6 +512,7 @@ impl Request {
             | Self::WorkflowAgentCopy { .. }
             | Self::WorkflowAgentSet { .. }
             | Self::SessionRename { .. }
+            | Self::SessionStrategy { .. }
             // A design is no one task's.
             | Self::DesignCreate { .. }
             | Self::DesignMove { .. }
@@ -1107,6 +1111,16 @@ impl Principal {
         Actor {
             roles: self.roles.clone(),
             principal: self.label.clone(),
+        }
+    }
+
+    /// The Claude Code session this call was made in, when a harness ticket vouches for it (the main
+    /// agent's or a subagent's call); `None` for the operator and a grant token.
+    #[must_use]
+    pub fn session(&self) -> Option<&str> {
+        match &self.kind {
+            PrincipalKind::Ticket(t) => Some(t.session.as_str()),
+            PrincipalKind::Operator | PrincipalKind::Grant(_) => None,
         }
     }
 
@@ -1896,6 +1910,11 @@ pub struct StrategyInfo {
     /// a daemon that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defined_at: Option<String>,
+    /// Its permission toggles with the roles holding each, the operator first
+    /// ([`jkb_core::timeline::toggle_facts`]): who approves designs and who lands, as the strategy
+    /// picker says it. Empty from a daemon that predates the field.
+    #[serde(default)]
+    pub toggles: Vec<jkb_core::timeline::ToggleFacts>,
 }
 
 /// `workflow.strategies`: the presets, then the operator's definitions, and which is the default.
@@ -1916,6 +1935,7 @@ pub fn strategies(conn: &Connection) -> Result<(Vec<StrategyInfo>, String), ApiE
             graph: spec.graph.describe().to_owned(),
             spec: json(&spec)?,
             defined_at: None,
+            toggles: jkb_core::timeline::toggle_facts(&spec),
         });
     }
     for d in wf::definitions(conn)? {
@@ -1927,6 +1947,7 @@ pub fn strategies(conn: &Connection) -> Result<(Vec<StrategyInfo>, String), ApiE
             graph: spec.graph.describe().to_owned(),
             spec: json(&spec)?,
             defined_at: Some(d.defined_at),
+            toggles: jkb_core::timeline::toggle_facts(&spec),
         });
     }
     Ok((out, wf::default_strategy(conn)?.0))

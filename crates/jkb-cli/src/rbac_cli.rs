@@ -1538,6 +1538,7 @@ mod tests {
                         graph: String::new(),
                         spec: json!({ "graph": DAEMONS_GRAPH }),
                         defined_at: None,
+                        toggles: Vec::new(),
                     }],
                     default: jkb_core::workflow::strategy::DEFAULT_PRESET.to_owned(),
                 }),

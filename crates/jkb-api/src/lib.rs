@@ -301,6 +301,23 @@ pub enum Request {
         #[serde(default)]
         name: String,
     },
+    /// The operator chooses the strategy for a session's work
+    /// ([`jkb_core::claude_session::strategy::set`]): recorded on the session, pinned at once to the
+    /// tasks it holds that have not landed, and later to each task it files or claims that has no
+    /// strategy of its own yet. The operator's alone, like `workflow.set`. With `preview`, nothing is
+    /// written: the answer names the tasks choosing it would change, for the confirmation.
+    #[serde(rename = "session.strategy")]
+    SessionStrategy {
+        /// The session id.
+        session: String,
+        /// A preset or definition name; absent (or empty) for the app default, which clears the
+        /// session's choice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strategy: Option<String>,
+        /// Only say what choosing it would change.
+        #[serde(default)]
+        preview: bool,
+    },
     /// The namespace of the mount holding a working directory — what an unscoped read defaults to.
     #[serde(rename = "kb.ambient")]
     KbAmbient {
@@ -2149,6 +2166,7 @@ impl Request {
         "session.list",
         "session.observe",
         "session.rename",
+        "session.strategy",
         "kb.ambient",
         "kb.query",
         "kb.ls",
@@ -2327,6 +2345,7 @@ impl Request {
             Self::SessionGoneMany { .. } => "session.gone_many",
             Self::SessionObserve { .. } => "session.observe",
             Self::SessionRename { .. } => "session.rename",
+            Self::SessionStrategy { .. } => "session.strategy",
             Self::SessionList { .. } => "session.list",
             Self::KbAmbient { .. } => "kb.ambient",
             Self::KbQuery { .. } => "kb.query",
@@ -2575,6 +2594,7 @@ impl Request {
             | Self::SessionList { .. }
             | Self::SessionObserve { .. }
             | Self::SessionRename { .. }
+            | Self::SessionStrategy { .. }
             | Self::TaskAdd(_)
             | Self::TaskSet { .. }
             | Self::TaskEdit { .. }
@@ -3483,6 +3503,16 @@ pub enum Response {
         /// Each session, in the order asked (or by id, for every live one).
         sessions: Vec<jkb_core::timeline::SessionCard>,
     },
+    /// A `session.strategy`: what the session's work runs now, and the tasks the choice pins (or,
+    /// for a preview, would pin).
+    SessionStrategy {
+        /// The session's strategy: a name, or `None` for the app default.
+        strategy: Option<String>,
+        /// Whether it was written (`false` for a preview).
+        applied: bool,
+        /// The tasks it changes, each with what it ran.
+        changes: Vec<timeline::StrategyChange>,
+    },
     /// An `exec.describe`.
     ExecDescribed {
         /// What the request's argv names.
@@ -3624,6 +3654,7 @@ impl Response {
             | Self::TimelineTask { .. }
             | Self::TimelinePlan { .. }
             | Self::SessionSummaries { .. }
+            | Self::SessionStrategy { .. }
             | Self::ExecDescribed { .. }
             | Self::DesignPlan { .. }
             | Self::DesignPlans { .. }
@@ -3786,6 +3817,7 @@ impl Response {
             | Self::TimelineTask { .. }
             | Self::TimelinePlan { .. }
             | Self::SessionSummaries { .. }
+            | Self::SessionStrategy { .. }
             | Self::ExecDescribed { .. }
             | Self::DesignPlan { .. }
             | Self::DesignPlans { .. }
@@ -4560,6 +4592,39 @@ impl LocalBackend {
                 })?;
                 Response::Applied {}
             }
+            Request::SessionStrategy {
+                session,
+                strategy,
+                preview,
+            } => {
+                let strategy = strategy
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let changes = if preview {
+                    let (session, strategy) = (session.clone(), strategy.clone());
+                    db.read(move |c| {
+                        claude_session::strategy::changes(c, &session, strategy.as_deref())
+                    })?
+                } else {
+                    let (session, strategy) = (session.clone(), strategy.clone());
+                    let a = principal.actor();
+                    db.write_txn(actor, move |c, m| {
+                        claude_session::strategy::set(c, m, &session, strategy.as_deref(), &a)
+                    })?
+                };
+                Response::SessionStrategy {
+                    strategy: if preview {
+                        db.read(move |c| claude_session::strategy::get(c, &session))?
+                    } else {
+                        strategy
+                    },
+                    applied: !preview,
+                    changes: changes
+                        .into_iter()
+                        .map(timeline::StrategyChange::from)
+                        .collect(),
+                }
+            }
             Request::SessionList { all, after } => {
                 let after = after.as_deref().map(SessionCursor::decode).transpose()?;
                 let page = db.read(move |c| claude_session::list(c, all, after.as_ref()))?;
@@ -4702,8 +4767,21 @@ impl LocalBackend {
                 let server_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
                 let roots = self.file_roots.clone();
                 let scope = principal.scope;
+                // A task a session (or one of its agents) files runs the strategy the operator
+                // chose for that session's work, when it has one (the Sessions design).
+                let filer = principal.session().map(str::to_owned);
                 match db.write_txn_with(actor, move |c, m| {
-                    tasks::add(c, m, &ask, server_home.as_deref(), roots.as_ref(), scope)
+                    let added =
+                        tasks::add(c, m, &ask, server_home.as_deref(), roots.as_ref(), scope)?;
+                    if let Some(session) = &filer {
+                        claude_session::strategy::inherit(
+                            c,
+                            m,
+                            session,
+                            jkb_types::ItemId::new(added.id),
+                        )?;
+                    }
+                    Ok(added)
                 }) {
                     Ok(added) => Response::Added { added },
                     Err(tasks::AddFailure::NeedsGlobalBacklogAssent) => {

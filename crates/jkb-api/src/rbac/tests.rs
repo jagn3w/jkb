@@ -2263,3 +2263,76 @@ fn only_the_operator_renames_a_session_and_only_its_voucher_observes_it() {
     assert_eq!(s1.first_message.as_deref(), Some("hello"));
     assert_eq!(names("s2").claude_title.as_deref(), Some("Its own"));
 }
+
+/// A session's strategy is the operator's to choose, as a task's is (`workflow.set`): the container's
+/// credential, a coordinator's grant, the session's own main agent and its subagents are all refused
+/// it — the preview too. A task the session then files runs it; one the operator files does not.
+#[test]
+fn only_the_operator_chooses_a_sessions_strategy_and_the_sessions_filings_run_it() {
+    let kb = Kb::new();
+    let container = match ok(&kb.op, json!({ "op": "role.rotate_container" })) {
+        Response::Granted { token, .. } => token,
+        other => panic!("{other:?}"),
+    };
+    ok(
+        &kb.op,
+        json!({ "op": "role.map", "agent_type": "jkb-implementer", "role": "implementer" }),
+    );
+    let (_, coordinator) = grant(&kb.op, "coordinator", None, "c");
+    let hook = kb.as_token(&container);
+    let mint = |agent: Option<(&str, &str)>, tool: &str| match ok(
+        &hook,
+        json!({ "op": "attest.mint", "session": "s1", "agent_id": agent.map(|a| a.0),
+                "agent_type": agent.map(|a| a.1), "tool_use_id": tool }),
+    ) {
+        Response::Ticket { token } => token,
+        other => panic!("{other:?}"),
+    };
+    let main = mint(None, "tool-1");
+    let sub = mint(Some(("ag1", "jkb-implementer")), "tool-2");
+    for preview in [false, true] {
+        let choose = json!({ "op": "session.strategy", "session": "s1",
+                             "strategy": "autonomous", "preview": preview });
+        for token in [&container, &coordinator, &main, &sub] {
+            let e = refused(&kb.as_token(token), choose.clone());
+            assert!(e.message.contains("session.strategy"), "{e:?}");
+        }
+    }
+    let chosen = |kb: &Kb| {
+        kb.db
+            .read(|c| jkb_core::claude_session::strategy::get(c, "s1"))
+            .unwrap()
+    };
+    assert_eq!(chosen(&kb), None, "nothing a refused call could write");
+
+    match ok(
+        &kb.op,
+        json!({ "op": "session.strategy", "session": "s1", "strategy": "autonomous" }),
+    ) {
+        Response::SessionStrategy {
+            strategy, applied, ..
+        } => assert_eq!((strategy.as_deref(), applied), (Some("autonomous"), true)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(chosen(&kb).as_deref(), Some("autonomous"));
+
+    let runs = |kb: &Kb, uid: String| {
+        kb.db
+            .read(move |c| {
+                let id = jkb_core::item::id_for_uid(c, &uid)?.expect("task");
+                Ok(jkb_core::workflow::store::current(c, id)?.source)
+            })
+            .unwrap()
+    };
+    let filed = add(&kb.as_token(&main), "filed by the session");
+    assert_eq!(runs(&kb, filed), "autonomous");
+    let operators = add(&kb.op, "filed by the operator");
+    assert_eq!(runs(&kb, operators), "default:design-reviewed");
+
+    // "App default" clears it.
+    match ok(&kb.op, json!({ "op": "session.strategy", "session": "s1" })) {
+        Response::SessionStrategy { strategy, .. } => assert_eq!(strategy, None),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(chosen(&kb), None);
+}

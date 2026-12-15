@@ -5,7 +5,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { decodeExecDescription, decodeSessionSummaries, execOps, ROLE_FROM_CONTAINER_DEFAULT, sessionLabel, sessionRenameOp, sessionSummaryOp } from "../dist/index.js";
+import {
+  decodeExecDescription,
+  decodeSessionStrategy,
+  decodeSessionSummaries,
+  decodeStrategies,
+  execOps,
+  ROLE_FROM_CONTAINER_DEFAULT,
+  sessionLabel,
+  sessionRenameOp,
+  sessionStrategyOp,
+  sessionSummaryOp,
+} from "../dist/index.js";
 
 const ok = (value) => ({ ok: true, value });
 const S1 = "11111111-aaaa-4bbb-8ccc-000000000001";
@@ -98,6 +109,42 @@ test("session.summary decodes holds, strategies and agents, ignoring a field it 
   assert.equal(decodeSessionSummaries(ok({ result: "timeline_sessions", sessions: [] })).ok, false);
   const failedOutcome = { ok: false, error: { code: "invalid", message: "m" } };
   assert.deepEqual(decodeSessionSummaries(failedOutcome), failedOutcome);
+});
+
+test("a session's strategy and each strategy's origin are decoded; an older daemon's read as the app default", () => {
+  const older = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [card] }));
+  assert.ok(older.ok, JSON.stringify(older));
+  assert.equal(older.value[0].strategy, null);
+  assert.deepEqual([older.value[0].holds[0].strategy.from, older.value[0].holds[0].strategy.from_session], ["default", null]);
+  const pinned = { ...strategy, pinned: true, from: "session", from_session: S1 };
+  const d = decodeSessionSummaries(
+    ok({ result: "session_summaries", sessions: [{ ...card, strategy: "autonomous", holds: [{ ...card.holds[0], strategy: pinned }] }] }),
+  );
+  assert.ok(d.ok, JSON.stringify(d));
+  assert.equal(d.value[0].strategy, "autonomous");
+  assert.deepEqual([d.value[0].holds[0].strategy.from, d.value[0].holds[0].strategy.from_session], ["session", S1]);
+  assert.equal(decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, strategy: 3 }] })).ok, false);
+});
+
+test("session.strategy is asked with or without a strategy, and its answer names each change", () => {
+  assert.deepEqual(sessionStrategyOp(S1, "autonomous", true), { op: "session.strategy", session: S1, strategy: "autonomous", preview: true });
+  assert.deepEqual(sessionStrategyOp(S1, null, false), { op: "session.strategy", session: S1, preview: false });
+  const change = { uid: "task:a", title: "A", from: "design-reviewed", from_source: "default" };
+  const d = decodeSessionStrategy(ok({ result: "session_strategy", strategy: "autonomous", applied: true, changes: [change] }));
+  assert.ok(d.ok, JSON.stringify(d));
+  assert.deepEqual(d.value, { strategy: "autonomous", applied: true, changes: [{ ...change, from_session: null }] });
+  assert.equal(decodeSessionStrategy(ok({ result: "session_strategy", strategy: null, applied: false, changes: [{ uid: 1 }] })).ok, false);
+  assert.equal(decodeSessionStrategy(ok({ result: "applied" })).ok, false);
+});
+
+test("the strategies listing carries who approves designs and who lands; an older daemon's has none", () => {
+  const s = { name: "autonomous", preset: true, describe: "d", spec: {} };
+  const toggles = [{ name: "lands", label: "lands", roles: ["operator", "coordinator"] }];
+  const d = decodeStrategies(ok({ result: "strategies", default: "design-reviewed", strategies: [s, { ...s, name: "x", toggles }] }));
+  assert.ok(d.ok, JSON.stringify(d));
+  assert.equal(d.value.strategies[0].toggles, undefined);
+  assert.deepEqual(d.value.strategies[1].toggles, toggles);
+  assert.equal(decodeStrategies(ok({ result: "strategies", default: "x", strategies: [{ ...s, toggles: [{ name: 1 }] }] })).ok, false);
 });
 
 test("an idle main agent's role is decoded as assumed, never as observed", () => {

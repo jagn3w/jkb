@@ -696,6 +696,32 @@
   font-size: var(--text-xs);
 }
 
+.session-strategy {
+  margin: 0 0 var(--space-2);
+  padding: var(--space-1) 0 var(--space-2);
+  border: 0;
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.session-strategy > legend {
+  padding: 0;
+  font-weight: 600;
+}
+
+.session-strategy-list {
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.session-strategy-list > li + li {
+  margin-top: var(--space-1);
+}
+
+.session-strategy-list input {
+  margin-right: var(--space-1);
+}
+
 .rules-block {
   padding: var(--space-1) 0 var(--space-2);
   border-bottom: var(--hairline-width) solid var(--hairline);

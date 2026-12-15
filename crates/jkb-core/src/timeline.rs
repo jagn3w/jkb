@@ -28,9 +28,9 @@ use crate::{design, item, transition, Error, Result};
 
 mod summary;
 pub use summary::{
-    name_for_notification, summaries, AgentFacts, Hold, LiveAgent, SessionCard, SessionHint,
-    SessionName, StrategyFacts, ToggleFacts, MAX_SUMMARY_SESSIONS, ROLE_FROM_CONTAINER_DEFAULT,
-    ROLE_FROM_CREDENTIAL,
+    name_for_notification, summaries, toggle_facts, AgentFacts, Hold, LiveAgent, SessionCard,
+    SessionHint, SessionName, StrategyFacts, ToggleFacts, MAX_SUMMARY_SESSIONS,
+    ROLE_FROM_CONTAINER_DEFAULT, ROLE_FROM_CREDENTIAL,
 };
 
 /// How long a session holding a claim may go without an event before it is shown as stalled
@@ -1212,6 +1212,66 @@ fn split_claims<'h>(
         }
     }
     (by, nobody)
+}
+
+/// A task a session holds, as `session.summary` lists its holds: a claim that speaks for it, or a
+/// binding of one of its subagents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionHold {
+    /// The task.
+    pub id: ItemId,
+    /// Another holds it too: its claim speaks for another session as well, or — the session holding
+    /// only a binding — the claim is someone else's, or another session's subagent is bound to it.
+    pub elsewhere: bool,
+}
+
+/// The tasks `session` holds: those whose claim speaks for it, in id order, then those only its
+/// subagents are bound to — the same attribution as [`summary::summaries`].
+///
+/// # Errors
+/// A database error.
+pub(crate) fn holds_of(conn: &Connection, session: &str) -> Result<Vec<SessionHold>> {
+    let bindings = Bindings::read(conn)?;
+    let held = held_claims(conn, None)?;
+    let mut out: Vec<SessionHold> = Vec::new();
+    let mut claimed: HashMap<ItemId, Vec<String>> = HashMap::new();
+    for h in &held {
+        claimed.insert(h.id, speaks_for(&bindings, Source::Claim, &h.owner));
+    }
+    for h in &held {
+        let sessions = &claimed[&h.id];
+        if sessions.iter().any(|s| s == session) {
+            out.push(SessionHold {
+                id: h.id,
+                elsewhere: sessions.len() > 1,
+            });
+        }
+    }
+    for (_, id) in bindings.by_session.get(session).into_iter().flatten() {
+        if out.iter().any(|h| h.id == *id) {
+            continue;
+        }
+        let elsewhere = claimed.contains_key(id)
+            || bindings
+                .by_session
+                .iter()
+                .any(|(s, b)| s != session && b.iter().any(|(_, t)| t == id));
+        out.push(SessionHold { id: *id, elsewhere });
+    }
+    Ok(out)
+}
+
+/// The sessions a claimant id (`items.claimant_id`) speaks for: its own for a session's worktree
+/// claim, its bindings' for a subagent's, none for anything else.
+///
+/// # Errors
+/// A database error.
+pub(crate) fn claimant_sessions(conn: &Connection, owner: &str) -> Result<Vec<String>> {
+    let who = claimant(owner);
+    if matches!(who, Who::Nobody) {
+        return Ok(Vec::new());
+    }
+    Ok(Bindings::read(conn)?.speaks_for(&who))
 }
 
 /// `timeline.sessions`: every live session (the registry's) and every other session holding a claim,

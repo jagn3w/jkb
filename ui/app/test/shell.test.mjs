@@ -572,7 +572,7 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
        named: renderToString(<SessionHeader row={f.row} card={{ ...f.card, name: { rung: "operator", name: "Parser work" } }} name="Parser work" need={undefined} count={0} onRole={() => {}} onRename={async () => undefined} />),
        subtabs: renderToString(<SubTabRow sub="work" subs={["terminal", "work", "history", "agents", "request:exec-312"]} tabs={[{ kind: "review", id: "exec-312", seen: false }]} badges={{ terminal: { kind: "count", n: 2, alert: true }, history: { kind: "dot" } }} onPick={() => {}} onClose={() => {}} />),
        work: renderToString(<WorkPage card={f.card} selected={undefined} onSelect={() => {}} onDesign={() => {}} onTimeline={() => {}} />),
-       rules: renderToString(<AgentsRules card={f.card} onTask={() => {}} />),
+       rules: renderToString(<AgentsRules card={f.card} onTask={() => {}} onChanged={async () => {}} />),
        rail: renderToString(<NeedsRail session={f.row.session} rail={railOf({ session: f.row.session, open: [], ended: [], unseen: () => false, card: f.card })} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
        empty: renderToString(<NeedsRail session={f.row.session} rail={{ requests: [], tasks: [], failures: [], count: 0 }} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
        more: renderToString(<MoreSessions live={[]} stale={[{ ...f.row, session: "quiet", seenAt: Date.UTC(2026, 8, 28, 12) }]} groups={[{ label: "Today", rows: [{ ...f.row, session: "e", live: false, endedAt: 1, endReason: "gone", cwd: "/gone" }] }]} older={[]} cards={new Map()} places={new Map([["/gone", { ok: false, gone: true }]])} name={() => "Ended one"} truncated={false} onFurther={() => {}} onPick={() => {}} onClose={() => {}} />),
@@ -592,6 +592,8 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     ],
     repeated_rounds: 2,
     repeated_scope: "file",
+    from: "session",
+    from_session: S,
   };
   const hold = (uid, title, claimed, over = {}) => ({
     uid, title, status: "in_progress", phase: "implement", claimed, claimed_at_ms: 1, bound_agents: [], strategy, unreadable: null,
@@ -605,6 +607,7 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
       branch: "task/parser",
       repo: "jkb",
       prompt: null,
+      strategy: "design-reviewed",
       holds: [
         hold("task:b", "Bound only", false, { branch: "swarm-task/g", onto: "fleet/x", lead: "task:a" }),
         hold("task:a", "Write the parser", true, { branch: "swarm-task/g", onto: "fleet/x", lead: "task:a", pr: 83, waits_on: [{ uid: "task:d", title: "The lexer" }] }),
@@ -693,7 +696,8 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     assert.match(out.work, /Not landing anywhere yet[\s\S]*Approve me[\s\S]*awaiting design approval[\s\S]*waiting on you<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span>: approve its design/);
     assert.match(out.work, /class="phase-bar"(?:(?!<\/span><\/span>)[\s\S])*data-done="true"/, "the bar marks the steps done");
     // Agents & rules: each fact once. One strategy block for three tasks, "you" in plain ink.
-    assert.match(out.rules, /<summary>design-reviewed · 3 tasks<\/summary>/);
+    assert.match(out.rules, /<summary>design-reviewed · 3 tasks · this session<\/summary>/);
+    assert.match(out.rules, /<legend>.*Strategy for this session&#x27;s work/, "Rules opens with the session's strategy picker");
     assert.equal((out.rules.match(/<details/g) ?? []).length, 1, "one block per strategy, not per task");
     assert.match(out.rules, /<details class="rules-block" open="">/, "the only block opens by default");
     assert.match(out.rules, /approves designs: you</);

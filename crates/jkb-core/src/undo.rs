@@ -604,6 +604,12 @@ const INVERSES: &[(Op, Option<Entity>, Inverse)] = &[
     // and the target's UNIQUE path refuses an undo that would hand one file to two designs.
     (Op::Update, Some(Entity::DesignDocTargets), Inverse::Columns),
     (Op::Update, Some(Entity::DesignSources), Inverse::Columns),
+    // A session's strategy: chosen again (an update), or cleared to the app default (a delete).
+    (
+        Op::Update,
+        Some(Entity::ClaudeSessionStrategies),
+        Inverse::Columns,
+    ),
     (Op::Delete, Some(Entity::Placements), Inverse::ReinsertRow),
     (
         Op::Delete,
@@ -615,6 +621,11 @@ const INVERSES: &[(Op, Option<Entity>, Inverse)] = &[
     // line is out-dented.
     (Op::Delete, Some(Entity::Containment), Inverse::ReinsertRow),
     (Op::Delete, Some(Entity::Namespaces), Inverse::ReinsertRow),
+    (
+        Op::Delete,
+        Some(Entity::ClaudeSessionStrategies),
+        Inverse::ReinsertRow,
+    ),
     // A design update is reverted by a newer update, never by deleting the row (D53.4).
     (
         Op::Insert,

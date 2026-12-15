@@ -118,3 +118,36 @@ pub fn summary(
 ) -> Result<Vec<SessionCard>, ApiError> {
     Ok(core::summaries(conn, sessions, live, now_ms)?)
 }
+
+/// A task a `session.strategy` pins (or, previewed, would pin), and what it ran before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyChange {
+    /// The task.
+    pub uid: String,
+    /// Its title.
+    pub title: String,
+    /// The strategy it ran: a preset, or `name@version`.
+    pub from: String,
+    /// Where that came from: `default`, `session` or `operator`
+    /// ([`jkb_core::workflow::store::PinFrom`]).
+    pub from_source: String,
+    /// The session whose strategy it was, when `from_source` is `session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_session: Option<String>,
+}
+
+impl From<jkb_core::claude_session::strategy::Change> for StrategyChange {
+    fn from(c: jkb_core::claude_session::strategy::Change) -> Self {
+        use jkb_core::workflow::store::PinFrom;
+        Self {
+            uid: c.uid,
+            title: c.title,
+            from: c.from,
+            from_source: c.from_source.as_str().to_owned(),
+            from_session: match c.from_source {
+                PinFrom::Session(s) => Some(s),
+                PinFrom::Default | PinFrom::Operator => None,
+            },
+        }
+    }
+}

@@ -29,7 +29,9 @@
 //! touched by `jkb undo`.
 //!
 //! What a session is called — the operator's name for it, Claude's title and the first message — is
-//! kept per session beside it, in [`names`], and pruned with it.
+//! kept per session beside it, in [`names`], and pruned with it. The strategy the operator chose for
+//! a session's work is kept beside it too, in [`strategy`] — changelogged, as the operator's
+//! decision rather than observation, and not pruned.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -37,6 +39,7 @@ use crate::notify::{check_owner_and_instance, check_session};
 use crate::{Result, WriteMeta};
 
 pub mod names;
+pub mod strategy;
 
 /// A session none of whose rows has been seen for this long is deleted, whole, when another session
 /// starts. Deleting it makes it unknown, which licenses nothing — the safe direction for a record nobody

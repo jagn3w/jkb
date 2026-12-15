@@ -746,7 +746,7 @@ export function SessionsTab(): React.JSX.Element {
                 ))}
               {row !== undefined && page === "agents" && (
                 <div className="agents-page">
-                  <AgentsRules card={card} onTask={openWorkTask} />
+                  <AgentsRules card={card} onTask={openWorkTask} onChanged={summarize} />
                 </div>
               )}
             </div>
