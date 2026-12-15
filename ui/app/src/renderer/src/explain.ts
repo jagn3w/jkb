@@ -322,14 +322,12 @@ export const EXPLAIN = {
         "Leaves the text exactly as written and still waiting for review, and starts a comment thread on it with your note, so the writer revises it. Nothing in the text changes.",
       undo: "Puts the text back as it was approved: the added words are deleted and the removed words written back. A note becomes a comment thread beside it.",
       undoNew: "Removes this new text from the design. A note becomes a comment thread beside the place it was.",
-      undoEdited:
-        "Puts this passage back to the words that were approved, undoing what was written among them since. A note becomes a comment thread on it.",
       note: "Optional. Your note starts the comment thread the writer answers in.",
       show: "Shows this change in the document.",
       close: "Closes the list of changes.",
       newText: "Text written here and not yet approved. Approve it, ask for changes to it, or remove it.",
       edited:
-        "This passage was approved once and edited since in a way that is reviewed as a whole. Approve it as it reads now, ask for changes to it, or put it back to the words that were approved.",
+        "This passage was approved once and edited since in a way that is reviewed as a whole. Approve it as it reads now, or ask for changes to it. It has no single change to undo.",
       moved: "These words were moved from one place to another. Approving or undoing settles both places together.",
       staged:
         "This change is in text a plan step is building. Until it is approved or undone, the step shows it as changed, and the step's open tasks are told. Approving it adds it to what the step builds.",

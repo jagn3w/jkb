@@ -671,24 +671,6 @@ impl Crdt {
         Ok(Some(out))
     }
 
-    /// Where the words `attested` approved lie in the text now, UTF-16 `[start, end)`: from the first
-    /// of them still visible to the last — what a span's anchors cover when they hold exactly its
-    /// approved words. `None` when none of them is visible any more.
-    ///
-    /// # Errors
-    /// A document past what UTF-16 offsets address.
-    pub fn attested_extent(&self, attested: &Snapshot) -> Result<Option<(u32, u32)>> {
-        let mut extent: Option<(u32, u32)> = None;
-        for chunk in self.chunks(attested)? {
-            if chunk.kind != PieceKind::Approved {
-                continue;
-            }
-            let (s, e) = (chunk.at, chunk.at + utf16_len(&chunk.text)?);
-            extent = Some(extent.map_or((s, e), |(a, b)| (a.min(s), b.max(e))));
-        }
-        Ok(extent.filter(|(s, e)| s < e))
-    }
-
     /// The whole body diffed against `attested`, chunk by chunk in sequence order: every visible
     /// character (approved when `attested` names it, added otherwise) and every attested character
     /// deleted since (removed, at the offset its tombstone sits at). Added and removed chunks are

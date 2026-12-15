@@ -1221,7 +1221,7 @@ test("a request that rejects is noticed with its verb; a refusal with its messag
 
 // ---- Review changes -----------------------------------------------------------------------------
 
-const { approveAll, approveChange, requestChanges, requestChangesAll, undoChange } = await load(path.join(src, "renderer", "src", "design", "reviewActions.ts"));
+const { FAILED, REFUSED, approveAll, approveChange, requestChanges, requestChangesAll, undoChange } = await load(path.join(src, "renderer", "src", "design", "reviewActions.ts"));
 
 const CHANGE = { handle: "a1.7.3", span: "span:a1", word: "7.3", start: 3, end: 6, removed: "ops", added: "new" };
 const changeItem = { key: CHANGE.handle, kind: "change", change: CHANGE, from: 3, to: 6, before: "It ", removed: "ops", added: "new", after: ".", staged: false };
@@ -1299,7 +1299,7 @@ test("a change settled already says so, and what went wrong after an approval is
   const warned = await reviewWith(approveChange, { item: changeItem }, async () =>
     ok({ result: "design_settled", settled: { already: false, warnings: ["The requests could not be ended."] } }),
   );
-  assert.deepEqual(warned.notices, ["Approved the change. The requests could not be ended."]);
+  assert.deepEqual(warned.notices, ["Approved the change. Its pending run requests could not all be closed; they are still listed under Requests."]);
   const undone = await reviewWith(undoChange, { item: changeItem, note: "" }, async () => ok({ result: "design_pushed", pushed: { already: true } }));
   assert.match(undone.notices[0], /settled already/);
 });
@@ -1307,13 +1307,13 @@ test("a change settled already says so, and what went wrong after an approval is
 test("a refused or failed review action says why once, is no longer busy, and reports it was not done", async () => {
   const refused = await reviewWith(approveChange, { item: changeItem }, async () => err("invalid", "the change differs now — re-read"));
   assert.equal(refused.out, false);
-  assert.deepEqual(refused.notices, ["the change differs now — re-read"]);
+  assert.deepEqual(refused.notices, [`Could not approve the change. ${REFUSED.invalid}`]);
   assert.deepEqual(refused.busy, [true, false]);
   const failed = await reviewWith(undoChange, { item: changeItem, note: "" }, async () => {
     throw new Error("ipc gone");
   });
   assert.equal(failed.out, false);
-  assert.deepEqual(failed.notices, ["Cannot undo the change: ipc gone"]);
+  assert.deepEqual(failed.notices, [`Could not undo the change. ${FAILED}`]);
   assert.deepEqual(failed.busy, [true, false]);
   const odd = await reviewWith(requestChanges, { item: changeItem, note: "" }, async () => ok({ result: "design_settled", settled: { already: false } }));
   assert.equal(odd.out, false);
@@ -1333,28 +1333,56 @@ test("a stale request on the screen says so plainly, naming no span, whatever jk
     assert.equal(out, false);
     assert.equal(notices.length, 1);
     assert.doesNotMatch(notices[0], /span:/);
-    assert.match(notices[0], /^This change was edited after you opened the list/);
+    assert.match(notices[0], /This change was edited after you opened the list/);
     assert.deepEqual(busy, [true, false]);
   }
 });
 
 const editedItem = { key: "edited:0", kind: "edited", span: "span:e1", from: 0, to: 5, before: "", removed: "", added: "alpha", after: "", staged: false };
 
-test("a passage edited since approval is approved whole by its span, and undone by its range", async () => {
+test("a passage edited since approval is approved whole or asked about, and never rewound by an undo", async () => {
   const approved = await reviewWith(approveChange, { item: editedItem }, async () => ok({ result: "design_span", span: { uid: "span:e1", reviewer: "operator", anchored: true, start: 0, end: 5, state: "APPROVED", pieces: [] } }));
   assert.deepEqual(approved.asked, [{ op: "design.approve", span: "span:e1", base: "7.1" }]);
   assert.deepEqual(approved.notices, ["Approved the passage as it reads now."]);
   const undone = await reviewWith(undoChange, { item: editedItem, note: "Back." }, PUSHED());
-  assert.deepEqual(undone.asked, [{ op: "design.undo_change", uid: "design:d", base: "7.1", start: 0, end: 5, note: "Back." }]);
-  assert.equal(undone.out, true);
-  assert.deepEqual(undone.notices, ["Put the passage back to its approved words. Your note is a comment thread beside it."]);
+  assert.deepEqual(undone.asked, []);
+  assert.equal(undone.out, false);
+  assert.equal(undone.notices.length, 1);
   const requested = await reviewWith(requestChanges, { item: editedItem, note: "" }, PUSHED());
   assert.deepEqual(requested.asked, [{ op: "design.request_changes", uid: "design:d", base: "7.1", start: 0, end: 5 }]);
-  // Every row offers Undo, and an edited one is labelled honestly.
+  // Undo is offered on changes and new text only, and an edited row is labelled honestly.
   const screen = fs.readFileSync(path.join(src, "renderer", "src", "design", "ReviewChanges.tsx"), "utf8");
-  assert.doesNotMatch(screen, /item\.kind !== "edited"/);
-  assert.match(screen, /EXPLAIN\.design\.review\.undoEdited/);
+  assert.match(screen, /item\.kind !== "edited" && \(/);
+  assert.doesNotMatch(screen, /undoEdited/);
   assert.match(screen, />\s*Edited since approval\s*</);
+});
+
+test("the screen never shows jkb's message text: each refusal kind is a fixed sentence", async () => {
+  const leaky = (code) => async () => err(code, 'the change at span:18f0abc 7.3 crosses span span:18f0def — re-read');
+  const fixed = new Set([...Object.values(REFUSED), FAILED]);
+  for (const code of ["stale", "forbidden", "unauthorized", "invalid", "not_found", "busy", "internal", "something_new"]) {
+    for (const [act, extra] of [
+      [approveChange, { item: changeItem }],
+      [approveChange, { item: newItem }],
+      [approveChange, { item: editedItem }],
+      [requestChanges, { item: changeItem, note: "" }],
+      [requestChangesAll, { note: "" }],
+      [undoChange, { item: newItem, note: "" }],
+      [approveAll, {}],
+    ]) {
+      const { notices, out } = await reviewWith(act, extra, leaky(code));
+      assert.equal(out, false);
+      assert.equal(notices.length, 1, code);
+      assert.doesNotMatch(notices[0], /span:|crosses|re-read/, `${code}: ${notices[0]}`);
+      const sentence = notices[0].replace(/^Could not [^.]+\. /, "");
+      assert.ok(fixed.has(sentence), `${code}: ${notices[0]}`);
+    }
+  }
+  // A request that never reached jkb is said the same plain way.
+  const thrown = await reviewWith(approveAll, {}, async () => {
+    throw new Error("span:18f0abc is broken");
+  });
+  assert.deepEqual(thrown.notices, [`Could not approve the changes. ${FAILED}`]);
 });
 
 test("no review notice names a span, and no screen text offers to send a change back", async () => {

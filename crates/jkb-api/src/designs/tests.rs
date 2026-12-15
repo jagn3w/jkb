@@ -629,10 +629,11 @@ fn a_stale_approve_of_an_edited_or_span_covered_new_row_is_stale_and_names_no_sp
     assert!(!e.message.contains("span:"), "{e:?}");
 }
 
-/// Review round 2: Undo on an "Edited since approval" row puts the passage back to its approved
-/// words, in one write, the note a thread on it; read after it was edited again, it is stale.
+/// D53.5, "Undo inverts one change; nothing rewinds a passage": a passage edited since its approval
+/// is not new text, so an undo of it by its range is refused and nothing is written; it is approved
+/// whole or has changes requested.
 #[test]
-fn undo_puts_an_edited_passage_back_to_its_approved_words() {
+fn an_edited_passage_is_never_rewound_by_an_undo() {
     let kb = Kb::new();
     let uid = create(&kb.op, "alpha beta gamma.");
     let span = written(ok(
@@ -649,59 +650,28 @@ fn undo_puts_an_edited_passage_back_to_its_approved_words() {
     reanchor(&kb.op, &uid, &span, 0, 5);
     let read = cat(&kb.op, &uid);
     let row = read.unapproved.iter().find(|u| u.edited).unwrap().clone();
-    // A designer may undo it without a note.
-    let designer = kb.as_role("designer");
-    let p = pushed(ok(
-        &designer,
-        json!({ "op": "design.undo_change", "uid": uid, "base": read.version,
-                "start": row.start, "end": row.end }),
-    ));
-    assert!(
-        !p.already && p.written.is_some() && p.threads.is_empty(),
-        "{p:?}"
-    );
-    let after = cat(&kb.op, &uid);
-    assert_eq!(after.text, "alpha beta gamma.", "the text is unchanged");
-    let s = after.spans.iter().find(|s| s.uid == span).unwrap();
-    assert_eq!(
-        (s.text.as_str(), s.state.as_str()),
-        ("alpha beta", "APPROVED")
-    );
-    assert!(
-        after.unapproved.iter().all(|u| !u.edited),
-        "{:?}",
-        after.unapproved
-    );
-
-    // Edited again, then undone from a read before that edit: stale, naming no span.
-    reanchor(&kb.op, &uid, &span, 0, 5);
-    let read = cat(&kb.op, &uid);
-    reanchor(&kb.op, &uid, &span, 0, 3);
     let e = call(
         &kb.op,
         json!({ "op": "design.undo_change", "uid": uid, "base": read.version,
-                "start": 0, "end": 5, "note": "Back." }),
+                "start": row.start, "end": row.end, "note": "Back." }),
     )
     .unwrap_err();
-    assert_eq!(e.code, ErrorCode::Stale, "{e:?}");
-    assert!(!e.message.contains("span:"), "{e:?}");
-    // From the current read, with a note: put back, and the note is a thread on its words.
-    let read = cat(&kb.op, &uid);
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    let after = cat(&kb.op, &uid);
+    assert_eq!(after.text, read.text);
+    assert_eq!(after.version, read.version, "nothing was written");
+    // Request changes and Approve both take it.
     let p = pushed(ok(
         &kb.op,
-        json!({ "op": "design.undo_change", "uid": uid, "base": read.version,
-                "start": 0, "end": 3, "note": "Back to approved." }),
+        json!({ "op": "design.request_changes", "uid": uid, "base": read.version,
+                "start": row.start, "end": row.end }),
     ));
-    assert_eq!(p.threads.len(), 1, "{p:?}");
-    let s = cat(&kb.op, &uid)
-        .spans
-        .into_iter()
-        .find(|s| s.uid == span)
-        .unwrap();
-    assert_eq!(
-        (s.text.as_str(), s.state.as_str()),
-        ("alpha beta", "APPROVED")
+    assert_eq!(p.threads.len(), 1);
+    ok(
+        &kb.op,
+        json!({ "op": "design.approve", "span": span, "base": cat(&kb.op, &uid).version }),
     );
+    assert!(cat(&kb.op, &uid).unapproved.iter().all(|u| !u.edited));
 }
 
 /// D55.5–6 over the wire: a designer records a doc target and sources, the listing carries both,

@@ -24,8 +24,8 @@ export interface ReviewItem {
   readonly key: string;
   /**
    * `change`: an edit to approved words. `new`: text written and never approved, which an undo
-   * removes. `edited`: a passage edited since its approval, reviewed whole, which an undo puts back
-   * to its approved words.
+   * removes. `edited`: a passage edited since its approval, reviewed whole: approved or asked about,
+   * never undone, since nothing rewinds a passage.
    */
   readonly kind: "change" | "new" | "edited";
   /** The change, for a `change`: what approving, requesting changes on or undoing it names. */

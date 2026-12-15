@@ -4,7 +4,9 @@
 // removed) — one at a time, or approve or request changes on every change read, each in one write.
 // Each runs against the version the list was read in, so it acts on the words on screen, never the
 // latest. Pure steps over the op seam, so each way they can end is tested without React. Each ends
-// with exactly one notice, and none names a span: the reviewer reviews words.
+// with exactly one notice in the screen's own words: jkb's message text is written for the command
+// line, and never reaches the reviewer (D53.5, "Undo inverts one change": a refusal reaches the
+// operator in plain words chosen by its kind). The raw text goes to the developer console only.
 
 import {
   decodeDesignPushed,
@@ -21,7 +23,7 @@ import {
   type ReviewItem,
 } from "@jkb/core";
 
-import { settle, type Doing, type Notice, type Op } from "./approve";
+import type { Doing, Notice, Op } from "./approve";
 
 export const APPROVING_CHANGE: Doing = { during: "the approval was being sent", verb: "approve the change" };
 export const APPROVING_ALL: Doing = { during: "the approval was being sent", verb: "approve the changes" };
@@ -39,30 +41,56 @@ export interface ReviewAction {
   readonly onBusy?: (busy: boolean) => void;
 }
 
-/** A notice's tail for what went wrong after the write without undoing it. */
-function warned(s: DesignSettled): string {
-  const w = s.warnings ?? [];
-  return w.length === 0 ? "" : ` ${w.join(" ")}`;
+/** Kept for the developer console only: jkb's own words, which the screen never shows. */
+function logRaw(what: string, detail: unknown): void {
+  console.debug(`review changes: ${what}`, detail);
 }
 
-/**
- * What a refusal as `stale` says: what was read was edited since. jkb words its own message for the
- * command line; the screen says it in its own plain words, and reads the list again (the caller's
- * pull), so no span or handle ever reaches the reviewer.
- */
+/** A notice's tail for what went wrong after the write without undoing it, in the screen's words. */
+function warned(s: DesignSettled): string {
+  const w = s.warnings ?? [];
+  if (w.length === 0) return "";
+  logRaw("warnings after the write", w);
+  return " Its pending run requests could not all be closed; they are still listed under Requests.";
+}
+
+/** What a refusal as `stale` says: what was read was edited since. The list is read again after. */
 export const STALE = "This change was edited after you opened the list, so nothing was done. The list has been read again.";
+
+/** The plain sentence for each kind of refusal; anything else is [`FAILED`]. */
+export const REFUSED: Readonly<Record<string, string>> = {
+  stale: STALE,
+  forbidden: "Code Factory is not allowed to do this with the access it has, so nothing was done.",
+  unauthorized: "Code Factory is not allowed to do this with the access it has, so nothing was done.",
+  invalid: "jkb could not do this to this change as it reads now, so nothing was done. The list has been read again.",
+  not_found: "This change is no longer in the design, so nothing was done. The list has been read again.",
+};
+
+/** A refusal of any other kind, or a request that never reached jkb. */
+export const FAILED = "jkb could not be reached, or failed while doing this, so nothing was done. Try again in a moment.";
+
+/** The notice for a refusal of `code`: always one of the fixed sentences above, never jkb's text. */
+export function refusalNotice(doing: Doing, code: string): string {
+  return `Could not ${doing.verb}. ${REFUSED[code] ?? FAILED}`;
+}
 
 async function run<T>(args: ReviewAction, doing: Doing, request: OpRequest, decode: (o: Outcome<OpResponse>) => Outcome<T>): Promise<T | undefined> {
   args.onBusy?.(true);
   try {
-    return await settle(
-      async () => {
-        const answer = decode(await args.op(request));
-        return !answer.ok && answer.error.code === "stale" ? { ok: false, error: { ...answer.error, message: STALE } } : answer;
-      },
-      doing,
-      args.onNotice,
-    );
+    let answer: Outcome<T>;
+    try {
+      answer = decode(await args.op(request));
+    } catch (e) {
+      logRaw(`${doing.verb}: the request failed`, e);
+      args.onNotice(refusalNotice(doing, "unavailable"));
+      return undefined;
+    }
+    if (!answer.ok) {
+      logRaw(`${doing.verb}: refused`, answer.error);
+      args.onNotice(refusalNotice(doing, answer.error.code));
+      return undefined;
+    }
+    return answer.value;
   } finally {
     args.onBusy?.(false);
   }
@@ -122,18 +150,18 @@ export async function requestChangesAll(args: ReviewAction & { readonly note: st
 }
 
 /**
- * Undo the change `item` shows: back to its approved words — a passage edited since approval put
- * back to the words its approval attests to — or new text removed; `note` a thread.
+ * Undo the change `item` shows: one change back to its approved words, or new text removed; `note`
+ * a thread. Undo inverts one change: a passage edited since approval is never rewound, so it is not
+ * offered there, and is refused here without asking jkb.
  */
 export async function undoChange(args: ReviewAction & { readonly item: ReviewItem; readonly note: string }): Promise<boolean> {
+  if (args.item.kind === "edited") {
+    args.onNotice("A passage edited since it was approved has no single change to undo: approve it, or request changes on it.");
+    return false;
+  }
   const p = await run(args, UNDOING, designOps.undoChange(args.design, args.base, pushTarget(args.item), args.note), decodeDesignPushed);
   if (p !== undefined) {
-    const what =
-      args.item.kind === "edited"
-        ? "Put the passage back to its approved words."
-        : args.item.change === undefined
-          ? "Removed the new text."
-          : "Undid the change: the text reads as it was approved.";
+    const what = args.item.change === undefined ? "Removed the new text." : "Undid the change: the text reads as it was approved.";
     args.onNotice(p.already ? ALREADY : threadsSaid(p) > 0 ? `${what} Your note is a comment thread beside it.` : what);
   }
   return p !== undefined;
