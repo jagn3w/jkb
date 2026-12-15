@@ -203,7 +203,7 @@ fn the_packaged_templates_are_what_the_coordinators_fill() {
         assert_eq!(get(c).def.role, Role::Coordinator, "{c}");
     }
     // `/task-swarm` fills the swarm's coordinator, the designer budget included.
-    assert_eq!(get("swarm-coordinator").version, 10);
+    assert_eq!(get("swarm-coordinator").version, 11);
     assert_eq!(
         placeholders(&get("swarm-coordinator").def.template).unwrap(),
         [
@@ -1979,4 +1979,120 @@ fn the_swarm_coordinator_relays_run_request_warnings() {
         .template;
     assert!(coord.contains("[jkb run request] exec-N"), "{coord}");
     assert!(coord.contains("`WARNINGS:` (or `WARNINGS: none`)"));
+}
+
+/// The coordinator's sandbox cannot run the merge queue: the queue asks jkb whether a reviewer
+/// approved the head, and a jkb call inside a script gets no ticket. So step 5 files it as a
+/// container run request, the program by absolute path with a shared build directory, one at a
+/// time: the next only once the last one's result has arrived. Who records the landing is the
+/// strategy's: where the coordinator lands, the queue (or the coordinator) records it; where only
+/// the operator does, the tasks are tagged unrecorded and the record is filed at once, as a host
+/// run request of its own.
+#[test]
+fn the_coordinator_lands_through_a_container_run_request_one_at_a_time() {
+    // A shell command as one logical line with its whitespace collapsed, so a continuation's
+    // indentation is not part of what is pinned.
+    let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let agents = packaged().unwrap();
+    let coord = &agents
+        .iter()
+        .find(|a| a.name == "swarm-coordinator")
+        .unwrap()
+        .def
+        .template;
+    let at = |s: &str| {
+        coord
+            .find(s)
+            .unwrap_or_else(|| panic!("no `{s}` in the coordinator"))
+    };
+    let step5 = &coord[at("5. THE MERGE QUEUE")..at("6. GIVING UP AND RELEASING")];
+    let requests: Vec<String> = logical_lines(coord)
+        .iter()
+        .map(|l| squash(l))
+        .filter(|l| l.starts_with("jkb exec request"))
+        .collect();
+
+    // The queue is a container run request, the program by absolute path, never a command the
+    // sandbox runs itself.
+    assert!(
+        requests.contains(&squash(
+            "jkb exec request --target container --timeout 45m --dir {{repo}} --no-wait \
+             --reason \"Land <branch> on {{integration}} through the merge queue\" -- /usr/bin/env \
+             CARGO_TARGET_DIR=<a build-pool dir> {{repo}}/scripts/merge-queue.sh <branch> \
+             {{integration}} {{integration_worktree}}"
+        )),
+        "{requests:#?}"
+    );
+    for line in logical_lines(coord) {
+        if line.contains("scripts/merge-queue.sh <branch>") {
+            assert!(
+                squash(&line).starts_with("jkb exec request --target container"),
+                "the queue runs only as a container run request: {line}"
+            );
+        }
+    }
+
+    // One at a time: the next is filed only once the last one's result has arrived, and a rebuild
+    // after a compaction counts a pending request as in flight.
+    let flat5 = squash(step5);
+    assert!(flat5.contains("never file a merge-queue request while another is pending or running"));
+    assert!(flat5.contains("File the next only once the last one's result has arrived."));
+    let flat = squash(coord);
+    assert!(flat.contains(
+        "`jkb exec list` shows your run requests, and a merge-queue one still pending or running \
+         is in flight, so file none other until its result arrives"
+    ));
+    assert!(flat.contains("no merge-queue request of yours still pending or running"));
+    // The result is read, not guessed, and a request that never ran is a stall.
+    assert!(flat5.contains("`jkb exec status exec-N` prints its output"));
+    assert!(flat5.contains("(declined, refused, expired or interrupted) is a stall"));
+
+    // The record step is chosen by the strategy, read from jkb.
+    let landed = squash(&step5[step5.find("- landed:").unwrap()..step5.find("- eject:").unwrap()]);
+    assert!(landed.contains("`jkb workflow show <uid>` prints its `strategy:`"));
+    assert!(landed.contains("`jkb workflow roles --strategy <that strategy>`"));
+    let yes = landed.find("- `lands: yes` for every task").unwrap();
+    let no = landed.find("- `lands: no` for any task").unwrap();
+    assert!(yes < no);
+    // Where the coordinator lands, it records what the queue did not, on a line of its own.
+    assert!(landed[yes..no]
+        .contains("on a line of its own, `jkb task landed <branch> --onto {{integration}}`"));
+    // Where only the operator lands, the tag comes first, then the record as its own host request.
+    let arm = &landed[no..];
+    let host = "jkb exec request --target host --dir {{repo}} --no-wait --reason \"Record the \
+                landing of <branch> on {{integration}}\" -- jkb task landed <branch> --onto \
+                {{integration}}";
+    assert!(requests.contains(&host.to_owned()), "{requests:#?}");
+    assert!(
+        arm.find("At once, tag each one").unwrap()
+            < arm.find("jkb exec request --target host").unwrap()
+    );
+    assert!(landed.contains("`jkb task tag set <uid> swarm-landing=unrecorded`"));
+    assert!(flat5.contains("one LANDED, UNRECORDED, and a stalled one, are SETTLED"));
+
+    // No previewable command is wrapped in a shell or shares a request: each is one of its own.
+    assert!(squash(&coord[at("RUN REQUESTS\n")..]).contains(
+        "`jkb design approve`, `jkb workflow set` and `jkb task landed`, goes in a request of its \
+         own, never inside `sh -c` and never beside another command"
+    ));
+    for line in &requests {
+        assert!(
+            !line.contains("sh -c"),
+            "a request wraps nothing in a shell: {line}"
+        );
+        let argv = &line[line.find(" -- ").unwrap()..];
+        assert!(
+            !argv.contains("&&") && !argv.contains(';'),
+            "one command: {line}"
+        );
+        for previewable in ["jkb design approve", "jkb workflow set", "jkb task landed"] {
+            if let Some(i) = argv.find(previewable) {
+                assert_eq!(
+                    i,
+                    " -- ".len(),
+                    "{previewable} is the request's program: {line}"
+                );
+            }
+        }
+    }
 }
