@@ -354,17 +354,24 @@ export function noAnswerWithin(ms: number): string {
 
 /**
  * What the review takes from a live base ask, the diff on screen having been taken against
- * `diffBase`: the commit to diff against (`answer`) and what is said of it (`shown`). The remote's
- * own answer when it gave one. `unreached` when it gave none — `{ why }`: no answer in time, or the
- * ask failed — keeping `diffBase`, so the diff on screen stands; or when it could not be reached,
- * which `jkb exec base` says by answering from the clean clone with the remote's error.
+ * `diffBase`: the commit to diff against (`answer`) and what is said of it (`shown`).
+ * - The remote's own tip (`ls-remote`): that.
+ * - The clean clone's, read because the remote could not be reached: `unreached`, with its error.
+ * - Anything short of a verified commit — no answer in time (`{ why }`), the ask failing, or an
+ *   `unverified` answer however fast — never replaces a verified `diffBase`: the diff on screen
+ *   stands, `unreached`, and nothing is recomputed. Taking such an answer would diff against the
+ *   request's own `HEAD` label, which the container can move.
+ * - With no verified `diffBase` (no clean clone), there is no fetch time to show either way, so a
+ *   timeout and a failure both read as `unverified`, and the diff against the `HEAD` label stands.
  */
 export function liveBaseShown(live: BaseAnswer | { readonly why: string }, diffBase: BaseAnswer): { readonly answer: BaseAnswer; readonly shown: PreviewBase } {
-  if (!("state" in live)) return { answer: diffBase, shown: { state: "unreached", why: live.why, offline: diffBase } };
-  if (live.state === "verified" && live.source !== "ls-remote") {
+  if ("state" in live && live.state === "verified") {
+    if (live.source === "ls-remote") return { answer: live, shown: live };
     return { answer: live, shown: { state: "unreached", why: live.remoteError ?? "the remote could not be asked", offline: live } };
   }
-  return { answer: live, shown: live };
+  const why = !("state" in live) ? live.why : live.state === "unverified" ? live.message : "the directory is no longer in a repository";
+  if (diffBase.state === "verified") return { answer: diffBase, shown: { state: "unreached", why, offline: diffBase } };
+  return { answer: diffBase, shown: { state: "unverified", message: why } };
 }
 
 /** `p`, or `undefined` once `ms` have passed — the timer stopped as soon as `p` settles. */

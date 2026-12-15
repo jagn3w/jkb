@@ -1798,6 +1798,59 @@ test("a remote the host could not reach answers from the clean clone: labelled n
   assert.ok(EXPLAIN.requests.baseSaid(review.baseLine(asked.preview.base, false, FETCHED).facts).includes(why));
 });
 
+test("a live ask that fails fast never replaces the clean clone's base with the request's HEAD label", async () => {
+  for (const failed of [
+    { state: "unverified", message: "jkb exec base failed (exit 1): boom" },
+    { state: "unverified", message: "git ls-remote git@github.com:me/r.git failed: connection refused" },
+    { state: "no_repo" },
+  ]) {
+    const b = bases(BASE_SHA, BASE_SHA, async () => failed);
+    const { d, runner, h, diffs } = baseRig(b);
+    const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+    const p = (await runner.preview(row.id)).value;
+    const asked = (await runner.askBase(row.id, p.nonce)).value;
+    assert.equal(asked.state, "stands", JSON.stringify(failed));
+    assert.equal(asked.preview.base.state, "unreached");
+    assert.equal(asked.preview.base.offline.sha, BASE_SHA, "the clone's base is kept");
+    assert.equal(asked.preview.base.offline.fetchedAtMs, FETCHED);
+    if (failed.state === "unverified") assert.equal(asked.preview.base.why, failed.message);
+    assert.deepEqual(diffs, [BASE_SHA], "nothing recomputed: never against the HEAD label");
+    assert.equal(asked.preview.diff.against, BASE_SHA);
+    assert.equal(asked.preview.nonce, p.nonce, "the nonce is kept");
+    const ran = await runner.run(row.id, shownOf(asked.preview));
+    assert.equal(ran.ok, true, ran.error);
+    await finished(d, row.id);
+  }
+});
+
+test("with no clean clone, a timeout and a fast failure read the same: base unverified, the HEAD label's diff standing", async () => {
+  const noClone = { state: "unverified", message: "https://h/r.git was not asked (offline), and no clean clone of it has an `origin/main`" };
+  const never = new Promise(() => {});
+  const shown = [];
+  for (const live of [() => never, async () => ({ state: "unverified", message: "git ls-remote https://h/r.git failed: no route" })]) {
+    const diffs = [];
+    const { d, runner, h } = rig({
+      timing: { baseDeadlineMs: 30 },
+      deps: {
+        base: async (dir, o) => (o?.offline === true ? noClone : live()),
+        diff: async (dir, against) => {
+          diffs.push(against);
+          return shownDiff(PIN, dir);
+        },
+      },
+    });
+    const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+    const p = (await runner.preview(row.id)).value;
+    const asked = (await runner.askBase(row.id, p.nonce)).value;
+    assert.equal(asked.state, "stands");
+    assert.equal(asked.preview.base.state, "unverified");
+    assert.deepEqual(diffs, [PIN.head]);
+    assert.equal(asked.preview.nonce, p.nonce);
+    shown.push(review.baseLine(asked.preview.base, false, Date.now()).lead);
+  }
+  assert.deepEqual(shown, ["base unverified", "base unverified"], "one label for both");
+});
+
 test("a base ask for a preview replaced before or while it asked changes nothing", async () => {
   const held = gate();
   const b = bases(BASE_SHA, "f".repeat(40), async () => {
