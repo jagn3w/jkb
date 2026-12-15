@@ -74,8 +74,11 @@ fn the_worktrees_are_listed_main_first_with_their_branches() {
         ],
     );
     let head = git(&dir, &["rev-parse", "HEAD"]);
-    // Asked from a linked worktree, the answer is the whole repository's.
-    let list = code_worktrees(&linked, &linked).unwrap().unwrap();
+    // Asked from a linked worktree, the answer is the whole repository's — held to a bound holding
+    // the repository too; held to the worktree alone, its repository is outside, so there is none.
+    let bound = std::fs::canonicalize(t.path()).unwrap();
+    assert_eq!(code_worktrees(&linked, &linked).unwrap(), None);
+    let list = code_worktrees(&linked, &bound).unwrap().unwrap();
     assert_eq!(list.len(), 3, "{list:?}");
     assert_eq!(list[0].path, dir);
     assert_eq!(list[0].branch.as_deref(), Some("main"));
@@ -529,6 +532,97 @@ fn a_work_tree_named_outside_the_bound_is_no_repository() {
     let read = code_file(&fake, &repos, "secret", None, None, &[], 1024);
     assert_eq!(read.unwrap(), None);
     assert_eq!(code_worktrees(&fake, &repos).unwrap(), None);
+}
+
+/// A `.git` file under the bound naming a repository outside it, with no `core.worktree`: git's top
+/// is the directory holding the file, inside the bound, but every read would use the outside
+/// repository's objects, index and config. Its git directory is held to the bound too, so it is no
+/// repository — and the outside repository's config is never audited.
+#[test]
+fn a_git_directory_named_outside_the_bound_is_no_repository() {
+    let (_t, home, repos) = home_repo();
+    let base = git(&home, &["rev-parse", "HEAD"]);
+    let evil = repos.join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    std::fs::write(
+        evil.join(".git"),
+        format!("gitdir: {}\n", home.join(".git").display()),
+    )
+    .unwrap();
+    // Git itself answers a top inside the bound, over the dotfiles repository.
+    assert_eq!(
+        git(&evil, &["rev-parse", "--show-toplevel"]),
+        evil.display().to_string()
+    );
+    let read = code_file(
+        &evil,
+        &repos,
+        ".ssh/id_ed25519",
+        None,
+        Some(&base),
+        &[],
+        1024,
+    );
+    assert_eq!(read.unwrap(), None);
+    let read = code_file(
+        &evil,
+        &evil,
+        ".ssh/id_ed25519",
+        None,
+        Some(&base),
+        &[],
+        1024,
+    );
+    assert_eq!(read.unwrap(), None);
+    assert_eq!(
+        code_changes(&evil, &repos, &base, false, &[]).unwrap(),
+        None
+    );
+    assert_eq!(code_worktrees(&evil, &repos).unwrap(), None);
+    // Its config would be refused by the audit (a `core.pager`); it is never read, so the answer
+    // is no repository, not that refusal.
+    git(&home, &["config", "core.pager", "cat"]);
+    assert_eq!(code_worktrees(&evil, &repos).unwrap(), None);
+}
+
+/// A linked worktree under the bound of a repository also under it — a `.claude/worktrees/*`
+/// checkout — is read as its own checkout, and lists the repository's worktrees.
+#[test]
+fn a_linked_worktree_of_a_repository_inside_the_bound_is_read() {
+    let (_t, _home, repos) = home_repo();
+    let proj = repos.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    git(&proj, &["init", "-q", "-b", "main"]);
+    std::fs::write(proj.join("keep.txt"), "keep\n").unwrap();
+    let base = commit_all(&proj, "base");
+    let wt = proj.join(".claude/worktrees/wt");
+    git(
+        &proj,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            wt.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(wt.join("keep.txt"), "changed\n").unwrap();
+    let f = code_file(&wt, &repos, "keep.txt", None, Some(&base), &[], 1024)
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.top, wt);
+    assert_eq!(f.old, Some(text("keep\n")));
+    assert_eq!(f.new, text("changed\n"));
+    let c = code_changes(&wt, &repos, &base, false, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.top, wt);
+    assert_eq!(c.files, vec![change("M", "keep.txt", None)]);
+    let list = code_worktrees(&wt, &repos).unwrap().unwrap();
+    assert_eq!(list.len(), 2, "{list:?}");
+    // Held to the worktree alone, its repository is outside the bound: the strict answer.
+    assert_eq!(code_worktrees(&wt, &wt).unwrap(), None);
 }
 
 /// A directory under the bound that is a link out of it is refused: the bound is compared by real

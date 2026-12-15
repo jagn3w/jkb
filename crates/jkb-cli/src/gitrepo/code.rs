@@ -47,9 +47,11 @@ use super::{
 /// Discovery runs with `GIT_CEILING_DIRECTORIES` at `within`'s parent, so git never climbs past the
 /// bound to a repository above it — not even to read its config for the audit. That one
 /// `rev-parse` runs before the audit, as the audit's own `config --list` does: under
-/// [`git_cmd`]'s neutralizers it runs nothing a config names. Its answer is then held to the bound
-/// by real path, because a `.git` file or `core.worktree` inside the bound can name a work tree
-/// outside it; only then is the repository audited.
+/// [`git_cmd`]'s neutralizers it runs nothing a config names. Its answer — the top, the git
+/// directory and the common directory — is then held to the bound by real path, because a `.git`
+/// file or `core.worktree` inside the bound can name a work tree or a repository outside it; only
+/// then is the repository audited, so an outside repository's config is never judged or read. A
+/// linked worktree whose repository lies outside the bound is therefore no repository.
 ///
 /// # Errors
 /// `dir` or `within` unresolvable, or `dir` not inside `within`; the audit's refusal; git failing
@@ -64,7 +66,13 @@ fn contained_top(dir: &Path, within: &Path) -> Result<Option<PathBuf>> {
         dir.display(),
         within.display()
     );
-    let args = ["rev-parse", "--show-toplevel"];
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--git-dir",
+        "--git-common-dir",
+    ];
     let mut cmd = git_cmd(&dir, &args);
     if let Some(parent) = within.parent() {
         cmd.env("GIT_CEILING_DIRECTORIES", parent);
@@ -73,21 +81,36 @@ fn contained_top(dir: &Path, within: &Path) -> Result<Option<PathBuf>> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .context("running `git rev-parse --show-toplevel`")?;
+        .context("running `git rev-parse --show-toplevel --git-dir --git-common-dir`")?;
     if !out.status.success() {
         return Ok(None);
     }
     let mut bytes = out.stdout;
-    while bytes.last() == Some(&b'\n') {
+    if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    let Ok(top) = fs::canonicalize(PathBuf::from(OsString::from_vec(bytes))) else {
+    // Exactly three lines, or no answer: a path holding a newline would shift the others, so a
+    // line could not be trusted to be the path it stands in for.
+    let lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
+    let [top, git_dir, common] = lines.as_slice() else {
         return Ok(None);
     };
-    if !top.starts_with(&within) || !dir.starts_with(&top) {
+    let real = |p: &[u8]| -> Option<PathBuf> {
+        (!p.is_empty())
+            .then(|| fs::canonicalize(PathBuf::from(OsString::from_vec(p.to_vec()))).ok())
+            .flatten()
+    };
+    let (Some(top), Some(git_dir), Some(common)) = (real(top), real(git_dir), real(common)) else {
+        return Ok(None);
+    };
+    // The work tree, and the repository it reads — its objects, index and config — all inside the
+    // bound: a `.git` file under it can name a git directory anywhere (`gitdir: ~/.git`), and the
+    // top would still be the directory holding that file.
+    if !top.starts_with(&within)
+        || !dir.starts_with(&top)
+        || !git_dir.starts_with(&within)
+        || !common.starts_with(&within)
+    {
         return Ok(None);
     }
     checked(&top, &args)?;

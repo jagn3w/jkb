@@ -136,18 +136,25 @@ fn resolve_all(dirs: &[PathBuf]) -> Result<Vec<PathBuf>> {
         .context("resolving --objects-from")
 }
 
-fn no_repo(dir: &Path, json: bool) {
+/// No repository whose top level is inside `within` contains `dir` — which does not say `dir` is in
+/// no repository at all: one above the bound is never looked for.
+fn no_repo(dir: &Path, within: &Path, json: bool) {
     if json {
         println!("{}", serde_json::json!({ "dir": dir, "repo": null }));
     } else {
-        println!("{} is in no repository", dir.display());
+        println!(
+            "no repository whose top is within {} contains {}; pass --within to widen it",
+            within.display(),
+            dir.display()
+        );
     }
 }
 
 fn worktrees(dir: &Path, within: Option<&Path>, json: bool) -> Result<()> {
     let dir = resolve(dir)?;
-    let Some(list) = crate::gitrepo::code_worktrees(&dir, within.unwrap_or(&dir))? else {
-        no_repo(&dir, json);
+    let within = within.unwrap_or(&dir);
+    let Some(list) = crate::gitrepo::code_worktrees(&dir, within)? else {
+        no_repo(&dir, within, json);
         return Ok(());
     };
     if json {
@@ -180,17 +187,12 @@ fn changes(
     json: bool,
 ) -> Result<()> {
     let dir = resolve(dir)?;
+    let within = within.unwrap_or(&dir);
     let objects_from = resolve_all(objects_from)?;
-    let c = match crate::gitrepo::code_changes(
-        &dir,
-        within.unwrap_or(&dir),
-        base,
-        fork,
-        &objects_from,
-    ) {
+    let c = match crate::gitrepo::code_changes(&dir, within, base, fork, &objects_from) {
         Ok(Some(c)) => c,
         Ok(None) => {
-            no_repo(&dir, json);
+            no_repo(&dir, within, json);
             return Ok(());
         }
         Err(e) => {
@@ -298,18 +300,12 @@ fn file(
     json: bool,
 ) -> Result<()> {
     let dir = resolve(dir)?;
+    let within = within.unwrap_or(&dir);
     let objects_from = resolve_all(objects_from)?;
-    let Some(f) = crate::gitrepo::code_file(
-        &dir,
-        within.unwrap_or(&dir),
-        path,
-        old_path,
-        base,
-        &objects_from,
-        max,
-    )?
+    let Some(f) =
+        crate::gitrepo::code_file(&dir, within, path, old_path, base, &objects_from, max)?
     else {
-        no_repo(&dir, json);
+        no_repo(&dir, within, json);
         return Ok(());
     };
     if json {
