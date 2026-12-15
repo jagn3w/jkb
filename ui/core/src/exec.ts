@@ -660,7 +660,18 @@ export function tailText(v: ExecView): string | undefined {
 
 /** What `jkb exec base --json` answered. */
 export type BaseAnswer =
-  | { readonly state: "verified"; readonly sha: string; readonly ref: string; readonly source: string; readonly url: string }
+  | {
+      readonly state: "verified";
+      readonly sha: string;
+      readonly ref: string;
+      /** `ls-remote` (the remote itself answered) or `clone` (the host's clean clone of it). */
+      readonly source: string;
+      readonly url: string;
+      /** For a base from the clone: when it last fetched (ms since the epoch), when that is known. */
+      readonly fetchedAtMs?: number;
+      /** For a base from the clone read because the remote was asked and did not answer: why. */
+      readonly remoteError?: string;
+    }
   | { readonly state: "unverified"; readonly message: string }
   | { readonly state: "no_repo" };
 
@@ -683,7 +694,17 @@ export function parseBaseOutput(code: number | null, stdout: string, stderr: str
     if ("repo" in o && o["repo"] === null) return { state: "no_repo" };
     const b = o["base"] as Record<string, unknown> | undefined;
     if (typeof b === "object" && b !== null && typeof b["sha"] === "string" && OID.test(b["sha"]) && typeof b["ref"] === "string") {
-      return { state: "verified", sha: b["sha"], ref: b["ref"], source: String(b["source"] ?? ""), url: String(b["url"] ?? "") };
+      const fetched = b["fetched_at_ms"];
+      const remoteError = b["remote_error"];
+      return {
+        state: "verified",
+        sha: b["sha"],
+        ref: b["ref"],
+        source: String(b["source"] ?? ""),
+        url: String(b["url"] ?? ""),
+        ...(typeof fetched === "number" && Number.isFinite(fetched) && fetched > 0 ? { fetchedAtMs: fetched } : {}),
+        ...(typeof remoteError === "string" && remoteError !== "" ? { remoteError } : {}),
+      };
     }
     const u = o["unverified"] as Record<string, unknown> | undefined;
     if (typeof u === "object" && u !== null) return { state: "unverified", message: String(u["message"] ?? "") };

@@ -138,7 +138,10 @@ pub enum ExecCmd {
     /// The base a request's diff is read against: the default branch of the directory's `origin`,
     /// verified on the host with `git ls-remote` — or, when that fails, read from `--clone`, a clone
     /// of the same remote the container cannot write. Opens no database. With `--json`, one object:
-    /// `{dir, base: {sha, ref, source, url}}`, `{dir, unverified: {message}}`, or `{dir, repo: null}`.
+    /// `{dir, base: {sha, ref, source, url, fetched_at_ms, remote_error}}`, `{dir, unverified:
+    /// {message}}`, or `{dir, repo: null}`. `fetched_at_ms`: for a base from the clone, when it last
+    /// fetched (or null). `remote_error`: for a base from the clone read because the remote was
+    /// asked and did not answer, why (null otherwise).
     Base {
         /// The directory.
         #[arg(long, default_value = ".")]
@@ -733,6 +736,7 @@ pub fn base(
                     "{}",
                     serde_json::json!({ "dir": dir, "base": {
                         "sha": b.sha, "ref": b.ref_name, "source": b.source.as_str(), "url": b.url,
+                        "fetched_at_ms": b.fetched_at_ms, "remote_error": b.remote_error,
                     } })
                 );
             } else {

@@ -69,6 +69,7 @@ export const BRIDGE_CHANNELS = {
   execPreview: "jkb:exec:preview",
   execPrefetched: "jkb:exec:prefetched",
   execRecheck: "jkb:exec:recheck",
+  execAskBase: "jkb:exec:ask-base",
   execPin: "jkb:exec:pin",
   execLog: "jkb:exec:log",
   execSubscribe: "jkb:exec:subscribe",
@@ -245,11 +246,11 @@ export interface ExecPreview {
     | { readonly state: "refused"; readonly reason: string; readonly message: string }
     | { readonly state: "error"; readonly message: string };
   /**
-   * The base the diff is read against: verified on the host, or unverified (and then the diff is
-   * against the request's own `HEAD` label, which the container could have moved). Absent for a
-   * directory in no repository, or when the request could not be resolved.
+   * The base the diff is read against (`PreviewBase`): until the remote is asked, the one the clean
+   * clone already knows; then the remote's answer, or why it gave none. Absent for a directory in no
+   * repository, or when the request could not be resolved.
    */
-  readonly base?: BaseAnswer;
+  readonly base?: PreviewBase;
   /** The pinned tree against the base, with the commit it was diffed against. */
   readonly diff?: DiffAnswer & { readonly against: string };
   /** The program file, when `argv[0]` is a path in the repository. */
@@ -274,6 +275,37 @@ export interface ExecPreview {
   /** When its base, diff and program file were computed in full; `checkedAt` when it was not re-checked since. */
   readonly computedAt?: number;
 }
+
+/**
+ * The base a preview's diff is read against, as the review says it (the Executions design, "Asking
+ * the remote never holds Run"). Every preview is computed without the network, against `offline`:
+ * the base the clean clone already knows (`jkb exec base --offline`), or unverified when there is
+ * none (and then the diff is against the request's own `HEAD` label). The review then asks the
+ * remote, live, once, within a deadline (`ExecBridge.askBase`), and Run waits for none of it.
+ * - `not_asked`: the remote has not answered yet (the review says it is checking).
+ * - `unreached`: it did not answer in time, or could not be reached (`why`); the diff against
+ *   `offline` stands, labelled not verified, with when the clean clone last fetched.
+ * - otherwise the remote's own answer: `verified` (by `ls-remote`), `unverified` (and why — a remote
+ *   the repository chose is never asked), or `no_repo`.
+ */
+export type PreviewBase =
+  | BaseAnswer
+  | { readonly state: "not_asked"; readonly offline: BaseAnswer }
+  | { readonly state: "unreached"; readonly why: string; readonly offline: BaseAnswer };
+
+/**
+ * What the live base ask found (main's `ExecRunner.askBase`):
+ * - `stands`: the diff on screen stands; `preview` is it with the base relabelled, under the same
+ *   nonce, so a Run clicked while the remote was asked still names the latest preview.
+ * - `moved`: the remote's tip is another commit, so the preview was computed again in full against
+ *   it, under a new nonce, and `changed` says so.
+ * - `superseded`: the preview named is no longer the request's latest (re-checked or computed again
+ *   meanwhile): nothing was done, and the newer one asks for itself.
+ */
+export type ExecBaseAsked =
+  | { readonly state: "stands"; readonly preview: ExecPreview }
+  | { readonly state: "moved"; readonly changed: readonly string[]; readonly preview: ExecPreview }
+  | { readonly state: "superseded" };
 
 /**
  * The cheap re-check of a prefetched preview (main's `ExecRunner.recheck`): it `holds` (the same
@@ -356,6 +388,11 @@ export interface ExecBridge {
   prefetched(id: string): Promise<TerminalResult<ExecPreview | null>>;
   /** Re-check the preview on screen (`nonce`): the tree and the program file; recomputed if either moved. */
   recheck(id: string, nonce: string): Promise<TerminalResult<ExecRecheck>>;
+  /**
+   * Ask the remote, live, for the base of the preview on screen (`nonce`), within a deadline: the
+   * review's one network call, which Run never waits for.
+   */
+  askBase(id: string, nonce: string): Promise<TerminalResult<ExecBaseAsked>>;
   /** Whether request `id`'s directory still matches its pin, checked now: the Code tab's banner. Changes nothing. */
   pin(id: string): Promise<TerminalResult<ExecPinCheck>>;
   /**

@@ -159,6 +159,8 @@ const SAMPLES = {
   "terminals.status": [["exit 1", undefined], ["failed", "no such file"], ["may still run", undefined], ["ending", undefined], ["starting", undefined]],
   "terminals.target": [["host"], ["container"]],
   "requests.target": [["host"], ["container"]],
+  "requests.baseUnreached": [["the remote did not answer within 10 seconds"]],
+  "requests.baseSaid": [[{ kind: "checking" }], [{ kind: "not_asked" }], [{ kind: "unreached", why: "the remote did not answer within 10 seconds" }], [{ kind: "unverified" }], [{ kind: "verified" }]],
   "design.sync": [["live", undefined], ["saving", undefined], ["retrying", "gone"], ["failed", "refused"], ["connecting", undefined]],
   "design.next": [[undefined], ["Another design"]],
   "design.restore": [[true], [false]],

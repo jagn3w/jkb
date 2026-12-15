@@ -238,6 +238,27 @@ export const EXPLAIN = {
     base: "The commit the diff is taken against: the branch this work builds on, read by this app rather than taken from the session's word.",
     baseUnverified:
       "The commit the diff is taken against could not be read from the repository itself, so it is the session's own word for it, which it could have changed.",
+    baseChecking:
+      "This app is asking the remote for the newest commit of its main branch, to compare this work against. Run does not wait for the answer: the files that will run were already checked without the network. If the remote names another commit, the diff is taken again and the review says so.",
+    baseNotAsked:
+      "The remote was not asked for its newest commit, so the diff is against the one this machine's clean copy of the repository already had. Run does not depend on it. Check again asks the remote.",
+    baseUnreached: (why: string) =>
+      `The remote gave no newest commit for its main branch (${why}), as when this machine is offline. The diff stands against the commit this machine's clean copy of the repository already had, so it can miss work added since. Run does not wait for the remote: the files that will run were checked without it. Check again asks again.`,
+    /** The review's base line, by which one it is (`executions/review.ts`'s `baseLine` facts). */
+    baseSaid(f: { readonly kind: "checking" | "not_asked" | "unverified" | "verified" } | { readonly kind: "unreached"; readonly why: string }): string {
+      switch (f.kind) {
+        case "checking":
+          return EXPLAIN.requests.baseChecking;
+        case "not_asked":
+          return EXPLAIN.requests.baseNotAsked;
+        case "unreached":
+          return EXPLAIN.requests.baseUnreached(f.why);
+        case "unverified":
+          return EXPLAIN.requests.baseUnverified;
+        case "verified":
+          return EXPLAIN.requests.base;
+      }
+    },
     outsidePin: "This file is not in the snapshot, so it can still change between your review and Run.",
     fileStatus: "How the path changed: A added, M modified, D deleted, R renamed, I ignored here but tracked on the base.",
     /** A changed path in the review, which opens its diff in the Code tab. */

@@ -3326,6 +3326,12 @@ pub struct TrustedBase {
     pub source: BaseSource,
     /// The remote URL it was asked of.
     pub url: String,
+    /// For a base from the clean clone: when it last fetched (its `FETCH_HEAD`'s modification
+    /// time, ms since the epoch), or `None` when it never has or that cannot be read.
+    pub fetched_at_ms: Option<u64>,
+    /// For a base from the clean clone that was read because the remote itself was asked and did
+    /// not answer ([`trusted_base`], never [`trusted_base_offline`]): why.
+    pub remote_error: Option<String>,
 }
 
 /// Why no base could be verified — said to the operator above the diff, never a failure of the
@@ -3540,6 +3546,8 @@ fn trusted_base_with(
                     ref_name,
                     source: BaseSource::LsRemote,
                     url,
+                    fetched_at_ms: None,
+                    remote_error: None,
                 }))
             }
             Err(e) if e.is::<BaseUnverified>() => e,
@@ -3569,11 +3577,37 @@ fn trusted_base_with(
                     ref_name: "refs/heads/main".to_owned(),
                     source: BaseSource::Clone,
                     url,
+                    fetched_at_ms: last_fetch_ms(clone)?,
+                    remote_error: ask_remote.then(|| format!("{asked:#}")),
                 }));
             }
         }
     }
     Err(asked)
+}
+
+/// When the clone at `clone` last fetched: its `FETCH_HEAD`'s modification time, in ms since the
+/// epoch. `None` when it has never fetched (a fresh clone writes no `FETCH_HEAD`) or the time
+/// cannot be read — a label for the operator, never a reason to refuse anything.
+fn last_fetch_ms(clone: &Path) -> Result<Option<u64>> {
+    let Some(path) = git(
+        clone,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "FETCH_HEAD",
+        ],
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_millis()).ok()))
 }
 
 /// What a run request's diff showed: the pinned tree against a verified base.
@@ -7407,6 +7441,25 @@ mod tests {
             (b.sha.as_str(), b.source),
             (tip.as_str(), super::BaseSource::Clone)
         );
+        assert_eq!(b.remote_error, None, "offline, the remote was not asked");
+        assert_eq!(
+            b.fetched_at_ms, None,
+            "a clone that never fetched has no fetch time"
+        );
+        // The clone's last fetch is its FETCH_HEAD's modification time.
+        let fetch_head = clone.join(".git").join("FETCH_HEAD");
+        std::fs::write(&fetch_head, format!("{tip}\t\tbranch 'main'\n")).unwrap();
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_765_000_000_123);
+        std::fs::File::options()
+            .write(true)
+            .open(&fetch_head)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+        let b = super::trusted_base_offline(&dir, Some(&clone), &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.fetched_at_ms, Some(1_765_000_000_123));
         let e =
             super::trusted_base_offline(&dir, None, &["https://127.0.0.1:9/jkb.git".to_owned()])
                 .unwrap_err();
@@ -7461,6 +7514,14 @@ mod tests {
         assert_eq!(
             (b.sha.as_str(), b.source),
             (tip.as_str(), super::BaseSource::Clone)
+        );
+        // Asked live and not answered: the clone's base says why the remote was not the answer.
+        assert!(
+            b.remote_error
+                .as_deref()
+                .is_some_and(|e| e.contains("ls-remote")),
+            "{:?}",
+            b.remote_error
         );
         assert!(fixture_git(
             &clone,

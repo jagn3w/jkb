@@ -9,9 +9,9 @@
 // - A request still open has its argv's facts read again on every change the feed announces
 //   (`argvFreshness`), so a card's Peek is as fresh as the overlay's.
 
-import type { ExecView } from "@jkb/core";
+import { escapeArg, type BaseAnswer, type ExecView } from "@jkb/core";
 
-import type { ExecPreview } from "../../../shared/bridge";
+import type { ExecPreview, PreviewBase } from "../../../shared/bridge";
 import { runBlocked } from "./queue";
 
 /** The overlay over the terminal, as far as a review is concerned. */
@@ -74,6 +74,82 @@ export function reviewBlocked(preview: ExecPreview | undefined, confirmed: boole
  */
 export function confirmedAcrossShow(confirmed: boolean, was: boolean, now: boolean): boolean {
   return was === now ? confirmed : false;
+}
+
+// ---- the base ------------------------------------------------------------------------------------
+//
+// Every preview's diff is taken against the base the clean clone already knows; the review then asks
+// the remote, live, once, within a deadline (the Executions design, "Asking the remote never holds
+// Run"). Run waits for none of it: `reviewBlocked` never looks at the base.
+
+/** What the review says while the remote is asked: `checking the base with GitHub…`. */
+export function checkingBase(url: string | undefined): string {
+  return `Checking the base with ${escapeArg(remoteName(url))}…`;
+}
+
+/** The label of a base the remote did not confirm because it could not be reached in time. */
+export const BASE_UNREACHED = "base not verified: could not reach the remote";
+
+/** A remote URL as the operator knows it: `GitHub` for github.com, else its host; `the remote` when unreadable. */
+export function remoteName(url: string | undefined): string {
+  if (url === undefined || url === "") return "the remote";
+  // `https://host/…`, `ssh://[user@]host[:port]/…`, or scp-like `[user@]host:path`.
+  const m = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/]*@)?([^/:]+)/i.exec(url) ?? /^(?:[^@/:]*@)?([^/:]+):/.exec(url);
+  const host = m?.[1]?.toLowerCase();
+  if (host === undefined || host === "") return "the remote";
+  return host === "github.com" || host.endsWith(".github.com") ? "GitHub" : host;
+}
+
+/** When the clean clone last fetched, in words: `today at 14:02`, `on 2026-12-12 at 14:02`, or that it is not known. */
+export function fetchedWhen(ms: number | undefined, now: number): string {
+  if (ms === undefined) return "when, it cannot tell";
+  const d = new Date(ms);
+  const n = new Date(now);
+  const sameDay = d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate();
+  if (sameDay) return `today at ${clock(ms)}`;
+  const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return `on ${day} at ${clock(ms)}`;
+}
+
+/** What a diff was taken against, said of the base answer it was taken against. */
+function diffAgainst(b: BaseAnswer, now: number): string {
+  if (b.state !== "verified") return "The diff below is against the request's own HEAD label, which the container could have moved.";
+  if (b.source === "ls-remote") return `The diff below is against ${b.sha.slice(0, 12)}, the remote's tip when it was last asked.`;
+  return `The diff below is against ${b.sha.slice(0, 12)}, the tip of ${escapeArg(b.ref.replace(/^refs\/heads\//, ""))} the clean clone last fetched, ${fetchedWhen(b.fetchedAtMs, now)}.`;
+}
+
+/** Which base line is shown, for its explanation (`EXPLAIN.requests.baseSaid`): `why` the remote gave no answer. */
+export type BaseFacts =
+  | { readonly kind: "checking" | "not_asked" | "unverified" | "verified" }
+  | { readonly kind: "unreached"; readonly why: string };
+
+/**
+ * What the review says of the base, as one line: `lead` (bold, explained from `facts` by
+ * `EXPLAIN.requests.baseSaid`) and `text`; `warn` when it is not a base the remote confirmed.
+ * `asking`: the review is asking the remote now. `undefined` when there is nothing to say (no base,
+ * or no repository).
+ */
+export function baseLine(
+  base: PreviewBase | undefined,
+  asking: boolean,
+  now: number,
+): { readonly lead: string; readonly text: string; readonly facts: BaseFacts; readonly warn: boolean } | undefined {
+  if (base === undefined || base.state === "no_repo") return undefined;
+  const known = base.state === "not_asked" || base.state === "unreached" ? base.offline : base;
+  if (asking) {
+    const url = known.state === "verified" ? known.url : undefined;
+    return { lead: checkingBase(url), text: ` ${diffAgainst(known, now)}`, facts: { kind: "checking" }, warn: false };
+  }
+  switch (base.state) {
+    case "not_asked":
+      return { lead: "base not verified: the remote was not asked", text: `. ${diffAgainst(base.offline, now)}`, facts: { kind: "not_asked" }, warn: true };
+    case "unreached":
+      return { lead: BASE_UNREACHED, text: `. ${diffAgainst(base.offline, now)}`, facts: { kind: "unreached", why: escapeArg(base.why) }, warn: true };
+    case "unverified":
+      return { lead: "base unverified", text: `: ${escapeArg(base.message)}. ${diffAgainst(base, now)}`, facts: { kind: "unverified" }, warn: true };
+    case "verified":
+      return { lead: "Base", text: ` ${base.sha.slice(0, 12)} (${escapeArg(base.ref)} of ${escapeArg(base.url)}, verified by ${escapeArg(base.source)}).`, facts: { kind: "verified" }, warn: false };
+  }
 }
 
 /** `ms` as the operator's local clock shows it: `14:02`. */

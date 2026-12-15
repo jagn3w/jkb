@@ -32,7 +32,7 @@ import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { ClickGate, declineOp } from "./queue";
 import { useRequests } from "./RequestsProvider";
-import { argvFreshness, checkedNote, confirmedAcrossShow, reviewBlocked } from "./review";
+import { argvFreshness, baseLine, checkedNote, confirmedAcrossShow, reviewBlocked } from "./review";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
@@ -344,7 +344,25 @@ export function ReviewRun({
     setLastShown(shown);
     setConfirmed((c) => confirmedAcrossShow(c, lastShown, shown));
   }
+  // Whether the remote is being asked for the base now: said on screen, never waited on by Run.
+  const [askingBase, setAskingBase] = useState(false);
   const asks = useRef(0);
+
+  // The one live base ask, once the preview on screen is confirmed: the remote is asked within a
+  // deadline, and the preview relabelled (the same nonce) or, when the base moved, computed again.
+  const askBase = useCallback(
+    async (mine: number, p: ExecPreview) => {
+      if (p.nonce === undefined || p.base === undefined || p.base.state === "no_repo") return;
+      setAskingBase(true);
+      const r = await window.jkb.exec.askBase(request.id, p.nonce);
+      if (mine !== asks.current) return;
+      setAskingBase(false);
+      if (!r.ok || r.value.state === "superseded") return;
+      setPreview(r.value.preview);
+      if (r.value.state === "moved") setChanged(r.value.changed);
+    },
+    [request.id],
+  );
 
   const check = useCallback(async () => {
     const mine = ++asks.current;
@@ -352,13 +370,15 @@ export function ReviewRun({
     setPreviewError(undefined);
     setConfirmed(false);
     setChanged(undefined);
+    setAskingBase(false);
     const p = await window.jkb.exec.preview(request.id);
     if (mine !== asks.current) return;
     if (p.ok) {
       setPreview(p.value);
       setConfirmed(true);
+      void askBase(mine, p.value);
     } else setPreviewError(p.error);
-  }, [request.id]);
+  }, [request.id, askBase]);
 
   // Opening: the preview main prefetched, shown at once, then re-checked — or, with none, computed.
   const open = useCallback(async () => {
@@ -371,6 +391,7 @@ export function ReviewRun({
     }
     setPreview(kept.value);
     setConfirmed(false);
+    setAskingBase(false);
     const r = await window.jkb.exec.recheck(request.id, kept.value.nonce);
     if (mine !== asks.current) return;
     if (!r.ok) {
@@ -381,7 +402,8 @@ export function ReviewRun({
     setPreview(r.value.preview);
     setChanged(r.value.holds ? undefined : r.value.changed);
     setConfirmed(true);
-  }, [request.id, check]);
+    void askBase(mine, r.value.preview);
+  }, [request.id, check, askBase]);
 
   useEffect(() => {
     if (request.state === "pending") void open();
@@ -533,6 +555,7 @@ export function ReviewRun({
           <Preview
             preview={preview}
             error={previewError}
+            askingBase={askingBase}
             onCode={(diff, path) =>
               nav.openCode({ dir: diff.top, base: diff.against, ...(path === undefined ? {} : { path }), review: { id: request.id, session: request.session } })
             }
@@ -613,16 +636,20 @@ type ShownDiff = Extract<NonNullable<ExecPreview["diff"]>, { readonly state: "sh
 function Preview({
   preview,
   error,
+  askingBase,
   onCode,
 }: {
   readonly preview: ExecPreview | undefined;
   readonly error: string | undefined;
+  /** Whether the remote is being asked for the base now (`baseLine`'s `asking`). */
+  readonly askingBase: boolean;
   /** Open the diff's directory in the Code tab, at one changed path when `path` names one. */
   readonly onCode: (diff: ShownDiff, path?: string) => void;
 }): React.JSX.Element {
   if (error !== undefined) return <p className="request-said">Could not read what would run: {escapeArg(error)}</p>;
   if (preview === undefined) return <p className="muted">Pinning the tree and reading its diff…</p>;
-  const { verdict, base, diff, programFile } = preview;
+  const { verdict, diff, programFile } = preview;
+  const said = baseLine(preview.base, askingBase, Date.now());
   // The Code tab reads the directory the diff was read in, against the commit it was taken against:
   // a diff that names neither cannot be opened there.
   const codeable = diff?.state === "shown" && diff.top !== "" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(diff.against);
@@ -631,19 +658,16 @@ function Preview({
       {verdict?.state === "changed" && <p className="request-verdict" role="alert">{escapeArg(verdict.message)}</p>}
       {verdict?.state === "no_repo" && <p className="muted">{NOT_IN_A_REPOSITORY}</p>}
       {preview.problem !== undefined && verdict?.state !== "changed" && <p className="request-verdict" role="alert">{escapeArg(preview.problem)}</p>}
-      {base?.state === "unverified" && (
-        <p className="request-unverified" role="alert">
-          <strong>
-            <Explained text={EXPLAIN.requests.baseUnverified}>base unverified</Explained>
-          </strong>
-          : {escapeArg(base.message)}. The diff below is against the request's own HEAD label, which the
-          container could have moved.
-        </p>
-      )}
-      {base?.state === "verified" && (
-        <p className="muted">
-          <Explained text={EXPLAIN.requests.base}>Base</Explained> {base.sha.slice(0, 12)} ({escapeArg(base.ref)} of {escapeArg(base.url)}, verified by{" "}
-          {base.source}).
+      {said !== undefined && (
+        <p className={said.warn ? "request-unverified" : "muted"} role={said.warn ? "alert" : "status"}>
+          {said.warn ? (
+            <strong>
+              <Explained text={EXPLAIN.requests.baseSaid(said.facts)}>{said.lead}</Explained>
+            </strong>
+          ) : (
+            <Explained text={EXPLAIN.requests.baseSaid(said.facts)}>{said.lead}</Explained>
+          )}
+          {said.text}
         </p>
       )}
       {programFile !== undefined && (

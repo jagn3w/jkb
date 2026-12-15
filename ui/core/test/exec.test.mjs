@@ -288,6 +288,13 @@ test("jkb exec base and jkb exec diff are read as answers or faults", () => {
   assert.deepEqual(parseBaseOutput(0, JSON.stringify({ dir: "/r", base: { sha, ref: "refs/heads/main", source: "ls-remote", url: "u" } }), ""), {
     state: "verified", sha, ref: "refs/heads/main", source: "ls-remote", url: "u",
   });
+  // A base from the clone carries when it last fetched, and why the remote was not the answer.
+  const fromClone = { sha, ref: "refs/heads/main", source: "clone", url: "u", fetched_at_ms: 1_765_000_000_000, remote_error: "git ls-remote u failed: no route" };
+  assert.deepEqual(parseBaseOutput(0, JSON.stringify({ dir: "/r", base: fromClone }), ""), {
+    state: "verified", sha, ref: "refs/heads/main", source: "clone", url: "u", fetchedAtMs: 1_765_000_000_000, remoteError: "git ls-remote u failed: no route",
+  });
+  const noTime = parseBaseOutput(0, JSON.stringify({ dir: "/r", base: { ...fromClone, fetched_at_ms: null, remote_error: null } }), "");
+  assert.equal("fetchedAtMs" in noTime || "remoteError" in noTime, false, "nulls are left out");
   assert.deepEqual(parseBaseOutput(0, JSON.stringify({ dir: "/r", unverified: { message: "offline" } }), ""), { state: "unverified", message: "offline" });
   assert.deepEqual(parseBaseOutput(0, JSON.stringify({ dir: "/r", repo: null }), ""), { state: "no_repo" });
   assert.equal(parseBaseOutput(0, JSON.stringify({ base: { sha: "HEAD", ref: "x" } }), "").state, "unverified", "a base that is not an object id");
