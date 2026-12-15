@@ -35,6 +35,7 @@ import { EXPLAIN } from "../explain";
 import { explainedDom } from "../explainedDom";
 import { ASK_GLYPH } from "../ask/ask";
 import { APPROVE_BUSY } from "./approve";
+import { selectionTheme } from "../selectionTheme";
 
 // ---- live preview -----------------------------------------------------------------------------
 
@@ -374,7 +375,7 @@ export function selectionActions(actions: () => SelectionActions, enabled: () =>
       },
     };
   };
-  return StateField.define<Tooltip | null>({
+  const field = StateField.define<Tooltip | null>({
     create: tooltip,
     // Re-read on a reconfigure too: that is how the pane says the session stopped or loaded.
     update: (value, tr) =>
@@ -383,4 +384,6 @@ export function selectionActions(actions: () => SelectionActions, enabled: () =>
         : value,
     provide: (f) => showTooltip.from(f),
   });
+  // The actions' colours come with them, so they read in light and dark alike.
+  return [field, selectionTheme];
 }

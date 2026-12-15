@@ -27,6 +27,7 @@ import { classHighlighter } from "@lezer/highlight";
 
 import { ASK_GLYPH, selectedLines } from "../ask/ask";
 import { EXPLAIN } from "../explain";
+import { selectionTheme } from "../selectionTheme";
 import { languageKey, type DiffLayout, type LanguageKey } from "./model";
 
 const LANGUAGES: Readonly<Record<LanguageKey, () => Extension>> = {
@@ -97,11 +98,13 @@ export function askOnSelection(side: CodeSelection["side"], onAsk: (selection: C
       },
     };
   };
-  return StateField.define<Tooltip | null>({
+  const field = StateField.define<Tooltip | null>({
     create: tooltip,
     update: (value, tr) => (tr.docChanged || tr.selection !== undefined ? tooltip(tr.state) : value),
     provide: (f) => showTooltip.from(f),
   });
+  // The button's colours come with it, so it reads in light and dark alike.
+  return [field, selectionTheme];
 }
 
 /**

@@ -351,3 +351,71 @@ test("a selection in a design's document offers Ask a session… beside Comment,
   ask.listeners.click();
   assert.deepEqual(asked, [[2, 9]]);
 });
+
+// ---- The selection's colours -------------------------------------------------------------------------
+
+/** The CSS rules an editor `extension` mounts, as `[selector, declarations]`. */
+function themeRules(m, extension) {
+  const state = m.EditorState.create({ doc: "x", extensions: [extension] });
+  return state
+    .facet(m.EditorView.styleModule)
+    .flatMap((mod) => [...mod.getRules().matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(([, sel, body]) => [sel.trim(), body.trim()]));
+}
+
+test("a selection's actions draw their ground, frame and ink from the tokens, outranking CodeMirror's light tooltip", async () => {
+  const m = await load(
+    path.join(renderer, "design", "editor.ts"),
+    `export { selectionActions } from "./editor";
+     export { askOnSelection } from "../code/editor";
+     export { EditorState } from "@codemirror/state";
+     export { EditorView } from "@codemirror/view";`,
+  );
+  const noop = () => undefined;
+  const editors = {
+    design: m.selectionActions(() => ({ comment: noop, approve: noop, discuss: noop, ask: noop })),
+    code: m.askOnSelection("now", noop),
+  };
+  const tokens = fs.readFileSync(path.join(renderer, "styles", "tokens.css"), "utf8");
+  const [light, dark] = tokens.split("@media (prefers-color-scheme: dark)");
+  // Class-level selectors (classes, pseudo-classes, attributes, and what :has() holds), the part of
+  // specificity every rule here differs in.
+  const classes = (sel) => (sel.match(/\.[\w-]+|\[[^\]]+\]|:(?!has\b)[\w-]+/g) ?? []).length;
+  for (const [name, ext] of Object.entries(editors)) {
+    const rules = themeRules(m, ext);
+    // CodeMirror's own light tooltip, which the app's dark mode never switches off.
+    const base = rules.find(([sel, body]) => /^\.\S+ \.cm-tooltip$/.test(sel) && /background-color/.test(body));
+    assert.ok(base, `${name}: CodeMirror's base theme paints .cm-tooltip (${base?.[1]})`);
+    const rule = (suffix) => {
+      const found = rules.find(([sel]) => sel.endsWith(` ${suffix}`));
+      assert.ok(found, `${name}: a rule for ${suffix}`);
+      assert.match(found[0], /^\.\S+ \.cm-/, `${name}: ${suffix} is scoped under the editor's class`);
+      return found;
+    };
+    const [tooltipSel, tooltip] = rule(".cm-tooltip:has(.cm-selection-actions)");
+    assert.ok(classes(tooltipSel) > classes(base[0]), `${name}: ${tooltipSel} outranks ${base[0]}`);
+    assert.match(tooltip, /background-color: transparent/, `${name}: the tooltip's own light ground is cleared`);
+    assert.match(tooltip, /border: 0/, `${name}: and its grey border`);
+    const [, box] = rule(".cm-selection-actions");
+    assert.match(box, /background-color: var\(--bg\)/, `${name}: the actions stand on the page's ground`);
+    assert.match(box, /(^|;)\s*color: var\(--ink\)/, `${name}: in the page's ink`);
+    assert.match(rule(".cm-selection-actions button")[1], /(^|;)\s*color: var\(--ink\)/, `${name}: each button has the page's ink`);
+    let colours = 0;
+    for (const [, body] of rules.filter(([sel]) => sel.includes("cm-selection"))) {
+      for (const [, value] of body.matchAll(/(?:^|;)\s*(?:color|background-color|border)\s*:\s*([^;]+)/g)) {
+        colours += 1;
+        assert.doesNotMatch(value, /#|rgb|white|black/, `${name}: a colour is a token, never a literal (${value})`);
+        for (const [, token] of value.matchAll(/var\((--[\w-]+)\)/g)) {
+          assert.match(light, new RegExp(`${token}:`), `${token} has a light value`);
+          if (!token.endsWith("-width")) assert.match(dark, new RegExp(`${token}:`), `${token} has a dark value`);
+        }
+      }
+    }
+    assert.ok(colours >= 6, `${name}: the colours were read (${colours})`);
+  }
+  // One copy: the stylesheet keeps the layout and sets none of these colours itself.
+  const css = fs.readFileSync(path.join(renderer, "styles", "design.css"), "utf8");
+  for (const [, sel, body] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (!/cm-selection-(actions|note)/.test(sel)) continue;
+    assert.doesNotMatch(body, /(^|;|\n)\s*(color|background|background-color|border-color)\s*:/, `design.css leaves ${sel.trim()}'s colours to the theme`);
+  }
+});
