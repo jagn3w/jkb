@@ -10,6 +10,7 @@ export * from "./details.js";
 export * from "./daemon.js";
 export * from "./design.js";
 export * from "./navigate.js";
+export * from "./review.js";
 export * from "./threads.js";
 export * from "./plan.js";
 export * from "./unplanned.js";

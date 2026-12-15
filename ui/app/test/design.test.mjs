@@ -1218,3 +1218,85 @@ test("a request that rejects is noticed with its verb; a refusal with its messag
   assert.equal(await settle(async () => ok(3), doing, (m) => notices.push(m)), 3);
   assert.deepEqual(notices, ["Cannot reply: gone", "no such thread"]);
 });
+
+// ---- Review changes -----------------------------------------------------------------------------
+
+const { approveAll, approveChange, sendBackChange } = await load(path.join(src, "renderer", "src", "design", "reviewActions.ts"));
+
+const CHANGE = { handle: "a1.7.3", span: "span:a1", word: "7.3", start: 3, end: 6, removed: "ops", added: "new" };
+const changeItem = { key: CHANGE.handle, kind: "change", change: CHANGE, from: 3, to: 6, before: "It ", removed: "ops", added: "new", after: ".", staged: false };
+const newItem = { key: "new:9", kind: "new", from: 9, to: 14, before: "", removed: "", added: "Fresh", after: "", staged: false };
+
+/** A review action against a stand-in jkb answering `answer`, recording what it was asked. */
+async function reviewWith(act, extra = {}, answer = async () => ok({ result: "design_settled", settled: { already: false } })) {
+  const asked = [];
+  const notices = [];
+  const busy = [];
+  const out = await act({
+    design: "design:d",
+    base: "7.1",
+    op: async (request) => {
+      asked.push(request);
+      return answer(request);
+    },
+    onNotice: (m) => notices.push(m),
+    onBusy: (b) => busy.push(b),
+    ...extra,
+  });
+  return { out, asked, notices, busy };
+}
+
+test("Review changes approves one change by its handle, at the version the list was read in", async () => {
+  const { out, asked, notices, busy } = await reviewWith(approveChange, { item: changeItem });
+  assert.equal(out.already, false);
+  assert.deepEqual(asked, [{ op: "design.approve_changes", uid: "design:d", base: "7.1", change: "a1.7.3" }]);
+  assert.deepEqual(notices, ["Approved the change."]);
+  assert.deepEqual(busy, [true, false]);
+});
+
+test("Review changes sends one change back by its span and word, at the version read", async () => {
+  const { asked, notices } = await reviewWith(sendBackChange, { item: changeItem });
+  assert.deepEqual(asked, [{ op: "design.send_back", span: "span:a1", change: "7.3", base: "7.1" }]);
+  assert.deepEqual(notices, ["Sent the change back: the text reads as it was approved."]);
+});
+
+test("Approve all approves every change read, naming none, and says when nothing was left", async () => {
+  const done = await reviewWith(approveAll);
+  assert.deepEqual(done.asked, [{ op: "design.approve_changes", uid: "design:d", base: "7.1" }]);
+  assert.deepEqual(done.notices, ["Approved every change you read."]);
+  const already = await reviewWith(approveAll, {}, async () => ok({ result: "design_settled", settled: { already: true } }));
+  assert.deepEqual(already.notices, ["Nothing to approve: every change you read is settled already."]);
+});
+
+test("a change settled already says so, and what went wrong after an approval is said with it", async () => {
+  const settled = await reviewWith(approveChange, { item: changeItem }, async () => ok({ result: "design_settled", settled: { already: true } }));
+  assert.match(settled.notices[0], /settled already, so nothing was written/);
+  const warned = await reviewWith(sendBackChange, { item: changeItem }, async () =>
+    ok({ result: "design_settled", settled: { already: false, warnings: ["The requests could not be ended."] } }),
+  );
+  assert.deepEqual(warned.notices, ["Sent the change back: the text reads as it was approved. The requests could not be ended."]);
+});
+
+test("a refused or failed review action says why once, and is no longer busy", async () => {
+  const refused = await reviewWith(approveChange, { item: changeItem }, async () => err("invalid", "the change differs now — re-read"));
+  assert.equal(refused.out, undefined);
+  assert.deepEqual(refused.notices, ["the change differs now — re-read"]);
+  assert.deepEqual(refused.busy, [true, false]);
+  const failed = await reviewWith(sendBackChange, { item: changeItem }, async () => {
+    throw new Error("ipc gone");
+  });
+  assert.deepEqual(failed.notices, ["Cannot send the change back: ipc gone"]);
+  assert.deepEqual(failed.busy, [true, false]);
+  const odd = await reviewWith(approveAll, {}, async () => ok({ result: "design_span", span: {} }));
+  assert.equal(odd.out, undefined);
+  assert.equal(odd.notices.length, 1);
+});
+
+test("new text has no change to approve or send back on its own: nothing is asked, and it says how", async () => {
+  for (const act of [approveChange, sendBackChange]) {
+    const { asked, notices, busy } = await reviewWith(act, { item: newItem });
+    assert.deepEqual(asked, []);
+    assert.deepEqual(busy, []);
+    assert.equal(notices.length, 1);
+  }
+});

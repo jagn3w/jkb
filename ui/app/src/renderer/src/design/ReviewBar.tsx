@@ -27,6 +27,9 @@ export function ReviewBar({
   shown,
   nextDesign,
   onNextDesign,
+  changes,
+  reviewing,
+  onReviewChanges,
 }: {
   readonly passages: readonly Passage[] | undefined;
   /** The editor the passages are offsets into. */
@@ -38,6 +41,11 @@ export function ReviewBar({
   /** The design *Next* opens past the last passage, by title. */
   readonly nextDesign: string | undefined;
   readonly onNextDesign: () => void;
+  /** How many changes *Review changes* lists, or `undefined` while there is no answer on screen. */
+  readonly changes: number | undefined;
+  /** Whether *Review changes* is open. */
+  readonly reviewing: boolean;
+  readonly onReviewChanges: () => void;
 }): React.JSX.Element {
   const bar = useRef<HTMLDivElement>(null);
   // Read from the cursor every render, so a click elsewhere moves the counter and the end with it:
@@ -110,6 +118,10 @@ export function ReviewBar({
         aria-description={EXPLAIN.design.next(atEnd ? nextDesign : undefined)}
       >
         {atEnd && nextDesign !== undefined ? `Next design: ${nextDesign} ›` : "Next ›"}
+      </button>
+      <span className="spacer" />
+      <button type="button" className="bar-button" aria-expanded={reviewing} onClick={onReviewChanges} aria-description={EXPLAIN.design.review.open}>
+        Review changes{changes === undefined || changes === 0 ? "" : ` (${changes})`}
       </button>
     </div>
   );

@@ -278,6 +278,85 @@
   font-size: var(--text-sm);
 }
 
+.review-bar .spacer,
+.review-changes-head .spacer {
+  flex: 1;
+}
+
+/* *Review changes*: each proposed change as a small diff in its sentence. */
+.review-changes {
+  max-height: 40vh;
+  overflow: auto;
+  border-bottom: var(--hairline-width) solid var(--hairline);
+  font-size: var(--text-sm);
+}
+
+.review-changes-head {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-4);
+  background: var(--bg);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.review-change-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.review-change {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.review-change-labels:empty {
+  display: none;
+}
+
+.review-change-labels {
+  display: flex;
+  gap: var(--space-2);
+  color: var(--ink-muted);
+  font-size: var(--text-xs, var(--text-sm));
+}
+
+.review-change-diff {
+  font: inherit;
+  color: var(--ink);
+  text-align: left;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+.review-change-moved {
+  margin: 0;
+  color: var(--ink-muted);
+}
+
+.review-removed {
+  text-decoration: line-through;
+  color: var(--accent-proposed);
+}
+
+.review-added {
+  text-decoration: underline;
+  background: var(--accent-proposed-soft);
+}
+
+.review-change-actions {
+  display: flex;
+  gap: var(--space-2);
+  margin: 0;
+}
+
 .review-count {
   color: var(--accent-proposed);
   font-weight: 600;

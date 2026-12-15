@@ -8,11 +8,13 @@ import {
   designTree,
   hasUnreviewed,
   repoOf,
+  reviewItems,
   SPAN_STATES,
   treeOrder,
   unreviewedPassages,
   type Design,
   type RepoNode,
+  type ReviewItem,
 } from "@jkb/core";
 
 import { AskDialog, type Ask } from "../ask/AskDialog";
@@ -27,7 +29,10 @@ import { PlansView } from "../design/PlansView";
 import { PromptsPane } from "../design/PromptsPane";
 import { changeAndReload, listRetired, nestedCount, restoreDesign, retireConfirm, retiredByRepo, retireDesign } from "../design/retire";
 import { SessionRegistry, type RegistryNotice } from "../design/registry";
+import { inFlight } from "../design/approve";
 import { ReviewBar } from "../design/ReviewBar";
+import { ReviewChanges } from "../design/ReviewChanges";
+import { approveAll, approveChange, sendBackChange, type ReviewAction } from "../design/reviewActions";
 import { TasksView } from "../design/TasksView";
 import { UnplannedView } from "../design/UnplannedView";
 import { useUnplanned } from "../design/useUnplanned";
@@ -248,6 +253,25 @@ function DesignView({
   const passages = useMemo(() => (current === undefined ? undefined : unreviewedPassages(current.text, current.spans)), [current]);
   const [head, setHead] = useState(0);
 
+  // *Review changes*: the changes of the answer on screen, each approved or sent back against that
+  // answer's version — the words the reviewer saw, never the latest.
+  const [reviewing, setReviewing] = useState(false);
+  const changes = useMemo(() => (current === undefined ? undefined : reviewItems(current.text, current.spans)), [current]);
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const [reviewFlight] = useState(() => inFlight(setReviewBusy));
+  const review = (act: (args: ReviewAction) => Promise<unknown>): void => {
+    if (current === undefined || reviewFlight.busy) return;
+    const args: ReviewAction = { design: design.uid, base: current.version, op: (r) => window.jkb.op(r), onNotice, onBusy: reviewFlight.track() };
+    // Whatever it did — or why not, a change edited since included — the list is read again.
+    void act(args).finally(() => void session?.pull());
+  };
+  const showChange = (item: ReviewItem): void => {
+    const v = editor.current;
+    if (v === undefined || item.to > v.state.doc.length) return;
+    v.dispatch({ selection: { anchor: item.from, head: item.to }, effects: EditorView.scrollIntoView(item.from, { y: "center" }) });
+    v.focus();
+  };
+
   useEffect(() => {
     if (!revealFirst || passages === undefined || !editorReady) return;
     const v = editor.current;
@@ -395,14 +419,30 @@ function DesignView({
       </header>
       <div className="view-panes">
         <div role="tabpanel" id="view-pane-design" aria-labelledby="view-design" hidden={view !== "design"} className="view-pane document-view">
-          <ReviewBar
-            passages={passages}
-            view={getView}
-            head={head}
-            shown={view === "design"}
-            nextDesign={nextDesign?.title}
-            onNextDesign={onNextDesign}
-          />
+          <div className="document-top">
+            <ReviewBar
+              passages={passages}
+              view={getView}
+              head={head}
+              shown={view === "design"}
+              nextDesign={nextDesign?.title}
+              onNextDesign={onNextDesign}
+              changes={changes?.length}
+              reviewing={reviewing}
+              onReviewChanges={() => setReviewing((r) => !r)}
+            />
+            {reviewing && (
+              <ReviewChanges
+                items={changes}
+                busy={reviewBusy}
+                onShow={showChange}
+                onApprove={(item) => review((a) => approveChange({ ...a, item }))}
+                onSendBack={(item) => review((a) => sendBackChange({ ...a, item }))}
+                onApproveAll={() => review(approveAll)}
+                onClose={() => setReviewing(false)}
+              />
+            )}
+          </div>
           <div className="design-document">
             {session === undefined ? (
               <p className="design-empty muted">Opening…</p>

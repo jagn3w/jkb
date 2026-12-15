@@ -75,6 +75,55 @@ export interface Span {
   readonly approved_by: string | null;
   readonly approved_at: string | null;
   readonly steps: readonly string[];
+  /**
+   * Its pending changes, in text order: what edits did to its approved words that its reviewer has
+   * not approved or sent back. Absent from a daemon older than the field.
+   */
+  readonly changes?: readonly Change[];
+}
+
+/** `jkb_api::designs::MoveEnd`: the other half of a move. */
+export interface MoveEnd {
+  /** The span holding it; absent for text no span covers. */
+  readonly span?: string;
+  readonly word: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+/**
+ * `jkb_api::designs::Change`: a pending change to approved text. `handle` names it as one token for
+ * `design.approve_changes`; `span` and `word` name it for `design.send_back`. Neither is shown: the
+ * reviewer reviews words, never spans.
+ */
+export interface Change {
+  readonly handle: string;
+  readonly span: string;
+  readonly word: string;
+  /** UTF-16 start in the text: where its removed words were, and its added words begin. */
+  readonly start: number;
+  /** The end of its added words, or `start` for a removal alone. */
+  readonly end: number;
+  /** The approved words it removes. */
+  readonly removed: string;
+  /** The words it adds. */
+  readonly added: string;
+  /** The other half, when one write moved these words: settled with it. */
+  readonly moved?: MoveEnd;
+}
+
+/**
+ * `jkb_api::designs::Settled`: what `design.approve_change`, `design.approve_changes` and
+ * `design.send_back` did. The lists are absent when empty.
+ */
+export interface DesignSettled {
+  /** It was settled already, and nothing was written. */
+  readonly already: boolean;
+  readonly spans?: readonly Span[];
+  readonly gone?: readonly string[];
+  readonly made?: readonly string[];
+  readonly written?: DesignWritten;
+  readonly warnings?: readonly string[];
 }
 
 /** `jkb_api::designs::DesignDoc`: a design's text at one version, as `design.cat` answers it. */
@@ -156,6 +205,23 @@ export const designOps = {
     title,
     ...(under === undefined ? {} : { under }),
   }),
+  /**
+   * Approve design `uid` as read at `base`: the one change `change` names by its handle, or —
+   * without it — every change still pending of those read, new text included.
+   */
+  approveChanges: (uid: string, base: string, change?: string) => ({
+    op: "design.approve_changes",
+    uid,
+    base,
+    ...(change === undefined ? {} : { change }),
+  }),
+  /** Send one change back, as read at `base`: its added words deleted, its removed words written back. */
+  sendBack: (change: Pick<Change, "span" | "word">, base: string) => ({
+    op: "design.send_back",
+    span: change.span,
+    change: change.word,
+    base,
+  }),
 } as const;
 
 // ---- decoding answers -------------------------------------------------------------------------
@@ -180,9 +246,34 @@ function isPiece(v: unknown): v is SpanPiece {
   );
 }
 
+function isMoveEnd(v: unknown): v is MoveEnd {
+  return (
+    isObject(v) &&
+    (v["span"] === undefined || isString(v["span"])) &&
+    isString(v["word"]) &&
+    isNumber(v["start"]) &&
+    isNumber(v["end"])
+  );
+}
+
+function isChange(v: unknown): v is Change {
+  return (
+    isObject(v) &&
+    isString(v["handle"]) &&
+    isString(v["span"]) &&
+    isString(v["word"]) &&
+    isNumber(v["start"]) &&
+    isNumber(v["end"]) &&
+    isString(v["removed"]) &&
+    isString(v["added"]) &&
+    (v["moved"] === undefined || isMoveEnd(v["moved"]))
+  );
+}
+
 function isSpan(v: unknown): v is Span {
   return (
     isObject(v) &&
+    (v["changes"] === undefined || (Array.isArray(v["changes"]) && v["changes"].every(isChange))) &&
     isString(v["uid"]) &&
     isString(v["reviewer"]) &&
     typeof v["anchored"] === "boolean" &&
@@ -266,18 +357,37 @@ export function decodeDesignUpdate(o: Outcome<OpResponse>): Outcome<DesignUpdate
   );
 }
 
+function isWritten(v: unknown): v is DesignWritten {
+  return (
+    isObject(v) &&
+    isString(v["uid"]) &&
+    (v["seq"] === null || isNumber(v["seq"])) &&
+    isString(v["version"]) &&
+    Array.isArray(v["demoted"]) &&
+    v["demoted"].every(isString)
+  );
+}
+
 export function decodeDesignWritten(o: Outcome<OpResponse>): Outcome<DesignWritten> {
+  return field(o, "design_written", (r) => r["written"], isWritten);
+}
+
+const isStrings = (v: unknown): boolean => v === undefined || (Array.isArray(v) && v.every(isString));
+
+/** What settling a change did (`design.approve_changes`, `design.send_back`). */
+export function decodeDesignSettled(o: Outcome<OpResponse>): Outcome<DesignSettled> {
   return field(
     o,
-    "design_written",
-    (r) => r["written"],
-    (v): v is DesignWritten =>
+    "design_settled",
+    (r) => r["settled"],
+    (v): v is DesignSettled =>
       isObject(v) &&
-      isString(v["uid"]) &&
-      (v["seq"] === null || isNumber(v["seq"])) &&
-      isString(v["version"]) &&
-      Array.isArray(v["demoted"]) &&
-      v["demoted"].every(isString),
+      typeof v["already"] === "boolean" &&
+      (v["spans"] === undefined || (Array.isArray(v["spans"]) && v["spans"].every(isSpan))) &&
+      isStrings(v["gone"]) &&
+      isStrings(v["made"]) &&
+      isStrings(v["warnings"]) &&
+      (v["written"] === undefined || isWritten(v["written"])),
   );
 }
 
