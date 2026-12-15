@@ -75,7 +75,7 @@ fn the_worktrees_are_listed_main_first_with_their_branches() {
     );
     let head = git(&dir, &["rev-parse", "HEAD"]);
     // Asked from a linked worktree, the answer is the whole repository's.
-    let list = code_worktrees(&linked).unwrap().unwrap();
+    let list = code_worktrees(&linked, &linked).unwrap().unwrap();
     assert_eq!(list.len(), 3, "{list:?}");
     assert_eq!(list[0].path, dir);
     assert_eq!(list[0].branch.as_deref(), Some("main"));
@@ -92,11 +92,13 @@ fn the_worktrees_are_listed_main_first_with_their_branches() {
     assert_eq!(det.branch, None);
     // One whose directory is gone is listed as such, not dropped.
     std::fs::remove_dir_all(&detached).unwrap();
-    let list = code_worktrees(&dir).unwrap().unwrap();
+    let list = code_worktrees(&dir, &dir).unwrap().unwrap();
     assert!(list.iter().any(|w| w.detached && w.prunable), "{list:?}");
     // Outside any repository there is no list.
     let outside = tempfile::tempdir().unwrap();
-    assert!(code_worktrees(outside.path()).unwrap().is_none());
+    assert!(code_worktrees(outside.path(), outside.path())
+        .unwrap()
+        .is_none());
 }
 
 /// `-z` records are read as bytes: a newline in a path does not start a record.
@@ -121,7 +123,9 @@ fn the_changes_carry_their_status_and_renames_are_found() {
     std::fs::write(dir.join("new.txt"), "new\n").unwrap();
     std::fs::create_dir_all(dir.join("target")).unwrap();
     std::fs::write(dir.join("target/out"), "built\n").unwrap();
-    let c = code_changes(&dir, &base, false, &[]).unwrap().unwrap();
+    let c = code_changes(&dir, &dir, &base, false, &[])
+        .unwrap()
+        .unwrap();
     assert_eq!(c.base, base);
     assert_eq!(c.tip, None);
     assert!(!c.files_truncated);
@@ -145,7 +149,9 @@ fn a_tracked_file_outside_the_pin_is_ignored_not_renamed() {
     let base = git(&dir, &["rev-parse", "HEAD"]);
     std::fs::write(dir.join(".gitignore"), "target/\nmove.txt\n").unwrap();
     std::fs::copy(dir.join("move.txt"), dir.join("copy.txt")).unwrap();
-    let c = code_changes(&dir, &base, false, &[]).unwrap().unwrap();
+    let c = code_changes(&dir, &dir, &base, false, &[])
+        .unwrap()
+        .unwrap();
     assert_eq!(
         c.files,
         vec![
@@ -172,12 +178,12 @@ fn the_fork_point_is_where_the_branch_left_the_verified_tip() {
     let tip = commit_all(&dir, "later");
     git(&dir, &["checkout", "-q", "feature"]);
 
-    let against_tip = code_changes(&dir, &tip, false, &[]).unwrap().unwrap();
+    let against_tip = code_changes(&dir, &dir, &tip, false, &[]).unwrap().unwrap();
     assert!(
         against_tip.files.contains(&change("D", "later.txt", None)),
         "{against_tip:?}"
     );
-    let c = code_changes(&dir, &tip, true, &[]).unwrap().unwrap();
+    let c = code_changes(&dir, &dir, &tip, true, &[]).unwrap().unwrap();
     assert_eq!(c.tip.as_deref(), Some(tip.as_str()));
     assert_eq!(c.base, left);
     assert_eq!(c.files, vec![change("A", "feature.txt", None)]);
@@ -191,7 +197,7 @@ fn the_fork_point_is_where_the_branch_left_the_verified_tip() {
         head,
         "the forgery does fool git's own merge base"
     );
-    let forged = code_changes(&dir, &tip, true, &[]).unwrap().unwrap();
+    let forged = code_changes(&dir, &dir, &tip, true, &[]).unwrap().unwrap();
     assert_eq!(forged.base, left, "the fork point followed a replace ref");
     assert_eq!(forged.files, vec![change("A", "feature.txt", None)]);
 }
@@ -202,7 +208,10 @@ fn a_head_that_shares_no_history_with_the_tip_has_no_fork_point() {
     let tip = git(&dir, &["rev-parse", "HEAD"]);
     git(&dir, &["checkout", "-q", "--orphan", "alone"]);
     commit_all(&dir, "unrelated");
-    let e = format!("{:#}", code_changes(&dir, &tip, true, &[]).unwrap_err());
+    let e = format!(
+        "{:#}",
+        code_changes(&dir, &dir, &tip, true, &[]).unwrap_err()
+    );
     assert!(e.contains("shares no history"), "{e}");
 }
 
@@ -210,9 +219,9 @@ fn a_head_that_shares_no_history_with_the_tip_has_no_fork_point() {
 fn a_base_must_be_a_full_object_id() {
     let (_t, dir) = repo();
     for bad in ["HEAD", "main", "abc123", "--output=/tmp/x"] {
-        assert!(code_changes(&dir, bad, false, &[]).is_err(), "{bad}");
+        assert!(code_changes(&dir, &dir, bad, false, &[]).is_err(), "{bad}");
         assert!(
-            code_file(&dir, "keep.txt", None, Some(bad), &[], 1024).is_err(),
+            code_file(&dir, &dir, "keep.txt", None, Some(bad), &[], 1024).is_err(),
             "{bad}"
         );
     }
@@ -234,22 +243,30 @@ fn a_file_s_two_sides_are_the_base_s_and_the_work_tree_s() {
     std::fs::rename(dir.join("move.txt"), dir.join("moved.txt")).unwrap();
     std::fs::write(dir.join("moved.txt"), "renamed and edited\n").unwrap();
 
-    let f = code_file(&dir, "edit.txt", None, Some(&base), &[], 1024)
+    let f = code_file(&dir, &dir, "edit.txt", None, Some(&base), &[], 1024)
         .unwrap()
         .unwrap();
     assert_eq!(f.old, Some(text("one\n")));
     assert_eq!(f.new, text("two\n"));
     assert_eq!(f.base.as_deref(), Some(base.as_str()));
 
-    let f = code_file(&dir, "gone.txt", None, Some(&base), &[], 1024)
+    let f = code_file(&dir, &dir, "gone.txt", None, Some(&base), &[], 1024)
         .unwrap()
         .unwrap();
     assert_eq!(f.old, Some(text("gone\n")));
     assert_eq!(f.new, Side::Absent);
 
-    let f = code_file(&dir, "moved.txt", Some("move.txt"), Some(&base), &[], 1024)
-        .unwrap()
-        .unwrap();
+    let f = code_file(
+        &dir,
+        &dir,
+        "moved.txt",
+        Some("move.txt"),
+        Some(&base),
+        &[],
+        1024,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(
         f.old,
         Some(text(
@@ -260,13 +277,13 @@ fn a_file_s_two_sides_are_the_base_s_and_the_work_tree_s() {
 
     // Added: the base has no such entry.
     std::fs::write(dir.join("new.txt"), "new\n").unwrap();
-    let f = code_file(&dir, "new.txt", None, Some(&base), &[], 1024)
+    let f = code_file(&dir, &dir, "new.txt", None, Some(&base), &[], 1024)
         .unwrap()
         .unwrap();
     assert_eq!(f.old, Some(Side::Absent));
 
     // Without a base, only the work tree is read.
-    let f = code_file(&dir, "keep.txt", None, None, &[], 1024)
+    let f = code_file(&dir, &dir, "keep.txt", None, None, &[], 1024)
         .unwrap()
         .unwrap();
     assert_eq!(f.old, None);
@@ -281,20 +298,20 @@ fn a_side_too_large_or_not_text_is_named_not_drawn() {
     std::fs::write(dir.join("sub/nul.bin"), b"a\0b").unwrap();
     std::fs::write(dir.join("sub/latin1.txt"), [0xe9_u8, b'\n']).unwrap();
     let base = commit_all(&dir, "more");
-    let f = code_file(&dir, "sub/big.txt", None, Some(&base), &[], 10)
+    let f = code_file(&dir, &dir, "sub/big.txt", None, Some(&base), &[], 10)
         .unwrap()
         .unwrap();
     assert_eq!(f.old, Some(Side::TooLarge { size: 100 }));
     assert_eq!(f.new, Side::TooLarge { size: 100 });
     for (p, size) in [("sub/nul.bin", 3), ("sub/latin1.txt", 2)] {
-        let f = code_file(&dir, p, None, Some(&base), &[], 1024)
+        let f = code_file(&dir, &dir, p, None, Some(&base), &[], 1024)
             .unwrap()
             .unwrap();
         assert_eq!(f.old, Some(Side::Binary { size }), "{p}");
         assert_eq!(f.new, Side::Binary { size }, "{p}");
     }
     // A directory is not a file, on either side.
-    let f = code_file(&dir, "sub", None, Some(&base), &[], 1024)
+    let f = code_file(&dir, &dir, "sub", None, Some(&base), &[], 1024)
         .unwrap()
         .unwrap();
     assert_eq!(f.old, Some(Side::Other));
@@ -312,7 +329,7 @@ fn no_link_leads_a_read_out_of_the_checkout() {
     std::os::unix::fs::symlink(outside.join("secret"), dir.join("leak")).unwrap();
     std::os::unix::fs::symlink(&outside, dir.join("dirlink")).unwrap();
     let base = commit_all(&dir, "links");
-    let f = code_file(&dir, "leak", None, Some(&base), &[], 1024)
+    let f = code_file(&dir, &dir, "leak", None, Some(&base), &[], 1024)
         .unwrap()
         .unwrap();
     let target = outside.join("secret").display().to_string();
@@ -323,7 +340,7 @@ fn no_link_leads_a_read_out_of_the_checkout() {
         }
     );
     assert_eq!(f.old, Some(Side::Link { target }));
-    let f = code_file(&dir, "dirlink/secret", None, Some(&base), &[], 1024)
+    let f = code_file(&dir, &dir, "dirlink/secret", None, Some(&base), &[], 1024)
         .unwrap()
         .unwrap();
     assert_eq!(f.new, Side::Other);
@@ -343,11 +360,11 @@ fn a_path_must_stay_inside_the_checkout() {
         "keep.txt/",
     ] {
         assert!(
-            code_file(&dir, bad, None, None, &[], 1024).is_err(),
+            code_file(&dir, &dir, bad, None, None, &[], 1024).is_err(),
             "{bad:?}"
         );
         assert!(
-            code_file(&dir, "keep.txt", Some(bad), None, &[], 1024).is_err(),
+            code_file(&dir, &dir, "keep.txt", Some(bad), None, &[], 1024).is_err(),
             "old {bad:?}"
         );
     }
@@ -369,8 +386,9 @@ fn a_base_only_the_clean_clone_holds_is_read_from_it() {
     );
     std::fs::write(clone.join("keep.txt"), "upstream\n").unwrap();
     let upstream = commit_all(&clone, "upstream");
-    assert!(code_file(&dir, "keep.txt", None, Some(&upstream), &[], 1024).is_err());
+    assert!(code_file(&dir, &dir, "keep.txt", None, Some(&upstream), &[], 1024).is_err());
     let f = code_file(
+        &dir,
         &dir,
         "keep.txt",
         None,
@@ -381,7 +399,7 @@ fn a_base_only_the_clean_clone_holds_is_read_from_it() {
     .unwrap()
     .unwrap();
     assert_eq!(f.old, Some(text("upstream\n")));
-    let c = code_changes(&dir, &upstream, true, std::slice::from_ref(&clone))
+    let c = code_changes(&dir, &dir, &upstream, true, std::slice::from_ref(&clone))
         .unwrap()
         .unwrap();
     assert_eq!(c.base, git(&dir, &["rev-parse", "HEAD"]));
@@ -405,4 +423,151 @@ fn renames_are_read_whole_and_a_cut_list_drops_its_last_record() {
     let (records, cut) = parse_name_status_renames(&raw[..13], true);
     assert!(cut);
     assert_eq!(records, vec![(&b"M"[..], vec![&b"a"[..]])]);
+}
+
+/// A home directory that is itself a repository (a dotfiles repository at `~`), holding a secret,
+/// and a repos directory under it: `(tempdir, home, repos)`, every path real.
+fn home_repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let t = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(t.path()).unwrap().join("home");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    git(&home, &["init", "-q", "-b", "main"]);
+    std::fs::write(home.join(".ssh/id_ed25519"), "SECRET\n").unwrap();
+    commit_all(&home, "dotfiles");
+    let repos = home.join("repos");
+    std::fs::create_dir_all(&repos).unwrap();
+    (t, home, repos)
+}
+
+/// A plain directory under the bound is in no repository, even when one sits above the bound: git
+/// does not climb past it, and nothing of the repository above is read.
+#[test]
+fn a_plain_directory_under_the_bound_is_in_no_repository_whatever_lies_above() {
+    let (_t, home, repos) = home_repo();
+    let plain = repos.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let base = git(&home, &["rev-parse", "HEAD"]);
+    // The hazard is real: held only to `~`, the read reaches the secret.
+    let leak = code_file(&plain, &home, ".ssh/id_ed25519", None, None, &[], 1024)
+        .unwrap()
+        .expect("held only to `~`, the dotfiles repository is the top");
+    assert_eq!(leak.top, home);
+    assert_eq!(leak.new, text("SECRET\n"));
+    // Held to the repos directory, or to the directory itself, there is no repository.
+    for within in [&repos, &plain] {
+        let read = code_file(&plain, within, ".ssh/id_ed25519", None, None, &[], 1024);
+        assert_eq!(read.unwrap(), None, "{within:?}");
+        let read = code_file(
+            &plain,
+            within,
+            ".ssh/id_ed25519",
+            None,
+            Some(&base),
+            &[],
+            1024,
+        );
+        assert_eq!(read.unwrap(), None, "{within:?}");
+        let listed = code_changes(&plain, within, &base, false, &[]);
+        assert_eq!(listed.unwrap(), None, "{within:?}");
+        assert_eq!(code_worktrees(&plain, within).unwrap(), None, "{within:?}");
+    }
+}
+
+/// Git is not let climb past the bound at all: a repository above it whose `core.worktree` names
+/// the bound itself would otherwise answer a top inside the bound, and its history — the secret
+/// included — would be the base side's. With the ceiling it is never found, so the answer is no
+/// repository (without it, the audit would refuse its `core.worktree` instead).
+#[test]
+fn a_repository_above_the_bound_is_never_found_even_naming_a_work_tree_inside_it() {
+    let (_t, home, repos) = home_repo();
+    let plain = repos.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let base = git(&home, &["rev-parse", "HEAD"]);
+    git(&home, &["config", "core.worktree", repos.to_str().unwrap()]);
+    let read = code_file(
+        &plain,
+        &repos,
+        ".ssh/id_ed25519",
+        None,
+        Some(&base),
+        &[],
+        1024,
+    );
+    assert_eq!(read.unwrap(), None);
+    assert_eq!(
+        code_changes(&plain, &repos, &base, false, &[]).unwrap(),
+        None
+    );
+}
+
+/// A `.git` file under the bound naming a repository whose `core.worktree` is outside it makes git
+/// answer a top outside the bound, which is no repository.
+#[test]
+fn a_work_tree_named_outside_the_bound_is_no_repository() {
+    let (t, _home, repos) = home_repo();
+    let elsewhere = std::fs::canonicalize(t.path()).unwrap().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    git(&elsewhere, &["init", "-q", "-b", "main"]);
+    std::fs::write(elsewhere.join("secret"), "SECRET\n").unwrap();
+    commit_all(&elsewhere, "secret");
+    git(
+        &elsewhere,
+        &["config", "core.worktree", elsewhere.to_str().unwrap()],
+    );
+    let fake = repos.join("fake");
+    std::fs::create_dir_all(&fake).unwrap();
+    std::fs::write(
+        fake.join(".git"),
+        format!("gitdir: {}\n", elsewhere.join(".git").display()),
+    )
+    .unwrap();
+    // Git itself answers the work tree outside.
+    assert_eq!(
+        git(&fake, &["rev-parse", "--show-toplevel"]),
+        elsewhere.display().to_string()
+    );
+    let read = code_file(&fake, &repos, "secret", None, None, &[], 1024);
+    assert_eq!(read.unwrap(), None);
+    assert_eq!(code_worktrees(&fake, &repos).unwrap(), None);
+}
+
+/// A directory under the bound that is a link out of it is refused: the bound is compared by real
+/// path, and nothing is read.
+#[test]
+fn a_linked_directory_leading_out_of_the_bound_is_refused() {
+    let (t, dir) = repo();
+    let repos = std::fs::canonicalize(t.path()).unwrap().join("repos");
+    std::fs::create_dir_all(&repos).unwrap();
+    let link = repos.join("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+    let e = code_file(&link, &repos, "keep.txt", None, None, &[], 1024).unwrap_err();
+    assert!(format!("{e:#}").contains("is not inside"), "{e:#}");
+    assert!(code_changes(&link, &repos, &base, false, &[]).is_err());
+    assert!(code_worktrees(&link, &repos).is_err());
+}
+
+/// A repository under the bound is read from its top level or from a directory below it, its top
+/// the repository's own; a bound below the top is no repository.
+#[test]
+fn a_repository_under_the_bound_is_read_from_any_directory_in_it() {
+    let (t, dir) = repo();
+    let repos = std::fs::canonicalize(t.path()).unwrap();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/x.txt"), "x\n").unwrap();
+    let base = commit_all(&dir, "sub");
+    let sub = dir.join("sub");
+    let f = code_file(&sub, &repos, "keep.txt", None, Some(&base), &[], 1024)
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.top, dir);
+    assert_eq!(f.new, text("keep\n"));
+    let c = code_changes(&sub, &repos, &base, false, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.top, dir);
+    assert!(code_worktrees(&sub, &repos).unwrap().is_some());
+    // Held to `sub` alone, the top above it is outside the bound.
+    let read = code_file(&sub, &sub, "keep.txt", None, None, &[], 1024);
+    assert_eq!(read.unwrap(), None);
 }

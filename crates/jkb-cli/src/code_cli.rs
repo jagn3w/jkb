@@ -23,6 +23,11 @@ pub enum CodeCmd {
         /// A directory in the repository.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+        /// The directory the read is held to: only a repository whose top level is `--dir` or an
+        /// ancestor of it inside this one is read, and anything else is answered as no repository.
+        /// Defaults to `--dir` itself, so `--dir` must then be the top level.
+        #[arg(long)]
+        within: Option<PathBuf>,
     },
     /// The files a checkout changes against a verified base commit (`jkb exec base`), each with its
     /// status — `A` added, `M` modified, `D` deleted, `R` renamed (with its old path), `C` copied,
@@ -33,6 +38,11 @@ pub enum CodeCmd {
         /// The checkout.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+        /// The directory the read is held to: only a repository whose top level is `--dir` or an
+        /// ancestor of it inside this one is read, and anything else is answered as no repository.
+        /// Defaults to `--dir` itself, so `--dir` must then be the top level.
+        #[arg(long)]
+        within: Option<PathBuf>,
         /// The base commit: a full object id the host verified.
         #[arg(long)]
         base: String,
@@ -55,6 +65,11 @@ pub enum CodeCmd {
         /// The checkout.
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+        /// The directory the read is held to: only a repository whose top level is `--dir` or an
+        /// ancestor of it inside this one is read, and anything else is answered as no repository.
+        /// Defaults to `--dir` itself, so `--dir` must then be the top level.
+        #[arg(long)]
+        within: Option<PathBuf>,
         /// The file, relative to the checkout's top level.
         #[arg(long)]
         path: String,
@@ -81,15 +96,17 @@ pub enum CodeCmd {
 /// cannot be pinned) is printed as one object before the command fails.
 pub fn run(cmd: &CodeCmd, json: bool) -> Result<()> {
     match cmd {
-        CodeCmd::Worktrees { dir } => worktrees(dir, json),
+        CodeCmd::Worktrees { dir, within } => worktrees(dir, within.as_deref(), json),
         CodeCmd::Changes {
             dir,
+            within,
             base,
             fork,
             objects_from,
-        } => changes(dir, base, *fork, objects_from, json),
+        } => changes(dir, within.as_deref(), base, *fork, objects_from, json),
         CodeCmd::File {
             dir,
+            within,
             path,
             old_path,
             base,
@@ -97,6 +114,7 @@ pub fn run(cmd: &CodeCmd, json: bool) -> Result<()> {
             max,
         } => file(
             dir,
+            within.as_deref(),
             path,
             old_path.as_deref(),
             base.as_deref(),
@@ -126,9 +144,9 @@ fn no_repo(dir: &Path, json: bool) {
     }
 }
 
-fn worktrees(dir: &Path, json: bool) -> Result<()> {
+fn worktrees(dir: &Path, within: Option<&Path>, json: bool) -> Result<()> {
     let dir = resolve(dir)?;
-    let Some(list) = crate::gitrepo::code_worktrees(&dir)? else {
+    let Some(list) = crate::gitrepo::code_worktrees(&dir, within.unwrap_or(&dir))? else {
         no_repo(&dir, json);
         return Ok(());
     };
@@ -153,10 +171,23 @@ fn worktrees(dir: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn changes(dir: &Path, base: &str, fork: bool, objects_from: &[PathBuf], json: bool) -> Result<()> {
+fn changes(
+    dir: &Path,
+    within: Option<&Path>,
+    base: &str,
+    fork: bool,
+    objects_from: &[PathBuf],
+    json: bool,
+) -> Result<()> {
     let dir = resolve(dir)?;
     let objects_from = resolve_all(objects_from)?;
-    let c = match crate::gitrepo::code_changes(&dir, base, fork, &objects_from) {
+    let c = match crate::gitrepo::code_changes(
+        &dir,
+        within.unwrap_or(&dir),
+        base,
+        fork,
+        &objects_from,
+    ) {
         Ok(Some(c)) => c,
         Ok(None) => {
             no_repo(&dir, json);
@@ -255,8 +286,10 @@ fn side_line(side: &Side) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // one per flag of `jkb code file`
 fn file(
     dir: &Path,
+    within: Option<&Path>,
     path: &str,
     old_path: Option<&str>,
     base: Option<&str>,
@@ -266,7 +299,16 @@ fn file(
 ) -> Result<()> {
     let dir = resolve(dir)?;
     let objects_from = resolve_all(objects_from)?;
-    let Some(f) = crate::gitrepo::code_file(&dir, path, old_path, base, &objects_from, max)? else {
+    let Some(f) = crate::gitrepo::code_file(
+        &dir,
+        within.unwrap_or(&dir),
+        path,
+        old_path,
+        base,
+        &objects_from,
+        max,
+    )?
+    else {
         no_repo(&dir, json);
         return Ok(());
     };

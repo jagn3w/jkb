@@ -109,20 +109,20 @@ test("a file is read inside the directory, named when it is not drawn, and never
 });
 
 /** A stand-in for the machine's git: what each call was asked, and canned answers. */
-function standIn() {
+function standIn(answers = {}) {
   const asked = [];
   return {
     asked,
     git: {
-      worktrees: async (dir) => (asked.push(["worktrees", dir]), { state: "listed", worktrees: [] }),
-      changes: async (dir, base) => (asked.push(["changes", dir, base]), { state: "no_repo" }),
-      file: async (dir, p, old, base) => (asked.push(["file", dir, p, old, base]), { state: "no_repo" }),
+      worktrees: async (dir, within) => (asked.push(["worktrees", dir, within]), { state: "listed", worktrees: [] }),
+      changes: async (dir, within, base) => (asked.push(["changes", dir, within, base]), answers.changes ?? { state: "no_repo" }),
+      file: async (dir, within, p, old, base) => (asked.push(["file", dir, within, p, old, base]), answers.file ?? { state: "no_repo" }),
     },
   };
 }
 
 test("what the window asks of git is checked before the host jkb sees it", async () => {
-  const { repo, roots } = tree();
+  const { repo, repos, roots } = tree();
   const s = standIn();
   const reads = new CodeReads(s.git, roots);
   const sha = "a".repeat(40);
@@ -131,12 +131,13 @@ test("what the window asks of git is checked before the host jkb sees it", async
   assert.equal((await reads.changes(repo, sha)).ok, true);
   assert.equal((await reads.file(repo, "src/main.rs", undefined, sha)).ok, true);
   assert.equal((await reads.file(repo, "new.rs", "old.rs", undefined)).ok, true);
+  // Every read is held to the repos directory.
   assert.deepEqual(s.asked, [
-    ["worktrees", repo],
-    ["changes", repo, undefined],
-    ["changes", repo, sha],
-    ["file", repo, "src/main.rs", undefined, sha],
-    ["file", repo, "new.rs", "old.rs", undefined],
+    ["worktrees", repo, repos],
+    ["changes", repo, repos, undefined],
+    ["changes", repo, repos, sha],
+    ["file", repo, repos, "src/main.rs", undefined, sha],
+    ["file", repo, repos, "new.rs", "old.rs", undefined],
   ]);
   s.asked.length = 0;
   for (const bad of [
@@ -152,11 +153,39 @@ test("what the window asks of git is checked before the host jkb sees it", async
   }
   // `--max=1` is a name (passed as `--path=--max=1`), so it is not refused here: only the traversal
   // and malformed bases are.
-  assert.deepEqual(s.asked, [["file", repo, "--max=1", undefined, undefined]]);
+  assert.deepEqual(s.asked, [["file", repo, repos, "--max=1", undefined, undefined]]);
+});
+
+test("an answer whose top is not a repository inside the repos directory is refused, its contents unshown", async () => {
+  const { top, repo, repos, roots } = tree();
+  const plain = path.join(repos, "plain");
+  fs.mkdirSync(plain);
+  const home = path.join(top, "home");
+  const sha = "a".repeat(40);
+  const listed = (at) => ({ state: "listed", top: at, pin: { head: sha, changes: "b".repeat(64) }, base: sha, files: [{ status: "A", path: ".ssh/id_ed25519" }], filesTruncated: false });
+  const read = (at) => ({ state: "read", top: at, new: { kind: "text", text: "SECRET\n", size: 7 } });
+  // A link under the repos directory that leads out is outside too, by its real path.
+  fs.symlinkSync(home, path.join(repos, "home-link"));
+  for (const outside of [home, path.join(repos, "home-link"), "/", path.join(top, "missing")]) {
+    const reads = new CodeReads(standIn({ changes: listed(outside), file: read(outside) }).git, roots);
+    for (const r of [await reads.changes(plain, undefined), await reads.file(plain, ".ssh/id_ed25519", undefined, undefined)]) {
+      assert.equal(r.ok, false, outside);
+      assert.match(r.error, /not a repository inside the repos directory/, outside);
+      assert.doesNotMatch(JSON.stringify(r), /SECRET|id_ed25519"/, outside);
+    }
+  }
+  // A top inside the repos directory that does not contain the chosen directory is refused as well.
+  const sibling = new CodeReads(standIn({ changes: listed(repo), file: read(repo) }).git, roots);
+  assert.equal((await sibling.changes(plain, undefined)).ok, false);
+  assert.equal((await sibling.file(plain, "x", undefined, undefined)).ok, false);
+  // The chosen directory's own repository, or one above it inside the repos directory, is shown.
+  const own = new CodeReads(standIn({ changes: listed(repo), file: read(repo) }).git, roots);
+  assert.deepEqual(await own.changes(repo, undefined), ok(listed(repo)));
+  assert.deepEqual(await own.file(path.join(repo, "src"), "x", undefined, undefined), ok(read(repo)));
 });
 
 test("the host jkb is asked for the changes against where HEAD left the verified tip, or the review's base", async () => {
-  const { top, repo } = tree();
+  const { top, repo, repos } = tree();
   const home = path.join(top, "acct");
   fs.mkdirSync(path.join(home, ".cargo", "bin"), { recursive: true });
   const jkb = path.join(home, ".cargo", "bin", "jkb");
@@ -174,23 +203,23 @@ test("the host jkb is asked for the changes against where HEAD left the verified
   };
   let baseAnswer = { state: "verified", sha: tip, ref: "refs/heads/main", source: "clone", url: "u" };
   const git = machineCodeGit(home, run, clone, async () => baseAnswer);
-  const r = await git.changes(repo);
+  const r = await git.changes(repo, repos);
   assert.equal(r.state, "listed");
-  assert.deepEqual(ran.pop(), [jkb, "--json", "code", "changes", "--dir", repo, "--base", tip, "--fork", "--objects-from", clone]);
+  assert.deepEqual(ran.pop(), [jkb, "--json", "code", "changes", "--dir", repo, "--within", repos, "--base", tip, "--fork", "--objects-from", clone]);
   const d = "d".repeat(40);
-  await git.changes(repo, d);
-  assert.deepEqual(ran.pop(), [jkb, "--json", "code", "changes", "--dir", repo, "--base", d, "--objects-from", clone]);
-  const f = await git.file(repo, "new.rs", "old.rs", d);
+  await git.changes(repo, repos, d);
+  assert.deepEqual(ran.pop(), [jkb, "--json", "code", "changes", "--dir", repo, "--within", repos, "--base", d, "--objects-from", clone]);
+  const f = await git.file(repo, repos, "new.rs", "old.rs", d);
   assert.equal(f.state, "read");
-  assert.deepEqual(ran.pop(), [jkb, "--json", "code", "file", "--dir", repo, "--path=new.rs", "--max", String(1024 * 1024), "--old-path=old.rs", "--base", d, "--objects-from", clone]);
-  await git.worktrees(repo);
-  assert.deepEqual(ran.pop(), [jkb, "--json", "code", "worktrees", "--dir", repo]);
+  assert.deepEqual(ran.pop(), [jkb, "--json", "code", "file", "--dir", repo, "--within", repos, "--path=new.rs", "--max", String(1024 * 1024), "--old-path=old.rs", "--base", d, "--objects-from", clone]);
+  await git.worktrees(repo, repos);
+  assert.deepEqual(ran.pop(), [jkb, "--json", "code", "worktrees", "--dir", repo, "--within", repos]);
   // No verified base: said so, and nothing is diffed against an unverified one.
   baseAnswer = { state: "unverified", message: "remote chosen by the repository" };
-  assert.deepEqual(await git.changes(repo), { state: "unverified", message: "remote chosen by the repository" });
+  assert.deepEqual(await git.changes(repo, repos), { state: "unverified", message: "remote chosen by the repository" });
   assert.equal(ran.length, 0);
   // No host jkb: said so, nothing run.
   fs.rmSync(jkb);
-  assert.match((await git.worktrees(repo)).message, /no jkb at/);
+  assert.match((await git.worktrees(repo, repos)).message, /no jkb at/);
   assert.equal(ran.length, 0);
 });

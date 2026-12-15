@@ -8,7 +8,11 @@
 //   followed out. A file too large, or not text, is named as such and its bytes are not sent.
 // - **Git**, read by the host `jkb` (`jkb code worktrees|changes|file`), never by a raw `git` here:
 //   a repository under the repos mount is writable from the container, so its config and hooks are
-//   not something a host process may run. Those commands open no database.
+//   not something a host process may run. Those commands open no database. Each is held to the
+//   repos directory (`--within`), so git's discovery never climbs past it to a repository above
+//   (a dotfiles repository at `~`), and each answer's top is checked again here: a top whose real
+//   path is not under the repos directory's, or that does not contain the chosen directory, is
+//   refused rather than shown.
 //
 // The containment check and the read are separate steps (node has no `openat`), so a directory the
 // container swaps for a link between them would be followed. The read is therefore held to the
@@ -195,14 +199,15 @@ const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /** What main's Code reads ask of the machine; the real one by default, a stand-in in tests. */
 export interface CodeGit {
-  worktrees(hostDir: string): Promise<WorktreesAnswer>;
+  /** Each read is held to `within` (`jkb code --within`): no repository whose top is outside it is read. */
+  worktrees(hostDir: string, within: string): Promise<WorktreesAnswer>;
   /**
    * The files `hostDir` changes: against `base` as given (the base a review used), or, without one,
    * against where its `HEAD` left the verified default branch (`jkb exec base`, then `--fork`).
    */
-  changes(hostDir: string, base?: string): Promise<CodeChangesAnswer>;
+  changes(hostDir: string, within: string, base?: string): Promise<CodeChangesAnswer>;
   /** One file's two sides: the work tree's, and `base`'s (at `oldPath` for a rename) when given. */
-  file(hostDir: string, path: string, oldPath?: string, base?: string): Promise<FileSidesAnswer>;
+  file(hostDir: string, within: string, path: string, oldPath?: string, base?: string): Promise<FileSidesAnswer>;
 }
 
 /**
@@ -220,12 +225,12 @@ export function machineCodeGit(
   const noJkb = `no jkb at ${jkb} — scripts/setup.sh installs it`;
   const objects = (): string[] => (isDir(cloneDir) ? ["--objects-from", cloneDir] : []);
   return {
-    async worktrees(hostDir) {
+    async worktrees(hostDir, within) {
       if (!hostJkbOk(jkb)) return { state: "error", message: noJkb };
-      const r = await run(jkb, ["--json", "code", "worktrees", "--dir", hostDir], CODE_WORKTREES_TIMEOUT_MS);
+      const r = await run(jkb, ["--json", "code", "worktrees", "--dir", hostDir, "--within", within], CODE_WORKTREES_TIMEOUT_MS);
       return parseWorktreesOutput(r.code, r.stdout, r.stderr);
     },
-    async changes(hostDir, against) {
+    async changes(hostDir, within, against) {
       if (!hostJkbOk(jkb)) return { state: "error", message: noJkb };
       let args: string[];
       if (against !== undefined) {
@@ -237,17 +242,17 @@ export function machineCodeGit(
         if (b.state === "unverified") return { state: "unverified", message: b.message };
         args = ["--base", b.sha, "--fork"];
       }
-      const r = await run(jkb, ["--json", "code", "changes", "--dir", hostDir, ...args, ...objects()], PIN_TIMEOUT_MS);
+      const r = await run(jkb, ["--json", "code", "changes", "--dir", hostDir, "--within", within, ...args, ...objects()], PIN_TIMEOUT_MS);
       return parseChangesOutput(r.code, r.stdout, r.stderr);
     },
-    async file(hostDir, path, oldPath, against) {
+    async file(hostDir, within, path, oldPath, against) {
       if (!hostJkbOk(jkb)) return { state: "error", message: noJkb };
       if (against !== undefined && !OID.test(against)) return { state: "error", message: `${against} is not a commit id` };
       const r = await run(
         jkb,
         [
           // `--path=…`: a file may be named `-x`, which as its own argument would be read as a flag.
-          "--json", "code", "file", "--dir", hostDir, `--path=${path}`, "--max", String(CODE_FILE_MAX_BYTES),
+          "--json", "code", "file", "--dir", hostDir, "--within", within, `--path=${path}`, "--max", String(CODE_FILE_MAX_BYTES),
           ...(oldPath === undefined ? [] : [`--old-path=${oldPath}`]),
           ...(against === undefined ? [] : ["--base", against, ...objects()]),
         ],
@@ -264,6 +269,22 @@ function relPath(v: unknown): string | undefined {
   return v.split("/").every((p) => p !== "" && p !== "." && p !== "..") ? v : undefined;
 }
 
+/**
+ * An answer's `top` held to the repos directory: its real path under the repos directory's, and the
+ * chosen directory `dir` (a `codeRoot` answer) under it. What `jkb code --within` already holds it
+ * to, checked again where the answer is used, so a host jkb that did not would still show nothing
+ * outside the repos directory.
+ */
+function heldTop(top: string, dir: string, roots: TerminalRoots): TerminalResult<void> {
+  const reposReal = real(roots.hostRepos);
+  const topReal = real(top);
+  const dirReal = real(dir);
+  if (reposReal === undefined || topReal === undefined || dirReal === undefined || !under(topReal, reposReal) || !under(dirReal, topReal)) {
+    return bad(`git answered ${top} for ${dir}, which is not a repository inside the repos directory, so the app does not read it`);
+  }
+  return { ok: true, value: undefined };
+}
+
 /** What the window may ask of git, each argument checked here before the host jkb sees it. */
 export class CodeReads {
   constructor(
@@ -271,17 +292,27 @@ export class CodeReads {
     private readonly roots: TerminalRoots,
   ) {}
 
+  /** The bound every git read is held to: the repos directory, in the host's spelling. */
+  private get within(): string {
+    return this.roots.hostRepos;
+  }
+
   async worktrees(dir: unknown): Promise<TerminalResult<WorktreesAnswer>> {
     const top = codeRoot(dir, this.roots);
     if (!top.ok) return top;
-    return { ok: true, value: await this.git.worktrees(top.value) };
+    return { ok: true, value: await this.git.worktrees(top.value, this.within) };
   }
 
   async changes(dir: unknown, base: unknown): Promise<TerminalResult<CodeChangesAnswer>> {
     const top = codeRoot(dir, this.roots);
     if (!top.ok) return top;
     if (base !== undefined && (typeof base !== "string" || !OID.test(base))) return bad("a base is a full commit id");
-    return { ok: true, value: await this.git.changes(top.value, base) };
+    const answer = await this.git.changes(top.value, this.within, base);
+    if (answer.state === "listed") {
+      const held = heldTop(answer.top, top.value, this.roots);
+      if (!held.ok) return held;
+    }
+    return { ok: true, value: answer };
   }
 
   async file(dir: unknown, path: unknown, oldPath: unknown, base: unknown): Promise<TerminalResult<FileSidesAnswer>> {
@@ -292,6 +323,11 @@ export class CodeReads {
     const old = oldPath === undefined ? undefined : relPath(oldPath);
     if (oldPath !== undefined && old === undefined) return bad(`${JSON.stringify(oldPath)} is not a path inside the directory`);
     if (base !== undefined && (typeof base !== "string" || !OID.test(base))) return bad("a base is a full commit id");
-    return { ok: true, value: await this.git.file(top.value, p, old, base) };
+    const answer = await this.git.file(top.value, this.within, p, old, base);
+    if (answer.state === "read") {
+      const held = heldTop(answer.top, top.value, this.roots);
+      if (!held.ok) return held;
+    }
+    return { ok: true, value: answer };
   }
 }

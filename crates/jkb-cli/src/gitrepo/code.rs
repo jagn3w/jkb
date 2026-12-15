@@ -15,6 +15,14 @@
 //! — or, with `fork`, against where the checkout's `HEAD` left it: the merge base, computed in the
 //! throwaway repository over commits copied in by their own hashes, so it is a commit of the verified
 //! tip's genuine history whatever the request repository's refs, grafts or replace refs say.
+//!
+//! **The repository is held inside a bound.** Every read takes `within`, a directory the caller
+//! trusts (the app passes its repos directory), and reads only the repository whose top level is
+//! the chosen directory or one of its ancestors inside `within` ([`contained_top`]). Git's own
+//! discovery would climb past it — to a dotfiles repository at `~`, say, whose top is the whole
+//! home directory, `~/.ssh` included — so it runs with `GIT_CEILING_DIRECTORIES` at the bound's
+//! parent, and the top it answers is then held to the bound by real path, since a `.git` file or a
+//! `core.worktree` can still name a work tree elsewhere. Outside the bound is answered `no_repo`.
 
 use std::ffi::OsString;
 use std::fs;
@@ -26,9 +34,65 @@ use anyhow::{Context as _, Result};
 
 use super::{
     checked, git_cmd, has_commit, import_base_from, import_listed, import_pinned, is_oid,
-    pack_into, pin_tree, pinned_names, read_capped, root, DiffRepo, PinnedNames, DIFF_COMMON,
+    pack_into, pin_tree, pinned_names, read_capped, DiffRepo, PinnedNames, DIFF_COMMON,
     IGNORED_STATUS, MAX_DIFF_FILES, NAMES_MAX_BYTES,
 };
+
+// ---- the bound ----------------------------------------------------------------------------------
+
+/// The top level of the repository containing `dir`, real path, when it is `dir` or an ancestor of
+/// it inside `within` (both resolved to real paths first); `Ok(None)` otherwise, and then nothing
+/// of any repository is read.
+///
+/// Discovery runs with `GIT_CEILING_DIRECTORIES` at `within`'s parent, so git never climbs past the
+/// bound to a repository above it — not even to read its config for the audit. That one
+/// `rev-parse` runs before the audit, as the audit's own `config --list` does: under
+/// [`git_cmd`]'s neutralizers it runs nothing a config names. Its answer is then held to the bound
+/// by real path, because a `.git` file or `core.worktree` inside the bound can name a work tree
+/// outside it; only then is the repository audited.
+///
+/// # Errors
+/// `dir` or `within` unresolvable, or `dir` not inside `within`; the audit's refusal; git failing
+/// to run.
+fn contained_top(dir: &Path, within: &Path) -> Result<Option<PathBuf>> {
+    let dir = fs::canonicalize(dir).with_context(|| format!("resolving {}", dir.display()))?;
+    let within =
+        fs::canonicalize(within).with_context(|| format!("resolving {}", within.display()))?;
+    anyhow::ensure!(
+        dir.starts_with(&within),
+        "{} is not inside {}, the directory reads are held to",
+        dir.display(),
+        within.display()
+    );
+    let args = ["rev-parse", "--show-toplevel"];
+    let mut cmd = git_cmd(&dir, &args);
+    if let Some(parent) = within.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    let out = cmd
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .context("running `git rev-parse --show-toplevel`")?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let mut bytes = out.stdout;
+    while bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let Ok(top) = fs::canonicalize(PathBuf::from(OsString::from_vec(bytes))) else {
+        return Ok(None);
+    };
+    if !top.starts_with(&within) || !dir.starts_with(&top) {
+        return Ok(None);
+    }
+    checked(&top, &args)?;
+    Ok(Some(top))
+}
 
 // ---- worktrees ----------------------------------------------------------------------------------
 
@@ -51,17 +115,17 @@ pub struct CodeWorktree {
 }
 
 /// Every worktree of the repository containing `dir`, its main checkout first. `Ok(None)` when
-/// `dir` is in no repository.
+/// `dir` is in no repository whose top level is inside `within` ([`contained_top`]).
 ///
 /// # Errors
-/// The audit's refusal (a repository whose own config names a program), or git failing.
-pub fn code_worktrees(dir: &Path) -> Result<Option<Vec<CodeWorktree>>> {
-    if root(dir)?.is_none() {
+/// `dir` outside `within`, or either unresolvable; the audit's refusal (a repository whose own config names a program), or git failing.
+pub fn code_worktrees(dir: &Path, within: &Path) -> Result<Option<Vec<CodeWorktree>>> {
+    let Some(top) = contained_top(dir, within)? else {
         return Ok(None);
-    }
+    };
     let args = ["worktree", "list", "--porcelain", "-z"];
-    checked(dir, &args)?;
-    let out = git_cmd(dir, &args)
+    checked(&top, &args)?;
+    let out = git_cmd(&top, &args)
         .stdin(Stdio::null())
         .output()
         .context("running `git worktree list`")?;
@@ -150,13 +214,16 @@ pub struct CodeChanges {
 /// ([`CodeChanges::tip`] is then `base`, and [`CodeChanges::base`] the fork point).
 ///
 /// `objects_from` is searched after the repository itself for the base's objects (the clean clone
-/// the base came from). `Ok(None)` when `dir` is in no repository.
+/// the base came from). `Ok(None)` when `dir` is in no repository whose top level is inside
+/// `within` ([`contained_top`]).
 ///
 /// # Errors
-/// `base` not a full object id; the pin's refusals; a base whose objects no source holds; a `HEAD`
+/// `base` not a full object id; `dir` outside `within`; the pin's refusals; a top level that moved
+/// between the bound's check and the pin; a base whose objects no source holds; a `HEAD`
 /// that shares no history with the tip; the audit's refusal; git failing.
 pub fn code_changes(
     dir: &Path,
+    within: &Path,
     base: &str,
     fork: bool,
     objects_from: &[PathBuf],
@@ -165,9 +232,20 @@ pub fn code_changes(
         is_oid(base),
         "`{base}` is not a full object id: the base is a commit the host verified, never a name"
     );
+    let Some(top) = contained_top(dir, within)? else {
+        return Ok(None);
+    };
     let Some(tree) = pin_tree(dir)? else {
         return Ok(None);
     };
+    // The pin found its top by discovery again: held to the one the bound was checked against.
+    anyhow::ensure!(
+        fs::canonicalize(&tree.top).ok().as_deref() == Some(top.as_path()),
+        "the repository containing {} moved while it was read: {} was checked, {} was pinned",
+        dir.display(),
+        top.display(),
+        tree.top.display()
+    );
     let sha256 = base.len() == 64;
     let repo = DiffRepo::new(sha256)?;
     let mut sources = vec![tree.top.clone()];
@@ -374,17 +452,19 @@ pub struct CodeFile {
 /// The two sides of one file of the checkout containing `dir`: `path` in the work tree now, and —
 /// with `base` — `old_path` (a rename's source), else `path`, in that commit. Each side is at most
 /// `max` bytes, or [`Side::TooLarge`]. Paths are relative to the top level, `/`-separated, with no
-/// empty, `.` or `..` component. `Ok(None)` when `dir` is in no repository.
+/// empty, `.` or `..` component. `Ok(None)` when `dir` is in no repository whose top level is
+/// inside `within` ([`contained_top`]).
 ///
 /// The work tree's side is opened a component at a time from the top, never following a link
 /// (`openat` with `O_NOFOLLOW`), so a link anywhere along the path — to `~/.ssh`, say — leads
 /// nowhere: a link at the end is shown as its target, one before it as [`Side::Other`].
 ///
 /// # Errors
-/// A malformed path or base; an unreadable top level; no source holding the base's objects; the
+/// A malformed path or base; `dir` outside `within`; an unreadable top level; no source holding the base's objects; the
 /// audit's refusal; git failing.
 pub fn code_file(
     dir: &Path,
+    within: &Path,
     path: &str,
     old_path: Option<&str>,
     base: Option<&str>,
@@ -401,7 +481,7 @@ pub fn code_file(
             "`{b}` is not a full object id: the base is a commit the host verified, never a name"
         );
     }
-    let Some(top) = root(dir)? else {
+    let Some(top) = contained_top(dir, within)? else {
         return Ok(None);
     };
     let new = work_side(&top, &parts, max)?;
