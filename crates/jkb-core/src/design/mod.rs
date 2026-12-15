@@ -2567,9 +2567,13 @@ pub fn approve(
         .find(|a| a.item.uid == span_uid)
         .map(|a| a.view)
         .ok_or_else(|| not_found(format!("no span `{span_uid}` in its design")))?;
+    // Refusals of a read that no longer holds are `Stale`, and name the passage by its words: a
+    // reviewer approves text, and the screen shows this message to the operator.
+    let passage = quoted(&current.text);
     if !current.anchored {
-        return Err(invalid(format!(
-            "span {span_uid} is no longer anchored in its design — there are no words to approve"
+        return Err(Error::Stale(format!(
+            "the passage {passage} is no longer in the design — there are no words to approve; \
+             re-read with `jkb design cat`"
         )));
     }
     if current.state != SpanState::Proposed {
@@ -2600,15 +2604,15 @@ pub fn approve(
     let text = doc.text();
     let read = load_base(conn, design, &base, &doc)?;
     let (s, e) = read.range(span_uid).ok_or_else(|| {
-        invalid(format!(
-            "span {span_uid} is not anchored in the version you read — re-read with `jkb design \
-             cat` and approve the version you read"
+        Error::Stale(format!(
+            "the passage {passage} is not in the version you read — re-read with `jkb design cat` \
+             and approve the version you read"
         ))
     })?;
     if s >= e {
-        return Err(invalid(format!(
-            "span {span_uid} covers no words in the version you read — an approval attests to \
-             words, so there is nothing to approve"
+        return Err(Error::Stale(format!(
+            "the passage {passage} covers no words in the version you read — an approval attests \
+             to words, so there is nothing to approve"
         )));
     }
     let attested = STANDARD.encode(crdt::encode_snapshot(&read.attest(s, e)?));
@@ -2626,15 +2630,25 @@ pub fn approve(
     }
     let signed = view(conn, &span, &doc, &text)?;
     if signed.state == SpanState::Proposed || !signed.changes.is_empty() {
-        return Err(invalid(format!(
-            "span {span_uid} changed since the version you read, so its words now are not the \
-             words you read — re-read with `jkb design cat` and approve the version you read"
+        return Err(Error::Stale(format!(
+            "the passage {passage} changed since the version you read, so its words now are not \
+             the words you read — re-read with `jkb design cat` and approve the version you read"
         )));
     }
     set_metadata(conn, meta, span.id, &span.metadata)?;
     let signed = span_now(conn, &span, design)?;
     announce_span(conn, meta, &design_uid, &signed)?;
     Ok(signed)
+}
+
+/// `text` quoted for a refusal, cut to 40 characters: how a passage is named to a reviewer, who
+/// approves words and never sees a span.
+fn quoted(text: &str) -> String {
+    let mut w: String = text.chars().take(40).collect();
+    if w.len() < text.len() {
+        w.push('…');
+    }
+    format!("{w:?}")
 }
 
 /// What approving changes did ([`approve_change`]).
@@ -3223,9 +3237,9 @@ pub fn approve_selection(
         }
         if a < e && s < b {
             return Err(invalid(format!(
-                "the selection crosses the edge of span {} — select exactly its text to approve \
-                 it, or only text outside every span",
-                span.uid
+                "the selection crosses the edge of the passage {} — select exactly its text to \
+                 approve it, or only text outside every passage",
+                quoted(&slice(&read.text(), a, b))
             )));
         }
     }

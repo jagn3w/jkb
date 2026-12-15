@@ -1340,18 +1340,20 @@ test("a stale request on the screen says so plainly, naming no span, whatever jk
 
 const editedItem = { key: "edited:0", kind: "edited", span: "span:e1", from: 0, to: 5, before: "", removed: "", added: "alpha", after: "", staged: false };
 
-test("a passage edited since approval is approved whole by its span, and is never undone", async () => {
+test("a passage edited since approval is approved whole by its span, and undone by its range", async () => {
   const approved = await reviewWith(approveChange, { item: editedItem }, async () => ok({ result: "design_span", span: { uid: "span:e1", reviewer: "operator", anchored: true, start: 0, end: 5, state: "APPROVED", pieces: [] } }));
   assert.deepEqual(approved.asked, [{ op: "design.approve", span: "span:e1", base: "7.1" }]);
   assert.deepEqual(approved.notices, ["Approved the passage as it reads now."]);
-  const undone = await reviewWith(undoChange, { item: editedItem, note: "" });
-  assert.deepEqual(undone.asked, []);
-  assert.equal(undone.out, false);
+  const undone = await reviewWith(undoChange, { item: editedItem, note: "Back." }, PUSHED());
+  assert.deepEqual(undone.asked, [{ op: "design.undo_change", uid: "design:d", base: "7.1", start: 0, end: 5, note: "Back." }]);
+  assert.equal(undone.out, true);
+  assert.deepEqual(undone.notices, ["Put the passage back to its approved words. Your note is a comment thread beside it."]);
   const requested = await reviewWith(requestChanges, { item: editedItem, note: "" }, PUSHED());
   assert.deepEqual(requested.asked, [{ op: "design.request_changes", uid: "design:d", base: "7.1", start: 0, end: 5 }]);
-  // The screen offers no Undo on such a row, and labels it honestly.
+  // Every row offers Undo, and an edited one is labelled honestly.
   const screen = fs.readFileSync(path.join(src, "renderer", "src", "design", "ReviewChanges.tsx"), "utf8");
-  assert.match(screen, /item\.kind !== "edited" && \(/);
+  assert.doesNotMatch(screen, /item\.kind !== "edited"/);
+  assert.match(screen, /EXPLAIN\.design\.review\.undoEdited/);
   assert.match(screen, />\s*Edited since approval\s*</);
 });
 

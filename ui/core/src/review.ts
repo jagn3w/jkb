@@ -3,7 +3,7 @@
 //! the changes `design.cat` answers on each span. Nothing here derives a change: the engine does
 //! (`Crdt::pieces` against the attestation). This only lays out what it answered, and the text no
 //! approval covers yet as `design.cat` answers it too (`unapproved`), each said by jkb to be new or
-//! edited since approved — never decided here, so the screen offers only what jkb will accept. Pure,
+//! edited since approved — never decided here, so each act the screen offers is the one jkb does. Pure,
 //! so the app and its tests read the same answers.
 
 import type { Change, PushTarget, Span, Unapproved } from "./design.js";
@@ -24,7 +24,8 @@ export interface ReviewItem {
   readonly key: string;
   /**
    * `change`: an edit to approved words. `new`: text written and never approved, which an undo
-   * removes. `edited`: a passage edited since its approval, reviewed whole; it cannot be undone.
+   * removes. `edited`: a passage edited since its approval, reviewed whole, which an undo puts back
+   * to its approved words.
    */
   readonly kind: "change" | "new" | "edited";
   /** The change, for a `change`: what approving, requesting changes on or undoing it names. */

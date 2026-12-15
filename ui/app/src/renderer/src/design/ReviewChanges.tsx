@@ -186,18 +186,17 @@ export function ReviewChanges({
                     >
                       Request changes
                     </button>
-                    {/* A passage edited since approval has nothing jkb would undo it to: not offered. */}
-                    {item.kind !== "edited" && (
-                      <button
-                        type="button"
-                        className="bar-button"
-                        disabled={busy}
-                        onClick={() => open({ key: item.key, act: "undo" })}
-                        aria-description={item.kind === "new" ? EXPLAIN.design.review.undoNew : EXPLAIN.design.review.undo}
-                      >
-                        Undo
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="bar-button"
+                      disabled={busy}
+                      onClick={() => open({ key: item.key, act: "undo" })}
+                      aria-description={
+                        item.kind === "new" ? EXPLAIN.design.review.undoNew : item.kind === "edited" ? EXPLAIN.design.review.undoEdited : EXPLAIN.design.review.undo
+                      }
+                    >
+                      Undo
+                    </button>
                   </div>
                 ) : (
                   noteBox(here, () => send(here === "request" ? onRequestChanges(item, note) : onUndo(item, note)))

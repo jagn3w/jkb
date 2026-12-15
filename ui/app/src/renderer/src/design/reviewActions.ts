@@ -121,17 +121,19 @@ export async function requestChangesAll(args: ReviewAction & { readonly note: st
   return p !== undefined;
 }
 
-/** Undo the change `item` shows: back to its approved words, or new text removed; `note` a thread. */
+/**
+ * Undo the change `item` shows: back to its approved words — a passage edited since approval put
+ * back to the words its approval attests to — or new text removed; `note` a thread.
+ */
 export async function undoChange(args: ReviewAction & { readonly item: ReviewItem; readonly note: string }): Promise<boolean> {
-  if (args.item.kind === "edited") {
-    // Not offered: a passage edited since approval has no approved words to go back to here, and
-    // removing it would remove words once approved.
-    args.onNotice("A passage edited since it was approved cannot be undone here: approve it, or request changes on it.");
-    return false;
-  }
   const p = await run(args, UNDOING, designOps.undoChange(args.design, args.base, pushTarget(args.item), args.note), decodeDesignPushed);
   if (p !== undefined) {
-    const what = args.item.change === undefined ? "Removed the new text." : "Undid the change: the text reads as it was approved.";
+    const what =
+      args.item.kind === "edited"
+        ? "Put the passage back to its approved words."
+        : args.item.change === undefined
+          ? "Removed the new text."
+          : "Undid the change: the text reads as it was approved.";
     args.onNotice(p.already ? ALREADY : threadsSaid(p) > 0 ? `${what} Your note is a comment thread beside it.` : what);
   }
   return p !== undefined;

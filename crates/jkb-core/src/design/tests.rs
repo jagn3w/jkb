@@ -2956,6 +2956,50 @@ fn reading_a_design_says_which_unapproved_text_is_new_and_which_was_edited_since
     );
 }
 
+/// Review round 2: Undo on a passage edited since its approval puts it back to its approved words —
+/// anchors set back over them, and the words written among them sent back — in one write.
+#[test]
+fn undoing_an_edited_passage_puts_back_its_approved_words_and_sends_back_what_was_written_among_them(
+) {
+    use super::pushback::{undo_change, Target};
+    let db = db();
+    let uid = create(&db, "alpha beta gamma");
+    let b = span(&db, &uid, "alpha beta", Reviewer::Operator).unwrap();
+    approve_as(&db, &b, Approver::Operator).unwrap();
+    edit_at(&db, &uid, &token(&db, &uid), insert_after("alpha", " big")).unwrap();
+    reanchor(&db, &uid, &b, 0, 5).unwrap();
+    assert!(view_of(&db, &uid, &b).demoted);
+    let (u, base) = (uid.clone(), token(&db, &uid));
+    let done = db
+        .write_txn("t", move |c, m| {
+            undo_change(
+                c,
+                m,
+                &u,
+                &base,
+                &Target::NewText { start: 0, end: 5 },
+                Some("Back."),
+                "operator",
+            )
+        })
+        .unwrap();
+    let Settled::Now(done) = done else {
+        panic!("put back nothing");
+    };
+    assert!(done.thread.is_some());
+    let v = view_of(&db, &uid, &b);
+    assert_eq!(
+        (v.text.as_str(), v.state),
+        ("alpha beta", SpanState::Approved)
+    );
+    assert!(v.changes.is_empty() && !v.demoted, "{v:?}");
+    let u = uid.clone();
+    assert_eq!(
+        db.read(move |c| read(c, &u)).unwrap().text,
+        "alpha beta gamma"
+    );
+}
+
 /// Must-fix 1: the overlap rule holds for a span written through `design.apply`, too.
 #[test]
 fn an_applied_update_that_makes_spans_overlap_is_refused() {

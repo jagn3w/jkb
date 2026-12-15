@@ -542,6 +542,168 @@ fn a_stale_push_back_is_refused_as_stale_and_names_no_span() {
     assert!(!e.message.contains("span:"), "{e:?}");
 }
 
+/// Move span `span`'s anchors to `[start, end)` as a peer's `design.apply` does: the one way the
+/// ops leave a passage edited since its approval (its anchors off its approved words).
+fn reanchor(b: &LocalBackend, uid: &str, span: &str, start: u32, end: u32) {
+    let update = match ok(b, json!({ "op": "design.state", "uid": uid })) {
+        Response::DesignUpdate { update, .. } => update,
+        other => panic!("{other:?}"),
+    };
+    let peer = jkb_core::design::crdt::Crdt::new();
+    peer.apply(&STANDARD.decode(update).unwrap()).unwrap();
+    let ((), mine) = peer
+        .change(|txn, body, spans| {
+            jkb_core::design::crdt::Crdt::anchor(txn, body, spans, span, start, end)
+        })
+        .unwrap();
+    ok(
+        b,
+        json!({ "op": "design.apply", "uid": uid, "update": STANDARD.encode(mine.unwrap()) }),
+    );
+}
+
+/// Review round 2: an Approve the screen sends for a row read before the passage changed — an
+/// "Edited since approval" row (`design.approve` of its span), or a "New text" row under a span
+/// never approved (`design.approve_selection`) — is refused as `stale`, naming no span, through the
+/// real op path.
+#[test]
+fn a_stale_approve_of_an_edited_or_span_covered_new_row_is_stale_and_names_no_span() {
+    let kb = Kb::new();
+    let uid = create(&kb.op, "alpha beta gamma. Fresh words.");
+    let span = written(ok(
+        &kb.op,
+        json!({ "op": "design.span", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "find": "alpha beta" }),
+    ))
+    .span
+    .unwrap();
+    ok(
+        &kb.op,
+        json!({ "op": "design.approve", "span": span, "base": cat(&kb.op, &uid).version }),
+    );
+    reanchor(&kb.op, &uid, &span, 0, 5);
+    let read = cat(&kb.op, &uid);
+    let edited = read
+        .unapproved
+        .iter()
+        .find(|u| u.edited)
+        .unwrap_or_else(|| panic!("an edited row: {:?}", read.unapproved));
+    assert_eq!(edited.span.as_deref(), Some(span.as_str()));
+    // Edited again after the read: the row on screen is stale.
+    reanchor(&kb.op, &uid, &span, 0, 3);
+    let e = call(
+        &kb.op,
+        json!({ "op": "design.approve", "span": span, "base": read.version }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Stale, "{e:?}");
+    assert!(!e.message.contains("span:"), "{e:?}");
+
+    // A span never approved is New text; its words edited after the read.
+    let fresh = written(ok(
+        &kb.op,
+        json!({ "op": "design.span", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "find": "Fresh words." }),
+    ))
+    .span
+    .unwrap();
+    let read = cat(&kb.op, &uid);
+    let row = read
+        .unapproved
+        .iter()
+        .find(|u| u.span.as_deref() == Some(fresh.as_str()))
+        .unwrap_or_else(|| panic!("a new row: {:?}", read.unapproved));
+    assert!(!row.edited);
+    ok(
+        &kb.op,
+        json!({ "op": "design.edit", "uid": uid, "base": read.version,
+                "edit": { "how": "replace", "find": "Fresh", "with": "Stale" } }),
+    );
+    let e = call(
+        &kb.op,
+        json!({ "op": "design.approve_selection", "uid": uid, "base": read.version,
+                "start": row.start, "end": row.end }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Stale, "{e:?}");
+    assert!(!e.message.contains("span:"), "{e:?}");
+}
+
+/// Review round 2: Undo on an "Edited since approval" row puts the passage back to its approved
+/// words, in one write, the note a thread on it; read after it was edited again, it is stale.
+#[test]
+fn undo_puts_an_edited_passage_back_to_its_approved_words() {
+    let kb = Kb::new();
+    let uid = create(&kb.op, "alpha beta gamma.");
+    let span = written(ok(
+        &kb.op,
+        json!({ "op": "design.span", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "find": "alpha beta" }),
+    ))
+    .span
+    .unwrap();
+    ok(
+        &kb.op,
+        json!({ "op": "design.approve", "span": span, "base": cat(&kb.op, &uid).version }),
+    );
+    reanchor(&kb.op, &uid, &span, 0, 5);
+    let read = cat(&kb.op, &uid);
+    let row = read.unapproved.iter().find(|u| u.edited).unwrap().clone();
+    // A designer may undo it without a note.
+    let designer = kb.as_role("designer");
+    let p = pushed(ok(
+        &designer,
+        json!({ "op": "design.undo_change", "uid": uid, "base": read.version,
+                "start": row.start, "end": row.end }),
+    ));
+    assert!(
+        !p.already && p.written.is_some() && p.threads.is_empty(),
+        "{p:?}"
+    );
+    let after = cat(&kb.op, &uid);
+    assert_eq!(after.text, "alpha beta gamma.", "the text is unchanged");
+    let s = after.spans.iter().find(|s| s.uid == span).unwrap();
+    assert_eq!(
+        (s.text.as_str(), s.state.as_str()),
+        ("alpha beta", "APPROVED")
+    );
+    assert!(
+        after.unapproved.iter().all(|u| !u.edited),
+        "{:?}",
+        after.unapproved
+    );
+
+    // Edited again, then undone from a read before that edit: stale, naming no span.
+    reanchor(&kb.op, &uid, &span, 0, 5);
+    let read = cat(&kb.op, &uid);
+    reanchor(&kb.op, &uid, &span, 0, 3);
+    let e = call(
+        &kb.op,
+        json!({ "op": "design.undo_change", "uid": uid, "base": read.version,
+                "start": 0, "end": 5, "note": "Back." }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Stale, "{e:?}");
+    assert!(!e.message.contains("span:"), "{e:?}");
+    // From the current read, with a note: put back, and the note is a thread on its words.
+    let read = cat(&kb.op, &uid);
+    let p = pushed(ok(
+        &kb.op,
+        json!({ "op": "design.undo_change", "uid": uid, "base": read.version,
+                "start": 0, "end": 3, "note": "Back to approved." }),
+    ));
+    assert_eq!(p.threads.len(), 1, "{p:?}");
+    let s = cat(&kb.op, &uid)
+        .spans
+        .into_iter()
+        .find(|s| s.uid == span)
+        .unwrap();
+    assert_eq!(
+        (s.text.as_str(), s.state.as_str()),
+        ("alpha beta", "APPROVED")
+    );
+}
+
 /// D55.5–6 over the wire: a designer records a doc target and sources, the listing carries both,
 /// and `design.export` answers the generated file — for one design, or every one with a target.
 #[test]

@@ -17,8 +17,8 @@ use jkb_types::ItemId;
 use super::by_change::{pending, Pending};
 use super::{
     analyse, before_write, commit, crdt, design_id, find_change, invalid, load, load_base,
-    resolve_picks, sent_back, span_or_gone, threads, Change, Crdt, Settled, SpanState, Version,
-    Write, Written,
+    resolve_picks, sent_back, span_item, span_now, span_or_gone, threads, Change, Crdt, Settled,
+    SpanState, Version, Write, Written,
 };
 use crate::store::WriteMeta;
 use crate::Result;
@@ -167,6 +167,131 @@ fn still_there(read: &Crdt, now: &Crdt, (s, e): (u32, u32)) -> Result<bool> {
     ))
 }
 
+/// The span whose passage `[start, end)` of `read` is, when it is one **edited since its approval**
+/// (its anchors moved off its approved words, so it reads PROPOSED whole) — what an undo of that
+/// passage puts back ([`restore`]) rather than removing it as new text.
+fn edited_at(
+    conn: &Connection,
+    design: ItemId,
+    read: &Crdt,
+    range: (u32, u32),
+) -> Result<Option<String>> {
+    Ok(analyse(conn, design, read)?
+        .into_iter()
+        .find(|a| a.view.anchored && a.view.demoted && (a.view.start, a.view.end) == range)
+        .map(|a| a.item.uid))
+}
+
+/// How many pending changes an undo of an edited passage sends back at most: each send-back settles
+/// one change and its move's other half, so a span with more is refused rather than looped on.
+const MAX_SENT_BACK: usize = 1000;
+
+/// **Undo a passage edited since its approval**: put it back to its approved words. Its anchors are
+/// set back over the words its approval attests to — from the first still in the text to the last
+/// — and then every change that leaves pending against them (words written among them, approved
+/// words deleted) is sent back ([`super::send_back`]), so the passage reads exactly as approved.
+/// Text the moved anchors had covered beyond those words is left where it is, as new text. All in
+/// this one transaction, the note (if any) a thread on the restored passage.
+///
+/// # Errors
+/// The passage edited since the read (stale), an approval with no record of its words, approved
+/// words none of which are in the text any more, an anchor overlapping another span, or a database
+/// error.
+fn restore(
+    conn: &Connection,
+    meta: &WriteMeta,
+    (design, uid): (ItemId, &str),
+    (read, now): (&Crdt, &Crdt),
+    span: &str,
+    note: Option<&str>,
+    by: &str,
+) -> Result<Settled<Undone>> {
+    let stale = || {
+        crate::Error::Stale(
+            "the passage was edited after the version you read — re-read with `jkb design cat` \
+             and review the version you read"
+                .to_owned(),
+        )
+    };
+    let read_range = read.range(span).ok_or_else(stale)?;
+    let now_range = now.range(span).ok_or_else(stale)?;
+    if read.ids(read_range.0, read_range.1) != now.ids(now_range.0, now_range.1) {
+        return Err(stale());
+    }
+    let (item, _, _) = span_item(conn, span)?;
+    let attested = item.attested().ok_or_else(|| {
+        invalid(
+            "this passage's approval records no approved words, so there is nothing to put back",
+        )
+    })?;
+    let (s, e) = now.attested_extent(&attested)?.ok_or_else(|| {
+        invalid(
+            "none of this passage's approved words is in the text any more, so there is nothing to \
+             put it back to — request changes on it, or approve it as it reads",
+        )
+    })?;
+    let before = before_write(conn, design, now)?;
+    let ((), update) = now.change(|txn, body, spans| Crdt::anchor(txn, body, spans, span, s, e))?;
+    let update = update.ok_or_else(|| invalid("putting the passage back wrote nothing"))?;
+    let mut written = commit(
+        conn,
+        meta,
+        (design, uid),
+        now,
+        &before,
+        update,
+        Write::Edit(None),
+    )?;
+    for _ in 0..MAX_SENT_BACK {
+        let Some(change) = span_now(conn, &item, design)?.changes.into_iter().next() else {
+            break;
+        };
+        let (_, version) = load(conn, design)?;
+        match sent_back(conn, meta, span, &change.word, &version.token())? {
+            Settled::Now(back) => written = back.written,
+            Settled::Already => break,
+        }
+    }
+    let restored = span_now(conn, &item, design)?;
+    if !restored.changes.is_empty() {
+        return Err(invalid(
+            "the passage has more changes than one undo puts back — undo its changes one by one",
+        ));
+    }
+    // Approved words deleted outside the words still there leave it reading PROPOSED: refused, so
+    // nothing is half put back (the transaction rolls back).
+    if restored.demoted {
+        return Err(invalid(
+            "this passage cannot be put back to its approved words: some of them were deleted \
+             away from the rest — request changes on it, or approve it as it reads",
+        ));
+    }
+    let (after, _) = load(conn, design)?;
+    let thread = match note {
+        Some(note) => {
+            let range = after
+                .range(span)
+                .filter(|(a, b)| a < b)
+                .ok_or_else(|| invalid("the restored passage covers no words"))?;
+            Some(threads::start_in(
+                conn,
+                meta,
+                (design, uid),
+                (&after, &after),
+                range,
+                by,
+                note,
+            )?)
+        }
+        None => None,
+    };
+    Ok(Settled::Now(Undone {
+        design: uid.to_owned(),
+        written,
+        thread,
+    }))
+}
+
 /// **Request changes** on design `uid` as read at `base`: on `target`, or with `None` on every
 /// change still pending of those read — each change to approved text, each passage reading
 /// PROPOSED, each run of new text, as [`super::approve_design`] counts them. The text is left as
@@ -286,7 +411,8 @@ pub fn request_changes(
 }
 
 /// **Undo** `target` of design `uid` as read at `base`: a change to approved text is sent back to
-/// its approved words ([`super::send_back`]); new text is removed. With a `note`, a comment thread
+/// its approved words ([`super::send_back`]); a passage edited since its approval, named by its
+/// range, is put back to its approved words ([`restore`]); new text is removed. With a `note`, a comment thread
 /// by `by` starts in the same transaction on the restored words, or beside the place the words
 /// left. A change settled since answers [`Settled::Already`].
 ///
@@ -318,6 +444,9 @@ pub fn undo_change(
             let version = Version::parse(base)?;
             let (now, _) = load(conn, design)?;
             let read = load_base(conn, design, &version, &now)?;
+            if let Some(span) = edited_at(conn, design, &read, (*start, *end))? {
+                return restore(conn, meta, (design, uid), (&read, &now), &span, note, by);
+            }
             let (s, e) = new_text_in(conn, design, &read, (*start, *end), true)?;
             if !still_there(&read, &now, (s, e))? {
                 return Ok(Settled::Already);
