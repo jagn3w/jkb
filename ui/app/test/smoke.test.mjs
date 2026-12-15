@@ -297,7 +297,7 @@ test("the Sessions tab says why it lists nothing when the daemon is unreachable"
   assert.equal(await page.getByRole("tab", { name: "Executions", exact: true }).count(), 0);
   assert.equal(await pane.locator('[role="dialog"][aria-label="Timeline"]').count(), 0);
   const rail = pane.getByRole("complementary", { name: "Needs you" });
-  assert.match(await rail.textContent(), /Nothing needs you/);
+  assert.match(await rail.textContent(), /No pending requests/);
   assert.equal(await rail.evaluate((el) => Math.round(el.getBoundingClientRect().width)), 300, "the rail's width is fixed, even empty");
 });
 

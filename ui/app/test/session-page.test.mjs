@@ -362,9 +362,9 @@ test("the rail keeps its width when empty: the body's columns are the stage and 
   assert.match(css, /\.needs-rail \{\s*width: var\(--rail-width\);/);
   const tab = read("tabs", "SessionsTab.tsx");
   // The rail is drawn for every state — no session, an empty rail — so the column never collapses.
-  assert.match(tab, /<aside className="needs-rail" aria-label="Needs you" inert=\{covered\}>\s*\{row === undefined \|\| rail === undefined \? \(\s*<p className="muted rail-empty">Nothing needs you<\/p>/);
+  assert.match(tab, /<aside className="needs-rail" aria-label="Needs you" inert=\{covered\}>\s*\{row === undefined \|\| rail === undefined \? \(\s*<p className="muted rail-empty">No pending requests<\/p>/);
   const pane = read("executions", "RequestsPane.tsx");
-  assert.match(pane, /rail\.count === 0 && <p className="muted rail-empty">Nothing needs you<\/p>/);
+  assert.match(pane, /rail\.count === 0 && <p className="muted rail-empty">No pending requests<\/p>/);
 });
 
 test("a jump into a session's task goes through navigation.ts and opens the Work sub-tab; a run opens its output", () => {

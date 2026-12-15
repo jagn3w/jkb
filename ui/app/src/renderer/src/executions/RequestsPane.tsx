@@ -137,7 +137,7 @@ export function Peek({ peek }: { readonly peek: ApprovalPeek }): React.JSX.Eleme
  * in `railOf`'s order — each pending run request as two lines (its command, and where it runs) with
  * *Review & run* opening the full review over the terminal; each task waiting on the operator, which
  * opens in the Work sub-tab; and each failed run not yet opened, with its dot. Finished runs are read
- * in the History sub-tab. With nothing, it says "Nothing needs you" and keeps its width. A line at the
+ * in the History sub-tab. With nothing, it says "No pending requests" and keeps its width. A line at the
  * bottom counts requests waiting in other sessions.
  */
 export function NeedsRail({
@@ -169,7 +169,7 @@ export function NeedsRail({
         </p>
       )}
       {requests.open === undefined && requests.failed === undefined && <p className="muted plan-hint">Reading run requests…</p>}
-      {requests.open !== undefined && rail.count === 0 && <p className="muted rail-empty">Nothing needs you</p>}
+      {requests.open !== undefined && rail.count === 0 && <p className="muted rail-empty">No pending requests</p>}
       {rail.requests.map((v) => (
         <RequestCard key={v.id} request={v} session={session} onReview={() => onReview(v.id)} />
       ))}

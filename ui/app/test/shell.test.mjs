@@ -249,7 +249,7 @@ test("the shell renders every tab and pane, with only the active pane shown", as
       /<div class="session-header-slot"><\/div><div class="session-subtabs-slot"><\/div><div class="session-body"><div class="session-stage"><section class="terminal-pane session-terminal"[\s\S]*?<div class="sessions-list stage-cover">/,
       "the pane is on the stage, covered by the empty state",
     );
-    assert.match(html, /<aside class="needs-rail" aria-label="Needs you"><p class="muted rail-empty">Nothing needs you<\/p><\/aside>/);
+    assert.match(html, /<aside class="needs-rail" aria-label="Needs you"><p class="muted rail-empty">No pending requests<\/p><\/aside>/);
     assert.doesNotMatch(html, /aria-label="Session terminals"/, "the chip strip selects; the pane has no tab row of its own");
     // The Design tab (D53.4): the design tree on the left, empty until the designs are listed —
     // which the bridge is asked for from an effect, never during render.
@@ -712,7 +712,7 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     assert.match(out.rail, /Approve me<\/button><span class="needs-text">waiting on you: approve its design/);
     assert.doesNotMatch(out.rail, /Write the parser/, "nothing else");
     assert.match(out.empty, /Reading run requests…/, "before the requests are read, it says so rather than that nothing waits");
-    assert.doesNotMatch(out.empty, /Nothing needs you/);
+    assert.doesNotMatch(out.empty, /No pending requests/);
     // More sessions: a session whose directory is gone is greyed and says it cannot be resumed.
     assert.match(out.more, /data-gone="true"/);
     assert.match(out.more, /directory gone: cannot be resumed/);

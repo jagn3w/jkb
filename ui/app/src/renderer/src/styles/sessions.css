@@ -263,7 +263,7 @@
 
 /*
  * The body: the stage and the needs-you rail side by side, the rail a fixed width whatever it holds
- * (even "Nothing needs you"), so the stage's width depends on the window alone. Every other sub-tab
+ * (even "No pending requests"), so the stage's width depends on the window alone. Every other sub-tab
  * is a page drawn over the whole body, a request tab's included: they cover the terminal, never
  * unmount or resize it, and nothing is drawn over them or over the sub-tab row.
  */

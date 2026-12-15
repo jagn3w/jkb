@@ -690,7 +690,7 @@ export function SessionsTab(): React.JSX.Element {
           {/* The rail: a fixed width whatever it holds, so the terminal's size never depends on it. */}
           <aside className="needs-rail" aria-label="Needs you" inert={covered}>
             {row === undefined || rail === undefined ? (
-              <p className="muted rail-empty">Nothing needs you</p>
+              <p className="muted rail-empty">No pending requests</p>
             ) : (
               <NeedsRail
                 session={row.session}
