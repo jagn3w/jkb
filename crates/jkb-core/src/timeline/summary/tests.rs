@@ -1089,36 +1089,32 @@ fn a_late_sweep_of_a_dead_process_ends_no_subagent_of_the_live_one() {
     assert_eq!(ends.get("late"), None);
 }
 
-/// Latest end wins (operator decision 2026-12-12, after review round 4): a recorded end is final, and
-/// later activity does not undo it, so a continued subagent reads finished while it works again. Its
-/// next stop moves the end forward and is never swallowed.
+/// A subagent continued after it finished (a `SendMessage` to a finished agent, which Claude Code
+/// resumes from its transcript) runs again from its first hook event after its end, until its next
+/// stop. Operator report 2026-12-15: under "running until it has an end" the resumed approve-by-change
+/// implementer read finished for its whole second run. The latest end still wins over earlier
+/// activity, so its next stop is never swallowed (review round 4 of the first rule), and only the hook
+/// events that record activity reopen an end, never a step the subagent wrote.
 #[test]
-fn a_recorded_end_is_final_and_a_later_stop_moves_it_forward() {
+fn a_continued_subagent_runs_again_from_its_activity_until_its_next_stop() {
+    use crate::claude_session::{subagent_active, subagent_activity_due, subagent_ended};
     let db = db();
     let a = new_task(&db, "task:a", "Implement");
     with(&db, move |c, m| {
         registry(c, S1, T0);
         bind(c, S1, "agent-x", a);
-        crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0 + 2 * MIN).unwrap();
+        subagent_active(c, m, S1, "agent-x", Some("implementer"), T0 + MIN).unwrap();
     });
-    let x_end = |db: &Db, live: Vec<LiveAgent>| one(db, hint(S1), live).agents[1].ended_ms;
-    assert_eq!(x_end(&db, Vec::new()), Some(T0 + 2 * MIN), "finished");
+    let x_end = |db: &Db| one(db, hint(S1), Vec::new()).agents[1].ended_ms;
+    assert_eq!(x_end(&db), None, "started: running");
 
-    let in_call = || {
-        vec![LiveAgent {
-            session: S1.into(),
-            agent_id: Some("agent-x".into()),
-            agent_type: None,
-            minted_by: 0,
-        }]
-    };
-    assert_eq!(
-        x_end(&db, in_call()),
-        Some(T0 + 2 * MIN),
-        "continued, in a tool call: still the recorded end"
-    );
+    with(&db, move |c, m| {
+        subagent_ended(c, m, S1, "agent-x", T0 + 2 * MIN).unwrap();
+    });
+    assert_eq!(x_end(&db), Some(T0 + 2 * MIN), "ended: finished");
 
-    // A step after its end.
+    // A step after its end, and a live ticket the summary is handed, are not activity: only a hook
+    // event recorded through `subagent_active` is.
     with(&db, move |c, _| {
         c.execute(
             &format!(
@@ -1127,22 +1123,182 @@ fn a_recorded_end_is_final_and_a_later_stop_moves_it_forward() {
                  VALUES ('t', ?2, {ISO}, 'submit', 'implement', 'review', 'implementer',
                          'implementer@agent-x')"
             ),
-            params![T0 + 4 * MIN, a.get()],
+            params![T0 + 3 * MIN, a.get()],
         )
         .unwrap();
     });
+    assert_eq!(x_end(&db), Some(T0 + 2 * MIN), "a step does not reopen it");
+    let in_call = vec![LiveAgent {
+        session: S1.into(),
+        agent_id: Some("agent-x".into()),
+        agent_type: None,
+        minted_by: 0,
+    }];
     assert_eq!(
-        x_end(&db, Vec::new()),
-        Some(T0 + 2 * MIN),
-        "a step after its end does not undo it"
+        one(&db, hint(S1), in_call).agents[1].ended_ms,
+        Some(T0 + 2 * MIN)
     );
 
-    // Review round 4's scenario: it stops a second time. The later stop wins, so it reads finished at
-    // the new time, never running.
+    // Resumed: its first hook event after the end makes it run again.
+    assert!(db
+        .read(|c| subagent_activity_due(c, S1, "agent-x", None))
+        .unwrap());
     with(&db, move |c, m| {
-        crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0 + 5 * MIN).unwrap();
-        // A stop delivered out of order never moves the end back.
-        crate::claude_session::subagent_ended(c, m, S1, "agent-x", T0 + MIN).unwrap();
+        subagent_active(c, m, S1, "agent-x", None, T0 + 4 * MIN).unwrap();
     });
-    assert_eq!(x_end(&db, Vec::new()), Some(T0 + 5 * MIN));
+    assert_eq!(x_end(&db), None, "active again: running");
+    // Its later tool calls change nothing, so they need no write.
+    assert!(!db
+        .read(|c| subagent_activity_due(c, S1, "agent-x", Some("implementer")))
+        .unwrap());
+    assert!(db
+        .read(|c| subagent_activity_due(c, S1, "agent-x", Some("reviewer")))
+        .unwrap());
+    with(&db, move |c, m| {
+        subagent_active(c, m, S1, "agent-x", None, T0 + 4 * MIN + 30_000).unwrap();
+    });
+    let act = db
+        .read(|c| crate::claude_session::subagent_activity(c, S1))
+        .unwrap()
+        .remove("agent-x")
+        .unwrap();
+    assert_eq!(
+        (act.agent_type.as_deref(), act.started_at, act.last_active),
+        (Some("implementer"), T0 + MIN, T0 + 4 * MIN),
+        "the type is kept, the start is the first, and the activity moved only when it mattered"
+    );
+
+    // Its next stop is never swallowed: it is finished again.
+    with(&db, move |c, m| {
+        subagent_ended(c, m, S1, "agent-x", T0 + 5 * MIN).unwrap();
+        // A stop delivered out of order never moves the end back.
+        subagent_ended(c, m, S1, "agent-x", T0 + MIN).unwrap();
+    });
+    assert_eq!(x_end(&db), Some(T0 + 5 * MIN), "ended again: finished");
+    // Activity at the very millisecond of its end is not later than it.
+    with(&db, move |c, m| {
+        subagent_active(c, m, S1, "agent-x", None, T0 + 5 * MIN).unwrap();
+    });
+    assert_eq!(x_end(&db), Some(T0 + 5 * MIN));
+}
+
+/// A subagent counts from its start, not from when it first speaks to jkb: one only seen active is
+/// listed, with its type and the role that type maps to, before it binds to a task or files anything
+/// (operator report 2026-12-12: "1 agent running" while four implementers worked). The session's last
+/// process end ends it, and ends a continued one again, while a finished one keeps its own end.
+#[test]
+fn a_started_subagent_is_listed_with_its_type_and_ends_with_its_session() {
+    use crate::claude_session::{
+        ended, started_with_inbox, subagent_active, subagent_ended, subagent_ends, Process,
+    };
+    /// An agent's id, type, role and end.
+    type Row<'a> = (
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<i64>,
+    );
+    let p = Process {
+        session: S1,
+        pid: "7",
+        instance: "h",
+    };
+    let db = db();
+    with(&db, move |c, m| {
+        roles::map_agent_type(c, m, "implementer", Some(Role::Implementer)).unwrap();
+        started_with_inbox(c, m, &p, "/w", "startup", None, T0).unwrap();
+        subagent_active(c, m, S1, "new", Some("implementer"), T0 + MIN).unwrap();
+        subagent_active(c, m, S1, "done", Some("reviewer"), T0 + MIN).unwrap();
+        subagent_ended(c, m, S1, "done", T0 + 2 * MIN).unwrap();
+        subagent_active(c, m, S1, "again", Some("implementer"), T0 + MIN).unwrap();
+        subagent_ended(c, m, S1, "again", T0 + 2 * MIN).unwrap();
+        subagent_active(c, m, S1, "again", None, T0 + 3 * MIN).unwrap();
+    });
+    let card = one(&db, hint(S1), Vec::new());
+    let agents: Vec<Row<'_>> = card
+        .agents
+        .iter()
+        .map(|a| {
+            (
+                a.agent_id.as_deref(),
+                a.agent_type.as_deref(),
+                a.role.as_deref(),
+                a.ended_ms,
+            )
+        })
+        .collect();
+    assert_eq!(
+        agents[1..],
+        [
+            (
+                Some("again"),
+                Some("implementer"),
+                Some("implementer"),
+                None
+            ),
+            (Some("done"), Some("reviewer"), None, Some(T0 + 2 * MIN)),
+            (Some("new"), Some("implementer"), Some("implementer"), None),
+        ]
+    );
+
+    with(&db, move |c, m| {
+        ended(c, m, &p, "exit", T0 + 6 * MIN).unwrap();
+    });
+    let ends = db.read(|c| subagent_ends(c, S1)).unwrap();
+    assert_eq!(
+        (
+            ends.get("new").copied(),
+            ends.get("again").copied(),
+            ends.get("done").copied()
+        ),
+        (Some(T0 + 6 * MIN), Some(T0 + 6 * MIN), Some(T0 + 2 * MIN)),
+        "the running ones end with the session; a finished one keeps its end"
+    );
+
+    // Resumed by a new process: none of them runs until it is active again.
+    let resumed = Process {
+        session: S1,
+        pid: "8",
+        instance: "h",
+    };
+    with(&db, move |c, m| {
+        started_with_inbox(c, m, &resumed, "/w", "resume", None, T0 + 7 * MIN).unwrap();
+    });
+    let running: Vec<Option<String>> = one(&db, hint(S1), Vec::new())
+        .agents
+        .into_iter()
+        .filter(|a| a.ended_ms.is_none())
+        .map(|a| a.agent_id)
+        .collect();
+    assert_eq!(running, [None], "only the main agent");
+}
+
+/// Activity is refused for a malformed session or an empty agent id, and pruned with its session.
+#[test]
+fn subagent_activity_is_checked_and_goes_with_its_session() {
+    use crate::claude_session::{started_with_inbox, subagent_active, subagent_activity, Process};
+    let db = db();
+    let bad = db.write_txn("test", |c, m| {
+        subagent_active(c, m, "not a session", "agent-x", None, T0)
+    });
+    assert!(bad.is_err(), "{bad:?}");
+    let empty = db.write_txn("test", |c, m| subagent_active(c, m, S1, "", None, T0));
+    assert!(empty.is_err(), "{empty:?}");
+
+    with(&db, |c, m| {
+        registry(c, S1, T0);
+        subagent_active(c, m, S1, "agent-x", Some(""), T0).unwrap();
+    });
+    let act = db.read(|c| subagent_activity(c, S1)).unwrap();
+    assert_eq!(act["agent-x"].agent_type, None, "an empty type is none");
+    with(&db, |c, m| {
+        let p = Process {
+            session: S2,
+            pid: "8",
+            instance: "h",
+        };
+        started_with_inbox(c, m, &p, "/w", "startup", None, T0 + 400 * 24 * 60 * MIN).unwrap();
+    });
+    let left = db.read(|c| subagent_activity(c, S1)).unwrap();
+    assert!(left.is_empty(), "{left:?}");
 }

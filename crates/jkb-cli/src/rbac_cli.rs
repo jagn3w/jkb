@@ -186,10 +186,10 @@ pub enum WorkflowCmd {
 #[derive(Subcommand)]
 pub enum AttestCmd {
     /// The Claude Code hook: read a `PreToolUse`, `PostToolUse`, `PostToolUseFailure`,
-    /// `PermissionDenied`, `UserPromptSubmit`, `SessionStart`, `SubagentStop` or `SessionEnd` payload
-    /// on stdin, mint, park or release the tool call's ticket (on `PreToolUse` putting it on the
-    /// command), register the session's inbox at its start, and hand the session the results of run
-    /// requests it filed as context. Always exits 0; failures go to `~/.jkb/logs/attest-hook.log`.
+    /// `PermissionDenied`, `UserPromptSubmit`, `SessionStart`, `SubagentStart`, `SubagentStop` or
+    /// `SessionEnd` payload on stdin, mint, park or release the tool call's ticket (on `PreToolUse`
+    /// putting it on the command), register the session's inbox at its start, record a subagent's
+    /// start, and hand the session the results of run requests it filed as context. Always exits 0; failures go to `~/.jkb/logs/attest-hook.log`.
     Hook,
 }
 
@@ -1405,8 +1405,10 @@ fn park_denied(backend: &dyn Backend, p: &Value, session: String, failures: &mut
 /// * `PermissionDenied` (Bash, a line this hook tickets): park the denied call's ticket
 ///   (`attest.park`), so the retry of the same command mints the same ticket back and its rewritten
 ///   line is the very text the denial's grant names.
+/// * `SubagentStart`: record the subagent active, with its type (`attest.active`), so it counts as
+///   running from its start. Its tool calls' `PostToolUse` take and Bash mint record the same.
 /// * `SubagentStop`: release the subagent's tickets — which also makes its undelivered results the
-///   session's to hear.
+///   session's to hear, and records its end.
 /// * `SessionEnd`: release the session's tickets.
 fn attest_event(backend: &dyn Backend, p: &Value, env: &HookEnv) -> Said {
     let mut said = Said::default();
@@ -1468,6 +1470,21 @@ fn attest_event(backend: &dyn Backend, p: &Value, env: &HookEnv) -> Said {
             let open = matches!(s("source").as_deref(), Some("compact" | "resume"));
             let context = take(backend, &session, None, open, &mut said);
             said.out = context.map(|c| context_output(&event, &c));
+            return said;
+        }
+        // Recorded so the session card counts the subagent, with its type, from its start rather
+        // than from its first jkb call; its tool calls' hook events record it too (`exec.inbox.take`,
+        // `attest.mint`), where this event is lost or never sent.
+        "SubagentStart" => {
+            if let Some(agent_id) = s("agent_id") {
+                if let Err(e) = backend.call(Request::AttestActive {
+                    session,
+                    agent_id,
+                    agent_type: s("agent_type"),
+                }) {
+                    said.failures.push(format!("attest.active: {}", e.message));
+                }
+            }
             return said;
         }
         "SubagentStop" => match s("agent_id") {
@@ -2334,6 +2351,7 @@ mod tests {
                 },
                 Request::ExecInboxAck { ids, .. } => Response::ExecInboxAcked { count: ids.len() },
                 Request::AttestRelease { .. } => Response::TicketsReleased { count: 1 },
+                Request::AttestActive { .. } => Response::Active { recorded: true },
                 Request::SessionStarted { .. } => Response::SessionStart {
                     was: "unknown".to_owned(),
                 },
@@ -2527,6 +2545,34 @@ mod tests {
             (agent_id.as_deref(), tool_use_id.as_deref()),
             (Some("ag1"), None)
         );
+    }
+
+    /// A subagent's start is recorded with its id and type, and says nothing to the model; a start
+    /// with no agent id names no subagent and sends nothing.
+    #[test]
+    fn a_subagent_start_records_it_active_with_its_type() {
+        let b = Recorder::new(&["never said here"]);
+        let p = json!({ "hook_event_name": "SubagentStart", "session_id": "s1",
+                        "agent_id": "ag1", "agent_type": "implementer" });
+        assert_eq!(event(&b, &p, &super::HookEnv::default()), None);
+        assert_eq!(b.ops(), vec!["attest.active"]);
+        let Request::AttestActive {
+            session,
+            agent_id,
+            agent_type,
+        } = &b.sent.borrow()[0]
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (session.as_str(), agent_id.as_str(), agent_type.as_deref()),
+            ("s1", "ag1", Some("implementer"))
+        );
+
+        let b = Recorder::new(&[]);
+        let p = json!({ "hook_event_name": "SubagentStart", "session_id": "s1" });
+        assert_eq!(event(&b, &p, &super::HookEnv::default()), None);
+        assert!(b.ops().is_empty());
     }
 
     #[test]

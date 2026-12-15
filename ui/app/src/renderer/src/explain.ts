@@ -100,7 +100,7 @@ export const EXPLAIN = {
     branches:
       "This session's checkout was not read, and its tasks are on these branches. One of them is not the session's branch: a coordinator's tasks land one after another.",
     branch: "The git branch checked out where this session runs.",
-    role: "Opens Agents & rules: the role this session acts as, how many helper agents are running now, and the strategy its tasks follow. Helpers that have finished are listed there, folded.",
+    role: "Opens Agents & rules: the role this session acts as, how many helper agents are running now (named by their kind when they are all one kind, like implementers), and the strategy its tasks follow. A helper runs from when it starts until it finishes, and runs again if it is sent more work after that. Helpers that have finished are listed there, folded.",
     /** Where a session's name came from (Rust picks the source; this only says which). */
     name: (n: SessionName, shown: string) => `${shown}${/[.!?)]$/.test(shown) ? "" : "."} ${nameSource(n)}`,
     needWords: "What Claude in this terminal is waiting for, as it reported it: your answer to a question, or your permission to use a tool.",

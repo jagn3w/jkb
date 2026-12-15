@@ -16,7 +16,8 @@
 //! then reported as assumed (`container_default`), never as observed — and a subagent as the role
 //! the operator's agent-type map gives its type ([`crate::roles::role_for_agent_type`], never
 //! operator), bound to the task its first write bound it to. A subagent's type comes from a ticket live now, else from what
-//! its own records name: the newest run request it filed, else the newest workflow move or review
+//! its own records name: the type its start or a tool call's hook event reported, the newest run
+//! request it filed, else the newest workflow move or review
 //! round its principal (`<type>@<agent>`) wrote.
 //!
 //! **What the database cannot know, the caller says** (as every session op's caller does): a
@@ -293,10 +294,12 @@ pub struct AgentFacts {
     /// Its newest event (Unix ms).
     pub last_event_ms: Option<i64>,
     /// When it finished (Unix ms), or `None` while it runs: a subagent's recorded end (its
-    /// `SubagentStop`, or its session's last process end, `claude_session::end_open_subagents`),
-    /// else its session's end; the main agent's is its session's end. No timeout stands in for a lost
-    /// stop: jkb records a subagent's steps, not its tool calls, so a quiet one is not a finished one
-    /// (the Sessions design, "A helper agent counts while it runs; finished ones fold away").
+    /// `SubagentStop`, or its session's last process end, `claude_session::end_open_subagents`)
+    /// unless it was active again after it (`claude_session::subagent_active`), else its session's
+    /// end; the main agent's is its session's end. No timeout stands in for a lost stop: jkb records
+    /// when a subagent starts and resumes, not each of its tool calls, so a quiet one is not a
+    /// finished one (the Sessions design, "A helper agent counts while it runs; finished ones fold
+    /// away").
     pub ended_ms: Option<i64>,
 }
 
@@ -674,8 +677,8 @@ fn with_operator(roles: &[Role]) -> Vec<String> {
     out
 }
 
-/// The session's agents: its main agent, then every subagent a binding, a live ticket or a run request
-/// it filed names, by id.
+/// The session's agents: its main agent, then every subagent a binding, a live ticket, a run request it
+/// filed or its recorded activity (its start, or a tool call's hook event) names, by id.
 fn agents(
     conn: &Connection,
     session: &str,
@@ -722,6 +725,14 @@ fn agents(
             }
         }
     }
+    // Its type as its start or a tool call's hook event reported it: so a subagent is listed, with
+    // its type, from its start, before it binds to a task or files anything.
+    for (a, act) in &ends.activity {
+        let t = ids.entry(a.clone()).or_default();
+        if t.is_none() {
+            t.clone_from(&act.agent_type);
+        }
+    }
     for (a, t) in filed_agents(conn, session)? {
         let e = ids.entry(a).or_default();
         if e.is_none() {
@@ -759,9 +770,11 @@ fn agents(
     Ok(out)
 }
 
-/// When a session's agents finished: each subagent's recorded end, and the session's own end.
+/// When a session's agents finished: each subagent's recorded end and activity, and the session's own
+/// end.
 struct Ends {
     subagents: HashMap<String, i64>,
+    activity: HashMap<String, claude_session::SubagentActivity>,
     session: Option<i64>,
 }
 
@@ -772,6 +785,7 @@ impl Ends {
         let ended = claude_session::state(conn, session)? == claude_session::SessionState::Ended;
         Ok(Self {
             subagents: claude_session::subagent_ends(conn, session)?,
+            activity: claude_session::subagent_activity(conn, session)?,
             session: if ended {
                 claude_session::holders(conn, session)?
                     .iter()
@@ -783,13 +797,19 @@ impl Ends {
         })
     }
 
-    /// When subagent `agent` finished, or `None` while it runs: its recorded end, else its session's
-    /// end. A recorded end is final: later activity does not undo it (operator decision 2026-12-12,
-    /// "latest end wins", after review round 4 found that letting a later sign of life override an end
-    /// swallowed the continued subagent's next stop). A subagent continued after it finished reads
-    /// finished until its next stop moves the end forward.
+    /// When subagent `agent` finished, or `None` while it runs: its recorded end, unless its recorded
+    /// activity is later (a subagent continued after it finished, which runs until its next stop);
+    /// else its session's end. Only the hook events that record activity
+    /// ([`claude_session::subagent_active`]) reopen an end, never a step it wrote: review round 4 of
+    /// the first rule found that letting any later sign of life override an end swallowed the
+    /// continued subagent's next stop, and the latest end still wins over earlier activity
+    /// (operator report 2026-12-15: a resumed implementer read finished while it ran).
     fn of_subagent(&self, agent: &str) -> Option<i64> {
-        self.subagents.get(agent).copied().or(self.session)
+        let active = self.activity.get(agent).map(|a| a.last_active);
+        match self.subagents.get(agent).copied() {
+            Some(end) if active.is_none_or(|a| a <= end) => Some(end),
+            _ => self.session,
+        }
     }
 }
 

@@ -350,21 +350,36 @@ export function strategiesOf(holds: readonly Hold[]): readonly StrategyFacts[] {
   return [...seen.values()];
 }
 
-/** The header's role summary: "coordinator, 2 agents, design-reviewed". */
+/**
+ * The header's role summary: "coordinator, 4 implementers running, design-reviewed" when every running
+ * subagent has one type, else "coordinator, 2 agents running, design-reviewed".
+ */
 export function roleSummary(card: Pick<SessionCard, "agents" | "holds">): string {
   const main = mainAgent(card.agents);
   // Only the subagents running now: every one the session ever started made "40 agents" of a session
   // running none (operator, 2026-12-12).
-  const running = runningAgents(card.agents).length;
+  const running = runningAgents(card.agents);
   const parts = [main?.role ?? "no role"];
-  if (running > 0) parts.push(running === 1 ? "1 agent running" : `${running} agents running`);
+  if (running.length > 0) parts.push(runningWords(running));
   const strategies = strategiesOf(card.holds).map((s) => s.name);
   if (strategies.length > 0) parts.push(strategies.join(" + "));
   return parts.join(", ");
 }
 
 /**
- * The subagents running now: no recorded end (its stop, or its session's last process end), and their
+ * How many subagents run, named by their type when every one has the same: "4 implementers running",
+ * "1 reviewer running"; mixed or untyped ones read "4 agents running".
+ */
+export function runningWords(running: readonly Pick<AgentFacts, "agent_type">[]): string {
+  const types = new Set(running.map((a) => a.agent_type ?? null));
+  const [only] = types;
+  const kind = types.size === 1 && only !== null && only !== undefined && only !== "" ? only : "agent";
+  return `${running.length} ${kind}${running.length === 1 ? "" : "s"} running`;
+}
+
+/**
+ * The subagents running now: `session.summary` gives them no end — none recorded (its stop, or its
+ * session's last process end), or activity since it (one continued after it finished) — and their
  * session has not ended.
  */
 export function runningAgents<A extends Pick<AgentFacts, "agent_id" | "ended_ms">>(agents: readonly A[]): readonly A[] {

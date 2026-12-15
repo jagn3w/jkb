@@ -657,6 +657,11 @@ fn samples() -> Vec<Request> {
             agent_id: None,
             tool_use_id: None,
         },
+        Request::AttestActive {
+            session: "s".into(),
+            agent_id: "a".into(),
+            agent_type: None,
+        },
         Request::TaskClaims { after: None },
         Request::TaskReclaim {
             dead: vec!["box:1".into()],
@@ -4265,9 +4270,8 @@ fn a_session_summary_is_a_read_and_names_its_live_agents() {
     .unwrap() else {
         panic!("not session_summaries");
     };
-    // Known only by its ticket, ag1 leaves the list with it; one bound to a task stays, with its end
-    // (`jkb_core`'s `a_subagent_has_ended_at_its_stop_or_its_sessions_end_and_no_sooner`). Either way
-    // only the main agent still runs.
+    // ag1 stays listed, finished: its mint recorded it active, and its stop is later. Only the main
+    // agent still runs.
     let running: Vec<Option<&str>> = sessions[0]
         .agents
         .iter()
@@ -4310,6 +4314,93 @@ fn attest_release_with_an_empty_agent_id_records_nothing_and_succeeds() {
         .read(|c| jkb_core::claude_session::subagent_ends(c, "s-1"))
         .unwrap();
     assert!(ends.is_empty(), "{ends:?}");
+}
+
+/// The hook's records of a subagent, end to end: `attest.active` (its `SubagentStart`) lists it, with
+/// its type, as running before it binds or files anything; its stop finishes it; a tool call's
+/// `exec.inbox.take` after that (a continued subagent) makes it run again, until its next stop. A
+/// repeat that changes nothing writes nothing, and an empty id records nothing.
+#[test]
+fn a_subagent_runs_from_its_start_and_again_after_a_resume() {
+    use crate::rbac::Tickets;
+    use std::sync::Arc;
+    let db = Db::open_in_memory().unwrap();
+    let tickets = Arc::new(Tickets::default());
+    let op = LocalBackend::new(db.clone()).with_tickets(Arc::clone(&tickets));
+    let container = match call(&op, json!({ "op": "role.rotate_container" })).unwrap() {
+        Response::Granted { token, .. } => token,
+        other => panic!("{other:?}"),
+    };
+    call(
+        &op,
+        json!({ "op": "role.map", "agent_type": "implementer", "role": "implementer" }),
+    )
+    .unwrap();
+    let hook = LocalBackend::new(db.clone())
+        .with_tickets(Arc::clone(&tickets))
+        .with_caller(crate::rbac::Caller::Token(container));
+    let active = |agent: &str| {
+        call(
+            &hook,
+            json!({ "op": "attest.active", "session": "s-1", "agent_id": agent,
+                    "agent_type": "implementer" }),
+        )
+        .unwrap()
+    };
+    assert!(matches!(active("ag2"), Response::Active { recorded: true }));
+    assert!(
+        matches!(active("ag2"), Response::Active { recorded: false }),
+        "nothing new: no write"
+    );
+    assert!(matches!(active(""), Response::Active { recorded: false }));
+
+    let ag2 = || {
+        let Response::SessionSummaries { sessions } = call(
+            &op,
+            json!({"op": "session.summary", "sessions": [{"session": "s-1"}]}),
+        )
+        .unwrap() else {
+            panic!("not session_summaries");
+        };
+        let a = sessions[0]
+            .agents
+            .iter()
+            .find(|a| a.agent_id.as_deref() == Some("ag2"))
+            .cloned()
+            .unwrap_or_else(|| panic!("ag2 is listed: {:?}", sessions[0].agents));
+        (a.agent_type, a.role, a.ended_ms.is_none())
+    };
+    let running = (Some("implementer".into()), Some("implementer".into()), true);
+    let finished = (
+        Some("implementer".into()),
+        Some("implementer".into()),
+        false,
+    );
+    assert_eq!(ag2(), running, "started: listed with its type, running");
+
+    // The millisecond clock: a stop and a later tool call each need their own instant.
+    let tick = || std::thread::sleep(std::time::Duration::from_millis(3));
+    let stop = || {
+        tick();
+        call(
+            &hook,
+            json!({ "op": "attest.release", "session": "s-1", "agent_id": "ag2" }),
+        )
+        .unwrap();
+    };
+    stop();
+    assert_eq!(ag2(), finished, "stopped");
+
+    tick();
+    call(
+        &hook,
+        json!({ "op": "exec.inbox.take", "session": "s-1", "agent_id": "ag2" }),
+    )
+    .unwrap();
+    assert_eq!(ag2(), running, "continued: a tool call after its stop");
+
+    stop();
+    assert_eq!(ag2(), finished, "its next stop finishes it again");
 }
 
 /// What each op's class sentence must say for that op: the family of ops it belongs to, in the words
@@ -4459,6 +4550,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("attest.mint", "vouch"),
     ("attest.park", "vouch"),
     ("attest.release", "vouch"),
+    ("attest.active", "vouch"),
     ("exec.request", "ask the operator"),
     ("design.thread_start", "start and resolve design threads"),
     ("design.thread_resolve", "start and resolve design threads"),

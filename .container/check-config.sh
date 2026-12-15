@@ -479,6 +479,14 @@ if [ -z "$rr_bad" ]; then
 else
     bad "a run request's result would go unheard — managed-settings.json:$rr_bad"
 fi
+# A SUBAGENT COUNTS FROM ITS START. The attest hook records Claude Code's SubagentStart
+# (`attest.active`), so the Sessions card lists a subagent, with its type, as running before its first
+# jkb call; dropped, an implementer that edits and builds is invisible until its first tool call ends.
+if jq -e --arg h "$rr_hook attest hook" '[.hooks.SubagentStart[]?.hooks[]?.command] | index($h)' "$here/managed-settings.json" >/dev/null 2>&1; then
+    ok "the attest hook records each subagent's start"
+else
+    bad "managed-settings.json runs no attest hook on SubagentStart — a subagent would not count as running until its first tool call ends"
+fi
 # THE FORWARDER'S PUSH NEEDS `crossSessionInbound: accept`. `jkb exec forward` posts each result into
 # the filing session's inbox socket so an idle session takes a turn; Claude Code holds such a message
 # from a session that bypasses permission prompts unless this lets it in (the binary's strings, and

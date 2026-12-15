@@ -144,8 +144,9 @@ mod tests {
         // a run request's delivery state (exec_delivery), its output's warning lines and each
         // session process's inbox; V036 indexes the changelog by row for undo's later-writer check;
         // V037 what each Claude Code session is called (claude_session_names); V038 when each
-        // session's subagent finished (claude_subagent_ends).
-        assert_eq!(user_version, 38);
+        // session's subagent finished (claude_subagent_ends); V039 when each started and was last
+        // active after its latest end (claude_subagent_activity).
+        assert_eq!(user_version, 39);
 
         // V008 typed the reserved system namespaces it found (design D33.4). `tasks` is
         // not seeded by a migration, so only the `_sys` markers are typed here.
@@ -317,8 +318,9 @@ mod tests {
         // a run request's delivery state (exec_delivery), its output's warning lines and each
         // session process's inbox; V036 indexes the changelog by row for undo's later-writer check;
         // V037 what each Claude Code session is called (claude_session_names); V038 when each
-        // session's subagent finished (claude_subagent_ends).
-        assert_eq!(user_version, 38);
+        // session's subagent finished (claude_subagent_ends); V039 when each started and was last
+        // active after its latest end (claude_subagent_activity).
+        assert_eq!(user_version, 39);
         assert_eq!(
             crate::supported_schema_version(),
             user_version,

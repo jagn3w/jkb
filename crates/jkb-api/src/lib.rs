@@ -1497,6 +1497,21 @@ pub enum Request {
         #[serde(default)]
         tool_use_id: Option<String>,
     },
+    /// A subagent of a session is active: Claude Code's `SubagentStart`, as the attest hook heard it
+    /// ([`jkb_core::claude_session::subagent_active`]). Recorded so the session card counts it, with
+    /// its type, from its start, and counts one continued after it finished as running again.
+    /// `attest.mint` and `exec.inbox.take` record the same for a subagent's tool calls. Answered with
+    /// [`Response::Active`].
+    #[serde(rename = "attest.active")]
+    AttestActive {
+        /// The session.
+        session: String,
+        /// The subagent.
+        agent_id: String,
+        /// Its type, as the hook event names it.
+        #[serde(default)]
+        agent_type: Option<String>,
+    },
     /// A page of the held task claims ([`claims::claims`]).
     #[serde(rename = "task.claims")]
     TaskClaims {
@@ -1779,6 +1794,41 @@ fn honoured_inbox(
     inbox
         .filter(|_| exec::vouches_for_end(principal, session))
         .and_then(|i| claude_session::Inbox::new(&i.socket, &i.token).ok())
+}
+
+/// Subagent `agent_id` of `session` is active at `now`, of `agent_type` where the hook event names one
+/// ([`claude_session::subagent_active`]): its start, or a hook event of one of its tool calls. A read
+/// first, so a subagent already running since its latest end — every tool call after its first —
+/// opens no write transaction. An empty id names no subagent and records nothing. Returns whether it
+/// wrote.
+fn record_active(
+    db: &Db,
+    actor: &str,
+    session: &str,
+    agent_id: &str,
+    agent_type: Option<&str>,
+    now: i64,
+) -> Result<bool, ApiError> {
+    if agent_id.is_empty() {
+        return Ok(false);
+    }
+    let (s, a, t) = (
+        session.to_owned(),
+        agent_id.to_owned(),
+        agent_type.map(str::to_owned),
+    );
+    if !db.read(move |c| claude_session::subagent_activity_due(c, &s, &a, t.as_deref()))? {
+        return Ok(false);
+    }
+    let (s, a, t) = (
+        session.to_owned(),
+        agent_id.to_owned(),
+        agent_type.map(str::to_owned),
+    );
+    db.write_txn(actor, move |c, m| {
+        claude_session::subagent_active(c, m, &s, &a, t.as_deref(), now)
+    })?;
+    Ok(true)
 }
 
 /// One process a `session.gone_many` proved gone, as `session.list` reported it.
@@ -2205,6 +2255,7 @@ impl Request {
         "attest.mint",
         "attest.park",
         "attest.release",
+        "attest.active",
         "task.claims",
         "task.reclaim",
         "kb.health",
@@ -2368,6 +2419,7 @@ impl Request {
             Self::AttestMint { .. } => "attest.mint",
             Self::AttestPark { .. } => "attest.park",
             Self::AttestRelease { .. } => "attest.release",
+            Self::AttestActive { .. } => "attest.active",
             Self::TaskClaims { .. } => "task.claims",
             Self::TaskReclaim { .. } => "task.reclaim",
             Self::KbHealth {} => "kb.health",
@@ -2553,9 +2605,11 @@ impl Request {
             | Self::WorkflowAgentCopy { .. }
             | Self::WorkflowAgentSet { .. }
             // In memory, and a subagent's release also marks its run-request results due: the writer.
+            // A mint and an `attest.active` record a subagent's activity when it changes.
             | Self::AttestMint { .. }
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
+            | Self::AttestActive { .. }
             | Self::TaskReclaim { .. }
             // FTS5's integrity check is an `INSERT`, which the `query_only` reader refuses.
             | Self::KbHealth {}
@@ -3261,6 +3315,12 @@ pub enum Response {
         /// How many were released (or parked).
         count: usize,
     },
+    /// An `attest.active`.
+    Active {
+        /// Whether it changed what jkb knows of the subagent (its first sign, its first since its
+        /// latest end, or a new type); otherwise nothing was written.
+        recorded: bool,
+    },
     /// A `design.list`.
     Designs {
         /// The designs, by uid.
@@ -3519,6 +3579,7 @@ impl Response {
             | Self::WorkflowAgent { .. }
             | Self::Ticket { .. }
             | Self::TicketsReleased { .. }
+            | Self::Active { .. }
             | Self::Designs { .. }
             | Self::DesignCreated { .. }
             | Self::DesignSplit { .. }
@@ -3687,6 +3748,7 @@ impl Response {
             | Self::WorkflowAgent { .. }
             | Self::Ticket { .. }
             | Self::TicketsReleased { .. }
+            | Self::Active { .. }
             | Self::Designs { .. }
             | Self::DesignExports { .. }
             | Self::DesignMeta { .. }
@@ -4842,7 +4904,14 @@ impl LocalBackend {
                 session,
                 agent_id,
                 open,
-            } => exec::inbox_take(db, actor, &session, agent_id, open, now)?,
+            } => {
+                // Every tool call's `PostToolUse` sends this, so a subagent's activity is heard here
+                // whatever tools it runs; its type comes from its start or a Bash call's mint.
+                if let Some(agent) = &agent_id {
+                    record_active(db, actor, &session, agent, None, now)?;
+                }
+                exec::inbox_take(db, actor, &session, agent_id, open, now)?
+            }
             Request::ExecInboxAck { session, ids } => Response::ExecInboxAcked {
                 count: exec::inbox_ack(db, actor, &session, &ids, now)?,
             },
@@ -5525,18 +5594,36 @@ impl LocalBackend {
                         "attestation tickets are minted by jkb serve, not an in-process backend",
                     )
                 })?;
-                Response::Ticket {
-                    token: rbac::mint_ticket(
-                        tickets,
-                        principal,
-                        &session,
-                        agent_id.as_deref(),
-                        agent_type.as_deref(),
-                        &tool_use_id,
-                        command_digest.as_deref(),
-                    )?,
+                let token = rbac::mint_ticket(
+                    tickets,
+                    principal,
+                    &session,
+                    agent_id.as_deref(),
+                    agent_type.as_deref(),
+                    &tool_use_id,
+                    command_digest.as_deref(),
+                )?;
+                // A Bash call's `PreToolUse`: the subagent is active from the start of the call, which
+                // may run for minutes before its `PostToolUse`.
+                if let Some(agent) = &agent_id {
+                    record_active(db, actor, &session, agent, agent_type.as_deref(), now)?;
                 }
+                Response::Ticket { token }
             }
+            Request::AttestActive {
+                session,
+                agent_id,
+                agent_type,
+            } => Response::Active {
+                recorded: record_active(
+                    db,
+                    actor,
+                    &session,
+                    &agent_id,
+                    agent_type.as_deref(),
+                    now,
+                )?,
+            },
             Request::AttestPark {
                 session,
                 tool_use_id,

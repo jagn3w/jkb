@@ -398,6 +398,7 @@ impl Request {
             Self::AttestMint { .. }
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
+            | Self::AttestActive { .. }
             | Self::ExecInboxTake { .. }
             | Self::ExecInboxAck { .. }
             // The forwarder's ops, likewise: a claim returns an inbox token, which only the harness
@@ -551,6 +552,7 @@ impl Request {
             | Self::AttestMint { .. }
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
+            | Self::AttestActive { .. }
             | Self::ExecInboxTake { .. }
             | Self::ExecInboxAck { .. }
             | Self::ExecInboxDue { .. }

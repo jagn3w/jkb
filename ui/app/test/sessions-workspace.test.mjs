@@ -345,6 +345,16 @@ test("the header counts only the subagents running; Agents & rules folds the fin
   assert.deepEqual(ws.finishedAgents(card.agents).map((a) => a.agent_id), ["new", "old"], "the newest end first");
   assert.equal(ws.roleSummary({ agents: [agent(), done("x", NOW), done("y", NOW)], holds: [hold("a")] }), "coordinator, design-reviewed", "none running: no count at all");
   assert.equal(ws.roleSummary({ agents: [agent(), agent({ agent_id: "x" })], holds: [] }), "coordinator, 1 agent running");
+  // Operator report 2026-12-12: the header names the one type every running subagent shares.
+  const impl = (id, over = {}) => agent({ agent_id: id, agent_type: "implementer", role: "implementer", ...over });
+  assert.equal(
+    ws.roleSummary({ agents: [agent(), impl("a"), impl("b"), impl("c"), impl("d"), done("r", NOW)], holds: [] }),
+    "coordinator, 4 implementers running",
+    "a finished, untyped subagent does not mix them",
+  );
+  assert.equal(ws.roleSummary({ agents: [agent(), impl("a")], holds: [] }), "coordinator, 1 implementer running");
+  assert.equal(ws.roleSummary({ agents: [agent(), impl("a"), impl("b", { agent_type: "reviewer" })], holds: [] }), "coordinator, 2 agents running", "mixed types");
+  assert.equal(ws.roleSummary({ agents: [agent(), impl("a"), agent({ agent_id: "b" })], holds: [] }), "coordinator, 2 agents running", "an untyped one mixes them");
   const pane = fs.readFileSync(path.join(renderer, "sessions", "AgentsRules.tsx"), "utf8");
   assert.match(pane, /\{\[\.\.\.\(main === undefined \? \[\] : \[main\]\), \.\.\.running\]\.map/, "the grid lists the main agent and the running ones");
   assert.match(pane, /<details className="agents-finished">[\s\S]*?\{finished\.length\} finished/, "the finished ones fold under one line");
