@@ -1351,6 +1351,15 @@ json.dump(d, open(p, "w"), indent=2)
 PYX
 run "the attest hook's PostToolUse is narrowed back to Bash" "a run request's result would go unheard"
 
+# A subagent counts as running from its start only while the attest hook hears SubagentStart.
+seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+del d["hooks"]["SubagentStart"]
+json.dump(d, open(p, "w"), indent=2)
+PYX
+run "the attest hook's SubagentStart entry is dropped" "runs no attest hook on SubagentStart"
+
 # The forwarder's push into a session's inbox is held without crossSessionInbound: accept.
 seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
 import json, sys
@@ -2669,7 +2678,7 @@ echo "==> coverage"
 settle
 bad_sites="$(sed 's/[[:space:]]#.*$//; s/^#.*$//' "$repo/.container/check-config.sh" \
     | grep -o 'bad "' | grep -c .)"
-PINNED_BAD_SITES=130
+PINNED_BAD_SITES=131
 if [ "$bad_sites" -ne "$PINNED_BAD_SITES" ]; then
     fails=$((fails+1))
     printf '  check-config.sh has %s failure paths, pinned at %s.\n' "$bad_sites" "$PINNED_BAD_SITES"

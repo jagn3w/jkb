@@ -1831,6 +1831,26 @@ fn record_active(
     Ok(true)
 }
 
+/// [`record_active`] where the activity rides on another op (`attest.mint`, `exec.inbox.take`):
+/// best-effort. The record is observation, so a write error or a session id it refuses is logged to
+/// stderr (the daemon's log) and the op it rides on goes ahead — never a minted ticket handed to no
+/// one, nor a take refused before its results are handed over.
+fn note_active(
+    db: &Db,
+    actor: &str,
+    session: &str,
+    agent_id: &str,
+    agent_type: Option<&str>,
+    now: i64,
+) {
+    if let Err(e) = record_active(db, actor, session, agent_id, agent_type, now) {
+        eprintln!(
+            "jkb: recording subagent {agent_id} of session {session} active failed: {}",
+            e.message
+        );
+    }
+}
+
 /// One process a `session.gone_many` proved gone, as `session.list` reported it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4908,7 +4928,7 @@ impl LocalBackend {
                 // Every tool call's `PostToolUse` sends this, so a subagent's activity is heard here
                 // whatever tools it runs; its type comes from its start or a Bash call's mint.
                 if let Some(agent) = &agent_id {
-                    record_active(db, actor, &session, agent, None, now)?;
+                    note_active(db, actor, &session, agent, None, now);
                 }
                 exec::inbox_take(db, actor, &session, agent_id, open, now)?
             }
@@ -5606,7 +5626,7 @@ impl LocalBackend {
                 // A Bash call's `PreToolUse`: the subagent is active from the start of the call, which
                 // may run for minutes before its `PostToolUse`.
                 if let Some(agent) = &agent_id {
-                    record_active(db, actor, &session, agent, agent_type.as_deref(), now)?;
+                    note_active(db, actor, &session, agent, agent_type.as_deref(), now);
                 }
                 Response::Ticket { token }
             }

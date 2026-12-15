@@ -367,14 +367,20 @@ export function roleSummary(card: Pick<SessionCard, "agents" | "holds">): string
 }
 
 /**
- * How many subagents run, named by their type when every one has the same: "4 implementers running",
- * "1 reviewer running"; mixed or untyped ones read "4 agents running".
+ * How many subagents run, named by what every one of them shares: their mapped role first ("4
+ * implementers running", where the agent type is `jkb-implementer`), else their type; mixed, untyped
+ * or unmapped ones read "4 agents running".
  */
-export function runningWords(running: readonly Pick<AgentFacts, "agent_type">[]): string {
-  const types = new Set(running.map((a) => a.agent_type ?? null));
-  const [only] = types;
-  const kind = types.size === 1 && only !== null && only !== undefined && only !== "" ? only : "agent";
+export function runningWords(running: readonly Pick<AgentFacts, "agent_type" | "role">[]): string {
+  const kind = sharedWord(running.map((a) => a.role)) ?? sharedWord(running.map((a) => a.agent_type)) ?? "agent";
   return `${running.length} ${kind}${running.length === 1 ? "" : "s"} running`;
+}
+
+/** The one word every entry is, or `undefined` when they differ or any is missing. */
+function sharedWord(words: readonly (string | null | undefined)[]): string | undefined {
+  const [first] = words;
+  if (first === null || first === undefined || first === "") return undefined;
+  return words.every((w) => w === first) ? first : undefined;
 }
 
 /**

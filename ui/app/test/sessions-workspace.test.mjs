@@ -335,26 +335,41 @@ test("a session is named by its work, never its id; the same name is told apart 
 test("the header counts only the subagents running; Agents & rules folds the finished ones, newest first", () => {
   // Operator report 2026-12-12: "coordinator, 40 agents" on a session running none -- the count was
   // every subagent the session had ever started.
-  const done = (id, at) => agent({ agent_id: id, ended_ms: at });
+  // An unmapped subagent: no type, so no role.
+  const sub = (id, over = {}) => agent({ agent_id: id, role: null, role_from: "none", ...over });
+  const done = (id, at) => sub(id, { ended_ms: at });
   const card = {
-    agents: [agent(), done("old", NOW - 60 * MIN), agent({ agent_id: "busy", ended_ms: null }), done("new", NOW - MIN), agent({ agent_id: "legacy" })],
+    agents: [agent(), done("old", NOW - 60 * MIN), sub("busy", { ended_ms: null }), done("new", NOW - MIN), sub("legacy")],
     holds: [hold("a")],
   };
   assert.equal(ws.roleSummary(card), "coordinator, 2 agents running, design-reviewed", "a field an older jkb leaves out reads as running");
   assert.deepEqual(ws.runningAgents(card.agents).map((a) => a.agent_id), ["busy", "legacy"], "the main agent is never one of them");
   assert.deepEqual(ws.finishedAgents(card.agents).map((a) => a.agent_id), ["new", "old"], "the newest end first");
   assert.equal(ws.roleSummary({ agents: [agent(), done("x", NOW), done("y", NOW)], holds: [hold("a")] }), "coordinator, design-reviewed", "none running: no count at all");
-  assert.equal(ws.roleSummary({ agents: [agent(), agent({ agent_id: "x" })], holds: [] }), "coordinator, 1 agent running");
-  // Operator report 2026-12-12: the header names the one type every running subagent shares.
-  const impl = (id, over = {}) => agent({ agent_id: id, agent_type: "implementer", role: "implementer", ...over });
+  assert.equal(ws.roleSummary({ agents: [agent(), sub("x")], holds: [] }), "coordinator, 1 agent running");
+  // Operator report 2026-12-12: the header names what every running subagent shares -- the role its
+  // real type (`jkb-implementer`) maps to, not the type itself.
+  const impl = (id, over = {}) => sub(id, { agent_type: "jkb-implementer", role: "implementer", role_from: "agent_type", ...over });
+  const rev = (id) => sub(id, { agent_type: "jkb-reviewer", role: "reviewer", role_from: "agent_type" });
   assert.equal(
     ws.roleSummary({ agents: [agent(), impl("a"), impl("b"), impl("c"), impl("d"), done("r", NOW)], holds: [] }),
     "coordinator, 4 implementers running",
     "a finished, untyped subagent does not mix them",
   );
   assert.equal(ws.roleSummary({ agents: [agent(), impl("a")], holds: [] }), "coordinator, 1 implementer running");
-  assert.equal(ws.roleSummary({ agents: [agent(), impl("a"), impl("b", { agent_type: "reviewer" })], holds: [] }), "coordinator, 2 agents running", "mixed types");
-  assert.equal(ws.roleSummary({ agents: [agent(), impl("a"), agent({ agent_id: "b" })], holds: [] }), "coordinator, 2 agents running", "an untyped one mixes them");
+  assert.equal(ws.roleSummary({ agents: [agent(), rev("a"), rev("b")], holds: [] }), "coordinator, 2 reviewers running");
+  assert.equal(ws.roleSummary({ agents: [agent(), impl("a"), rev("b")], holds: [] }), "coordinator, 2 agents running", "mixed roles");
+  assert.equal(
+    ws.roleSummary({ agents: [agent(), impl("a"), impl("b", { agent_type: "general-purpose" })], holds: [] }),
+    "coordinator, 2 implementers running",
+    "one role from two types is still that role",
+  );
+  assert.equal(
+    ws.roleSummary({ agents: [agent(), sub("a", { agent_type: "Explore" }), sub("b", { agent_type: "Explore" })], holds: [] }),
+    "coordinator, 2 Explores running",
+    "unmapped, the shared type names them",
+  );
+  assert.equal(ws.roleSummary({ agents: [agent(), impl("a"), sub("b")], holds: [] }), "coordinator, 2 agents running", "an untyped one mixes them");
   const pane = fs.readFileSync(path.join(renderer, "sessions", "AgentsRules.tsx"), "utf8");
   assert.match(pane, /\{\[\.\.\.\(main === undefined \? \[\] : \[main\]\), \.\.\.running\]\.map/, "the grid lists the main agent and the running ones");
   assert.match(pane, /<details className="agents-finished">[\s\S]*?\{finished\.length\} finished/, "the finished ones fold under one line");

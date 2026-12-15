@@ -4403,6 +4403,76 @@ fn a_subagent_runs_from_its_start_and_again_after_a_resume() {
     assert_eq!(ag2(), finished, "its next stop finishes it again");
 }
 
+/// Recording a subagent's activity is observation: when it fails (here a trigger refuses every write
+/// to its table), the mint it rides on still hands out its one ticket, which is live and released by
+/// its call as usual, and the take still answers. Only `attest.active` itself reports the failure.
+#[test]
+fn a_failing_activity_record_leaves_the_mint_and_the_take_intact() {
+    use crate::rbac::Tickets;
+    use std::sync::Arc;
+    let db = Db::open_in_memory().unwrap();
+    let tickets = Arc::new(Tickets::default());
+    let op = LocalBackend::new(db.clone()).with_tickets(Arc::clone(&tickets));
+    let container = match call(&op, json!({ "op": "role.rotate_container" })).unwrap() {
+        Response::Granted { token, .. } => token,
+        other => panic!("{other:?}"),
+    };
+    let hook = LocalBackend::new(db.clone())
+        .with_tickets(Arc::clone(&tickets))
+        .with_caller(crate::rbac::Caller::Token(container));
+    db.write_txn("test", |c, _| {
+        c.execute_batch(
+            "CREATE TRIGGER refuse_activity BEFORE INSERT ON claude_subagent_activity
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let token = match call(
+        &hook,
+        json!({ "op": "attest.mint", "session": "s-1", "agent_id": "ag1",
+                "agent_type": "implementer", "tool_use_id": "t1" }),
+    ) {
+        Ok(Response::Ticket { token }) => token,
+        other => panic!("the mint goes ahead: {other:?}"),
+    };
+    let ticket = tickets.get(&token).unwrap();
+    assert!(ticket.is_some(), "the ticket it handed out is live");
+    let acting = tickets.acting().unwrap();
+    assert_eq!(acting.len(), 1, "exactly one ticket: {acting:?}");
+
+    let take_answer = call(
+        &hook,
+        json!({ "op": "exec.inbox.take", "session": "s-1", "agent_id": "ag1" }),
+    );
+    assert!(
+        matches!(take_answer, Ok(Response::ExecInboxTaken { .. })),
+        "the take goes ahead: {take_answer:?}"
+    );
+
+    let released = call(
+        &hook,
+        json!({ "op": "attest.release", "session": "s-1", "tool_use_id": "t1" }),
+    );
+    assert!(
+        matches!(released, Ok(Response::TicketsReleased { count: 1 })),
+        "{released:?}"
+    );
+    assert!(tickets.acting().unwrap().is_empty(), "no stray ticket");
+    let act = db
+        .read(|c| jkb_core::claude_session::subagent_activity(c, "s-1"))
+        .unwrap();
+    assert!(act.is_empty(), "nothing was recorded: {act:?}");
+
+    // `attest.active` is the record itself, so its failure is its answer.
+    let active = call(
+        &hook,
+        json!({ "op": "attest.active", "session": "s-1", "agent_id": "ag1" }),
+    );
+    assert!(active.is_err(), "{active:?}");
+}
+
 /// What each op's class sentence must say for that op: the family of ops it belongs to, in the words
 /// `OpPermission::describe` uses. One entry per op, so a new op must be worded before this passes.
 const OP_WORDS: &[(&str, &str)] = &[
