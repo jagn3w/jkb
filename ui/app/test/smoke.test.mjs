@@ -96,7 +96,7 @@ test("the renderer has no Node, only the bridge", { skip }, async () => {
     process: typeof globalThis.process,
     bridge: Object.keys(window.jkb).sort(),
   }));
-  assert.deepEqual(globals, { require: "undefined", process: "undefined", bridge: ["container", "design", "exec", "hello", "info", "notify", "op", "sessions", "terminal"] });
+  assert.deepEqual(globals, { require: "undefined", process: "undefined", bridge: ["code", "container", "design", "exec", "hello", "info", "notify", "op", "sessions", "terminal"] });
 });
 
 test("the daemon's status is shown, and an absent daemon reads unreachable", { skip }, async () => {
@@ -112,7 +112,7 @@ test("the window opens on Sessions, with the tabs in order of use", { skip }, as
   // container is stopped).
   assert.deepEqual(
     await page.locator('.tablist [role="tab"]').evaluateAll((tabs) => tabs.map((t) => t.id)),
-    ["tab-sessions", "tab-design", "tab-shells", "tab-setup"],
+    ["tab-sessions", "tab-design", "tab-code", "tab-shells", "tab-setup"],
   );
   assert.equal(await page.getByRole("tab", { name: "Sessions", exact: true }).getAttribute("aria-selected"), "true");
 });
