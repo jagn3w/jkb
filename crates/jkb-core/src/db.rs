@@ -147,8 +147,9 @@ mod tests {
         // session's subagent finished (claude_subagent_ends); V039 when each started and was last
         // active after its latest end (claude_subagent_activity); V040 the strategy the operator
         // chose for a session's work (claude_session_strategies); V041 design authorship, self-approval marks
-        // and session roles (design_authorship, design_self_approvals, claude_session_roles).
-        assert_eq!(user_version, 41);
+        // and session roles (design_authorship, design_self_approvals, claude_session_roles); V042 when
+        // each session's process first started (claude_session_process_start).
+        assert_eq!(user_version, 42);
 
         // V008 typed the reserved system namespaces it found (design D33.4). `tasks` is
         // not seeded by a migration, so only the `_sys` markers are typed here.
@@ -323,8 +324,9 @@ mod tests {
         // session's subagent finished (claude_subagent_ends); V039 when each started and was last
         // active after its latest end (claude_subagent_activity); V040 the strategy the operator
         // chose for a session's work (claude_session_strategies); V041 design authorship, self-approval marks
-        // and session roles (design_authorship, design_self_approvals, claude_session_roles).
-        assert_eq!(user_version, 41);
+        // and session roles (design_authorship, design_self_approvals, claude_session_roles); V042 when
+        // each session's process first started (claude_session_process_start).
+        assert_eq!(user_version, 42);
         assert_eq!(
             crate::supported_schema_version(),
             user_version,
