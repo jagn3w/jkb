@@ -199,6 +199,50 @@ fn a_coordinator_edits_design_text_only_for_a_task_its_strategy_lets_it_in_that_
     ok(&kb.op, kb.insert(&d, None));
 }
 
+/// Sending a change back rewrites the design's text, so it is a task-keyed text write: a coordinator
+/// names its task and is held to the strategy's phases, like any other text write.
+#[test]
+fn a_coordinator_sends_a_change_back_only_where_its_strategy_lets_it_edit() {
+    let kb = Kb::new();
+    let d = kb.design("jkb", "Hello world.", None);
+    let t = kb.task(&d);
+    let span = match ok(
+        &kb.op,
+        json!({ "op": "design.span", "uid": d, "base": kb.base(&d), "find": "Hello world.",
+                "reviewer": "claude" }),
+    ) {
+        Response::DesignWritten { written } => written.span.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    ok(
+        &kb.op,
+        json!({ "op": "design.approve", "span": span, "base": kb.base(&d) }),
+    );
+    // The change is written for T, so T's coordinator may retract it where it may edit.
+    ok(&kb.op, kb.insert(&d, Some(&t)));
+    let change = match ok(&kb.op, json!({ "op": "design.cat", "uid": d })) {
+        Response::DesignText { design } => design.spans[0].changes[0].word.clone(),
+        other => panic!("{other:?}"),
+    };
+    let send_back = |task: Option<&str>| {
+        let mut r = json!({ "op": "design.send_back", "span": span, "change": change,
+                            "base": kb.base(&d) });
+        if let Some(t) = task {
+            r["task"] = json!(t);
+        }
+        r
+    };
+    let coord = kb.ticket("s1", None, "c1");
+    let e = refused(&coord, send_back(None));
+    assert!(e.message.contains("--task"), "{e:?}");
+    for phase in ["design_review", "implement"] {
+        kb.at(&t, "design-reviewed", phase);
+        refused(&coord, send_back(Some(&t)));
+    }
+    kb.at(&t, "coordinated", "design_review");
+    ok(&coord, send_back(Some(&t)));
+}
+
 #[test]
 fn an_attested_designer_writes_its_tasks_design_at_design_without_naming_it() {
     let kb = Kb::new();
@@ -420,6 +464,7 @@ fn the_design_text_writes_are_exactly_the_ones_the_design_names() {
         json!({ "op": "design.split", "uid": "d", "base": "b" }),
         json!({ "op": "design.move", "uid": "d", "under": "e" }),
         json!({ "op": "design.undo_change", "uid": "d", "base": "b", "change": "x.1.2" }),
+        json!({ "op": "design.send_back", "span": "span:x", "change": "1.2", "base": "b" }),
     ];
     let not_text = [
         json!({ "op": "design.undo_change", "uid": "d", "base": "b", "change": "x.1.2",

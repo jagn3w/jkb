@@ -1222,10 +1222,20 @@ pub fn attest(cmd: &AttestCmd) {
             return;
         }
     };
+    let container = std::fs::metadata(remote::container_credential()).is_ok_and(|m| m.len() > 0);
     if p["session_id"].as_str().is_none() {
+        // The file-edit hook refuses an edit it cannot attribute; every other event needs a session.
+        if let Some(out) = crate::edit_hook::decide(
+            &DeadDaemon("no session".to_owned()),
+            &p,
+            container,
+            &crate::edit_hook::Roots::here(),
+            &mut Vec::new(),
+        ) {
+            println!("{out}");
+        }
         return;
     }
-    let container = std::fs::metadata(remote::container_credential()).is_ok_and(|m| m.len() > 0);
     let backend = match remote::client(&remote::daemon_url(), Purpose::Hook) {
         Ok(b) => b,
         Err(e) => {

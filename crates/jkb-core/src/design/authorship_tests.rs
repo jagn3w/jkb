@@ -35,6 +35,11 @@ struct World {
 const BODY: &str = "w0 w1 w2 w3 w4 w5 w6 w7";
 
 fn world() -> World {
+    world_with(true)
+}
+
+/// [`world`], its span approved by the operator or — with `approved` false — left PROPOSED.
+fn world_with(approved: bool) -> World {
     let db = Db::open_in_memory().unwrap();
     db.write_txn("t", |c, m| ns::ensure(c, m, "repos/app").map(|_| ()))
         .unwrap();
@@ -74,12 +79,14 @@ fn world() -> World {
         .unwrap()
         .span
         .unwrap();
-    let base = w.token();
-    let s = span.clone();
-    w.db.write_txn("t", move |c, m| {
-        approve(c, m, &s, &base, &Approver::Operator)
-    })
-    .unwrap();
+    if approved {
+        let base = w.token();
+        let s = span.clone();
+        w.db.write_txn("t", move |c, m| {
+            approve(c, m, &s, &base, &Approver::Operator)
+        })
+        .unwrap();
+    }
     World { span, ..w }
 }
 
@@ -692,6 +699,143 @@ fn a_passage_approved_whole_by_its_author_is_confirmed_by_its_span() {
     assert!(w.doc().self_approved.is_empty());
 }
 
+/// A split moves words, and re-attributes none: a held author splits only sections whose words are
+/// all its task's, and in the children every carried word keeps the principal and task that wrote it.
+#[test]
+fn a_split_keeps_each_moved_words_authorship_and_holds_its_removal_to_the_passage() {
+    let w = world();
+    let (a, b) = (held("designer@a", w.t), held("designer@b", w.u));
+    let body = "# Top\n\n## One\n\nw0 w1.\n\n## Two\n\nx0 x1.";
+    let edit_in = |who: &Author, uid: &str, e: Edit| {
+        let (who, uid) = (who.clone(), uid.to_owned());
+        w.db.write_txn("t", move |c, m| {
+            let base = read(c, &uid)?.version.token();
+            edit(c, m, &uid, &base, &e, &who)
+        })
+    };
+    let d =
+        w.db.write_txn("t", move |c, m| {
+            Ok(create(c, m, "app", "Splits", body, &Author::operator())?.uid)
+        })
+        .unwrap();
+    // Nested under the world's design, so it is T's and U's design too.
+    let (dd, world_design) = (d.clone(), w.design.clone());
+    w.db.write_txn("t", move |c, m| {
+        tree::nest(c, m, &dd, &world_design, &Author::operator()).map(|_| ())
+    })
+    .unwrap();
+    edit_in(&b, &d, insert("w1", " U1")).unwrap();
+    edit_in(&a, &d, insert("x1", " T1")).unwrap();
+    let split_as = |who: &Author| {
+        let (who, d) = (who.clone(), d.clone());
+        w.db.write_txn("t", move |c, m| {
+            let base = read(c, &d)?.version.token();
+            tree::split(c, m, &d, &base, 2, &who)
+        })
+    };
+    // T may not take out sections holding words that are not its task's.
+    let e = refusal(split_as(&a));
+    assert!(e.contains("is not its task's"), "{e}");
+    // The operator splits; each moved word keeps its writer and task.
+    let done = split_as(&Author::operator()).unwrap();
+    let (one, two) = (done.children[0].uid.clone(), done.children[1].uid.clone());
+    let authors_in = |uid: &str, quote: &str| {
+        let (uid, quote) = (uid.to_owned(), quote.to_owned());
+        w.db.read(move |c| {
+            let design = design_id(c, &uid)?;
+            let (doc, _) = load(c, design)?;
+            let text = doc.text();
+            let at = text.find(&quote).unwrap();
+            let (s, e) = (
+                crdt::byte_to_utf16(&text, at)?,
+                crdt::byte_to_utf16(&text, at + quote.len())?,
+            );
+            let mut ids = yrs::IdSet::new();
+            for id in doc.ids(s, e) {
+                ids.insert(id, 1);
+            }
+            authors(c, design, &ids)
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        authors_in(&one, "U1"),
+        [("designer@b".to_owned(), Some(w.u))]
+    );
+    assert_eq!(
+        authors_in(&two, "T1"),
+        [("designer@a".to_owned(), Some(w.t))]
+    );
+    assert_eq!(authors_in(&one, "w0"), [("operator".to_owned(), None)]);
+    // U's words are still refused to T in the child; T's own are T's to replace.
+    let e = refusal(edit_in(&a, &one, replace("U1", "A1")));
+    assert!(e.contains("is not its task's"), "{e}");
+    edit_in(&a, &two, replace("T1", "T2")).unwrap();
+    edit_in(&b, &one, replace("U1", "U2")).unwrap();
+}
+
+/// Approving a PROPOSED passage whole lets go every word deleted in it, so a principal who only
+/// deleted words there is one of its authors: a coordinator that deletes "not " and then approves
+/// the passage is refused under refuse.
+#[test]
+fn a_principal_who_only_deleted_words_in_a_passage_does_not_approve_it_whole() {
+    let w = world();
+    let d =
+        w.db.write_txn("t", |c, m| {
+            Ok(create(
+                c,
+                m,
+                "app",
+                "Claims",
+                "It is not good.",
+                &Author::operator(),
+            )?
+            .uid)
+        })
+        .unwrap();
+    let base = {
+        let d = d.clone();
+        w.db.read(move |c| read(c, &d)).unwrap().version.token()
+    };
+    let span = {
+        let d = d.clone();
+        w.db.write_txn("t", move |c, m| {
+            add_span(
+                c,
+                m,
+                &d,
+                &base,
+                "It is not good.",
+                None,
+                Reviewer::Claude,
+                &Author::operator(),
+            )
+        })
+        .unwrap()
+        .span
+        .unwrap()
+    };
+    let coordinator = Author::for_principal("session:c", None, false);
+    {
+        let (d, who) = (d.clone(), coordinator.clone());
+        w.db.write_txn("t", move |c, m| {
+            let base = read(c, &d)?.version.token();
+            edit(c, m, &d, &base, &replace("not ", ""), &who)
+        })
+        .unwrap();
+    }
+    let approve_as = |who: &str| {
+        let (d, s, who) = (d.clone(), span.clone(), Approver::Claude(who.to_owned()));
+        w.db.write_txn("t", move |c, m| {
+            let base = read(c, &d)?.version.token();
+            approve(c, m, &s, &base, &who)
+        })
+    };
+    let e = refusal(approve_as("session:c"));
+    assert!(e.contains("own author"), "{e}");
+    approve_as("reviewer@r").unwrap();
+}
+
 /// The policies a proptest case pins T and U to.
 fn policy_name(p: SelfApproval) -> &'static str {
     match p {
@@ -702,21 +846,25 @@ fn policy_name(p: SelfApproval) -> &'static str {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(24))]
+    #![proptest_config(ProptestConfig::with_cases(32))]
 
     /// **The self-approval invariant.** Three principals — one writing for T, one for U, one for no
-    /// task — insert words at distinct places in approved text, and after each insertion one of them
-    /// approves everything pending. An approval is refused or marked exactly when the approver wrote
-    /// one of the changes it approves, and then by the strictest policy of the tasks involved (the
-    /// default strategy's, refuse, for words written for no task).
+    /// task — insert or delete words at distinct places in a passage, and after each edit one of them
+    /// approves everything pending. The passage starts approved (each edit is a change of its own) or
+    /// PROPOSED (its first approval takes it whole: every word in it, the operator's included, and
+    /// every word deleted in it so far). An approval is refused or marked exactly when the approver inserted or deleted one
+    /// of the ids it approves, and then by the strictest policy of the tasks those ids were written
+    /// for (the default strategy's, refuse, for words written for no task).
     #[test]
     fn an_approval_is_refused_or_marked_iff_its_approver_wrote_a_change_it_approves(
         pt in prop::sample::select(SelfApproval::ALL.to_vec()),
         pu in prop::sample::select(SelfApproval::ALL.to_vec()),
-        ops in prop::collection::vec((0usize..3, 0usize..3), 1..6),
+        approved_first in any::<bool>(),
+        ops in prop::collection::vec((any::<bool>(), 0usize..3, 0usize..3), 1..6),
+        // Never after the last word: text added there lands outside the passage, as new text.
         places in Just((0usize..7).collect::<Vec<_>>()).prop_shuffle(),
     ) {
-        let w = world();
+        let w = world_with(approved_first);
         w.define_allowing();
         w.pin(w.t, policy_name(pt));
         w.pin(w.u, policy_name(pu));
@@ -726,33 +874,64 @@ proptest! {
             Author::for_principal(labels[1], Some(w.u), false),
             Author::for_principal(labels[2], None, false),
         ];
-        let policy = [pt, pu, SelfApproval::Refuse];
-        // The model: who wrote each change still pending, and each unconfirmed mark's author.
+        // The operator wrote the passage, for no task: approving it whole takes in its words too,
+        // under the default strategy's policy.
+        const OPERATOR: usize = 3;
+        let policy = [pt, pu, SelfApproval::Refuse, SelfApproval::Refuse];
+        // The model: who wrote each edit still pending; whether the passage is still PROPOSED (its
+        // next approval takes it whole); and each unconfirmed mark's approver and authors.
         let mut pending: Vec<usize> = Vec::new();
-        let mut marks: Vec<usize> = Vec::new();
-        for (n, (writer, approver)) in ops.into_iter().enumerate() {
+        let mut whole = !approved_first;
+        let mut marks: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (n, (deletes, writer, approver)) in ops.into_iter().enumerate() {
             let at = places[n];
-            w.edit_as(&writers[writer], insert(&format!("w{at}"), &format!(" Z{n}"))).unwrap();
+            let e = if deletes {
+                replace(&format!("w{at}"), "")
+            } else {
+                insert(&format!("w{at}"), &format!(" Z{n}"))
+            };
+            w.edit_as(&writers[writer], e).unwrap();
             pending.push(writer);
-            let own: Vec<SelfApproval> = pending
-                .iter()
-                .filter(|p| **p == approver)
-                .map(|p| policy[*p])
-                .collect();
-            let strictest = own.iter().copied().fold(SelfApproval::Allow, SelfApproval::strictest);
+            // What each approval of this round admits: the whole passage at once (its authors every
+            // pending writer), or each pending edit on its own (its author its writer).
+            let admitted: Vec<Vec<usize>> = if whole {
+                let mut all = pending.clone();
+                all.push(OPERATOR);
+                vec![all]
+            } else {
+                pending.iter().map(|p| vec![*p]).collect()
+            };
+            let mut refused = false;
+            let mut new_marks: Vec<(usize, Vec<usize>)> = Vec::new();
+            for authors in &admitted {
+                if !authors.contains(&approver) {
+                    continue;
+                }
+                let p = authors
+                    .iter()
+                    .map(|a| policy[*a])
+                    .fold(SelfApproval::Allow, SelfApproval::strictest);
+                match p {
+                    SelfApproval::Refuse => refused = true,
+                    SelfApproval::Mark => {
+                        let mut a = authors.clone();
+                        a.sort_unstable();
+                        a.dedup();
+                        new_marks.push((approver, a));
+                    }
+                    SelfApproval::Allow => {}
+                }
+            }
             let got = w.approve_all(labels[approver]);
-            if !own.is_empty() && strictest == SelfApproval::Refuse {
+            if refused {
                 prop_assert!(got.is_err(), "{:?}", got);
             } else {
                 prop_assert!(got.is_ok(), "{:?}", got);
                 // Approving everything confirms each mark the approver is not an author of.
-                marks.retain(|author| *author == approver);
-                marks.extend(
-                    own.iter()
-                        .filter(|p| **p == SelfApproval::Mark)
-                        .map(|_| approver),
-                );
+                marks.retain(|(_, authors)| authors.contains(&approver));
+                marks.extend(new_marks);
                 pending.clear();
+                whole = false;
             }
             let got: Vec<String> = w
                 .doc()
@@ -760,7 +939,7 @@ proptest! {
                 .into_iter()
                 .map(|m| m.approved_by)
                 .collect();
-            let want: Vec<String> = marks.iter().map(|a| labels[*a].to_owned()).collect();
+            let want: Vec<String> = marks.iter().map(|(a, _)| labels[*a].to_owned()).collect();
             prop_assert_eq!(got, want);
         }
     }

@@ -8,7 +8,8 @@
 //! check: the type, not a convention, enforces it.
 //!
 //! **The verdict.** For an approver other than the operator: the authors are the principals whose
-//! updates inserted the words approved or deleted the words removed ([`super::authorship::authors`]);
+//! updates inserted the words approved or deleted the words removed
+//! ([`super::authorship::change_authors`]);
 //! the approval is *self* when the approver's label is among them; the policy is the strictest
 //! [`SelfApproval`] across the strategies of the tasks those words were written for — words written
 //! for no task taking the default strategy's. `refuse` refuses a self-approval naming the strategy;
@@ -137,8 +138,7 @@ pub(super) fn admit_approval(
     let Approver::Claude(label) = approver else {
         return Ok(Settlement { mark: None });
     };
-    let ids = added.merge(removed);
-    let written = authorship::authors(conn, design, &ids)?;
+    let written = authorship::change_authors(conn, design, added, removed)?;
     if !written.iter().any(|(p, _)| p == label) {
         return Ok(Settlement { mark: None });
     }

@@ -129,6 +129,46 @@ pub(super) fn record(
     Ok(())
 }
 
+/// Record that update `seq` of `design` carries words moved from design `from`: for each `(old,
+/// new)` pair, the new id is recorded as written by whoever wrote the old one, for the same task.
+/// Words no row of `from` attributes stay unattributed. What a split's child body is recorded as,
+/// so moving a section re-attributes none of its words.
+pub(super) fn record_carried(
+    conn: &Connection,
+    meta: &WriteMeta,
+    design: ItemId,
+    seq: i64,
+    from: ItemId,
+    pairs: &[(ID, ID)],
+) -> Result<()> {
+    for row in rows(conn, from)? {
+        let mut carried = IdSet::new();
+        for (old, new) in pairs {
+            if row.inserted.contains(old) {
+                carried.insert(*new, 1);
+            }
+        }
+        if super::crdt::no_ids(&carried) {
+            continue;
+        }
+        conn.prepare_cached(
+            "INSERT INTO design_authorship (design_id, seq, principal, task_id, inserted, deleted,
+                                            txn_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?
+        .execute(params![
+            design.get(),
+            seq,
+            row.principal,
+            row.task.map(ItemId::get),
+            encode(&carried),
+            encode(&IdSet::new()),
+            meta.txn_id
+        ])?;
+    }
+    Ok(())
+}
+
 /// One authorship row, decoded.
 struct Row {
     principal: String,
@@ -182,6 +222,30 @@ pub fn authors(
     let mut out: Vec<(String, Option<ItemId>)> = Vec::new();
     for row in rows(conn, design)? {
         if meets(&row.inserted, ids) || meets(&row.deleted, ids) {
+            let pair = (row.principal, row.task);
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The authors of a change: every principal whose update inserted one of `added` or deleted one of
+/// `removed`, with the task it wrote for, each pair once, in the order they first wrote. Whoever
+/// once wrote a word that is now removed is not an author of its removal — the remover is.
+///
+/// # Errors
+/// A database error, or a stored id set that does not decode.
+pub fn change_authors(
+    conn: &Connection,
+    design: ItemId,
+    added: &IdSet,
+    removed: &IdSet,
+) -> Result<Vec<(String, Option<ItemId>)>> {
+    let mut out: Vec<(String, Option<ItemId>)> = Vec::new();
+    for row in rows(conn, design)? {
+        if meets(&row.inserted, added) || meets(&row.deleted, removed) {
             let pair = (row.principal, row.task);
             if !out.contains(&pair) {
                 out.push(pair);

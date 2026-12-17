@@ -37,11 +37,15 @@ impl Roots {
     #[must_use]
     pub fn new(home: &Path, scratch: &Path) -> Self {
         Self {
-            allowed: vec![
-                resolve(&home.join(".jkb/claude-memory")),
-                resolve(scratch),
-                resolve(&home.join(".claude/plans")),
-            ],
+            // A root that does not resolve allows nothing.
+            allowed: [
+                home.join(".jkb/claude-memory"),
+                scratch.to_path_buf(),
+                home.join(".claude/plans"),
+            ]
+            .iter()
+            .filter_map(|r| resolve(r))
+            .collect(),
         }
     }
 
@@ -71,13 +75,20 @@ fn scratch_root() -> PathBuf {
 /// `path` resolved: its longest existing prefix canonicalized (symlinks and `..` followed), the
 /// rest appended with `.` dropped and `..` taken lexically. Relative paths should be joined to the
 /// call's working directory first.
+///
+/// `None` when a component exists but does not canonicalize — a **dangling symlink** (or a loop):
+/// writing through it would create a file wherever it points, which nothing here can see, so such
+/// a path is under no allowed root.
 #[must_use]
-pub fn resolve(path: &Path) -> PathBuf {
+pub fn resolve(path: &Path) -> Option<PathBuf> {
     let mut existing = path.to_path_buf();
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
     let base = loop {
         if let Ok(c) = existing.canonicalize() {
             break c;
+        }
+        if existing.symlink_metadata().is_ok() {
+            return None;
         }
         match (existing.file_name(), existing.parent()) {
             (Some(name), Some(parent)) => {
@@ -98,7 +109,7 @@ pub fn resolve(path: &Path) -> PathBuf {
             _ => out.push(part),
         }
     }
-    lexical(&out)
+    Some(lexical(&out))
 }
 
 /// `path` with `.` dropped and `..` taken lexically.
@@ -159,11 +170,17 @@ pub fn decide(
             "this edit names no file path the jkb edit hook can check, so it is refused",
         ));
     };
-    let resolved = resolve(&path);
-    if roots.allows(&resolved) {
+    // A path through a dangling symlink is under no allowed root: only the daemon's answer admits it.
+    if resolve(&path).is_some_and(|r| roots.allows(&r)) {
         return None;
     }
-    let session = p["session_id"].as_str()?.to_owned();
+    let Some(session) = p["session_id"].as_str().filter(|s| !s.is_empty()) else {
+        return Some(deny(
+            "this edit names no session, so the jkb edit hook cannot ask who is making it, and it \
+             is refused",
+        ));
+    };
+    let session = session.to_owned();
     let s = |k: &str| p[k].as_str().filter(|v| !v.is_empty()).map(str::to_owned);
     match backend.call(Request::AttestMayEdit {
         session,
@@ -379,6 +396,61 @@ mod tests {
         );
     }
 
+    /// A dangling symlink under an allowed root points anywhere — a Write through it would create
+    /// the file at its target — so the path is under no root, and only the daemon admits it.
+    #[test]
+    fn a_write_through_a_dangling_symlink_is_not_under_an_allowed_root() {
+        let f = fixture();
+        let link = f.home.join(".jkb/claude-memory/jkb/escape");
+        std::os::unix::fs::symlink(f.home.join("repos/jkb/src/not-yet.rs"), &link).unwrap();
+        assert_eq!(resolve(&link), None);
+        assert_eq!(resolve(&link.join("deeper.rs")), None);
+        let mut failures = Vec::new();
+        let no = daemon(Some(false));
+        assert!(denied(
+            decide(
+                &no,
+                &payload("Write", link.to_str().unwrap(), None),
+                true,
+                &f.roots,
+                &mut failures
+            )
+            .as_ref()
+        ));
+        assert_eq!(no.asked.borrow().len(), 1, "the daemon was asked");
+        // An implementer may still write it, as anywhere else.
+        let yes = daemon(Some(true));
+        let out = decide(
+            &yes,
+            &payload(
+                "Write",
+                link.to_str().unwrap(),
+                Some(("a1", "jkb-implementer")),
+            ),
+            true,
+            &f.roots,
+            &mut failures,
+        );
+        assert_eq!(out, None);
+    }
+
+    #[test]
+    fn an_edit_naming_no_session_is_refused_in_the_container() {
+        let f = fixture();
+        let d = daemon(Some(true));
+        let mut p = payload(
+            "Edit",
+            f.home.join("repos/jkb/src/lib.rs").to_str().unwrap(),
+            None,
+        );
+        p.as_object_mut().unwrap().remove("session_id");
+        let mut failures = Vec::new();
+        assert!(denied(
+            decide(&d, &p, true, &f.roots, &mut failures).as_ref()
+        ));
+        assert!(d.asked.borrow().is_empty());
+    }
+
     #[test]
     fn who_may_edit_is_the_daemon_s_answer_for_the_calling_agent() {
         let f = fixture();
@@ -466,8 +538,8 @@ mod tests {
     #[test]
     fn resolve_takes_dotdot_lexically_past_the_existing_prefix() {
         assert_eq!(
-            resolve(Path::new("/nonexistent-root-x/a/../b/./c")),
-            Path::new("/nonexistent-root-x/b/c")
+            resolve(Path::new("/nonexistent-root-x/a/../b/./c")).as_deref(),
+            Some(Path::new("/nonexistent-root-x/b/c"))
         );
     }
 }

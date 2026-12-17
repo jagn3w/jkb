@@ -1027,7 +1027,7 @@ fn store_row(
     design: ItemId,
     uid: &str,
     update: &[u8],
-    author: &Author,
+    wrote: Wrote<'_>,
 ) -> Result<(i64, i64)> {
     let seq = newest_seq(conn, design)? + 1;
     let rowid: i64 = conn
@@ -1039,9 +1039,47 @@ fn store_row(
             params![design.get(), seq, update, meta.actor, meta.txn_id],
             |r| r.get(0),
         )?;
-    authorship::record(conn, meta, design, seq, author, Some(update))?;
+    match wrote {
+        Wrote::By(author) => authorship::record(conn, meta, design, seq, author, Some(update))?,
+        Wrote::Carried { from, pairs } => {
+            authorship::record_carried(conn, meta, design, seq, from, pairs)?;
+        }
+    }
     publish(conn, meta, uid, seq, update)?;
     Ok((rowid, seq))
+}
+
+/// Who a stored update's words are recorded as written by ([`store_row`]).
+#[derive(Clone, Copy)]
+enum Wrote<'a> {
+    /// The author of the write.
+    By(&'a Author),
+    /// Words moved from design `from` by a [`tree::split`]: each new id in `pairs` keeps the
+    /// authorship (principal and task) of the old id it carries, so a split re-attributes nothing.
+    Carried {
+        from: ItemId,
+        pairs: &'a [(yrs::ID, yrs::ID)],
+    },
+}
+
+/// Store `update` — words moved from design `from`, each new id carrying an old one's authorship
+/// (`pairs`, old then new) — as the design's next row, logged so `jkb undo` reverts it.
+fn append_row_carried(
+    conn: &Connection,
+    meta: &WriteMeta,
+    (design, uid): (ItemId, &str),
+    update: &[u8],
+    from: ItemId,
+    pairs: &[(yrs::ID, yrs::ID)],
+) -> Result<i64> {
+    append_row_wrote(
+        conn,
+        meta,
+        (design, uid),
+        update,
+        false,
+        Wrote::Carried { from, pairs },
+    )
 }
 
 /// Store `update` as the design's next row, logged so `jkb undo` reverts it. Answers its seq.
@@ -1067,7 +1105,19 @@ fn append_row_as(
     split: bool,
     author: &Author,
 ) -> Result<i64> {
-    let (rowid, seq) = store_row(conn, meta, design, uid, update, author)?;
+    append_row_wrote(conn, meta, (design, uid), update, split, Wrote::By(author))
+}
+
+/// [`append_row_as`], with who wrote it as [`store_row`] records it.
+fn append_row_wrote(
+    conn: &Connection,
+    meta: &WriteMeta,
+    (design, uid): (ItemId, &str),
+    update: &[u8],
+    split: bool,
+    wrote: Wrote<'_>,
+) -> Result<i64> {
+    let (rowid, seq) = store_row(conn, meta, design, uid, update, wrote)?;
     let mut after = json!({ "design": uid, "seq": seq, "bytes": update.len() });
     if split {
         after["split"] = json!(true);
@@ -2691,20 +2741,16 @@ pub fn approve(
              to words, so there is nothing to approve"
         )));
     }
-    // Approving a passage whole takes in all its words, as read: the self-approval rule is asked of
-    // them before anything is written.
+    // Approving a passage whole takes in all its words, as read, and lets go every word deleted
+    // inside it: the self-approval rule is asked of both before anything is written, so a
+    // principal who only deleted words in the passage is one of its authors.
     let mut words = yrs::IdSet::new();
     for id in read.ids(s, e) {
         words.insert(id, 1);
     }
-    let settled = self_approval::admit_approval(
-        conn,
-        design,
-        Some(&span),
-        approver,
-        &words,
-        &yrs::IdSet::new(),
-    )?;
+    let removed = read.removed_within(span_uid)?;
+    let settled =
+        self_approval::admit_approval(conn, design, Some(&span), approver, &words, &removed)?;
     let attested = STANDARD.encode(crdt::encode_snapshot(&read.attest(s, e)?));
     let at = now_stamp(conn)?;
     if let Some(obj) = span.metadata.as_object_mut() {
@@ -3727,7 +3773,14 @@ pub(crate) fn revert_update(conn: &Connection, meta: &WriteMeta, rowid: i64) -> 
         ))
     })?;
     // `jkb undo` is the operator's (the host CLI's), so the revert is the operator's write.
-    store_row(conn, meta, design, &uid, &revert, &Author::operator())?;
+    store_row(
+        conn,
+        meta,
+        design,
+        &uid,
+        &revert,
+        Wrote::By(&Author::operator()),
+    )?;
     Ok(1)
 }
 

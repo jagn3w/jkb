@@ -15,9 +15,9 @@ use std::collections::BTreeMap;
 use jkb_types::ItemId;
 
 use super::{
-    append_row, authorship, before_write, commit, crdt, create, design_id, export, invalid, item,
-    load, refuse_new_overlaps, set_metadata, span_items, view, view_full, Author, Crdt, DesignRow,
-    SpanItem, SpanState, Version, Write, KIND,
+    append_row, append_row_carried, authorship, before_write, commit, crdt, create, design_id,
+    export, invalid, item, load, refuse_new_overlaps, set_metadata, span_items, view, view_full,
+    Author, Crdt, DesignRow, SpanItem, SpanState, Version, Write, KIND,
 };
 use crate::store::WriteMeta;
 use crate::{containment, Result};
@@ -414,6 +414,18 @@ pub fn split(
         }
     }
 
+    // Each section's characters before they leave, by their ids: a held author removes only words
+    // that are its task's (the passage check every removal passes), and the child's copy of each
+    // word keeps the authorship of the word it carries.
+    let mut section_ids: Vec<Vec<yrs::ID>> = Vec::new();
+    for (s, e, _) in &sections {
+        let a = crdt::byte_to_utf16(&text, *s)?;
+        let b = crdt::byte_to_utf16(&text, *e)?;
+        section_ids.push(now.ids(a, b));
+    }
+    let leaving_ids: Vec<yrs::ID> = section_ids.iter().flatten().copied().collect();
+    authorship::hold_targeted(conn, id, author, (&now, &text), &leaving_ids)?;
+
     // Take the sections out of the parent, last first so earlier offsets hold, with the anchors of
     // the spans leaving it.
     let leaving: Vec<String> = moving
@@ -444,7 +456,9 @@ pub fn split(
     let first = child_position(conn, id)?;
     let mut children = Vec::new();
     let mut carried = 0;
-    for (i, ((s, e, title), spans)) in sections.iter().zip(moving).enumerate() {
+    for (i, (((s, e, title), spans), old_ids)) in
+        sections.iter().zip(moving).zip(&section_ids).enumerate()
+    {
         let section = &text[*s..*e];
         // Trailing blank lines stay behind unless a span covers them.
         let covered = spans.iter().map(|(_, _, e)| *e).max().unwrap_or(0);
@@ -454,8 +468,20 @@ pub fn split(
         } else {
             section
         };
-        let row = create(conn, meta, &repo, title, body, author)?;
+        // Made empty, then given its body as words carried from the parent.
+        let row = create(conn, meta, &repo, title, "", author)?;
         let child = design_id(conn, &row.uid)?;
+        if !body.is_empty() {
+            let doc = Crdt::new();
+            let ((), update) = doc.change(|txn, text, _| {
+                text.insert(txn, 0, body);
+                Ok(())
+            })?;
+            let update = update.ok_or_else(|| invalid("a section's body wrote nothing"))?;
+            let new_ids = doc.ids(0, crdt::utf16_len(body)?);
+            let pairs: Vec<(yrs::ID, yrs::ID)> = old_ids.iter().copied().zip(new_ids).collect();
+            append_row_carried(conn, meta, (child, &row.uid), &update, id, &pairs)?;
+        }
         containment::contain(conn, meta, child, id, first + i64::try_from(i).unwrap_or(0))?;
         if !spans.is_empty() {
             carry(

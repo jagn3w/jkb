@@ -1381,6 +1381,10 @@ pub enum Request {
         change: String,
         /// The version token the change was read at. Refused when the change differs now.
         base: String,
+        /// The task this write is for, as every design text write names one (`design.undo_change`'s
+        /// field). Never sent when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
     },
     /// Request changes on a change (D53.5, "Pushing back on a change is a comment, not a revert"):
     /// the text is left as written and stays pending, and a comment thread holding `note` starts on
@@ -5858,11 +5862,16 @@ impl LocalBackend {
                     })?,
                 }
             }
-            Request::DesignSendBack { span, change, base } => {
+            Request::DesignSendBack {
+                span,
+                change,
+                base,
+                task,
+            } => {
                 let p = principal.clone();
                 Response::DesignSettled {
                     settled: db.write_txn_with(actor, move |c, m| {
-                        let who = designs::writer(c, &p, None)?;
+                        let who = designs::writer(c, &p, task.as_deref())?;
                         designs::send_back(c, m, &span, &change, &base, &who)
                     })?,
                 }

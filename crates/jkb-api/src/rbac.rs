@@ -470,8 +470,8 @@ impl Request {
 
     /// The task a **design text write** names (`Some(task)`, `Some(None)` for one naming none), or
     /// `None` for every other op. The text writes are `design.edit`, `design.apply`,
-    /// `design.create`, `design.split`, `design.move`, and `design.undo_change` without a note (a
-    /// retraction); [`authorize`] admits each by the task's phase, the caller's role and the task's
+    /// `design.create`, `design.split`, `design.move`, `design.undo_change` without a note (a
+    /// retraction), and `design.send_back`, which rewrites a change's text as a retraction does; [`authorize`] admits each by the task's phase, the caller's role and the task's
     /// strategy (`admit_design_write`). Staging, plan steps, prompt records, targets, sources, span
     /// making and thread replies are not text writes, and keep the plain `design` class.
     ///
@@ -486,6 +486,7 @@ impl Request {
             | Self::DesignEdit { task, .. }
             | Self::DesignSplit { task, .. }
             | Self::DesignMove { task, .. }
+            | Self::DesignSendBack { task, .. }
             | Self::DesignUndoChange {
                 note: None, task, ..
             } => Some(task.as_deref()),
@@ -609,7 +610,6 @@ impl Request {
             | Self::RoleGrant { .. }
             | Self::RoleRevoke { .. }
             | Self::DesignThreadReply { .. }
-            | Self::DesignSendBack { .. }
             | Self::DesignSpan { .. }
             | Self::DesignStage { .. }
             | Self::DesignPlanCreate { .. }
@@ -673,6 +673,7 @@ impl Request {
             | Self::DesignSplit { task, .. }
             | Self::DesignMove { task, .. }
             | Self::DesignSpan { task, .. }
+            | Self::DesignSendBack { task, .. }
             | Self::DesignUndoChange {
                 note: None, task, ..
             } => Some(task),
@@ -731,6 +732,7 @@ impl Request {
             | Self::DesignApply { task, .. }
             | Self::DesignEdit { task, .. }
             | Self::DesignUndoChange { task, .. }
+            | Self::DesignSendBack { task, .. }
             | Self::DesignSpan { task, .. } => {
                 task.as_deref().map_or(Target::Shared, Target::Task)
             }
@@ -766,7 +768,6 @@ impl Request {
             | Self::DesignThreadReply { .. }
             | Self::DesignThreadResolve { .. }
             | Self::DesignApproveSelection { .. }
-            | Self::DesignSendBack { .. }
             | Self::DesignRequestChanges { .. }
             | Self::DesignStage { .. }
             | Self::DesignPlanCreate { .. }

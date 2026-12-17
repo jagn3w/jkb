@@ -593,6 +593,7 @@ fn samples() -> Vec<Request> {
             span: "span:x".into(),
             change: "1.0".into(),
             base: "0.".into(),
+            task: None,
         },
         Request::DesignRequestChanges {
             uid: "design:x".into(),
