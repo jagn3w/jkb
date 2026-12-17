@@ -4,6 +4,7 @@ import { DaemonStatus } from "./DaemonStatus";
 import { ExplainCard } from "./ExplainCard";
 import { Explained } from "./Explained";
 import { EXPLAIN } from "./explain";
+import { CheckoutSessionsProvider } from "./code/CheckoutSessions";
 import { RequestsProvider, useRequests } from "./executions/RequestsProvider";
 import {
   BackHistory,
@@ -80,7 +81,9 @@ export function App(): React.JSX.Element {
         <NeedsInputProvider>
           <RequestsProvider>
             <ContainerNeedsContext.Provider value={containerNeeds}>
-              <Shell active={active} show={show} jump={jump} history={history} />
+              <CheckoutSessionsProvider>
+                <Shell active={active} show={show} jump={jump} history={history} />
+              </CheckoutSessionsProvider>
             </ContainerNeedsContext.Provider>
           </RequestsProvider>
         </NeedsInputProvider>

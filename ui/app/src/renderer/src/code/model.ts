@@ -5,7 +5,7 @@
 // Pure (no React, no DOM, no CodeMirror), so the tab's rules are tested without a window. Everything
 // here is read from a repository the container can write: names are shown as text, never as markup.
 
-import type { CodeChange, CodeWorktree, WorktreesAnswer } from "@jkb/core";
+import type { CodeChange, CodeWorktree, SessionCard, WorktreesAnswer } from "@jkb/core";
 
 import type { CodeEntry, CodeListing, ExecPinCheck } from "../../../shared/bridge";
 import { hostPathOf, type TerminalRoots } from "../../../shared/terminal";
@@ -41,7 +41,8 @@ export interface CheckoutChoice {
   readonly task?: CheckoutTask;
   /**
    * Every commit it holds is on the verified default branch (`true`: removing it would lose no
-   * commit), or it holds commits that are not (`false`); `null` when not known.
+   * commit), or it holds commits that are not (`false`); `null` when not known, and always for the
+   * repository's own checkout, which is never stale.
    */
   readonly landed: boolean | null;
   /** The repository's own checkout (git lists it first), not one added beside it. */
@@ -52,6 +53,40 @@ export interface CheckoutChoice {
 export interface CheckoutSession {
   readonly dir: string;
   readonly task: CheckoutTask;
+}
+
+/**
+ * The task a session works on, as its summary names it: the task rung of its name, else its main
+ * agent's task. `undefined` for a session working on no task, or one not summarized yet.
+ */
+export function sessionTask(card: SessionCard | undefined): CheckoutTask | undefined {
+  if (card === undefined) return undefined;
+  if (card.name.rung === "task") return { uid: card.name.uid, title: card.name.title };
+  const main = card.agents.find((a) => a.agent_id === null && a.task !== null);
+  return main?.task == null ? undefined : { uid: main.task, title: main.task_title ?? main.task };
+}
+
+/** A session as the Sessions tab lists it: where it runs (either side's spelling), and its task. */
+export interface SessionPlace {
+  readonly cwd: string;
+  readonly live: boolean;
+  readonly task: CheckoutTask | undefined;
+}
+
+/**
+ * The sessions that name a checkout by its task, in the host's spelling: one per directory, a live
+ * session's task before an ended one's. A session with no task, no directory, or one outside the
+ * repos folder names nothing.
+ */
+export function checkoutSessions(sessions: readonly SessionPlace[], roots: TerminalRoots): readonly CheckoutSession[] {
+  const out = new Map<string, CheckoutSession>();
+  for (const s of [...sessions].sort((a, b) => Number(b.live) - Number(a.live))) {
+    if (s.task === undefined || s.cwd === "") continue;
+    const dir = hostPathOf(s.cwd, roots)?.replace(/\/+$/, "");
+    if (dir === undefined || out.has(dir)) continue;
+    out.set(dir, { dir, task: s.task });
+  }
+  return [...out.values()];
 }
 
 /** The checkouts of a repository, grouped as the picker shows them. */
@@ -141,7 +176,8 @@ function checkoutChoice(w: CodeWorktree, path: string, main: boolean, sessions: 
       : w.head !== null
         ? `${task === undefined ? "" : `${dir}, `}detached at ${w.head.slice(0, 10)}`
         : "no commit";
-  return { path, name, detail, ...(task === undefined ? {} : { task }), landed: w.landed, main };
+  // The repository's own checkout is never stale: it cannot be removed, and it is usually on main.
+  return { path, name, detail, ...(task === undefined ? {} : { task }), landed: main ? null : w.landed, main };
 }
 
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);

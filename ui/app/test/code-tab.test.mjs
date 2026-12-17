@@ -141,6 +141,54 @@ test("the picker groups the checkouts: the repository's own, then branches by na
   assert.equal(m.isAgentCopy("/r/jkb/.claude/worktrees/agent-XYZ", "/r/jkb"), false);
 });
 
+test("the repository's own checkout is never marked landed: it cannot be removed", () => {
+  const g = m.checkoutGroups({ state: "listed", worktrees: [wt({ landed: true }), wt({ path: "/Users/me/repos/jkb-wt/b", branch: "refs/heads/b", landed: true })] }, roots);
+  assert.equal(g.own.landed, null);
+  assert.equal(g.checkouts[0].landed, true, "another checkout still is");
+});
+
+test("the sessions the Sessions tab read name their checkouts by task, a live one first, in the host's spelling", () => {
+  const card = (over) => ({ name: { rung: "branch", branch: "x" }, agents: [], ...over });
+  const agent = (over) => ({ agent_id: null, task: null, task_title: null, ...over });
+  assert.deepEqual(m.sessionTask(card({ name: { rung: "task", uid: "task:a", title: "Fix the lexer", more: 0 } })), { uid: "task:a", title: "Fix the lexer" });
+  assert.deepEqual(m.sessionTask(card({ agents: [agent({ agent_id: "sub", task: "task:s", task_title: "Sub" }), agent({ task: "task:m", task_title: "Main" })] })), { uid: "task:m", title: "Main" }, "the main agent's task, not a subagent's");
+  assert.deepEqual(m.sessionTask(card({ agents: [agent({ task: "task:m" })] })), { uid: "task:m", title: "task:m" }, "a task with no title is named by its id");
+  assert.equal(m.sessionTask(card({})), undefined);
+  assert.equal(m.sessionTask(undefined), undefined, "not summarized yet");
+  const t = (uid) => ({ uid, title: uid });
+  const wt1 = "/home/vscode/repos/jkb/.claude/worktrees/agent-a1";
+  assert.deepEqual(
+    m.checkoutSessions(
+      [
+        { cwd: wt1, live: false, task: t("task:ended") },
+        { cwd: `${wt1}/`, live: true, task: t("task:live") },
+        { cwd: "/Users/me/repos/jkb-wt/b", live: true, task: undefined },
+        { cwd: "", live: true, task: t("task:nowhere") },
+        { cwd: "/tmp/elsewhere", live: true, task: t("task:outside") },
+      ],
+      roots,
+    ),
+    [{ dir: "/Users/me/repos/jkb/.claude/worktrees/agent-a1", task: t("task:live") }],
+  );
+});
+
+test("the Code tab names checkouts by the sessions the Sessions tab publishes, through no read of its own", () => {
+  const tab = fs.readFileSync(path.join(src, "tabs", "CodeTab.tsx"), "utf8");
+  const sessionsTab = fs.readFileSync(path.join(src, "tabs", "SessionsTab.tsx"), "utf8");
+  const app = fs.readFileSync(path.join(src, "App.tsx"), "utf8");
+  const shared = fs.readFileSync(path.join(src, "code", "CheckoutSessions.tsx"), "utf8");
+  // Code reads the published sessions and hands them to the grouping.
+  assert.match(tab, /const sessions = useCheckoutSessions\(\);/);
+  assert.match(tab, /groupsOf\(checkouts\.answer, checkouts\.repoDir, roots, sessions\)/);
+  assert.match(tab, /\[checkouts, roots, sessions\]/, "and groups again when they change");
+  assert.match(tab, /checkoutGroups\(answer, roots, sessions\)/);
+  // The Sessions tab publishes what it already read: each row's directory and its summary's task.
+  assert.match(sessionsTab, /publishCheckouts\(checkoutSessions\(named\.map\(\(r\) => \(\{ cwd: r\.cwd, live: r\.live, task: sessionTask\(cards\.get\(r\.session\)\) \}\)\), checkoutRoots\)\)/);
+  // One provider holds them for both, around every tab.
+  assert.match(app, /<CheckoutSessionsProvider>\s*<Shell /);
+  assert.doesNotMatch(shared, /window\.jkb|\bop\(/, "nothing is read for it");
+});
+
 test("the checkout picker folds the agent copies under their count, and unfolds them for the open one", async () => {
   const { render, agentsShown } = await load(
     path.join(src, "checkout-picker-entry.tsx"),

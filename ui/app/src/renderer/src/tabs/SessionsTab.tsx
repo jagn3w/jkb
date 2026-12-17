@@ -27,6 +27,8 @@ import { AgentsRules } from "../sessions/AgentsRules";
 import { activityWords, endConfirm, withAppEnded, type AppEnded } from "../sessions/end";
 import { MAX_PAGES, loadHolders, loadPrompts, promptName, type Holders, type Prompts } from "../sessions/data";
 import { useJump } from "../sessions/jump";
+import { usePublishCheckoutSessions } from "../code/CheckoutSessions";
+import { checkoutSessions, sessionTask } from "../code/model";
 import { useNeedsInput } from "../sessions/NeedsInputProvider";
 import { owningTerminals } from "../sessions/resume";
 import { containerPathOf } from "../../../shared/terminal";
@@ -332,6 +334,15 @@ export function SessionsTab(): React.JSX.Element {
   useEffect(() => {
     void summarize();
   }, [summarize, requests.version]);
+
+  // The Code tab's checkout picker names a checkout by the task a session in it works on: published
+  // from what this tab already read, so Code reads nothing of its own for it.
+  const publishCheckouts = usePublishCheckoutSessions();
+  const checkoutRoots = terminals.roots;
+  useEffect(() => {
+    if (checkoutRoots === undefined) return;
+    publishCheckouts(checkoutSessions(named.map((r) => ({ cwd: r.cwd, live: r.live, task: sessionTask(cards.get(r.session)) })), checkoutRoots));
+  }, [named, cards, checkoutRoots, publishCheckouts]);
 
   // *Rename…*: the operator's name for a session, then the names read again so every surface shows it.
   const rename = useCallback(

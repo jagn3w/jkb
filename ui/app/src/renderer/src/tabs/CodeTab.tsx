@@ -6,6 +6,7 @@ import { AskDialog, type Ask } from "../ask/AskDialog";
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { CheckoutPicker } from "../code/CheckoutPicker";
+import { useCheckoutSessions } from "../code/CheckoutSessions";
 import { CodeTree, type ListingState } from "../code/CodeTree";
 import { CodeViewer, type ViewerContent } from "../code/CodeViewer";
 import type { CodeSelection } from "../code/editor";
@@ -27,6 +28,7 @@ import {
   repoOf,
   statusLetter,
   type CheckoutGroups,
+  type CheckoutSession,
   type DiffLayout,
   type PinState,
   type TreeEntry,
@@ -34,7 +36,7 @@ import {
 import { useNavigation } from "../navigation";
 import { useTerminals } from "../terminal/TerminalProvider";
 import type { CodeChangesAnswer } from "../../../shared/bridge";
-import { containerPathOf, hostPathOf } from "../../../shared/terminal";
+import { containerPathOf, hostPathOf, type TerminalRoots } from "../../../shared/terminal";
 
 /** Where the last repository and checkout picked are kept, so the tab reopens on them. */
 const REPO_KEY = "jkb.app.code.repo";
@@ -62,7 +64,26 @@ function store(key: string, value: string): void {
 type Repos = { readonly kind: "loading" } | { readonly kind: "listed"; readonly names: readonly string[] } | { readonly kind: "failed"; readonly error: string };
 
 /** A repository's checkouts, or why they could not be listed. */
-type Checkouts = { readonly kind: "loading" } | { readonly kind: "listed"; readonly groups: CheckoutGroups } | { readonly kind: "failed"; readonly error: string };
+type Checkouts =
+  | { readonly kind: "loading" }
+  | { readonly kind: "listed"; readonly answer: Exclude<WorktreesAnswer, { readonly state: "error" }>; readonly repoDir: string }
+  | { readonly kind: "failed"; readonly error: string };
+
+/**
+ * A repository's checkouts as the picker groups them, each detached one named by the task a session
+ * in it works on (`sessions`, published by the Sessions tab). A folder that is not a repository is
+ * still read: it is its own only checkout.
+ */
+function groupsOf(
+  answer: Exclude<WorktreesAnswer, { readonly state: "error" }>,
+  repoDir: string,
+  roots: TerminalRoots,
+  sessions: readonly CheckoutSession[],
+): CheckoutGroups {
+  return answer.state === "no_repo"
+    ? { ...NO_CHECKOUTS, own: { path: repoDir, name: baseName(repoDir), detail: "not a repository", landed: null, main: true } }
+    : checkoutGroups(answer, roots, sessions);
+}
 
 /**
  * The changed files of the checkout open, or why there are none to show; `epoch` is the reading the
@@ -161,13 +182,9 @@ export function CodeTab(): React.JSX.Element {
         if (!r.ok) return setCheckouts({ kind: "failed", error: r.error });
         const answer: WorktreesAnswer = r.value;
         if (answer.state === "error") return setCheckouts({ kind: "failed", error: answer.message });
-        // A folder that is not a repository is still read: it is its own only checkout.
-        const groups: CheckoutGroups =
-          answer.state === "no_repo"
-            ? { ...NO_CHECKOUTS, own: { path: repoDir, name: baseName(repoDir), detail: "not a repository", landed: null, main: true } }
-            : checkoutGroups(answer, roots);
-        setCheckouts({ kind: "listed", groups });
-        const choices = allChoices(groups);
+        setCheckouts({ kind: "listed", answer, repoDir });
+        // Which checkouts there are does not depend on how sessions name them.
+        const choices = allChoices(groupsOf(answer, repoDir, roots, []));
         // The checkout open stays open (a Refresh); else the one last picked, else the first.
         const remembered = stored(CHECKOUT_KEY);
         const has = (path: string | undefined): boolean => choices.some((c) => c.path === path);
@@ -321,7 +338,11 @@ export function CodeTab(): React.JSX.Element {
   }, []);
 
   // The agent copies' fold, as the operator last left it for this repository: folded at first.
-  const groups = checkouts.kind === "listed" ? checkouts.groups : NO_CHECKOUTS;
+  const sessions = useCheckoutSessions();
+  const groups = useMemo(
+    () => (checkouts.kind === "listed" && roots !== undefined ? groupsOf(checkouts.answer, checkouts.repoDir, roots, sessions) : NO_CHECKOUTS),
+    [checkouts, roots, sessions],
+  );
   const [agentsOpenBy, setAgentsOpenBy] = useState<ReadonlyMap<string, boolean>>(new Map());
   const agentsOpen = repo === undefined ? false : (agentsOpenBy.get(repo) ?? stored(agentsOpenKey(repo)) === "open");
   const pickAgentsOpen = useCallback(
