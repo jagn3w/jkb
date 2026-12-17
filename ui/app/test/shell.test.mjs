@@ -574,7 +574,7 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
        work: renderToString(<WorkPage card={f.card} selected={undefined} onSelect={() => {}} onDesign={() => {}} onTimeline={() => {}} />),
        rules: renderToString(<AgentsRules card={f.card} onTask={() => {}} onChanged={async () => {}} />),
        rail: renderToString(<NeedsRail session={f.row.session} rail={railOf({ session: f.row.session, open: [], ended: [], unseen: () => false, card: f.card })} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
-       empty: renderToString(<NeedsRail session={f.row.session} rail={{ requests: [], tasks: [], failures: [], count: 0 }} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
+       empty: renderToString(<NeedsRail session={f.row.session} rail={{ requests: [], tasks: [], failures: [], count: 0, running: [], recent: [], more: 0 }} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
        more: renderToString(<MoreSessions live={[]} stale={[{ ...f.row, session: "quiet", seenAt: Date.UTC(2026, 8, 28, 12) }]} groups={[{ label: "Today", rows: [{ ...f.row, session: "e", live: false, endedAt: 1, endReason: "gone", cwd: "/gone" }] }]} older={[]} cards={new Map()} places={new Map([["/gone", { ok: false, gone: true }]])} name={() => "Ended one"} truncated={false} onFurther={() => {}} onPick={() => {}} onClose={() => {}} />),
        review: renderToString(<ReviewRun request={f.request} onClose={() => {}} />),
      });`,
@@ -661,7 +661,8 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     // The header: one line — name · role summary · branch · "N need you" — then the ⋯ menu. No task
     // rows, no History button: those are sub-tabs now.
     // Its one running subagent is an implementer, so the count names the type.
-    assert.match(out.header, /coordinator, 1 implementer running, design-reviewed/);
+    // The role and its running helpers, then the session's own strategy, explained on its own.
+    assert.match(out.header, /coordinator, 1 implementer running<\/button><span class="sep">·<\/span><span class="explained"[^>]*>design-reviewed<span/);
     assert.match(out.header, /<code class="session-branch">task\/parser<\/code>/, "the checkout's own branch");
     assert.match(out.header, /<span class="needs-text"><span class="explained" tabindex="0" aria-describedby="[^"]+">2 need you/);
     assert.match(out.header, /needs your input/);
@@ -693,7 +694,7 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     assert.match(out.work, /<code>swarm-task\/g<\/code><span class="muted"> · <span class="explained" tabindex="0" aria-describedby="[^"]+">implementer working ←<span id="[^"]+" class="explain-text"/, "the group's state explains itself");
     assert.match(out.work, /●[\s\S]*Write the parser[\s\S]*implementing[\s\S]*implementer ←[\s\S]*waits on The lexer/);
     assert.match(out.work, /○[\s\S]*Bound only/);
-    assert.match(out.work, /Not landing anywhere yet[\s\S]*Approve me[\s\S]*awaiting design approval[\s\S]*waiting on you<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span>: approve its design/);
+    assert.match(out.work, /Not landing anywhere yet[\s\S]*Approve me[\s\S]*awaiting your design approval[\s\S]*waiting on you<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span>: approve its design/);
     assert.match(out.work, /class="phase-bar"(?:(?!<\/span><\/span>)[\s\S])*data-done="true"/, "the bar marks the steps done");
     // Agents & rules: each fact once. One strategy block for three tasks, "you" in plain ink.
     assert.match(out.rules, /<summary>design-reviewed · 3 tasks · this session<\/summary>/);

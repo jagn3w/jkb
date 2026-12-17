@@ -342,34 +342,34 @@ test("the header counts only the subagents running; Agents & rules folds the fin
     agents: [agent(), done("old", NOW - 60 * MIN), sub("busy", { ended_ms: null }), done("new", NOW - MIN), sub("legacy")],
     holds: [hold("a")],
   };
-  assert.equal(ws.roleSummary(card), "coordinator, 2 agents running, design-reviewed", "a field an older jkb leaves out reads as running");
+  assert.equal(ws.roleSummary(card, "design-reviewed"), "coordinator, 2 agents running, design-reviewed", "a field an older jkb leaves out reads as running");
   assert.deepEqual(ws.runningAgents(card.agents).map((a) => a.agent_id), ["busy", "legacy"], "the main agent is never one of them");
   assert.deepEqual(ws.finishedAgents(card.agents).map((a) => a.agent_id), ["new", "old"], "the newest end first");
-  assert.equal(ws.roleSummary({ agents: [agent(), done("x", NOW), done("y", NOW)], holds: [hold("a")] }), "coordinator, design-reviewed", "none running: no count at all");
-  assert.equal(ws.roleSummary({ agents: [agent(), sub("x")], holds: [] }), "coordinator, 1 agent running");
+  assert.equal(ws.roleSummary({ agents: [agent(), done("x", NOW), done("y", NOW)], holds: [hold("a")], strategy: null }, "design-reviewed"), "coordinator, design-reviewed", "none running: no count at all");
+  assert.equal(ws.roleWords({ agents: [agent(), sub("x")], holds: [] }), "coordinator, 1 agent running");
   // Operator report 2026-12-12: the header names what every running subagent shares -- the role its
   // real type (`jkb-implementer`) maps to, not the type itself.
   const impl = (id, over = {}) => sub(id, { agent_type: "jkb-implementer", role: "implementer", role_from: "agent_type", ...over });
   const rev = (id) => sub(id, { agent_type: "jkb-reviewer", role: "reviewer", role_from: "agent_type" });
   assert.equal(
-    ws.roleSummary({ agents: [agent(), impl("a"), impl("b"), impl("c"), impl("d"), done("r", NOW)], holds: [] }),
+    ws.roleWords({ agents: [agent(), impl("a"), impl("b"), impl("c"), impl("d"), done("r", NOW)], holds: [] }),
     "coordinator, 4 implementers running",
     "a finished, untyped subagent does not mix them",
   );
-  assert.equal(ws.roleSummary({ agents: [agent(), impl("a")], holds: [] }), "coordinator, 1 implementer running");
-  assert.equal(ws.roleSummary({ agents: [agent(), rev("a"), rev("b")], holds: [] }), "coordinator, 2 reviewers running");
-  assert.equal(ws.roleSummary({ agents: [agent(), impl("a"), rev("b")], holds: [] }), "coordinator, 2 agents running", "mixed roles");
+  assert.equal(ws.roleWords({ agents: [agent(), impl("a")], holds: [] }), "coordinator, 1 implementer running");
+  assert.equal(ws.roleWords({ agents: [agent(), rev("a"), rev("b")], holds: [] }), "coordinator, 2 reviewers running");
+  assert.equal(ws.roleWords({ agents: [agent(), impl("a"), rev("b")], holds: [] }), "coordinator, 2 agents running", "mixed roles");
   assert.equal(
-    ws.roleSummary({ agents: [agent(), impl("a"), impl("b", { agent_type: "general-purpose" })], holds: [] }),
+    ws.roleWords({ agents: [agent(), impl("a"), impl("b", { agent_type: "general-purpose" })], holds: [] }),
     "coordinator, 2 implementers running",
     "one role from two types is still that role",
   );
   assert.equal(
-    ws.roleSummary({ agents: [agent(), sub("a", { agent_type: "Explore" }), sub("b", { agent_type: "Explore" })], holds: [] }),
+    ws.roleWords({ agents: [agent(), sub("a", { agent_type: "Explore" }), sub("b", { agent_type: "Explore" })], holds: [] }),
     "coordinator, 2 Explores running",
     "unmapped, the shared type names them",
   );
-  assert.equal(ws.roleSummary({ agents: [agent(), impl("a"), sub("b")], holds: [] }), "coordinator, 2 agents running", "an untyped one mixes them");
+  assert.equal(ws.roleWords({ agents: [agent(), impl("a"), sub("b")], holds: [] }), "coordinator, 2 agents running", "an untyped one mixes them");
   const pane = fs.readFileSync(path.join(renderer, "sessions", "AgentsRules.tsx"), "utf8");
   assert.match(pane, /\{\[\.\.\.\(main === undefined \? \[\] : \[main\]\), \.\.\.running\]\.map/, "the grid lists the main agent and the running ones");
   assert.match(pane, /<details className="agents-finished">[\s\S]*?\{finished\.length\} finished/, "the finished ones fold under one line");
@@ -377,8 +377,8 @@ test("the header counts only the subagents running; Agents & rules folds the fin
 
 test("the header and Agents & rules word the facts session.summary carries, the operator as you", () => {
   const card = { agents: [agent(), agent({ agent_id: "x", agent_type: "implementer", role: "implementer", role_from: "agent_type" }), agent({ agent_id: "y" })], holds: [hold("a"), hold("b")] };
-  assert.equal(ws.roleSummary(card), "coordinator, 2 agents running, design-reviewed");
-  assert.equal(ws.roleSummary({ agents: [], holds: [] }), "no role");
+  assert.equal(ws.roleSummary(card, "design-reviewed"), "coordinator, 2 agents running, design-reviewed");
+  assert.equal(ws.roleWords({ agents: [], holds: [] }), "no role");
   assert.equal(ws.holdLine, undefined, "the \"title — phase\" line is gone: tasks are drawn as rows");
   assert.deepEqual(ws.toggleWho({ roles: ["operator", "coordinator"] }), [{ name: "you", you: true }, { name: "coordinator", you: false }]);
   assert.equal(ws.roleFromWords(agent()), "the container credential, checked on each call");
@@ -562,4 +562,21 @@ test("finished tasks fold closed, one line each, with no glyph, claim or phase b
   assert.match(html, /<summary>.*>23(?:<!-- -->)? finished</, "it counts the finished tasks");
   assert.equal(html.match(/class="finished-row"/g)?.length, 23);
   assert.equal(html.match(/a resume picks it up/g)?.length, 2, "the ended session's claimed open tasks are a resume's");
+});
+
+test("the header names the session's own strategy and how many of its open tasks differ, never a join", () => {
+  // Operator screenshot 2026-12-18: "agent-designs-agent-lands@1 + design-reviewed".
+  const strat = (name, from = "default") => ({ ...hold("x").strategy, name, from });
+  const holds = [
+    hold("a", { strategy: strat("autonomous", "session") }),
+    hold("b", { strategy: strat("design-reviewed") }),
+    hold("c", { strategy: strat("design-reviewed"), phase: "landed", status: "done" }),
+    hold("d", { strategy: null, unreadable: "a newer jkb's spec" }),
+  ];
+  const card = { agents: [agent()], holds, strategy: "autonomous" };
+  assert.equal(ws.strategyWords(card, "design-reviewed"), "autonomous, 2 tasks differ", "the picker's choice; an unreadable one counts; a landed one does not");
+  assert.deepEqual(ws.strategyDiffers(card, "design-reviewed").map((h) => h.uid), ["b", "d"]);
+  assert.equal(ws.strategyWords({ holds, strategy: null }, "design-reviewed"), "design-reviewed, 2 tasks differ", "no choice: the app default's name");
+  assert.equal(ws.strategyWords({ holds: [holds[1], holds[2]], strategy: null }, "design-reviewed"), "design-reviewed", "none differing: no count");
+  assert.equal(ws.roleSummary(card, "design-reviewed"), "coordinator, autonomous, 2 tasks differ");
 });

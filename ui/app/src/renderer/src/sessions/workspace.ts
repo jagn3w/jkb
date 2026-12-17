@@ -351,19 +351,52 @@ export function strategiesOf(holds: readonly Hold[]): readonly StrategyFacts[] {
 }
 
 /**
- * The header's role summary: "coordinator, 4 implementers running, design-reviewed" when every running
- * subagent has one type, else "coordinator, 2 agents running, design-reviewed".
+ * The header's role summary: the role and the running helpers (`roleWords`), then the session's own
+ * strategy with how many of its open tasks run another (`strategyWords`): "coordinator, 4
+ * implementers running, design-reviewed, 2 tasks differ".
  */
-export function roleSummary(card: Pick<SessionCard, "agents" | "holds">): string {
+export function roleSummary(card: Pick<SessionCard, "agents" | "holds" | "strategy">, defaultName?: string): string {
+  return [roleWords(card), strategyWords(card, defaultName)].join(", ");
+}
+
+/**
+ * The role and the running helpers: "coordinator, 4 implementers running" when every running subagent
+ * has one type, else "coordinator, 2 agents running".
+ */
+export function roleWords(card: Pick<SessionCard, "agents">): string {
   const main = mainAgent(card.agents);
   // Only the subagents running now: every one the session ever started made "40 agents" of a session
   // running none (operator, 2026-12-12).
   const running = runningAgents(card.agents);
   const parts = [main?.role ?? "no role"];
   if (running.length > 0) parts.push(runningWords(running));
-  const strategies = strategiesOf(card.holds).map((s) => s.name);
-  if (strategies.length > 0) parts.push(strategies.join(" + "));
   return parts.join(", ");
+}
+
+/** The session's own strategy: the one the operator picked for it, else the app default's name. */
+export function ownStrategy(card: Pick<SessionCard, "strategy">, defaultName?: string): string {
+  return card.strategy ?? defaultName ?? "app default";
+}
+
+/**
+ * The open tasks of the session that run a strategy other than its own (`ownStrategy`), in hold
+ * order: each with the strategy it runs, or `null` when that cannot be read (which counts as
+ * differing). Finished tasks ran what they ran and are not counted.
+ */
+export function strategyDiffers(card: Pick<SessionCard, "holds" | "strategy">, defaultName?: string): readonly Hold[] {
+  const own = ownStrategy(card, defaultName);
+  const finished = (h: Hold): boolean => h.phase === "landed" || h.phase === "cancelled" || h.status === "done" || h.status === "cancelled";
+  return card.holds.filter((h) => !finished(h) && (h.strategy === null || h.strategy.name !== own));
+}
+
+/**
+ * The header's strategy words: the session's own strategy, then how many open tasks run another —
+ * "design-reviewed, 2 tasks differ" — never a join of every task's strategy.
+ */
+export function strategyWords(card: Pick<SessionCard, "holds" | "strategy">, defaultName?: string): string {
+  const own = ownStrategy(card, defaultName);
+  const n = strategyDiffers(card, defaultName).length;
+  return n === 0 ? own : `${own}, ${n === 1 ? "1 task differs" : `${n} tasks differ`}`;
 }
 
 /**

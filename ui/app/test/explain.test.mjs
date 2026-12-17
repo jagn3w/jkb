@@ -151,6 +151,14 @@ test("every key the renderer asks explain.ts for exists", () => {
 
 /** Samples for the explanations that take facts; anything else is called with plain words. */
 const SAMPLES = {
+  "sessions.strategy": [["design-reviewed", []], ["design-reviewed", [{ title: "Fix the parser", runs: "autonomous", why: "pinned by you" }, { title: "Old task", runs: null, why: "a newer jkb's strategy" }]]],
+  "sessions.branchRead": [[60_000, false], [60_000, true]],
+  "sessions.branchSeen": [[undefined], [{ at: 60_000, current: true }], [{ at: 60_000, current: false }]],
+  "history.outside": [[1], [12]],
+  "history.hiddenLanes": [[1], [30]],
+  "history.folded": [[3, ["Fix the parser", "Test the parser", "Ship it"]]],
+  "history.lane": [["Fix the parser"]],
+  "work.rowPhase": [[true, "implement", null], [false, "implement", "design-reviewed"]],
   "sessions.badge": [["terminal", { kind: "count", n: 2, alert: true }], ["work", { kind: "count", n: 1, alert: true }], ["history", { kind: "dot" }]],
   "requests.checked": [[{ confirmed: false, checkedAt: 0, computedAt: 0 }], [{ confirmed: true, checkedAt: 60_000, computedAt: 0 }], [{ confirmed: true, checkedAt: 0, computedAt: 0 }]],
   "history.chipLabels": [[{ moves: "Moves", reviews: "Reviews", runs: "Runs", prompts: "Prompts", problems: "Problems" }, ["moves", "reviews", "runs", "prompts", "problems"]]],
@@ -177,7 +185,12 @@ const SAMPLES = {
   "history.processes": [[3400, 3400], [2, 1], [3, 0], [0, 3]],
   "history.muted": [[null], [{ started: 3400, ended: 3400 }]],
   "history.event": [["Ran ./scripts/check.sh — exit 1 in 2m"], ["Task A moved to review."]],
-  "sessions.name": [[{ rung: "task", uid: "t", title: "x", more: 2 }, "Write the parser"], [{ rung: "operator", name: "n" }, "n"]],
+  "sessions.name": [
+    [{ rung: "task", uid: "t", title: "x", more: 2 }, "Write the parser"],
+    [{ rung: "operator", name: "n" }, "n"],
+    [{ rung: "work", onto: "fleet/batch", pr: 87, plan: { uid: "plan:p", title: "Sessions feedback" }, groups: 5, open: 2 }, "fleet/batch (PR #87) · 2 of 5 groups open", [{ onto: "fleet/old", landed: 3, pr: 80 }]],
+    [{ rung: "work", onto: null, pr: null, plan: { uid: "plan:p", title: "Sessions feedback" }, groups: 2, open: 0 }, "Plan: Sessions feedback · 2 groups"],
+  ],
   "container.imageId": [["sha256:0123456789abcdef"]],
   "container.source": [["0123456789abcdef"], [null]],
   "container.args": [["a1b2c3", "d4e5f6"], [null, "d4e5f6"]],
@@ -445,6 +458,28 @@ test("the card stands under what it explains, above it when there is no room bel
   const tall = { width: 300, height: 790 };
   const t = hover.placeCard(box(10, 400), tall, view);
   assert.ok(t.top >= 0 && t.top + 790 <= 800, "a card taller than either side still stays in the window");
+});
+
+test("a multi-line explanation stands its card by the line under the pointer, never over the heading after it", () => {
+  // Operator screenshot 2026-12-18: the Work tab's landed paragraph's card stood under the whole
+  // paragraph, over the next heading.
+  const view = { width: 1000, height: 800 };
+  const size = { width: 300, height: 60 };
+  const line = (top) => ({ left: 100, top, right: 600, bottom: top + 16 });
+  const lines = [line(100), line(116), line(132)];
+  const whole = { left: 100, top: 100, right: 600, bottom: 148 };
+  assert.deepEqual(
+    hover.placeCard(whole, size, view, { lines, pointer: { x: 200, y: 105 } }),
+    { left: 100, top: 116 + hover.CARD_GAP },
+    "under line 1: not under line 3, and not above line 1 while there is room below",
+  );
+  assert.equal(hover.placeCard(whole, size, view, { lines, pointer: { x: 200, y: 140 } }).top, 148 + hover.CARD_GAP, "the pointer on line 3: under it");
+  assert.equal(hover.placeCard(whole, size, view, { lines }).top, 116 + hover.CARD_GAP, "on focus, the first line");
+  assert.equal(hover.placeCard(whole, size, view, { lines, pointer: { x: 0, y: 123 } }).top, 132 + hover.CARD_GAP, "between lines: the nearest");
+  const one = { left: 100, top: 100, right: 300, bottom: 116 };
+  assert.deepEqual(hover.placeCard(one, size, view, { lines: [one], pointer: { x: 150, y: 108 } }), hover.placeCard(one, size, view), "one line places as before");
+  const card = fs.readFileSync(path.join(renderer, "ExplainCard.tsx"), "utf8");
+  assert.match(card, /getClientRects\(\)/, "the card is handed the anchor's line boxes");
 });
 
 // ---- no native tooltips ---------------------------------------------------------------------------------

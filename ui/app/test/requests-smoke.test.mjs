@@ -3,9 +3,9 @@
 //! needs-you rail shows the request as its command, escaped, and where it runs; *Review & run* opens
 //! the full review in a request sub-tab of its own ("exec-1 · review", after Agents & rules), where Run stays disabled while main cannot say what would run
 //! (here: the directory is not on this machine) and Decline asks for a note before it sends anything;
-//! a failure not yet opened is in the rail with its exit code and dot, a run that succeeded is not
-//! (it is read in the History sub-tab), and opening the failure shows its output and takes it out of
-//! the rail.
+//! a failure not yet opened is in the rail with its exit code and dot, a run that succeeded is listed
+//! below it with no dot (uncounted, reopenable), and opening the failure shows its output and moves it
+//! from the failures to the recent runs.
 //
 // The app talks to a stand-in `jkb serve` on loopback (lifecycle-smoke.test.mjs's pattern) answering
 // `hello`, the registry (`session.list`, `notify.open_sessions`), `exec.list` (every session's, and one
@@ -181,7 +181,7 @@ test("Review & run shows the full argv; Run stays disabled; Decline needs a note
   assert.equal(await pane.locator(".needs-rail").getAttribute("inert"), null);
 });
 
-test("the rail holds an unopened failure, with its exit code and dot, until its output is opened; a success is not there", { skip }, async () => {
+test("the rail holds an unopened failure, with its exit code and dot, until its output is opened; a success is below, uncounted", { skip }, async () => {
   const pane = page.locator("#pane-sessions");
   // The rail is beside the Terminal sub-tab: shown first, so no page covers it (whatever the last
   // test left open).
@@ -191,12 +191,20 @@ test("the rail holds an unopened failure, with its exit code and dot, until its 
   assert.match(await failed.textContent(), /exit 2/);
   assert.equal(await failed.locator(".history-status").getAttribute("data-alert"), "true");
   assert.equal(await failed.locator(".needs-dot").count(), 1);
-  assert.equal(await pane.getByRole("button", { name: "Output of exec-2" }).count(), 0, "a run that succeeded needs nothing of you: it is read in History");
+  // A run that succeeded needs nothing of you: it is listed below what does, with no dot, so it can be
+  // reopened from here (operator, 2026-12-17: a closed request's tab left no way back to it).
+  const recent = pane.getByRole("list", { name: "Running and recent runs" });
+  const succeeded = recent.getByRole("button", { name: "Output of exec-2" });
+  await succeeded.waitFor();
+  assert.equal(await succeeded.locator(".needs-dot").count(), 0);
+  assert.equal(await recent.getByRole("button", { name: "Output of exec-3" }).count(), 0, "an unseen failure is listed once, above");
   await failed.click();
   // Its output opens in a request sub-tab of its own.
   const output = pane.getByRole("tabpanel", { name: "exec-3 · output" });
   await output.locator(".exec-pre", { hasText: "the check failed" }).waitFor();
-  await failed.waitFor({ state: "detached" });
+  // Seen, it leaves the failures and joins the recent runs, still reopenable.
+  await pane.getByRole("list", { name: "Failed runs you have not opened" }).waitFor({ state: "detached" });
+  await recent.getByRole("button", { name: "Output of exec-3" }).waitFor();
   const kept = await page.evaluate(() => JSON.parse(window.localStorage.getItem("jkb.app.exec.opened") ?? "{}"));
   assert.deepEqual(kept.ids, ["exec-3"], "opened is the window's own record");
 });

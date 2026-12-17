@@ -100,9 +100,27 @@ export const EXPLAIN = {
     branches:
       "This session's checkout was not read, and its tasks are on these branches. One of them is not the session's branch: a coordinator's tasks land one after another.",
     branch: "The git branch checked out where this session runs.",
+    /** The branch, with when it was read: re-read on every refresh, and every 30 s for the session shown. */
+    branchRead: (at: number, failed: boolean) =>
+      failed
+        ? `The git branch last seen checked out where this session runs, read at ${clock(at)}. Reading it again failed: its directory may be gone, so it may have changed since.`
+        : `The git branch checked out where this session runs, read at ${clock(at)}. It is read again on every refresh, and every 30 seconds while this session is shown.`,
+    /** The branch's card: when it was read, and whether that read failed; plain when it was never timed. */
+    branchSeen: (seen: { readonly at: number; readonly current: boolean } | undefined) =>
+      seen === undefined ? EXPLAIN.sessions.branch : EXPLAIN.sessions.branchRead(seen.at, !seen.current),
+    /** The session's strategy, and its open tasks that run another. */
+    strategy: (own: string, differ: readonly { readonly title: string; readonly runs: string | null; readonly why: string }[]) =>
+      `This session's strategy is ${own}: what its unlanded tasks and the tasks it takes on from now get. ${
+        differ.length === 0
+          ? "Every open task of it runs that one."
+          : `${count(differ.length, "open task runs", "open tasks run")} another: ${differ
+              .map((d) => (d.runs === null ? `${d.title} (its strategy cannot be read: ${d.why})` : `${d.title} runs ${d.runs} (${d.why})`))
+              .join("; ")}.`
+      } Finished tasks ran what they ran and are not counted.`,
     role: "Opens Agents & rules: the role this session acts as, how many helper agents are running now (named by their kind when they are all one kind, like implementers), and the strategy its tasks follow. A helper runs from when it starts until it finishes, and runs again if it is sent more work after that. Helpers that have finished are listed there, folded.",
     /** Where a session's name came from (Rust picks the source; this only says which). */
-    name: (n: SessionName, shown: string) => `${shown}${/[.!?)]$/.test(shown) ? "" : "."} ${nameSource(n)}`,
+    name: (n: SessionName, shown: string, landings: readonly { readonly onto: string | null; readonly landed: number; readonly pr: number | null }[] = []) =>
+      `${shown}${/[.!?)]$/.test(shown) ? "" : "."} ${nameSource(n)}${n.rung === "work" && landings.length > 0 ? ` ${EXPLAIN.sessions.landedBranches(landings)}` : ""}`,
     needWords: "What Claude in this terminal is waiting for, as it reported it: your answer to a question, or your permission to use a tool.",
     lastStep:
       "The last time this session or its agents moved a task, recorded a review, or filed a run request. Typing and tool calls in the terminal don't count.",
@@ -153,6 +171,11 @@ export const EXPLAIN = {
     glyph: "● this session has claimed the task, so it is its work. ○ one of its agents works on it, and the session has not claimed it.",
     you: "Its current step is a decision only you can make under its strategy: approving its design, or landing it.",
     landed: "Tasks that have finished, landed or cancelled, folded away so the open work comes first. Open it to list them, one line each; a title opens that task.",
+    earlier:
+      "Open tasks this session does not hold now: no claim, and the only agents of it that worked on them have finished, such as a designer of an earlier run whose design waits for approval. They are listed apart so they are not read as this session's work; nothing here releases or changes them.",
+    notStarted: "Its design is approved and nobody has started building it: this session holds no claim on it and no agent of it works on it.",
+    /** A row's phase words: not started, else the step it is at. */
+    rowPhase: (notStarted: boolean, phase: string, workflow: string | null) => (notStarted ? EXPLAIN.work.notStarted : EXPLAIN.work.phase(phase, workflow)),
     end: (end: string) =>
       end === "cancelled" ? "Cancelled: this task will not be done." : "Landed: this task's work is in its landing branch.",
     resume: "No agent works on this task now: the session that claimed it has ended. Resume this session and it picks the task up.",
@@ -208,6 +231,15 @@ export const EXPLAIN = {
     views:
       "The same events three ways. Journal: every event, newest first. By task: one block per task. Lanes: one line per task over time, to see when things happened.",
     lanes: "Each mark is one event. Drag across the lanes to list the events of a time range below.",
+    range:
+      "How much of the session's time the lanes show, ending now for a running session or at its last event for an ended one. The axis covers only that range, so recent work fills the width.",
+    outside: (n: number) => `${count(n, "event lies", "events lie")} outside the range shown. All shows the whole session.`,
+    hiddenLanes: (n: number) =>
+      `${count(n, "finished task has", "finished tasks have")} no event in this range and nothing open in its group, so ${n === 1 ? "it gets" : "they get"} no lane. All brings them back.`,
+    folded: (landed: number, titles: readonly string[]) =>
+      `A finished group, folded into one lane with all its events: ${count(landed, "task", "tasks")} finished. ${titles.join("; ")}. Click to show a lane for each.`,
+    zoom: "Shows only the time range you selected, across the whole width.",
+    lane: (title: string) => `${title}${/[.!?)]$/.test(title) ? "" : "."} Click to show only this task's events.`,
     chips: {
       moves: "A task moving between steps or statuses, and the session claiming tasks.",
       reviews: "Review rounds recorded on a task, and reviews waived.",
@@ -237,6 +269,9 @@ export const EXPLAIN = {
     status: "How the run ended: its exit code, or the signal that stopped it. Exit 0 is success.",
     took: "How long the run took, from start to end.",
     elsewhere: "Run requests other sessions are waiting on. The link opens the oldest one's session.",
+    railRuns:
+      "This session's running requests and its most recent finished ones, wherever they run. They need nothing of you and are not counted; a row opens its output, even after you closed its tab.",
+    showMore: "Lists twenty more of this session's finished requests, going back through its whole history.",
     /** The preview's "checked 14:02": what that check covered. */
     checked: (c: { readonly confirmed: boolean; readonly checkedAt: number; readonly computedAt: number }) => {
       const checked = clock(c.checkedAt);
@@ -520,6 +555,14 @@ export function nameSource(n: SessionName): string {
   switch (n.rung) {
     case "operator":
       return "The name you gave this session. Rename it from the ⋯ menu; an empty name goes back to the name it would have had.";
+    case "work":
+      return `Named by the work it coordinates: its tasks fall in ${n.groups} groups${n.open > 0 ? `, ${n.open} still open` : ""}, ${
+        n.onto !== null
+          ? `landing on ${n.onto}${n.pr === null ? "" : `, which reaches main through pull request #${n.pr}`}${n.plan === null ? "" : `, in the plan ${n.plan.title}`}`
+          : n.plan !== null
+            ? `in the plan ${n.plan.title}`
+            : "with no landing branch recorded"
+      }. The name follows the work as it moves to another branch. Rename it from the ⋯ menu to call it something else.`;
     case "task":
       return n.more > 0
         ? `Named after the task it claims, with ${n.more} more it claims too. Rename it from the ⋯ menu to call it something else.`

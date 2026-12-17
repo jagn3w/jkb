@@ -574,11 +574,17 @@ export interface LaneMark {
 }
 
 export interface Lane {
-  /** `null`: the session's own lane. */
+  /** What the lane is keyed by: its task, `group:<group>` for a folded group, `session` for the session's own. */
+  readonly key: string;
+  /** The task it filters to; `null`: the session's own lane, or a folded group. */
   readonly uid: string | null;
   readonly title: string;
   readonly held: boolean;
   readonly marks: readonly LaneMark[];
+  /** The group it is drawn under (`Hold.group`), when lanes are grouped. */
+  readonly group: string | null;
+  /** A finished group folded into this one lane: its tasks, and how many of them landed. */
+  readonly folded: { readonly titles: readonly string[]; readonly landed: number } | null;
 }
 
 export interface LaneTick {
@@ -598,6 +604,10 @@ export interface Lanes {
   readonly end_ms: number;
   readonly ticks: readonly LaneTick[];
   readonly days: readonly DayBand[];
+  /** How many rows lie outside the range drawn. */
+  readonly outside: number;
+  /** How many finished tasks get no lane: no mark in the range, and nothing open in their group. */
+  readonly hidden: number;
 }
 
 /** The most hour ticks an axis draws: a longer span ticks every 2, 3, 6, 12 or 24 hours. */
@@ -605,20 +615,153 @@ export const MAX_TICKS = 12;
 const HOUR_MS = 60 * 60 * 1000;
 const TICK_STEPS_H = [1, 2, 3, 6, 12, 24] as const;
 
+/** How much of a session the lanes show: the last 6 hours, 24 hours, 3 days, or all of it. */
+export type LaneRange = "6h" | "24h" | "3d" | "all";
+/** The ranges offered, in order; the default is `DEFAULT_LANE_RANGE`. */
+export const LANE_RANGES: readonly LaneRange[] = ["6h", "24h", "3d", "all"];
+export const DEFAULT_LANE_RANGE: LaneRange = "24h";
+const RANGE_MS: Readonly<Record<Exclude<LaneRange, "all">, number>> = { "6h": 6 * HOUR_MS, "24h": 24 * HOUR_MS, "3d": 72 * HOUR_MS };
+
+/** A range the window remembered, or the default for anything else. */
+export function laneRange(stored: string | null | undefined): LaneRange {
+  return (LANE_RANGES as readonly string[]).includes(stored ?? "") ? (stored as LaneRange) : DEFAULT_LANE_RANGE;
+}
+
+/** What lanes are grouped by: a session's holds, as `session.summary` carries them. */
+export interface LaneHold {
+  readonly uid: string;
+  readonly title: string;
+  /** `Hold.group`: the Work tree's key. */
+  readonly group: string;
+  readonly phase: string | null;
+  readonly status: string | null;
+}
+
+/** How `lanesOf` draws: over a range of the session's time, and grouped by its holds' groups. */
+export interface LanesOptions {
+  /**
+   * The range: a named one, ending at `now_ms` for a live session (`live`) and at the newest row for
+   * an ended one, never starting before the oldest row; or an explicit window (a zoom). Absent: all
+   * of it, as a task's or plan's timeline is drawn.
+   */
+  readonly range?: LaneRange | { readonly from_ms: number; readonly to_ms: number };
+  /** The session is live: a named range ends now. */
+  readonly live?: boolean;
+  /** Group the lanes by these holds' groups, folding finished groups. Absent: one lane per task. */
+  readonly groups?: readonly LaneHold[];
+  /** The folded groups the operator opened. */
+  readonly opened?: ReadonlySet<string>;
+}
+
+/** Whether a hold's task has finished: the Work view's rule. */
+function finishedHold(h: Pick<LaneHold, "phase" | "status">): boolean {
+  return h.phase === "landed" || h.phase === "cancelled" || h.status === "done" || h.status === "cancelled";
+}
+
+/** Whether a task finished, by the hold when there is one, else by its status now. */
+function finishedTask(uid: string, holds: ReadonlyMap<string, LaneHold>, tasks: readonly SessionTask[]): boolean {
+  const h = holds.get(uid);
+  if (h !== undefined) return finishedHold(h);
+  const status = tasks.find((t) => t.uid === uid)?.status ?? null;
+  return status === "done" || status === "cancelled";
+}
+
+const newestOf = (l: Pick<Lane, "marks">): number => l.marks.reduce((m, k) => Math.max(m, k.at_ms), Number.NEGATIVE_INFINITY);
+
 /**
- * *Lanes*: one lane per block of [`byTask`], each row a mark, over an axis from the oldest row to
- * `now_ms` with hour ticks (at most [`MAX_TICKS`]) and a band per local day, labelled.
+ * *Lanes*: one lane per block of [`byTask`], each row a mark, over an axis with hour ticks (at most
+ * [`MAX_TICKS`]) and a band per local day, labelled.
+ *
+ * With `o.range`, only that window is drawn: its axis, ticks and bands span the window alone, so recent
+ * work fills the width, and `outside` counts the rows past it. With `o.groups`, lanes are grouped by
+ * `Hold.group` (the Work tree's keys): a group with an open task has one lane per task, open first,
+ * then by newest mark; a group whose every task finished is folded into ONE lane holding all its marks
+ * (unless opened); a finished task with no mark in the window and nothing open in its group gets no
+ * lane (`hidden` counts them). Groups with an open task come first, newest mark first, then folded
+ * groups, newest mark first, then the session's own lane. Nothing here depends on the pointer, so the
+ * order is fixed for a reading.
  */
-export function lanesOf(rows: readonly JournalRow[], tasks: readonly SessionTask[], now_ms: number, offset_min: number): Lanes {
-  const lanes: Lane[] = byTask(rows, tasks).map((b) => ({
+export function lanesOf(rows: readonly JournalRow[], tasks: readonly SessionTask[], now_ms: number, offset_min: number, o: LanesOptions = {}): Lanes {
+  const times = rows.map((r) => r.at_ms);
+  const oldest = times.length === 0 ? now_ms - HOUR_MS : Math.min(...times);
+  const newest = times.length === 0 ? now_ms : Math.max(...times);
+  let start_ms: number;
+  let end_ms: number;
+  if (o.range === undefined || o.range === "all") {
+    start_ms = oldest;
+    end_ms = Math.max(o.live === false ? newest : now_ms, start_ms + HOUR_MS, ...times);
+  } else if (typeof o.range === "object") {
+    start_ms = Math.min(o.range.from_ms, o.range.to_ms);
+    end_ms = Math.max(o.range.from_ms, o.range.to_ms, start_ms + 1);
+  } else {
+    end_ms = o.live === false ? newest : Math.max(now_ms, newest);
+    start_ms = Math.min(end_ms - HOUR_MS, Math.max(oldest, end_ms - RANGE_MS[o.range]));
+  }
+  const inWindow = (r: JournalRow): boolean => o.range === undefined || o.range === "all" || (r.at_ms >= start_ms && r.at_ms <= end_ms);
+  const shown = rows.filter(inWindow);
+  const laneOf = (b: TaskBlock, group: string | null): Lane => ({
+    key: b.uid ?? "session",
     uid: b.uid,
     title: b.title,
     held: b.held,
-    marks: b.rows.map((r) => ({ key: r.key, at_ms: r.at_ms, kind: r.kind, alert: r.alert, text: `${hhmm(r.at_ms, offset_min)} ${rowText(r)}` })),
-  }));
-  const times = rows.map((r) => r.at_ms);
-  const start_ms = times.length === 0 ? now_ms - HOUR_MS : Math.min(...times);
-  const end_ms = Math.max(now_ms, start_ms + HOUR_MS, ...times);
+    group,
+    folded: null,
+    marks: b.rows.filter(inWindow).map((r) => ({ key: r.key, at_ms: r.at_ms, kind: r.kind, alert: r.alert, text: `${hhmm(r.at_ms, offset_min)} ${rowText(r)}` })),
+  });
+  const blocks = byTask(rows, tasks);
+  let lanes: Lane[];
+  let hidden = 0;
+  if (o.groups === undefined) {
+    lanes = blocks.map((b) => laneOf(b, null));
+  } else {
+    const holds = new Map(o.groups.map((h) => [h.uid, h]));
+    const groups = new Map<string, Lane[]>();
+    for (const b of blocks) {
+      if (b.uid === null) continue;
+      const g = holds.get(b.uid)?.group ?? `task:${b.uid}`;
+      groups.set(g, [...(groups.get(g) ?? []), laneOf(b, g)]);
+    }
+    const open: { readonly newest: number; readonly lanes: Lane[] }[] = [];
+    const folded: { readonly newest: number; readonly lane: Lane }[] = [];
+    for (const [g, members] of groups) {
+      const isOpen = (l: Lane): boolean => l.uid !== null && !finishedTask(l.uid, holds, tasks);
+      if (members.some(isOpen)) {
+        const ordered = [...members].sort((a, b) => Number(isOpen(b)) - Number(isOpen(a)) || newestOf(b) - newestOf(a));
+        open.push({ newest: Math.max(...ordered.map(newestOf)), lanes: ordered });
+        continue;
+      }
+      const marked = members.filter((l) => l.marks.length > 0);
+      hidden += members.length - marked.length;
+      if (marked.length === 0) continue;
+      if (o.opened?.has(g) === true) {
+        const ordered = [...marked].sort((a, b) => newestOf(b) - newestOf(a));
+        folded.push({ newest: newestOf(ordered[0] as Lane), lane: ordered[0] as Lane });
+        for (const l of ordered.slice(1)) folded.push({ newest: newestOf(ordered[0] as Lane), lane: l });
+        continue;
+      }
+      const marks = marked.flatMap((l) => l.marks).sort((a, b) => a.at_ms - b.at_ms);
+      const landed = members.filter((l) => {
+        const h = l.uid === null ? undefined : holds.get(l.uid);
+        return h === undefined ? true : h.phase === "landed" || h.status === "done";
+      }).length;
+      const lane: Lane = {
+        key: `group:${g}`,
+        uid: null,
+        title: members.length === 1 ? (members[0] as Lane).title : `${members.length} finished tasks`,
+        held: false,
+        group: g,
+        folded: { titles: members.map((l) => l.title), landed },
+        marks,
+      };
+      folded.push({ newest: newestOf(lane), lane });
+    }
+    open.sort((a, b) => b.newest - a.newest);
+    // A stable sort keeps an opened group's lanes together, in the order pushed.
+    folded.sort((a, b) => b.newest - a.newest);
+    lanes = [...open.flatMap((g) => g.lanes), ...folded.map((f) => f.lane)];
+    const own = blocks.find((b) => b.uid === null);
+    if (own !== undefined) lanes.push(laneOf(own, null));
+  }
   const off = offset_min * 60_000;
   const step = (TICK_STEPS_H.find((h) => (end_ms - start_ms) / (h * HOUR_MS) <= MAX_TICKS) ?? 24) * HOUR_MS;
   const ticks: LaneTick[] = [];
@@ -630,7 +773,7 @@ export function lanesOf(rows: readonly JournalRow[], tasks: readonly SessionTask
     const from = d * DAY_MS - off;
     days.push({ start_ms: Math.max(start_ms, from), end_ms: Math.min(end_ms, from + DAY_MS), label: dayLabel(from, now_ms, offset_min) });
   }
-  return { lanes, start_ms, end_ms, ticks, days };
+  return { lanes, start_ms, end_ms, ticks, days, outside: rows.length - shown.length, hidden };
 }
 
 /** The rows from `from_ms` to `to_ms` (either order, both ends in): a range selected on the lanes. */

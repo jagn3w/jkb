@@ -963,3 +963,25 @@
   padding: 0;
   list-style: none;
 }
+
+/* The rail's running and recent runs: below what needs you, behind a quiet divider. */
+.rail-runs {
+  margin-top: var(--space-3);
+}
+
+.rail-divider {
+  margin: 0 0 var(--space-1);
+  padding-top: var(--space-2);
+  font-size: var(--text-sm);
+  border-top: var(--hairline-width) solid var(--hairline);
+}
+
+/* Earlier work, not held now: apart from the tree, folded. */
+.work-earlier {
+  margin-top: var(--space-3);
+}
+
+.work-earlier > summary {
+  cursor: pointer;
+  color: var(--ink-muted);
+}

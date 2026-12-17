@@ -535,6 +535,14 @@ pub fn triage_step_uid(repo: &str) -> String {
     format!("step:inbox@{repo}")
 }
 
+/// Whether `uid` names a repo's triage plan ([`triage_plan_uid`]): Open work, where tasks with no plan
+/// of their own wait to be triaged — a place, not a piece of work.
+#[must_use]
+pub fn is_triage_plan_uid(uid: &str) -> bool {
+    uid.strip_prefix("plan:open-work@")
+        .is_some_and(|repo| !repo.is_empty())
+}
+
 /// Whether `uid` names a repo's triage step ([`triage_step_uid`]).
 #[must_use]
 pub fn is_triage_step_uid(uid: &str) -> bool {
@@ -1187,6 +1195,26 @@ pub fn step_of(conn: &Connection, task: ItemId) -> Result<Option<ItemId>> {
 /// A database error.
 pub(crate) fn home_of(conn: &Connection, task: ItemId) -> Result<Option<(ItemId, Option<ItemId>)>> {
     Ok(climb(conn, task)?.map(|c| (c.design.0, c.step.map(|(id, _)| id))))
+}
+
+/// The plan task `task` sits under: the plan of its nearest plan step ([`step_of`]), as uid and title
+/// (the first line of the plan's content). `None` for a task under no step, or a step no plan holds.
+///
+/// # Errors
+/// A database error.
+pub fn plan_of(conn: &Connection, task: ItemId) -> Result<Option<TaskRef>> {
+    let Some(step) = step_of(conn, task)? else {
+        return Ok(None);
+    };
+    let Some(plan) = containment::parent(conn, step)? else {
+        return Ok(None);
+    };
+    Ok(item::get(conn, plan)?
+        .filter(|m| m.kind == PLAN_KIND)
+        .map(|m| TaskRef {
+            title: item::title_of(&m),
+            uid: m.uid,
+        }))
 }
 
 /// The plan `step` is a step of, and its number in that plan from 1; `None` for a step no plan

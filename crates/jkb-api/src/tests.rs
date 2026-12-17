@@ -662,6 +662,7 @@ fn samples() -> Vec<Request> {
             after: None,
             before: None,
             newest: false,
+            limit: None,
         },
         Request::TimelineTask {
             uid: "task:x".into(),
@@ -4293,10 +4294,19 @@ fn a_sessions_timeline_pages_newest_first_by_before_and_never_both_ways() {
         json!({"op": "timeline.session", "session": s, "before": "5.exec.1"})
     )
     .is_ok());
+    // A first paint's short page.
+    assert!(call(
+        &b,
+        json!({"op": "timeline.session", "session": s, "newest": true, "limit": 100})
+    )
+    .is_ok());
     for bad in [
         json!({"op": "timeline.session", "session": s, "after": "5.status.1", "newest": true}),
         json!({"op": "timeline.session", "session": s, "after": "5.status.1", "before": "5.exec.1"}),
         json!({"op": "timeline.session", "session": s, "before": "garbage"}),
+        // A limit shortens only a newest-first page.
+        json!({"op": "timeline.session", "session": s, "after": "5.status.1", "limit": 100}),
+        json!({"op": "timeline.session", "session": s, "limit": 100}),
     ] {
         assert_eq!(
             call(&b, bad.clone()).unwrap_err().code,
@@ -4309,6 +4319,7 @@ fn a_sessions_timeline_pages_newest_first_by_before_and_never_both_ways() {
         after: None,
         before: None,
         newest: false,
+        limit: None,
     })
     .unwrap();
     assert_eq!(

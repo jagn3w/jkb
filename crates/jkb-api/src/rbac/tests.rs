@@ -2611,6 +2611,97 @@ fn a_ticketed_start_or_take_claims_as_its_session_or_as_its_own_worktree_session
     assert_eq!(at.holder(&sub_taken), None);
 }
 
+/// A swarm implementer's first jkb call: a `task.start` that keeps its own session's main claim. It
+/// records the branch, repo and land target, binds the subagent to that task, and leaves the claim as
+/// the coordinator's. The same call keeping ANOTHER session's claim is refused with nothing written,
+/// and the bound subagent's start on another task of its group is refused too (it does not hop), so
+/// the group's other tasks are never written by it.
+#[test]
+fn a_ticketed_start_keeps_only_its_own_sessions_claim_and_binds_the_subagent() {
+    let at = Attested::new();
+    let op = &at.kb.op;
+    let place = |branch: &str| json!({ "branch": branch, "repo": "proj", "onto": "fleet/batch" });
+    let main = at.mint("sess-1", None, "t-1");
+    let (lead, member, theirs) = (add(op, "lead"), add(op, "member"), add(op, "theirs"));
+    for uid in [&lead, &member] {
+        ok(
+            &main,
+            json!({ "op": "task.claim", "uid": uid, "owner": "claude-session:sess-1" }),
+        );
+    }
+    ok(
+        op,
+        json!({ "op": "task.claim", "uid": theirs, "owner": "claude-session:sess-2" }),
+    );
+    let facts = |uid: &str| {
+        let uid = uid.to_owned();
+        at.kb
+            .db
+            .read(move |c| {
+                let id = jkb_core::item::id_for_uid(c, &uid)?.expect("task");
+                let tags: Vec<(String, String)> = jkb_core::tag::applications_for(c, &[id])?
+                    .remove(&id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(f, _)| f == "branch" || f == "repo")
+                    .collect();
+                let onto = jkb_core::transition::land_target(c, id)?;
+                let bound: Vec<String> = c
+                    .prepare("SELECT agent_id FROM agent_bindings WHERE item_id = ?1")?
+                    .query_map([id.get()], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok((tags, onto, bound))
+            })
+            .unwrap()
+    };
+
+    let sub = at.mint("sess-1", Some("impl-1"), "t-2");
+    match ok(
+        &sub,
+        json!({ "op": "task.start", "uid": lead, "keep": "claude-session:sess-1",
+                "place": place("swarm-task/x") }),
+    ) {
+        Response::Taken { taken } => assert!(taken),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        at.holder(&lead).as_deref(),
+        Some("claude-session:sess-1"),
+        "the claim stays the coordinator session's"
+    );
+    let (tags, onto, bound) = facts(&lead);
+    assert_eq!(
+        tags,
+        vec![
+            ("branch".to_owned(), "swarm-task/x".to_owned()),
+            ("repo".to_owned(), "proj".to_owned())
+        ]
+    );
+    assert_eq!(onto.as_deref(), Some("fleet/batch"));
+    assert_eq!(bound, vec!["impl-1".to_owned()], "bound by its first write");
+
+    // Another subagent of the same session keeping a claim of another session: refused, and nothing
+    // written — no facet, no land target, and no binding left by the refused call.
+    let other = at.mint("sess-1", Some("impl-2"), "t-3");
+    let e = refused(
+        &other,
+        json!({ "op": "task.start", "uid": theirs, "keep": "claude-session:sess-2",
+                "place": place("swarm-task/y") }),
+    );
+    assert!(e.message.contains("claude-session:sess-2"), "{e:?}");
+    assert_eq!(facts(&theirs), (vec![], None, vec![]));
+    assert_eq!(at.holder(&theirs).as_deref(), Some("claude-session:sess-2"));
+
+    // The bound implementer does not hop to the group's other task.
+    refused(
+        &sub,
+        json!({ "op": "task.start", "uid": member, "keep": "claude-session:sess-1",
+                "place": place("swarm-task/x") }),
+    );
+    assert_eq!(facts(&member), (vec![], None, vec![]));
+    assert_eq!(at.holder(&member).as_deref(), Some("claude-session:sess-1"));
+}
+
 /// A session's strategy is the operator's to choose, as a task's is (`workflow.set`): the container's
 /// credential, a coordinator's grant, the session's own main agent and its subagents are all refused
 /// it — the preview too. A task the session then files runs it; one the operator files does not.

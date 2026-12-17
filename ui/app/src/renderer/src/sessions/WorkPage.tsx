@@ -5,7 +5,7 @@ import { decodeTaskDetail, planOps, type Hold, type SessionCard, type TaskDetail
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { FinishedRows, TaskRowView } from "./TaskRows";
-import { PHASE_WORDS, phaseBar, workTree, type WorkGroup } from "./work";
+import { earlierHolds, PHASE_WORDS, phaseBar, taskRow, workTree, type WorkGroup } from "./work";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
@@ -141,6 +141,7 @@ export function WorkPage({
 }): React.JSX.Element {
   if (card === undefined) return <p className="muted plan-hint">Reading this session&apos;s work…</p>;
   const tree = workTree(card);
+  const earlier = earlierHolds(card).map((h) => taskRow(h, card.agents));
   const held = selected === undefined ? undefined : card.holds.find((h) => h.uid === selected);
   return (
     <div className="work-page" data-detail={held !== undefined || undefined}>
@@ -173,6 +174,18 @@ export function WorkPage({
             )}
           </section>
         ))}
+        {earlier.length > 0 && (
+          <details className="work-earlier">
+            <summary>
+              <Explained text={EXPLAIN.work.earlier}>{earlier.length} earlier, not held now</Explained>
+            </summary>
+            <ul className="task-rows" aria-label="Earlier work, not held now">
+              {earlier.map((r) => (
+                <TaskRowView key={r.uid} row={r} selected={selected === r.uid} onOpen={onSelect} />
+              ))}
+            </ul>
+          </details>
+        )}
         {tree.length > 0 && (
           <p className="muted work-legend">
             <Explained text={EXPLAIN.work.glyph}>● claimed · ○ an agent&apos;s</Explained> ·{" "}

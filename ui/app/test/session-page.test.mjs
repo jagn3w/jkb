@@ -32,6 +32,7 @@ const renderer = path.join(here, "..", "src", "renderer", "src");
 const w = await load(path.join(renderer, "sessions", "work.ts"));
 const nav = await load(path.join(renderer, "navigation.ts"));
 const ex = await load(path.join(renderer, "explain.ts"));
+const places = await load(path.join(renderer, "sessions", "places.ts"));
 const read = (...p) => fs.readFileSync(path.join(renderer, ...p), "utf8");
 
 const PHASES = ["design", "design_review", "implement", "review", "landable", "landed"];
@@ -95,8 +96,9 @@ test("a phase is said in plain words; the raw phase is kept for the explanation"
   assert.equal(w.phaseWords("from_the_future", null), "from the future", "a phase this app does not know, spaced, never dropped");
   assert.equal(w.phaseWords(null, "needs_review"), "needs review");
   assert.equal(w.phaseWords(null, null), "no phase");
+  // A row says whose approval a design waits on, from its strategy's toggle: here the operator's alone.
   const row = w.taskRow(hold("a", { phase: "design_review" }), [MAIN]);
-  assert.equal(row.phase, "awaiting design approval");
+  assert.equal(row.phase, "awaiting your design approval");
   assert.equal(row.rawPhase, "design_review");
 });
 
@@ -895,4 +897,168 @@ test("the picker and the rules say where the coordinator edits designs and what 
     w.strategyOptionWords({ ...s, spec: { attributes: { self_approval: "mark" } } }),
     "autonomous — No review. Lands: you. Self-approved design changes: allowed, and marked until someone else approves it.",
   );
+});
+
+// ---- a coordinating session: groups, implementers named from their start, earlier holds -----------
+
+test("an implementer bound to the lead names every row of its group from its start, and the group lands where the lead records", () => {
+  // The implementer's first jkb call (`jkb task start <lead> --onto <integration>`) binds it to the
+  // lead and records the lead's branch and landing branch; summary.rs names it on the other tasks.
+  const impl = agent({ agent_id: "impl-1", agent_type: "jkb-implementer", role: "implementer", task: "lead" });
+  const card = {
+    agents: [MAIN, impl],
+    holds: [
+      hold("lead", { lead: "lead", group: "lead:lead", branch: "swarm-task/x", onto: "fleet/batch", bound_agents: ["impl-1"], group_agents: [] }),
+      hold("member", { lead: "lead", group: "lead:lead", group_agents: ["impl-1"] }),
+      hold("other", { group: "task:other", group_agents: [] }),
+    ],
+  };
+  const tree = w.workTree(card);
+  assert.deepEqual(tree.map((l) => l.onto), ["fleet/batch", null]);
+  const group = tree[0].groups[0];
+  assert.equal(group.key, "lead:lead", "grouped by Rust's key");
+  assert.equal(group.branch, "swarm-task/x", "its branch, named from the implementer's start");
+  assert.deepEqual(
+    group.rows.map((r) => [r.uid, r.right.kind === "agent" ? r.right.name : r.right.kind]),
+    [
+      ["lead", "jkb-implementer"],
+      ["member", "jkb-implementer"],
+    ],
+    "the implementer, not the main agent, on every row of its group",
+  );
+  assert.equal(group.state, "implementer on it");
+  assert.equal(tree[1].groups[0].rows[0].right.name, "main agent", "a task of no group is the claim's main agent's");
+  // The key is Rust's, not re-derived: two holds Rust put in one group stay together whatever their tags.
+  const keyed = w.workTree({ agents: [MAIN], holds: [hold("p", { group: "branch:b" }), hold("q", { group: "branch:b", branch: "other" })] });
+  assert.deepEqual(keyed[0].groups.map((g) => g.rows.map((r) => r.uid)), [["p", "q"]]);
+  // A finished implementer is on nothing, however it is bound.
+  const done = agent({ agent_id: "impl-1", role: "implementer", task: "lead", ended_ms: 1 });
+  assert.equal(w.agentOn(card.holds[1], [MAIN, done]), MAIN, "back to the claim's main agent");
+});
+
+test("a task whose design is approved and that nobody started says so; awaiting approval says whose", () => {
+  const free = hold("n", { claimed: false, phase: "implement", status: "open" });
+  assert.equal(w.taskRow(free, [MAIN]).phase, "approved, not started");
+  assert.equal(w.taskRow(free, [MAIN]).notStarted, true);
+  assert.equal(w.taskRow(hold("c"), [MAIN]).phase, "implementing", "claimed: someone is on it");
+  const building = agent({ agent_id: "i", role: "implementer", task: "n" });
+  assert.equal(w.taskRow(free, [MAIN, building]).phase, "implementing", "an agent is on it");
+  const s = (approves) => ({ ...hold("d").strategy, toggles: [{ name: "approves_design", label: "approves designs", roles: approves }] });
+  assert.equal(w.taskRow(hold("d", { phase: "design_review", strategy: s(["operator"]) }), [MAIN]).phase, "awaiting your design approval");
+  assert.equal(
+    w.taskRow(hold("d", { phase: "design_review", strategy: s(["operator", "coordinator"]) }), [MAIN]).phase,
+    "awaiting design approval: coordinator or you",
+  );
+  assert.equal(w.taskRow(hold("d", { phase: "design_review", strategy: null, unreadable: "newer" }), [MAIN]).phase, "awaiting design approval", "never guessed");
+});
+
+test("open tasks only finished agents were bound to are earlier work, apart from the tree; finished ones stay landed rows", () => {
+  // Operator screenshot 2026-12-18: tasks an earlier run's designers had designed (swarm-task/fb-inbox,
+  // fix/history-fold, each "designing") were listed as this session's work. Nothing holds them: no
+  // claim, and their only agents have finished; the binding stays, as bindings do.
+  const designer = agent({ agent_id: "d1", role: "designer", task: "old", ended_ms: 1 });
+  const running = agent({ agent_id: "d2", role: "designer", task: "now" });
+  const card = {
+    agents: [MAIN, designer, running],
+    holds: [
+      hold("mine"),
+      hold("old", { claimed: false, phase: "design", status: "open", branch: "swarm-task/fb-inbox", bound_agents: ["d1"] }),
+      hold("now", { claimed: false, phase: "design", status: "open", bound_agents: ["d2"] }),
+      hold("landed", { claimed: false, phase: "landed", status: "done", bound_agents: ["d1"] }),
+    ],
+  };
+  assert.deepEqual(w.earlierHolds(card).map((h) => h.uid), ["old"]);
+  const uids = w.workTree(card).flatMap((l) => [...l.groups.flatMap((g) => g.rows.map((r) => r.uid)), ...l.finished.map((r) => r.uid)]);
+  assert.deepEqual(uids.sort(), ["landed", "mine", "now"], "the tree holds what the session holds now, and what it finished");
+  assert.equal(w.holdsNow(card.holds[1], card.agents), false);
+  const page = read("sessions", "WorkPage.tsx");
+  assert.match(page, /<Explained text=\{EXPLAIN\.work\.earlier\}>\{earlier\.length\} earlier, not held now<\/Explained>/);
+});
+
+test("the rail lists running and recent finished requests of every target below what needs you, uncounted", () => {
+  const S = "s";
+  const req = (id, state, over = {}) => ({ id, state, session: S, argv: ["x"], target: "host", ...over });
+  const open = [req("exec-407", "running", { target: "container" }), req("exec-5", "pending"), req("exec-9", "running", { session: "other" })];
+  const finished = Array.from({ length: 30 }, (_, i) => req(`exec-${300 - i}`, "finished"));
+  const rail = w.railOf({ session: S, open, ended: [], unseen: () => false, card: undefined, finished, limit: 5 });
+  assert.deepEqual(rail.running.map((v) => v.id), ["exec-407"], "the session's running container request; another session's is absent");
+  assert.deepEqual(rail.requests.map((v) => v.id), ["exec-5"]);
+  assert.equal(rail.count, 1, "running and finished rows need nothing of you");
+  assert.deepEqual(rail.recent.map((v) => v.id), ["exec-300", "exec-299", "exec-298", "exec-297", "exec-296"]);
+  assert.equal(rail.more, 20, "Show 20 more");
+  const more = w.railOf({ session: S, open, ended: [], unseen: () => false, card: undefined, finished, limit: 25 });
+  assert.equal(more.recent.length, 25);
+  assert.equal(more.more, 5);
+  assert.equal(w.subTabBadges(rail).terminal.n, 1, "the Terminal count stays a needs count");
+});
+
+test("closing a running request's tab loses nothing: the rail still lists it, and its row opens its output again", () => {
+  const S = "s";
+  let v = w.afterSessionAsk(w.EMPTY_VIEW, { session: S, request: { kind: "output", id: "exec-407" } });
+  v = w.closeRequestTab(v, S, "exec-407");
+  assert.deepEqual(w.requestTabsOf(v, S), []);
+  const rail = w.railOf({ session: S, open: [{ id: "exec-407", state: "running", session: S, argv: ["x"] }], ended: [], unseen: () => false, card: undefined });
+  assert.deepEqual(rail.running.map((r) => r.id), ["exec-407"], "still listed");
+  // Its row opens it the way every row does: a session request with the request's output.
+  v = w.afterSessionAsk(v, { session: S, request: { kind: "output", id: "exec-407" } });
+  assert.equal(w.subTabOf(v.subs, S), "request:exec-407");
+  // A finished one found behind Show more opens the same way.
+  v = w.afterSessionAsk(v, { session: S, request: { kind: "output", id: "exec-12" } });
+  assert.deepEqual(w.requestTabsOf(v, S).map((t) => [t.id, t.kind]), [["exec-407", "output"], ["exec-12", "output"]]);
+  const pane = read("executions", "RequestsPane.tsx");
+  assert.match(pane, /rail\.recent\.map\(\(v\) => \(\s*<RunRow key=\{v\.id\} request=\{v\} onOpen=\{\(\) => onOutput\(v\.id\)\} \/>/);
+  const tab = read("tabs", "SessionsTab.tsx");
+  assert.match(tab, /onOutput=\{\(id\) => openRequest\("output", id\)\}/);
+});
+
+// ---- the checkout's reading, and which sessions are summarized -------------------------------------
+
+
+test("a checkout is read again on refresh, one read in flight per directory, and a failed read keeps the last branch with its time", async () => {
+  const place = (branch) => ({ root: "/w", repo: "jkb", branch });
+  const answers = [{ ok: true, value: place("fleet/sessions-feedback-2") }, { ok: true, value: place("fleet/ended-session-and-titles") }, { ok: false, error: "/w does not exist" }];
+  let calls = 0;
+  let now = 1000;
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const reader = new places.PlaceReader(
+    async () => {
+      const a = answers[calls++];
+      if (calls === 2) await gate;
+      return a;
+    },
+    () => now,
+  );
+  await reader.reread(["/w", "/w", ""]);
+  assert.equal(calls, 1, "one read per directory");
+  assert.equal(places.hintOf({ session: "s", cwd: "/w" }, reader.places.get("/w")).branch, "fleet/sessions-feedback-2");
+  now = 2000;
+  const a = reader.reread(["/w"]);
+  const b = reader.reread(["/w"]);
+  release();
+  await Promise.all([a, b]);
+  assert.equal(calls, 2, "a second ask while one is in flight waits for it");
+  const second = reader.places.get("/w");
+  assert.equal(places.hintOf({ session: "s", cwd: "/w" }, second).branch, "fleet/ended-session-and-titles", "the header follows the checkout");
+  assert.deepEqual(places.placeOf(second), { place: place("fleet/ended-session-and-titles"), at: 2000, current: true });
+  now = 3000;
+  await reader.reread(["/w"]);
+  const failed = reader.places.get("/w");
+  assert.equal(failed.ok, false);
+  assert.equal(failed.gone, true);
+  assert.deepEqual(places.placeOf(failed), { place: place("fleet/ended-session-and-titles"), at: 2000, current: false }, "the last branch, as last seen then");
+  assert.equal(places.hintOf({ session: "s", cwd: "/w" }, failed).branch, "fleet/ended-session-and-titles");
+  assert.match(ex.EXPLAIN.sessions.branchSeen(places.placeOf(failed)), /last seen/);
+  const tab = read("tabs", "SessionsTab.tsx");
+  assert.doesNotMatch(tab, /!places\.has\(c\)/, "a directory is no longer read only once");
+  assert.match(tab, /<Explained text=\{EXPLAIN\.sessions\.branchSeen\(seen\)\}>/);
+});
+
+test("only the sessions on screen are summarized, and a request moving re-summarizes only the shown one", () => {
+  assert.deepEqual(places.summaryTargets("request", ["a", "b", "c"], "b"), ["b"]);
+  assert.deepEqual(places.summaryTargets("request", ["a"], undefined), []);
+  assert.deepEqual(places.summaryTargets("screen", ["a", "b"], "x"), ["a", "b", "x"]);
+  const tab = read("tabs", "SessionsTab.tsx");
+  assert.match(tab, /useEffect\(\(\) => \{\s*if \(firstVersion\.current\) \{[\s\S]*?void summarize\("request", true\);\s*\}, \[requests\.version, summarize\]\);/, "a requests.version bump summarizes the shown session");
+  assert.doesNotMatch(tab, /\}, \[summarize, requests\.version\]\);/, "no longer every named session on every request change");
 });

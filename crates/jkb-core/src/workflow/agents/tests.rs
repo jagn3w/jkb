@@ -150,6 +150,47 @@ fn every_packaged_hand_off_names_a_packaged_agent_of_the_same_workflow() {
     }
 }
 
+/// The implementer's first jkb call records its branch and binds it to the group's lead: step 2 is
+/// `jkb task start {{lead_uid}} --onto {{integration}}`, right after the branch step and before any
+/// step that reads or touches the code, so nothing depends on the coordinator remembering to record it.
+#[test]
+fn the_implementer_records_its_branch_and_binds_before_it_builds() {
+    let agents = packaged().unwrap();
+    let imp = agents
+        .iter()
+        .find(|a| a.name == "swarm-implementer")
+        .unwrap();
+    assert_eq!(imp.version, 5);
+    let t = &imp.def.template;
+    let step = |n: usize| {
+        t.find(&format!("\n{n}. "))
+            .unwrap_or_else(|| panic!("step {n} in {t}"))
+    };
+    let start = t
+        .find("jkb task start {{lead_uid}} --onto {{integration}}\n")
+        .expect("the start record");
+    assert!(
+        step(1) < start && start < step(3),
+        "the record is step 2, between the branch and the design"
+    );
+    assert!(t[step(1)..step(2)].contains("{{branch_step}}"));
+    // No --branch: `jkb task start` reads it from the worktree, which the branch step just made.
+    assert!(!t[step(2)..step(3)].contains("--branch"));
+    for later in [
+        "READ THE APPROVED DESIGN",
+        "Implement EVERY task",
+        "Verify",
+        "Commit",
+    ] {
+        assert!(
+            t.find(later).unwrap() > start,
+            "{later} comes after the record"
+        );
+    }
+    // Only one jkb call is the start: nothing else in the template claims, releases or sets status.
+    assert_eq!(t.matches("jkb task start").count(), 1);
+}
+
 #[test]
 fn the_packaged_templates_are_what_the_coordinators_fill() {
     let agents = packaged().unwrap();
@@ -163,7 +204,14 @@ fn the_packaged_templates_are_what_the_coordinators_fill() {
         .template
         .starts_with("You are the IMPLEMENTER for ONE work-group in a task swarm"));
     let names = placeholders(&imp.def.template).unwrap();
-    for p in ["repo", "task_list", "branch_step", "feedback_block"] {
+    for p in [
+        "repo",
+        "task_list",
+        "branch_step",
+        "feedback_block",
+        "lead_uid",
+        "integration",
+    ] {
         assert!(names.contains(&p.to_owned()), "{p} in {names:?}");
     }
     // The designer the coordinator starts for a task the design gate holds back: it writes the KB
@@ -203,7 +251,7 @@ fn the_packaged_templates_are_what_the_coordinators_fill() {
         assert_eq!(get(c).def.role, Role::Coordinator, "{c}");
     }
     // `/task-swarm` fills the swarm's coordinator, the designer budget included.
-    assert_eq!(get("swarm-coordinator").version, 13);
+    assert_eq!(get("swarm-coordinator").version, 14);
     assert_eq!(
         placeholders(&get("swarm-coordinator").def.template).unwrap(),
         [

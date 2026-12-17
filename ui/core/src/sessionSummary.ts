@@ -30,6 +30,18 @@ export interface SessionHint {
 export type SessionName =
   /** The name the operator gave it (`session.rename`). */
   | { readonly rung: "operator"; readonly name: string }
+  /**
+   * The work it coordinates: claimed tasks in two or more groups, named by where that work lands
+   * (`onto`, with the newest PR there), else by the plan they share.
+   */
+  | {
+      readonly rung: "work";
+      readonly onto: string | null;
+      readonly pr: number | null;
+      readonly plan: { readonly uid: string; readonly title: string } | null;
+      readonly groups: number;
+      readonly open: number;
+    }
   | { readonly rung: "task"; readonly uid: string; readonly title: string; readonly more: number }
   | {
       readonly rung: "prompt";
@@ -117,6 +129,18 @@ export interface Hold {
   readonly waits_on: readonly { readonly uid: string; readonly title: string }[];
   /** How many review rounds are recorded for it. */
   readonly review_rounds: number;
+  /**
+   * The group the Work view draws it in, as Rust decided it: `lead:<uid>`, `branch:<branch>` or
+   * `task:<uid>`. From an older daemon, derived by the same rule (`groupOf`).
+   */
+  readonly group: string;
+  /** The session's subagents bound to its group's lead when the lead is another task; else none. */
+  readonly group_agents: readonly string[];
+}
+
+/** A hold's group by Rust's rule (`summary.rs` `group_key`), for an answer from a daemon that sent none. */
+export function groupOf(h: Pick<Hold, "uid" | "lead" | "branch">): string {
+  return h.lead !== null ? `lead:${h.lead}` : h.branch !== null ? `branch:${h.branch}` : `task:${h.uid}`;
 }
 
 /** `jkb_core::timeline::AgentFacts`. */
@@ -238,6 +262,13 @@ function name(v: unknown): SessionName | undefined {
       return isString(v["title"]) ? { rung: "claude_title", title: v["title"] } : undefined;
     case "first_message":
       return isString(v["text"]) ? { rung: "first_message", text: v["text"] } : undefined;
+    case "work": {
+      const plan = v["plan"];
+      const p = plan === null || plan === undefined ? null : isObject(plan) && isString(plan["uid"]) && isString(plan["title"]) ? { uid: plan["uid"], title: plan["title"] } : undefined;
+      return p !== undefined && optString(v["onto"]) && optNumber(v["pr"]) && isNumber(v["groups"]) && isNumber(v["open"])
+        ? { rung: "work", onto: nul(v["onto"]), pr: nul(v["pr"]), plan: p, groups: v["groups"], open: v["open"] }
+        : undefined;
+    }
     case "task":
       return isString(v["uid"]) && isString(v["title"]) && isNumber(v["more"])
         ? { rung: "task", uid: v["uid"], title: v["title"], more: v["more"] }
@@ -338,10 +369,15 @@ function hold(v: unknown): Hold | undefined {
     !optString(v["onto"]) ||
     !optString(v["lead"]) ||
     !optNumber(v["pr"]) ||
-    !optNumber(v["review_rounds"])
+    !optNumber(v["review_rounds"]) ||
+    !optString(v["group"]) ||
+    !(v["group_agents"] === undefined || strings(v["group_agents"]))
   ) {
     return undefined;
   }
+  const lead = nul(v["lead"]);
+  const branch = nul(v["branch"]);
+  const group = isString(v["group"]) && v["group"] !== "" ? v["group"] : groupOf({ uid: v["uid"], lead, branch });
   return {
     uid: v["uid"],
     title: v["title"],
@@ -358,6 +394,8 @@ function hold(v: unknown): Hold | undefined {
     pr: nul(v["pr"]),
     waits_on: refs,
     review_rounds: v["review_rounds"] ?? 0,
+    group,
+    group_agents: (v["group_agents"] as string[] | undefined) ?? [],
   };
 }
 
@@ -453,6 +491,10 @@ export function sessionLabel(c: Pick<SessionCard, "name" | "summary">, time: (ms
       return n.title;
     case "first_message":
       return n.text;
+    case "work": {
+      const subject = n.onto !== null ? (n.pr !== null ? `${n.onto} (PR #${n.pr})` : n.onto) : n.plan !== null ? `Plan: ${n.plan.title}` : "Work";
+      return n.open > 0 ? `${subject} · ${n.open} of ${n.groups} groups open` : `${subject} · ${n.groups} groups`;
+    }
     case "task":
       return n.more > 0 ? `${n.title} +${n.more}` : n.title;
     case "prompt":

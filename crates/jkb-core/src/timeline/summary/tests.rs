@@ -1356,3 +1356,5 @@ fn subagent_activity_is_checked_and_goes_with_its_session() {
     let left = db.read(|c| subagent_activity(c, S1)).unwrap();
     assert!(left.is_empty(), "{left:?}");
 }
+
+mod work;

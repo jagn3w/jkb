@@ -46,7 +46,7 @@ export function TaskRowView({
       </button>
       <PhaseBarView bar={row.bar} />
       <span className="task-phase">
-        <Explained text={EXPLAIN.work.phase(row.rawPhase, row.strategy)}>{row.phase}</Explained>
+        <Explained text={EXPLAIN.work.rowPhase(row.notStarted, row.rawPhase, row.strategy)}>{row.phase}</Explained>
       </span>
       <span className="task-right">
         {row.right.kind === "you" && (

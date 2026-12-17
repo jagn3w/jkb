@@ -55,14 +55,34 @@ export interface Box {
 }
 
 /**
+ * The line of a multi-line explained element the card stands by: the line box (`getClientRects`)
+ * under the pointer, the nearest one when the pointer is between lines; on focus (no pointer), the
+ * first line. With no line boxes, the element's own box.
+ */
+export function lineUnder(anchor: Box, lines: readonly Box[], pointer?: { readonly x: number; readonly y: number }): Box {
+  const [first] = lines;
+  if (first === undefined) return anchor;
+  if (pointer === undefined) return first;
+  const distance = (b: Box): number => (pointer.y < b.top ? b.top - pointer.y : pointer.y > b.bottom ? pointer.y - b.bottom : 0);
+  return lines.reduce((best, b) => (distance(b) < distance(best) ? b : best), first);
+}
+
+/**
  * Where the card stands, on the viewport: under what it explains, or above it when there is no room
  * below and more above; its left edge with the element's, moved in to stay inside the window.
+ *
+ * A multi-line inline element (a wrapped paragraph) is stood by the LINE under the pointer
+ * (`lineUnder` over its `lines`), not its whole box: a paragraph's box is as tall as the paragraph, so
+ * a card under it covered the heading after it (operator screenshot, 2026-12-18). The card then
+ * covers at most the element's own later lines. A one-line element places exactly as before.
  */
 export function placeCard(
   anchor: Box,
   card: { readonly width: number; readonly height: number },
   view: { readonly width: number; readonly height: number },
+  at: { readonly lines: readonly Box[]; readonly pointer?: { readonly x: number; readonly y: number } } = { lines: [] },
 ): { readonly left: number; readonly top: number } {
+  anchor = at.lines.length > 1 ? lineUnder(anchor, at.lines, at.pointer) : anchor;
   const below = anchor.bottom + CARD_GAP;
   const above = anchor.top - CARD_GAP - card.height;
   const fitsBelow = below + card.height <= view.height - CARD_MARGIN;

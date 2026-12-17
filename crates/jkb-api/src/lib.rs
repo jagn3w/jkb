@@ -1547,6 +1547,10 @@ pub enum Request {
         /// Page newest first, with the session's run requests and design prompt among its events.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         newest: bool,
+        /// At most this many events on a newest-first page (clamped to the page cap); absent, a
+        /// whole page. A first paint asks for a short one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
     },
     /// One task's path through its strategy, its claim, review rounds and landing, one page, with
     /// the strategy's graph ([`timeline::task`]).
@@ -5129,6 +5133,9 @@ impl LocalBackend {
                 if let Some(take) = &ask.take {
                     principal.check_claim_owner(&take.owner, true)?;
                 }
+                if let Some(kept) = &ask.keep {
+                    principal.check_kept_holder(kept)?;
+                }
                 let roots = self.file_roots.clone();
                 let uid = ask.uid.clone();
                 let vouch = principal.vouch();
@@ -5973,10 +5980,15 @@ impl LocalBackend {
                 after,
                 before,
                 newest,
+                limit,
             } => Response::TimelineSession {
                 timeline: Box::new(db.read_with(move |c| {
-                    let page =
-                        timeline::SessionPage::of(after.as_deref(), before.as_deref(), newest)?;
+                    let page = timeline::SessionPage::of(
+                        after.as_deref(),
+                        before.as_deref(),
+                        newest,
+                        limit,
+                    )?;
                     timeline::session(c, &session, page, now)
                 })?),
             },

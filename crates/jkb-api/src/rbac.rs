@@ -1437,6 +1437,34 @@ impl Principal {
         )))
     }
 
+    /// Hold the claim a `task.start` keeps (it records a location under it and takes nothing) to this
+    /// call's ticket: an owner [`Principal::check_claim_owner`] admits with `worktree`, or one of the
+    /// ticket's own Claude session — its main agent's or any of its agents' (`claude-session:<s>[:<a>]`),
+    /// as a swarm's implementer records its branch under its coordinator's claim. Without it a ticketed
+    /// call could record a location under any claim on a task it may write. A call no ticket vouches
+    /// for (the operator, a grant token) keeps whatever it read, as before.
+    ///
+    /// # Errors
+    /// [`ErrorCode::Forbidden`] for any other holder; [`Principal::claim_owner`]'s error.
+    pub fn check_kept_holder(&self, holder: &str) -> Result<(), ApiError> {
+        let Some(mine) = self.claim_owner()? else {
+            return Ok(());
+        };
+        if self.check_claim_owner(holder, true).is_ok() {
+            return Ok(());
+        }
+        let theirs = jkb_types::AgentId::parse(holder);
+        if theirs.claude_session_id().is_some()
+            && theirs.claude_session_id() == mine.claude_session_id()
+        {
+            return Ok(());
+        }
+        Err(forbidden(format!(
+            "`{holder}` holds this task, and it is not this call's Claude session (`{mine}`): a \
+             task.start through an attested call keeps only its own session's claim"
+        )))
+    }
+
     /// The attested subagent this is, if it is one: `(session, agent_id)`.
     fn attested_agent(&self) -> Option<(&str, &str)> {
         match &self.kind {
