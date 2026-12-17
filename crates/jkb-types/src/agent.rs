@@ -24,8 +24,12 @@ const SESSION: &str = "session";
 /// The host segment marking an **agent** owner: `agent:<id>`.
 const AGENT: &str = "agent";
 
+/// The host segment marking a **Claude Code session** owner:
+/// `claude-session:<session>[:<subagent>]`.
+const CLAUDE_SESSION: &str = "claude-session";
+
 /// Host segments that mean something, and so may never be produced as an actual hostname.
-const RESERVED_HOSTS: &[&str] = &[SESSION, AGENT];
+const RESERVED_HOSTS: &[&str] = &[SESSION, AGENT, CLAUDE_SESSION];
 
 /// Who holds a claim.
 ///
@@ -86,6 +90,24 @@ pub enum AgentId {
         /// The opaque identity, as minted by whoever runs the agent.
         id: String,
     },
+    /// A claim made through an attested call: `claude-session:<session>[:<subagent>]`.
+    ///
+    /// `jkb serve` writes it from the call's attestation ticket, never from the caller's argument:
+    /// the Claude Code session the call was made in, and the subagent's agent id when a subagent made
+    /// it. A claim of this shape is attributed to its session straight from the owner, with no match
+    /// against the registry's process rows — inside the agent sandbox every command runs in its own PID
+    /// namespace, so a `host:pid` taken there is always pid 2 and names no session.
+    ///
+    /// Its liveness is the session's, [`Liveness::Registry`]: a subagent's claim lives while its
+    /// session does, so a coordinator can hand a group's claims from one implementer run to the next,
+    /// and no claim outlives the session's processes.
+    ClaudeSession {
+        /// The Claude Code session id ([`is_session_id`], and never all digits, which would read
+        /// back as a `host:pid`).
+        session: String,
+        /// The subagent's agent id, when a subagent made the call.
+        agent: Option<String>,
+    },
     /// An id in none of the shapes above, kept verbatim.
     ///
     /// Not an error: `items.claimant_id` is a plain column that older binaries and hand edits
@@ -116,6 +138,13 @@ pub enum Liveness {
     Process { host: String, pid: u32 },
     /// This directory exists.
     Worktree(PathBuf),
+    /// The session registry (`claude_sessions`) says: live while this Claude Code session has a
+    /// live process row, ended once every row has ended, unknown with no row. Only a party holding
+    /// the database can ask; anyone else has [`Liveness::External`]'s answer.
+    Registry {
+        /// The Claude Code session.
+        session: String,
+    },
     /// Nothing on this machine can say. Not "dead" — *unestablished*.
     External,
 }
@@ -152,6 +181,22 @@ impl AgentId {
         Self::Agent {
             id: id.replace(':', "-"),
         }
+    }
+
+    /// The owner of a claim made through an attested call in Claude Code session `session`, by its
+    /// subagent `agent` when one made it.
+    ///
+    /// `None` when either id could not round-trip: not a session id ([`is_session_id`]), or a session
+    /// id of only digits, which would read back as the process `claude-session:<pid>`.
+    #[must_use]
+    pub fn claude_session(session: &str, agent: Option<&str>) -> Option<Self> {
+        let ok = is_session_id(session)
+            && session.parse::<u32>().is_err()
+            && agent.is_none_or(is_session_id);
+        ok.then(|| Self::ClaudeSession {
+            session: session.to_owned(),
+            agent: agent.map(str::to_owned),
+        })
     }
 
     /// Read a stored `claimant_id`.
@@ -194,20 +239,34 @@ impl AgentId {
             // clear built from the parsed value misses the stored bytes. Neutralizing a colon is
             // the `AgentId::agent` constructor's job, done before anything is stored.
             AGENT if !rest.is_empty() => Self::Agent { id: rest.join(":") },
-            _ => match rest.split_first() {
-                Some((pid, tail)) => match pid.parse::<u32>() {
-                    Ok(pid) => Self::Process {
-                        host: head.to_owned(),
-                        pid,
-                        run: (!tail.is_empty()).then(|| tail.join(":")),
-                    },
-                    Err(_) => Self::Unrecognized {
-                        raw: raw.to_owned(),
-                    },
+            // Only the spelling [`AgentId::claude_session`] writes. Anything else under this head —
+            // `claude-session:812` from a host of that name before the head was reserved — keeps the
+            // meaning it was stored with, below.
+            CLAUDE_SESSION => match rest.as_slice() {
+                [session] => Self::claude_session(session, None),
+                [session, agent] => Self::claude_session(session, Some(*agent)),
+                _ => None,
+            }
+            .unwrap_or_else(|| Self::process_or_unrecognized(raw, head, &rest)),
+            _ => Self::process_or_unrecognized(raw, head, &rest),
+        }
+    }
+
+    /// `host:pid[:run]`, or the raw string kept verbatim.
+    fn process_or_unrecognized(raw: &str, head: &str, rest: &[&str]) -> Self {
+        match rest.split_first() {
+            Some((pid, tail)) => match pid.parse::<u32>() {
+                Ok(pid) => Self::Process {
+                    host: head.to_owned(),
+                    pid,
+                    run: (!tail.is_empty()).then(|| tail.join(":")),
                 },
-                None => Self::Unrecognized {
+                Err(_) => Self::Unrecognized {
                     raw: raw.to_owned(),
                 },
+            },
+            None => Self::Unrecognized {
+                raw: raw.to_owned(),
             },
         }
     }
@@ -235,6 +294,10 @@ impl AgentId {
                 None => format!("{SESSION}:{pid}:{}", worktree.to_string_lossy()),
             },
             Self::Agent { id } => format!("{AGENT}:{id}"),
+            Self::ClaudeSession { session, agent } => match agent {
+                Some(agent) => format!("{CLAUDE_SESSION}:{session}:{agent}"),
+                None => format!("{CLAUDE_SESSION}:{session}"),
+            },
             Self::Unrecognized { raw } => raw.clone(),
         }
     }
@@ -253,6 +316,9 @@ impl AgentId {
                 pid: *pid,
             },
             Self::Session { worktree, .. } => Liveness::Worktree(worktree.clone()),
+            Self::ClaudeSession { session, .. } => Liveness::Registry {
+                session: session.clone(),
+            },
             Self::Agent { .. } | Self::Unrecognized { .. } => Liveness::External,
         }
     }
@@ -263,6 +329,16 @@ impl AgentId {
     pub fn worktree(&self) -> Option<&Path> {
         match self {
             Self::Session { worktree, .. } => Some(worktree),
+            _ => None,
+        }
+    }
+
+    /// The Claude Code session that made this claim through an attested call, if it is one
+    /// ([`AgentId::ClaudeSession`]).
+    #[must_use]
+    pub fn claude_session_id(&self) -> Option<&str> {
+        match self {
+            Self::ClaudeSession { session, .. } => Some(session),
             _ => None,
         }
     }
@@ -330,6 +406,12 @@ mod tests {
             "session:99:~/repos/jkb/.jkb/work/a-task",
             "agent:01JBX7Q4",
             "agent:cloud:run-3",
+            "claude-session:569c7d04-cb2c-4fdd-9a1f-b6f962aa2386",
+            "claude-session:569c7d04-cb2c-4fdd-9a1f-b6f962aa2386:a95f1d1766939d797",
+            "claude-session:812",
+            "claude-session:812:run-1",
+            "claude-session:a b",
+            "claude-session:s:a:b",
             "garbage",
             "",
         ];
@@ -440,6 +522,69 @@ mod tests {
             id.as_str(),
             "node-1:5",
             "a colon in the host is neutralized"
+        );
+    }
+
+    /// A claim made through an attested call is its Claude session's, and a subagent's claim is its
+    /// session's too: both are proven by the registry, never by a pid.
+    #[test]
+    fn a_claude_session_owner_parses_and_is_proven_by_the_registry() {
+        let main = AgentId::claude_session("s-1", None).expect("a session id");
+        assert_eq!(main.as_str(), "claude-session:s-1");
+        let sub = AgentId::claude_session("s-1", Some("a9f")).expect("a subagent id");
+        assert_eq!(sub.as_str(), "claude-session:s-1:a9f");
+        for id in [&main, &sub] {
+            assert_eq!(&AgentId::parse(&id.as_str()), id);
+            assert_eq!(id.claude_session_id(), Some("s-1"));
+            assert_eq!(
+                id.liveness(),
+                Liveness::Registry {
+                    session: "s-1".into()
+                }
+            );
+        }
+        assert_eq!(AgentId::parse("host:1").claude_session_id(), None);
+    }
+
+    /// Only an id that reads back as itself is minted, and a string stored under the head before it
+    /// was reserved keeps the meaning it was stored with.
+    #[test]
+    fn a_claude_session_owner_never_takes_over_an_older_meaning() {
+        assert_eq!(AgentId::claude_session("", None), None);
+        assert_eq!(AgentId::claude_session("a:b", None), None);
+        assert_eq!(AgentId::claude_session("s", Some("a b")), None);
+        assert_eq!(
+            AgentId::claude_session("812", None),
+            None,
+            "a session of only digits would read back as a pid"
+        );
+        assert_eq!(
+            AgentId::parse("claude-session:812"),
+            AgentId::Process {
+                host: "claude-session".into(),
+                pid: 812,
+                run: None
+            },
+            "a host of that name, from before the head was reserved"
+        );
+        assert!(matches!(
+            AgentId::parse("claude-session:812:run-1"),
+            AgentId::Process { pid: 812, .. }
+        ));
+        for raw in [
+            "claude-session:a b",
+            "claude-session:s:a:b",
+            "claude-session:",
+        ] {
+            assert!(
+                matches!(AgentId::parse(raw), AgentId::Unrecognized { .. }),
+                "{raw} is no owner jkb writes"
+            );
+        }
+        assert_eq!(
+            AgentId::this_process("claude-session", 5).as_str(),
+            "claude-session-host:5",
+            "a host can no longer claim the head"
         );
     }
 

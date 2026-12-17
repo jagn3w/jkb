@@ -82,9 +82,22 @@ test("what a jump records is the tab's selection at the moment it left, and a ta
   h.report(session("s2"));
   h.jump("sessions", "design");
   assert.deepEqual(h.target(), session("s2"), "the latest selection");
-  h.jump("workflows", "sessions");
-  assert.deepEqual(h.target(), { tab: "workflows" });
-  assert.equal(nav.backTitle(h.target()), "Back to Workflows (⌘[)", "named by the tab");
+  h.jump("shells", "sessions");
+  assert.deepEqual(h.target(), { tab: "shells" });
+  assert.equal(nav.backTitle(h.target()), "Back to Shells (⌘[)", "named by the tab");
+});
+
+test("Setup's place is its section: a jump away records it, Back names and restores it, and a section switch records nothing", () => {
+  const h = new nav.BackHistory();
+  h.report({ tab: "setup", section: "workflows" });
+  h.report({ tab: "setup", section: "container" });
+  h.jump("setup", "setup");
+  assert.equal(h.size, 0, "a switch between Setup's sections is a move within the tab");
+  h.jump("setup", "sessions");
+  assert.deepEqual(h.target(), { tab: "setup", section: "container" }, "the section it left");
+  assert.equal(nav.backTitle(h.target()), "Back to Setup · Container (⌘[)", "named by the tab and its section");
+  assert.equal(nav.samePlace({ tab: "setup", section: "workflows" }, { tab: "setup", section: "container" }), false, "the section is part of the place");
+  assert.deepEqual(h.back(), { tab: "setup", section: "container" });
 });
 
 test("the same place twice in a row is kept once", () => {
@@ -182,7 +195,7 @@ test("no tab draws a Back of its own: the top bar's is the only one", () => {
 test("every jump goes through the one rule: the shell's openers and the terminal's pane both call `jump`", () => {
   const app = read("App.tsx");
   assert.match(app, /goTo: jump,/);
-  for (const [opener, tab] of [["openDesign", "design"], ["openTimeline", "sessions"], ["openSession", "sessions"]]) {
+  for (const [opener, tab] of [["openDesign", "design"], ["openTimeline", "sessions"], ["openSession", "sessions"], ["openSetup", "setup"]]) {
     assert.match(app, new RegExp(`${opener}: \\([^)]*\\) => \\{[^}]*\\n\\s*jump\\("${tab}"(, [^)]*)?\\);`), `${opener} is a jump`);
   }
   // A link into a session's sub-tab is recorded even from inside the Sessions tab.
@@ -203,6 +216,11 @@ test("every jump goes through the one rule: the shell's openers and the terminal
   // Each tab that has a selection says where it is, which is what a jump away from it records.
   assert.match(read("tabs", "DesignTab.tsx"), /\bhere\(/);
   assert.match(read("tabs", "SessionsTab.tsx"), /\bhere\(/);
+  assert.match(read("tabs", "SetupTab.tsx"), /\bhere\(\{ tab: "setup", section \}\)/, "Setup says its section");
+  // A jump into Setup lands in its section, and so does Back to a Setup place.
+  assert.match(app, /askSetup\(section\);\s*jump\("setup"\);/);
+  assert.match(app, /if \(place\.tab === "setup" && place\.section !== undefined\) askSetup\(place\.section\);/);
+  assert.match(read("tabs", "SetupTab.tsx"), /if \(setupRequest !== undefined\) setSection\(setupRequest\.section\);/);
 });
 
 // ---- the Requests panel -------------------------------------------------------------------------

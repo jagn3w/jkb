@@ -174,7 +174,7 @@ fn the_packaged_templates_are_what_the_coordinators_fill() {
     assert_eq!(des.def.permissions.writes, Writes::Kb);
     assert_eq!(
         placeholders(&des.def.template).unwrap(),
-        ["feedback_block", "owner", "repo", "task_title", "task_uid"]
+        ["feedback_block", "repo", "run", "task_title", "task_uid"]
     );
     // The systemic reviewer the coordinator starts when review repeats an area: it records the cause
     // in the task (the KB) and reads the branch in a worktree of its own.
@@ -203,7 +203,7 @@ fn the_packaged_templates_are_what_the_coordinators_fill() {
         assert_eq!(get(c).def.role, Role::Coordinator, "{c}");
     }
     // `/task-swarm` fills the swarm's coordinator, the designer budget included.
-    assert_eq!(get("swarm-coordinator").version, 9);
+    assert_eq!(get("swarm-coordinator").version, 11);
     assert_eq!(
         placeholders(&get("swarm-coordinator").def.template).unwrap(),
         [
@@ -214,6 +214,7 @@ fn the_packaged_templates_are_what_the_coordinators_fill() {
             "owner",
             "repo",
             "retry_cap",
+            "run",
             "scope_block"
         ]
     );
@@ -349,7 +350,7 @@ fn the_swarm_designs_what_the_gate_holds_back_and_leaves_it_to_the_operator() {
         &coord[at("\nDESIGNING A TASK, one designer per task")..at("GROUP what you build")];
     for step in [
         "jkb task claim <uid> --owner '{{owner}}'",
-        "jkb task tag set <uid> swarm-designed={{owner}}",
+        "jkb task tag set <uid> swarm-designed={{run}}",
         "jkb workflow agent show swarm-designer",
         "subagent type `jkb-designer`",
         "RESULT: submitted <uid>",
@@ -418,7 +419,7 @@ fn the_coordinator_reads_the_frontier_by_phase() {
         .template;
     let at = |s: &str| coord.find(s).unwrap_or_else(|| panic!("{s}"));
     let step = &coord[at("1. READ THE FRONTIER, BY PHASE")..at("1b. ROUTE BY PHASE")];
-    let every = "-tag:swarm-settled={{owner}} -tag:finding=review -tag:swarm-landing=unrecorded";
+    let every = "-tag:swarm-settled={{run}} -tag:finding=review -tag:swarm-landing=unrecorded";
     assert!(step.contains(&format!("\n  {every}\n")), "{step}");
     let reads = [
         (
@@ -428,17 +429,17 @@ fn the_coordinator_reads_the_frontier_by_phase() {
         ),
         (
             "  R, re-design  ",
-            "phase:design tag:swarm-designed={{owner}} -tag:design-failed={{owner}}",
+            "phase:design tag:swarm-designed={{run}} -tag:design-failed={{run}}",
             "--limit 100",
         ),
         (
             "  B, legacy     ",
-            "phase:design tag:design=approved -tag:swarm-designed={{owner}}",
+            "phase:design tag:design=approved -tag:swarm-designed={{run}}",
             "--limit 100",
         ),
         (
             "  C, design     ",
-            "phase:design -tag:design=approved -tag:swarm-designed={{owner}}",
+            "phase:design -tag:design=approved -tag:swarm-designed={{run}}",
             "--limit <DESIGNERS LEFT>",
         ),
     ];
@@ -452,17 +453,19 @@ fn the_coordinator_reads_the_frontier_by_phase() {
         assert!(step.find(label).unwrap() > last, "reads in order: {label}");
         last = step.find(label).unwrap();
         // jkb parses the read as the coordinator will send it.
-        let q = crate::query::parse(&format!("{terms} {every}").replace("{{owner}}", "box:1"))
-            .unwrap_or_else(|e| panic!("{terms}: {e}"));
+        let q =
+            crate::query::parse(&format!("{terms} {every}").replace("{{run}}", "s-1@1800000000"))
+                .unwrap_or_else(|e| panic!("{terms}: {e}"));
         // R and the two it is carved out of never offer the same task.
         let designed =
-            |t: &crate::query::TagPred| t.facet == "swarm-designed" && t.value == "box:1";
+            |t: &crate::query::TagPred| t.facet == "swarm-designed" && t.value == "s-1@1800000000";
         // A failed design gets no second designer this run, so read R leaves it out even when a
         // compaction released it before it was settled. Only read R: read A must still offer a task
         // whose design was approved despite a stray `design-failed=` (its phase governs). The edge
         // this leaves — a design submitted, tagged failed, then rejected — is not re-designed in this
-        // run; the tag is per-owner, so the next run's reads offer it as usual.
-        let failed = |t: &crate::query::TagPred| t.facet == "design-failed" && t.value == "box:1";
+        // run; the tag is per run, so the next run's reads offer it as usual.
+        let failed =
+            |t: &crate::query::TagPred| t.facet == "design-failed" && t.value == "s-1@1800000000";
         if label.starts_with("  R") {
             assert!(q.tags.iter().any(designed), "{terms}");
             assert!(q.exclude_tags.iter().any(failed), "{terms}");
@@ -485,7 +488,7 @@ fn the_coordinator_reads_the_frontier_by_phase() {
     }
     assert!(step.contains("Read A first, so approved work is never hidden"));
     assert!(step.contains("Read R next, at\nany budget"));
-    assert!(step.contains("but never one whose designer failed (`design-failed={{owner}}`)"));
+    assert!(step.contains("but never one whose designer failed (`design-failed={{run}}`)"));
     assert!(step.contains("Read C only while DESIGNERS LEFT is above 0."));
     assert!(coord.contains(
         "Every task of\n                                read R is one: it goes to a designer"
@@ -495,7 +498,7 @@ fn the_coordinator_reads_the_frontier_by_phase() {
     assert!(
         coord.contains("  designer budget       {{designers}} tasks designed in this whole run")
     );
-    assert!(coord.contains("'kind:task tag:swarm-designed={{owner}}'"));
+    assert!(coord.contains("'kind:task tag:swarm-designed={{run}}'"));
     let routing = &coord[at("1b. ROUTE BY PHASE")..at("\nDESIGNING A TASK, one designer per task")];
     assert!(routing.contains("THE BUDGET REFUSES a designer when DESIGNERS LEFT is 0"));
     assert!(routing.contains("tag it SETTLED, or that read offers it again"));
@@ -686,17 +689,16 @@ fn a_failed_designer_leaves_a_tag_the_rebuild_reads() {
     let get = |n: &str| agents.iter().find(|a| a.name == n).unwrap();
     let des = &get("swarm-designer").def.template;
     let tag = des
-        .find("`jkb task tag set {{task_uid}}\ndesign-failed={{owner}}`")
+        .find("`jkb task tag set {{task_uid}}\ndesign-failed={{run}}`")
         .expect("the designer tags its failure");
     assert!(tag > des.find("jkb role attach {{task_uid}}").unwrap());
     assert!(tag < des.find("RESULT: failed <reason>").unwrap());
     let coord = &get("swarm-coordinator").def.template;
-    assert!(coord.contains("--var owner={{owner}} --var feedback_block="));
+    assert!(coord.contains("--var run={{run}} --var feedback_block="));
     let continuing =
         &coord[coord.find("\nCONTINUING\n").unwrap()..coord.find("\nREPORT\n").unwrap()];
     assert!(
-        continuing
-            .contains("and tagged `design-failed={{owner}}` it\nfailed whatever you remember"),
+        continuing.contains("and tagged `design-failed={{run}}` it\nfailed whatever you remember"),
         "{continuing}"
     );
     assert!(continuing.contains(
@@ -721,7 +723,7 @@ fn a_designer_no_longer_live_is_finished_not_waited_on() {
     let at = |s: &str| coord.find(s).unwrap_or_else(|| panic!("{s}"));
     let designing = &coord[at("\nDESIGNING A TASK, one designer per task")..at("\nGROUP ")];
     assert!(designing.contains("A designer is LIVE while you know its agent id"));
-    assert!(designing.contains("jkb task tag set <uid> design-failed={{owner}}"));
+    assert!(designing.contains("jkb task tag set <uid> design-failed={{run}}"));
     assert!(designing.contains("names it as designed late"));
     assert!(designing.contains("When the designer reports, or is no longer LIVE"));
     let continuing = &coord[at("\nCONTINUING\n")..at("\nREPORT\n")];
@@ -775,8 +777,8 @@ fn a_failed_design_is_settled_before_it_is_released() {
     );
     // The failed bullet: the failure, then SETTLED, then reopen and release.
     let fail = &designing[failed..];
-    let tagged = at_in(fail, "`jkb task tag set <uid> design-failed={{owner}}`");
-    let settled = at_in(fail, "`jkb task tag set <uid> swarm-settled={{owner}}`");
+    let tagged = at_in(fail, "`jkb task tag set <uid> design-failed={{run}}`");
+    let settled = at_in(fail, "`jkb task tag set <uid> swarm-settled={{run}}`");
     let open = at_in(fail, "`jkb task set <uid> --status open`");
     let release = at_in(fail, "`jkb task release <uid> --owner '{{owner}}'`");
     assert!(
@@ -790,12 +792,12 @@ fn a_failed_design_is_settled_before_it_is_released() {
         "{designing}"
     );
     let report = &coord[at("\nREPORT\n")..];
-    assert!(report.contains("`jkb query --global 'kind:task tag:design-failed={{owner}}'`"));
+    assert!(report.contains("`jkb query --global 'kind:task tag:design-failed={{run}}'`"));
 }
 
 /// Attempts are counted per run, like `swarm-settled=`: a bare count an earlier run left on a task
 /// gave the next run's group up early and misled its compaction rebuild. Every attempt tag names the
-/// run's owner, and the value is one the query parser reads back.
+/// run key, and the value is one the query parser reads back.
 #[test]
 fn the_coordinator_counts_attempts_per_run() {
     let agents = packaged().unwrap();
@@ -806,29 +808,29 @@ fn the_coordinator_counts_attempts_per_run() {
         .def
         .template;
     let at = |s: &str| coord.find(s).unwrap_or_else(|| panic!("{s}"));
-    assert!(coord.contains("`jkb task tag set <uid> swarm-attempt={{owner}}/<n>`"));
+    assert!(coord.contains("`jkb task tag set <uid> swarm-attempt={{run}}/<n>`"));
     let uses: Vec<_> = coord.match_indices("swarm-attempt=").collect();
     assert!(uses.len() >= 3, "{uses:?}");
     for (i, _) in uses {
         assert!(
-            coord[i + "swarm-attempt=".len()..].starts_with("{{owner}}/"),
+            coord[i + "swarm-attempt=".len()..].starts_with("{{run}}/"),
             "an attempt count not keyed on the run: {}",
             &coord[i..(i + 40).min(coord.len())]
         );
     }
     let give_up = &coord[at("6. GIVING UP AND RELEASING")..at("\nNEVER\n")];
-    assert!(give_up.contains("swarm-attempt={{owner}}/"), "{give_up}");
+    assert!(give_up.contains("swarm-attempt={{run}}/"), "{give_up}");
     assert!(
-        give_up.contains("another owner's tag\ncounts as 0"),
+        give_up.contains("another run's tag\ncounts as 0"),
         "{give_up}"
     );
     let continuing = &coord[at("\nCONTINUING\n")..at("\nREPORT\n")];
     assert!(
-        continuing.contains("swarm-attempt={{owner}}/<n>"),
+        continuing.contains("swarm-attempt={{run}}/<n>"),
         "{continuing}"
     );
     assert!(
-        continuing.contains("another owner is an earlier run's"),
+        continuing.contains("another run key is an earlier run's"),
         "{continuing}"
     );
     let q = crate::query::parse("tag:swarm-attempt=box:1/2").unwrap();
@@ -967,10 +969,13 @@ fn the_slash_command_reads_the_frontier_by_phase_with_a_designer_budget() {
     assert!(md.contains("- `--designers <n>` → `DESIGNERS=<n>`"));
     assert!(md.contains("Default 3; `0` designs nothing."));
     assert!(md.contains("A paused group's redesign (below) is\n  exempt"));
-    assert!(md.contains("(tagged `swarm-designed=<owner>`, and not\n  `design-failed=<owner>`: a failed design gets no second designer; a re-design uses no\n  budget, so this read is never limited by it)"));
+    assert!(md.contains("(tagged `swarm-designed=<run key>`, and not\n  `design-failed=<run key>`: a failed design gets no second designer; a re-design uses no\n  budget, so this read is never limited by it)"));
     assert!(md.contains("with the tasks on its\n  branch in its group"));
     assert!(md.contains("(always\n  started, whatever the designer budget has left)"));
     assert!(md.contains("--var designers=\"${DESIGNERS:-3}\""));
+    // The bookkeeping tags carry a run key of their own, never the claim owner (the Claims design).
+    assert!(md.contains("echo \"RUN=$CLAUDE_CODE_SESSION_ID@$(date +%s)\""));
+    assert!(md.contains("--var run=\"$RUN\""));
     assert!(md.contains(
         "the designer budget (`DESIGNERS`), how many tasks at `design` the gate holds back"
     ));
@@ -1092,7 +1097,7 @@ fn every_filing_instruction_names_a_step() {
     for needle in [
         "place.step.uid",
         "--under step:inbox@",
-        "swarm-settled={{owner}}",
+        "swarm-settled={{run}}",
     ] {
         assert!(section.contains(needle), "FILING FOLLOW-UPS: {needle}");
     }
@@ -1974,4 +1979,151 @@ fn the_swarm_coordinator_relays_run_request_warnings() {
         .template;
     assert!(coord.contains("[jkb run request] exec-N"), "{coord}");
     assert!(coord.contains("`WARNINGS:` (or `WARNINGS: none`)"));
+}
+
+/// The coordinator's sandbox cannot run the merge queue: the queue asks jkb whether a reviewer
+/// approved the head, and a jkb call inside a script gets no ticket. So step 5 files it as a
+/// container run request, the program by absolute path with a shared build directory, one at a
+/// time: the next only once the last one's result has arrived. Who records the landing is the
+/// strategy's: where the coordinator lands, the queue (or the coordinator) records it; where only
+/// the operator does, the tasks are tagged unrecorded and the record is filed at once, as a host
+/// run request of its own.
+#[test]
+fn the_coordinator_lands_through_a_container_run_request_one_at_a_time() {
+    // A shell command as one logical line with its whitespace collapsed, so a continuation's
+    // indentation is not part of what is pinned.
+    let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let agents = packaged().unwrap();
+    let coord = &agents
+        .iter()
+        .find(|a| a.name == "swarm-coordinator")
+        .unwrap()
+        .def
+        .template;
+    let at = |s: &str| {
+        coord
+            .find(s)
+            .unwrap_or_else(|| panic!("no `{s}` in the coordinator"))
+    };
+    let step5 = &coord[at("5. THE MERGE QUEUE")..at("6. GIVING UP AND RELEASING")];
+    let requests: Vec<String> = logical_lines(coord)
+        .iter()
+        .map(|l| squash(l))
+        .filter(|l| l.starts_with("jkb exec request"))
+        .collect();
+
+    // The queue is a container run request, the program by absolute path, never a command the
+    // sandbox runs itself.
+    assert!(
+        requests.contains(&squash(
+            "jkb exec request --target container --timeout 45m --dir {{repo}} --no-wait \
+             --reason \"Land <branch> on {{integration}} through the merge queue\" -- /usr/bin/env \
+             CARGO_TARGET_DIR=<a build-pool dir> {{repo}}/scripts/merge-queue.sh <branch> \
+             {{integration}} {{integration_worktree}}"
+        )),
+        "{requests:#?}"
+    );
+    for line in logical_lines(coord) {
+        if line.contains("scripts/merge-queue.sh <branch>") {
+            assert!(
+                squash(&line).starts_with("jkb exec request --target container"),
+                "the queue runs only as a container run request: {line}"
+            );
+        }
+    }
+
+    let flat5 = squash(step5);
+    one_merge_queue_request_at_a_time(&squash(coord), &flat5);
+    // The result is read, not guessed, and a request that never ran is a stall.
+    assert!(flat5.contains("`jkb exec status exec-N` prints its output"));
+    assert!(flat5.contains("(declined, refused, expired or interrupted) is a stall"));
+
+    // The record step is chosen by the strategy, read from jkb.
+    let landed = squash(&step5[step5.find("- landed:").unwrap()..step5.find("- eject:").unwrap()]);
+    assert!(landed.contains("`jkb workflow show <uid>` prints its `strategy:`"));
+    assert!(landed.contains("`jkb workflow roles --strategy <that strategy>`"));
+    let yes = landed.find("- `lands: yes` for every task").unwrap();
+    let no = landed.find("- `lands: no` for any task").unwrap();
+    assert!(yes < no);
+    // Where the coordinator lands, it records what the queue did not, on a line of its own.
+    assert!(landed[yes..no]
+        .contains("on a line of its own, `jkb task landed <branch> --onto {{integration}}`"));
+    // Where only the operator lands, the tag comes first, then the record as its own host request.
+    let arm = &landed[no..];
+    let host = "jkb exec request --target host --dir {{repo}} --no-wait --reason \"Record the \
+                landing of <branch> on {{integration}}\" -- jkb task landed <branch> --onto \
+                {{integration}}";
+    assert!(requests.contains(&host.to_owned()), "{requests:#?}");
+    assert!(
+        arm.find("At once, tag each one").unwrap()
+            < arm.find("jkb exec request --target host").unwrap()
+    );
+    assert!(landed.contains("`jkb task tag set <uid> swarm-landing=unrecorded`"));
+    // What is forbidden is a hand-set `done`, not the record the `lands: yes` arm makes.
+    assert!(landed.contains(
+        "Only `jkb task landed` closes them: never set a group task's status to `done` by hand \
+         instead."
+    ));
+    assert!(!landed.contains("Do not close them yourself"));
+    assert!(flat5.contains("one LANDED, UNRECORDED, and a stalled one, are SETTLED"));
+
+    // No previewable command is wrapped in a shell or shares a request: each is one of its own.
+    assert!(squash(&coord[at("RUN REQUESTS\n")..]).contains(
+        "`jkb design approve`, `jkb workflow set` and `jkb task landed`, goes in a request of its \
+         own, never inside `sh -c` and never beside another command"
+    ));
+    for line in &requests {
+        assert!(
+            !line.contains("sh -c"),
+            "a request wraps nothing in a shell: {line}"
+        );
+        let argv = &line[line.find(" -- ").unwrap()..];
+        assert!(
+            !argv.contains("&&") && !argv.contains(';'),
+            "one command: {line}"
+        );
+        for previewable in ["jkb design approve", "jkb workflow set", "jkb task landed"] {
+            if let Some(i) = argv.find(previewable) {
+                assert_eq!(
+                    i,
+                    " -- ".len(),
+                    "{previewable} is the request's program: {line}"
+                );
+            }
+        }
+    }
+}
+
+/// One at a time: the next merge-queue request is filed only once the last one's result has
+/// arrived, checked before every filing and every retry, and a rebuild after a compaction counts a
+/// pending request as in flight and reads a finished one's result before filing again. `flat` and
+/// `flat5` are the coordinator and its step 5 with whitespace collapsed.
+fn one_merge_queue_request_at_a_time(flat: &str, flat5: &str) {
+    assert!(flat5.contains("never file a merge-queue request while another is pending or running"));
+    assert!(flat5.contains("File the next only once the last one's result has arrived."));
+    assert!(flat.contains(
+        "`jkb exec list` shows your run requests, and a merge-queue one still pending or running \
+         is in flight, so file none other until its result arrives"
+    ));
+    assert!(flat.contains("no merge-queue request of yours still pending or running"));
+    // The check comes before EVERY filing, and before any retry of a filing whose outcome is
+    // unknown, which may already have filed one.
+    let check = flat5
+        .find("CHECK BEFORE EVERY FILING, not only after a compaction: run `jkb exec list` first")
+        .unwrap();
+    assert!(flat5[check..].contains(
+        "file only if it shows none of your merge-queue requests pending or running. A filing call \
+         that failed, timed out or printed no exec id may still have filed one, so before any retry \
+         of it, run `jkb exec list` again and retry only if it shows none."
+    ));
+    assert!(
+        check < flat5.find("Its result arrives as").unwrap(),
+        "the check is part of the filing, before the result is read"
+    );
+    // A rebuild reads a finished request's result before filing that branch again.
+    assert!(flat.contains(
+        "One that FINISHED for a group not yet SETTLED may have a result you never acted on: read \
+         it with `jkb exec status exec-N` and act on its outcome (step 5) before you file that \
+         branch again"
+    ));
 }

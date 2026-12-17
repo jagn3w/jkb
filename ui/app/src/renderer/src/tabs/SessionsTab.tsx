@@ -690,7 +690,7 @@ export function SessionsTab(): React.JSX.Element {
           {/* The rail: a fixed width whatever it holds, so the terminal's size never depends on it. */}
           <aside className="needs-rail" aria-label="Needs you" inert={covered}>
             {row === undefined || rail === undefined ? (
-              <p className="muted rail-empty">Nothing needs you</p>
+              <p className="muted rail-empty">No pending requests</p>
             ) : (
               <NeedsRail
                 session={row.session}
@@ -746,7 +746,7 @@ export function SessionsTab(): React.JSX.Element {
                 ))}
               {row !== undefined && page === "agents" && (
                 <div className="agents-page">
-                  <AgentsRules card={card} onTask={openWorkTask} />
+                  <AgentsRules card={card} onTask={openWorkTask} onChanged={summarize} />
                 </div>
               )}
             </div>
@@ -759,7 +759,9 @@ export function SessionsTab(): React.JSX.Element {
               <RequestPage
                 key={tab.id}
                 tab={tab}
-                hidden={page !== requestKey(tab.id)}
+                // Hidden too while another tab is on screen: a review the operator comes back to (from
+                // the Code tab, say) re-checks its preview before Run is enabled again.
+                hidden={page !== requestKey(tab.id) || !shown}
                 open={requests.open}
                 onClose={() => setView((v) => closeRequestTab(v, row.session, tab.id))}
                 onShows={(shows) => setView((v) => withRequestTab(v, row.session, shows))}

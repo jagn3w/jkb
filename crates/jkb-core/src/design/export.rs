@@ -182,39 +182,50 @@ pub fn generated_from(file: &str) -> Option<&str> {
     }
 }
 
-/// The design's approved text: every span the document still anchors and that is APPROVED (or
-/// STAGED, or IMPLEMENTED), whole, in text order. Everything else is PROPOSED and left out —
-/// uncovered text, an unapproved span, and **a demoted span as a whole** (D53.5): once any of an
-/// approved span's words changed, what is left of it is not text anyone approved. Joining its
-/// surviving pieces would publish exactly that — "We must not log tokens." with "not" deleted
-/// would export as "We must  log tokens.".
+/// The design's approved text: every span the document still anchors and whose approval holds
+/// (APPROVED, STAGED or IMPLEMENTED), in text order, each written as **its approved words** (D53.5):
+/// the words it attests to, those a pending change removes included, where they were, and never the
+/// words a pending change adds. So the export only ever publishes words someone attested, whatever
+/// is being edited: "We must not log tokens." with "not" deleted, pending, still exports whole.
+/// Everything else is PROPOSED and left out — uncovered text, an unapproved span, and a span whose
+/// anchors were moved off its words (demoted), as a whole.
 #[must_use]
 pub fn approved_text(design: &DesignText) -> String {
     let text = &design.text;
-    let mut ranges: Vec<(usize, usize)> = design
-        .spans
-        .iter()
-        .filter(|s| s.anchored && s.state != SpanState::Proposed && s.end > s.start)
-        .map(|s| {
-            (
-                super::crdt::utf16_to_byte(text, s.start),
-                super::crdt::utf16_to_byte(text, s.end),
-            )
-        })
-        .collect();
-    ranges.sort_unstable();
+    // Spans come in text order already (two at one offset in the order their words were).
     let mut out = String::new();
     // Overlapping spans may both hold a word: each byte is written once.
     let mut at = 0;
-    for (start, end) in ranges {
+    for s in design
+        .spans
+        .iter()
+        .filter(|s| s.anchored && s.state != SpanState::Proposed)
+    {
+        let (start, end) = (
+            super::crdt::utf16_to_byte(text, s.start),
+            super::crdt::utf16_to_byte(text, s.end),
+        );
         let start = start.max(at);
-        if end > start {
-            if !out.is_empty() && start > at {
-                separate(&mut out, &text[at..start], &text[start..end]);
-            }
-            out.push_str(&text[start..end]);
-            at = end;
+        // An emptied span sits at a point, which a neighbour widened over the text written in its
+        // place may cover the start of: its removed words are still its own to write.
+        let whole = start == super::crdt::utf16_to_byte(text, s.start) || s.start == s.end;
+        let words: String = if whole {
+            s.pieces
+                .iter()
+                .filter(|p| !p.added)
+                .map(|p| p.text.as_str())
+                .collect()
+        } else {
+            text[start..end.max(start)].to_owned()
+        };
+        if words.is_empty() {
+            continue;
         }
+        if !out.is_empty() && start > at {
+            separate(&mut out, &text[at..start], &words);
+        }
+        out.push_str(&words);
+        at = end.max(start);
     }
     out
 }
@@ -225,8 +236,8 @@ pub fn approved_text(design: &DesignText) -> String {
 /// paragraphs and the output's trailing whitespace becomes exactly one blank line. Otherwise the line structure is kept
 /// without adding any: a line break if the gap had one and the output does not end a line already,
 /// else a space — unless the approved words either side already hold one (`next` is the span after
-/// the gap), as they do when an insertion split an approved sentence (D53.5): "We must never not"
-/// with "never " PROPOSED exports "We must not", never "We must  not".
+/// the gap), as they do when PROPOSED text sits between two approved spans of one sentence: "We
+/// must never not" with "never " in no span exports "We must not", never "We must  not".
 ///
 /// Each simpler rule broke something: no separator ran spans quoted without their trailing newline
 /// together (`Decided.## D2`, round 2); counting the gap's line ends put a blank line where one table

@@ -16,7 +16,8 @@
 //! then reported as assumed (`container_default`), never as observed — and a subagent as the role
 //! the operator's agent-type map gives its type ([`crate::roles::role_for_agent_type`], never
 //! operator), bound to the task its first write bound it to. A subagent's type comes from a ticket live now, else from what
-//! its own records name: the newest run request it filed, else the newest workflow move or review
+//! its own records name: the type its start or a tool call's hook event reported, the newest run
+//! request it filed, else the newest workflow move or review
 //! round its principal (`<type>@<agent>`) wrote.
 //!
 //! **What the database cannot know, the caller says** (as every session op's caller does): a
@@ -211,6 +212,19 @@ pub struct StrategyFacts {
     pub repeated_rounds: u32,
     /// The area those rounds must share: `file` or `directory`.
     pub repeated_scope: String,
+    /// Where it came from ([`wf::PinFrom`]): `default` (the app default), `session` (a session's
+    /// strategy, pinned for [`Self::from_session`]) or `operator` (pinned by hand). `default` from an
+    /// older daemon.
+    #[serde(default = "from_default")]
+    pub from: String,
+    /// The session whose strategy it is, when [`Self::from`] is `session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_session: Option<String>,
+}
+
+/// [`StrategyFacts::from`] when an older daemon sent none.
+fn from_default() -> String {
+    wf::PinFrom::Default.as_str().to_owned()
 }
 
 /// A task a session holds or is bound to.
@@ -293,10 +307,12 @@ pub struct AgentFacts {
     /// Its newest event (Unix ms).
     pub last_event_ms: Option<i64>,
     /// When it finished (Unix ms), or `None` while it runs: a subagent's recorded end (its
-    /// `SubagentStop`, or its session's last process end, `claude_session::end_open_subagents`),
-    /// else its session's end; the main agent's is its session's end. No timeout stands in for a lost
-    /// stop: jkb records a subagent's steps, not its tool calls, so a quiet one is not a finished one
-    /// (the Sessions design, "A helper agent counts while it runs; finished ones fold away").
+    /// `SubagentStop`, or its session's last process end, `claude_session::end_open_subagents`)
+    /// unless it was active again after it (`claude_session::subagent_active`), else its session's
+    /// end; the main agent's is its session's end. No timeout stands in for a lost stop: jkb records
+    /// when a subagent starts and resumes, not each of its tool calls, so a quiet one is not a
+    /// finished one (the Sessions design, "A helper agent counts while it runs; finished ones fold
+    /// away").
     pub ended_ms: Option<i64>,
 }
 
@@ -317,6 +333,10 @@ pub struct SessionCard {
     pub holds: Vec<Hold>,
     /// Its main agent first, then its subagents by id.
     pub agents: Vec<AgentFacts>,
+    /// The strategy the operator chose for its work ([`crate::claude_session::strategy`]), or
+    /// `None` for the app default (and from an older daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
 }
 
 /// `session.summary`: `hints`' sessions, in the order asked (when `hints` is empty, the live sessions
@@ -393,6 +413,7 @@ fn container_grant(conn: &Connection) -> Result<Option<roles::GrantRow>> {
 }
 
 #[allow(clippy::too_many_arguments)] // one card's inputs, read once for the batch
+#[allow(clippy::too_many_lines)] // one card's facts, each read where it is set
 fn card(
     conn: &Connection,
     bindings: &Bindings,
@@ -508,6 +529,7 @@ fn card(
         prompt: prompt.map(|p| p.uid),
         holds,
         agents,
+        strategy: claude_session::strategy::get(conn, session)?,
     })
 }
 
@@ -637,6 +659,7 @@ fn strategy_facts(conn: &Connection, cur: &wf::Current) -> Result<StrategyFacts>
     let describe =
         wf::describe_of(conn, &cur.source)?.unwrap_or_else(|| wf::undescribed(cur.spec.graph));
     let area = cur.spec.attributes.repeated_area;
+    let from = cur.from();
     Ok(StrategyFacts {
         name,
         pinned,
@@ -649,17 +672,29 @@ fn strategy_facts(conn: &Connection, cur: &wf::Current) -> Result<StrategyFacts>
             .iter()
             .map(|p| p.as_str().to_owned())
             .collect(),
-        toggles: TOGGLES
-            .iter()
-            .map(|t| ToggleFacts {
-                name: t.name.to_owned(),
-                label: t.label.to_owned(),
-                roles: with_operator(cur.spec.toggles.get(t.name)),
-            })
-            .collect(),
+        toggles: toggle_facts(&cur.spec),
         repeated_rounds: area.rounds,
         repeated_scope: area.scope.unit().to_owned(),
+        from: from.as_str().to_owned(),
+        from_session: match from {
+            wf::PinFrom::Session(s) => Some(s),
+            wf::PinFrom::Default | wf::PinFrom::Operator => None,
+        },
     })
+}
+
+/// `spec`'s permission toggles, each with the roles that hold it, the operator first: what the Rules
+/// view and the strategy picker say about who approves designs and who lands.
+#[must_use]
+pub fn toggle_facts(spec: &crate::workflow::strategy::StrategySpec) -> Vec<ToggleFacts> {
+    TOGGLES
+        .iter()
+        .map(|t| ToggleFacts {
+            name: t.name.to_owned(),
+            label: t.label.to_owned(),
+            roles: with_operator(spec.toggles.get(t.name)),
+        })
+        .collect()
 }
 
 /// A toggle's roles with the operator, who always holds it, first and once.
@@ -674,8 +709,8 @@ fn with_operator(roles: &[Role]) -> Vec<String> {
     out
 }
 
-/// The session's agents: its main agent, then every subagent a binding, a live ticket or a run request
-/// it filed names, by id.
+/// The session's agents: its main agent, then every subagent a binding, a live ticket, a run request it
+/// filed or its recorded activity (its start, or a tool call's hook event) names, by id.
 fn agents(
     conn: &Connection,
     session: &str,
@@ -722,6 +757,14 @@ fn agents(
             }
         }
     }
+    // Its type as its start or a tool call's hook event reported it: so a subagent is listed, with
+    // its type, from its start, before it binds to a task or files anything.
+    for (a, act) in &ends.activity {
+        let t = ids.entry(a.clone()).or_default();
+        if t.is_none() {
+            t.clone_from(&act.agent_type);
+        }
+    }
     for (a, t) in filed_agents(conn, session)? {
         let e = ids.entry(a).or_default();
         if e.is_none() {
@@ -759,9 +802,11 @@ fn agents(
     Ok(out)
 }
 
-/// When a session's agents finished: each subagent's recorded end, and the session's own end.
+/// When a session's agents finished: each subagent's recorded end and activity, and the session's own
+/// end.
 struct Ends {
     subagents: HashMap<String, i64>,
+    activity: HashMap<String, claude_session::SubagentActivity>,
     session: Option<i64>,
 }
 
@@ -772,6 +817,7 @@ impl Ends {
         let ended = claude_session::state(conn, session)? == claude_session::SessionState::Ended;
         Ok(Self {
             subagents: claude_session::subagent_ends(conn, session)?,
+            activity: claude_session::subagent_activity(conn, session)?,
             session: if ended {
                 claude_session::holders(conn, session)?
                     .iter()
@@ -783,13 +829,19 @@ impl Ends {
         })
     }
 
-    /// When subagent `agent` finished, or `None` while it runs: its recorded end, else its session's
-    /// end. A recorded end is final: later activity does not undo it (operator decision 2026-12-12,
-    /// "latest end wins", after review round 4 found that letting a later sign of life override an end
-    /// swallowed the continued subagent's next stop). A subagent continued after it finished reads
-    /// finished until its next stop moves the end forward.
+    /// When subagent `agent` finished, or `None` while it runs: its recorded end, unless its recorded
+    /// activity is later (a subagent continued after it finished, which runs until its next stop);
+    /// else its session's end. Only the hook events that record activity
+    /// ([`claude_session::subagent_active`]) reopen an end, never a step it wrote: review round 4 of
+    /// the first rule found that letting any later sign of life override an end swallowed the
+    /// continued subagent's next stop, and the latest end still wins over earlier activity
+    /// (operator report 2026-12-15: a resumed implementer read finished while it ran).
     fn of_subagent(&self, agent: &str) -> Option<i64> {
-        self.subagents.get(agent).copied().or(self.session)
+        let active = self.activity.get(agent).map(|a| a.last_active);
+        match self.subagents.get(agent).copied() {
+            Some(end) if active.is_none_or(|a| a <= end) => Some(end),
+            _ => self.session,
+        }
     }
 }
 
@@ -838,8 +890,10 @@ fn principal_type(conn: &Connection, agent: &str) -> Result<Option<String>> {
 }
 
 /// The newest event an agent of `session` fired (Unix ms): the main agent's principal
-/// (`session:<id>`) and the worktree claims it opened, or a subagent's (`<type>@<agent>`,
-/// `agent:<agent>`) — across the workflow log, review rounds, the status log, and its run requests.
+/// (`session:<id>`), the worktree claims it opened and the claims its attested calls made
+/// (`claude-session:<id>`), or a subagent's (`<type>@<agent>`, `agent:<agent>`,
+/// `claude-session:<id>:<agent>`) — across the workflow log, review rounds, the status log, and its
+/// run requests.
 fn newest(
     conn: &Connection,
     principal: &str,
@@ -859,7 +913,9 @@ fn newest(
             SELECT {t} FROM task_transitions
              WHERE (?2 IS NULL AND agent_id LIKE 'session:%'
                     AND instr(agent_id, '@' || ?3 || ':') > 0)
+                OR (?2 IS NULL AND agent_id = 'claude-session:' || ?3)
                 OR agent_id = 'agent:' || ?2
+                OR agent_id = 'claude-session:' || ?3 || ':' || ?2
             UNION ALL
             SELECT r.created_at FROM exec_requests r
               LEFT JOIN exec_delivery d ON d.request_id = r.id

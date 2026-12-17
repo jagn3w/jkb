@@ -72,6 +72,14 @@ export interface StrategyFacts {
   readonly repeated_rounds: number;
   /** `file` or `directory`. */
   readonly repeated_scope: string;
+  /**
+   * Where it came from (`jkb_core::workflow::store::PinFrom`): `default` (the app default), `session`
+   * (a session's strategy, pinned for `from_session`) or `operator` (pinned by hand). `default` from
+   * an older daemon; a word a newer daemon added is kept as sent.
+   */
+  readonly from: string;
+  /** The session whose strategy it is, when `from` is `session`. */
+  readonly from_session: string | null;
 }
 
 /** `jkb_core::timeline::Hold`: a task a session holds, or one only its subagents are bound to. */
@@ -140,6 +148,8 @@ export interface SessionCard {
   readonly prompt: string | null;
   readonly holds: readonly Hold[];
   readonly agents: readonly AgentFacts[];
+  /** The strategy the operator chose for its work, or `null` for the app default (and from an older daemon). */
+  readonly strategy: string | null;
 }
 
 /**
@@ -148,6 +158,37 @@ export interface SessionCard {
  */
 export function sessionRenameOp(session: string, name: string): { readonly op: "session.rename"; readonly session: string; readonly name: string } {
   return { op: "session.rename", session, name };
+}
+
+/**
+ * `session.strategy`: the operator chooses the strategy for a session's work, `null` for the app
+ * default. With `preview`, nothing is written and the answer names the tasks it would change.
+ */
+export function sessionStrategyOp(
+  session: string,
+  strategy: string | null,
+  preview: boolean,
+): { readonly op: "session.strategy"; readonly session: string; readonly strategy?: string; readonly preview: boolean } {
+  return strategy === null ? { op: "session.strategy", session, preview } : { op: "session.strategy", session, strategy, preview };
+}
+
+/** A task a `session.strategy` pins (or would), and what it ran (`jkb_api::timeline::StrategyChange`). */
+export interface StrategyChange {
+  readonly uid: string;
+  readonly title: string;
+  /** The strategy it ran: a preset, or `name@version`. */
+  readonly from: string;
+  /** `default`, `session` or `operator`, as `StrategyFacts.from`. */
+  readonly from_source: string;
+  readonly from_session: string | null;
+}
+
+/** `session.strategy`'s answer. */
+export interface SessionStrategyAnswer {
+  /** The session's strategy now (for a preview, before the choice); `null` for the app default. */
+  readonly strategy: string | null;
+  readonly applied: boolean;
+  readonly changes: readonly StrategyChange[];
 }
 
 /** The request, as `jkb_api::Request` serializes it: the sessions named, or every live one. */
@@ -239,7 +280,7 @@ function strategy(v: unknown): StrategyFacts | null | undefined {
     return undefined;
   }
   const toggles = all(v["toggles"], toggle);
-  if (toggles === undefined) return undefined;
+  if (toggles === undefined || !optString(v["from"]) || !optString(v["from_session"])) return undefined;
   return {
     name: v["name"],
     pinned: v["pinned"],
@@ -249,6 +290,8 @@ function strategy(v: unknown): StrategyFacts | null | undefined {
     toggles,
     repeated_rounds: v["repeated_rounds"],
     repeated_scope: v["repeated_scope"],
+    from: v["from"] ?? "default",
+    from_session: nul(v["from_session"]),
   };
 }
 
@@ -335,13 +378,39 @@ function agent(v: unknown): AgentFacts | undefined {
 }
 
 function card(v: unknown): SessionCard | undefined {
-  if (!isObject(v) || !optString(v["branch"]) || !optString(v["repo"]) || !optString(v["prompt"])) return undefined;
+  if (!isObject(v) || !optString(v["branch"]) || !optString(v["repo"]) || !optString(v["prompt"]) || !optString(v["strategy"])) return undefined;
   const summary = decodeTimelineSummary(v["summary"]);
   const n = name(v["name"]);
   const holds = all(v["holds"], hold);
   const agents = all(v["agents"], agent);
   if (summary === undefined || n === undefined || holds === undefined || agents === undefined) return undefined;
-  return { summary, name: n, branch: nul(v["branch"]), repo: nul(v["repo"]), prompt: nul(v["prompt"]), holds, agents };
+  return {
+    summary,
+    name: n,
+    branch: nul(v["branch"]),
+    repo: nul(v["repo"]),
+    prompt: nul(v["prompt"]),
+    holds,
+    agents,
+    strategy: nul(v["strategy"]),
+  };
+}
+
+function change(v: unknown): StrategyChange | undefined {
+  if (!isObject(v) || !isString(v["uid"]) || !isString(v["title"]) || !isString(v["from"]) || !isString(v["from_source"]) || !optString(v["from_session"])) {
+    return undefined;
+  }
+  return { uid: v["uid"], title: v["title"], from: v["from"], from_source: v["from_source"], from_session: nul(v["from_session"]) };
+}
+
+/** `session.strategy`'s answer. */
+export function decodeSessionStrategy(o: Outcome<OpResponse>): Outcome<SessionStrategyAnswer> {
+  if (!o.ok) return o;
+  const bad = failed<SessionStrategyAnswer>("internal", "jkb serve did not answer with a well-formed `session_strategy`");
+  const v = o.value as Rec;
+  if (v["result"] !== "session_strategy" || !optString(v["strategy"]) || !isBool(v["applied"])) return bad;
+  const changes = all(v["changes"], change);
+  return changes === undefined ? bad : { ok: true, value: { strategy: nul(v["strategy"]), applied: v["applied"], changes } };
 }
 
 /** `session.summary`'s answer. */

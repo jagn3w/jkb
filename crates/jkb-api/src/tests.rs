@@ -148,6 +148,11 @@ fn samples() -> Vec<Request> {
             session: "s".into(),
             name: "Mine".into(),
         },
+        Request::SessionStrategy {
+            session: "s".into(),
+            strategy: Some("autonomous".into()),
+            preview: true,
+        },
         Request::KbAmbient {
             cwd: "/".into(),
             home: String::new(),
@@ -562,6 +567,37 @@ fn samples() -> Vec<Request> {
             span: "span:x".into(),
             base: "0.".into(),
         },
+        Request::DesignApproveChange {
+            span: "span:x".into(),
+            change: "1.0".into(),
+            base: "0.".into(),
+        },
+        Request::DesignApproveChanges {
+            uid: "design:x".into(),
+            base: "0.".into(),
+            change: None,
+        },
+        Request::DesignSendBack {
+            span: "span:x".into(),
+            change: "1.0".into(),
+            base: "0.".into(),
+        },
+        Request::DesignRequestChanges {
+            uid: "design:x".into(),
+            base: "0.".into(),
+            change: None,
+            start: None,
+            end: None,
+            note: None,
+        },
+        Request::DesignUndoChange {
+            uid: "design:x".into(),
+            base: "0.".into(),
+            change: None,
+            start: Some(0),
+            end: Some(1),
+            note: None,
+        },
         Request::DesignStage {
             span: "span:x".into(),
             step: "step:x".into(),
@@ -641,6 +677,11 @@ fn samples() -> Vec<Request> {
             session: "s".into(),
             agent_id: None,
             tool_use_id: None,
+        },
+        Request::AttestActive {
+            session: "s".into(),
+            agent_id: "a".into(),
+            agent_type: None,
         },
         Request::TaskClaims { after: None },
         Request::TaskReclaim {
@@ -4250,9 +4291,8 @@ fn a_session_summary_is_a_read_and_names_its_live_agents() {
     .unwrap() else {
         panic!("not session_summaries");
     };
-    // Known only by its ticket, ag1 leaves the list with it; one bound to a task stays, with its end
-    // (`jkb_core`'s `a_subagent_has_ended_at_its_stop_or_its_sessions_end_and_no_sooner`). Either way
-    // only the main agent still runs.
+    // ag1 stays listed, finished: its mint recorded it active, and its stop is later. Only the main
+    // agent still runs.
     let running: Vec<Option<&str>> = sessions[0]
         .agents
         .iter()
@@ -4297,6 +4337,163 @@ fn attest_release_with_an_empty_agent_id_records_nothing_and_succeeds() {
     assert!(ends.is_empty(), "{ends:?}");
 }
 
+/// The hook's records of a subagent, end to end: `attest.active` (its `SubagentStart`) lists it, with
+/// its type, as running before it binds or files anything; its stop finishes it; a tool call's
+/// `exec.inbox.take` after that (a continued subagent) makes it run again, until its next stop. A
+/// repeat that changes nothing writes nothing, and an empty id records nothing.
+#[test]
+fn a_subagent_runs_from_its_start_and_again_after_a_resume() {
+    use crate::rbac::Tickets;
+    use std::sync::Arc;
+    let db = Db::open_in_memory().unwrap();
+    let tickets = Arc::new(Tickets::default());
+    let op = LocalBackend::new(db.clone()).with_tickets(Arc::clone(&tickets));
+    let container = match call(&op, json!({ "op": "role.rotate_container" })).unwrap() {
+        Response::Granted { token, .. } => token,
+        other => panic!("{other:?}"),
+    };
+    call(
+        &op,
+        json!({ "op": "role.map", "agent_type": "implementer", "role": "implementer" }),
+    )
+    .unwrap();
+    let hook = LocalBackend::new(db.clone())
+        .with_tickets(Arc::clone(&tickets))
+        .with_caller(crate::rbac::Caller::Token(container));
+    let active = |agent: &str| {
+        call(
+            &hook,
+            json!({ "op": "attest.active", "session": "s-1", "agent_id": agent,
+                    "agent_type": "implementer" }),
+        )
+        .unwrap()
+    };
+    assert!(matches!(active("ag2"), Response::Active { recorded: true }));
+    assert!(
+        matches!(active("ag2"), Response::Active { recorded: false }),
+        "nothing new: no write"
+    );
+    assert!(matches!(active(""), Response::Active { recorded: false }));
+
+    let ag2 = || {
+        let Response::SessionSummaries { sessions } = call(
+            &op,
+            json!({"op": "session.summary", "sessions": [{"session": "s-1"}]}),
+        )
+        .unwrap() else {
+            panic!("not session_summaries");
+        };
+        let a = sessions[0]
+            .agents
+            .iter()
+            .find(|a| a.agent_id.as_deref() == Some("ag2"))
+            .cloned()
+            .unwrap_or_else(|| panic!("ag2 is listed: {:?}", sessions[0].agents));
+        (a.agent_type, a.role, a.ended_ms.is_none())
+    };
+    let running = (Some("implementer".into()), Some("implementer".into()), true);
+    let finished = (
+        Some("implementer".into()),
+        Some("implementer".into()),
+        false,
+    );
+    assert_eq!(ag2(), running, "started: listed with its type, running");
+
+    // The millisecond clock: a stop and a later tool call each need their own instant.
+    let tick = || std::thread::sleep(std::time::Duration::from_millis(3));
+    let stop = || {
+        tick();
+        call(
+            &hook,
+            json!({ "op": "attest.release", "session": "s-1", "agent_id": "ag2" }),
+        )
+        .unwrap();
+    };
+    stop();
+    assert_eq!(ag2(), finished, "stopped");
+
+    tick();
+    call(
+        &hook,
+        json!({ "op": "exec.inbox.take", "session": "s-1", "agent_id": "ag2" }),
+    )
+    .unwrap();
+    assert_eq!(ag2(), running, "continued: a tool call after its stop");
+
+    stop();
+    assert_eq!(ag2(), finished, "its next stop finishes it again");
+}
+
+/// Recording a subagent's activity is observation: when it fails (here a trigger refuses every write
+/// to its table), the mint it rides on still hands out its one ticket, which is live and released by
+/// its call as usual, and the take still answers. Only `attest.active` itself reports the failure.
+#[test]
+fn a_failing_activity_record_leaves_the_mint_and_the_take_intact() {
+    use crate::rbac::Tickets;
+    use std::sync::Arc;
+    let db = Db::open_in_memory().unwrap();
+    let tickets = Arc::new(Tickets::default());
+    let op = LocalBackend::new(db.clone()).with_tickets(Arc::clone(&tickets));
+    let container = match call(&op, json!({ "op": "role.rotate_container" })).unwrap() {
+        Response::Granted { token, .. } => token,
+        other => panic!("{other:?}"),
+    };
+    let hook = LocalBackend::new(db.clone())
+        .with_tickets(Arc::clone(&tickets))
+        .with_caller(crate::rbac::Caller::Token(container));
+    db.write_txn("test", |c, _| {
+        c.execute_batch(
+            "CREATE TRIGGER refuse_activity BEFORE INSERT ON claude_subagent_activity
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let token = match call(
+        &hook,
+        json!({ "op": "attest.mint", "session": "s-1", "agent_id": "ag1",
+                "agent_type": "implementer", "tool_use_id": "t1" }),
+    ) {
+        Ok(Response::Ticket { token }) => token,
+        other => panic!("the mint goes ahead: {other:?}"),
+    };
+    let ticket = tickets.get(&token).unwrap();
+    assert!(ticket.is_some(), "the ticket it handed out is live");
+    let acting = tickets.acting().unwrap();
+    assert_eq!(acting.len(), 1, "exactly one ticket: {acting:?}");
+
+    let take_answer = call(
+        &hook,
+        json!({ "op": "exec.inbox.take", "session": "s-1", "agent_id": "ag1" }),
+    );
+    assert!(
+        matches!(take_answer, Ok(Response::ExecInboxTaken { .. })),
+        "the take goes ahead: {take_answer:?}"
+    );
+
+    let released = call(
+        &hook,
+        json!({ "op": "attest.release", "session": "s-1", "tool_use_id": "t1" }),
+    );
+    assert!(
+        matches!(released, Ok(Response::TicketsReleased { count: 1 })),
+        "{released:?}"
+    );
+    assert!(tickets.acting().unwrap().is_empty(), "no stray ticket");
+    let act = db
+        .read(|c| jkb_core::claude_session::subagent_activity(c, "s-1"))
+        .unwrap();
+    assert!(act.is_empty(), "nothing was recorded: {act:?}");
+
+    // `attest.active` is the record itself, so its failure is its answer.
+    let active = call(
+        &hook,
+        json!({ "op": "attest.active", "session": "s-1", "agent_id": "ag1" }),
+    );
+    assert!(active.is_err(), "{active:?}");
+}
+
 /// What each op's class sentence must say for that op: the family of ops it belongs to, in the words
 /// `OpPermission::describe` uses. One entry per op, so a new op must be worded before this passes.
 const OP_WORDS: &[(&str, &str)] = &[
@@ -4320,6 +4517,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("session.state", "session registry"),
     ("session.observe", "session registry"),
     ("session.rename", "rename sessions"),
+    ("session.strategy", "a session's work"),
     ("kb.ambient", "knowledge base"),
     ("kb.query", "items"),
     ("kb.ls", "items"),
@@ -4428,6 +4626,8 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("design.thread_reply", "reply to threads"),
     ("design.apply", "apply changes"),
     ("design.edit", "edit"),
+    ("design.send_back", "edit"),
+    ("design.undo_change", "edit"),
     ("design.span", "parts"),
     ("design.stage", "stage"),
     ("design.plan_create", "plans"),
@@ -4436,13 +4636,17 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("design.target", "targets"),
     ("design.sources", "sources"),
     ("design.approve", "approve a part of a design"),
+    ("design.approve_change", "approve a part of a design"),
+    ("design.approve_changes", "approve a part of a design"),
     ("role.grant", "hand out"),
     ("role.revoke", "revoke"),
     ("attest.mint", "vouch"),
     ("attest.park", "vouch"),
     ("attest.release", "vouch"),
+    ("attest.active", "vouch"),
     ("exec.request", "ask the operator"),
     ("design.thread_start", "start and resolve design threads"),
+    ("design.request_changes", "start and resolve design threads"),
     ("design.thread_resolve", "start and resolve design threads"),
     ("design.approve_selection", "approve selections"),
     ("task.review_waive", "waive reviews"),

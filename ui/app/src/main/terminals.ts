@@ -783,6 +783,11 @@ export class TerminalHost {
     return entry !== undefined && entry.owner !== undefined && entry.owner === owner ? entry : undefined;
   }
 
+  /** Where `owner`'s terminal `id` runs, or `undefined` when it owns no such running terminal (`drops.ts`). */
+  targetOf(owner: number, id: unknown): TerminalSpec["target"] | undefined {
+    return this.owned(owner, id)?.info.spec.target;
+  }
+
   /** Send keystrokes (or a paste) to a terminal. Whether it was taken. */
   write(owner: number, id: unknown, data: unknown): boolean {
     const entry = this.owned(owner, id);

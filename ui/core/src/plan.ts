@@ -105,6 +105,11 @@ export interface Strategy {
   readonly graph?: string | null;
   /** When a definition's listed version was defined; absent for a preset, and from an older daemon. */
   readonly defined_at?: string | null;
+  /**
+   * Its permission toggles with the roles holding each, the operator first: who approves designs and
+   * who lands. Absent from an older daemon.
+   */
+  readonly toggles?: readonly { readonly name: string; readonly label: string; readonly roles: readonly string[] }[];
 }
 
 export interface Strategies {
@@ -638,7 +643,17 @@ export function decodeStrategies(o: Outcome<OpResponse>): Outcome<Strategies> {
           typeof s["preset"] === "boolean" &&
           isString(s["describe"]) &&
           isOptString(s["graph"]) &&
-          isOptString(s["defined_at"]),
+          isOptString(s["defined_at"]) &&
+          (s["toggles"] === undefined ||
+            (Array.isArray(s["toggles"]) &&
+              s["toggles"].every(
+                (t) =>
+                  isObject(t) &&
+                  isString(t["name"]) &&
+                  isString(t["label"]) &&
+                  Array.isArray(t["roles"]) &&
+                  t["roles"].every(isString),
+              ))),
       ),
   );
 }

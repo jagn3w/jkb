@@ -106,6 +106,12 @@
     "source=${localEnv:HOME}/.jkb/claude-memory,target=/home/vscode/.jkb/claude-memory,type=bind,consistency=cached",
     "source=${localEnv:HOME}/.jkb/logs,target=/home/vscode/.jkb/logs,type=bind,consistency=cached",
 
+    // Images dropped or pasted on a Code Factory terminal, READ-ONLY: the app copies each here on the
+    // host and types its path into the session, and Claude Code reads it from that path. The
+    // container reads drops and never writes them. The app sweeps a drop an hour after it was made.
+    // Its target is the app's CONTAINER_DROPS (ui/app/src/shared/drops.ts), held equal by a test.
+    "source=${localEnv:HOME}/.jkb/drops,target=/home/vscode/.jkb/drops,type=bind,readonly",
+
     // The container's credential, READ-ONLY (D52.3): a coordinator grant, the ceiling of anything in
     // here, written on the host by `jkb role rotate-container --write`. Outside ~/.jkb on purpose, so
     // it is not a read-only bind nested in a writable one. The model's tools are denied it by the

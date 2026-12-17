@@ -301,6 +301,23 @@ pub enum Request {
         #[serde(default)]
         name: String,
     },
+    /// The operator chooses the strategy for a session's work
+    /// ([`jkb_core::claude_session::strategy::set`]): recorded on the session, pinned at once to the
+    /// tasks it holds that have not landed, and later to each task it files or claims that has no
+    /// strategy of its own yet. The operator's alone, like `workflow.set`. With `preview`, nothing is
+    /// written: the answer names the tasks choosing it would change, for the confirmation.
+    #[serde(rename = "session.strategy")]
+    SessionStrategy {
+        /// The session id.
+        session: String,
+        /// A preset or definition name; absent (or empty) for the app default, which clears the
+        /// session's choice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strategy: Option<String>,
+        /// Only say what choosing it would change.
+        #[serde(default)]
+        preview: bool,
+    },
     /// The namespace of the mount holding a working directory — what an unscoped read defaults to.
     #[serde(rename = "kb.ambient")]
     KbAmbient {
@@ -1279,6 +1296,86 @@ pub enum Request {
         /// the span's words changed since (D53.4: read-version, never read-latest).
         base: String,
     },
+    /// Approve one pending change to approved text, as the reviewer its span names, at the version
+    /// the reviewer read ([`designs::approve_change`]).
+    #[serde(rename = "design.approve_change")]
+    DesignApproveChange {
+        /// The span it changes.
+        span: String,
+        /// The change's word (`design.cat`'s `changes[].word`).
+        change: String,
+        /// The version token the change was read at. Refused when the change differs now.
+        base: String,
+    },
+    /// Approve a design by its changes, as read at `base` ([`designs::approve_changes`]): the one
+    /// change `change` names by its handle, or — without it — every change still pending of those
+    /// read, each run of new text no span covers given a span naming the approver.
+    #[serde(rename = "design.approve_changes")]
+    DesignApproveChanges {
+        /// The design.
+        uid: String,
+        /// The version token the changes were read at (`design.cat`'s `version`).
+        base: String,
+        /// One change's handle (`design.cat`'s `changes[].handle`); absent: all of them.
+        #[serde(default)]
+        change: Option<String>,
+    },
+    /// Send one pending change back — its added words deleted, its removed words written back —
+    /// as an ordinary text write ([`designs::send_back`]).
+    #[serde(rename = "design.send_back")]
+    DesignSendBack {
+        /// The span it changes.
+        span: String,
+        /// The change's word.
+        change: String,
+        /// The version token the change was read at. Refused when the change differs now.
+        base: String,
+    },
+    /// Request changes on a change (D53.5, "Pushing back on a change is a comment, not a revert"):
+    /// the text is left as written and stays pending, and a comment thread holding `note` starts on
+    /// it in the same write ([`designs::request_changes`]). Without `change`, `start` and `end`:
+    /// on every change still pending of those read at `base`, all in one write or none.
+    #[serde(rename = "design.request_changes")]
+    DesignRequestChanges {
+        /// The design.
+        uid: String,
+        /// The version token the changes were read at.
+        base: String,
+        /// One change to approved text, by its handle (`design.cat`'s `changes[].handle`) …
+        #[serde(default)]
+        change: Option<String>,
+        /// … or new text, by its UTF-16 start in the version read …
+        #[serde(default)]
+        start: Option<u32>,
+        /// … and end.
+        #[serde(default)]
+        end: Option<u32>,
+        /// The reviewer's note; a thread says "Changes requested." without one.
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /// Undo a change: write it back to its approved words, or remove new text, as an ordinary text
+    /// write; a `note` becomes a comment thread on what is left, in the same write
+    /// ([`designs::undo_change`]).
+    #[serde(rename = "design.undo_change")]
+    DesignUndoChange {
+        /// The design.
+        uid: String,
+        /// The version token the change was read at. Refused when it differs now.
+        base: String,
+        /// A change to approved text, by its handle …
+        #[serde(default)]
+        change: Option<String>,
+        /// … or new text, by its UTF-16 start in the version read …
+        #[serde(default)]
+        start: Option<u32>,
+        /// … and end.
+        #[serde(default)]
+        end: Option<u32>,
+        /// The reviewer's note: starting a thread is the operator's, so a note asks for it.
+        #[serde(default)]
+        note: Option<String>,
+    },
     /// Stage an approved span into a plan step ([`designs::stage`]).
     #[serde(rename = "design.stage")]
     DesignStage {
@@ -1461,6 +1558,21 @@ pub enum Request {
         /// Only this tool call's.
         #[serde(default)]
         tool_use_id: Option<String>,
+    },
+    /// A subagent of a session is active: Claude Code's `SubagentStart`, as the attest hook heard it
+    /// ([`jkb_core::claude_session::subagent_active`]). Recorded so the session card counts it, with
+    /// its type, from its start, and counts one continued after it finished as running again.
+    /// `attest.mint` and `exec.inbox.take` record the same for a subagent's tool calls. Answered with
+    /// [`Response::Active`].
+    #[serde(rename = "attest.active")]
+    AttestActive {
+        /// The session.
+        session: String,
+        /// The subagent.
+        agent_id: String,
+        /// Its type, as the hook event names it.
+        #[serde(default)]
+        agent_type: Option<String>,
     },
     /// A page of the held task claims ([`claims::claims`]).
     #[serde(rename = "task.claims")]
@@ -1744,6 +1856,61 @@ fn honoured_inbox(
     inbox
         .filter(|_| exec::vouches_for_end(principal, session))
         .and_then(|i| claude_session::Inbox::new(&i.socket, &i.token).ok())
+}
+
+/// Subagent `agent_id` of `session` is active at `now`, of `agent_type` where the hook event names one
+/// ([`claude_session::subagent_active`]): its start, or a hook event of one of its tool calls. A read
+/// first, so a subagent already running since its latest end — every tool call after its first —
+/// opens no write transaction. An empty id names no subagent and records nothing. Returns whether it
+/// wrote.
+fn record_active(
+    db: &Db,
+    actor: &str,
+    session: &str,
+    agent_id: &str,
+    agent_type: Option<&str>,
+    now: i64,
+) -> Result<bool, ApiError> {
+    if agent_id.is_empty() {
+        return Ok(false);
+    }
+    let (s, a, t) = (
+        session.to_owned(),
+        agent_id.to_owned(),
+        agent_type.map(str::to_owned),
+    );
+    if !db.read(move |c| claude_session::subagent_activity_due(c, &s, &a, t.as_deref()))? {
+        return Ok(false);
+    }
+    let (s, a, t) = (
+        session.to_owned(),
+        agent_id.to_owned(),
+        agent_type.map(str::to_owned),
+    );
+    db.write_txn(actor, move |c, m| {
+        claude_session::subagent_active(c, m, &s, &a, t.as_deref(), now)
+    })?;
+    Ok(true)
+}
+
+/// [`record_active`] where the activity rides on another op (`attest.mint`, `exec.inbox.take`):
+/// best-effort. The record is observation, so a write error or a session id it refuses is logged to
+/// stderr (the daemon's log) and the op it rides on goes ahead — never a minted ticket handed to no
+/// one, nor a take refused before its results are handed over.
+fn note_active(
+    db: &Db,
+    actor: &str,
+    session: &str,
+    agent_id: &str,
+    agent_type: Option<&str>,
+    now: i64,
+) {
+    if let Err(e) = record_active(db, actor, session, agent_id, agent_type, now) {
+        eprintln!(
+            "jkb: recording subagent {agent_id} of session {session} active failed: {}",
+            e.message
+        );
+    }
 }
 
 /// One process a `session.gone_many` proved gone, as `session.list` reported it.
@@ -2044,6 +2211,7 @@ impl Request {
         "session.list",
         "session.observe",
         "session.rename",
+        "session.strategy",
         "kb.ambient",
         "kb.query",
         "kb.ls",
@@ -2149,6 +2317,11 @@ impl Request {
         "design.edit",
         "design.span",
         "design.approve",
+        "design.approve_change",
+        "design.approve_changes",
+        "design.send_back",
+        "design.request_changes",
+        "design.undo_change",
         "design.stage",
         "design.plan_create",
         "design.plan_step",
@@ -2167,6 +2340,7 @@ impl Request {
         "attest.mint",
         "attest.park",
         "attest.release",
+        "attest.active",
         "task.claims",
         "task.reclaim",
         "kb.health",
@@ -2218,6 +2392,7 @@ impl Request {
             Self::SessionGoneMany { .. } => "session.gone_many",
             Self::SessionObserve { .. } => "session.observe",
             Self::SessionRename { .. } => "session.rename",
+            Self::SessionStrategy { .. } => "session.strategy",
             Self::SessionList { .. } => "session.list",
             Self::KbAmbient { .. } => "kb.ambient",
             Self::KbQuery { .. } => "kb.query",
@@ -2307,6 +2482,11 @@ impl Request {
             Self::DesignEdit { .. } => "design.edit",
             Self::DesignSpan { .. } => "design.span",
             Self::DesignApprove { .. } => "design.approve",
+            Self::DesignApproveChange { .. } => "design.approve_change",
+            Self::DesignApproveChanges { .. } => "design.approve_changes",
+            Self::DesignSendBack { .. } => "design.send_back",
+            Self::DesignRequestChanges { .. } => "design.request_changes",
+            Self::DesignUndoChange { .. } => "design.undo_change",
             Self::DesignStage { .. } => "design.stage",
             Self::DesignPlanCreate { .. } => "design.plan_create",
             Self::DesignPlanStep { .. } => "design.plan_step",
@@ -2327,6 +2507,7 @@ impl Request {
             Self::AttestMint { .. } => "attest.mint",
             Self::AttestPark { .. } => "attest.park",
             Self::AttestRelease { .. } => "attest.release",
+            Self::AttestActive { .. } => "attest.active",
             Self::TaskClaims { .. } => "task.claims",
             Self::TaskReclaim { .. } => "task.reclaim",
             Self::KbHealth {} => "kb.health",
@@ -2462,6 +2643,7 @@ impl Request {
             | Self::SessionList { .. }
             | Self::SessionObserve { .. }
             | Self::SessionRename { .. }
+            | Self::SessionStrategy { .. }
             | Self::TaskAdd(_)
             | Self::TaskSet { .. }
             | Self::TaskEdit { .. }
@@ -2512,9 +2694,11 @@ impl Request {
             | Self::WorkflowAgentCopy { .. }
             | Self::WorkflowAgentSet { .. }
             // In memory, and a subagent's release also marks its run-request results due: the writer.
+            // A mint and an `attest.active` record a subagent's activity when it changes.
             | Self::AttestMint { .. }
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
+            | Self::AttestActive { .. }
             | Self::TaskReclaim { .. }
             // FTS5's integrity check is an `INSERT`, which the `query_only` reader refuses.
             | Self::KbHealth {}
@@ -2536,6 +2720,11 @@ impl Request {
             | Self::DesignEdit { .. }
             | Self::DesignSpan { .. }
             | Self::DesignApprove { .. }
+            | Self::DesignApproveChange { .. }
+            | Self::DesignApproveChanges { .. }
+            | Self::DesignSendBack { .. }
+            | Self::DesignRequestChanges { .. }
+            | Self::DesignUndoChange { .. }
             | Self::DesignStage { .. }
             | Self::DesignPlanCreate { .. }
             | Self::DesignPlanStep { .. }
@@ -3217,6 +3406,12 @@ pub enum Response {
         /// How many were released (or parked).
         count: usize,
     },
+    /// An `attest.active`.
+    Active {
+        /// Whether it changed what jkb knows of the subagent (its first sign, its first since its
+        /// latest end, or a new type); otherwise nothing was written.
+        recorded: bool,
+    },
     /// A `design.list`.
     Designs {
         /// The designs, by uid.
@@ -3277,6 +3472,16 @@ pub enum Response {
     DesignWritten {
         /// What it did.
         written: designs::Written,
+    },
+    /// A `design.approve_change`, `design.approve_changes` or `design.send_back`.
+    DesignSettled {
+        /// What it did.
+        settled: designs::Settled,
+    },
+    /// A `design.request_changes` or `design.undo_change`.
+    DesignPushed {
+        /// What it did.
+        pushed: designs::Pushed,
     },
     /// A `design.approve` or `design.stage`.
     DesignSpan {
@@ -3353,6 +3558,16 @@ pub enum Response {
     SessionSummaries {
         /// Each session, in the order asked (or by id, for every live one).
         sessions: Vec<jkb_core::timeline::SessionCard>,
+    },
+    /// A `session.strategy`: what the session's work runs now, and the tasks the choice pins (or,
+    /// for a preview, would pin).
+    SessionStrategy {
+        /// The session's strategy: a name, or `None` for the app default.
+        strategy: Option<String>,
+        /// Whether it was written (`false` for a preview).
+        applied: bool,
+        /// The tasks it changes, each with what it ran.
+        changes: Vec<timeline::StrategyChange>,
     },
     /// An `exec.describe`.
     ExecDescribed {
@@ -3470,6 +3685,7 @@ impl Response {
             | Self::WorkflowAgent { .. }
             | Self::Ticket { .. }
             | Self::TicketsReleased { .. }
+            | Self::Active { .. }
             | Self::Designs { .. }
             | Self::DesignCreated { .. }
             | Self::DesignSplit { .. }
@@ -3481,6 +3697,8 @@ impl Response {
             | Self::DesignThread { .. }
             | Self::DesignThreadList { .. }
             | Self::DesignWritten { .. }
+            | Self::DesignSettled { .. }
+            | Self::DesignPushed { .. }
             | Self::DesignSpan { .. }
             | Self::DesignPrompt { .. }
             | Self::DesignWorkPrompt { .. }
@@ -3493,6 +3711,7 @@ impl Response {
             | Self::TimelineTask { .. }
             | Self::TimelinePlan { .. }
             | Self::SessionSummaries { .. }
+            | Self::SessionStrategy { .. }
             | Self::ExecDescribed { .. }
             | Self::DesignPlan { .. }
             | Self::DesignPlans { .. }
@@ -3547,6 +3766,10 @@ impl Response {
             Self::Notified { sent, .. } => *sent > 0,
             // Every stored design update is announced on `design/<uid>` (D53.4).
             Self::DesignWritten { written } => written.seq.is_some(),
+            // An approval announces each span it moved; a send-back stores an update.
+            Self::DesignSettled { settled } => !settled.already,
+            // A thread started, and an undo's text write, are each announced on the design's topic.
+            Self::DesignPushed { pushed } => !pushed.already,
             Self::DesignCreated { design } => design.seq > 0,
             // A recorded prompt is announced on its design's topic (D53.6), when it wrote.
             Self::DesignPromptRecorded { wrote, .. } => *wrote,
@@ -3635,6 +3858,7 @@ impl Response {
             | Self::WorkflowAgent { .. }
             | Self::Ticket { .. }
             | Self::TicketsReleased { .. }
+            | Self::Active { .. }
             | Self::Designs { .. }
             | Self::DesignExports { .. }
             | Self::DesignMeta { .. }
@@ -3652,6 +3876,7 @@ impl Response {
             | Self::TimelineTask { .. }
             | Self::TimelinePlan { .. }
             | Self::SessionSummaries { .. }
+            | Self::SessionStrategy { .. }
             | Self::ExecDescribed { .. }
             | Self::DesignPlan { .. }
             | Self::DesignPlans { .. }
@@ -3784,6 +4009,22 @@ fn task_write<T: Send + 'static>(
         tasks::check_line(c, &uid, before.as_deref())?;
         Ok(out)
     })
+}
+
+/// A claim op's last step: the task it claimed runs the strategy the operator chose for the session
+/// `vouch` names, when it has none of its own yet
+/// ([`jkb_core::claude_session::strategy::inherit_on_claim`]). Every claim op calls it, after the
+/// claim, in the claim's transaction.
+fn inherit_on_claim(
+    c: &rusqlite::Connection,
+    m: &jkb_core::WriteMeta,
+    uid: &str,
+    vouch: &jkb_core::claude_session::strategy::Vouch,
+) -> Result<(), ApiError> {
+    if let Some(id) = jkb_core::item::id_for_uid(c, uid)? {
+        claude_session::strategy::inherit_on_claim(c, m, id, vouch)?;
+    }
+    Ok(())
 }
 
 impl From<jkb_core::Error> for ApiError {
@@ -4426,6 +4667,39 @@ impl LocalBackend {
                 })?;
                 Response::Applied {}
             }
+            Request::SessionStrategy {
+                session,
+                strategy,
+                preview,
+            } => {
+                let strategy = strategy
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let changes = if preview {
+                    let (session, strategy) = (session.clone(), strategy.clone());
+                    db.read(move |c| {
+                        claude_session::strategy::changes(c, &session, strategy.as_deref())
+                    })?
+                } else {
+                    let (session, strategy) = (session.clone(), strategy.clone());
+                    let a = principal.actor();
+                    db.write_txn(actor, move |c, m| {
+                        claude_session::strategy::set(c, m, &session, strategy.as_deref(), &a)
+                    })?
+                };
+                Response::SessionStrategy {
+                    strategy: if preview {
+                        db.read(move |c| claude_session::strategy::get(c, &session))?
+                    } else {
+                        strategy
+                    },
+                    applied: !preview,
+                    changes: changes
+                        .into_iter()
+                        .map(timeline::StrategyChange::from)
+                        .collect(),
+                }
+            }
             Request::SessionList { all, after } => {
                 let after = after.as_deref().map(SessionCursor::decode).transpose()?;
                 let page = db.read(move |c| claude_session::list(c, all, after.as_ref()))?;
@@ -4568,8 +4842,21 @@ impl LocalBackend {
                 let server_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
                 let roots = self.file_roots.clone();
                 let scope = principal.scope;
+                // A task a session (or one of its agents) files runs the strategy the operator
+                // chose for that session's work, when it has one (the Sessions design).
+                let filer = principal.session().map(str::to_owned);
                 match db.write_txn_with(actor, move |c, m| {
-                    tasks::add(c, m, &ask, server_home.as_deref(), roots.as_ref(), scope)
+                    let added =
+                        tasks::add(c, m, &ask, server_home.as_deref(), roots.as_ref(), scope)?;
+                    if let Some(session) = &filer {
+                        claude_session::strategy::inherit(
+                            c,
+                            m,
+                            session,
+                            jkb_types::ItemId::new(added.id),
+                        )?;
+                    }
+                    Ok(added)
                 }) {
                     Ok(added) => Response::Added { added },
                     Err(tasks::AddFailure::NeedsGlobalBacklogAssent) => {
@@ -4677,14 +4964,19 @@ impl LocalBackend {
                 Response::Applied {}
             }
             Request::TaskClaim { uid, owner } => {
+                principal.check_claim_owner(&owner, false)?;
                 let roots = self.file_roots.clone();
+                let vouch = principal.vouch();
                 Response::Claimed {
                     claimed: task_write(db, actor, uid, move |c, m, uid| {
-                        tasks::claim(c, m, uid, &owner, roots.as_ref())
+                        let claimed = tasks::claim(c, m, uid, &owner, roots.as_ref())?;
+                        inherit_on_claim(c, m, uid, &vouch)?;
+                        Ok(claimed)
                     })?,
                 }
             }
             Request::TaskRelease { uid, owner } => {
+                principal.check_claim_owner(&owner, true)?;
                 let roots = self.file_roots.clone();
                 Response::Released {
                     released: task_write(db, actor, uid, move |c, m, uid| {
@@ -4705,20 +4997,30 @@ impl LocalBackend {
                 tasks: db.read_with(move |c| sessions::by_branch(c, &repo))?,
             },
             Request::TaskStart(ask) => {
+                if let Some(take) = &ask.take {
+                    principal.check_claim_owner(&take.owner, true)?;
+                }
                 let roots = self.file_roots.clone();
                 let uid = ask.uid.clone();
+                let vouch = principal.vouch();
                 Response::Taken {
-                    taken: task_write(db, actor, uid, move |c, m, _| {
-                        sessions::start(c, m, &ask, roots.as_ref())
+                    taken: task_write(db, actor, uid, move |c, m, uid| {
+                        let taken = sessions::start(c, m, &ask, roots.as_ref())?;
+                        inherit_on_claim(c, m, uid, &vouch)?;
+                        Ok(taken)
                     })?,
                 }
             }
             Request::TaskTake(ask) => {
+                principal.check_claim_owner(&ask.take.owner, true)?;
                 let roots = self.file_roots.clone();
                 let uid = ask.uid.clone();
+                let vouch = principal.vouch();
                 Response::Taken {
-                    taken: task_write(db, actor, uid, move |c, m, _| {
-                        sessions::take(c, m, &ask, roots.as_ref())
+                    taken: task_write(db, actor, uid, move |c, m, uid| {
+                        let taken = sessions::take(c, m, &ask, roots.as_ref())?;
+                        inherit_on_claim(c, m, uid, &vouch)?;
+                        Ok(taken)
                     })?,
                 }
             }
@@ -4790,7 +5092,14 @@ impl LocalBackend {
                 session,
                 agent_id,
                 open,
-            } => exec::inbox_take(db, actor, &session, agent_id, open, now)?,
+            } => {
+                // Every tool call's `PostToolUse` sends this, so a subagent's activity is heard here
+                // whatever tools it runs; its type comes from its start or a Bash call's mint.
+                if let Some(agent) = &agent_id {
+                    note_active(db, actor, &session, agent, None, now);
+                }
+                exec::inbox_take(db, actor, &session, agent_id, open, now)?
+            }
             Request::ExecInboxAck { session, ids } => Response::ExecInboxAcked {
                 count: exec::inbox_ack(db, actor, &session, &ids, now)?,
             },
@@ -5311,6 +5620,74 @@ impl LocalBackend {
                     warnings,
                 }
             }
+            Request::DesignApproveChange { span, change, base } => {
+                let who = principal.clone();
+                Response::DesignSettled {
+                    settled: db.write_txn_with(actor, move |c, m| {
+                        designs::approve_change(c, m, &span, &change, &base, &who)
+                    })?,
+                }
+            }
+            Request::DesignApproveChanges { uid, base, change } => {
+                let who = principal.clone();
+                let mut settled = db.write_txn_with(actor, move |c, m| {
+                    designs::approve_changes(c, m, &uid, &base, change.as_deref(), &who)
+                })?;
+                settled.warnings = designs::end_requests(db, actor, principal, now, &settled.spans);
+                Response::DesignSettled { settled }
+            }
+            Request::DesignRequestChanges {
+                uid,
+                base,
+                change,
+                start,
+                end,
+                note,
+            } => {
+                let target = designs::push_target(change.as_deref(), start, end)?;
+                let who = principal.clone();
+                Response::DesignPushed {
+                    pushed: db.write_txn_with(actor, move |c, m| {
+                        designs::request_changes(
+                            c,
+                            m,
+                            &uid,
+                            &base,
+                            target.as_ref(),
+                            note.as_deref(),
+                            &who,
+                        )
+                    })?,
+                }
+            }
+            Request::DesignUndoChange {
+                uid,
+                base,
+                change,
+                start,
+                end,
+                note,
+            } => {
+                let target =
+                    designs::push_target(change.as_deref(), start, end)?.ok_or_else(|| {
+                        ApiError::with_code(
+                        ErrorCode::Invalid,
+                        "name the change to undo: `change` (its handle), or `start` and `end` for \
+                         new text — there is no undo of every change",
+                    )
+                    })?;
+                let who = principal.clone();
+                Response::DesignPushed {
+                    pushed: db.write_txn_with(actor, move |c, m| {
+                        designs::undo_change(c, m, &uid, &base, &target, note.as_deref(), &who)
+                    })?,
+                }
+            }
+            Request::DesignSendBack { span, change, base } => Response::DesignSettled {
+                settled: db.write_txn_with(actor, move |c, m| {
+                    designs::send_back(c, m, &span, &change, &base)
+                })?,
+            },
             Request::DesignStage { span, step } => Response::DesignSpan {
                 span: Box::new(
                     db.write_txn_with(actor, move |c, m| designs::stage(c, m, &span, &step))?,
@@ -5452,18 +5829,36 @@ impl LocalBackend {
                         "attestation tickets are minted by jkb serve, not an in-process backend",
                     )
                 })?;
-                Response::Ticket {
-                    token: rbac::mint_ticket(
-                        tickets,
-                        principal,
-                        &session,
-                        agent_id.as_deref(),
-                        agent_type.as_deref(),
-                        &tool_use_id,
-                        command_digest.as_deref(),
-                    )?,
+                let token = rbac::mint_ticket(
+                    tickets,
+                    principal,
+                    &session,
+                    agent_id.as_deref(),
+                    agent_type.as_deref(),
+                    &tool_use_id,
+                    command_digest.as_deref(),
+                )?;
+                // A Bash call's `PreToolUse`: the subagent is active from the start of the call, which
+                // may run for minutes before its `PostToolUse`.
+                if let Some(agent) = &agent_id {
+                    note_active(db, actor, &session, agent, agent_type.as_deref(), now);
                 }
+                Response::Ticket { token }
             }
+            Request::AttestActive {
+                session,
+                agent_id,
+                agent_type,
+            } => Response::Active {
+                recorded: record_active(
+                    db,
+                    actor,
+                    &session,
+                    &agent_id,
+                    agent_type.as_deref(),
+                    now,
+                )?,
+            },
             Request::AttestPark {
                 session,
                 tool_use_id,

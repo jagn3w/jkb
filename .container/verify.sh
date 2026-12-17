@@ -2202,6 +2202,17 @@ while IFS=' ' read -r _ _ _ _ mp opts _; do
     case ",$opts," in *,ro,*) cred_ro=yes ;; esac
 done <<<"$mountinfo"
 assert "the container credential is bound read-only" "$cred_ro"
+# THE DROPPED-IMAGES FOLDER IS BOUND FROM THE HOST, READ-ONLY. The Code Factory app copies an image
+# dropped or pasted on a terminal into the host's ~/.jkb/drops and types its path here; a session in
+# here reads it and never writes it. Asked of the kernel, like the binds above: the boundary check
+# reports mounts that are EXTRA, never a declared one that is missing, and a missing one would leave
+# every dropped image a path that does not exist in here.
+drops_ro=no
+while IFS=' ' read -r _ _ _ _ mp opts _; do
+    [ "$mp" = /home/vscode/.jkb/drops ] || continue
+    case ",$opts," in *,ro,*) drops_ro=yes ;; esac
+done <<<"$mountinfo"
+assert "the dropped-images folder is bound from the host, read-only" "$drops_ro"
 note "$git_ro_binds repository git config/hooks path(s) are bound read-only (D52.11)"
 
 # REMOTE MODE, NOT A DATABASE OF ITS OWN (tasks S6.5). The container reaches the knowledge base only

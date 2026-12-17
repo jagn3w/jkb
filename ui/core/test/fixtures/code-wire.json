@@ -1,0 +1,57 @@
+{
+  "worktrees": {
+    "dir": "/r/jkb",
+    "worktrees": [
+      {
+        "path": "/r/jkb",
+        "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "branch": "main",
+        "detached": false,
+        "bare": false,
+        "locked": false,
+        "prunable": false
+      },
+      {
+        "path": "/c/wt",
+        "head": null,
+        "branch": null,
+        "detached": true,
+        "bare": false,
+        "locked": true,
+        "prunable": true
+      }
+    ]
+  },
+  "changes": {
+    "dir": "/r/jkb",
+    "top": "/r/jkb",
+    "pin": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "changes": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "tip": "cccccccccccccccccccccccccccccccccccccccc",
+    "base": "dddddddddddddddddddddddddddddddddddddddd",
+    "files": [
+      { "status": "M", "path": "a.rs", "old_path": null },
+      { "status": "R", "path": "new.rs", "old_path": "old.rs" }
+    ],
+    "files_truncated": false
+  },
+  "file": {
+    "dir": "/r/jkb",
+    "top": "/r/jkb",
+    "path": "new.rs",
+    "old_path": "old.rs",
+    "base": "dddddddddddddddddddddddddddddddddddddddd",
+    "old": { "kind": "text", "text": "x\n", "size": 2 },
+    "new": { "kind": "binary", "size": 3 }
+  },
+  "sides": [
+    { "kind": "text", "text": "x\n", "size": 2 },
+    { "kind": "binary", "size": 3 },
+    { "kind": "too_large", "size": 9 },
+    { "kind": "link", "target": "../t" },
+    { "kind": "absent" },
+    { "kind": "other" }
+  ]
+}

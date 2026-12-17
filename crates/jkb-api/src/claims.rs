@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 
+use jkb_core::claude_session::{self, SessionState};
 use jkb_core::{transition, WriteMeta};
 use jkb_fsm::Fact;
 use jkb_types::{AgentId, Liveness};
@@ -105,8 +106,26 @@ pub enum Asker<'a> {
 /// either: its pid namespace is its own. A session is judged by its checkout, which a client sees only
 /// in the directory it shares with the host — a `~/`-relative worktree its file roots admit
 /// ([`FileRoots::admits_home_path`], which also refuses a `..`), the one form both sides resolve.
-fn unprovable(asker: Asker<'_>, owner: &str) -> Option<String> {
-    match AgentId::parse(owner).liveness() {
+///
+/// A Claude session's claim is judged here, from anyone: the registry that proves it is in this
+/// database, so no client's word is needed or taken. It is gone only once the registry shows every
+/// process of the session ended.
+fn unprovable(
+    conn: &Connection,
+    asker: Asker<'_>,
+    owner: &str,
+) -> Result<Option<String>, ApiError> {
+    Ok(match AgentId::parse(owner).liveness() {
+        Liveness::Registry { session } => match claude_session::state(conn, &session)? {
+            SessionState::Ended => None,
+            SessionState::Live => Some(format!(
+                "the session registry shows Claude session {session} still running"
+            )),
+            SessionState::Unknown => Some(format!(
+                "the session registry cannot show Claude session {session} ended; \
+                 `jkb task release <uid> --owner <owner>` once you know"
+            )),
+        },
         Liveness::External => Some(
             "nothing can prove this owner gone; `jkb task release <uid> --owner <owner>` once you know"
                 .to_owned(),
@@ -129,7 +148,7 @@ fn unprovable(asker: Asker<'_>, owner: &str) -> Option<String> {
             }
             _ => None,
         },
-    }
+    })
 }
 
 /// `task.reclaim`: free every claim held by one of `dead`, which the client proved gone, unless the
@@ -157,7 +176,7 @@ pub fn reclaim(
     let mut gone = BTreeSet::new();
     for owner in dead {
         check_owner(owner)?;
-        match unprovable(asker, owner) {
+        match unprovable(conn, asker, owner)? {
             Some(reason) => out.refused.push(Refusal {
                 owner: owner.clone(),
                 reason,

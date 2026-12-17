@@ -8,7 +8,11 @@
 
 import type {
   BaseAnswer,
+  ChangesAnswer,
   DiffAnswer,
+  FileSide,
+  FileSidesAnswer,
+  WorktreesAnswer,
   ExecPin,
   ExecView,
   ContainerAction,
@@ -39,6 +43,7 @@ export const BRIDGE_CHANNELS = {
   terminalClose: "jkb:terminal:close",
   terminalAck: "jkb:terminal:ack",
   terminalForeground: "jkb:terminal:foreground",
+  terminalDrop: "jkb:terminal:drop",
   /** main → renderer: a terminal's output or exit. */
   terminalEvent: "jkb:terminal:event",
   designSubscribe: "jkb:design:subscribe",
@@ -64,11 +69,18 @@ export const BRIDGE_CHANNELS = {
   execPreview: "jkb:exec:preview",
   execPrefetched: "jkb:exec:prefetched",
   execRecheck: "jkb:exec:recheck",
+  execAskBase: "jkb:exec:ask-base",
+  execPin: "jkb:exec:pin",
   execLog: "jkb:exec:log",
   execSubscribe: "jkb:exec:subscribe",
   execUnsubscribe: "jkb:exec:unsubscribe",
   /** main → renderer: a run request was made or moved, or the feed's standing changed. */
   execEvent: "jkb:exec:event",
+  codeList: "jkb:code:list",
+  codeRead: "jkb:code:read",
+  codeWorktrees: "jkb:code:worktrees",
+  codeChanges: "jkb:code:changes",
+  codeFile: "jkb:code:file",
 } as const;
 
 /** What the renderer may know about where it runs. Nothing secret: no token, no token path. */
@@ -100,6 +112,12 @@ export interface TerminalBridge {
    * (idle at its prompt). What a shell's × asks about before it ends anything.
    */
   foreground(id: number): Promise<TerminalResult<string | null>>;
+  /**
+   * An image dropped or pasted on the terminal: main copies `bytes` into `~/.jkb/drops` and answers
+   * the text to type in — the copy's path on the terminal's side, quoted, a space after it, no Enter.
+   * Refused, with why, unless it is a PNG, JPEG, GIF or WebP of at most 20 MB.
+   */
+  drop(id: number, bytes: Uint8Array, name: string): Promise<TerminalResult<string>>;
   /** Hear every terminal event for this window. Returns the unsubscribe. */
   onEvent(listener: (event: TerminalEvent) => void): () => void;
 }
@@ -228,11 +246,11 @@ export interface ExecPreview {
     | { readonly state: "refused"; readonly reason: string; readonly message: string }
     | { readonly state: "error"; readonly message: string };
   /**
-   * The base the diff is read against: verified on the host, or unverified (and then the diff is
-   * against the request's own `HEAD` label, which the container could have moved). Absent for a
-   * directory in no repository, or when the request could not be resolved.
+   * The base the diff is read against (`PreviewBase`): until the remote is asked, the one the clean
+   * clone already knows; then the remote's answer, or why it gave none. Absent for a directory in no
+   * repository, or when the request could not be resolved.
    */
-  readonly base?: BaseAnswer;
+  readonly base?: PreviewBase;
   /** The pinned tree against the base, with the commit it was diffed against. */
   readonly diff?: DiffAnswer & { readonly against: string };
   /** The program file, when `argv[0]` is a path in the repository. */
@@ -259,6 +277,37 @@ export interface ExecPreview {
 }
 
 /**
+ * The base a preview's diff is read against, as the review says it (the Executions design, "Asking
+ * the remote never holds Run"). Every preview is computed without the network, against `offline`:
+ * the base the clean clone already knows (`jkb exec base --offline`), or unverified when there is
+ * none (and then the diff is against the request's own `HEAD` label). The review then asks the
+ * remote, live, once, within a deadline (`ExecBridge.askBase`), and Run waits for none of it.
+ * - `not_asked`: the remote has not answered yet (the review says it is checking).
+ * - `unreached`: it did not answer in time, or could not be reached (`why`); the diff against
+ *   `offline` stands, labelled not verified, with when the clean clone last fetched.
+ * - otherwise the remote's own answer: `verified` (by `ls-remote`), `unverified` (and why — a remote
+ *   the repository chose is never asked), or `no_repo`.
+ */
+export type PreviewBase =
+  | BaseAnswer
+  | { readonly state: "not_asked"; readonly offline: BaseAnswer }
+  | { readonly state: "unreached"; readonly why: string; readonly offline: BaseAnswer };
+
+/**
+ * What the live base ask found (main's `ExecRunner.askBase`):
+ * - `stands`: the diff on screen stands; `preview` is it with the base relabelled, under the same
+ *   nonce, so a Run clicked while the remote was asked still names the latest preview.
+ * - `moved`: the remote's tip is another commit, so the preview was computed again in full against
+ *   it, under a new nonce, and `changed` says so.
+ * - `superseded`: the preview named is no longer the request's latest (re-checked or computed again
+ *   meanwhile): nothing was done, and the newer one asks for itself.
+ */
+export type ExecBaseAsked =
+  | { readonly state: "stands"; readonly preview: ExecPreview }
+  | { readonly state: "moved"; readonly changed: readonly string[]; readonly preview: ExecPreview }
+  | { readonly state: "superseded" };
+
+/**
  * The cheap re-check of a prefetched preview (main's `ExecRunner.recheck`): it `holds` (the same
  * preview, checked now), or what changed and the preview computed again. Either way `preview` carries
  * the request's latest nonce, which Run must name.
@@ -266,6 +315,19 @@ export interface ExecPreview {
 export type ExecRecheck =
   | { readonly holds: true; readonly preview: ExecPreview }
   | { readonly holds: false; readonly changed: readonly string[]; readonly preview: ExecPreview };
+
+/**
+ * Whether a request's directory still matches the pin it was asked with (main's `ExecRunner.pinCheck`),
+ * as the Code tab's banner says it. Checked at `checkedAt` (ms since the epoch). It changes nothing:
+ * no preview is made, so the review's own preview is still the one Run must name.
+ * - `match`: the tree is the one pinned; `differs`: it changed since, and Run will refuse.
+ * - `not_pending`: the request is no longer waiting (`requestState`), so nothing is left to run.
+ * - `unchecked`: it could not be checked (`message` says why).
+ */
+export type ExecPinCheck =
+  | { readonly state: "match" | "differs"; readonly checkedAt: number }
+  | { readonly state: "not_pending"; readonly requestState: string; readonly checkedAt: number }
+  | { readonly state: "unchecked"; readonly message: string; readonly checkedAt: number };
 
 /** A program file as the queue shows it: read without following a link, capped. */
 export type ProgramFile = (
@@ -327,6 +389,13 @@ export interface ExecBridge {
   /** Re-check the preview on screen (`nonce`): the tree and the program file; recomputed if either moved. */
   recheck(id: string, nonce: string): Promise<TerminalResult<ExecRecheck>>;
   /**
+   * Ask the remote, live, for the base of the preview on screen (`nonce`), within a deadline: the
+   * review's one network call, which Run never waits for.
+   */
+  askBase(id: string, nonce: string): Promise<TerminalResult<ExecBaseAsked>>;
+  /** Whether request `id`'s directory still matches its pin, checked now: the Code tab's banner. Changes nothing. */
+  pin(id: string): Promise<TerminalResult<ExecPinCheck>>;
+  /**
    * Run request `id`, headless in main: what started, or why nothing did (refused, expired, already
    * run, a spawn that failed).
    * `shown` is what its preview showed (`hostDir`, and `program` for a host run): if the request now
@@ -367,4 +436,45 @@ export interface JkbBridge {
   readonly sessions: SessionsBridge;
   /** Running run requests. */
   readonly exec: ExecBridge;
+  /** The Code tab's reads. */
+  readonly code: CodeBridge;
+}
+
+/** A directory entry, as the file tree shows it. A link says where it leads, and is never listed through. */
+export interface CodeEntry {
+  readonly name: string;
+  readonly kind: "dir" | "file" | "link" | "other";
+  /** For a link: what it resolves to, or `outside` (out of the directory: not followed) or `missing`. */
+  readonly leadsTo?: "dir" | "file" | "other" | "outside" | "missing";
+}
+
+/** A directory's entries, sorted by name. */
+export interface CodeListing {
+  readonly entries: readonly CodeEntry[];
+  readonly truncated: boolean;
+}
+
+/** The changed files and the base they were read against — or why no base could be verified. */
+export type CodeChangesAnswer = ChangesAnswer | { readonly state: "unverified"; readonly message: string };
+
+/**
+ * `window.jkb.code`: what the Code tab reads (the Code tab design). The window never reads the disk:
+ * it names a directory under the repos directory (either side's spelling) and paths in it. Main
+ * reads the files, refusing a path that leads out of the directory; the host `jkb` reads git
+ * (`jkb code`), never a raw `git` in main.
+ */
+export interface CodeBridge {
+  /** The entries of directory `rel` (`""`: the directory itself) of `dir`. */
+  list(dir: string, rel: string): Promise<TerminalResult<CodeListing>>;
+  /** File `rel` of `dir`: its text, or what it is when it is not drawn. */
+  read(dir: string, rel: string): Promise<TerminalResult<FileSide>>;
+  /** The worktrees of the repository `dir` is in. */
+  worktrees(dir: string): Promise<TerminalResult<WorktreesAnswer>>;
+  /**
+   * The files `dir` changes, with their status: against `base` as given (the base a review used),
+   * or, without one, against where its `HEAD` left the verified default branch.
+   */
+  changes(dir: string, base?: string): Promise<TerminalResult<CodeChangesAnswer>>;
+  /** One file's two sides: the work tree's, and `base`'s (at `oldPath` for a rename) when given. */
+  file(dir: string, path: string, oldPath?: string, base?: string): Promise<TerminalResult<FileSidesAnswer>>;
 }

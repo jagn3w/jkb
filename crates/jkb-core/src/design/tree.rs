@@ -15,9 +15,9 @@ use std::collections::BTreeMap;
 use jkb_types::ItemId;
 
 use super::{
-    append_row, append_row_as, before_write, crdt, create, design_id, export, finish, invalid,
-    item, load, set_metadata, span_items, view, Before, Crdt, DesignRow, SpanItem, SpanState,
-    Version, KIND,
+    append_row, before_write, commit, crdt, create, design_id, export, invalid, item, load,
+    refuse_new_overlaps, set_metadata, span_items, view, view_full, Crdt, DesignRow, SpanItem,
+    SpanState, Version, Write, KIND,
 };
 use crate::store::WriteMeta;
 use crate::{containment, Result};
@@ -385,6 +385,7 @@ pub fn split(
     }
     let before = before_write(conn, id, &now)?;
     let (bounds, moving) = assign(&now, &text, &sections, span_items(conn, id)?)?;
+    refuse_pending_changes(conn, &now, &text, &moving)?;
     // A thread is not carried: its anchors would be left on deleted characters, detached for good
     // (a split cannot be undone). An open one on a section refuses the split; resolve it first.
     for t in super::threads::list(conn, uid)? {
@@ -417,7 +418,7 @@ pub fn split(
         Ok(())
     })?;
     let update = update.ok_or_else(|| invalid("the split removed nothing"))?;
-    let row = append_row_as(conn, meta, id, uid, &update, true)?;
+    commit(conn, meta, (id, uid), &now, &before, update, Write::Split)?;
 
     let first = child_position(conn, id)?;
     let mut children = Vec::new();
@@ -450,13 +451,32 @@ pub fn split(
         }
         children.push(super::row(conn, &row.uid)?);
     }
-    finish(conn, meta, (id, uid), &now, &before, row, None)?;
     Ok(Split {
         parent: super::row(conn, uid)?,
         children,
         moved: leaving.len(),
         carried,
     })
+}
+
+/// Refuse a split that would move a span with a pending change: a carried approval is re-attested to
+/// the words the span covers, so the change would be approved unread (D53.5). Settle it first.
+fn refuse_pending_changes(
+    conn: &Connection,
+    now: &Crdt,
+    text: &str,
+    moving: &[Vec<(SpanItem, u32, u32)>],
+) -> Result<()> {
+    for (span, _, _) in moving.iter().flatten() {
+        if !view_full(conn, span, now, text)?.0.changes.is_empty() {
+            return Err(invalid(format!(
+                "span {} has a pending change, and the split would carry it approved — approve or \
+                 send back its changes first",
+                span.uid
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Anchor `spans` in the new child design and move their items into it, carrying each approval
@@ -481,9 +501,9 @@ fn carry(
         Ok(())
     })?;
     let update = update.ok_or_else(|| invalid("anchoring the moved spans wrote nothing"))?;
-    let row = append_row(conn, meta, child, child_uid, &update)?;
+    let seq = append_row(conn, meta, child, child_uid, &update)?;
     let version = Version {
-        seq: row.seq(),
+        seq,
         state_vector: doc.state_vector(),
     };
     let text = doc.text();
@@ -530,10 +550,10 @@ fn carry(
         }
         set_metadata(conn, meta, span.id, &span.metadata)?;
     }
-    let none = Before {
-        overlaps: std::collections::BTreeSet::new(),
-        held: Vec::new(),
-    };
-    finish(conn, meta, (child, child_uid), &doc, &none, row, None)?;
+    refuse_new_overlaps(
+        &doc,
+        &span_items(conn, child)?,
+        &std::collections::BTreeSet::new(),
+    )?;
     Ok(())
 }

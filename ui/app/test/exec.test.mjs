@@ -330,6 +330,38 @@ test("a second run of one request is refused while the first is live, and after 
   assert.match(theirs.error, /finished, not pending/);
 });
 
+test("the Code tab's pin check says whether the directory still matches, and leaves the review's preview Run's to name", async () => {
+  const { d, h, runner, issued } = rig();
+  const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  const shown = (await runner.preview(row.id)).value;
+  const before = Date.now();
+  const checked = await runner.pinCheck(row.id);
+  assert.equal(checked.ok, true, checked.error);
+  assert.equal(checked.value.state, "match");
+  assert.ok(checked.value.checkedAt >= before, "checked now");
+  // It issued no nonce: the preview on the review's screen is still the one Run must name.
+  const ran = await runner.run(row.id, { hostDir: shown.hostDir, program: shown.program, preview: shown.nonce });
+  assert.equal(ran.ok, true, ran.error);
+  await until(() => row.state === "finished", "the finish");
+  assert.equal(issued.length, 1);
+  const after = await runner.pinCheck(row.id);
+  assert.deepEqual({ state: after.value.state, requestState: after.value.requestState }, { state: "not_pending", requestState: "finished" });
+  assert.equal((await runner.pinCheck("not an id")).ok, false);
+
+  // A tree that changed since: Run will refuse it, and the check itself refuses nothing.
+  const moved = home({ answer: { pin: OTHER_PIN } });
+  const other = rig({ h: moved });
+  const row2 = other.d.add({ dir: moved.repo, argv: ["/bin/true"] });
+  assert.equal((await other.runner.pinCheck(row2.id)).value.state, "differs");
+  assert.equal(row2.state, "pending", "a pin check changes nothing");
+  // A directory the host cannot reach is not checked, and says why.
+  const gone = other.d.add({ dir: path.join(moved.h, "repos", "nowhere"), argv: ["/bin/true"] });
+  const unchecked = (await other.runner.pinCheck(gone.id)).value;
+  assert.equal(unchecked.state, "unchecked");
+  assert.match(unchecked.message, /not a directory the host can reach/);
+  assert.equal(gone.state, "pending");
+});
+
 test("a pin that differs never opens a terminal, and the request ends refused", async () => {
   const h = home({ answer: { pin: OTHER_PIN } });
   const { d, runner, issued } = rig({ h });
@@ -903,11 +935,17 @@ test("the preview pins, diffs and pins again; all three the request's, Run may b
   assert.equal(p.ok, true);
   assert.deepEqual(p.value.verdict, { state: "match" });
   assert.equal(p.value.problem, undefined);
-  assert.equal(p.value.base.state, "verified");
-  assert.deepEqual(diffs, [[h.repo, BASE_SHA]], "diffed against the verified base");
+  assert.equal(p.value.base.state, "not_asked", "the preview asks nothing of the network");
+  assert.deepEqual(diffs, [[h.repo, BASE_SHA]], "diffed against the base already known");
   assert.equal(p.value.diff.against, BASE_SHA);
   assert.equal(queue.runBlocked(p.value), undefined);
   assert.equal(h.pinCalls().length, 2, "a pin before the diff and one after");
+  // The live ask then confirms it: the same commit, so the diff stands under the same nonce.
+  const asked = (await runner.askBase(row.id, p.value.nonce)).value;
+  assert.equal(asked.state, "stands");
+  assert.equal(asked.preview.base.state, "verified");
+  assert.equal(asked.preview.nonce, p.value.nonce);
+  assert.deepEqual(diffs, [[h.repo, BASE_SHA]], "no diff taken again");
 });
 
 test("a tree that moves during the preview — between the diff and the last pin, or under the diff — disables Run", async () => {
@@ -956,9 +994,15 @@ test("with no verified base the diff is against the request's HEAD label, and th
   });
   const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
   const p = await runner.preview(row.id);
-  assert.equal(p.value.base.state, "unverified");
+  assert.deepEqual(p.value.base, { state: "not_asked", offline: { state: "unverified", message: "the network is down" } });
   assert.deepEqual(diffs, [PIN.head]);
   assert.equal(queue.runBlocked(p.value), undefined, "an unverified base warns; it does not block");
+  const asked = (await runner.askBase(row.id, p.value.nonce)).value;
+  assert.equal(asked.state, "stands", "the HEAD label it was taken against stands");
+  assert.equal(asked.preview.base.state, "unverified");
+  assert.deepEqual(diffs, [PIN.head]);
+  assert.equal(review.baseLine(asked.preview.base, false, Date.now()).lead, "base unverified");
+  assert.equal(review.reviewBlocked(asked.preview, true), undefined, "an unverified base does not hold Run");
 });
 
 test("an over-cap diff leaves Run enabled; a request in no repository shows no diff and needs none", async () => {
@@ -1581,25 +1625,36 @@ test("a hint heard while a sync reads the pending list is not undone by that rea
   assert.ok(started.includes("exec-2"));
 });
 
-/** A base stand-in: offline answers the clean clone's `sha` (source clone), live the remote's. */
-function bases(offlineSha, liveSha) {
+// ---- the base: asked live after the preview, within a deadline, and never what Run waits for ---
+
+const GITHUB = "git@github.com:me/r.git";
+const FETCHED = Date.UTC(2025, 11, 6, 9, 30);
+
+/**
+ * A base stand-in: offline answers the clean clone's `offlineSha` (source clone, fetched at
+ * `FETCHED`), live `live` — the remote's `liveSha` by default, or whatever `live()` resolves to (a
+ * promise that never settles is a remote that never answers).
+ */
+function bases(offlineSha, liveSha, live) {
   const asked = [];
+  const options = [];
   const base = async (dir, o) => {
     const offline = o?.offline === true;
     asked.push(offline ? "offline" : "live");
-    return offline
-      ? { state: "verified", sha: offlineSha, ref: "refs/heads/main", source: "clone", url: "git@h:r.git" }
-      : { state: "verified", sha: liveSha, ref: "refs/heads/main", source: "ls-remote", url: "git@h:r.git" };
+    options.push(o);
+    if (offline) return { state: "verified", sha: offlineSha, ref: "refs/heads/main", source: "clone", url: GITHUB, fetchedAtMs: FETCHED };
+    return live === undefined ? { state: "verified", sha: liveSha, ref: "refs/heads/main", source: "ls-remote", url: GITHUB } : live();
   };
-  return { asked, base };
+  return { asked, options, base };
 }
 
-test("the prefetch never asks the network, and an offline base is never shown as verified; opening asks the base once", async () => {
+/** A rig whose diffs are recorded by the commit they were taken against. */
+function baseRig(b, timing = {}) {
   const h = home();
-  const b = bases(BASE_SHA, BASE_SHA);
   const diffs = [];
-  const { d, runner } = rig({
+  const r = rig({
     h,
+    timing,
     deps: {
       base: b.base,
       diff: async (dir, against) => {
@@ -1608,71 +1663,222 @@ test("the prefetch never asks the network, and an offline base is never shown as
       },
     },
   });
+  return { ...r, h, diffs };
+}
+
+const shownOf = (p) => ({ hostDir: p.hostDir, program: p.program, preview: p.nonce });
+
+test("the prefetch and the re-check never ask the network; the base is asked once after, and an offline base is never shown as verified", async () => {
+  const b = bases(BASE_SHA, BASE_SHA);
+  const { d, runner, h, diffs } = baseRig(b);
   const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
   await runner.prefetch(row.id);
   assert.deepEqual(b.asked, ["offline"], "no live ask in the background");
   const opened = (await runner.prefetched(row.id)).value;
-  assert.deepEqual(opened.base, { state: "unverified", message: exec.OFFLINE_BASE }, "the clone's base is not shown as verified");
+  assert.equal(opened.base.state, "not_asked", "the clone's base is not shown as verified");
+  assert.equal(opened.base.offline.sha, BASE_SHA);
   assert.deepEqual(diffs, [BASE_SHA], "the diff is taken against the offline base");
-  // Opening: one live ask; the same commit, so the prefetched diff stands.
+  // Opening: the re-check is the tree and the program file only, and confirms Run without the network.
   const re = (await runner.recheck(row.id, opened.nonce)).value;
   assert.equal(re.holds, true);
-  assert.deepEqual(b.asked, ["offline", "live"], "exactly one base ask on opening");
+  assert.deepEqual(b.asked, ["offline"], "the re-check asks nothing of the network");
+  assert.equal(review.reviewBlocked(re.preview, true), undefined, "Run is enabled before the base is asked");
+  // While the review asks, it says so — Run still enabled.
+  const checking = review.baseLine(re.preview.base, true, FETCHED);
+  assert.equal(checking.lead, "Checking the base with GitHub…");
+  assert.equal(checking.lead, review.checkingBase(GITHUB));
+  assert.equal(EXPLAIN.requests.baseSaid(checking.facts), EXPLAIN.requests.baseChecking);
+  assert.match(EXPLAIN.requests.baseChecking, /Run does not wait/);
+  // The one live ask: the same commit, so the diff stands, relabelled, under the same nonce.
+  const asked = (await runner.askBase(row.id, re.preview.nonce)).value;
+  assert.deepEqual(b.asked, ["offline", "live"], "exactly one live ask");
+  assert.equal(b.options[1].offline, undefined);
+  assert.equal(b.options[1].timeoutMs, exec.BASE_LIVE_DEADLINE_MS + 2_000, "the ask's process is stopped soon after the deadline");
+  assert.equal(asked.state, "stands");
   assert.deepEqual(diffs, [BASE_SHA], "no diff recomputed");
-  assert.equal(re.preview.base.state, "verified");
-  assert.equal(re.preview.base.source, "ls-remote", "the live answer is what is shown");
-});
-
-test("a base that moved since the prefetch recomputes the diff with the one live answer, says so, and Run takes the new nonce", async () => {
-  const h = home();
-  const LIVE = "f".repeat(40);
-  const b = bases(BASE_SHA, LIVE);
-  const diffs = [];
-  const { d, runner } = rig({
-    h,
-    deps: {
-      base: b.base,
-      diff: async (dir, against) => {
-        diffs.push(against);
-        return shownDiff(PIN, dir);
-      },
-    },
-  });
-  const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
-  await runner.prefetch(row.id);
-  const opened = (await runner.prefetched(row.id)).value;
-  const re = (await runner.recheck(row.id, opened.nonce)).value;
-  assert.equal(re.holds, false);
-  assert.deepEqual(re.changed, ["the base moved since the preview was prepared"]);
-  assert.deepEqual(diffs, [BASE_SHA, LIVE], "the diff taken again, against the live base");
-  assert.deepEqual(b.asked, ["offline", "live"], "the recomputed preview reuses the one live answer");
-  assert.equal(re.preview.diff.against, LIVE);
-  assert.equal(re.preview.base.sha, LIVE);
-  const shown = (p) => ({ hostDir: p.hostDir, program: p.program, preview: p.nonce });
-  assert.match((await runner.run(row.id, shown(opened))).error, /not its latest/);
-  const ran = await runner.run(row.id, shown(re.preview));
+  assert.equal(asked.preview.base.source, "ls-remote", "the live answer is what is shown");
+  assert.equal(asked.preview.nonce, re.preview.nonce, "a relabelled preview keeps its nonce");
+  assert.equal((await runner.prefetched(row.id)).value.base.state, "verified", "and is what is kept");
+  const ran = await runner.run(row.id, shownOf(re.preview));
   assert.equal(ran.ok, true, ran.error);
   await finished(d, row.id);
 });
 
-test("a window's preview and a full recompute ask the base live once; the machine's offline ask passes --offline", async () => {
-  const h = home();
-  const b = bases(BASE_SHA, BASE_SHA);
-  const { d, runner } = rig({ h, deps: { base: b.base, diff: async (dir) => shownDiff(PIN, dir) } });
+test("a base that moved since the prefetch recomputes the diff with the one live answer, says so, and Run takes the new nonce", async () => {
+  const LIVE = "f".repeat(40);
+  const b = bases(BASE_SHA, LIVE);
+  const { d, runner, h, diffs } = baseRig(b);
   const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
-  await runner.preview(row.id);
-  assert.deepEqual(b.asked, ["live"]);
-  // A re-check that has nothing kept to compare computes in full, asking once.
-  b.asked.length = 0;
-  await runner.recheck(row.id, "not-the-kept-nonce");
-  assert.deepEqual(b.asked, ["live"]);
+  await runner.prefetch(row.id);
+  const opened = (await runner.prefetched(row.id)).value;
+  const re = (await runner.recheck(row.id, opened.nonce)).value;
+  assert.equal(re.holds, true, "the base is no part of the re-check");
+  const moved = (await runner.askBase(row.id, re.preview.nonce)).value;
+  assert.equal(moved.state, "moved");
+  assert.deepEqual(moved.changed, ["the base moved since the preview was prepared"]);
+  assert.deepEqual(diffs, [BASE_SHA, LIVE], "the diff taken again, against the live base");
+  assert.deepEqual(b.asked, ["offline", "live"], "the recomputed preview reuses the one live answer");
+  assert.equal(moved.preview.diff.against, LIVE);
+  assert.equal(moved.preview.base.sha, LIVE);
+  assert.match((await runner.run(row.id, shownOf(re.preview))).error, /not its latest/);
+  const ran = await runner.run(row.id, shownOf(moved.preview));
+  assert.equal(ran.ok, true, ran.error);
+  await finished(d, row.id);
+});
 
+test("a remote that does not answer by the deadline leaves the offline base labelled not verified, with the clone's last fetch, and Run is never held", async () => {
+  assert.equal(exec.BASE_LIVE_DEADLINE_MS, 10_000);
+  assert.equal(exec.noAnswerWithin(exec.BASE_LIVE_DEADLINE_MS), "the remote did not answer within 10 seconds");
+  // A remote that never answers, and a deadline the test sets short, so nothing waits 10 s.
+  const never = new Promise(() => {});
+  const b = bases(BASE_SHA, BASE_SHA, () => never);
+  const { d, runner, h, diffs } = baseRig(b, { baseDeadlineMs: 30 });
+  const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  await runner.prefetch(row.id);
+  const opened = (await runner.prefetched(row.id)).value;
+  const re = (await runner.recheck(row.id, opened.nonce)).value;
+  const asking = runner.askBase(row.id, re.preview.nonce);
+  assert.equal(review.reviewBlocked(re.preview, true), undefined, "Run is enabled while the remote is asked");
+  const t0 = Date.now();
+  const asked = (await asking).value;
+  assert.ok(Date.now() - t0 < 5_000, "the deadline fired");
+  assert.equal(asked.state, "stands", "the diff against the offline base stands");
+  assert.deepEqual(asked.preview.base, {
+    state: "unreached",
+    why: exec.noAnswerWithin(30),
+    offline: { state: "verified", sha: BASE_SHA, ref: "refs/heads/main", source: "clone", url: GITHUB, fetchedAtMs: FETCHED },
+  });
+  assert.deepEqual(diffs, [BASE_SHA]);
+  assert.equal(asked.preview.nonce, re.preview.nonce);
+  const said = review.baseLine(asked.preview.base, false, FETCHED);
+  assert.equal(said.lead, "base not verified: could not reach the remote");
+  assert.equal(said.lead, review.BASE_UNREACHED);
+  assert.equal(said.warn, true);
+  assert.ok(said.text.includes(`the clean clone last fetched, ${review.fetchedWhen(FETCHED, FETCHED)}`), said.text);
+  assert.equal(review.fetchedWhen(FETCHED, FETCHED), `today at ${review.clock(FETCHED)}`);
+  assert.match(EXPLAIN.requests.baseSaid(said.facts), /did not answer within/);
+  assert.match(EXPLAIN.requests.baseSaid(said.facts), /Run does not wait for the remote/);
+  assert.equal(review.reviewBlocked(asked.preview, true), undefined, "an unreached base does not hold Run");
+  assert.equal(queue.runBlocked(asked.preview), undefined);
+  const ran = await runner.run(row.id, shownOf(asked.preview));
+  assert.equal(ran.ok, true, ran.error);
+  await finished(d, row.id);
+});
+
+test("Run clicked while the remote is still being asked runs the preview on screen", async () => {
+  const held = gate();
+  const b = bases(BASE_SHA, BASE_SHA, async () => {
+    await held.shut;
+    return { state: "verified", sha: BASE_SHA, ref: "refs/heads/main", source: "ls-remote", url: GITHUB };
+  });
+  const { d, runner, h } = baseRig(b);
+  const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  const p = (await runner.preview(row.id)).value;
+  const asking = runner.askBase(row.id, p.nonce);
+  await until(() => b.asked.includes("live"), "the live ask to start");
+  const ran = await runner.run(row.id, shownOf(p));
+  assert.equal(ran.ok, true, ran.error);
+  held.open();
+  assert.equal((await asking).ok, true);
+  await finished(d, row.id);
+});
+
+test("a remote the host could not reach answers from the clean clone: labelled not verified, saying why", async () => {
+  const why = "git ls-remote git@github.com:me/r.git failed: ssh: Could not resolve hostname github.com";
+  const b = bases(BASE_SHA, BASE_SHA, async () => ({ state: "verified", sha: BASE_SHA, ref: "refs/heads/main", source: "clone", url: GITHUB, fetchedAtMs: FETCHED, remoteError: why }));
+  const { d, runner, h, diffs } = baseRig(b);
+  const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  const p = (await runner.preview(row.id)).value;
+  const asked = (await runner.askBase(row.id, p.nonce)).value;
+  assert.equal(asked.state, "stands");
+  assert.equal(asked.preview.base.state, "unreached");
+  assert.equal(asked.preview.base.why, why);
+  assert.equal(asked.preview.base.offline.fetchedAtMs, FETCHED);
+  assert.deepEqual(diffs, [BASE_SHA]);
+  assert.ok(EXPLAIN.requests.baseSaid(review.baseLine(asked.preview.base, false, FETCHED).facts).includes(why));
+});
+
+test("a live ask that fails fast never replaces the clean clone's base with the request's HEAD label", async () => {
+  for (const failed of [
+    { state: "unverified", message: "jkb exec base failed (exit 1): boom" },
+    { state: "unverified", message: "git ls-remote git@github.com:me/r.git failed: connection refused" },
+    { state: "no_repo" },
+  ]) {
+    const b = bases(BASE_SHA, BASE_SHA, async () => failed);
+    const { d, runner, h, diffs } = baseRig(b);
+    const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+    const p = (await runner.preview(row.id)).value;
+    const asked = (await runner.askBase(row.id, p.nonce)).value;
+    assert.equal(asked.state, "stands", JSON.stringify(failed));
+    assert.equal(asked.preview.base.state, "unreached");
+    assert.equal(asked.preview.base.offline.sha, BASE_SHA, "the clone's base is kept");
+    assert.equal(asked.preview.base.offline.fetchedAtMs, FETCHED);
+    if (failed.state === "unverified") assert.equal(asked.preview.base.why, failed.message);
+    assert.deepEqual(diffs, [BASE_SHA], "nothing recomputed: never against the HEAD label");
+    assert.equal(asked.preview.diff.against, BASE_SHA);
+    assert.equal(asked.preview.nonce, p.nonce, "the nonce is kept");
+    const ran = await runner.run(row.id, shownOf(asked.preview));
+    assert.equal(ran.ok, true, ran.error);
+    await finished(d, row.id);
+  }
+});
+
+test("with no clean clone, a timeout and a fast failure read the same: base unverified, the HEAD label's diff standing", async () => {
+  const noClone = { state: "unverified", message: "https://h/r.git was not asked (offline), and no clean clone of it has an `origin/main`" };
+  const never = new Promise(() => {});
+  const shown = [];
+  for (const live of [() => never, async () => ({ state: "unverified", message: "git ls-remote https://h/r.git failed: no route" })]) {
+    const diffs = [];
+    const { d, runner, h } = rig({
+      timing: { baseDeadlineMs: 30 },
+      deps: {
+        base: async (dir, o) => (o?.offline === true ? noClone : live()),
+        diff: async (dir, against) => {
+          diffs.push(against);
+          return shownDiff(PIN, dir);
+        },
+      },
+    });
+    const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+    const p = (await runner.preview(row.id)).value;
+    const asked = (await runner.askBase(row.id, p.nonce)).value;
+    assert.equal(asked.state, "stands");
+    assert.equal(asked.preview.base.state, "unverified");
+    assert.deepEqual(diffs, [PIN.head]);
+    assert.equal(asked.preview.nonce, p.nonce);
+    shown.push(review.baseLine(asked.preview.base, false, Date.now()).lead);
+  }
+  assert.deepEqual(shown, ["base unverified", "base unverified"], "one label for both");
+});
+
+test("a base ask for a preview replaced before or while it asked changes nothing", async () => {
+  const held = gate();
+  const b = bases(BASE_SHA, "f".repeat(40), async () => {
+    await held.shut;
+    return { state: "verified", sha: "f".repeat(40), ref: "refs/heads/main", source: "ls-remote", url: GITHUB };
+  });
+  const { d, runner, h, diffs } = baseRig(b);
+  const row = d.add({ dir: h.repo, argv: ["/bin/true"] });
+  const p = (await runner.preview(row.id)).value;
+  assert.deepEqual((await runner.askBase(row.id, "not-the-latest")).value, { state: "superseded" });
+  assert.equal((await runner.askBase(row.id, 7)).ok, false);
+  const asking = runner.askBase(row.id, p.nonce);
+  await until(() => b.asked.includes("live"), "the live ask to start");
+  const re = (await runner.recheck(row.id, p.nonce)).value;
+  held.open();
+  assert.deepEqual((await asking).value, { state: "superseded" }, "the newer preview asks for itself");
+  assert.deepEqual(diffs, [BASE_SHA], "nothing recomputed for the replaced one");
+  assert.equal((await runner.prefetched(row.id)).value.nonce, re.preview.nonce);
+  assert.equal((await runner.prefetched(row.id)).value.base.state, "not_asked");
+});
+
+test("the machine's offline ask passes --offline; a live one is as before", async () => {
+  const h = home();
   const noClone = path.join(h.h, "no-clone");
   const machine = exec.machineBase(h.h, update.machineRunner(h.h, process.env), noClone);
   await machine(h.repo, { offline: true });
-  await machine(h.repo);
+  await machine(h.repo, { timeoutMs: 1_000 });
   const calls = h.pinCalls().filter((c) => c.includes("exec base"));
   assert.equal(calls.at(-2), `--json exec base --dir ${h.repo} --offline`);
   assert.equal(calls.at(-1), `--json exec base --dir ${h.repo}`, "a live ask is as before");
 });
-

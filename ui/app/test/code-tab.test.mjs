@@ -1,0 +1,299 @@
+//! The Code tab in the window (the Code tab design): which repositories and checkouts the picker
+//! offers, how the changed files mark the tree and the filter folds it, which language colours a file,
+//! the remembered diff layout, and what the tree and the viewer draw. Main's reads are code.test.mjs's.
+//
+// The renderer modules are bundled with esbuild and rendered with react-dom/server, as in
+// shell.test.mjs: no Electron, no DOM.
+
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import { createRequire } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import test, { after } from "node:test";
+
+import * as esbuild from "esbuild";
+
+const here = import.meta.dirname;
+const work = fs.mkdtempSync(path.join(os.tmpdir(), "jkb-app-code-tab-"));
+after(() => fs.rmSync(work, { recursive: true, force: true }));
+const require = createRequire(import.meta.url);
+
+async function load(entry, contents) {
+  const outfile = path.join(work, `${path.basename(entry)}.cjs`);
+  await esbuild.build({
+    ...(contents === undefined ? { entryPoints: [entry] } : { stdin: { contents, resolveDir: path.dirname(entry), loader: "tsx" } }),
+    bundle: true,
+    format: "cjs",
+    platform: "node",
+    jsx: "automatic",
+    outfile,
+    logLevel: "silent",
+  });
+  return require(outfile);
+}
+
+const src = path.join(here, "..", "src", "renderer", "src");
+const m = await load(path.join(src, "code", "model.ts"));
+
+const roots = { container: "jkb-dev", containerRepos: "/home/vscode/repos", hostRepos: "/Users/me/repos", hostReposReal: "/Users/me/repos", hostHome: "/Users/me" };
+const H = "a".repeat(40);
+
+test("the picker offers the folders under the repos folder, not a dot-folder, a file or a link out", () => {
+  const listing = {
+    entries: [
+      { name: ".cache", kind: "dir" },
+      { name: "README", kind: "file" },
+      { name: "jkb", kind: "dir" },
+      { name: "notes", kind: "link", leadsTo: "dir" },
+      { name: "out", kind: "link", leadsTo: "outside" },
+      { name: "zed", kind: "dir" },
+    ],
+    truncated: false,
+  };
+  assert.deepEqual(m.repoChoices(listing), ["jkb", "notes", "zed"]);
+});
+
+test("the checkouts offered are the ones the host can see, under the repos folder, the repository's own first", () => {
+  const wt = (over) => ({ path: "/Users/me/repos/jkb", head: H, branch: "refs/heads/main", detached: false, bare: false, locked: false, prunable: false, ...over });
+  const answer = {
+    state: "listed",
+    worktrees: [
+      wt({}),
+      // Made in the container, under its spelling of the repos folder: read on the host's.
+      wt({ path: "/home/vscode/repos/jkb/.claude/worktrees/zz", branch: "refs/heads/zz" }),
+      wt({ path: "/Users/me/repos/jkb-wt/aa", branch: null, detached: true }),
+      // Only the container sees it: git cannot find it from the host.
+      wt({ path: "/home/vscode/.cache/jkb-wt/x", branch: "refs/heads/x", prunable: true }),
+      // Outside the repos folder on either side.
+      wt({ path: "/tmp/elsewhere", branch: "refs/heads/y" }),
+      wt({ path: "/Users/me/repos/bare.git", branch: null, bare: true }),
+    ],
+  };
+  assert.deepEqual(m.checkoutChoices(answer, roots), [
+    { path: "/Users/me/repos/jkb", label: "main", main: true },
+    { path: "/Users/me/repos/jkb-wt/aa", label: `detached at ${H.slice(0, 10)}`, main: false },
+    { path: "/Users/me/repos/jkb/.claude/worktrees/zz", label: "zz", main: false },
+  ]);
+  assert.deepEqual(m.checkoutChoices({ state: "error", message: "x" }, roots), []);
+  assert.deepEqual(m.checkoutChoices({ state: "no_repo" }, roots), []);
+  // The repository's own checkout gone from the host: the rest keep git's order, none called its own.
+  const rest = m.checkoutChoices({ state: "listed", worktrees: [wt({ prunable: true }), wt({ path: "/Users/me/repos/b", branch: "refs/heads/b" })] }, roots);
+  assert.deepEqual(rest, [{ path: "/Users/me/repos/b", label: "b", main: false }]);
+});
+
+const changes = [
+  { status: "M", path: "src/main.rs" },
+  { status: "A", path: "src/new/mod.rs" },
+  { status: "D", path: "src/old.rs" },
+  { status: "R", path: "README.md", oldPath: "README" },
+];
+
+test("changed files mark their rows and the folders above them; a deleted one is listed where it was", () => {
+  const index = m.indexChanges(changes);
+  assert.deepEqual([...index.dirs].sort(), ["src", "src/new"]);
+  const top = m.treeEntries("", { entries: [{ name: "README.md", kind: "file" }, { name: "Cargo.toml", kind: "file" }, { name: "src", kind: "dir" }], truncated: false }, index);
+  assert.deepEqual(
+    top.map((e) => [e.name, e.change?.status, e.holdsChanges, e.gone]),
+    [["src", undefined, true, false], ["Cargo.toml", undefined, false, false], ["README.md", "R", false, false]],
+    "folders first, then files, by name; the rename is its new path",
+  );
+  const srcRows = m.treeEntries("src", { entries: [{ name: "main.rs", kind: "file" }, { name: "lib.rs", kind: "file" }, { name: "new", kind: "dir" }], truncated: false }, index);
+  assert.deepEqual(
+    srcRows.map((e) => [e.path, e.change?.status, e.gone]),
+    [["src/new", undefined, false], ["src/lib.rs", undefined, false], ["src/main.rs", "M", false], ["src/old.rs", "D", true]],
+    "the deleted file is listed from the changes, marked gone",
+  );
+  // A folder never takes a file's change, even one at its own path.
+  const odd = m.treeEntries("", { entries: [{ name: "x", kind: "dir" }], truncated: false }, m.indexChanges([{ status: "T", path: "x" }]));
+  assert.equal(odd[0].change, undefined);
+});
+
+test("the filter folds the tree to the changed files alone, deleted ones included", () => {
+  const index = m.indexChanges(changes);
+  assert.deepEqual(
+    m.changedEntries("", index).map((e) => [e.path, e.kind, e.change?.status]),
+    [["src", "dir", undefined], ["README.md", "file", "R"]],
+  );
+  assert.deepEqual(
+    m.changedEntries("src", index).map((e) => [e.path, e.kind, e.gone]),
+    [["src/new", "dir", false], ["src/main.rs", "file", false], ["src/old.rs", "file", true]],
+  );
+  assert.deepEqual(m.changedEntries("", m.NO_CHANGES), []);
+});
+
+test("a status is its letter, explained in plain words; an unknown one says what git said", async () => {
+  const { EXPLAIN } = await load(path.join(src, "explain.ts"));
+  assert.equal(m.statusLetter("R100"), "R");
+  assert.match(EXPLAIN.code.status("A"), /^Added/);
+  assert.match(EXPLAIN.code.status("D"), /^Deleted/);
+  assert.match(EXPLAIN.code.status("R", "old.rs"), /^Renamed.* From old\.rs\.$/);
+  assert.match(EXPLAIN.code.status("I"), /ignore rules/);
+  assert.match(EXPLAIN.code.status("X"), /as git says it: X\./);
+});
+
+test("the language is chosen by the file's name or extension; anything else is drawn plain", () => {
+  const cases = {
+    "src/main.rs": "rust",
+    "ui/app/x.tsx": "tsx",
+    "a.ts": "typescript",
+    "b.MJS": "javascript",
+    "c.jsx": "jsx",
+    "Cargo.toml": "toml",
+    "Cargo.lock": "toml",
+    "x.json": "json",
+    "docs/a.md": "markdown",
+    "s.css": "css",
+    "i.html": "html",
+    "p.py": "python",
+    ".github/ci.yml": "yaml",
+    "q.sql": "sql",
+    "scripts/check.sh": "shell",
+    "Dockerfile": "dockerfile",
+    ".container/Dockerfile.dev": "dockerfile",
+    "m.go": "go",
+    "fix.patch": "diff",
+  };
+  for (const [p, want] of Object.entries(cases)) assert.equal(m.languageKey(p), want, p);
+  for (const p of ["LICENSE", ".gitignore", "a.unknown", "toString", "x.constructor"]) assert.equal(m.languageKey(p), undefined, p);
+});
+
+test("every language the viewer names is one it colours", async () => {
+  const editor = await load(path.join(src, "code", "editor.ts"));
+  for (const p of ["a.js", "a.jsx", "a.ts", "a.tsx", "a.rs", "a.json", "a.md", "a.css", "a.html", "a.py", "a.yml", "a.sql", "a.sh", "a.toml", "a.go", "Dockerfile", "a.diff"]) {
+    const ext = editor.languageFor(p);
+    assert.ok(!(Array.isArray(ext) && ext.length === 0), `${p} is coloured`);
+  }
+  assert.deepEqual(editor.languageFor("LICENSE"), [], "plain");
+});
+
+test("the diff layout is side by side unless unified was chosen, and the choice is kept for the window", () => {
+  assert.equal(m.parseDiffLayout(null), "split");
+  assert.equal(m.parseDiffLayout("unified"), "unified");
+  assert.equal(m.parseDiffLayout("split"), "split");
+  assert.equal(m.parseDiffLayout("garbage"), "split");
+  // The tab reads it once and writes it on every change, under the one key.
+  const tab = fs.readFileSync(path.join(src, "tabs", "CodeTab.tsx"), "utf8");
+  assert.match(tab, /useState<DiffLayout>\(\(\) => parseDiffLayout\(stored\(DIFF_LAYOUT_KEY\) \?\? null\)\)/);
+  assert.match(tab, /const pickLayout = useCallback\(\(next: DiffLayout\) => \{\s*store\(DIFF_LAYOUT_KEY, next\);\s*setLayout\(next\);/);
+});
+
+test("a changed file opens as its diff when there is a base, else as the file", () => {
+  assert.equal(m.opensAs({ status: "M", path: "a" }, "d".repeat(40)), "diff");
+  assert.equal(m.opensAs({ status: "M", path: "a" }, undefined), "file", "no base: nothing to diff against");
+  assert.equal(m.opensAs(undefined, "d".repeat(40)), "file");
+});
+
+test("the tree draws statuses, a gone file struck, a link out not followed, and folders being read", async () => {
+  const { render } = await load(
+    path.join(src, "code-tree-entry.tsx"),
+    `import { renderToString } from "react-dom/server";
+     import { CodeTree } from "./code/CodeTree";
+     export const render = (props) => renderToString(<CodeTree onToggle={() => {}} onPick={() => {}} {...props} />);`,
+  );
+  const index = m.indexChanges(changes);
+  const listings = new Map([
+    ["", { kind: "listed", listing: { entries: [{ name: "src", kind: "dir" }, { name: "key", kind: "link", leadsTo: "outside" }, { name: "README.md", kind: "file" }], truncated: true } }],
+    ["src", { kind: "loading" }],
+  ]);
+  const full = render({ listings, open: new Set(["src"]), changes: index, changedOnly: false, selected: "README.md" }).replaceAll("<!-- -->", "");
+  assert.match(full, /<ul class="code-tree" role="tree" aria-label="Files">/);
+  assert.match(full, /more not listed/, "a folder cut short says so");
+  assert.match(full, /aria-expanded="true"[^>]*><button[^>]*data-changed="true"[^>]*>[\s\S]*?>src</, "the open folder holds changes");
+  assert.match(full, /Reading…/, "an open folder still being read");
+  assert.match(full, /<button[^>]*disabled=""[^>]*>[\s\S]*?>key<[\s\S]*?→ outside/, "a link out is not opened");
+  assert.match(full, /data-selected="true"[^>]*>[\s\S]*?README\.md[\s\S]*?data-status="R"[^>]*>R<span[^>]*hidden="">Renamed[^<]*From README\./);
+  const filtered = render({ listings: new Map(), open: new Set(), changes: index, changedOnly: true, selected: undefined }).replaceAll("<!-- -->", "");
+  assert.match(filtered, /data-gone="true"[^>]*>[\s\S]*?old\.rs[\s\S]*?data-status="D"/, "the deleted file, struck, in the filter");
+  assert.match(filtered, /mod\.rs[\s\S]*?data-status="A"/, "every folder open in the filter");
+  assert.doesNotMatch(filtered, /Reading…/, "the filter reads nothing: it is built from the changes");
+  const none = render({ listings: new Map(), open: new Set(), changes: m.NO_CHANGES, changedOnly: true, selected: undefined });
+  assert.match(none, /No changed files\./);
+});
+
+test("a file too large or not text is named and not drawn; an absent side diffs as empty", async () => {
+  const v = await load(
+    path.join(src, "code-viewer-entry.tsx"),
+    `import { renderToString } from "react-dom/server";
+     import { CodeViewer, diffText, sideWords } from "./code/CodeViewer";
+     export { diffText, sideWords };
+     export const render = (content) => renderToString(<CodeViewer path="a.bin" content={content} layout="split" />);`,
+  );
+  assert.match(v.render({ kind: "file", side: { kind: "binary", size: 2048 } }), /a\.bin is not text \(2\.0 KB\), so it is not drawn\./);
+  assert.match(v.render({ kind: "file", side: { kind: "too_large", size: 3 * 1024 * 1024 } }), /too large to show \(3\.0 MB\)/);
+  assert.match(
+    v.render({ kind: "diff", old: { kind: "text", text: "x", size: 1 }, now: { kind: "link", target: "../t" } }),
+    /not drawn: at the base it is text, and now it is a link to \.\.\/t\./,
+  );
+  assert.match(v.render({ kind: "file", side: { kind: "text", text: "fn main() {}", size: 12 } }), /<div class="code-editor"><\/div>/, "text is drawn by the editor, once mounted");
+  assert.match(v.render({ kind: "diff", old: { kind: "absent" }, now: { kind: "text", text: "x", size: 1 } }), /<div class="code-editor" data-layout="split"><\/div>/);
+  assert.match(v.render({ kind: "failed", error: "a.bin leads outside" }), /class="code-viewer-note code-error">a\.bin leads outside/);
+  assert.equal(v.diffText({ kind: "absent" }), "");
+  assert.equal(v.diffText({ kind: "binary", size: 1 }), undefined);
+});
+
+test("the tab reads only through the bridge, and nothing in it edits", () => {
+  const tab = fs.readFileSync(path.join(src, "tabs", "CodeTab.tsx"), "utf8");
+  const editor = fs.readFileSync(path.join(src, "code", "editor.ts"), "utf8");
+  for (const call of ["list", "read", "worktrees", "changes", "file"]) assert.match(tab, new RegExp(`window\\.jkb\\.code\\.${call}\\(`), call);
+  // The pin banner's check is the one other read: nothing here previews, re-checks or runs a request.
+  assert.match(tab, /window\.jkb\.exec\.pin\(reviewId\)/);
+  assert.doesNotMatch(tab, /window\.jkb\.(?!code\.|exec\.pin\()/, "no other bridge");
+  assert.match(editor, /EditorState\.readOnly\.of\(true\)/, "read-only");
+  assert.match(editor, /mergeControls: false/, "no accept or reject in the unified diff");
+  assert.doesNotMatch(editor, /revertControls/, "nor a revert in the side-by-side one");
+});
+
+// ---- reached from a review ----------------------------------------------------------------------
+
+test("a review's path is found in Code's changes, a rename's old side through the rename", () => {
+  const index = m.indexChanges(changes);
+  assert.equal(m.changeFor(index, "src/main.rs").status, "M");
+  // The review lists renames off: README deleted, README.md added. Both open the rename.
+  assert.equal(m.changeFor(index, "README").path, "README.md");
+  assert.equal(m.changeFor(index, "README.md").status, "R");
+  assert.equal(m.changeFor(index, "Cargo.toml"), undefined, "an unchanged path has no change");
+  assert.deepEqual(m.ancestors("src/new/mod.rs"), ["src", "src/new"]);
+  assert.deepEqual(m.ancestors("README.md"), []);
+});
+
+test("a review's directory names its repository for the picker", () => {
+  assert.equal(m.repoOf("/Users/me/repos/jkb/.claude/worktrees/x", "/Users/me/repos/"), "jkb");
+  assert.equal(m.repoOf("/Users/me/repos/jkb", "/Users/me/repos"), "jkb");
+  assert.equal(m.repoOf("/Users/me/repos", "/Users/me/repos"), undefined);
+  assert.equal(m.repoOf("/Users/me/reposx/jkb", "/Users/me/repos"), undefined, "a sibling folder is not under it");
+});
+
+test("the pin banner says whether the directory still matches, and that Run will refuse when it does not", () => {
+  const at = new Date(2026, 11, 13, 14, 2).getTime();
+  assert.deepEqual(m.pinBanner("exec-7", { kind: "checked", check: { state: "match", checkedAt: at } }), {
+    tone: "match",
+    text: "Matches the request's pin, checked 14:02",
+  });
+  assert.deepEqual(m.pinBanner("exec-7", { kind: "checked", check: { state: "differs", checkedAt: at } }), {
+    tone: "changed",
+    text: "Changed since the request's pin, checked 14:02: Run will refuse it",
+  });
+  assert.match(m.pinBanner("exec-7", { kind: "checked", check: { state: "not_pending", requestState: "finished", checkedAt: at } }).text, /^exec-7 is finished, so nothing waits to run/);
+  assert.match(m.pinBanner("exec-7", { kind: "checked", check: { state: "unchecked", message: "docker not found", checkedAt: at } }).text, /could not be checked at 14:02: docker not found/);
+  assert.equal(m.pinBanner("exec-7", { kind: "checking" }).tone, "unknown", "never green before a check came back");
+  assert.equal(m.pinBanner("exec-7", { kind: "failed", error: "x" }).tone, "unknown");
+});
+
+test("a review opens Code at its directory and base, and Code has no Run", () => {
+  const pane = fs.readFileSync(path.join(src, "executions", "RequestsPane.tsx"), "utf8");
+  // Each changed path opens its diff, and Open in Code the whole change, against the review's base.
+  assert.match(pane, /nav\.openCode\(\{ dir: diff\.top, base: diff\.against, \.\.\.\(path === undefined \? \{\} : \{ path \}\), review: \{ id: request\.id, session: request\.session \} \}\)/);
+  assert.match(pane, /onClick=\{\(\) => onCode\(diff, f\.path\)\}/, "each path");
+  assert.match(pane, /onClick=\{\(\) => onCode\(diff\)\}>\s*Open in Code/, "the whole change");
+  // The whole patch stays in the review, folded: a details element that is not open.
+  assert.match(pane, /<details className="request-patch">\s*<summary>\s*<Explained text=\{EXPLAIN\.requests\.wholePatch\}>Show the whole patch<\/Explained>\s*<\/summary>\s*<DiffPre patch=\{diff\.patch\} \/>/);
+  const tab = fs.readFileSync(path.join(src, "tabs", "CodeTab.tsx"), "utf8");
+  assert.match(tab, /window\.jkb\.code\.changes\(dir, reviewBase\)/, "read against the base the review used");
+  assert.match(tab, /nav\.openSession\(review\.session, \{ request: \{ kind: "review", id: review\.id \} \}\)/, "Back to exec-N opens the review's tab");
+  assert.match(tab, /Back to \{id\}/);
+  assert.doesNotMatch(tab, />\s*Run\s*</, "no Run in Code");
+  // Shown again after Code, the review re-checks its preview before Run is enabled.
+  const sessions = fs.readFileSync(path.join(src, "tabs", "SessionsTab.tsx"), "utf8");
+  assert.match(sessions, /hidden=\{page !== requestKey\(tab\.id\) \|\| !shown\}/);
+});

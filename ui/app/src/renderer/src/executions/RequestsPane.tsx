@@ -23,6 +23,7 @@ import {
 } from "@jkb/core";
 
 import type { ExecLog, ExecPreview, ExecStarted } from "../../../shared/bridge";
+import { useNavigation } from "../navigation";
 import { useJump } from "../sessions/jump";
 import type { Rail } from "../sessions/work";
 import { commandLine, dirTailShown, historyStatus, runDuration } from "./command";
@@ -31,7 +32,7 @@ import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { ClickGate, declineOp } from "./queue";
 import { useRequests } from "./RequestsProvider";
-import { argvFreshness, checkedNote, confirmedAcrossShow, reviewBlocked } from "./review";
+import { argvFreshness, baseLine, checkedNote, confirmedAcrossShow, reviewBlocked } from "./review";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
@@ -136,7 +137,7 @@ export function Peek({ peek }: { readonly peek: ApprovalPeek }): React.JSX.Eleme
  * in `railOf`'s order — each pending run request as two lines (its command, and where it runs) with
  * *Review & run* opening the full review over the terminal; each task waiting on the operator, which
  * opens in the Work sub-tab; and each failed run not yet opened, with its dot. Finished runs are read
- * in the History sub-tab. With nothing, it says "Nothing needs you" and keeps its width. A line at the
+ * in the History sub-tab. With nothing, it says "No pending requests" and keeps its width. A line at the
  * bottom counts requests waiting in other sessions.
  */
 export function NeedsRail({
@@ -168,7 +169,7 @@ export function NeedsRail({
         </p>
       )}
       {requests.open === undefined && requests.failed === undefined && <p className="muted plan-hint">Reading run requests…</p>}
-      {requests.open !== undefined && rail.count === 0 && <p className="muted rail-empty">Nothing needs you</p>}
+      {requests.open !== undefined && rail.count === 0 && <p className="muted rail-empty">No pending requests</p>}
       {rail.requests.map((v) => (
         <RequestCard key={v.id} request={v} session={session} onReview={() => onReview(v.id)} />
       ))}
@@ -321,6 +322,7 @@ export function ReviewRun({
   const requests = useRequests();
   const summary = useArgvSummary(request);
   const { jump } = useJump(request.session);
+  const nav = useNavigation();
   const view = requestView(request, Date.now());
   const [preview, setPreview] = useState<ExecPreview | undefined>(undefined);
   const [previewError, setPreviewError] = useState<string | undefined>(undefined);
@@ -342,7 +344,25 @@ export function ReviewRun({
     setLastShown(shown);
     setConfirmed((c) => confirmedAcrossShow(c, lastShown, shown));
   }
+  // Whether the remote is being asked for the base now: said on screen, never waited on by Run.
+  const [askingBase, setAskingBase] = useState(false);
   const asks = useRef(0);
+
+  // The one live base ask, once the preview on screen is confirmed: the remote is asked within a
+  // deadline, and the preview relabelled (the same nonce) or, when the base moved, computed again.
+  const askBase = useCallback(
+    async (mine: number, p: ExecPreview) => {
+      if (p.nonce === undefined || p.base === undefined || p.base.state === "no_repo") return;
+      setAskingBase(true);
+      const r = await window.jkb.exec.askBase(request.id, p.nonce);
+      if (mine !== asks.current) return;
+      setAskingBase(false);
+      if (!r.ok || r.value.state === "superseded") return;
+      setPreview(r.value.preview);
+      if (r.value.state === "moved") setChanged(r.value.changed);
+    },
+    [request.id],
+  );
 
   const check = useCallback(async () => {
     const mine = ++asks.current;
@@ -350,13 +370,15 @@ export function ReviewRun({
     setPreviewError(undefined);
     setConfirmed(false);
     setChanged(undefined);
+    setAskingBase(false);
     const p = await window.jkb.exec.preview(request.id);
     if (mine !== asks.current) return;
     if (p.ok) {
       setPreview(p.value);
       setConfirmed(true);
+      void askBase(mine, p.value);
     } else setPreviewError(p.error);
-  }, [request.id]);
+  }, [request.id, askBase]);
 
   // Opening: the preview main prefetched, shown at once, then re-checked — or, with none, computed.
   const open = useCallback(async () => {
@@ -369,6 +391,7 @@ export function ReviewRun({
     }
     setPreview(kept.value);
     setConfirmed(false);
+    setAskingBase(false);
     const r = await window.jkb.exec.recheck(request.id, kept.value.nonce);
     if (mine !== asks.current) return;
     if (!r.ok) {
@@ -379,7 +402,8 @@ export function ReviewRun({
     setPreview(r.value.preview);
     setChanged(r.value.holds ? undefined : r.value.changed);
     setConfirmed(true);
-  }, [request.id, check]);
+    void askBase(mine, r.value.preview);
+  }, [request.id, check, askBase]);
 
   useEffect(() => {
     if (request.state === "pending") void open();
@@ -527,7 +551,16 @@ export function ReviewRun({
             </ul>
           </div>
         )}
-        {request.state === "pending" && <Preview preview={preview} error={previewError} />}
+        {request.state === "pending" && (
+          <Preview
+            preview={preview}
+            error={previewError}
+            askingBase={askingBase}
+            onCode={(diff, path) =>
+              nav.openCode({ dir: diff.top, base: diff.against, ...(path === undefined ? {} : { path }), review: { id: request.id, session: request.session } })
+            }
+          />
+        )}
         {started !== undefined && (
           <p className="request-started" role="status">
             Started, headless: <code>{started.argv.map(escapeArg).join(" ")}</code>. Its status is its row in the session's history.
@@ -591,28 +624,50 @@ export function ReviewRun({
   );
 }
 
-function Preview({ preview, error }: { readonly preview: ExecPreview | undefined; readonly error: string | undefined }): React.JSX.Element {
+/** A preview's diff as it was shown: what the Code tab opens, at its top and against its commit. */
+type ShownDiff = Extract<NonNullable<ExecPreview["diff"]>, { readonly state: "shown" }>;
+
+/**
+ * The preview: the verdict, the base, the program file and the diff. The diff is its list of changed
+ * paths, each opening its diff in the Code tab (the Code tab design, "Reached from a review"), and
+ * *Open in Code* opening the whole change there, against the base the review used; the whole patch
+ * stays here, folded under *Show the whole patch*.
+ */
+function Preview({
+  preview,
+  error,
+  askingBase,
+  onCode,
+}: {
+  readonly preview: ExecPreview | undefined;
+  readonly error: string | undefined;
+  /** Whether the remote is being asked for the base now (`baseLine`'s `asking`). */
+  readonly askingBase: boolean;
+  /** Open the diff's directory in the Code tab, at one changed path when `path` names one. */
+  readonly onCode: (diff: ShownDiff, path?: string) => void;
+}): React.JSX.Element {
   if (error !== undefined) return <p className="request-said">Could not read what would run: {escapeArg(error)}</p>;
   if (preview === undefined) return <p className="muted">Pinning the tree and reading its diff…</p>;
-  const { verdict, base, diff, programFile } = preview;
+  const { verdict, diff, programFile } = preview;
+  const said = baseLine(preview.base, askingBase, Date.now());
+  // The Code tab reads the directory the diff was read in, against the commit it was taken against:
+  // a diff that names neither cannot be opened there.
+  const codeable = diff?.state === "shown" && diff.top !== "" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(diff.against);
   return (
     <div className="request-preview">
       {verdict?.state === "changed" && <p className="request-verdict" role="alert">{escapeArg(verdict.message)}</p>}
       {verdict?.state === "no_repo" && <p className="muted">{NOT_IN_A_REPOSITORY}</p>}
       {preview.problem !== undefined && verdict?.state !== "changed" && <p className="request-verdict" role="alert">{escapeArg(preview.problem)}</p>}
-      {base?.state === "unverified" && (
-        <p className="request-unverified" role="alert">
-          <strong>
-            <Explained text={EXPLAIN.requests.baseUnverified}>base unverified</Explained>
-          </strong>
-          : {escapeArg(base.message)}. The diff below is against the request's own HEAD label, which the
-          container could have moved.
-        </p>
-      )}
-      {base?.state === "verified" && (
-        <p className="muted">
-          <Explained text={EXPLAIN.requests.base}>Base</Explained> {base.sha.slice(0, 12)} ({escapeArg(base.ref)} of {escapeArg(base.url)}, verified by{" "}
-          {base.source}).
+      {said !== undefined && (
+        <p className={said.warn ? "request-unverified" : "muted"} role={said.warn ? "alert" : "status"}>
+          {said.warn ? (
+            <strong>
+              <Explained text={EXPLAIN.requests.baseSaid(said.facts)}>{said.lead}</Explained>
+            </strong>
+          ) : (
+            <Explained text={EXPLAIN.requests.baseSaid(said.facts)}>{said.lead}</Explained>
+          )}
+          {said.text}
         </p>
       )}
       {programFile !== undefined && (
@@ -643,13 +698,26 @@ function Preview({ preview, error }: { readonly preview: ExecPreview | undefined
             Diff of the <Explained text={EXPLAIN.requests.pin}>pinned tree</Explained> against {diff.against.slice(0, 12)}: {diff.files.length}
             {diff.filesTruncated ? "+" : ""} path{diff.files.length === 1 ? "" : "s"}
           </summary>
+          {codeable && (
+            <p className="request-code">
+              <button type="button" className="bar-button" data-leaves aria-description={EXPLAIN.requests.openInCode} onClick={() => onCode(diff)}>
+                Open in Code
+              </button>
+            </p>
+          )}
           <ul className="request-files">
             {diff.files.map((f, i) => (
               <li key={i}>
                 <Explained text={EXPLAIN.requests.fileStatus}>
                   <code className="file-status">{f.status}</code>
                 </Explained>{" "}
-                <code>{escapeArg(f.path)}</code>
+                {codeable ? (
+                  <button type="button" className="link request-file-open" data-leaves aria-description={EXPLAIN.requests.openPath(escapeArg(f.path))} onClick={() => onCode(diff, f.path)}>
+                    <code>{escapeArg(f.path)}</code>
+                  </button>
+                ) : (
+                  <code>{escapeArg(f.path)}</code>
+                )}
                 {f.status === "I" && <span className="muted"> tracked on the base, ignored here: outside the pin, not shown</span>}
               </li>
             ))}
@@ -665,7 +733,16 @@ function Preview({ preview, error }: { readonly preview: ExecPreview | undefined
               {diff.filesTruncated ? " Neither it nor the list of paths is complete." : " The list of paths above is complete."}
             </p>
           )}
-          {diff.patch === "" ? <p className="muted">No changes against the base.</p> : <DiffPre patch={diff.patch} />}
+          {diff.patch === "" ? (
+            <p className="muted">No changes against the base.</p>
+          ) : (
+            <details className="request-patch">
+              <summary>
+                <Explained text={EXPLAIN.requests.wholePatch}>Show the whole patch</Explained>
+              </summary>
+              <DiffPre patch={diff.patch} />
+            </details>
+          )}
         </details>
       )}
       {diff?.state === "no_repo" && <p className="muted">{NOT_IN_A_REPOSITORY}</p>}

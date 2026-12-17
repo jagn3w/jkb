@@ -214,11 +214,18 @@ fn a_span_is_approved_only_by_the_reviewer_it_names() {
     }
 }
 
-/// D53.5 over the wire: an edit inserting text inside an approved span answers the split — the span
-/// and the new spans — and a write that split nothing sends no `split` field, so the answer an older
-/// reader decodes is unchanged; an answer without one decodes as no split.
+fn settled(r: Response) -> crate::designs::Settled {
+    match r {
+        Response::DesignSettled { settled } => settled,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// D53.5 over the wire: an edit inside an approved span answers the change it made — no split, no
+/// demotion — and `design.cat` lists it on the span and marks it in the text; a write that changed
+/// nothing approved sends no `changes` field, and an answer without one decodes as none.
 #[test]
-fn an_insertion_inside_an_approved_span_answers_the_split() {
+fn an_edit_inside_an_approved_span_answers_its_change() {
     let kb = Kb::new();
     let uid = create(&kb.op, "Head. One two three. Tail.");
     let version = cat(&kb.op, &uid).version;
@@ -238,39 +245,433 @@ fn an_insertion_inside_an_approved_span_answers_the_split() {
                 "edit": { "how": "replace", "find": "Tail.", "with": "End." } }),
     );
     let quiet = serde_json::to_value(written(quiet)).unwrap();
-    assert!(quiet.get("split").is_none(), "{quiet}");
+    assert!(quiet.get("changes").is_none(), "{quiet}");
     let w = written(ok(
         &kb.op,
         json!({ "op": "design.edit", "uid": uid, "base": cat(&kb.op, &uid).version,
-                "edit": { "how": "insert_after", "find": "two ", "text": "and a half " } }),
+                "edit": { "how": "replace", "find": "two", "with": "2" } }),
     ));
     assert!(w.demoted.is_empty(), "{w:?}");
-    let [crate::designs::SpanSplit {
-        span: split,
-        inserted,
-        approved,
-    }] = &w.split[..]
-    else {
-        panic!("one split: {w:?}");
+    let [c] = &w.changes[..] else {
+        panic!("one change: {w:?}");
     };
-    assert_eq!(split, &span);
-    assert_eq!((inserted.len(), approved.len()), (1, 1));
-    let doc = cat(&kb.op, &uid);
     assert_eq!(
-        doc.marked,
-        format!(
-            "Head. ⟦{span} APPROVED⟧One two ⟦/{span}⟧⟦{n} PROPOSED⟧and a half ⟦/{n}⟧⟦{a} \
-             APPROVED⟧three.⟦/{a}⟧ End.",
-            n = inserted[0],
-            a = approved[0]
-        )
+        (c.span.as_str(), c.removed.as_str(), c.added.as_str()),
+        (span.as_str(), "two", "2")
     );
-    // An answer from a server that predates splits decodes as one that split nothing.
+    let doc = cat(&kb.op, &uid);
+    assert_eq!(doc.spans[0].changes, vec![c.clone()]);
+    assert_eq!(doc.spans[0].state, "APPROVED");
+    assert!(doc.marked.contains("⟦-\"two\"⟧"), "{}", doc.marked);
+    assert!(doc.marked.contains("⟦+⟧2⟦/+⟧"), "{}", doc.marked);
     let old: crate::designs::Written = serde_json::from_value(
         json!({ "uid": uid, "seq": 3, "version": doc.version, "demoted": [] }),
     )
     .unwrap();
-    assert!(old.split.is_empty());
+    assert!(old.changes.is_empty() && old.gone.is_empty() && old.noted.is_empty());
+}
+
+/// `design.approve_changes` is the reviewer's (`design_approve`): an implementer is refused, and a
+/// coordinator approving a design gives its new text a passage naming Claude as its reviewer. The
+/// answer and `design.cat` carry each change's handle, which `change` takes.
+#[test]
+fn a_design_is_approved_by_its_changes_over_the_wire() {
+    let kb = Kb::new();
+    let uid = create(&kb.op, "Fresh words.");
+    let version = cat(&kb.op, &uid).version;
+    let ask = json!({ "op": "design.approve_changes", "uid": uid, "base": version });
+    let e = call(&kb.as_role("implementer"), ask.clone()).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Forbidden, "{e:?}");
+    let done = settled(ok(&kb.as_role("coordinator"), ask.clone()));
+    let [span] = &done.spans[..] else {
+        panic!("one span: {done:?}");
+    };
+    assert_eq!(done.made, vec![span.uid.clone()]);
+    assert_eq!(
+        (span.reviewer.as_str(), span.state.as_str()),
+        ("claude", "APPROVED")
+    );
+    assert!(settled(ok(&kb.as_role("coordinator"), ask)).already);
+
+    ok(
+        &kb.op,
+        json!({ "op": "design.edit", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "edit": { "how": "replace", "find": "Fresh", "with": "Stale" } }),
+    );
+    let doc = cat(&kb.op, &uid);
+    let c = doc.spans[0].changes[0].clone();
+    assert_eq!(
+        c.handle,
+        format!("{}.{}", c.span.trim_start_matches("span:"), c.word)
+    );
+    let done = settled(ok(
+        &kb.op,
+        json!({ "op": "design.approve_changes", "uid": uid, "base": doc.version,
+                "change": c.handle }),
+    ));
+    assert!(
+        !done.already && done.spans[0].changes.is_empty(),
+        "{done:?}"
+    );
+}
+
+/// `design.approve_change` is the reviewer's (`design_approve`, held to the reviewer the span
+/// names); `design.send_back` is an ordinary text write (`design`). A handle once settled answers
+/// `already`, never "not found".
+#[test]
+fn a_change_is_approved_or_sent_back_by_its_handle() {
+    let kb = Kb::new();
+    let uid = create(&kb.op, "It must never write. It must never read.");
+    let span_over = |find: &str| {
+        written(ok(
+            &kb.op,
+            json!({ "op": "design.span", "uid": uid, "base": cat(&kb.op, &uid).version,
+                    "find": find }),
+        ))
+        .span
+        .unwrap()
+    };
+    let (w1, w2) = (
+        span_over("It must never write."),
+        span_over("It must never read."),
+    );
+    for s in [&w1, &w2] {
+        ok(
+            &kb.op,
+            json!({ "op": "design.approve", "span": s, "base": cat(&kb.op, &uid).version }),
+        );
+    }
+    for (find, with) in [
+        ("never write", "always write"),
+        ("never read", "seldom read"),
+    ] {
+        ok(
+            &kb.op,
+            json!({ "op": "design.edit", "uid": uid, "base": cat(&kb.op, &uid).version,
+                    "edit": { "how": "replace", "find": find, "with": with } }),
+        );
+    }
+    let doc = cat(&kb.op, &uid);
+    let (a, b) = (
+        doc.spans[0].changes[0].clone(),
+        doc.spans[1].changes[0].clone(),
+    );
+    let implementer = kb.as_role("implementer");
+    let e = call(
+        &implementer,
+        json!({ "op": "design.approve_change", "span": a.span, "change": a.word,
+                "base": doc.version }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Forbidden, "{e:?}");
+    let done = settled(ok(
+        &kb.op,
+        json!({ "op": "design.approve_change", "span": a.span, "change": a.word,
+                "base": doc.version }),
+    ));
+    assert!(
+        !done.already && done.spans[0].changes.is_empty(),
+        "{done:?}"
+    );
+    let again = settled(ok(
+        &kb.op,
+        json!({ "op": "design.approve_change", "span": a.span, "change": a.word,
+                "base": cat(&kb.op, &uid).version }),
+    ));
+    assert!(again.already, "{again:?}");
+    let back = settled(ok(
+        &kb.op,
+        json!({ "op": "design.send_back", "span": b.span, "change": b.word,
+                "base": cat(&kb.op, &uid).version }),
+    ));
+    assert_eq!(back.written.map(|w| w.uid), Some(uid.clone()));
+    assert_eq!(
+        cat(&kb.op, &uid).text,
+        "It must always write. It must never read."
+    );
+}
+
+fn pushed(r: Response) -> crate::designs::Pushed {
+    match r {
+        Response::DesignPushed { pushed } => pushed,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// D53.5, "Pushing back on a change is a comment, not a revert", over the wire: requesting changes
+/// starts a thread and leaves the text pending — the operator's, since starting a thread is — on
+/// one change, on new text by its range, or on all of them; an undo is a designer's text write,
+/// and its note (a thread) the operator's.
+#[test]
+fn a_change_is_pushed_back_on_by_a_thread_or_undone() {
+    let kb = Kb::new();
+    let uid = create(&kb.op, "It must never write.");
+    let span = written(ok(
+        &kb.op,
+        json!({ "op": "design.span", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "find": "It must never write." }),
+    ))
+    .span
+    .unwrap();
+    ok(
+        &kb.op,
+        json!({ "op": "design.approve", "span": span, "base": cat(&kb.op, &uid).version }),
+    );
+    ok(
+        &kb.op,
+        json!({ "op": "design.edit", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "edit": { "how": "replace", "find": "never write", "with": "always write" } }),
+    );
+    ok(
+        &kb.op,
+        json!({ "op": "design.edit", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "edit": { "how": "insert_after", "find": "write.", "text": " New words." } }),
+    );
+    let doc = cat(&kb.op, &uid);
+    let c = doc.spans[0].changes[0].clone();
+    let designer = kb.as_role("designer");
+
+    let one = json!({ "op": "design.request_changes", "uid": uid, "base": doc.version,
+                      "change": c.handle, "note": "Why always?" });
+    let e = call(&designer, one.clone()).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Forbidden, "{e:?}");
+    let p = pushed(ok(&kb.op, one));
+    assert_eq!(
+        (p.already, p.threads.len(), p.written.is_none()),
+        (false, 1, true)
+    );
+    assert_eq!(
+        cat(&kb.op, &uid).text,
+        doc.text,
+        "the text is left as written"
+    );
+
+    // New text by its range, in the version read.
+    let start = u32::try_from(doc.text.find("New words.").unwrap()).unwrap();
+    let p = pushed(ok(
+        &kb.op,
+        json!({ "op": "design.request_changes", "uid": uid, "base": doc.version,
+                "start": start, "end": start + 10 }),
+    ));
+    assert_eq!(p.threads.len(), 1);
+    // All of them, in one write: both changes read get a thread each.
+    let p = pushed(ok(
+        &kb.op,
+        json!({ "op": "design.request_changes", "uid": uid, "base": doc.version }),
+    ));
+    assert_eq!(p.threads.len(), 2, "{p:?}");
+    // A handle and a range at once names nothing.
+    let e = call(
+        &kb.op,
+        json!({ "op": "design.request_changes", "uid": uid, "base": doc.version,
+                "change": c.handle, "start": 0, "end": 1 }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+
+    // An undo with a note starts a thread: the operator's. Without one it is a designer's edit.
+    let undo = json!({ "op": "design.undo_change", "uid": uid, "base": doc.version,
+                       "start": start, "end": start + 10, "note": "Not needed." });
+    let e = call(&designer, undo).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Forbidden, "{e:?}");
+    let p = pushed(ok(
+        &designer,
+        json!({ "op": "design.undo_change", "uid": uid, "base": doc.version,
+                "start": start, "end": start + 10 }),
+    ));
+    assert!(p.threads.is_empty() && p.written.is_some(), "{p:?}");
+    let p = pushed(ok(
+        &kb.op,
+        json!({ "op": "design.undo_change", "uid": uid, "base": doc.version,
+                "change": c.handle, "note": "Keep never." }),
+    ));
+    assert_eq!(p.threads.len(), 1);
+    assert_eq!(cat(&kb.op, &uid).text, "It must never write. ");
+    // There is no undo of every change.
+    let e = call(
+        &kb.op,
+        json!({ "op": "design.undo_change", "uid": uid, "base": doc.version }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+}
+
+/// A push-back on a change edited since the read is refused as `stale`, worded without a span, so a
+/// screen can say so plainly and read the list again; `design.cat` says which unapproved text is new.
+#[test]
+fn a_stale_push_back_is_refused_as_stale_and_names_no_span() {
+    let kb = Kb::new();
+    let uid = create(&kb.op, "It must never write. Fresh words.");
+    let span = written(ok(
+        &kb.op,
+        json!({ "op": "design.span", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "find": "It must never write." }),
+    ))
+    .span
+    .unwrap();
+    ok(
+        &kb.op,
+        json!({ "op": "design.approve", "span": span, "base": cat(&kb.op, &uid).version }),
+    );
+    let doc = cat(&kb.op, &uid);
+    let [fresh] = &doc.unapproved[..] else {
+        panic!("one passage: {:?}", doc.unapproved);
+    };
+    assert_eq!((fresh.text.as_str(), fresh.edited), ("Fresh words.", false));
+    for (find, with) in [("never", "always"), ("always", "seldom")] {
+        ok(
+            &kb.op,
+            json!({ "op": "design.edit", "uid": uid, "base": cat(&kb.op, &uid).version,
+                    "edit": { "how": "replace", "find": find, "with": with } }),
+        );
+    }
+    let read = cat(&kb.op, &uid);
+    let c = read.spans[0].changes[0].clone();
+    ok(
+        &kb.op,
+        json!({ "op": "design.edit", "uid": uid, "base": read.version,
+                "edit": { "how": "replace", "find": "seldom", "with": "rarely" } }),
+    );
+    let e = call(
+        &kb.op,
+        json!({ "op": "design.request_changes", "uid": uid, "base": read.version,
+                "change": c.handle }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Stale, "{e:?}");
+    assert!(!e.message.contains("span:"), "{e:?}");
+}
+
+/// Move span `span`'s anchors to `[start, end)` as a peer's `design.apply` does: the one way the
+/// ops leave a passage edited since its approval (its anchors off its approved words).
+fn reanchor(b: &LocalBackend, uid: &str, span: &str, start: u32, end: u32) {
+    let update = match ok(b, json!({ "op": "design.state", "uid": uid })) {
+        Response::DesignUpdate { update, .. } => update,
+        other => panic!("{other:?}"),
+    };
+    let peer = jkb_core::design::crdt::Crdt::new();
+    peer.apply(&STANDARD.decode(update).unwrap()).unwrap();
+    let ((), mine) = peer
+        .change(|txn, body, spans| {
+            jkb_core::design::crdt::Crdt::anchor(txn, body, spans, span, start, end)
+        })
+        .unwrap();
+    ok(
+        b,
+        json!({ "op": "design.apply", "uid": uid, "update": STANDARD.encode(mine.unwrap()) }),
+    );
+}
+
+/// Review round 2: an Approve the screen sends for a row read before the passage changed — an
+/// "Edited since approval" row (`design.approve` of its span), or a "New text" row under a span
+/// never approved (`design.approve_selection`) — is refused as `stale`, naming no span, through the
+/// real op path.
+#[test]
+fn a_stale_approve_of_an_edited_or_span_covered_new_row_is_stale_and_names_no_span() {
+    let kb = Kb::new();
+    let uid = create(&kb.op, "alpha beta gamma. Fresh words.");
+    let span = written(ok(
+        &kb.op,
+        json!({ "op": "design.span", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "find": "alpha beta" }),
+    ))
+    .span
+    .unwrap();
+    ok(
+        &kb.op,
+        json!({ "op": "design.approve", "span": span, "base": cat(&kb.op, &uid).version }),
+    );
+    reanchor(&kb.op, &uid, &span, 0, 5);
+    let read = cat(&kb.op, &uid);
+    let edited = read
+        .unapproved
+        .iter()
+        .find(|u| u.edited)
+        .unwrap_or_else(|| panic!("an edited row: {:?}", read.unapproved));
+    assert_eq!(edited.span.as_deref(), Some(span.as_str()));
+    // Edited again after the read: the row on screen is stale.
+    reanchor(&kb.op, &uid, &span, 0, 3);
+    let e = call(
+        &kb.op,
+        json!({ "op": "design.approve", "span": span, "base": read.version }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Stale, "{e:?}");
+    assert!(!e.message.contains("span:"), "{e:?}");
+
+    // A span never approved is New text; its words edited after the read.
+    let fresh = written(ok(
+        &kb.op,
+        json!({ "op": "design.span", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "find": "Fresh words." }),
+    ))
+    .span
+    .unwrap();
+    let read = cat(&kb.op, &uid);
+    let row = read
+        .unapproved
+        .iter()
+        .find(|u| u.span.as_deref() == Some(fresh.as_str()))
+        .unwrap_or_else(|| panic!("a new row: {:?}", read.unapproved));
+    assert!(!row.edited);
+    ok(
+        &kb.op,
+        json!({ "op": "design.edit", "uid": uid, "base": read.version,
+                "edit": { "how": "replace", "find": "Fresh", "with": "Stale" } }),
+    );
+    let e = call(
+        &kb.op,
+        json!({ "op": "design.approve_selection", "uid": uid, "base": read.version,
+                "start": row.start, "end": row.end }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Stale, "{e:?}");
+    assert!(!e.message.contains("span:"), "{e:?}");
+}
+
+/// D53.5, "Undo inverts one change; nothing rewinds a passage": a passage edited since its approval
+/// is not new text, so an undo of it by its range is refused and nothing is written; it is approved
+/// whole or has changes requested.
+#[test]
+fn an_edited_passage_is_never_rewound_by_an_undo() {
+    let kb = Kb::new();
+    let uid = create(&kb.op, "alpha beta gamma.");
+    let span = written(ok(
+        &kb.op,
+        json!({ "op": "design.span", "uid": uid, "base": cat(&kb.op, &uid).version,
+                "find": "alpha beta" }),
+    ))
+    .span
+    .unwrap();
+    ok(
+        &kb.op,
+        json!({ "op": "design.approve", "span": span, "base": cat(&kb.op, &uid).version }),
+    );
+    reanchor(&kb.op, &uid, &span, 0, 5);
+    let read = cat(&kb.op, &uid);
+    let row = read.unapproved.iter().find(|u| u.edited).unwrap().clone();
+    let e = call(
+        &kb.op,
+        json!({ "op": "design.undo_change", "uid": uid, "base": read.version,
+                "start": row.start, "end": row.end, "note": "Back." }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    let after = cat(&kb.op, &uid);
+    assert_eq!(after.text, read.text);
+    assert_eq!(after.version, read.version, "nothing was written");
+    // Request changes and Approve both take it.
+    let p = pushed(ok(
+        &kb.op,
+        json!({ "op": "design.request_changes", "uid": uid, "base": read.version,
+                "start": row.start, "end": row.end }),
+    ));
+    assert_eq!(p.threads.len(), 1);
+    ok(
+        &kb.op,
+        json!({ "op": "design.approve", "span": span, "base": cat(&kb.op, &uid).version }),
+    );
+    assert!(cat(&kb.op, &uid).unapproved.iter().all(|u| !u.edited));
 }
 
 /// D55.5–6 over the wire: a designer records a doc target and sources, the listing carries both,

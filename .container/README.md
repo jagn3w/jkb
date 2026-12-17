@@ -839,7 +839,26 @@ and fails open). Measured from inside, 2026-09-25: `jkb.db`, its `-wal`/`-shm`, 
 |---|---|---|---|
 | `~/.jkb/claude-memory` | same | rw | auto-memory |
 | `~/.jkb/logs` | same | rw | the hooks' logs |
+| `~/.jkb/drops` | same | **ro** | images dropped or pasted on a Code Factory terminal |
 | `~/.jkb-container/` | same | **ro** | the container credential — a coordinator grant, this container's ceiling |
+
+**`~/.jkb/drops` is read-only, and was added one path at a time** (the Sessions design, "An image
+dropped or pasted on a session reaches it by path", 2026-12-12). Claude Code attaches an image from a
+path in the prompt or from the system clipboard, and a session in here can reach neither the host's
+clipboard nor the host's paths, so an image could not be given to a container session at all. The
+Code Factory app now copies an image dropped or pasted on a terminal into the host's `~/.jkb/drops`
+under a random name and types the path in; for a container session that is the same file at
+`/home/vscode/.jkb/drops`, the app's `CONTAINER_DROPS` (`ui/app/src/shared/drops.ts`, held equal to
+this mount by a test). The container reads drops and never writes them: writable, anything in here
+could plant a file the app later types into a prompt as the operator's image, or fill the host's disk.
+The app removes a drop an hour after it was made, so the folder holds only images still on their way
+into a message. Rejected: a folder inside each repository's `.git`, which needs no mount but hides
+files where no one looks for them, and host sessions only, which leaves out where most sessions run.
+`run.sh` creates the folder before the bind (a missing source is a hard error); a container created
+before this mount reports its arguments drifted and takes it at its next recreate (`run.sh --rm &&
+run.sh`). `verify.sh` asserts it is mounted and read-only (the boundary check alone sees only EXTRA
+mounts, never a declared one missing), `check-config.sh` refuses a writable declaration, and
+`mutate-config.sh`/`mutate-verify.sh` carry a mutation for each.
 
 `~/.jkb` itself is an image directory, so the database and the root token do not exist in here.
 The container authenticates to `jkb serve` with its credential, written on the host by `setup.sh`
@@ -1642,7 +1661,7 @@ invalidates every cached unit.
 
 ## The container never opens the knowledge base — measured, not assumed
 
-Only `~/.jkb/{logs,claude-memory}` are bind-mounted, and no process in here opens `jkb.db`. (*Superseded
+Only `~/.jkb/{logs,claude-memory}` and, read-only, `~/.jkb/drops` are bind-mounted, and no process in here opens `jkb.db`. (*Superseded
 by D52.8:* "`~/.jkb` is still bind-mounted (auto-memory, worktree archives, logs, the daemon's
 token)". The whole directory, the host's database and the root token among it, was bound until
 D52.8 narrowed the mount list; see "Only what the container uses of `~/.jkb`".) Since the cutover (tasks S6.5) the container is in **remote mode**:
@@ -1739,7 +1758,7 @@ container — `python3 -c 'import sqlite3; sqlite3.connect(".../.jkb/jkb.db")'`,
 shell — is not jkb and is not refused; `.claude/hooks/block-raw-sqlite.sh` matches only the shell,
 only for agent tool calls, and fails open. What closes that for good is the container not seeing
 the host's database file at all, and since D52.8 it does not: only `~/.jkb/{logs,claude-memory}`
-are bound. What remains, for the host's knowledge base, is nothing. For any other database, it is
+are bound (and `~/.jkb/drops`, read-only). What remains, for the host's knowledge base, is nothing. For any other database, it is
 one created on a read-write share — those two, and the repository binds, which are virtiofs too —
 and opened from both kernels at once, which jkb and `jkb_sqlite` refuse and another client would not. *Superseded:* "the bind still carries it, because
 `~/.jkb` holds the token and the other shared state" (`openspec/changes/jkb-message-queue/design-r3.md`),

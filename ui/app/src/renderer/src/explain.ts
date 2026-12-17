@@ -14,6 +14,7 @@
 import { times, type JournalChip, type SessionName, type SpanState } from "@jkb/core";
 
 import type { Badge, SubTab } from "./sessions/work";
+import type { ContainerNeed } from "./setup/containerNeeds";
 
 /** `ms` as the operator's local clock shows it: `14:02` (as `executions/review.ts` says it). */
 const clock = (ms: number): string => {
@@ -27,6 +28,40 @@ const detail = (said: string | undefined): string => {
   const s = said.trim();
   return ` ${s}${/[.!?]$/.test(s) ? "" : "."}`;
 };
+
+/** What about the container needs the operator, and what to do: the Setup dots' sentence. */
+const CONTAINER_NEED: Record<ContainerNeed, string> = {
+  docker: "Docker is not reachable, so the container cannot run. Start Docker, then press Refresh.",
+  missing: "there is no container, so no agent can run in it. Build creates and starts it.",
+  stopped: "it is not running, so no agent can run in it. Build starts it again.",
+  verify: "the last Verify failed. Its row's Output says what failed; Verify again once it is fixed.",
+};
+
+/** What a changed file's status letter means (`jkb code changes`' statuses). */
+function statusWords(status: string): string {
+  switch ((status[0] ?? "").toUpperCase()) {
+    case "A":
+      return "Added: a new file, not in the base.";
+    case "M":
+      return "Modified: changed since the base.";
+    case "D":
+      return "Deleted: in the base, and no longer here. Open it to see what was removed.";
+    case "R":
+      return "Renamed: moved from another path since the base, and perhaps changed too.";
+    case "C":
+      return "Copied: a new file copied from another one, and perhaps changed too.";
+    case "T":
+      return "Type changed: it was a file and is now a link, or the other way around.";
+    case "I":
+      return "Ignored here: the base has this file, but this copy's ignore rules hide it, so it is left out of what a run would use.";
+    default:
+      return `Changed since the base, as git says it: ${status}.`;
+  }
+}
+
+/** *Ask a session…* beside a selection, in Code and in a design's document alike. */
+const ASK_SELECTION =
+  "Asks a Claude session about the selected text: one this app is running, or a new one. Your question is typed in as you, after a note of where the text is and the text itself.";
 
 /** "1 thing" / "2 things". */
 const count = (n: number, one: string, many: string): string => (n === 1 ? `1 ${one}` : `${n} ${many}`);
@@ -47,6 +82,8 @@ export const EXPLAIN = {
     /** The red dot on the Sessions tab. */
     tabDot: (n: number) =>
       `${count(n, "session needs", "sessions need")} you: a run request waiting for your review, Claude waiting for your answer or permission, or a failed run you have not opened.`,
+    /** The red dot on the Setup tab: the container needs the operator. */
+    setupDot: (need: ContainerNeed) => `The container needs you: ${CONTAINER_NEED[need]} Open Setup's Container section to act on it.`,
   },
 
   // ---- Sessions: the strip and the header --------------------------------------------------------
@@ -63,7 +100,7 @@ export const EXPLAIN = {
     branches:
       "This session's checkout was not read, and its tasks are on these branches. One of them is not the session's branch: a coordinator's tasks land one after another.",
     branch: "The git branch checked out where this session runs.",
-    role: "Opens Agents & rules: the role this session acts as, how many helper agents are running now, and the strategy its tasks follow. Helpers that have finished are listed there, folded.",
+    role: "Opens Agents & rules: the role this session acts as, how many helper agents are running now (named by their kind when they are all one kind, like implementers), and the strategy its tasks follow. A helper runs from when it starts until it finishes, and runs again if it is sent more work after that. Helpers that have finished are listed there, folded.",
     /** Where a session's name came from (Rust picks the source; this only says which). */
     name: (n: SessionName, shown: string) => `${shown}${/[.!?)]$/.test(shown) ? "" : "."} ${nameSource(n)}`,
     needWords: "What Claude in this terminal is waiting for, as it reported it: your answer to a question, or your permission to use a tool.",
@@ -129,6 +166,8 @@ export const EXPLAIN = {
     role: (from: string) => `Where this role comes from: ${from}.`,
     rules:
       "A task's strategy is its workflow: it decides who approves its design, who lands it, and what its reviews must show first. Each strategy is shown once, with how many of this session's tasks follow it.",
+    sessionStrategy:
+      "The strategy this session's work runs. Choosing one pins it now to every task this session holds that has not landed, and later to each task it or its helper agents file or claim that has no strategy of its own. It never changes a task another session holds, a landed one, or one you pinned by hand since. App default clears the choice; the app-wide default is changed in Setup › Workflows.",
     mustAsk: "What this session cannot do itself and has to ask you for: a run request outside its sandbox, and each decision its strategies leave to you alone.",
     reviewGate: "What the reviews must show before the task can land: the last review round found nothing, and an area flagged again and again goes to you.",
   },
@@ -199,8 +238,34 @@ export const EXPLAIN = {
     base: "The commit the diff is taken against: the branch this work builds on, read by this app rather than taken from the session's word.",
     baseUnverified:
       "The commit the diff is taken against could not be read from the repository itself, so it is the session's own word for it, which it could have changed.",
+    baseChecking:
+      "This app is asking the remote for the newest commit of its main branch, to compare this work against. Run does not wait for the answer: the files that will run were already checked without the network. If the remote names another commit, the diff is taken again and the review says so.",
+    baseNotAsked:
+      "The remote was not asked for its newest commit, so the diff is against the one this machine's clean copy of the repository already had. Run does not depend on it. Check again asks the remote.",
+    baseUnreached: (why: string) =>
+      `The remote gave no newest commit for its main branch (${why}), as when this machine is offline. The diff stands against the commit this machine's clean copy of the repository already had, so it can miss work added since. Run does not wait for the remote: the files that will run were checked without it. Check again asks again.`,
+    /** The review's base line, by which one it is (`executions/review.ts`'s `baseLine` facts). */
+    baseSaid(f: { readonly kind: "checking" | "not_asked" | "unverified" | "verified" } | { readonly kind: "unreached"; readonly why: string }): string {
+      switch (f.kind) {
+        case "checking":
+          return EXPLAIN.requests.baseChecking;
+        case "not_asked":
+          return EXPLAIN.requests.baseNotAsked;
+        case "unreached":
+          return EXPLAIN.requests.baseUnreached(f.why);
+        case "unverified":
+          return EXPLAIN.requests.baseUnverified;
+        case "verified":
+          return EXPLAIN.requests.base;
+      }
+    },
     outsidePin: "This file is not in the snapshot, so it can still change between your review and Run.",
     fileStatus: "How the path changed: A added, M modified, D deleted, R renamed, I ignored here but tracked on the base.",
+    /** A changed path in the review, which opens its diff in the Code tab. */
+    openPath: (path: string) => `Opens ${path}'s diff in the Code tab, against the same base, with the file around the change.`,
+    openInCode:
+      "Opens the whole change in the Code tab: this directory against the same base, the changed files listed, each file readable in full. Code shows the files as they are now; a banner says whether they still match the pin. Run stays here.",
+    wholePatch: "Every change as one patch, as the review has always shown it.",
     glyphs: "What the characters look like on screen, where some of them are hidden or look like others.",
     runByClick: "Run takes a click: the keyboard does not press it, so a stray Enter cannot run a command.",
     run: "Runs it, on a click: the keyboard does not press Run.",
@@ -261,6 +326,32 @@ export const EXPLAIN = {
       comment: "Starts a comment thread on the selected words.",
       approve: "Approves exactly the selected words.",
       discuss: "Opens a Claude session to discuss the selected text.",
+      ask: ASK_SELECTION,
+    },
+    /** *Review changes*: every proposed change, each in its sentence. */
+    review: {
+      open: "Lists every change to this design still waiting for your review, each in its sentence, to approve, ask about or undo.",
+      count: "Changes waiting for your review: edits to approved text, and new text not yet approved. Added words are underlined and removed words struck through.",
+      approveAll:
+        "Approves every change listed here, as you see them now, new text included. If any of them changed since this list was read, nothing is approved and you read them again.",
+      requestAll:
+        "Leaves every change listed here as written and still waiting for review, and starts a comment thread on each with your note, so the writer revises them. Nothing in the text changes.",
+      approve: "Approves this change as shown: its added words become approved text, and its removed words are gone for good.",
+      approveNew: "Approves this new text exactly as shown: it becomes approved text.",
+      approveEdited: "Approves this passage as it reads now, all of it: it becomes approved text again.",
+      request:
+        "Leaves the text exactly as written and still waiting for review, and starts a comment thread on it with your note, so the writer revises it. Nothing in the text changes.",
+      undo: "Puts the text back as it was approved: the added words are deleted and the removed words written back. A note becomes a comment thread beside it.",
+      undoNew: "Removes this new text from the design. A note becomes a comment thread beside the place it was.",
+      note: "Optional. Your note starts the comment thread the writer answers in.",
+      show: "Shows this change in the document.",
+      close: "Closes the list of changes.",
+      newText: "Text written here and not yet approved. Approve it, ask for changes to it, or remove it.",
+      edited:
+        "This passage was approved once and edited since in a way that is reviewed as a whole. Approve it as it reads now, or ask for changes to it. It has no single change to undo.",
+      moved: "These words were moved from one place to another. Approving or undoing settles both places together.",
+      staged:
+        "This change is in text a plan step is building. Until it is approved or undone, the step shows it as changed, and the step's open tasks are told. Approving it adds it to what the step builds.",
     },
     previous: "The previous passage still to review.",
     next: (design: string | undefined) => (design === undefined ? "The next passage still to review." : `Opens ${design}, the next design with passages to review.`),
@@ -287,8 +378,51 @@ export const EXPLAIN = {
       "Passages still proposed: written, and not yet approved. Previous and Next step through them, and so do the keys p and n.",
   },
 
+  // ---- Code -----------------------------------------------------------------------------------------------
+  code: {
+    readOnly: "Code is for reading and reviewing: nothing here changes a file. Agents write the code; you read it here.",
+    repo: "The repositories in your repos folder on this machine. Pick one to read its files.",
+    checkout:
+      "Which copy of the repository's files to read: its own folder, or another copy checked out beside it for a branch. Only copies this machine can see are listed; one made in the container's private folders is not.",
+    refresh: "Reads the folder, its changed files and the open file again. Code shows the files as they are now, not a copy.",
+    /** What the changes are measured against: for a review's change (`review`, its request), the review's base. */
+    base: (base: string, fork: boolean, review?: string) =>
+      review !== undefined
+        ? `Changes are shown against commit ${base}: the base ${review}'s review compared the run's files with.`
+        : fork
+          ? `Changes are shown against commit ${base}: where this branch left the repository's main branch, as checked against its remote.`
+          : `Changes are shown against commit ${base}.`,
+    unverified: (why: string) =>
+      `The repository's main branch could not be checked, so no changes are shown: there is nothing trusted to compare against.${detail(why)}`,
+    changesFailed: (why: string) => `The changed files could not be read.${detail(why)}`,
+    changedOnly: "Shows only the files changed against the base, deleted ones included, with the folders that hold them.",
+    truncated: "There are more changed files than are listed here: only the first ones are shown.",
+    dirTruncated: "This folder holds more entries than are listed here: only the first ones are shown.",
+    /** A changed file's one-letter status in the tree, and where a rename or copy came from. */
+    status: (status: string, from?: string) => `${statusWords(status)}${from === undefined ? "" : ` From ${from}.`}`,
+    holdsChanges: "This folder holds changed files.",
+    /** A link the tree does not follow: one that leads out of the folder, or to nothing. */
+    link: (where: "outside" | "missing") =>
+      where === "outside"
+        ? "A link that leads out of this folder. It is not followed, so nothing outside the folder is read."
+        : "A link to something that does not exist.",
+    layout: (unified: boolean) =>
+      unified
+        ? "Shows the change as one column: removed lines above the lines that replaced them. Remembered for every file."
+        : "Shows the base on the left and the file now on the right. Remembered for every file.",
+    viewDiff: "Shows what changed in this file since the base.",
+    viewFile: "Shows the whole file as it is now.",
+    /** The banner over a directory opened from a review. */
+    pinBanner: (id: string) =>
+      `Code shows this directory as it is now, not a copy. When ${id} was asked for, its files were fingerprinted (its pin). This says whether they still match, checked again every few seconds while you look. If they changed, Run refuses the request. Run is only in the review, which checks again itself.`,
+    backToReview: (id: string) => `Opens ${id}'s review again, in its session, where Run is.`,
+    ask: ASK_SELECTION,
+  },
+
   // ---- Container ------------------------------------------------------------------------------------------
   container: {
+    /** The red dot on Setup's Container section. */
+    sectionDot: (need: ContainerNeed) => `The container needs you: ${CONTAINER_NEED[need]}`,
     stamped: "When the image was built, as the kit's build recorded it. Not stamped: the image was built some other way.",
     imageId: (id: string) => `The image's own id, shortened here; in full, ${id}. Two images with the same id are the same image.`,
     source: (commit: string | null) =>

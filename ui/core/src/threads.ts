@@ -111,6 +111,9 @@ export interface Caller {
   readonly label: string;
   readonly roles: readonly string[];
   readonly task: string | null;
+  /** The owner its claims are held to, when a ticket vouches for the call. Absent for the operator
+   *  and a grant token, and from an older daemon (Rust skips it when `None`). */
+  readonly owner?: string;
 }
 
 /** `role.whoami`'s answer (`who_am_i`). A refusal passes through unchanged. */
@@ -122,11 +125,16 @@ export function decodeWhoAmI(o: Outcome<OpResponse>): Outcome<Caller> {
     !isString(w["label"]) ||
     !Array.isArray(w["roles"]) ||
     !w["roles"].every(isString) ||
-    !(w["task"] === null || w["task"] === undefined || isString(w["task"]))
+    !(w["task"] === null || w["task"] === undefined || isString(w["task"])) ||
+    !(w["owner"] === null || w["owner"] === undefined || isString(w["owner"]))
   ) {
     return failed("internal", "jkb serve did not answer with a well-formed `who_am_i`");
   }
-  return { ok: true, value: { label: w["label"], roles: w["roles"], task: w["task"] ?? null } };
+  const owner = w["owner"];
+  return {
+    ok: true,
+    value: { label: w["label"], roles: w["roles"], task: w["task"] ?? null, ...(isString(owner) ? { owner } : {}) },
+  };
 }
 
 /** A `thread` message on a design's topic: one of its threads was started, replied to or resolved. */

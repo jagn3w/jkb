@@ -350,21 +350,42 @@ export function strategiesOf(holds: readonly Hold[]): readonly StrategyFacts[] {
   return [...seen.values()];
 }
 
-/** The header's role summary: "coordinator, 2 agents, design-reviewed". */
+/**
+ * The header's role summary: "coordinator, 4 implementers running, design-reviewed" when every running
+ * subagent has one type, else "coordinator, 2 agents running, design-reviewed".
+ */
 export function roleSummary(card: Pick<SessionCard, "agents" | "holds">): string {
   const main = mainAgent(card.agents);
   // Only the subagents running now: every one the session ever started made "40 agents" of a session
   // running none (operator, 2026-12-12).
-  const running = runningAgents(card.agents).length;
+  const running = runningAgents(card.agents);
   const parts = [main?.role ?? "no role"];
-  if (running > 0) parts.push(running === 1 ? "1 agent running" : `${running} agents running`);
+  if (running.length > 0) parts.push(runningWords(running));
   const strategies = strategiesOf(card.holds).map((s) => s.name);
   if (strategies.length > 0) parts.push(strategies.join(" + "));
   return parts.join(", ");
 }
 
 /**
- * The subagents running now: no recorded end (its stop, or its session's last process end), and their
+ * How many subagents run, named by what every one of them shares: their mapped role first ("4
+ * implementers running", where the agent type is `jkb-implementer`), else their type; mixed, untyped
+ * or unmapped ones read "4 agents running".
+ */
+export function runningWords(running: readonly Pick<AgentFacts, "agent_type" | "role">[]): string {
+  const kind = sharedWord(running.map((a) => a.role)) ?? sharedWord(running.map((a) => a.agent_type)) ?? "agent";
+  return `${running.length} ${kind}${running.length === 1 ? "" : "s"} running`;
+}
+
+/** The one word every entry is, or `undefined` when they differ or any is missing. */
+function sharedWord(words: readonly (string | null | undefined)[]): string | undefined {
+  const [first] = words;
+  if (first === null || first === undefined || first === "") return undefined;
+  return words.every((w) => w === first) ? first : undefined;
+}
+
+/**
+ * The subagents running now: `session.summary` gives them no end — none recorded (its stop, or its
+ * session's last process end), or activity since it (one continued after it finished) — and their
  * session has not ended.
  */
 export function runningAgents<A extends Pick<AgentFacts, "agent_id" | "ended_ms">>(agents: readonly A[]): readonly A[] {

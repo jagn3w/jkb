@@ -16,6 +16,7 @@ import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { liveCwds, loadHolders } from "../sessions/data";
 import { mergeRecords, reattachPlan, recordAttached, tearsDown, type Attached } from "../sessions/reattach";
+import { containerNeed, useContainerNeeds } from "../setup/containerNeeds";
 import { useTerminals } from "../terminal/TerminalProvider";
 import { ActionGate, hasEnded, runAction, withRunEvent } from "./containerRun";
 
@@ -215,6 +216,13 @@ export function ContainerTab(): React.JSX.Element {
 
   const current = status.kind === "loaded" ? status.value : undefined;
   const said = current === undefined ? [] : findings(current);
+
+  // Whether the container needs the operator, for Setup's dots: this tab is a section of Setup now,
+  // so being on screen no longer says it (setup/containerNeeds.ts).
+  const { report } = useContainerNeeds();
+  useEffect(() => {
+    report(containerNeed(current, runs));
+  }, [current, runs, report]);
 
   return (
     <div className="container-tab">

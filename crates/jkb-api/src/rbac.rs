@@ -159,7 +159,8 @@ impl OpPermission {
             }
             Self::ExecRequest => "Ask the operator to run one command.",
             Self::Admin => {
-                "The operator's own: choose and define strategies, edit agent templates, map agent \
+                "The operator's own: choose and define strategies, for a task or a session's work, \
+                 edit agent templates, map agent \
                  types, rotate the container credential, rename sessions, reclaim work, break \
                  leases, waive reviews, record what ran on the host, remove items, move \
                  namespaces, compact the \
@@ -380,6 +381,10 @@ impl Request {
             | Self::DesignThreadReply { .. }
             | Self::DesignApply { .. }
             | Self::DesignEdit { .. }
+            // Sending a change back is an ordinary text write (D53.5), and so is an undo with no
+            // note; a note starts a thread, which is the operator's (below).
+            | Self::DesignSendBack { .. }
+            | Self::DesignUndoChange { note: None, .. }
             | Self::DesignSpan { .. }
             | Self::DesignStage { .. }
             | Self::DesignPlanCreate { .. }
@@ -387,13 +392,16 @@ impl Request {
             | Self::DesignPromptRecord { .. }
             | Self::DesignTarget { .. }
             | Self::DesignSources { .. } => OpPermission::Design,
-            Self::DesignApprove { .. } => OpPermission::DesignApprove,
+            Self::DesignApprove { .. }
+            | Self::DesignApproveChange { .. }
+            | Self::DesignApproveChanges { .. } => OpPermission::DesignApprove,
             // Handing a session its results reads their messages and holds them for delivery: the
             // harness's job, as attesting is, so a session cannot swallow another's — or its own
             // subagent's — before they are heard.
             Self::AttestMint { .. }
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
+            | Self::AttestActive { .. }
             | Self::ExecInboxTake { .. }
             | Self::ExecInboxAck { .. }
             // The forwarder's ops, likewise: a claim returns an inbox token, which only the harness
@@ -402,7 +410,10 @@ impl Request {
             | Self::ExecInboxClaim { .. }
             | Self::ExecInboxReport { .. } => OpPermission::Attest,
             // Threads are started and resolved by the operator, who alone approves a selection.
+            // Requesting changes starts a thread on each change; an undo with a note starts one.
             Self::DesignThreadStart { .. }
+            | Self::DesignRequestChanges { .. }
+            | Self::DesignUndoChange { note: Some(_), .. }
             | Self::DesignThreadResolve { .. }
             | Self::DesignApproveSelection { .. }
             // Waiving the review gate is the operator's escape hatch, whoever the strategy lets land.
@@ -424,6 +435,8 @@ impl Request {
             | Self::WorkflowAgentSet { .. }
             // A session's name is what the operator calls it.
             | Self::SessionRename { .. }
+            // A session's strategy is the operator's, as a task's is (`workflow.set`).
+            | Self::SessionStrategy { .. }
             | Self::DesignCompact { .. }
             // Hiding a design from every role is the operator's call, as deleting an item is.
             | Self::DesignRetire { .. }
@@ -504,6 +517,7 @@ impl Request {
             | Self::WorkflowAgentCopy { .. }
             | Self::WorkflowAgentSet { .. }
             | Self::SessionRename { .. }
+            | Self::SessionStrategy { .. }
             // A design is no one task's.
             | Self::DesignCreate { .. }
             | Self::DesignMove { .. }
@@ -514,6 +528,9 @@ impl Request {
             | Self::DesignApproveSelection { .. }
             | Self::DesignApply { .. }
             | Self::DesignEdit { .. }
+            | Self::DesignSendBack { .. }
+            | Self::DesignRequestChanges { .. }
+            | Self::DesignUndoChange { .. }
             | Self::DesignSpan { .. }
             | Self::DesignStage { .. }
             | Self::DesignPlanCreate { .. }
@@ -534,6 +551,8 @@ impl Request {
             // and is how a mapped `reviewer` subagent — attested, so held to one task for shared
             // writes — signs off a span naming `claude` (D53.5). Shared, it could never run.
             Self::DesignApprove { .. }
+            | Self::DesignApproveChange { .. }
+            | Self::DesignApproveChanges { .. }
             // Held by their own callee: a filing writes only a namespace nobody holds, and becomes
             // a task's round only when recorded; recording holds a scoped caller to its task
             // (`review::record`); revoking holds a grant to what it minted; attesting is the
@@ -544,6 +563,7 @@ impl Request {
             | Self::AttestMint { .. }
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
+            | Self::AttestActive { .. }
             | Self::ExecInboxTake { .. }
             | Self::ExecInboxAck { .. }
             | Self::ExecInboxDue { .. }
@@ -1101,6 +1121,84 @@ impl Principal {
         }
     }
 
+    /// The Claude Code session this call was made in, when a harness ticket vouches for it (the main
+    /// agent's or a subagent's call); `None` for the operator and a grant token.
+    #[must_use]
+    pub fn session(&self) -> Option<&str> {
+        match &self.kind {
+            PrincipalKind::Ticket(t) => Some(t.session.as_str()),
+            PrincipalKind::Operator | PrincipalKind::Grant(_) => None,
+        }
+    }
+
+    /// Who vouches for this call, as a claim's strategy inheritance asks it
+    /// ([`jkb_core::claude_session::strategy::inherit_on_claim`]): the ticket's session, the
+    /// operator, or nobody.
+    #[must_use]
+    pub fn vouch(&self) -> jkb_core::claude_session::strategy::Vouch {
+        use jkb_core::claude_session::strategy::Vouch;
+        match &self.kind {
+            PrincipalKind::Ticket(t) => Vouch::Session(t.session.clone()),
+            PrincipalKind::Operator => Vouch::Operator,
+            PrincipalKind::Grant(_) => Vouch::Nobody,
+        }
+    }
+
+    /// The owner a claim made through this call is held to: its ticket's Claude session, and the
+    /// subagent when a subagent made the call ([`jkb_types::AgentId::ClaudeSession`]). `None` when no
+    /// ticket vouches for the call (the operator, a grant token), whose owner stays the caller's to
+    /// name.
+    ///
+    /// # Errors
+    /// [`ErrorCode::Invalid`] for a ticket whose ids could not be stored as an owner that reads back
+    /// as itself (a session id of only digits).
+    pub fn claim_owner(&self) -> Result<Option<jkb_types::AgentId>, ApiError> {
+        let PrincipalKind::Ticket(t) = &self.kind else {
+            return Ok(None);
+        };
+        jkb_types::AgentId::claude_session(&t.session, t.agent_id.as_deref())
+            .map(Some)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "this call's session {:?} cannot own a claim: its id would not read back as itself",
+                    t.session
+                ))
+            })
+    }
+
+    /// Hold the owner a claim op writes (`task.claim`, `task.release`, the claim `task.take` and
+    /// `task.start` take) to this call's ticket: a ticketed call's claims are its session's, whatever
+    /// the caller sent, so an `owner` naming anything else is refused ([`Principal::claim_owner`]).
+    ///
+    /// `worktree` admits, besides, the one other owner a ticketed call writes and frees (`task.take`,
+    /// `task.start`, `task.release`): the `session:<pid>@<opener>:<worktree>` claim `jkb task work`
+    /// takes, whose worktree is how land, abandon and a resume find the work — and only when its
+    /// opener is **this ticket's session**. One naming another session would be shown as that
+    /// session's, and one naming none as no one's, so both are refused. A subagent's
+    /// `CLAUDE_CODE_SESSION_ID` is its parent's (measured: a reviewer subagent's was its
+    /// coordinator's session, its ticket bound under it), so a subagent's `jkb task work` records the
+    /// ticket's session as its opener.
+    ///
+    /// # Errors
+    /// [`ErrorCode::Forbidden`] for any other owner; [`Principal::claim_owner`]'s error.
+    pub fn check_claim_owner(&self, owner: &str, worktree: bool) -> Result<(), ApiError> {
+        let Some(mine) = self.claim_owner()? else {
+            return Ok(());
+        };
+        if owner == mine.as_str() {
+            return Ok(());
+        }
+        let parsed = jkb_types::AgentId::parse(owner);
+        if worktree && parsed.worktree().is_some() && parsed.opened_by() == mine.claude_session_id()
+        {
+            return Ok(());
+        }
+        Err(forbidden(format!(
+            "a claim made through an attested call is owned by its Claude session, `{mine}` — not \
+             `{owner}`; leave out `--owner`, or pass that one"
+        )))
+    }
+
     /// The attested subagent this is, if it is one: `(session, agent_id)`.
     fn attested_agent(&self) -> Option<(&str, &str)> {
         match &self.kind {
@@ -1631,6 +1729,11 @@ pub struct WhoAmI {
     pub roles: Vec<String>,
     /// The task it is scoped to, by uid.
     pub task: Option<String>,
+    /// The owner its claims are held to, when a ticket vouches for the call
+    /// ([`Principal::claim_owner`]): what a client claims as when it is not told an owner. Absent for
+    /// the operator and a grant token, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// `role.whoami`.
@@ -1649,6 +1752,8 @@ pub fn whoami(conn: &Connection, principal: &Principal) -> Result<WhoAmI, ApiErr
             Some(id) => jkb_core::item::get(conn, id)?.map(|m| m.uid),
             None => None,
         },
+        // An unrepresentable session is reported by the claim it refuses, not by `whoami`.
+        owner: principal.claim_owner().ok().flatten().map(|o| o.as_str()),
     })
 }
 
@@ -1887,6 +1992,11 @@ pub struct StrategyInfo {
     /// a daemon that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defined_at: Option<String>,
+    /// Its permission toggles with the roles holding each, the operator first
+    /// ([`jkb_core::timeline::toggle_facts`]): who approves designs and who lands, as the strategy
+    /// picker says it. Empty from a daemon that predates the field.
+    #[serde(default)]
+    pub toggles: Vec<jkb_core::timeline::ToggleFacts>,
 }
 
 /// `workflow.strategies`: the presets, then the operator's definitions, and which is the default.
@@ -1907,6 +2017,7 @@ pub fn strategies(conn: &Connection) -> Result<(Vec<StrategyInfo>, String), ApiE
             graph: spec.graph.describe().to_owned(),
             spec: json(&spec)?,
             defined_at: None,
+            toggles: jkb_core::timeline::toggle_facts(&spec),
         });
     }
     for d in wf::definitions(conn)? {
@@ -1918,6 +2029,7 @@ pub fn strategies(conn: &Connection) -> Result<(Vec<StrategyInfo>, String), ApiE
             graph: spec.graph.describe().to_owned(),
             spec: json(&spec)?,
             defined_at: Some(d.defined_at),
+            toggles: jkb_core::timeline::toggle_facts(&spec),
         });
     }
     Ok((out, wf::default_strategy(conn)?.0))

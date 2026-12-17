@@ -29,7 +29,9 @@
 //! touched by `jkb undo`.
 //!
 //! What a session is called — the operator's name for it, Claude's title and the first message — is
-//! kept per session beside it, in [`names`], and pruned with it.
+//! kept per session beside it, in [`names`], and pruned with it. The strategy the operator chose for
+//! a session's work is kept beside it too, in [`strategy`] — changelogged, as the operator's
+//! decision rather than observation, and not pruned.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -37,6 +39,7 @@ use crate::notify::{check_owner_and_instance, check_session};
 use crate::{Result, WriteMeta};
 
 pub mod names;
+pub mod strategy;
 
 /// A session none of whose rows has been seen for this long is deleted, whole, when another session
 /// starts. Deleting it makes it unknown, which licenses nothing — the safe direction for a record nobody
@@ -233,6 +236,36 @@ pub fn state(conn: &Connection, session: &str) -> Result<SessionState> {
     })
 }
 
+impl SessionState {
+    /// Whether the session is still there, as a claim's liveness asks it
+    /// ([`jkb_types::Liveness::Registry`]): `Yes` while a process row is live, `No` once every row
+    /// has ended, `Unknown` with no row — and for a session whose pid-less row has ended ([`state`]
+    /// says why that is not an end).
+    #[must_use]
+    pub const fn alive(self) -> jkb_fsm::Fact {
+        match self {
+            Self::Live => jkb_fsm::Fact::Yes,
+            Self::Ended => jkb_fsm::Fact::No,
+            Self::Unknown => jkb_fsm::Fact::Unknown,
+        }
+    }
+}
+
+/// Whether the holder of a claim is still there, when the registry is what proves it: `Some` for a
+/// [`jkb_types::AgentId::ClaudeSession`] owner ([`SessionState::alive`]), `None` for every other
+/// shape, which only a probe where the owner lives can answer.
+///
+/// # Errors
+/// A database error.
+pub fn owner_alive(conn: &Connection, owner: &jkb_types::AgentId) -> Result<Option<jkb_fsm::Fact>> {
+    match owner.liveness() {
+        jkb_types::Liveness::Registry { session } => Ok(Some(state(conn, &session)?.alive())),
+        jkb_types::Liveness::Process { .. }
+        | jkb_types::Liveness::Worktree(_)
+        | jkb_types::Liveness::External => Ok(None),
+    }
+}
+
 /// Every process that has held `session`, most recently seen first.
 ///
 /// # Errors
@@ -374,9 +407,15 @@ pub fn started_with_inbox(
     )?
     .execute(params![now.saturating_sub(PRUNE_AFTER_MS), p.session])?;
     names::prune(conn, now.saturating_sub(PRUNE_AFTER_MS), p.session)?;
-    // A subagent's end goes with its session: none is kept for a session the registry no longer has.
+    // A subagent's end and its activity go with its session: none is kept for a session the registry
+    // no longer has.
     conn.prepare_cached(
         "DELETE FROM claude_subagent_ends \
+         WHERE session NOT IN (SELECT session FROM claude_sessions) AND session <> ?1",
+    )?
+    .execute([p.session])?;
+    conn.prepare_cached(
+        "DELETE FROM claude_subagent_activity \
          WHERE session NOT IN (SELECT session FROM claude_sessions) AND session <> ?1",
     )?
     .execute([p.session])?;
@@ -479,7 +518,8 @@ pub fn ended(
 /// Subagent `agent_id` of `session` finished: Claude Code's `SubagentStop`. The latest end wins: a
 /// subagent continued after it finished stops again, and that stop moves its end forward.
 /// Observation, not changelogged (`claude_subagent_ends`); the session card counts a subagent as
-/// running until it has one, or its session has ended.
+/// running while its activity is later than its latest end ([`subagent_active`]), and never once its
+/// session has ended.
 ///
 /// # Errors
 /// A validation error for a malformed session or an empty agent id; or a database error.
@@ -490,14 +530,7 @@ pub fn subagent_ended(
     agent_id: &str,
     now: i64,
 ) -> Result<()> {
-    check_session(session)?;
-    if agent_id.is_empty() {
-        return Err(crate::mq::QueueError::Invalid {
-            what: "agent_id",
-            why: "a subagent's id is not empty".to_owned(),
-        }
-        .into());
-    }
+    check_subagent(session, agent_id)?;
     conn.prepare_cached(
         "INSERT INTO claude_subagent_ends (session, agent_id, ended_at) VALUES (?1, ?2, ?3) \
          ON CONFLICT(session, agent_id) DO UPDATE \
@@ -520,6 +553,124 @@ pub fn subagent_ends(
         .query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()
         .map_err(Into::into)
+}
+
+/// When a subagent was seen active, as [`subagent_active`] recorded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentActivity {
+    /// Its type, as the newest hook event that named one reported it.
+    pub agent_type: Option<String>,
+    /// When it was first seen: its start, else the first of its tool calls jkb heard (Unix ms).
+    pub started_at: i64,
+    /// Its first activity after its latest end, else its first activity: it runs while this is later
+    /// than that end (Unix ms).
+    pub last_active: i64,
+}
+
+/// The existing row has no activity since its latest end. Parameters: `?1` session, `?2` agent id.
+const IDLE_SINCE_END: &str = "EXISTS (SELECT 1 FROM claude_subagent_ends e \
+       WHERE e.session = ?1 AND e.agent_id = ?2 \
+         AND e.ended_at >= claude_subagent_activity.last_active)";
+
+/// Subagent `agent_id` of `session`, of type `agent_type` where the hook event names one, is active at
+/// `now`: Claude Code's `SubagentStart`, or a hook event of one of its tool calls. Its first record is
+/// its start, so a subagent is known, with its type, before it binds to a task or files anything.
+///
+/// It runs while its activity is later than its latest end ([`subagent_ended`]), so one continued
+/// after it finished (a `SendMessage` to a finished agent, which Claude Code resumes from its
+/// transcript) runs again from its first activity after that end, until its next stop. The activity
+/// moves only forward, and only when that reading would change: a subagent already running since its
+/// latest end is not rewritten by its every tool call. A type, once heard, is kept; a later event that
+/// names another replaces it. Observation, not changelogged (`claude_subagent_activity`).
+///
+/// # Errors
+/// A validation error for a malformed session or an empty agent id; or a database error.
+pub fn subagent_active(
+    conn: &Connection,
+    _meta: &WriteMeta,
+    session: &str,
+    agent_id: &str,
+    agent_type: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    check_subagent(session, agent_id)?;
+    let agent_type = agent_type.filter(|t| !t.is_empty());
+    conn.prepare_cached(&format!(
+        "INSERT INTO claude_subagent_activity \
+             (session, agent_id, agent_type, started_at, last_active) \
+         VALUES (?1, ?2, ?3, ?4, ?4) \
+         ON CONFLICT(session, agent_id) DO UPDATE SET \
+             agent_type = coalesce(?3, claude_subagent_activity.agent_type), \
+             last_active = CASE WHEN {IDLE_SINCE_END} \
+                 THEN max(claude_subagent_activity.last_active, ?4) \
+                 ELSE claude_subagent_activity.last_active END \
+         WHERE {IDLE_SINCE_END} \
+            OR (?3 IS NOT NULL AND claude_subagent_activity.agent_type IS NOT ?3)"
+    ))?
+    .execute(params![session, agent_id, agent_type, now])?;
+    Ok(())
+}
+
+/// Whether [`subagent_active`] would write anything for these arguments — no row yet, none since the
+/// subagent's latest end, or a type the row does not hold: a plain read, so a hook event of a
+/// subagent already running since its latest end opens no write transaction.
+///
+/// # Errors
+/// A database error.
+pub fn subagent_activity_due(
+    conn: &Connection,
+    session: &str,
+    agent_id: &str,
+    agent_type: Option<&str>,
+) -> Result<bool> {
+    let agent_type = agent_type.filter(|t| !t.is_empty());
+    let current: bool = conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS (SELECT 1 FROM claude_subagent_activity \
+              WHERE session = ?1 AND agent_id = ?2 AND NOT {IDLE_SINCE_END} \
+                AND (?3 IS NULL OR claude_subagent_activity.agent_type IS ?3))"
+        ))?
+        .query_row(params![session, agent_id, agent_type], |r| r.get(0))?;
+    Ok(!current)
+}
+
+/// Every subagent of `session` jkb has seen active ([`subagent_active`]), by agent id.
+///
+/// # Errors
+/// A database error.
+pub fn subagent_activity(
+    conn: &Connection,
+    session: &str,
+) -> Result<std::collections::HashMap<String, SubagentActivity>> {
+    conn.prepare_cached(
+        "SELECT agent_id, agent_type, started_at, last_active FROM claude_subagent_activity \
+         WHERE session = ?1",
+    )?
+    .query_map([session], |r| {
+        Ok((
+            r.get(0)?,
+            SubagentActivity {
+                agent_type: r.get(1)?,
+                started_at: r.get(2)?,
+                last_active: r.get(3)?,
+            },
+        ))
+    })?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(Into::into)
+}
+
+/// A subagent's session and id are well formed.
+fn check_subagent(session: &str, agent_id: &str) -> Result<()> {
+    check_session(session)?;
+    if agent_id.is_empty() {
+        return Err(crate::mq::QueueError::Invalid {
+            what: "agent_id",
+            why: "a subagent's id is not empty".to_owned(),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 /// A producer proved `p` gone — no such process exists any more. Ends `p`'s row if it is live; a pid-less
@@ -545,19 +696,20 @@ pub fn gone(conn: &Connection, _meta: &WriteMeta, p: &Process<'_>, now: i64) -> 
 }
 
 /// Process `p` of a session ended at `now`. When it was the session's last live named process, every
-/// subagent of the session with no recorded end has ended with it: a subagent never outlives the
-/// process that ran it, and none is left to have run it. Its `SubagentStop` (fail-open, so it can be
-/// lost) is the usual record; this is the one that cannot be lost, so a resume, by a new process or by
-/// the same one reviving its row, brings no subagent back. A subagent that already has an end keeps
-/// it; only its own later stop moves it forward ([`subagent_ended`]).
+/// subagent of the session still running has ended with it: one with no recorded end, and one active
+/// again since its latest end ([`subagent_active`]). A subagent never outlives the process that ran
+/// it, and none is left to have run it. Its `SubagentStop` (fail-open, so it can be lost) is the usual
+/// record; this is the one that cannot be lost, so a resume, by a new process or by the same one
+/// reviving its row, brings no subagent back until it is active again. A subagent that finished and
+/// stayed finished keeps its end; only its own later stop moves it forward ([`subagent_ended`]).
 ///
 /// While any other row of the session is live, nothing is written: jkb does not know which process ran
 /// which subagent, and the sweep ends a dead process's row late, often after a resume has started new
 /// subagents. The last one's end ends them all. A live pid-less row counts as a holder too — the stance
 /// [`state`] takes: every process the hook could not name shares it, so while it is live nothing is
 /// known about who still runs what. The subagents are the ones the session's records name: bound to a
-/// task, or filing a run request. A pid-less row's own end proves nothing about which ran what, and
-/// records nothing.
+/// task, filing a run request, or seen active. A pid-less row's own end proves nothing about which ran
+/// what, and records nothing.
 ///
 /// The cost: a pid-less row is never swept ([`gone`] ends only named rows); while one is live the write
 /// is skipped, and its own end writes nothing. So in a session with a pid-less row, stop-less subagents
@@ -583,8 +735,14 @@ fn end_open_subagents(conn: &Connection, p: &Process<'_>, now: i64) -> Result<()
              UNION \
              SELECT d.agent_id FROM exec_delivery d JOIN exec_requests r ON r.id = d.request_id \
               WHERE r.session = ?1 AND d.agent_id IS NOT NULL \
+             UNION \
+             SELECT agent_id FROM claude_subagent_activity WHERE session = ?1 \
          ) WHERE length(agent_id) > 0 \
-         ON CONFLICT(session, agent_id) DO NOTHING",
+         ON CONFLICT(session, agent_id) DO UPDATE \
+             SET ended_at = max(claude_subagent_ends.ended_at, excluded.ended_at) \
+           WHERE claude_subagent_ends.ended_at < ( \
+               SELECT a.last_active FROM claude_subagent_activity a \
+                WHERE a.session = ?1 AND a.agent_id = claude_subagent_ends.agent_id)",
     )?
     .execute(params![p.session, now])?;
     Ok(())

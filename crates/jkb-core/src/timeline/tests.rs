@@ -295,6 +295,83 @@ fn a_process_claim_is_listed_unattributed_never_dropped() {
     assert_eq!(o.unattributed[0].title, "a task");
 }
 
+/// A claim made through an attested call names its session outright — its main agent's and a
+/// subagent's alike — so History, the overview and the session's holds show it with no binding and
+/// no process row to match (operator report 2026-12-15: "Tasks: none claimed" for seven claims).
+#[test]
+fn a_claude_session_claim_attributes_to_its_session_straight_from_the_owner() {
+    let db = db();
+    let a = new_task(&db, "task:a");
+    let b = new_task(&db, "task:b");
+    let c_ = new_task(&db, "task:c");
+    with(&db, move |c| {
+        claim_as(c, a, &format!("claude-session:{S1}"), T0);
+        claim_as(c, b, &format!("claude-session:{S1}:sub-1"), T0 + MIN);
+        status_move(
+            c,
+            b,
+            T0 + 2 * MIN,
+            Some("in_progress"),
+            "needs_review",
+            Some(&format!("claude-session:{S1}:sub-1")),
+        );
+        // Another session's, and one whose id merely starts with S1's.
+        claim_as(c, c_, &format!("claude-session:{S2}"), T0);
+        status_move(
+            c,
+            c_,
+            T0 + 3 * MIN,
+            Some("open"),
+            "in_progress",
+            Some(&format!("claude-session:{S1}x")),
+        );
+    });
+    let o = db.read(|c| sessions(c, T0 + 5 * MIN)).unwrap();
+    assert!(o.unattributed.is_empty(), "{:?}", o.unattributed);
+    let mut counts: Vec<(&str, usize)> = o
+        .sessions
+        .iter()
+        .map(|s| (s.session.as_str(), s.claims))
+        .collect();
+    counts.sort_unstable();
+    assert_eq!(counts, vec![(S1, 2), (S2, 1)]);
+
+    let t = db.read(|c| session(c, S1, None, T0 + 5 * MIN)).unwrap();
+    let seen: Vec<(Source, Option<&str>)> = t
+        .events
+        .iter()
+        .map(|e| (e.source, e.task.as_deref()))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (Source::Claim, Some("task:a")),
+            (Source::Claim, Some("task:b")),
+            (Source::Status, Some("task:b")),
+        ]
+    );
+    assert_eq!(t.summary.claims, 2);
+    assert_eq!(t.summary.last_event_ms, Some(T0 + 2 * MIN));
+    let holds = db.read(|c| super::holds_of(c, S1)).unwrap();
+    assert_eq!(
+        holds
+            .iter()
+            .map(|h| (h.id, h.elsewhere))
+            .collect::<Vec<_>>(),
+        vec![(a, false), (b, false)]
+    );
+    for owner in [
+        format!("claude-session:{S1}"),
+        format!("claude-session:{S1}:sub-1"),
+    ] {
+        assert_eq!(
+            db.read(move |c| super::claimant_sessions(c, &owner))
+                .unwrap(),
+            vec![S1.to_owned()]
+        );
+    }
+}
+
 #[test]
 fn a_bound_agent_claim_attributes_to_its_session() {
     let db = db();

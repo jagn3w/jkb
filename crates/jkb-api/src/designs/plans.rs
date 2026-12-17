@@ -63,6 +63,10 @@ pub struct Step {
     pub text: String,
     /// The spans staged into it.
     pub spans: Vec<Span>,
+    /// A span staged into it has a pending change: words no one has reviewed in the text it
+    /// builds from (derived, never stored). Absent from a daemon older than the field.
+    #[serde(default)]
+    pub changed_since_staged: bool,
     /// Its tasks, depth first.
     pub tasks: Vec<PlanTask>,
 }
@@ -96,6 +100,7 @@ impl From<design::PlanView> for Plan {
                     uid: s.uid,
                     text: s.text,
                     spans: s.spans.into_iter().map(Span::from).collect(),
+                    changed_since_staged: s.changed_since_staged,
                     tasks: s.tasks.into_iter().map(PlanTask::from).collect(),
                 })
                 .collect(),

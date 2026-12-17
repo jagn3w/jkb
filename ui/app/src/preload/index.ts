@@ -21,6 +21,7 @@ const bridge: JkbBridge = {
     close: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.terminalClose, id),
     ack: (id, chars) => ipcRenderer.send(BRIDGE_CHANNELS.terminalAck, id, chars),
     foreground: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.terminalForeground, id),
+    drop: (id, bytes, name) => ipcRenderer.invoke(BRIDGE_CHANNELS.terminalDrop, id, bytes, name),
     onEvent: (listener) => {
       // Only the payload reaches the renderer, never the IPC event (whose `sender` is an
       // `ipcRenderer` that could send on any channel).
@@ -82,6 +83,8 @@ const bridge: JkbBridge = {
     preview: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.execPreview, id),
     prefetched: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.execPrefetched, id),
     recheck: (id, nonce) => ipcRenderer.invoke(BRIDGE_CHANNELS.execRecheck, id, nonce),
+    askBase: (id, nonce) => ipcRenderer.invoke(BRIDGE_CHANNELS.execAskBase, id, nonce),
+    pin: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.execPin, id),
     run: (id, shown) => ipcRenderer.invoke(BRIDGE_CHANNELS.execRun, id, shown),
     log: (id) => ipcRenderer.invoke(BRIDGE_CHANNELS.execLog, id),
     subscribe: () => ipcRenderer.invoke(BRIDGE_CHANNELS.execSubscribe),
@@ -93,6 +96,13 @@ const bridge: JkbBridge = {
         ipcRenderer.removeListener(BRIDGE_CHANNELS.execEvent, handler);
       };
     },
+  },
+  code: {
+    list: (dir, rel) => ipcRenderer.invoke(BRIDGE_CHANNELS.codeList, dir, rel),
+    read: (dir, rel) => ipcRenderer.invoke(BRIDGE_CHANNELS.codeRead, dir, rel),
+    worktrees: (dir) => ipcRenderer.invoke(BRIDGE_CHANNELS.codeWorktrees, dir),
+    changes: (dir, base) => ipcRenderer.invoke(BRIDGE_CHANNELS.codeChanges, dir, base),
+    file: (dir, path, oldPath, base) => ipcRenderer.invoke(BRIDGE_CHANNELS.codeFile, dir, path, oldPath, base),
   },
 };
 

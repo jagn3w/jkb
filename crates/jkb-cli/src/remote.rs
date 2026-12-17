@@ -50,7 +50,9 @@ pub const fn support(command: &Command) -> Support {
                 | ExecCmd::Diff { .. }
                 // The container's forwarder builds its own client, with the container credential.
                 | ExecCmd::Forward { .. },
-        } => Support::NoDatabase,
+        }
+        // Git and the files themselves (the Code tab's host reads).
+        | Command::Code { .. } => Support::NoDatabase,
         Command::Serve { .. } => {
             Support::Refused("the daemon runs on the host, next to the database")
         }
@@ -205,7 +207,9 @@ pub fn beyond_rbac(command: &Command) -> bool {
         // `design source` reads and hashes the files the caller names.
         | Command::Design {
             cmd: DesignCmd::Source { .. },
-        } => true,
+        }
+        // Prints the files, and the git, of the directory the caller names.
+        | Command::Code { .. } => true,
         // The review result, from a file -- or from stdin with `-`, which an approved line can fill
         // only from `echo`, with text the model wrote: a redirect, or any other command piping in,
         // is never approved.
@@ -515,6 +519,7 @@ pub fn run(cli: Cli, remote: &str) -> Result<()> {
             Command::Exec {
                 cmd: ExecCmd::Forward { once },
             } => super::exec_cli::forward::run_cli(once),
+            Command::Code { cmd } => super::code_cli::run(&cmd, cli.json),
             Command::Exec { cmd } => match super::exec_cli::no_database(&cmd, cli.json) {
                 Some(done) => done,
                 None => bail!("internal: a NoDatabase exec command with no remote dispatch"),

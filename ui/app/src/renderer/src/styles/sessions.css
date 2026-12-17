@@ -263,7 +263,7 @@
 
 /*
  * The body: the stage and the needs-you rail side by side, the rail a fixed width whatever it holds
- * (even "Nothing needs you"), so the stage's width depends on the window alone. Every other sub-tab
+ * (even "No pending requests"), so the stage's width depends on the window alone. Every other sub-tab
  * is a page drawn over the whole body, a request tab's included: they cover the terminal, never
  * unmount or resize it, and nothing is drawn over them or over the sub-tab row.
  */
@@ -694,6 +694,32 @@
 .agents-legend {
   margin-top: var(--space-1);
   font-size: var(--text-xs);
+}
+
+.session-strategy {
+  margin: 0 0 var(--space-2);
+  padding: var(--space-1) 0 var(--space-2);
+  border: 0;
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.session-strategy > legend {
+  padding: 0;
+  font-weight: 600;
+}
+
+.session-strategy-list {
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.session-strategy-list > li + li {
+  margin-top: var(--space-1);
+}
+
+.session-strategy-list input {
+  margin-right: var(--space-1);
 }
 
 .rules-block {

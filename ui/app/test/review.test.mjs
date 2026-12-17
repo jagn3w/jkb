@@ -107,6 +107,60 @@ test("the overlay opens on main's prefetched preview, re-checks it, and says it 
   assert.match(pane, /if \(shown && !wasShown\.current && request\.state === "pending"\) void open\(\);/, "shown again: the same opening, Run waiting for the re-check");
 });
 
+test("the base line: checking while the remote is asked, then its answer or why there was none — and Run never waits for it", () => {
+  const now = Date.UTC(2026, 11, 13, 15, 0);
+  const sha = "e".repeat(40);
+  const clone = { state: "verified", sha, ref: "refs/heads/main", source: "clone", url: "https://github.com/me/r.git", fetchedAtMs: now - 3 * 86_400_000 };
+  const preview = (base) => ({ request: { id: "exec-1", state: "pending" }, hostDir: "/r", nonce: "n", base });
+  // The remote's name, as the operator knows it.
+  assert.equal(review.remoteName("git@github.com:me/r.git"), "GitHub");
+  assert.equal(review.remoteName("https://github.com/me/r.git"), "GitHub");
+  assert.equal(review.remoteName("ssh://git@gitlab.example:2222/me/r.git"), "gitlab.example");
+  assert.equal(review.remoteName(undefined), "the remote");
+  assert.equal(review.remoteName("/local/path"), "the remote");
+  // When the clean clone last fetched.
+  assert.equal(review.fetchedWhen(now, now), `today at ${review.clock(now)}`);
+  assert.match(review.fetchedWhen(clone.fetchedAtMs, now), /^on \d{4}-\d\d-\d\d at \d\d:\d\d$/);
+  assert.equal(review.fetchedWhen(undefined, now), "when, it cannot tell");
+  // Checking: said while asking, whatever the base shown before.
+  const notAsked = { state: "not_asked", offline: clone };
+  const checking = review.baseLine(notAsked, true, now);
+  assert.equal(checking.lead, "Checking the base with GitHub…");
+  assert.equal(checking.warn, false);
+  assert.match(checking.text, /the clean clone last fetched, on \d{4}-\d\d-\d\d at \d\d:\d\d\./);
+  assert.equal(explain.EXPLAIN.requests.baseSaid(checking.facts), explain.EXPLAIN.requests.baseChecking);
+  // Unreached: labelled, with the clone's last fetch time, and why in the explanation.
+  const unreached = review.baseLine({ state: "unreached", why: "the remote did not answer within 10 seconds", offline: clone }, false, now);
+  assert.equal(unreached.lead, "base not verified: could not reach the remote");
+  assert.equal(unreached.warn, true);
+  assert.ok(unreached.text.includes(review.fetchedWhen(clone.fetchedAtMs, now)), unreached.text);
+  assert.match(explain.EXPLAIN.requests.baseSaid(unreached.facts), /\(the remote did not answer within 10 seconds\)/);
+  // Without a clean clone, the HEAD label is what the diff is against, and it says so.
+  const bare = review.baseLine({ state: "unreached", why: "x", offline: { state: "unverified", message: "no clone" } }, false, now);
+  assert.match(bare.text, /request's own HEAD label/);
+  // The remote's answer, and a remote the repository chose.
+  assert.equal(review.baseLine({ ...clone, source: "ls-remote" }, false, now).lead, "Base");
+  assert.equal(review.baseLine({ state: "unverified", message: "remote chosen by the repository: u" }, false, now).lead, "base unverified");
+  assert.equal(review.baseLine({ state: "no_repo" }, true, now), undefined);
+  assert.equal(review.baseLine(undefined, true, now), undefined);
+  // Control characters from the remote's answer are escaped.
+  assert.match(review.baseLine({ state: "unverified", message: "a\nb" }, false, now).text, /a\\nb/);
+  // Run: confirmed by the re-check alone, whatever the base says.
+  for (const base of [notAsked, { state: "unreached", why: "x", offline: clone }, { state: "unverified", message: "m" }]) {
+    assert.equal(review.reviewBlocked(preview(base), true), undefined, JSON.stringify(base));
+  }
+});
+
+test("the review asks the base after the preview is confirmed, says it is checking, and Run's gate ignores it", () => {
+  const pane = read("executions", "RequestsPane.tsx");
+  assert.match(pane, /const r = await window\.jkb\.exec\.askBase\(request\.id, p\.nonce\);/, "the ask names the preview on screen");
+  assert.match(pane, /setConfirmed\(true\);\n\s+void askBase\(mine, p\.value\);/, "Check again: confirmed first, then asked");
+  assert.match(pane, /setConfirmed\(true\);\n\s+void askBase\(mine, r\.value\.preview\);/, "opening: confirmed by the re-check, then asked");
+  assert.match(pane, /const said = baseLine\(preview\.base, askingBase, Date\.now\(\)\);/);
+  assert.match(pane, /const blocked = request\.state === "pending" \? reviewBlocked\(preview, confirmed\) :/, "Run's gate has no base in it");
+  assert.doesNotMatch(pane, /askingBase[^;\n]*blocked|blocked[^;\n]*askingBase/, "and never the ask");
+});
+
 test("a request tab mounts each review and output by its request, and moves on after a run or a decline", () => {
   const tab = read("tabs", "SessionsTab.tsx");
   assert.match(tab, /<ReviewRun\s+key=\{reviewKey\(tab\)\}/, "a review is keyed by its request");

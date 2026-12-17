@@ -6555,11 +6555,18 @@ fn a_hand_edited_generated_doc_fails_the_export_check() {
         .success();
     check().success();
     against_db().success();
-    // An edit inside the approved span demotes it: the design moved on. The file alone cannot
-    // show that; the database check does, until `--all` re-renders.
+    // An edit inside the approved span is a pending change: the export keeps the approved words,
+    // so neither check fails until the change is approved (D53.5). Approved, the design moved on.
+    // The file alone cannot show that; the database check does, until `--all` re-renders.
     f.jkb()
         .args(["design", "edit", &uid, "--base", &version()])
         .args(["--insert-after", "Decided", "--text", " maybe"])
+        .assert()
+        .success();
+    check().success();
+    against_db().success();
+    f.jkb()
+        .args(["design", "approve", &span, "--base", &version()])
         .assert()
         .success();
     check().success();

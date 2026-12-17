@@ -1,10 +1,31 @@
 import { useEffect, useState } from "react";
 
-import { decodeRoles, workflowOps, type RolesView, type SessionCard } from "@jkb/core";
+import {
+  decodeRoles,
+  decodeSessionStrategy,
+  decodeStrategies,
+  planOps,
+  sessionStrategyOp,
+  strategyName,
+  workflowOps,
+  type RolesView,
+  type SessionCard,
+  type Strategies,
+} from "@jkb/core";
 
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
-import { PHASE_WORDS, agentName, credentialWords, mustAskLine, rulesLine, rulesOf, whoWords } from "./work";
+import {
+  PHASE_WORDS,
+  agentName,
+  credentialWords,
+  mustAskLine,
+  rulesLine,
+  rulesOf,
+  strategyConfirmWords,
+  togglesWords,
+  whoWords,
+} from "./work";
 import { finishedAgents, mainAgent, mustAsk, reviewGateWords, roleFromWords, runningAgents, shortSpan } from "./workspace";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
@@ -21,6 +42,94 @@ function readRoles(): Promise<RolesView | undefined> {
 }
 
 /**
+ * **Strategy for this session's work** (the Sessions tab design, "A session has a strategy for its new
+ * work, and the operator sets it here"): each strategy by name, with its sentence and who approves
+ * designs and who lands, and "App default" first, which clears the choice. Choosing one asks jkb what
+ * it would change (`session.strategy` with `preview`), confirms how many tasks change and from what,
+ * then records it; jkb pins it to the session's unlanded tasks and to the work it files or claims
+ * later. What is pinned, and to which tasks, is jkb's decision, never this view's.
+ */
+function StrategyPicker({ card, onChanged }: { readonly card: SessionCard; readonly onChanged: () => Promise<void> }): React.JSX.Element {
+  const [listing, setListing] = useState<Strategies | undefined>(undefined);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    let live = true;
+    void op(planOps.strategies()).then((r) => {
+      const d = decodeStrategies(r);
+      if (!live) return;
+      if (d.ok) setListing(d.value);
+      else setError(d.error.message);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+  const session = card.summary.session;
+  const chosen = card.strategy;
+  const choose = async (next: string | null): Promise<void> => {
+    if (listing === undefined || next === chosen) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const preview = decodeSessionStrategy(await op(sessionStrategyOp(session, next, true)));
+      if (!preview.ok) {
+        setError(preview.error.message);
+        return;
+      }
+      if (!window.confirm(strategyConfirmWords(next, listing.default, preview.value.changes, session))) return;
+      const done = decodeSessionStrategy(await op(sessionStrategyOp(session, next, false)));
+      if (!done.ok) {
+        setError(done.error.message);
+        return;
+      }
+      await onChanged();
+    } finally {
+      setBusy(false);
+    }
+  };
+  const fallback = listing?.strategies.find((s) => strategyName(s.name) === strategyName(listing.default));
+  return (
+    <fieldset className="session-strategy" disabled={busy || listing === undefined}>
+      <legend>
+        <Explained text={EXPLAIN.agents.sessionStrategy}>Strategy for this session's work</Explained>
+      </legend>
+      {listing === undefined && error === undefined && <p className="muted">Reading the strategies…</p>}
+      {listing !== undefined && (
+        <ul className="session-strategy-list">
+          <li>
+            <label>
+              <input type="radio" name={`strategy-${session}`} checked={chosen === null} onChange={() => void choose(null)} />
+              <strong>App default</strong>
+              <span className="muted"> ({strategyName(listing.default)})</span>
+              {fallback !== undefined && <span className="muted"> — {fallback.describe}</span>}
+              {fallback !== undefined && togglesWords(fallback.toggles) !== "" && (
+                <span className="session-strategy-who"> {togglesWords(fallback.toggles)}</span>
+              )}
+            </label>
+          </li>
+          {listing.strategies.map((s) => {
+            const name = strategyName(s.name);
+            const who = togglesWords(s.toggles);
+            return (
+              <li key={s.name}>
+                <label>
+                  <input type="radio" name={`strategy-${session}`} checked={chosen === name} onChange={() => void choose(name)} />
+                  <strong>{s.name}</strong>
+                  <span className="muted"> — {s.describe}</span>
+                  {who !== "" && <span className="session-strategy-who"> {who}</span>}
+                </label>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {error !== undefined && <p className="error">{error}</p>}
+    </fieldset>
+  );
+}
+
+/**
  * *Agents & rules*, the full page (the Sessions tab design, "Agents & rules shows each fact once"):
  * - **Acts as**: the role and its credential on one line, the provenance behind an ⓘ;
  * - **Agents**: an aligned grid of agent, role, task and age, with ← on one in a tool call and the
@@ -32,7 +141,16 @@ function readRoles(): Promise<RolesView | undefined> {
  * A task whose strategy cannot be read is its own line under Rules, with the reason. Nothing here is
  * guessed: `session.summary` carries the facts, and the role table is jkb's.
  */
-export function AgentsRules({ card, onTask }: { readonly card: SessionCard | undefined; readonly onTask: (uid: string) => void }): React.JSX.Element {
+export function AgentsRules({
+  card,
+  onTask,
+  onChanged,
+}: {
+  readonly card: SessionCard | undefined;
+  readonly onTask: (uid: string) => void;
+  /** Read the session's card again, after its strategy was chosen. */
+  readonly onChanged: () => Promise<void>;
+}): React.JSX.Element {
   const [roles, setRoles] = useState<RolesView | undefined>(undefined);
   useEffect(() => {
     let live = true;
@@ -149,10 +267,11 @@ export function AgentsRules({ card, onTask }: { readonly card: SessionCard | und
         <h3>
           <Explained text={EXPLAIN.agents.rules}>Rules</Explained>
         </h3>
+        <StrategyPicker card={card} onChanged={onChanged} />
         {blocks.length === 0 && unreadable.length === 0 && <p className="muted">It has claimed no task, so no strategy applies.</p>}
         {blocks.map((b) => (
-          <details key={b.strategy.name} className="rules-block" open={blocks.length === 1}>
-            <summary>{rulesLine(b)}</summary>
+          <details key={`${b.strategy.name}:${b.strategy.from}:${b.strategy.from_session ?? ""}`} className="rules-block" open={blocks.length === 1}>
+            <summary>{rulesLine(b, card.summary.session)}</summary>
             <p className="muted">{b.strategy.describe}</p>
             <ol className="phase-path" aria-label="Phase path">
               {b.strategy.phases.map((p) => (

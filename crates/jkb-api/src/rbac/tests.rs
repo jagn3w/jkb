@@ -2263,3 +2263,398 @@ fn only_the_operator_renames_a_session_and_only_its_voucher_observes_it() {
     assert_eq!(s1.first_message.as_deref(), Some("hello"));
     assert_eq!(names("s2").claude_title.as_deref(), Some("Its own"));
 }
+
+/// Whose strategy a claim inherits is the ticket's to say, never the owner string's: a call from
+/// session s2 naming s1's worktree, or a subagent bound in s1, as the owner leaves the task on the
+/// default — through `task.claim`, `task.start` and `task.take` alike — while s1's own main agent and
+/// its bound subagent inherit s1's strategy.
+#[test]
+fn a_claim_inherits_the_strategy_of_the_session_its_ticket_names_never_its_owner_string() {
+    let kb = Kb::new();
+    let container = match ok(&kb.op, json!({ "op": "role.rotate_container" })) {
+        Response::Granted { token, .. } => token,
+        other => panic!("{other:?}"),
+    };
+    ok(
+        &kb.op,
+        json!({ "op": "role.map", "agent_type": "jkb-implementer", "role": "implementer" }),
+    );
+    for (session, strategy) in [("s1", "autonomous"), ("s2", "coordinated")] {
+        ok(
+            &kb.op,
+            json!({ "op": "session.strategy", "session": session, "strategy": strategy }),
+        );
+    }
+    let hook = kb.as_token(&container);
+    let mint = |session: &str, agent: Option<&str>, tool: &str| match ok(
+        &hook,
+        json!({ "op": "attest.mint", "session": session, "agent_id": agent,
+                "agent_type": agent.map(|_| "jkb-implementer"), "tool_use_id": tool }),
+    ) {
+        Response::Ticket { token } => kb.as_token(&token),
+        other => panic!("{other:?}"),
+    };
+    let runs = |uid: &str| {
+        let uid = uid.to_owned();
+        kb.db
+            .read(move |c| {
+                let id = jkb_core::item::id_for_uid(c, &uid)?.expect("task");
+                Ok(jkb_core::workflow::store::current(c, id)?.source)
+            })
+            .unwrap()
+    };
+    let s1_owner = "session:12@s1:/tmp/wt";
+    let place = |branch: &str| json!({ "branch": branch, "repo": "proj", "onto": "batch" });
+
+    // s1's subagent binds to its task with its first write.
+    let bound = add(&kb.op, "bound in s1");
+    let s1_agent = mint("s1", Some("ag1"), "t-1");
+    ok(
+        &s1_agent,
+        json!({ "op": "task.set", "uid": bound, "priority": 2 }),
+    );
+
+    // s2 names s1 as the owner, four ways, and s1's bound agent once: a ticketed call's claim is its
+    // own session's (a worktree claim only when s2 opened it), so each is refused, and nothing is
+    // inherited.
+    let s2 = mint("s2", None, "t-2");
+    let claimed = add(&kb.op, "claimed");
+    refused(
+        &s2,
+        json!({ "op": "task.claim", "uid": claimed, "owner": s1_owner }),
+    );
+    refused(
+        &s2,
+        json!({ "op": "task.claim", "uid": claimed, "owner": "claude-session:s1" }),
+    );
+    let started = add(&kb.op, "started");
+    refused(
+        &s2,
+        json!({ "op": "task.start", "uid": started, "take": { "owner": s1_owner },
+                "place": place("feat/started") }),
+    );
+    let taken = add(&kb.op, "taken");
+    refused(
+        &s2,
+        json!({ "op": "task.take", "uid": taken, "take": { "owner": s1_owner },
+                "place": place("feat/taken") }),
+    );
+    let as_agent = add(&kb.op, "as s1's agent");
+    refused(
+        &s2,
+        json!({ "op": "task.claim", "uid": as_agent, "owner": "agent:ag1" }),
+    );
+    for uid in [&claimed, &started, &taken, &as_agent] {
+        assert_eq!(runs(uid), "default:design-reviewed", "{uid}");
+    }
+    // s2's own claim pins s2's strategy, and is released as its own.
+    ok(
+        &s2,
+        json!({ "op": "task.claim", "uid": claimed, "owner": "claude-session:s2" }),
+    );
+    assert_eq!(runs(&claimed), "coordinated");
+    ok(
+        &s2,
+        json!({ "op": "task.release", "uid": claimed, "owner": "claude-session:s2" }),
+    );
+
+    // s1's own main agent, and its bound subagent, inherit s1's strategy.
+    let s1 = mint("s1", None, "t-3");
+    let s1_own = add(&kb.op, "s1's own");
+    ok(
+        &s1,
+        json!({ "op": "task.claim", "uid": s1_own, "owner": "claude-session:s1" }),
+    );
+    assert_eq!(runs(&s1_own), "autonomous");
+    let s1_started = add(&kb.op, "s1 started");
+    ok(
+        &s1,
+        json!({ "op": "task.start", "uid": s1_started, "take": { "owner": s1_owner },
+                "place": place("feat/s1_own") }),
+    );
+    assert_eq!(runs(&s1_started), "autonomous");
+    ok(
+        &s1_agent,
+        json!({ "op": "task.claim", "uid": bound, "owner": "claude-session:s1:ag1" }),
+    );
+    assert_eq!(runs(&bound), "autonomous");
+}
+
+/// An operator backend with the container credential and the implementer type mapped, for tests
+/// whose calls are attested: [`Attested::mint`] gives one tool call's backend.
+struct Attested {
+    kb: Kb,
+    hook: LocalBackend,
+}
+
+impl Attested {
+    fn new() -> Self {
+        let kb = Kb::new();
+        let container = match ok(&kb.op, json!({ "op": "role.rotate_container" })) {
+            Response::Granted { token, .. } => token,
+            other => panic!("{other:?}"),
+        };
+        ok(
+            &kb.op,
+            json!({ "op": "role.map", "agent_type": "jkb-implementer", "role": "implementer" }),
+        );
+        let hook = kb.as_token(&container);
+        Self { kb, hook }
+    }
+
+    fn mint(&self, session: &str, agent: Option<&str>, tool: &str) -> LocalBackend {
+        match ok(
+            &self.hook,
+            json!({ "op": "attest.mint", "session": session, "agent_id": agent,
+                    "agent_type": agent.map(|_| "jkb-implementer"), "tool_use_id": tool }),
+        ) {
+            Response::Ticket { token } => self.kb.as_token(&token),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn holder(&self, uid: &str) -> Option<String> {
+        let uid = uid.to_owned();
+        self.kb
+            .db
+            .read(move |c| {
+                let id = jkb_core::item::id_for_uid(c, &uid)?.expect("task");
+                jkb_core::claim::holder(c, id)
+            })
+            .unwrap()
+    }
+}
+
+fn whoami_owner(b: &LocalBackend) -> Option<String> {
+    match ok(b, json!({ "op": "role.whoami" })) {
+        Response::WhoAmI { whoami } => whoami.owner,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A claim made through an attested call is owned by its Claude session — by the subagent's id within
+/// it when a subagent made the call — whatever owner the caller sent: `task.claim` and
+/// `task.release` refuse any other owner. `role.whoami` names the owner, so a client that was not
+/// told one claims as it. The operator still names any owner.
+#[test]
+fn a_ticketed_claim_is_owned_by_its_claude_session_whatever_owner_it_names() {
+    let at = Attested::new();
+    let op = &at.kb.op;
+    let main = at.mint("sess-1", None, "t-1");
+    assert_eq!(
+        whoami_owner(&main).as_deref(),
+        Some("claude-session:sess-1")
+    );
+    assert_eq!(whoami_owner(op), None, "the operator names its own owner");
+
+    // The keepalive a swarm owned its claims by, an agent id, another session: all refused.
+    let a = add(op, "a");
+    for owner in [
+        "fdbcfccee41c:2",
+        "agent:x",
+        "claude-session:sess-2",
+        "claude-session:sess-1:x",
+        "session:12@sess-1:/tmp/wt",
+    ] {
+        let e = refused(
+            &main,
+            json!({ "op": "task.claim", "uid": a, "owner": owner }),
+        );
+        assert!(e.message.contains("claude-session:sess-1"), "{e:?}");
+        assert_eq!(at.holder(&a), None, "{owner}");
+    }
+    ok(
+        &main,
+        json!({ "op": "task.claim", "uid": a, "owner": "claude-session:sess-1" }),
+    );
+    assert_eq!(at.holder(&a).as_deref(), Some("claude-session:sess-1"));
+    // Its release is held to the same owner: it cannot drop another's claim by naming it.
+    let other = add(op, "held by a process");
+    ok(
+        op,
+        json!({ "op": "task.claim", "uid": other, "owner": "build-host:4242" }),
+    );
+    refused(
+        &main,
+        json!({ "op": "task.release", "uid": other, "owner": "build-host:4242" }),
+    );
+    assert_eq!(at.holder(&other).as_deref(), Some("build-host:4242"));
+    ok(
+        &main,
+        json!({ "op": "task.release", "uid": a, "owner": "claude-session:sess-1" }),
+    );
+    assert_eq!(at.holder(&a), None);
+
+    // A subagent's claim is its own id within the session.
+    let sub = at.mint("sess-1", Some("ag-7"), "t-2");
+    assert_eq!(
+        whoami_owner(&sub).as_deref(),
+        Some("claude-session:sess-1:ag-7")
+    );
+    let b = add(op, "b");
+    refused(
+        &sub,
+        json!({ "op": "task.claim", "uid": b, "owner": "claude-session:sess-1" }),
+    );
+    ok(
+        &sub,
+        json!({ "op": "task.claim", "uid": b, "owner": "claude-session:sess-1:ag-7" }),
+    );
+    assert_eq!(at.holder(&b).as_deref(), Some("claude-session:sess-1:ag-7"));
+}
+
+/// The claim `task.start` and `task.take` take through an attested call is held to the ticket too:
+/// its session's owner, or the `session:` worktree claim `jkb task work` takes when its opener is
+/// the ticket's session — a subagent's included, whose `CLAUDE_CODE_SESSION_ID` is its parent's. A
+/// worktree claim naming another session's opener, or none, is refused; `task.release` frees the
+/// worktree claim it took, so `jkb task work`'s failure paths do not leak it.
+#[test]
+fn a_ticketed_start_or_take_claims_as_its_session_or_as_its_own_worktree_session() {
+    let at = Attested::new();
+    let op = &at.kb.op;
+    let place = |branch: &str| json!({ "branch": branch, "repo": "proj", "onto": "batch" });
+    let main = at.mint("sess-1", None, "t-1");
+    let started = add(op, "started");
+    for owner in ["h:9", "session:12@sess-2:/tmp/wt", "session:12:/tmp/wt"] {
+        refused(
+            &main,
+            json!({ "op": "task.start", "uid": started, "take": { "owner": owner },
+                    "place": place("feat/started") }),
+        );
+    }
+    ok(
+        &main,
+        json!({ "op": "task.start", "uid": started, "take": { "owner": "claude-session:sess-1" },
+                "place": place("feat/started") }),
+    );
+    assert_eq!(
+        at.holder(&started).as_deref(),
+        Some("claude-session:sess-1")
+    );
+    let taken = add(op, "taken");
+    for owner in [
+        "claude-session:sess-2",
+        "agent:x",
+        "h:9",
+        "session:12@sess-2:/tmp/wt",
+        "session:12:/tmp/wt",
+    ] {
+        refused(
+            &main,
+            json!({ "op": "task.take", "uid": taken, "take": { "owner": owner },
+                    "place": place("feat/taken") }),
+        );
+        assert_eq!(at.holder(&taken), None, "{owner}");
+    }
+    ok(
+        &main,
+        json!({ "op": "task.take", "uid": taken, "take": { "owner": "session:12@sess-1:/tmp/wt" },
+                "place": place("feat/taken") }),
+    );
+    assert_eq!(
+        at.holder(&taken).as_deref(),
+        Some("session:12@sess-1:/tmp/wt")
+    );
+
+    // A subagent's `jkb task work`: its opener is the ticket's session, and it releases what it took.
+    let sub_taken = add(op, "a subagent's session");
+    let sub = at.mint("sess-1", Some("ag-8"), "t-2");
+    ok(
+        &sub,
+        json!({ "op": "task.take", "uid": sub_taken,
+                "take": { "owner": "session:13@sess-1:/tmp/wt2" },
+                "place": place("feat/sub") }),
+    );
+    assert_eq!(
+        at.holder(&sub_taken).as_deref(),
+        Some("session:13@sess-1:/tmp/wt2")
+    );
+    // Another session cannot release that worktree claim by naming it.
+    let other = at.mint("sess-2", None, "t-3");
+    refused(
+        &other,
+        json!({ "op": "task.release", "uid": sub_taken, "owner": "session:13@sess-1:/tmp/wt2" }),
+    );
+    assert!(at.holder(&sub_taken).is_some());
+    match ok(
+        &sub,
+        json!({ "op": "task.release", "uid": sub_taken, "owner": "session:13@sess-1:/tmp/wt2" }),
+    ) {
+        Response::Released { released } => assert!(released),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(at.holder(&sub_taken), None);
+}
+
+/// A session's strategy is the operator's to choose, as a task's is (`workflow.set`): the container's
+/// credential, a coordinator's grant, the session's own main agent and its subagents are all refused
+/// it — the preview too. A task the session then files runs it; one the operator files does not.
+#[test]
+fn only_the_operator_chooses_a_sessions_strategy_and_the_sessions_filings_run_it() {
+    let kb = Kb::new();
+    let container = match ok(&kb.op, json!({ "op": "role.rotate_container" })) {
+        Response::Granted { token, .. } => token,
+        other => panic!("{other:?}"),
+    };
+    ok(
+        &kb.op,
+        json!({ "op": "role.map", "agent_type": "jkb-implementer", "role": "implementer" }),
+    );
+    let (_, coordinator) = grant(&kb.op, "coordinator", None, "c");
+    let hook = kb.as_token(&container);
+    let mint = |agent: Option<(&str, &str)>, tool: &str| match ok(
+        &hook,
+        json!({ "op": "attest.mint", "session": "s1", "agent_id": agent.map(|a| a.0),
+                "agent_type": agent.map(|a| a.1), "tool_use_id": tool }),
+    ) {
+        Response::Ticket { token } => token,
+        other => panic!("{other:?}"),
+    };
+    let main = mint(None, "tool-1");
+    let sub = mint(Some(("ag1", "jkb-implementer")), "tool-2");
+    for preview in [false, true] {
+        let choose = json!({ "op": "session.strategy", "session": "s1",
+                             "strategy": "autonomous", "preview": preview });
+        for token in [&container, &coordinator, &main, &sub] {
+            let e = refused(&kb.as_token(token), choose.clone());
+            assert!(e.message.contains("session.strategy"), "{e:?}");
+        }
+    }
+    let chosen = |kb: &Kb| {
+        kb.db
+            .read(|c| jkb_core::claude_session::strategy::get(c, "s1"))
+            .unwrap()
+    };
+    assert_eq!(chosen(&kb), None, "nothing a refused call could write");
+
+    match ok(
+        &kb.op,
+        json!({ "op": "session.strategy", "session": "s1", "strategy": "autonomous" }),
+    ) {
+        Response::SessionStrategy {
+            strategy, applied, ..
+        } => assert_eq!((strategy.as_deref(), applied), (Some("autonomous"), true)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(chosen(&kb).as_deref(), Some("autonomous"));
+
+    let runs = |kb: &Kb, uid: String| {
+        kb.db
+            .read(move |c| {
+                let id = jkb_core::item::id_for_uid(c, &uid)?.expect("task");
+                Ok(jkb_core::workflow::store::current(c, id)?.source)
+            })
+            .unwrap()
+    };
+    let filed = add(&kb.as_token(&main), "filed by the session");
+    assert_eq!(runs(&kb, filed), "autonomous");
+    let operators = add(&kb.op, "filed by the operator");
+    assert_eq!(runs(&kb, operators), "default:design-reviewed");
+
+    // "App default" clears it.
+    match ok(&kb.op, json!({ "op": "session.strategy", "session": "s1" })) {
+        Response::SessionStrategy { strategy, .. } => assert_eq!(strategy, None),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(chosen(&kb), None);
+}

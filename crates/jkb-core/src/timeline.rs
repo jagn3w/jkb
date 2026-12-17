@@ -9,10 +9,12 @@
 //! **Three id vocabularies meet here.** A claim and a `task_transitions` row name an
 //! [`AgentId`]; a workflow transition and a review round name an RBAC principal (`operator`,
 //! `grant:<id>`, `session:<claude session>`, `<agent type>@<agent id>`); the registry names the
-//! Claude session. "Per session" rests on the two links that exist: the `@<claude session>`
-//! provenance an [`AgentId::Session`] carries, and `agent_bindings (session, agent_id)` for an
-//! attested subagent. [`speaks_for`] is the one place that applies them. A claim neither link
-//! reaches — a swarm coordinator's `host:pid`, say — is listed as unattributed, never dropped.
+//! Claude session. "Per session" rests on the three links that exist: the session an
+//! [`AgentId::ClaudeSession`] names outright (a claim made through an attested call, its main
+//! agent's or a subagent's), the `@<claude session>` provenance an [`AgentId::Session`] carries, and
+//! `agent_bindings (session, agent_id)` for an attested subagent. [`speaks_for`] is the one place
+//! that applies them. A claim no link reaches — a `host:pid` taken outside an attested call, say — is
+//! listed as unattributed, never dropped.
 //!
 //! **Stalled** is decided here, from `now`: a session that holds a claim, has not ended, and has
 //! fired no event for [`STALLED_AFTER_MS`].
@@ -28,9 +30,9 @@ use crate::{design, item, transition, Error, Result};
 
 mod summary;
 pub use summary::{
-    name_for_notification, summaries, AgentFacts, Hold, LiveAgent, SessionCard, SessionHint,
-    SessionName, StrategyFacts, ToggleFacts, MAX_SUMMARY_SESSIONS, ROLE_FROM_CONTAINER_DEFAULT,
-    ROLE_FROM_CREDENTIAL,
+    name_for_notification, summaries, toggle_facts, AgentFacts, Hold, LiveAgent, SessionCard,
+    SessionHint, SessionName, StrategyFacts, ToggleFacts, MAX_SUMMARY_SESSIONS,
+    ROLE_FROM_CONTAINER_DEFAULT, ROLE_FROM_CREDENTIAL,
 };
 
 /// How long a session holding a claim may go without an event before it is shown as stalled
@@ -386,6 +388,9 @@ fn claimant(raw: &str) -> Who {
         AgentId::Session {
             opened_by: Some(s), ..
         } => Who::Session(s),
+        // Straight from the owner: an attested call's claim names its session, and a subagent's
+        // claim is its session's, with no binding or process row to match.
+        AgentId::ClaudeSession { session, .. } => Who::Session(session),
         AgentId::Agent { id } => Who::Agent(id),
         AgentId::Session {
             opened_by: None, ..
@@ -558,12 +563,16 @@ fn mine_principal(actor: &str) -> String {
     )
 }
 
-/// The session test on a claimant column (an [`AgentId`]: a session worktree it opened, or a bound
-/// agent id).
+/// The session test on a claimant column (an [`AgentId`]: a session worktree it opened, a bound
+/// agent id, or a claim its attested calls made — its own or a subagent's). The last is compared as
+/// a prefix with `substr`, not `LIKE`, whose `_` would match any byte of a session id.
 const MINE_CLAIMANT: &str =
     "(t.agent_id LIKE 'session:%' AND instr(t.agent_id, '@' || ?1 || ':') > 0)
              OR t.agent_id IN (SELECT 'agent:' || b.agent_id FROM agent_bindings b
-                               WHERE b.session = ?1)";
+                               WHERE b.session = ?1)
+             OR t.agent_id = 'claude-session:' || ?1
+             OR substr(t.agent_id, 1, length('claude-session:' || ?1 || ':'))
+                = 'claude-session:' || ?1 || ':'";
 
 fn status_sql(rows: Rows<'_>) -> String {
     // A row whose time does not parse is not placeable on a timeline; jkb writes none.
@@ -778,6 +787,7 @@ fn last_events(
             format!(
                 "SELECT t.agent_id, max({at}) FROM task_transitions t JOIN items i ON i.id = t.item_id
                   WHERE t.agent_id LIKE 'session:%' OR t.agent_id LIKE 'agent:%'
+                     OR t.agent_id LIKE 'claude-session:%'
                   GROUP BY t.agent_id",
                 at = ms("t.at")
             ),
@@ -1212,6 +1222,66 @@ fn split_claims<'h>(
         }
     }
     (by, nobody)
+}
+
+/// A task a session holds, as `session.summary` lists its holds: a claim that speaks for it, or a
+/// binding of one of its subagents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionHold {
+    /// The task.
+    pub id: ItemId,
+    /// Another holds it too: its claim speaks for another session as well, or — the session holding
+    /// only a binding — the claim is someone else's, or another session's subagent is bound to it.
+    pub elsewhere: bool,
+}
+
+/// The tasks `session` holds: those whose claim speaks for it, in id order, then those only its
+/// subagents are bound to — the same attribution as [`summary::summaries`].
+///
+/// # Errors
+/// A database error.
+pub(crate) fn holds_of(conn: &Connection, session: &str) -> Result<Vec<SessionHold>> {
+    let bindings = Bindings::read(conn)?;
+    let held = held_claims(conn, None)?;
+    let mut out: Vec<SessionHold> = Vec::new();
+    let mut claimed: HashMap<ItemId, Vec<String>> = HashMap::new();
+    for h in &held {
+        claimed.insert(h.id, speaks_for(&bindings, Source::Claim, &h.owner));
+    }
+    for h in &held {
+        let sessions = &claimed[&h.id];
+        if sessions.iter().any(|s| s == session) {
+            out.push(SessionHold {
+                id: h.id,
+                elsewhere: sessions.len() > 1,
+            });
+        }
+    }
+    for (_, id) in bindings.by_session.get(session).into_iter().flatten() {
+        if out.iter().any(|h| h.id == *id) {
+            continue;
+        }
+        let elsewhere = claimed.contains_key(id)
+            || bindings
+                .by_session
+                .iter()
+                .any(|(s, b)| s != session && b.iter().any(|(_, t)| t == id));
+        out.push(SessionHold { id: *id, elsewhere });
+    }
+    Ok(out)
+}
+
+/// The sessions a claimant id (`items.claimant_id`) speaks for: its own for a session's worktree
+/// claim, its bindings' for a subagent's, none for anything else.
+///
+/// # Errors
+/// A database error.
+pub(crate) fn claimant_sessions(conn: &Connection, owner: &str) -> Result<Vec<String>> {
+    let who = claimant(owner);
+    if matches!(who, Who::Nobody) {
+        return Ok(Vec::new());
+    }
+    Ok(Bindings::read(conn)?.speaks_for(&who))
 }
 
 /// `timeline.sessions`: every live session (the registry's) and every other session holding a claim,

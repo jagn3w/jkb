@@ -278,6 +278,101 @@
   font-size: var(--text-sm);
 }
 
+.review-bar .spacer,
+.review-changes-head .spacer {
+  flex: 1;
+}
+
+/* *Review changes*: each proposed change as a small diff in its sentence. */
+.review-changes {
+  max-height: 40vh;
+  overflow: auto;
+  border-bottom: var(--hairline-width) solid var(--hairline);
+  font-size: var(--text-sm);
+}
+
+.review-changes-head {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-4);
+  background: var(--bg);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.review-change-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.review-change {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.review-change-labels:empty {
+  display: none;
+}
+
+.review-change-labels {
+  display: flex;
+  gap: var(--space-2);
+  color: var(--ink-muted);
+  font-size: var(--text-xs, var(--text-sm));
+}
+
+.review-change-diff {
+  font: inherit;
+  color: var(--ink);
+  text-align: left;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+.review-change-moved {
+  margin: 0;
+  color: var(--ink-muted);
+}
+
+.review-removed {
+  text-decoration: line-through;
+  color: var(--accent-proposed);
+}
+
+.review-added {
+  text-decoration: underline;
+  background: var(--accent-proposed-soft);
+}
+
+.review-change-actions {
+  display: flex;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+/* The optional note a request for changes or an undo carries. */
+.review-note {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.review-note-text {
+  font: inherit;
+  color: var(--ink);
+  background: var(--bg);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  padding: var(--space-1) var(--space-2);
+  resize: vertical;
+}
+
 .review-count {
   color: var(--accent-proposed);
   font-weight: 600;
@@ -531,10 +626,12 @@
 .cm-state-bar-staged { background: var(--accent-staged); }
 .cm-state-bar-implemented { background: var(--accent-implemented); }
 
-/* The selection's actions: a column of icons at the right end of its first line. */
+/*
+ * The selection's actions: a column of icons at the right end of its first line. Their colours and
+ * frame are an editor theme (selectionTheme.ts), because CodeMirror's base theme outranks a rule
+ * here for the tooltip's ground; this file keeps their layout.
+ */
 .cm-tooltip:has(.cm-selection-actions) {
-  border: 0;
-  background: transparent;
   margin-left: var(--space-3);
 }
 
@@ -543,8 +640,6 @@
   flex-direction: column;
   gap: 2px;
   padding: 2px;
-  background: var(--bg);
-  border: var(--hairline-width) solid var(--hairline-strong);
   border-radius: var(--radius);
   box-shadow: 0 2px 8px rgb(0 0 0 / 0.12);
 }
@@ -558,19 +653,12 @@
   font-family: var(--font-ui);
   font-size: var(--text-md);
   line-height: 1;
-  color: var(--ink);
-  background: transparent;
   border: 0;
   border-radius: var(--radius);
   cursor: pointer;
 }
 
-.cm-selection-actions button:hover {
-  background: var(--surface-hover);
-}
-
 .cm-selection-actions button[data-action="approve"] {
-  color: var(--accent-approved);
   font-weight: 700;
 }
 
@@ -580,17 +668,12 @@
   cursor: not-allowed;
 }
 
-.cm-selection-actions button:disabled:hover {
-  background: transparent;
-}
-
 .cm-selection-note {
   max-width: 24ch;
   margin: 0;
   padding: 0 var(--space-2) 2px;
   font-family: var(--font-ui);
   font-size: var(--text-xs);
-  color: var(--ink-muted);
 }
 
 /* ---- the thread margin ---------------------------------------------------------------------- */

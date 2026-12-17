@@ -18,6 +18,7 @@ import type { DesignSession } from "./session";
 export function DocumentEditor({
   session,
   onDiscuss,
+  onAsk,
   onComment,
   onApprove,
   approveBlocked,
@@ -27,6 +28,8 @@ export function DocumentEditor({
 }: {
   readonly session: DesignSession;
   readonly onDiscuss: (from: number, to: number, text: string) => void;
+  /** *Ask a session…* about the selection; `text` is the document the offsets are into. */
+  readonly onAsk: (from: number, to: number, text: string) => void;
   /** Start a thread on the selection; `text` is the document the offsets are into. */
   readonly onComment: (from: number, to: number, text: string) => void;
   /** Approve exactly the selection (the operator's). */
@@ -43,6 +46,8 @@ export function DocumentEditor({
   const host = useRef<HTMLDivElement>(null);
   const discuss = useRef(onDiscuss);
   discuss.current = onDiscuss;
+  const ask = useRef(onAsk);
+  ask.current = onAsk;
   const comment = useRef(onComment);
   comment.current = onComment;
   const approve = useRef(onApprove);
@@ -78,6 +83,7 @@ export function DocumentEditor({
               approve: (from, to) => approve.current(from, to, view.state.doc.toString()),
               approveBlocked: blocked.current,
               discuss: (from, to) => discuss.current(from, to, view.state.doc.toString()),
+              ask: (from, to) => ask.current(from, to, view.state.doc.toString()),
             }),
             writable,
           ),

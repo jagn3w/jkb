@@ -27,8 +27,8 @@ and RBAC: jkb holds every rule the coordinator follows. The swarm has these part
   (`jkb-reviewer` → `reviewer`), never from a grant the coordinator mints.
 - **Workflow.** The coordinator reads the frontier by workflow phase, in up to four reads: first
   the tasks past design (`implement`, `review`, `landable`, `systemic_review`), then the tasks this
-  run designed whose design you rejected (tagged `swarm-designed=<owner>`, and not
-  `design-failed=<owner>`: a failed design gets no second designer; a re-design uses no
+  run designed whose design you rejected (tagged `swarm-designed=<run key>`, and not
+  `design-failed=<run key>`: a failed design gets no second designer; a re-design uses no
   budget, so this read is never limited by it), then the tasks at `design` tagged
   `design=approved`, then the other tasks at `design`, limited to the designers the budget has
   left. Every read leaves out review findings (tagged `finding=review` when filed),
@@ -178,7 +178,7 @@ With `--dry-run`, stop here.
 
 Ask the user to confirm before starting anything. Continue only on a clear yes.
 
-## 5. The integration branch and the run owner
+## 5. The integration branch, the run owner and the run key
 
 The integration branch is an ordinary feature branch with no swarm artifact in its name. It
 defaults to `fleet/<BASE>`.
@@ -222,12 +222,28 @@ Then switch:
 git switch "$INTEG"
 ```
 
-Claims are owned by a live process, so a crashed run's claims can be told from this one's. Start a
-keepalive with the Bash tool's `run_in_background: true`, and use its pid:
+Claims are owned by this Claude session. Every `jkb` call you make is attested, and `jkb serve` holds
+a claim made through an attested call to the session that made it, refusing any other `--owner`, so
+start no keepalive: a keepalive's pid in the sandbox is always 2 and names no session. The session
+registry says when this session has ended, which is how a crashed run's claims are told from a live
+one's. The owner is:
 
 ```sh
-sleep 86400 & echo "OWNER=$(hostname):$!"
+echo "OWNER=claude-session:$CLAUDE_CODE_SESSION_ID"
 ```
+
+`jkb role whoami --json` names the same owner as its `owner`; if the two differ, use that one.
+
+The owner is the session's, so it is the same for every run in this session. What the run settles,
+the attempts it uses and the designs it starts or loses are this run's alone, so they carry a **run
+key**, `<session>@<start time>`, made once, now:
+
+```sh
+echo "RUN=$CLAUDE_CODE_SESSION_ID@$(date +%s)"
+```
+
+A second run in this session gets a key of its own, and so takes up afresh what an earlier one gave
+up.
 
 ## 6. Become the coordinator
 
@@ -236,7 +252,8 @@ Fill the coordinator template and follow it as your instructions for the rest of
 ```sh
 jkb workflow agent show swarm-coordinator \
   --var repo="$REPO" --var integration="$INTEG" --var integration_worktree="$INTEG_WT" \
-  --var owner="$OWNER" --var group_cap=4 --var retry_cap=3 --var designers="${DESIGNERS:-3}" \
+  --var owner="$OWNER" --var run="$RUN" --var group_cap=4 --var retry_cap=3 \
+  --var designers="${DESIGNERS:-3}" \
   --var scope_block="<see below>"
 ```
 
@@ -257,7 +274,7 @@ jkb workflow agent show swarm-coordinator \
 
 ## 7. When it is done
 
-Stop the keepalive (`kill <its pid>`) and relay the coordinator's report, its tasks awaiting your
+Relay the coordinator's report, its tasks awaiting your
 design approval first: approve each with `jkb workflow fire <uid> approve_design` (or reject it
 with `reject_design --reason <notes>`, and a designer answers the notes). An approval or rejection
 given while the run is going is picked up by its next frontier. Then tell the user how to finish:

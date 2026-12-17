@@ -186,10 +186,10 @@ pub enum WorkflowCmd {
 #[derive(Subcommand)]
 pub enum AttestCmd {
     /// The Claude Code hook: read a `PreToolUse`, `PostToolUse`, `PostToolUseFailure`,
-    /// `PermissionDenied`, `UserPromptSubmit`, `SessionStart`, `SubagentStop` or `SessionEnd` payload
-    /// on stdin, mint, park or release the tool call's ticket (on `PreToolUse` putting it on the
-    /// command), register the session's inbox at its start, and hand the session the results of run
-    /// requests it filed as context. Always exits 0; failures go to `~/.jkb/logs/attest-hook.log`.
+    /// `PermissionDenied`, `UserPromptSubmit`, `SessionStart`, `SubagentStart`, `SubagentStop` or
+    /// `SessionEnd` payload on stdin, mint, park or release the tool call's ticket (on `PreToolUse`
+    /// putting it on the command), register the session's inbox at its start, record a subagent's
+    /// start, and hand the session the results of run requests it filed as context. Always exits 0; failures go to `~/.jkb/logs/attest-hook.log`.
     Hook,
 }
 
@@ -1373,6 +1373,36 @@ fn ticket_the_call(
     Some(pre_tool_use(class, env.forced_ask, &input))
 }
 
+/// Why a subagent's background Bash call is refused, and what to do instead.
+const BACKGROUND_REFUSED: &str =
+    "A subagent may not run a command in the background: a background \
+     shell outlives your report and leaves you waiting on it, and a background jkb call gets no \
+     ticket. Run it in the foreground, and split a long check into its parts (`./scripts/fix.sh`, \
+     `./scripts/clippy.sh -p <crate>`, `./scripts/test.sh -p <crate>`) so each fits the foreground \
+     time limit.";
+
+/// `PreToolUse` (Bash): the denial of a call a SUBAGENT asks to run in the background, or `None`.
+///
+/// A subagent is a payload with a non-empty `agent_id`; the main agent has none, and is never
+/// refused -- it holds the run's keepalive and other long waits, and stops its own agents. Only a
+/// literal `tool_input.run_in_background: true` counts: anything else (absent, `false`, a string, a
+/// payload of the wrong shape) fails open, so the call goes on to be ticketed as usual. A command
+/// Claude Code moves to the background itself after a timeout is not asked for here, and is not
+/// refused.
+fn refuse_background(p: &Value) -> Option<Value> {
+    let subagent = p["agent_id"].as_str().is_some_and(|a| !a.is_empty());
+    let background = p["tool_input"]["run_in_background"].as_bool() == Some(true);
+    (p["tool_name"].as_str() == Some("Bash") && subagent && background).then(|| {
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": BACKGROUND_REFUSED,
+            }
+        })
+    })
+}
+
 /// `PermissionDenied` (Bash). A denied call's line sits in the model's transcript, ticket and all,
 /// and is what an operator's grant names: park the ticket, dead until the same agent retries the
 /// same command and mints it back. A line this hook skips holds no ticket to park.
@@ -1394,7 +1424,8 @@ fn park_denied(backend: &dyn Backend, p: &Value, session: String, failures: &mut
 
 /// One hook event: what to print, the failures to log, and what to acknowledge once printed.
 ///
-/// * `PreToolUse` (Bash): mint the call's ticket and put it on the command.
+/// * `PreToolUse` (Bash): deny a subagent's call that asks to run in the background
+///   ([`refuse_background`]); otherwise mint the call's ticket and put it on the command.
 /// * `PostToolUse`/`PostToolUseFailure`, for any tool: hand over the results due for the agent that
 ///   made the call (`exec.inbox.take`), as `additionalContext`; and release the call's ticket, for a
 ///   Bash call this hook ticketed.
@@ -1405,8 +1436,10 @@ fn park_denied(backend: &dyn Backend, p: &Value, session: String, failures: &mut
 /// * `PermissionDenied` (Bash, a line this hook tickets): park the denied call's ticket
 ///   (`attest.park`), so the retry of the same command mints the same ticket back and its rewritten
 ///   line is the very text the denial's grant names.
+/// * `SubagentStart`: record the subagent active, with its type (`attest.active`), so it counts as
+///   running from its start. Its tool calls' `PostToolUse` take and Bash mint record the same.
 /// * `SubagentStop`: release the subagent's tickets — which also makes its undelivered results the
-///   session's to hear.
+///   session's to hear, and records its end.
 /// * `SessionEnd`: release the session's tickets.
 fn attest_event(backend: &dyn Backend, p: &Value, env: &HookEnv) -> Said {
     let mut said = Said::default();
@@ -1417,7 +1450,10 @@ fn attest_event(backend: &dyn Backend, p: &Value, env: &HookEnv) -> Said {
     let event = s("hook_event_name").unwrap_or_default();
     let request = match event.as_str() {
         "PreToolUse" => {
-            said.out = ticket_the_call(backend, p, session, env, &mut said.failures);
+            // Refused before any daemon call, so the refusal holds with the daemon down; and
+            // ahead of the rollback, which forces a prompt on ticketed calls, not this denial.
+            said.out = refuse_background(p)
+                .or_else(|| ticket_the_call(backend, p, session, env, &mut said.failures));
             return said;
         }
         "PostToolUse" | "PostToolUseFailure" => {
@@ -1468,6 +1504,21 @@ fn attest_event(backend: &dyn Backend, p: &Value, env: &HookEnv) -> Said {
             let open = matches!(s("source").as_deref(), Some("compact" | "resume"));
             let context = take(backend, &session, None, open, &mut said);
             said.out = context.map(|c| context_output(&event, &c));
+            return said;
+        }
+        // Recorded so the session card counts the subagent, with its type, from its start rather
+        // than from its first jkb call; its tool calls' hook events record it too (`exec.inbox.take`,
+        // `attest.mint`), where this event is lost or never sent.
+        "SubagentStart" => {
+            if let Some(agent_id) = s("agent_id") {
+                if let Err(e) = backend.call(Request::AttestActive {
+                    session,
+                    agent_id,
+                    agent_type: s("agent_type"),
+                }) {
+                    said.failures.push(format!("attest.active: {}", e.message));
+                }
+            }
             return said;
         }
         "SubagentStop" => match s("agent_id") {
@@ -1521,6 +1572,7 @@ mod tests {
                         graph: String::new(),
                         spec: json!({ "graph": DAEMONS_GRAPH }),
                         defined_at: None,
+                        toggles: Vec::new(),
                     }],
                     default: jkb_core::workflow::strategy::DEFAULT_PRESET.to_owned(),
                 }),
@@ -2334,6 +2386,7 @@ mod tests {
                 },
                 Request::ExecInboxAck { ids, .. } => Response::ExecInboxAcked { count: ids.len() },
                 Request::AttestRelease { .. } => Response::TicketsReleased { count: 1 },
+                Request::AttestActive { .. } => Response::Active { recorded: true },
                 Request::SessionStarted { .. } => Response::SessionStart {
                     was: "unknown".to_owned(),
                 },
@@ -2529,6 +2582,34 @@ mod tests {
         );
     }
 
+    /// A subagent's start is recorded with its id and type, and says nothing to the model; a start
+    /// with no agent id names no subagent and sends nothing.
+    #[test]
+    fn a_subagent_start_records_it_active_with_its_type() {
+        let b = Recorder::new(&["never said here"]);
+        let p = json!({ "hook_event_name": "SubagentStart", "session_id": "s1",
+                        "agent_id": "ag1", "agent_type": "implementer" });
+        assert_eq!(event(&b, &p, &super::HookEnv::default()), None);
+        assert_eq!(b.ops(), vec!["attest.active"]);
+        let Request::AttestActive {
+            session,
+            agent_id,
+            agent_type,
+        } = &b.sent.borrow()[0]
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (session.as_str(), agent_id.as_str(), agent_type.as_deref()),
+            ("s1", "ag1", Some("implementer"))
+        );
+
+        let b = Recorder::new(&[]);
+        let p = json!({ "hook_event_name": "SubagentStart", "session_id": "s1" });
+        assert_eq!(event(&b, &p, &super::HookEnv::default()), None);
+        assert!(b.ops().is_empty());
+    }
+
     #[test]
     fn strip_own_prefix_strips_exactly_the_hooks_own_export() {
         use super::strip_own_prefix as strip;
@@ -2716,6 +2797,118 @@ mod tests {
             );
         }
         assert!(b.sent.borrow().is_empty());
+    }
+
+    /// A Bash `PreToolUse` payload: `agent_id` is the subagent's, `None` for the main agent.
+    fn bash_pre(agent_id: Option<&str>, command: &str, background: &Value) -> Value {
+        let mut p = json!({
+            "hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash",
+            "tool_use_id": "tu1",
+            "tool_input": { "command": command, "run_in_background": background }
+        });
+        if let Some(a) = agent_id {
+            p["agent_id"] = json!(a);
+            p["agent_type"] = json!("implementer");
+        }
+        p
+    }
+
+    /// A subagent's background call is denied with the stated reason, before any daemon call --
+    /// whatever it runs, jkb or not, and under the rollback too.
+    #[test]
+    fn a_subagents_background_bash_is_denied_with_the_reason() {
+        for command in ["./scripts/test.sh -p jkb-cli", "jkb task show x", "ls"] {
+            for forced_ask in [false, true] {
+                let b = Minter::default();
+                let env = super::HookEnv {
+                    forced_ask,
+                    ..super::HookEnv::default()
+                };
+                let said =
+                    super::attest_event(&b, &bash_pre(Some("ag1"), command, &json!(true)), &env);
+                assert!(said.failures.is_empty(), "{:?}", said.failures);
+                let out = said.out.expect("a subagent's background call is refused");
+                let h = &out["hookSpecificOutput"];
+                assert_eq!(h["hookEventName"], "PreToolUse");
+                assert_eq!(h["permissionDecision"], "deny", "{command}: {h}");
+                assert_eq!(h["permissionDecisionReason"], super::BACKGROUND_REFUSED);
+                assert!(h.get("updatedInput").is_none(), "{h}");
+                assert!(b.sent.borrow().is_empty(), "no ticket for a refused call");
+            }
+        }
+        let reason = super::BACKGROUND_REFUSED;
+        assert!(reason.contains("foreground"), "{reason}");
+        for part in ["fix.sh", "clippy.sh -p", "test.sh -p"] {
+            assert!(reason.contains(part), "the reason names {part}: {reason}");
+        }
+    }
+
+    /// The same subagent in the foreground is ticketed as before; so is the main agent, which is
+    /// never refused the background.
+    #[test]
+    fn a_foreground_call_or_the_main_agents_background_call_is_not_refused() {
+        for (agent, background) in [
+            (Some("ag1"), json!(false)),
+            (None, json!(true)),
+            (None, json!(false)),
+        ] {
+            let b = Minter::default();
+            let out = b
+                .event(&bash_pre(agent, "jkb task show x", &background))
+                .expect("a jkb line is ticketed");
+            let h = &out["hookSpecificOutput"];
+            assert_ne!(
+                h["permissionDecision"], "deny",
+                "{agent:?} {background}: {h}"
+            );
+            assert!(
+                h["updatedInput"]["command"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("export JKB_ATTEST=t_"),
+                "{h}"
+            );
+            let ops: Vec<_> = b.sent.borrow().iter().map(Request::op).collect();
+            assert_eq!(ops, ["attest.mint"]);
+            // A line the hook skips stays untouched: no output, no request.
+            let b = Minter::default();
+            assert_eq!(b.event(&bash_pre(agent, "ls", &background)), None);
+            assert!(b.sent.borrow().is_empty());
+        }
+    }
+
+    /// Whatever the hook cannot read as a subagent's background Bash call goes on as usual.
+    #[test]
+    fn a_malformed_payload_fails_open() {
+        let not_true = [json!("true"), json!(1), json!(null), json!({})];
+        for background in &not_true {
+            let b = Minter::default();
+            assert_eq!(
+                b.event(&bash_pre(Some("ag1"), "ls", background)),
+                None,
+                "{background}"
+            );
+        }
+        let mut odd = vec![
+            json!({ "hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash",
+                    "agent_id": "ag1", "tool_input": "run_in_background" }),
+            json!({ "hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash",
+                    "agent_id": "ag1" }),
+            json!({ "hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Read",
+                    "agent_id": "ag1", "tool_input": { "run_in_background": true } }),
+            json!("not a payload"),
+            json!([1, 2]),
+        ];
+        for agent in [json!(""), json!(7), json!(null)] {
+            let mut p = bash_pre(None, "ls", &json!(true));
+            p["agent_id"] = agent;
+            odd.push(p);
+        }
+        for p in odd {
+            let b = Minter::default();
+            assert_eq!(b.event(&p), None, "{p}");
+            assert!(b.sent.borrow().is_empty(), "{p}");
+        }
     }
 
     /// `jkb role attach` is `jkb role bind` under a name Claude Code's worktree guard accepts: it

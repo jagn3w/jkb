@@ -11,65 +11,49 @@ import {
   backTitle,
   isBackKey,
   opensSubTab,
+  type CodeRequest,
   type DesignAt,
   type DesignRequest,
   type Navigation,
   type SessionAt,
   type SessionRequest,
+  type SetupRequest,
   type TimelineRequest,
   type TimelineScope,
 } from "./navigation";
 import { NeedsInputProvider, useNeedsInput } from "./sessions/NeedsInputProvider";
 import { restoreOf } from "./sessions/work";
 import { dottedSessions } from "./sessions/workspace";
-import { DEFAULT_TAB, TABS, isTabId, tabForKey, type TabId } from "./tabs";
+import { ContainerNeedsContext, useContainerNeeds, type ContainerNeed, type ContainerNeeds } from "./setup/containerNeeds";
+import { DEFAULT_TAB, TABS, tabForKey, type SetupSection, type TabId } from "./tabs";
 import type { Placement } from "./terminal/state";
 import { TerminalProvider } from "./terminal/TerminalProvider";
-import { ContainerTab } from "./tabs/ContainerTab";
+import { CodeTab } from "./tabs/CodeTab";
 import { DesignTab } from "./tabs/DesignTab";
 import { SessionsTab } from "./tabs/SessionsTab";
+import { SetupTab } from "./tabs/SetupTab";
 import { ShellsTab } from "./tabs/ShellsTab";
-import { WorkflowsTab } from "./tabs/WorkflowsTab";
-
-/** The last tab, a per-window convenience: the only kind of state the app keeps itself (D53.1). */
-const LAST_TAB_KEY = "jkb.app.lastTab";
-
-function loadLastTab(): TabId {
-  try {
-    const stored = window.localStorage.getItem(LAST_TAB_KEY);
-    return isTabId(stored) ? stored : DEFAULT_TAB;
-  } catch {
-    return DEFAULT_TAB;
-  }
-}
-
-function saveLastTab(tab: TabId): void {
-  try {
-    window.localStorage.setItem(LAST_TAB_KEY, tab);
-  } catch {
-    // Storage unavailable: the app opens on the default tab next time, which is fine.
-  }
-}
 
 const PANES: Record<TabId, () => React.JSX.Element> = {
-  design: DesignTab,
-  workflows: WorkflowsTab,
-  container: ContainerTab,
   sessions: SessionsTab,
+  design: DesignTab,
+  code: CodeTab,
   shells: ShellsTab,
+  setup: SetupTab,
 };
 
 export function App(): React.JSX.Element {
   // The tab on screen lives above the terminals, so opening or selecting a session's terminal in
   // the Sessions pane (or a shell in the Shells tab) brings that tab forward from wherever it was asked for (*Play* in the Design
-  // tab, *Contribute* in Workflows), with no caller having to remember it.
-  const [active, setActive] = useState<TabId>(loadLastTab);
+  // tab, *Contribute* in Setup's Workflows), with no caller having to remember it. Every window
+  // opens on Sessions (the shell design, "Five tabs, in order of use, and Setup"): the tab a
+  // previous window last showed is not kept.
+  const [active, setActive] = useState<TabId>(DEFAULT_TAB);
   // Read by the jumps, which may run before a render has passed the new tab down.
   const activeNow = useRef(active);
   const show = useCallback((tab: TabId) => {
     activeNow.current = tab;
     setActive(tab);
-    saveLastTab(tab);
   }, []);
   // *Back*'s history, the window's only: every jump below goes through `jump`, which records where
   // the operator was when it leaves their tab (navigation.ts).
@@ -84,6 +68,10 @@ export function App(): React.JSX.Element {
   // A launch or resume that brings the Sessions tab forward is a jump like any other, and so is a
   // shell opened from elsewhere (*Shell here*) bringing the Shells tab forward.
   const showTerminal = useCallback((placement: Placement) => jump(placement === "pane" ? "sessions" : "shells"), [jump]);
+  // What about the container needs the operator, as Setup's Container section last read it: the
+  // Setup tab's dot and its Container section's dot both draw it (setup/containerNeeds.ts).
+  const [need, setNeed] = useState<ContainerNeed | undefined>(undefined);
+  const containerNeeds = useMemo<ContainerNeeds>(() => ({ need, report: setNeed }), [need]);
   // The app's one hover card sits at the root, outside every pane: nothing scrolled or clipped can
   // cut it off (the shell design, "A link and an explanation look different").
   return (
@@ -91,7 +79,9 @@ export function App(): React.JSX.Element {
       <TerminalProvider onShow={showTerminal}>
         <NeedsInputProvider>
           <RequestsProvider>
-            <Shell active={active} show={show} jump={jump} history={history} />
+            <ContainerNeedsContext.Provider value={containerNeeds}>
+              <Shell active={active} show={show} jump={jump} history={history} />
+            </ContainerNeedsContext.Provider>
           </RequestsProvider>
         </NeedsInputProvider>
       </TerminalProvider>
@@ -121,13 +111,35 @@ function BackButton({ history, onBack }: { readonly history: BackHistory; readon
 /** The id of a tab's dot, which describes the tab (its name stays the tab's label). */
 const dotId = (tab: TabId): string => `tab-${tab}-needs`;
 
+/** What a tab's red dot reads: the sessions that carry one, and what about the container needs you. */
+export interface Dots {
+  readonly dotted: ReadonlySet<string>;
+  readonly need: ContainerNeed | undefined;
+}
+
+/** Whether `tab` carries a red dot now. */
+export function hasDot(tab: TabId, { dotted, need }: Dots): boolean {
+  return (tab === "sessions" && dotted.size > 0) || (tab === "setup" && need !== undefined);
+}
+
 /**
- * The red dot on the Sessions tab: every session whose chip carries one (a run request waiting, a
- * notification awaiting the operator's input or permission, a failed run not yet opened). Hidden
- * from the tab's name, so the tab is still called "Sessions", and read as its description instead.
+ * A tab's red dot, hidden from the tab's name (the tab is still called "Sessions" or "Setup") and
+ * read as its description instead. Sessions: every session whose chip carries one (a run request
+ * waiting, a notification awaiting the operator's input or permission, a failed run not yet opened).
+ * Setup: the container needs the operator (it does not run, or its last Verify failed), which the
+ * Container tab used to show by being a tab of its own (the shell design, "A dot when the container
+ * needs you").
  */
-function TabDot({ tab, dotted }: { readonly tab: TabId; readonly dotted: ReadonlySet<string> }): React.JSX.Element | null {
-  if (tab !== "sessions" || dotted.size === 0) return null;
+export function TabDot({ tab, dots }: { readonly tab: TabId; readonly dots: Dots }): React.JSX.Element | null {
+  if (!hasDot(tab, dots)) return null;
+  const { dotted, need } = dots;
+  if (tab === "setup" && need !== undefined) {
+    return (
+      <Explained text={EXPLAIN.app.setupDot(need)} focusable={false} mark>
+        <span id={dotId(tab)} className="needs-dot" aria-hidden="true" aria-label="The container needs you" />
+      </Explained>
+    );
+  }
   const said = dotted.size === 1 ? "1 session needs you" : `${dotted.size} sessions need you`;
   return (
     <Explained text={EXPLAIN.app.tabDot(dotted.size)} focusable={false} mark>
@@ -143,7 +155,7 @@ function Shell({
   history,
 }: {
   readonly active: TabId;
-  /** Show a tab, recording nothing: a tab click, ⌘1…5, and *Back* itself. */
+  /** Show a tab, recording nothing: a tab click, ⌘1…n, and *Back* itself. */
   readonly show: (tab: TabId) => void;
   /** Show a tab as a jump: recorded for *Back* when it leaves the tab on screen. */
   readonly jump: (tab: TabId, within?: boolean) => void;
@@ -152,12 +164,16 @@ function Shell({
   const [designRequest, setDesignRequest] = useState<DesignRequest | undefined>(undefined);
   const [timelineRequest, setTimelineRequest] = useState<TimelineRequest | undefined>(undefined);
   const [sessionRequest, setSessionRequest] = useState<SessionRequest | undefined>(undefined);
+  const [setupRequest, setSetupRequest] = useState<SetupRequest | undefined>(undefined);
+  const [codeRequest, setCodeRequest] = useState<CodeRequest | undefined>(undefined);
   const { records } = useNeedsInput();
+  const { need } = useContainerNeeds();
   const requests = useRequests();
   const dotted = useMemo(
     () => dottedSessions(records, requests.pendingSessions, requests.unseenSessions),
     [records, requests.pendingSessions, requests.unseenSessions],
   );
+  const dots = useMemo<Dots>(() => ({ dotted, need }), [dotted, need]);
   const tabRefs = useRef(new Map<TabId, HTMLButtonElement>());
 
   const select = useCallback(
@@ -168,7 +184,7 @@ function Shell({
     [show],
   );
 
-  // The three requests a jump (or *Back*) makes of a tab; showing the tab is the caller's.
+  // The four requests a jump (or *Back*) makes of a tab; showing the tab is the caller's.
   const askDesign = useCallback((uid: string, at: DesignAt | undefined) => {
     const where = { ...(at?.span === undefined ? {} : { span: at.span }), ...(at?.task === undefined ? {} : { task: at.task }) };
     setDesignRequest((r) => ({ uid, seq: (r?.seq ?? 0) + 1, ...where }));
@@ -185,6 +201,9 @@ function Shell({
     };
     setSessionRequest((r) => ({ session, seq: (r?.seq ?? 0) + 1, ...where }));
   }, []);
+  const askSetup = useCallback((section: SetupSection) => {
+    setSetupRequest((r) => ({ section, seq: (r?.seq ?? 0) + 1 }));
+  }, []);
 
   /** *Back*: the place the last jump left, restored as it was, recording nothing. */
   const back = useCallback(() => {
@@ -198,8 +217,10 @@ function Shell({
       if (ask.kind === "session") askSession(ask.session, ask.at);
       if (ask.kind === "timeline") askTimeline(ask.scope, ask.id);
     }
+    // Setup's place is its section: *Back* lands in the section the jump left.
+    if (place.tab === "setup" && place.section !== undefined) askSetup(place.section);
     show(place.tab);
-  }, [history, askDesign, askSession, askTimeline, show]);
+  }, [history, askDesign, askSession, askTimeline, askSetup, show]);
 
   const navigation = useMemo<Navigation>(
     () => ({
@@ -221,10 +242,20 @@ function Shell({
         jump("sessions", within);
       },
       sessionRequest,
+      openSetup: (section) => {
+        askSetup(section);
+        jump("setup");
+      },
+      setupRequest,
+      openCode: (at) => {
+        setCodeRequest((r) => ({ ...at, seq: (r?.seq ?? 0) + 1 }));
+        jump("code");
+      },
+      codeRequest,
       here: (place, exists) => history.report(place, exists),
       back,
     }),
-    [active, jump, askDesign, askTimeline, askSession, designRequest, timelineRequest, sessionRequest, history, back],
+    [active, jump, askDesign, askTimeline, askSession, askSetup, designRequest, timelineRequest, sessionRequest, setupRequest, codeRequest, history, back],
   );
 
   // ⌘[ from anywhere in the window, ahead of any field or terminal that would take the key.
@@ -239,7 +270,7 @@ function Shell({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [back]);
 
-  // Cmd/Ctrl+1…5 from anywhere in the window.
+  // Cmd/Ctrl+1…n from anywhere in the window, in the tabs' order: Sessions is Cmd+1.
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
@@ -280,12 +311,12 @@ function Shell({
                 className="tab"
                 aria-selected={active === t.id}
                 aria-controls={`pane-${t.id}`}
-                aria-describedby={t.id === "sessions" && dotted.size > 0 ? dotId(t.id) : undefined}
+                aria-describedby={hasDot(t.id, dots) ? dotId(t.id) : undefined}
                 tabIndex={active === t.id ? 0 : -1}
                 onClick={() => select(t.id, false)}
               >
                 {t.label}
-                <TabDot tab={t.id} dotted={dotted} />
+                <TabDot tab={t.id} dots={dots} />
               </button>
             ))}
           </div>

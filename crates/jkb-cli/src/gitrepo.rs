@@ -126,6 +126,12 @@ const SAFE_SUBCOMMANDS: &[&str] = &[
     // objects and the pinned tree's: no work tree, no config but `git init`'s.
     "index-pack",
     "fast-import",
+    // Only in the diff's own throwaway repository (`DiffRepo`), as the Code tab's reads
+    // (`gitrepo::code`) run them: the fork point over copied commits, and one path's entry and blob
+    // in a copied base. No work tree, no index, no config but `git init`'s.
+    "merge-base",
+    "ls-tree",
+    "cat-file",
 ];
 
 /// Where the subcommand is in `args`: past any leading `-c <key>=<value>` pairs, the one global
@@ -3320,6 +3326,12 @@ pub struct TrustedBase {
     pub source: BaseSource,
     /// The remote URL it was asked of.
     pub url: String,
+    /// For a base from the clean clone: when it last fetched (its `FETCH_HEAD`'s modification
+    /// time, ms since the epoch), or `None` when it never has or that cannot be read.
+    pub fetched_at_ms: Option<u64>,
+    /// For a base from the clean clone that was read because the remote itself was asked and did
+    /// not answer ([`trusted_base`], never [`trusted_base_offline`]): why.
+    pub remote_error: Option<String>,
 }
 
 /// Why no base could be verified — said to the operator above the diff, never a failure of the
@@ -3534,6 +3546,8 @@ fn trusted_base_with(
                     ref_name,
                     source: BaseSource::LsRemote,
                     url,
+                    fetched_at_ms: None,
+                    remote_error: None,
                 }))
             }
             Err(e) if e.is::<BaseUnverified>() => e,
@@ -3563,11 +3577,37 @@ fn trusted_base_with(
                     ref_name: "refs/heads/main".to_owned(),
                     source: BaseSource::Clone,
                     url,
+                    fetched_at_ms: last_fetch_ms(clone)?,
+                    remote_error: ask_remote.then(|| format!("{asked:#}")),
                 }));
             }
         }
     }
     Err(asked)
+}
+
+/// When the clone at `clone` last fetched: its `FETCH_HEAD`'s modification time, in ms since the
+/// epoch. `None` when it has never fetched (a fresh clone writes no `FETCH_HEAD`) or the time
+/// cannot be read — a label for the operator, never a reason to refuse anything.
+fn last_fetch_ms(clone: &Path) -> Result<Option<u64>> {
+    let Some(path) = git(
+        clone,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "FETCH_HEAD",
+        ],
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_millis()).ok()))
 }
 
 /// What a run request's diff showed: the pinned tree against a verified base.
@@ -3679,8 +3719,6 @@ impl Drop for DiffRepo {
 /// forged loose object, a planted pack or a replace ref in `source` makes the base absent, never
 /// different.
 fn import_base(repo: &DiffRepo, source: &Path, base: &str, sha256: bool) -> Result<bool> {
-    use std::io::Write as _;
-    use std::process::Stdio;
     let list_args = [
         "rev-list",
         "--objects",
@@ -3688,8 +3726,30 @@ fn import_base(repo: &DiffRepo, source: &Path, base: &str, sha256: bool) -> Resu
         "--no-object-names",
         base,
     ];
-    checked(source, &list_args)?;
-    let listed = git_cmd(source, &list_args)
+    if !import_listed(repo, source, &list_args, sha256)? {
+        return Ok(false);
+    }
+    has_commit(repo, base, sha256)
+}
+
+/// Whether `oid` is a commit in `repo` — asked there, where every object has the name its bytes
+/// hash to.
+fn has_commit(repo: &DiffRepo, oid: &str, sha256: bool) -> Result<bool> {
+    let peeled = format!("{oid}^{{commit}}");
+    let found = repo
+        .cmd(&["rev-parse", "--verify", "--quiet", &peeled], sha256)?
+        .output()
+        .context("running `git rev-parse` for the base")?;
+    Ok(found.status.success() && String::from_utf8_lossy(&found.stdout).trim() == oid)
+}
+
+/// Run `list_args` (a `rev-list` printing one object id per line) in `source`, replace refs and lazy
+/// fetches off, and copy what it names into `repo` ([`pack_into`]). `false` when the list fails or
+/// is empty, or the copy fails.
+fn import_listed(repo: &DiffRepo, source: &Path, list_args: &[&str], sha256: bool) -> Result<bool> {
+    use std::process::Stdio;
+    checked(source, list_args)?;
+    let listed = git_cmd(source, list_args)
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
         .stdin(Stdio::null())
@@ -3699,6 +3759,15 @@ fn import_base(repo: &DiffRepo, source: &Path, base: &str, sha256: bool) -> Resu
     if !listed.status.success() || listed.stdout.is_empty() {
         return Ok(false);
     }
+    pack_into(repo, source, listed.stdout, sha256)
+}
+
+/// Copy the objects `list` names (one id per line) from `source` into `repo`: `pack-objects` there,
+/// `index-pack --fsck-objects` here, which names every object by the hash of its own bytes. Whether
+/// a particular object arrived is for the caller to ask of `repo`, never of `source`.
+fn pack_into(repo: &DiffRepo, source: &Path, list: Vec<u8>, sha256: bool) -> Result<bool> {
+    use std::io::Write as _;
+    use std::process::Stdio;
     let pack_args = ["pack-objects", "--stdout", "-q"];
     checked(source, &pack_args)?;
     let mut pack = git_cmd(source, &pack_args)
@@ -3710,7 +3779,6 @@ fn import_base(repo: &DiffRepo, source: &Path, base: &str, sha256: bool) -> Resu
         .spawn()
         .context("running `git pack-objects` for the base")?;
     let mut stdin = pack.stdin.take().context("pack-objects' stdin")?;
-    let list = listed.stdout;
     let writer = std::thread::spawn(move || stdin.write_all(&list));
     let pack_out = pack.stdout.take().context("pack-objects' stdout")?;
     let index = repo
@@ -3722,15 +3790,7 @@ fn import_base(repo: &DiffRepo, source: &Path, base: &str, sha256: bool) -> Resu
         .context("running `git index-pack` for the base")?;
     let packed = pack.wait().context("waiting for `git pack-objects`")?;
     let _ = writer.join();
-    if !packed.success() || !index.status.success() {
-        return Ok(false);
-    }
-    let peeled = format!("{base}^{{commit}}");
-    let found = repo
-        .cmd(&["rev-parse", "--verify", "--quiet", &peeled], sha256)?
-        .output()
-        .context("running `git rev-parse` for the base")?;
-    Ok(found.status.success() && String::from_utf8_lossy(&found.stdout).trim() == base)
+    Ok(packed.success() && index.status.success())
 }
 
 /// A path as `fast-import` reads one: always quoted, C-style, every byte that is not printable
@@ -3965,6 +4025,112 @@ fn is_pinned(tree: &PinnedTree, path: &Path) -> bool {
     })
 }
 
+mod code;
+#[cfg(test)]
+pub use code::CodeChange;
+pub use code::{
+    code_changes, code_file, code_worktrees, CodeChanges, CodeFile, CodeWorktree, Side,
+};
+
+/// The options every diff in a [`DiffRepo`] runs with: no external driver and no textconv (which
+/// would run a program), no colour, and fixed prefixes.
+const DIFF_COMMON: [&str; 5] = [
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+/// Import `base` into `repo` from the first of `sources` that has it whole ([`import_base`]).
+///
+/// # Errors
+/// None of them has it (or its objects do not match their names); git failing.
+fn import_base_from(repo: &DiffRepo, sources: &[PathBuf], base: &str, sha256: bool) -> Result<()> {
+    for source in sources {
+        if import_base(repo, source, base, sha256)? {
+            return Ok(());
+        }
+    }
+    anyhow::bail!(
+        "the base {base} is not in {} (or its objects do not match their names): fetch it on \
+         the host",
+        sources
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// What [`pinned_names`] read: every changed path with its status, and the paths outside the pin.
+struct PinnedNames {
+    /// `(status, path)`, `--no-renames`, at most [`MAX_DIFF_FILES`].
+    files: Vec<(String, String)>,
+    files_truncated: bool,
+    /// Each path listed [`IGNORED_STATUS`] that is UTF-8, as an exclude pathspec for a later diff.
+    outside: Vec<String>,
+    /// Each path listed [`IGNORED_STATUS`], as bytes.
+    outside_paths: std::collections::HashSet<Vec<u8>>,
+}
+
+/// `base` against the pinned tree in `repo` (both already imported), path by path, `--no-renames`.
+///
+/// A path the base has and the pinned tree lacks is not deleted when the pin's own walk judged it
+/// (or a directory above it) ignored and it is still on disk as a file or a link, reached through
+/// real directories only: it is outside the pin. It is listed as `I`, and a diff that would show it
+/// removed leaves that exact path out ([`PinnedNames::outside`]). Anything else — a file replaced by
+/// a directory, a path behind a parent that is now a link — stays `D`, and what replaced it is shown.
+fn pinned_names(
+    repo: &DiffRepo,
+    tree: &PinnedTree,
+    base: &str,
+    sha256: bool,
+) -> Result<PinnedNames> {
+    let mut names_args = vec!["diff"];
+    names_args.extend_from_slice(&DIFF_COMMON);
+    names_args.extend_from_slice(&[
+        "--name-status",
+        "-z",
+        "--no-renames",
+        base,
+        "refs/jkb/pinned",
+    ]);
+    let names = repo
+        .cmd(&names_args, sha256)?
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("running `git diff --name-status`")?;
+    let (names, names_cut) = read_capped(names, NAMES_MAX_BYTES)?;
+    let (pairs, mut files_truncated) = parse_name_status(&names, names_cut);
+    let mut files = Vec::new();
+    let mut outside = Vec::new();
+    let mut outside_paths = std::collections::HashSet::new();
+    for (status, path) in pairs {
+        if files.len() == MAX_DIFF_FILES {
+            files_truncated = true;
+            break;
+        }
+        let mut status = String::from_utf8_lossy(status).into_owned();
+        let shown = String::from_utf8_lossy(path).into_owned();
+        if status == "D" && outside_the_pin(tree, path) {
+            IGNORED_STATUS.clone_into(&mut status);
+            outside_paths.insert(path.to_vec());
+            if let Ok(p) = std::str::from_utf8(path) {
+                outside.push(format!(":(exclude,literal){p}"));
+            }
+        }
+        files.push((status, shown));
+    }
+    Ok(PinnedNames {
+        files,
+        files_truncated,
+        outside,
+        outside_paths,
+    })
+}
+
 /// The diff a run request is reviewed with (the Executions design): the tree its pin covers — every
 /// path the repository's own `.gitignore` files do not ignore, tracked or not, read by the pin's own
 /// walk ([`pin_tree`]) — against `base`, a commit the host verified ([`trusted_base`]).
@@ -4006,75 +4172,18 @@ pub fn tree_diff(
     let repo = DiffRepo::new(sha256)?;
     let mut sources = vec![tree.top.clone()];
     sources.extend(objects_from.iter().cloned());
-    let mut found = false;
-    for source in &sources {
-        if import_base(&repo, source, base, sha256)? {
-            found = true;
-            break;
-        }
-    }
-    if !found {
-        anyhow::bail!(
-            "the base {base} is not in {} (or its objects do not match their names): fetch it on \
-             the host",
-            sources
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
+    import_base_from(&repo, &sources, base, sha256)?;
     import_pinned(&repo, &tree, sha256)?;
-    let common = [
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-    ];
-    let mut names_args = vec!["diff"];
-    names_args.extend_from_slice(&common);
-    names_args.extend_from_slice(&[
-        "--name-status",
-        "-z",
-        "--no-renames",
-        base,
-        "refs/jkb/pinned",
-    ]);
-    let names = repo
-        .cmd(&names_args, sha256)?
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("running `git diff --name-status`")?;
-    let (names, names_cut) = read_capped(names, NAMES_MAX_BYTES)?;
-    let (pairs, mut files_truncated) = parse_name_status(&names, names_cut);
-    let mut files = Vec::new();
-    // A path the base has and the pinned tree lacks is not deleted when the pin's own walk judged it
-    // (or a directory above it) ignored and it is still on disk as a file or a link, reached through
-    // real directories only: it is outside the pin. It is listed as `I` and that exact path is left
-    // out of the patch, which would otherwise show it removed. Anything else — a file replaced by a
-    // directory, a path behind a parent that is now a link — stays `D`, and what replaced it is shown.
-    let mut outside: Vec<String> = Vec::new();
-    for (status, path) in pairs {
-        if files.len() == MAX_DIFF_FILES {
-            files_truncated = true;
-            break;
-        }
-        let mut status = String::from_utf8_lossy(status).into_owned();
-        let shown = String::from_utf8_lossy(path).into_owned();
-        if status == "D" && outside_the_pin(&tree, path) {
-            IGNORED_STATUS.clone_into(&mut status);
-            if let Ok(p) = std::str::from_utf8(path) {
-                outside.push(format!(":(exclude,literal){p}"));
-            }
-        }
-        files.push((status, shown));
-    }
+    let PinnedNames {
+        files,
+        files_truncated,
+        outside,
+        ..
+    } = pinned_names(&repo, &tree, base, sha256)?;
     // `--text`: one NUL byte would otherwise turn a script's hunk into "Binary files differ" while
     // a shell still runs every line of it. Every renderer escapes control bytes.
     let mut patch_args = vec!["diff", "--text"];
-    patch_args.extend_from_slice(&common);
+    patch_args.extend_from_slice(&DIFF_COMMON);
     patch_args.extend_from_slice(&[base, "refs/jkb/pinned"]);
     if !outside.is_empty() {
         patch_args.extend_from_slice(&["--", "."]);
@@ -4734,7 +4843,7 @@ mod tests {
     /// The identical incident had already been fixed in `tests/sessions.rs` and `archive.rs`
     /// and left live HERE, in the file that hosts the guard against it, under a doc comment
     /// claiming these fixtures "scrub by hand". One builder, so there is nothing to remember.
-    fn fixture_git(at: &Path, args: &[&str]) -> Command {
+    pub(super) fn fixture_git(at: &Path, args: &[&str]) -> Command {
         let mut cmd = Command::new("git");
         // NO BACKGROUND MAINTENANCE, set at the one place every fixture git command goes through
         // so that no test has to remember it. git may DETACH a gc/repack that outlives the command
@@ -7332,6 +7441,25 @@ mod tests {
             (b.sha.as_str(), b.source),
             (tip.as_str(), super::BaseSource::Clone)
         );
+        assert_eq!(b.remote_error, None, "offline, the remote was not asked");
+        assert_eq!(
+            b.fetched_at_ms, None,
+            "a clone that never fetched has no fetch time"
+        );
+        // The clone's last fetch is its FETCH_HEAD's modification time.
+        let fetch_head = clone.join(".git").join("FETCH_HEAD");
+        std::fs::write(&fetch_head, format!("{tip}\t\tbranch 'main'\n")).unwrap();
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_765_000_000_123);
+        std::fs::File::options()
+            .write(true)
+            .open(&fetch_head)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+        let b = super::trusted_base_offline(&dir, Some(&clone), &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.fetched_at_ms, Some(1_765_000_000_123));
         let e =
             super::trusted_base_offline(&dir, None, &["https://127.0.0.1:9/jkb.git".to_owned()])
                 .unwrap_err();
@@ -7386,6 +7514,14 @@ mod tests {
         assert_eq!(
             (b.sha.as_str(), b.source),
             (tip.as_str(), super::BaseSource::Clone)
+        );
+        // Asked live and not answered: the clone's base says why the remote was not the answer.
+        assert!(
+            b.remote_error
+                .as_deref()
+                .is_some_and(|e| e.contains("ls-remote")),
+            "{:?}",
+            b.remote_error
         );
         assert!(fixture_git(
             &clone,

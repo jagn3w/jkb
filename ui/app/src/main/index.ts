@@ -47,6 +47,7 @@ import {
 import type * as NodePty from "node-pty";
 
 import { BRIDGE_CHANNELS, type AppInfo } from "../shared/bridge";
+import { DROPS_IN_HOME } from "../shared/drops";
 import type { TerminalEnd, TerminalResult, TerminalRoots } from "../shared/terminal";
 import type { CloseQuestion } from "./closeGuard";
 import { TerminalExits, viewMenu } from "./sessionEnds";
@@ -54,11 +55,13 @@ import { ContainerKit, machineKit } from "./container";
 import { ContainerRuns } from "./containerRuns";
 import { DaemonClient } from "./daemon";
 import { DesignFeeds } from "./designFeeds";
+import { DropSweeper, dropInto } from "./drops";
 import { ExecFeed } from "./execFeed";
 import { PreviewPrefetcher } from "./execPrefetch";
 import { ExecRunner, bootId, machineBase, machineDiff, machineFindProgram, machinePin, readFullLog, readProgramFile } from "./execRun";
 import { SessionSweeper } from "./sessionSweep";
 import { rendererSource } from "./devRenderer";
+import { CodeReads, listCodeDir, machineCodeGit, readCodeFile } from "./codeReads";
 import { gitPlace } from "./gitPlace";
 import { NotifyFeed } from "./notifyFeed";
 import { TerminalHost, accountHome, machineEnvironment, machineRoots, type SpawnPty } from "./terminals";
@@ -123,6 +126,14 @@ const terminals = new TerminalHost(
   },
 );
 
+/**
+ * Where an image dropped or pasted on a terminal is copied (`drops.ts`): `~/.jkb/drops` under the
+ * ACCOUNT's home, the folder `run.sh` binds into the container read-only. Swept of drops older than
+ * an hour when the app starts and every few minutes after.
+ */
+const dropsDir = join(accountHome(), DROPS_IN_HOME);
+const dropSweeper = new DropSweeper(dropsDir, Date.now, (message) => process.stderr.write(`code-factory: ${message}\n`));
+
 /** The installed container kit (D53.8), under the ACCOUNT's home (`accountHome`). */
 const containerKit = new ContainerKit(machineKit(accountHome(), process.env));
 
@@ -136,6 +147,21 @@ const updater = new AppUpdater(accountHome(), machineRunner(accountHome(), proce
   platform: process.platform,
   commit: builtCommit(join(__dirname, "..")),
 });
+
+/**
+ * The Code tab's git reads, by the host's own jkb: the default branch verified as a run request's
+ * base is (`jkb exec base`, the clean clone consulted when the remote cannot be asked), and the
+ * clean clone offered as a source of the base's objects.
+ */
+const codeReads = new CodeReads(
+  machineCodeGit(
+    accountHome(),
+    machineRunner(accountHome(), process.env),
+    join(accountHome(), APP_SRC_IN_HOME),
+    machineBase(accountHome(), machineRunner(accountHome(), process.env), join(accountHome(), APP_SRC_IN_HOME)),
+  ),
+  terminalRoots,
+);
 
 /**
  * Run requests (the Executions design): main reads the request, recomputes its pin with the host's
@@ -373,6 +399,12 @@ function registerBridge(): void {
     assertTrusted(event);
     return terminals.foreground(event.sender.id, id);
   });
+  // An image dropped or pasted on a terminal: copied into the drops folder, its path answered for
+  // the renderer to type in. Main checks the bytes; the renderer's own check only saves a read.
+  ipcMain.handle(BRIDGE_CHANNELS.terminalDrop, (event, id: unknown, bytes: unknown, name: unknown) => {
+    assertTrusted(event);
+    return dropInto({ dir: dropsDir, target: (owner, tid) => terminals.targetOf(owner, tid) }, event.sender.id, id, bytes, name);
+  });
 
 
   // Live design updates. Only a design's own topic is subscribed to (`isDesignTopic`, checked in
@@ -446,6 +478,15 @@ function registerBridge(): void {
     assertTrusted(event);
     return execRunner.recheck(id, nonce);
   });
+  ipcMain.handle(BRIDGE_CHANNELS.execAskBase, (event, id: unknown, nonce: unknown) => {
+    assertTrusted(event);
+    return execRunner.askBase(id, nonce);
+  });
+  // The Code tab's pin banner: whether a request's directory still matches its pin. Changes nothing.
+  ipcMain.handle(BRIDGE_CHANNELS.execPin, (event, id: unknown) => {
+    assertTrusted(event);
+    return execRunner.pinCheck(id);
+  });
   ipcMain.handle(BRIDGE_CHANNELS.execRun, (event, id: unknown, shown: unknown) => {
     assertTrusted(event);
     return execRunner.run(id, shown);
@@ -464,6 +505,29 @@ function registerBridge(): void {
   });
   ipcMain.on(BRIDGE_CHANNELS.execUnsubscribe, (event) => {
     if (isTrusted(event)) execFeed.leave(event.sender.id);
+  });
+
+  // The Code tab: main reads the files, inside the directory the window names (`codeReads.ts`);
+  // the host jkb reads git (`jkb code`).
+  ipcMain.handle(BRIDGE_CHANNELS.codeList, (event, dir: unknown, rel: unknown) => {
+    assertTrusted(event);
+    return listCodeDir(dir, rel, terminalRoots);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.codeRead, (event, dir: unknown, rel: unknown) => {
+    assertTrusted(event);
+    return readCodeFile(dir, rel, terminalRoots);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.codeWorktrees, (event, dir: unknown) => {
+    assertTrusted(event);
+    return codeReads.worktrees(dir);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.codeChanges, (event, dir: unknown, base: unknown) => {
+    assertTrusted(event);
+    return codeReads.changes(dir, base);
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.codeFile, (event, dir: unknown, path: unknown, oldPath: unknown, base: unknown) => {
+    assertTrusted(event);
+    return codeReads.file(dir, path, oldPath, base);
   });
 }
 
@@ -689,6 +753,8 @@ if (refusal !== undefined) {
     // ...and the sessions their terminals ran: a killed `claude` sends no `SessionEnd`, so the
     // container's sweep proves them ended once it is up (now, or later), and Resume appears at once.
     sessionSweeper.watch();
+    // Dropped images are only the hand-off to a message: removed once an hour old.
+    dropSweeper.start();
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
@@ -726,6 +792,7 @@ app.on("will-quit", (event) => {
   // Whatever is left (headless runs; anything a quit's own exit did not reach) ends here, recorded.
   const shutdown = terminalExits.exit({}, "shutdown");
   sessionSweeper.stop();
+  dropSweeper.stop();
   closeFeeds();
   // The staged build goes in once this process — and every other copy — has exited. Started on the
   // first pass, before the notify leave below holds the quit: it is a detached spawn that returns at

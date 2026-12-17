@@ -12,11 +12,16 @@ import "./styles/workflows.css";
 import "./styles/container.css";
 import "./styles/sessions.css";
 import "./styles/executions.css";
+import "./styles/code.css";
 
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
 import { App } from "./App";
+import { guardFileDrops } from "./terminal/drop";
+
+// A file dropped outside a terminal is refused, never navigated to.
+guardFileDrops(window);
 
 const root = document.getElementById("root");
 if (root === null) throw new Error("index.html has no #root");

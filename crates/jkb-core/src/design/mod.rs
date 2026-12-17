@@ -31,16 +31,19 @@ macro_rules! step_kind {
     };
 }
 
+mod by_change;
 pub mod crdt;
 mod discuss;
 pub mod export;
 pub mod lookup;
 pub mod plan;
 pub mod prompts;
+pub mod pushback;
 pub mod threads;
 pub mod tree;
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
@@ -53,7 +56,8 @@ use crate::changelog::{self, Entity, Op};
 use crate::mq::{self, Draft, QueueError, TopicSpec};
 use crate::store::WriteMeta;
 use crate::{containment, edge, item, ns, placement, Error, Result};
-use crdt::{Crdt, Piece, PieceKind, Pieces};
+pub use by_change::{approve_design, handle as change_handle, parse_handle};
+use crdt::{Crdt, PieceKind, RawChange, SpanDiff};
 pub use discuss::{discussion, Discussion, Touched, MAX_DISCUSS_UNITS};
 pub use export::{DesignMeta, Exported, Source};
 pub use plan::{
@@ -61,7 +65,7 @@ pub use plan::{
 };
 pub use prompts::{Launch, PromptRecord, RecordPrompt, Recorded, PROMPT_KIND};
 pub use tree::Split;
-use yrs::Text as _;
+use yrs::{Map as _, Text as _};
 
 /// The item kind of a design.
 pub const KIND: &str = "design";
@@ -281,6 +285,77 @@ pub struct SpanView {
     pub approved_at: Option<String>,
     /// The plan steps it is staged into.
     pub steps: Vec<String>,
+    /// Its pending changes, in text order ([`Change`]): what an edit did to its approved words
+    /// that its reviewer has not yet approved or sent back. Empty for a span whose approval does
+    /// not hold — that is reviewed whole.
+    pub changes: Vec<Change>,
+}
+
+/// A proposed change to approved text (D53.5, "A change is the difference between the text and its
+/// approved words"): the run of added and removed words between two approved words of one span,
+/// derived from the span's attestation against the text — nothing about it is stored. Its handle is
+/// its span and its first word's Yjs id ([`Change::word`]), read at a version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// The span it changes.
+    pub span: String,
+    /// Its first word's Yjs id, `<client>.<clock>`: with `span`, its handle.
+    pub word: String,
+    /// UTF-16 start in the current text.
+    pub start: u32,
+    /// UTF-16 end: the end of its added words, or `start` for a removal alone.
+    pub end: u32,
+    /// The approved words it removes, in order (struck through where they were).
+    pub removed: String,
+    /// The words it adds.
+    pub added: String,
+    /// The other half, when one write moved these words: a removal here and an insertion there,
+    /// settled together by either handle ([`MoveEnd`]).
+    pub moved: Option<MoveEnd>,
+}
+
+impl Change {
+    /// The change said by its words, never its span: `"old" → "new"`, `adding "new"` or
+    /// `removing "old"`, each quote cut to 40 characters — how a refusal names it.
+    #[must_use]
+    pub fn words(&self) -> String {
+        let cut = |s: &str| {
+            let mut w: String = s.chars().take(40).collect();
+            if w.len() < s.len() {
+                w.push('…');
+            }
+            w
+        };
+        match (self.removed.is_empty(), self.added.is_empty()) {
+            (false, false) => format!("{:?} → {:?}", cut(&self.removed), cut(&self.added)),
+            (true, _) => format!("adding {:?}", cut(&self.added)),
+            (false, true) => format!("removing {:?}", cut(&self.removed)),
+        }
+    }
+}
+
+/// The other half of a move ([`Change::moved`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveEnd {
+    /// The span holding it — `None` for an insertion into text no span covers, which approving the
+    /// move gives a span of its own.
+    pub span: Option<String>,
+    /// Its first word's id: the handle's word when it is a change of `span`.
+    pub word: String,
+    /// UTF-16 start in the current text.
+    pub start: u32,
+    /// UTF-16 end.
+    pub end: u32,
+}
+
+/// What settling a change did ([`approve_change`], [`send_back`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Settled<T> {
+    /// It was settled now.
+    Now(T),
+    /// It was settled already — approved, sent back, or edited until it is no change — so there is
+    /// nothing to do. A handle that named a change once is answered so, never "not found".
+    Already,
 }
 
 /// A design's text and spans at one version.
@@ -296,6 +371,27 @@ pub struct DesignText {
     pub version: Version,
     /// Its spans, in text order.
     pub spans: Vec<SpanView>,
+    /// Its text no approval covers, in text order, each said to be new or edited since approved
+    /// ([`Unapproved`]) — what every pending change that is not a change of approved words is.
+    pub unapproved: Vec<Unapproved>,
+}
+
+/// A passage no approval covers (D53.5): **new** text — written and never approved, whether a span
+/// covers it or not — or a passage **edited since** its approval took it off its words, which reads
+/// PROPOSED whole. Derived in one place ([`by_change::pending`]), so a screen that lists them asks
+/// rather than deciding for itself which is which: only new text can be undone (removed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unapproved {
+    /// UTF-16 start in the text.
+    pub start: u32,
+    /// UTF-16 end.
+    pub end: u32,
+    /// Its text.
+    pub text: String,
+    /// Approved once and edited since — not new text.
+    pub edited: bool,
+    /// The span over it, when one covers it: what approving it whole names.
+    pub span: Option<String>,
 }
 
 /// How much of a design's text is in each state: non-whitespace characters (UTF-16 units), so a
@@ -313,8 +409,9 @@ pub struct StateCounts {
 }
 
 impl DesignText {
-    /// How much of the text is in each state, by the spans' derived states — the same reading the
-    /// editor colours and the export keeps (a span reading PROPOSED counts whole as PROPOSED).
+    /// How much of the text is in each state, by the spans' pieces — the same reading the editor
+    /// colours and the export keeps (a span reading PROPOSED counts whole as PROPOSED, and so do the
+    /// added words of a pending change).
     #[must_use]
     pub fn state_counts(&self) -> StateCounts {
         let units = |s: &str| -> u64 {
@@ -326,8 +423,10 @@ impl DesignText {
         let mut covered: Vec<(u32, u32, SpanState)> = self
             .spans
             .iter()
-            .filter(|s| s.anchored && s.end > s.start && s.state != SpanState::Proposed)
-            .map(|s| (s.start, s.end, s.state))
+            .filter(|s| s.anchored && s.state != SpanState::Proposed)
+            .flat_map(|s| s.pieces.iter())
+            .filter(|p| p.end > p.start && p.state != SpanState::Proposed)
+            .map(|p| (p.start, p.end, p.state))
             .collect();
         covered.sort_unstable_by_key(|c| (c.0, c.1));
         let mut out = StateCounts::default();
@@ -360,30 +459,34 @@ pub struct Written {
     pub seq: Option<i64>,
     /// The design's version after it.
     pub version: Version,
-    /// Approved spans whose words this write changed — no longer wholly approved.
+    /// Approved spans this write moved the anchors of off their approved words — no longer
+    /// approved, and reviewed whole again. An edit to the words never demotes: it is a change.
     pub demoted: Vec<String>,
     /// The span a span write created.
     pub span: Option<String>,
-    /// Approved spans this write split by inserting text strictly inside them ([`SpanSplit`]).
-    pub split: Vec<SpanSplit>,
+    /// The changes this write made or altered, in text order ([`Change`]).
+    pub changes: Vec<Change>,
+    /// Spans this write left covering nothing, which are gone (anchors and item): one never
+    /// approved, or whose approval no longer held, once its words are all moved or removed.
+    pub gone: Vec<String>,
+    /// Open tasks told, by a note, that the text their plan step stages has a proposed change: one
+    /// under each step this write first marked changed since staged.
+    pub noted: Vec<String>,
 }
 
-/// An approved span an insertion split (D53.5): the inserted text became new PROPOSED spans, and
-/// the approved words on either side of it stayed approved.
-///
-/// An insertion strictly inside an approved span — no approved word removed or replaced, the
-/// anchors still on the approved words — splits it in the same write: the span keeps its id,
-/// approval and staging over the approved words before the first insertion; each inserted run is a
-/// new span with no approval; and the approved words after each run are a new span carrying a copy
-/// of the approval (its attestation narrowed to those words) and of the span's `stages` edges.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpanSplit {
-    /// The span split, now over the approved words before the first insertion.
-    pub span: String,
-    /// The new PROPOSED spans over the inserted text, in text order.
-    pub inserted: Vec<String>,
-    /// The new approved spans over the approved words after each insertion, in text order.
-    pub approved: Vec<String>,
+impl Written {
+    /// A write that changed nothing, at `version`.
+    fn nothing(version: Version) -> Self {
+        Self {
+            seq: None,
+            version,
+            demoted: Vec::new(),
+            span: None,
+            changes: Vec::new(),
+            gone: Vec::new(),
+            noted: Vec::new(),
+        }
+    }
 }
 
 /// What an edit does, by quote (D53.4). Quotes are matched in the base version, never the latest.
@@ -531,7 +634,7 @@ pub(crate) fn create_as(
             Ok(())
         })?;
         if let Some(update) = update {
-            seq = append_row(conn, meta, id, &uid, &update)?.seq();
+            seq = append_row(conn, meta, id, &uid, &update)?;
         }
     }
     Ok(DesignRow {
@@ -917,61 +1020,14 @@ fn store_row(
     Ok((rowid, seq))
 }
 
-/// A design update row stored **and logged** as an insert, so `jkb undo` reverts it — the proof
-/// [`finish`] and [`settle`] take before splitting a span. Its one constructor, [`logged::log`],
-/// writes that changelog entry, so the only way to hold one is to have logged a row; the rows a split
-/// writes are then taken back by the same undo as the row that made it. [`revert_update`]'s row is
-/// stored unlogged (the `undo` marker is its record) and so can never split: a split logged in an
-/// undo's own transaction was what a bare `jkb undo` took back next, instead of the change before it,
-/// and an approval undone after it left the split-off piece reading APPROVED (review round 1).
-mod logged {
-    use rusqlite::Connection;
-    use serde_json::Value;
-
-    use crate::changelog::{self, Entity};
-    use crate::store::WriteMeta;
-    use crate::Result;
-
-    /// See the module.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) struct Logged(i64);
-
-    impl Logged {
-        /// The row's seq.
-        pub(super) const fn seq(self) -> i64 {
-            self.0
-        }
-    }
-
-    /// Log the insert of update row `rowid` (seq `seq`, described by `after`).
-    pub(super) fn log(
-        conn: &Connection,
-        meta: &WriteMeta,
-        rowid: i64,
-        seq: i64,
-        after: &Value,
-    ) -> Result<Logged> {
-        changelog::upsert(
-            conn,
-            meta,
-            Entity::DesignUpdates,
-            &rowid.to_string(),
-            None,
-            Some(after),
-        )?;
-        Ok(Logged(seq))
-    }
-}
-use logged::Logged;
-
-/// Store `update` as the design's next row, logged so `jkb undo` reverts it.
+/// Store `update` as the design's next row, logged so `jkb undo` reverts it. Answers its seq.
 fn append_row(
     conn: &Connection,
     meta: &WriteMeta,
     design: ItemId,
     uid: &str,
     update: &[u8],
-) -> Result<Logged> {
+) -> Result<i64> {
     append_row_as(conn, meta, design, uid, update, false)
 }
 
@@ -984,15 +1040,22 @@ fn append_row_as(
     uid: &str,
     update: &[u8],
     split: bool,
-) -> Result<Logged> {
+) -> Result<i64> {
     let (rowid, seq) = store_row(conn, meta, design, uid, update)?;
     let mut after = json!({ "design": uid, "seq": seq, "bytes": update.len() });
     if split {
         after["split"] = json!(true);
     }
-    let row = logged::log(conn, meta, rowid, seq, &after)?;
+    changelog::upsert(
+        conn,
+        meta,
+        Entity::DesignUpdates,
+        &rowid.to_string(),
+        None,
+        Some(&after),
+    )?;
     compact_if_due(conn, meta, design)?;
-    Ok(row)
+    Ok(seq)
 }
 
 /// Make sure the design's live-update topic exists, and answer its name. Every design has one from
@@ -1068,41 +1131,78 @@ pub fn read(conn: &Connection, uid: &str) -> Result<DesignText> {
         .unwrap_or_default();
     let (doc, version) = load(conn, id)?;
     let spans = span_views(conn, id, &doc)?;
+    let text = doc.text();
+    let pending = by_change::pending(conn, id, (&doc, &doc))?;
+    let mut unapproved: Vec<Unapproved> = pending
+        .proposed
+        .into_iter()
+        .map(|(span, (start, end), edited)| Unapproved {
+            start,
+            end,
+            text: slice(&text, start, end),
+            edited,
+            span: Some(span),
+        })
+        .chain(pending.runs.into_iter().map(|(start, end)| Unapproved {
+            start,
+            end,
+            text: slice(&text, start, end),
+            edited: false,
+            span: None,
+        }))
+        .collect();
+    unapproved.sort_by_key(|u| (u.start, u.end));
     Ok(DesignText {
         uid: uid.to_owned(),
         title,
-        text: doc.text(),
+        text,
         version,
         spans,
+        unapproved,
     })
 }
 
 /// The text with each anchored span marked: `⟦<span> STATE⟧ … ⟦/<span>⟧`. Uncovered text is
-/// PROPOSED and carries no marker.
+/// PROPOSED and carries no marker. Inside a span, each pending change is marked where it is (D53.5):
+/// its added words as `⟦+⟧…⟦/+⟧` and its removed words, which the text no longer has, as
+/// `⟦-"…"⟧` (quoted as a Rust string literal) — so a quote for `jkb design edit` is the text with
+/// every marker taken out, the removed words with them.
 #[must_use]
 pub fn render(design: &DesignText) -> String {
     let text = &design.text;
-    // (byte, closes-first, marker): a span closing where another opens closes first. A span with no
-    // width is one marker pair, so its close cannot sort before its own open.
-    let mut marks: Vec<(usize, u8, String)> = Vec::new();
+    let mut out = String::with_capacity(text.len() + design.spans.len() * 48);
+    let mut at = 0usize;
+    // Spans come in text order (two at one offset in the order their words were). A span starting
+    // before the last one ended — overlapping, which no write makes — is drawn from where that one
+    // ended, so no text is written twice.
     for s in design.spans.iter().filter(|s| s.anchored) {
-        let open = format!("⟦{} {}⟧", s.uid, s.state.as_str());
-        let close = format!("⟦/{}⟧", s.uid);
-        let start = crdt::utf16_to_byte(text, s.start);
-        if s.end <= s.start {
-            marks.push((start, 1, format!("{open}{close}")));
-            continue;
+        let start = crdt::utf16_to_byte(text, s.start).max(at);
+        let end = crdt::utf16_to_byte(text, s.end).max(start);
+        out.push_str(&text[at..start]);
+        let _ = write!(out, "⟦{} {}⟧", s.uid, s.state.as_str());
+        if s.changes.is_empty() || start != crdt::utf16_to_byte(text, s.start) {
+            out.push_str(&text[start..end]);
+        } else {
+            let mut from = start;
+            for p in &s.pieces {
+                let (a, b) = (
+                    crdt::utf16_to_byte(text, p.start).max(from),
+                    crdt::utf16_to_byte(text, p.end),
+                );
+                out.push_str(&text[from..a]);
+                if p.removed {
+                    let _ = write!(out, "⟦-{:?}⟧", p.text);
+                } else if p.added && b > a {
+                    let _ = write!(out, "⟦+⟧{}⟦/+⟧", &text[a..b]);
+                } else {
+                    out.push_str(&text[a..b.max(a)]);
+                }
+                from = b.max(a);
+            }
+            out.push_str(&text[from..end.max(from)]);
         }
-        marks.push((start, 1, open));
-        marks.push((crdt::utf16_to_byte(text, s.end), 0, close));
-    }
-    marks.sort_by_key(|a| (a.0, a.1));
-    let mut out = String::with_capacity(text.len() + marks.len() * 24);
-    let mut at = 0;
-    for (byte, _, mark) in marks {
-        out.push_str(&text[at..byte]);
-        out.push_str(&mark);
-        at = byte;
+        let _ = write!(out, "⟦/{}⟧", s.uid);
+        at = end;
     }
     out.push_str(&text[at..]);
     out
@@ -1129,8 +1229,8 @@ pub fn state(conn: &Connection, uid: &str, since: Option<&[u8]>) -> Result<(Vec<
 /// bytes as sent: a peer's update may carry what the design already has, and `jkb undo` reverts the
 /// stored row. An update may also rewrite span anchors (the `spans` map is the document's); one that
 /// would make two spans overlap is refused, as [`add_span`] refuses one, and one that moves an
-/// approved span's anchors off its words demotes it ([`Crdt::pieces`]). Text it inserts strictly
-/// inside an approved span, and nothing else there, splits that span ([`SpanSplit`]).
+/// approved span's anchors off its words demotes it ([`Crdt::pieces`]). Text it writes inside
+/// approved text is a pending change ([`Change`]), settled as an edit's is ([`commit`]).
 ///
 /// # Errors
 /// Bytes that are not a Yjs v1 update, one that builds on changes this design does not have, or one
@@ -1147,40 +1247,60 @@ pub fn apply(conn: &Connection, meta: &WriteMeta, uid: &str, update: &[u8]) -> R
         ));
     }
     let Some(delta) = delta else {
-        return Ok(Written {
-            seq: None,
-            version,
-            demoted: Vec::new(),
-            span: None,
-            split: Vec::new(),
-        });
+        return Ok(Written::nothing(version));
     };
-    let row = append_row(conn, meta, id, uid, &delta)?;
-    finish(conn, meta, (id, uid), &doc, &before, row, None)
+    commit(
+        conn,
+        meta,
+        (id, uid),
+        &doc,
+        &before,
+        delta,
+        Write::Edit(None),
+    )
 }
 
-/// What a write is checked against afterwards ([`finish`]): the span pairs that already overlapped,
-/// and the spans whose approval held.
+/// What a write is checked against afterwards ([`commit`]): the span pairs that already overlapped,
+/// the spans whose approval held, the steps already changed since staged, and the pending changes.
 struct Before {
     overlaps: BTreeSet<(String, String)>,
     held: Vec<String>,
+    marked: BTreeSet<String>,
+    changes: BTreeSet<String>,
 }
 
-/// The pairs of a design's spans whose ranges overlap in `doc`, each pair in uid order. A span with
-/// no width overlaps nothing.
+impl Before {
+    /// A write checked against nothing: every overlap, demotion, change and mark it finds is new.
+    fn none() -> Self {
+        Self {
+            overlaps: BTreeSet::new(),
+            held: Vec::new(),
+            marked: BTreeSet::new(),
+            changes: BTreeSet::new(),
+        }
+    }
+}
+
+/// The pairs of a design's spans whose ranges overlap in `doc`, each pair in uid order.
+///
+/// A span with no width — an approved span whose words are all removed, pending — sits at one
+/// point, where its removed words are: it overlaps a span whose range holds that point strictly
+/// inside, so no span is made (or approved) over a pending removal, and nothing else.
 fn overlaps(doc: &Crdt, items: &[SpanItem]) -> BTreeSet<(String, String)> {
     let ranges: Vec<(&str, u32, u32)> = items
         .iter()
-        .filter_map(|s| {
-            doc.range(&s.uid)
-                .filter(|(a, b)| a < b)
-                .map(|(a, b)| (s.uid.as_str(), a, b))
-        })
+        .filter_map(|s| doc.range(&s.uid).map(|(a, b)| (s.uid.as_str(), a, b)))
         .collect();
+    let crosses = |(s, e): (u32, u32), (os, oe): (u32, u32)| match (s < e, os < oe) {
+        (true, true) => s < oe && os < e,
+        (false, true) => os < s && s < oe,
+        (true, false) => s < os && os < e,
+        (false, false) => false,
+    };
     let mut out = BTreeSet::new();
     for (i, (u, s, e)) in ranges.iter().enumerate() {
         for (v, os, oe) in &ranges[i + 1..] {
-            if s < oe && os < e {
+            if crosses((*s, *e), (*os, *oe)) {
                 let (a, b) = if u < v { (u, v) } else { (v, u) };
                 out.insert(((*a).to_owned(), (*b).to_owned()));
             }
@@ -1190,7 +1310,7 @@ fn overlaps(doc: &Crdt, items: &[SpanItem]) -> BTreeSet<(String, String)> {
 }
 
 /// Refuse a document in which two spans overlap that did not in `before`. Every writer of a row
-/// that can move an anchor asks it: [`finish`] for the edits and merges, [`revert_update`] for an
+/// that can move an anchor asks it: [`commit`] for the edits and merges, [`revert_update`] for an
 /// undo — which once skipped it, so undoing an anchor-shrinking update laid a span back over a
 /// neighbour added since.
 fn refuse_new_overlaps(
@@ -1207,252 +1327,527 @@ fn refuse_new_overlaps(
     }
 }
 
-/// What [`finish`] compares a write against, read from the document before it. Only spans with an
+/// What [`commit`] compares a write against, read from the document before it. Only spans with an
 /// approval are diffed — the costly part — so a design with none approved pays for none.
 fn before_write(conn: &Connection, design: ItemId, doc: &Crdt) -> Result<Before> {
     let items = span_items(conn, design)?;
-    let mut held = Vec::new();
+    let mut before = Before {
+        overlaps: overlaps(doc, &items),
+        ..Before::none()
+    };
     if items.iter().any(SpanItem::has_approval) {
         let text = doc.text();
         for span in items.iter().filter(|s| s.has_approval()) {
-            if view(conn, span, doc, &text)?.state != SpanState::Proposed {
-                held.push(span.uid.clone());
+            let (view, _) = view_full(conn, span, doc, &text)?;
+            if view.state != SpanState::Proposed {
+                before.held.push(span.uid.clone());
+                if !view.changes.is_empty() {
+                    before.marked.extend(view.steps.iter().cloned());
+                }
+                before.changes.extend(view.changes.iter().map(change_key));
             }
         }
     }
-    Ok(Before {
-        overlaps: overlaps(doc, &items),
-        held,
-    })
+    Ok(before)
 }
 
-/// The answer to a write that merged `doc`: its version, the spans it split, and the spans it
-/// demoted.
+/// What tells a change apart for [`Written::changes`]: its span, first word and text — a change
+/// this write left as it was is not listed again.
+fn change_key(c: &Change) -> String {
+    format!("{}|{}|{:?}|{:?}", c.span, c.word, c.removed, c.added)
+}
+
+/// How a write reached [`commit`].
+enum Write {
+    /// An edit, a peer's update or a span made (`Some(uid)`): the row is logged, so `jkb undo`
+    /// reverts it.
+    Edit(Option<String>),
+    /// A [`tree::split`]'s removal of its sections: logged, and marked so `jkb undo` refuses it.
+    Split,
+}
+
+/// Store a write that merged `update` into `doc`, and answer it.
+///
+/// In the same row, before it is stored, the write's anchors are settled ([`settle_anchors`]): an
+/// approved span is widened over the text the write put in place of its first or last words (the
+/// edge rule), and a span the write left covering nothing, with no pending removal of approved
+/// words, is gone — its anchors here, its item after.
 ///
 /// **Spans do not overlap**, however the write reached the document: a pair overlapping now that
 /// did not before refuses the write (the transaction rolls back, row and announcement with it),
 /// through [`refuse_new_overlaps`] — which [`revert_update`] asks too, for `jkb undo`.
 ///
-/// **An insertion splits an approved span** ([`settle`]), in this same write, so an edit and a
-/// peer's `design.apply` split alike. `row` is the [`Logged`] row the write stored: a split needs
-/// one, which is why `jkb undo` (whose row is not logged) never splits.
-fn finish(
+/// **A change inside staged text reaches the plan** (D53.5): each step this write first marked
+/// changed since staged has its open tasks told ([`note_changed_steps`]).
+fn commit(
     conn: &Connection,
     meta: &WriteMeta,
     (id, uid): (ItemId, &str),
     doc: &Crdt,
     before: &Before,
-    row: Logged,
-    span: Option<String>,
+    update: Vec<u8>,
+    how: Write,
 ) -> Result<Written> {
-    let (items, split) = settle(conn, meta, (id, uid), doc, before, row)?;
-    let text = doc.text();
-    let mut demoted = Vec::new();
-    for span in items.iter().filter(|s| before.held.contains(&s.uid)) {
-        if view(conn, span, doc, &text)?.state == SpanState::Proposed {
-            demoted.push(span.uid.clone());
-        }
+    let items = span_items(conn, id)?;
+    let inserted = insertions(&update)?;
+    let (anchors, gone) = settle_anchors(conn, doc, &items, &inserted, true)?;
+    let stored = match anchors {
+        Some(a) => merge_updates(&update, &a)?,
+        None => update,
+    };
+    let (seq, span) = match how {
+        Write::Edit(span) => (append_row(conn, meta, id, uid, &stored)?, span),
+        Write::Split => (append_row_as(conn, meta, id, uid, &stored, true)?, None),
+    };
+    for g in &gone {
+        item::remove(conn, meta, g.id, true)?;
     }
+    let items = span_items(conn, id)?;
+    refuse_new_overlaps(doc, &items, &before.overlaps)?;
+    let analysed = analyse_items(conn, id, doc, items)?;
+    let demoted = analysed
+        .iter()
+        .filter(|a| before.held.contains(&a.item.uid) && a.view.state == SpanState::Proposed)
+        .map(|a| a.item.uid.clone())
+        .collect();
+    let changes: Vec<Change> = analysed
+        .iter()
+        .flat_map(|a| a.view.changes.iter())
+        .filter(|c| !before.changes.contains(&change_key(c)))
+        .cloned()
+        .collect();
+    let noted = note_changed_steps(conn, meta, uid, &before.marked, &analysed)?;
     Ok(Written {
-        seq: Some(row.seq()),
+        seq: Some(seq),
         version: Version {
             seq: newest_seq(conn, id)?,
             state_vector: doc.state_vector(),
         },
         demoted,
         span,
-        split,
+        changes,
+        gone: gone.into_iter().map(|g| g.uid.clone()).collect(),
+        noted,
     })
 }
 
-/// What a write that stored the logged row `row` asks once the row is in `doc`: refuse a new overlap
-/// ([`refuse_new_overlaps`]), then split each approved span the write inserted text strictly inside
-/// ([`split_insertions`]), and ask the overlap rule again over the spans the split made. Answers the
-/// design's span items after it, and the splits.
+/// The ids an update inserts.
+fn insertions(update: &[u8]) -> Result<yrs::IdSet> {
+    use yrs::updates::decoder::Decode as _;
+    let update =
+        yrs::Update::decode_v1(update).map_err(|e| invalid(format!("not a Yjs v1 update: {e}")))?;
+    Ok(update.insertions(true))
+}
+
+/// Two updates as one, so a write and the anchors it settles are one row — undone together.
+fn merge_updates(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
+    yrs::merge_updates_v1([a, b]).map_err(|e| invalid(format!("cannot merge the updates: {e}")))
+}
+
+/// Settle the anchors of a write that `inserted` these ids into `doc`, as one more update applied
+/// to `doc` (`None` when nothing moves), and answer the spans that are gone.
 ///
-/// `row` is what makes the split's rows belong to an undoable write: they are logged in the same
-/// transaction as it, so `jkb undo` of the write takes them back with it. [`revert_update`] holds no
-/// [`Logged`] row and cannot call this — `jkb undo` never splits; the words it puts back are new
-/// characters and demote the span holding them.
-fn settle(
+/// - **The edge rule** ([`Crdt::widened`]): an approved span whose first or last words the write
+///   replaced is widened over the replacement, which a Yjs insertion lands just outside its
+///   anchors. Never over another span's text.
+/// - **A span that covers nothing is gone** (with `clear`): one anchored over no character and with
+///   no pending removal of approved words — never approved, or its approval no longer held — loses
+///   its anchors here and its item in [`commit`], so a passage moved or deleted away leaves no
+///   empty span. An approved span emptied stays, at no width, as its own pending removal.
+///
+/// [`revert_update`] asks it without `clear`: `jkb undo` widens (the words it puts back are new
+/// characters, and must land inside the span they were taken from for the one rule to read them
+/// back as approved) but removes no item — its row is unlogged, and an item it removed would sit in
+/// the undo's own transaction for the next bare `jkb undo` to take back.
+fn settle_anchors<'a>(
     conn: &Connection,
-    meta: &WriteMeta,
-    (id, uid): (ItemId, &str),
     doc: &Crdt,
-    before: &Before,
-    _row: Logged,
-) -> Result<(Vec<SpanItem>, Vec<SpanSplit>)> {
-    let items = span_items(conn, id)?;
-    refuse_new_overlaps(doc, &items, &before.overlaps)?;
-    let split = split_insertions(conn, meta, (id, uid), doc, &items, &before.held)?;
-    if split.is_empty() {
-        return Ok((items, split));
-    }
-    let items = span_items(conn, id)?;
-    refuse_new_overlaps(doc, &items, &before.overlaps)?;
-    Ok((items, split))
-}
-
-/// Whether an approved span's pieces against its approval are an insertion and nothing else: its
-/// anchors still on its approved words, no approved word removed, approved words first and last
-/// (text typed at an edge is outside the span, so this is "strictly inside"), and some text added.
-/// Anything else — a word removed or replaced as well, anchors moved — demotes the span whole and
-/// does not split it.
-fn insertion_only(pieces: &[Piece], displaced: bool) -> bool {
-    !displaced
-        && pieces
-            .first()
-            .is_some_and(|p| p.kind == PieceKind::Approved)
-        && pieces.last().is_some_and(|p| p.kind == PieceKind::Approved)
-        && pieces.iter().all(|p| p.kind != PieceKind::Removed)
-        && pieces.iter().any(|p| p.kind == PieceKind::Added)
-}
-
-/// One approved span an insertion splits: its attestation, and its pieces, each with the uid of the
-/// span that will hold it (the span's own for the first).
-struct SplitPlan<'a> {
-    span: &'a SpanItem,
-    attested: yrs::Snapshot,
-    pieces: Vec<(String, Piece)>,
-}
-
-/// Split each span in `held` (its approval held before this write) whose words this write added to
-/// and did nothing else to ([`insertion_only`]), as [`SpanSplit`] says: one anchor update re-anchors
-/// the span over its first approved piece and anchors a new span over every later piece; each new
-/// span is an item contained in the design, an approved one with a copy of the approval narrowed to
-/// its own words ([`Crdt::attest_within`]) and of the span's `stages` edges. Every row is logged, so
-/// `jkb undo` of the write takes the split back with it and the span is whole again.
-fn split_insertions(
-    conn: &Connection,
-    meta: &WriteMeta,
-    (id, uid): (ItemId, &str),
-    doc: &Crdt,
-    items: &[SpanItem],
-    held: &[String],
-) -> Result<Vec<SpanSplit>> {
-    let mut plans = Vec::new();
-    for span in items.iter().filter(|s| held.contains(&s.uid)) {
-        let Some(attested) = span.attested() else {
+    items: &'a [SpanItem],
+    inserted: &yrs::IdSet,
+    clear: bool,
+) -> Result<(Option<Vec<u8>>, Vec<&'a SpanItem>)> {
+    let text = doc.text();
+    // What each span holds as the widenings are chosen: its range, widened once one is chosen. A
+    // run of inserted text goes to one span only — two spans emptied side by side both reach for
+    // the replacement written in their place (review round 1).
+    let mut held: Vec<(&str, u32, u32)> = items
+        .iter()
+        .filter_map(|s| doc.range(&s.uid).map(|(a, b)| (s.uid.as_str(), a, b)))
+        .collect();
+    // Each span's reach: `(span, start widened to, end widened to)`, and the spans that cover
+    // nothing with nothing pending.
+    let mut reach: Vec<(&str, u32, u32)> = Vec::new();
+    let mut empty: Vec<&SpanItem> = Vec::new();
+    for span in items {
+        let Some((s, e)) = doc.range(&span.uid) else {
             continue;
         };
-        let Some(Pieces { pieces, displaced }) = doc.pieces(&span.uid, &attested)? else {
-            continue;
-        };
-        if !insertion_only(&pieces, displaced) {
-            continue;
+        let (view, raw) = view_full(conn, span, doc, &text)?;
+        if view.state != SpanState::Proposed && !inserted.is_empty() {
+            if let Some(attested) = span.attested() {
+                if let Some((a, b)) = doc.widened(&span.uid, &attested, inserted)? {
+                    reach.push((&span.uid, a.min(s), b.max(e)));
+                }
+            }
         }
-        let mut named = Vec::with_capacity(pieces.len());
-        for (i, piece) in pieces.into_iter().enumerate() {
-            let holder = if i == 0 {
-                span.uid.clone()
-            } else {
-                mint("span", "")?
+        if s >= e && raw.is_empty() {
+            empty.push(span);
+        }
+    }
+    // Text before a span's first removed word is claimed first, then text after a last one: an
+    // undo puts a span's first words back just before their tombstones, which is also just after
+    // an emptied neighbour's — the words are the span's whose edge they were taken from.
+    for start_edge in [true, false] {
+        let mut wants: Vec<(&str, u32, u32)> = Vec::new();
+        for (uid, a, b) in &reach {
+            let Some((_, s, e)) = held.iter().find(|(u, _, _)| u == uid) else {
+                continue;
             };
-            named.push((holder, piece));
+            let (x, y) = if start_edge { (*a, *s) } else { (*e, *b) };
+            if x < y {
+                wants.push((uid, x, y));
+            }
         }
-        plans.push(SplitPlan {
-            span,
-            attested,
-            pieces: named,
-        });
+        for (uid, x, y) in wants {
+            let Some(h) = held.iter().position(|(u, _, _)| *u == uid) else {
+                continue;
+            };
+            let (_, s, e) = held[h];
+            if x >= y {
+                continue;
+            }
+            let (ns, ne) = if start_edge { (x, e) } else { (s, y) };
+            let clear_of_others = held.iter().all(|(u, os, oe)| {
+                *u == uid
+                    || if os < oe {
+                        *oe <= x || *os >= y
+                    } else {
+                        // Another span at a point — an emptied neighbour, its removed words
+                        // there: never strictly inside the range the span would cover.
+                        *os <= ns || *os >= ne
+                    }
+            });
+            if clear_of_others {
+                held[h] = (uid, ns, ne);
+            }
+        }
     }
-    if plans.is_empty() {
-        return Ok(Vec::new());
+    let mut widen: Vec<(&str, Option<u32>, Option<u32>)> = Vec::new();
+    for span in items {
+        let (Some((s, e)), Some((_, hs, he))) = (
+            doc.range(&span.uid),
+            held.iter().find(|(u, _, _)| *u == span.uid),
+        ) else {
+            continue;
+        };
+        if (*hs, *he) != (s, e) {
+            widen.push((
+                &span.uid,
+                (*hs != s).then_some(*hs),
+                (*he != e).then_some(*he),
+            ));
+        }
+    }
+    let gone: Vec<&SpanItem> = if clear {
+        empty
+            .into_iter()
+            .filter(|span| {
+                held.iter()
+                    .find(|(u, _, _)| *u == span.uid)
+                    .is_some_and(|(_, hs, he)| hs >= he)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if widen.is_empty() && gone.is_empty() {
+        return Ok((None, gone));
     }
     let ((), update) = doc.change(|txn, body, anchors| {
-        for plan in &plans {
-            for (holder, piece) in &plan.pieces {
-                Crdt::anchor(txn, body, anchors, holder, piece.start, piece.end)?;
-            }
+        for (uid, a, b) in &widen {
+            Crdt::set_edges(txn, body, anchors, uid, *a, *b)?;
+        }
+        for span in &gone {
+            anchors.remove(txn, &span.uid);
         }
         Ok(())
     })?;
-    let update = update.ok_or_else(|| invalid("splitting the spans wrote nothing"))?;
-    append_row(conn, meta, id, uid, &update)?;
-    let mut position = i64::try_from(containment::children(conn, id)?.len()).unwrap_or(i64::MAX);
-    plans
-        .iter()
-        .map(|plan| write_split(conn, meta, id, doc, plan, &mut position))
+    Ok((update, gone))
+}
+
+/// What one stored update row did: the characters it inserted and the ones it deleted.
+struct RowEffect {
+    inserted: yrs::IdSet,
+    deleted: yrs::IdSet,
+}
+
+/// Each update row the design still holds, read for what it did — what [`pair_moves`] asks which
+/// write removed a span's words. Rows folded into a compaction are gone, and a move made in one is
+/// no longer paired: its two halves are reviewed apart.
+fn row_effects(conn: &Connection, design: ItemId) -> Result<Vec<RowEffect>> {
+    use yrs::updates::decoder::Decode as _;
+    let mut stmt = conn
+        .prepare_cached("SELECT update_v1 FROM design_updates WHERE design_id = ?1 ORDER BY seq")?;
+    let rows = stmt
+        .query_map([design.get()], |r| r.get::<_, Vec<u8>>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.iter()
+        .map(|bytes| {
+            let update = yrs::Update::decode_v1(bytes)
+                .map_err(|e| invalid(format!("not a Yjs v1 update: {e}")))?;
+            Ok(RowEffect {
+                inserted: update.insertions(true),
+                deleted: update.delete_set().clone(),
+            })
+        })
         .collect()
 }
 
-/// The item writes of one [`SplitPlan`], its anchors already written: the span's approval narrowed
-/// to its first piece, and an item per later piece — contained in design `id` from `position` on,
-/// an approved one carrying the narrowed approval and the span's `stages` edges.
-fn write_split(
-    conn: &Connection,
-    meta: &WriteMeta,
-    id: ItemId,
-    doc: &Crdt,
-    plan: &SplitPlan<'_>,
-    position: &mut i64,
-) -> Result<SpanSplit> {
-    let span = plan.span;
-    let approval = span
-        .approval()
-        .cloned()
-        .ok_or_else(|| invalid(format!("span {} lost its approval", span.uid)))?;
-    let steps = stages_of(conn, span.id)?;
-    let mut split = SpanSplit {
-        span: span.uid.clone(),
-        inserted: Vec::new(),
-        approved: Vec::new(),
-    };
-    for (holder, piece) in &plan.pieces {
-        let mut metadata = span.metadata.clone();
-        let Some(obj) = metadata.as_object_mut() else {
-            return Err(invalid(format!(
-                "span {} has metadata that is not an object",
-                span.uid
-            )));
-        };
-        let approved = piece.kind == PieceKind::Approved;
-        if approved {
-            let words = doc.attest_within(&plan.attested, piece.start, piece.end)?;
-            let mut narrowed = approval.clone();
-            if let Some(a) = narrowed.as_object_mut() {
-                a.insert(
-                    "attested".to_owned(),
-                    Value::String(STANDARD.encode(crdt::encode_snapshot(&words))),
-                );
-            }
-            obj.insert("approval".to_owned(), narrowed);
-        } else {
-            obj.remove("approval");
-        }
-        if *holder == span.uid {
-            set_metadata(conn, meta, span.id, &metadata)?;
-            continue;
-        }
-        obj.insert("split_from".to_owned(), Value::String(span.uid.clone()));
-        let new_id = item::upsert(
-            conn,
-            meta,
-            &item::NewItem {
-                uid: holder.clone(),
-                kind: SPAN_KIND.to_owned(),
-                content: None,
-                content_hash: None,
-                mime: None,
-            },
-        )?;
-        set_metadata(conn, meta, new_id, &metadata)?;
-        containment::contain(conn, meta, new_id, id, *position)?;
-        *position = position.saturating_add(1);
-        if approved {
-            for (step, props) in &steps {
-                edge::link(conn, meta, new_id, *step, EdgeType::Stages, Some(props))?;
-            }
-            split.approved.push(holder.clone());
-        } else {
-            split.inserted.push(holder.clone());
-        }
-    }
-    Ok(split)
+/// The other half of a pending change that is half of a move.
+#[derive(Clone)]
+enum Partner {
+    /// A pending change: `(index of its span in the analysis, index of the change in its raw)`.
+    Change(usize, usize),
+    /// Text no span covers, as `(start, end, its ids, its first id)`.
+    Uncovered(u32, u32, yrs::IdSet, yrs::ID),
 }
 
-/// The `stages` edges out of a span, as (destination, props) — what a split copies to each approved
-/// piece, so STAGED and IMPLEMENTED derive alike for every piece of the approved words.
+/// **A move is one change** (D53.5): a pending removal of approved words whose words one write
+/// deleted, paired with a run of text that same write inserted, unbroken and spelling the same
+/// words — where the words went. The insertion is a pending change of an approved span (nothing
+/// else in it) or text no span covers; anywhere else, there is no pair. The pairing is derived, never
+/// stored, so it lapses the moment either half is edited: a word more removed beside the removal,
+/// or the moved text touched, and the two are reviewed apart.
+fn pair_moves(
+    conn: &Connection,
+    design: ItemId,
+    doc: &Crdt,
+    analysed: &mut [Analysed],
+) -> Result<()> {
+    let removals: Vec<(usize, usize)> = analysed
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| {
+            a.raw
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.added.is_empty())
+                .map(move |(k, _)| (i, k))
+        })
+        .collect();
+    if removals.is_empty() {
+        return Ok(());
+    }
+    let effects = row_effects(conn, design)?;
+    let visible = doc.visible_runs()?;
+    let mut taken: Vec<yrs::ID> = Vec::new();
+    let mut pairs: Vec<((usize, usize), Partner)> = Vec::new();
+    for (i, k) in removals {
+        let removal = &analysed[i].raw[k];
+        let Some(write) = effects
+            .iter()
+            .find(|w| crdt::no_ids(&removal.removed.diff(&w.deleted)))
+        else {
+            continue;
+        };
+        for (start, end, ids, first, text) in inserted_runs(&visible, &write.inserted) {
+            if text != removal.removed_text || taken.contains(&first) {
+                continue;
+            }
+            // The span whose text the insertion is in — or one emptied at a point strictly inside
+            // it, which would leave the moved text holding another span's pending removal.
+            let holder = analysed.iter().position(|a| {
+                let (s, e) = (a.view.start, a.view.end);
+                a.view.anchored
+                    && if s < e {
+                        s < end && start < e
+                    } else {
+                        start < s && s < end
+                    }
+            });
+            let partner = match holder {
+                None => Partner::Uncovered(start, end, ids, first),
+                Some(j) => {
+                    let Some(m) = analysed[j]
+                        .raw
+                        .iter()
+                        .position(|c| c.removed.is_empty() && crdt::same_ids(&c.added, &ids))
+                    else {
+                        continue;
+                    };
+                    if analysed[j].view.start > start || analysed[j].view.end < end {
+                        continue;
+                    }
+                    Partner::Change(j, m)
+                }
+            };
+            taken.push(first);
+            pairs.push(((i, k), partner));
+            break;
+        }
+    }
+    for ((i, k), partner) in pairs {
+        let from = analysed[i].view.changes[k].clone();
+        let to = match &partner {
+            Partner::Change(j, m) => {
+                let dest = &mut analysed[*j].view.changes[*m];
+                dest.moved = Some(MoveEnd {
+                    span: Some(from.span.clone()),
+                    word: from.word.clone(),
+                    start: from.start,
+                    end: from.end,
+                });
+                analysed[*j].partners_set(*m, Partner::Change(i, k));
+                let dest = &analysed[*j].view.changes[*m];
+                MoveEnd {
+                    span: Some(dest.span.clone()),
+                    word: dest.word.clone(),
+                    start: dest.start,
+                    end: dest.end,
+                }
+            }
+            Partner::Uncovered(start, end, _, first) => MoveEnd {
+                span: None,
+                word: crdt::word_of(first),
+                start: *start,
+                end: *end,
+            },
+        };
+        analysed[i].view.changes[k].moved = Some(to);
+        analysed[i].partners_set(k, partner);
+    }
+    Ok(())
+}
+
+impl Analysed {
+    /// Record `partner` as the other half of change `k`.
+    fn partners_set(&mut self, k: usize, partner: Partner) {
+        if self.partners.len() < self.raw.len() {
+            self.partners.resize(self.raw.len(), None);
+        }
+        self.partners[k] = Some(partner);
+    }
+
+    /// The other half of change `k`, when it is half of a move.
+    fn partner(&self, k: usize) -> Option<&Partner> {
+        self.partners.get(k).and_then(Option::as_ref)
+    }
+}
+
+/// The maximal runs of visible text whose every character is in `inserted`, as
+/// `(start, end, ids, first id, text)` in text order.
+fn inserted_runs(
+    visible: &[(u32, yrs::ID, String)],
+    inserted: &yrs::IdSet,
+) -> Vec<(u32, u32, yrs::IdSet, yrs::ID, String)> {
+    let mut out: Vec<(u32, u32, yrs::IdSet, yrs::ID, String)> = Vec::new();
+    let mut open = false;
+    for (at, first, text) in visible {
+        let mut unit = 0u32;
+        for c in text.chars() {
+            let id = yrs::ID::new(first.client, first.clock + unit);
+            // A char is one or two UTF-16 units.
+            let len = if c.len_utf16() == 2 { 2 } else { 1 };
+            if inserted.contains(&id) {
+                if !open {
+                    out.push((at + unit, at + unit, yrs::IdSet::new(), id, String::new()));
+                    open = true;
+                }
+                if let Some(run) = out.last_mut() {
+                    run.1 = at + unit + len;
+                    run.2.insert(id, len);
+                    run.4.push(c);
+                }
+            } else {
+                open = false;
+            }
+            unit += len;
+        }
+    }
+    out
+}
+
+/// The open tasks under step `root`, at any depth, as `(id, uid)`.
+fn open_tasks_under_step(conn: &Connection, root: ItemId) -> Result<Vec<(ItemId, String)>> {
+    let mut stmt = conn.prepare_cached(concat!(
+        "WITH RECURSIVE under(id) AS (
+             SELECT child_item_id FROM containment WHERE parent_item_id = ?1
+             UNION
+             SELECT c.child_item_id FROM containment c JOIN under u ON c.parent_item_id = u.id
+         )
+         SELECT i.id, i.uid FROM under u JOIN items i ON i.id = u.id
+          WHERE i.kind = 'task' AND (i.status IS NULL OR i.status NOT IN ",
+        jkb_types::sql_terminal_list!(),
+        ") ORDER BY i.uid",
+    ))?;
+    let rows = stmt
+        .query_map([root.get()], |r| {
+            Ok((ItemId::new(r.get(0)?), r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// **A change inside staged text reaches the plan** (D53.5): each step the write first marked
+/// changed since staged (marked in `analysed`, not in `before`) has every open task under it told,
+/// by a note appended to the task naming the design and the changes. A step already marked is not
+/// noted again, so an editor typing into staged text tells each task once. Answers the tasks noted.
+///
+/// The note is one line built from uids and plain words — no checkbox, no blank line, and none of
+/// the `!`, `@`, `#`, `^` or `+` a task line reads as a modifier — so appending it to a task synced
+/// to a tasks file round-trips.
+fn note_changed_steps(
+    conn: &Connection,
+    meta: &WriteMeta,
+    design: &str,
+    before: &BTreeSet<String>,
+    analysed: &[Analysed],
+) -> Result<Vec<String>> {
+    let mut words: std::collections::BTreeMap<&str, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for a in analysed
+        .iter()
+        .filter(|a| a.view.state != SpanState::Proposed && !a.view.changes.is_empty())
+    {
+        for step in a.view.steps.iter().filter(|s| !before.contains(*s)) {
+            words.entry(step.as_str()).or_default().extend(
+                a.view
+                    .changes
+                    .iter()
+                    .map(|c| format!("{} {}", c.span, c.word)),
+            );
+        }
+    }
+    let mut noted = Vec::new();
+    for (step_uid, changes) in words {
+        let Some(step) = item::id_for_uid(conn, step_uid)? else {
+            continue;
+        };
+        let note = format!(
+            "Design change: {design} has a proposed change ({}) in the text step {step_uid} \
+             stages. It is not approved yet, so build on the approved text, and re-read the \
+             design with jkb design cat {design} once it is approved or sent back.",
+            changes.join(", ")
+        );
+        for (task, task_uid) in open_tasks_under_step(conn, step)? {
+            item::edit_content(
+                conn,
+                meta,
+                task,
+                &item::ContentEdit::Append(&note),
+                None,
+                &|_| None,
+            )?;
+            if !noted.contains(&task_uid) {
+                noted.push(task_uid);
+            }
+        }
+    }
+    Ok(noted)
+}
+
+/// The `stages` edges out of a span, as (destination, props) — what a moved passage's new span
+/// copies, so it stays staged where it was.
 fn stages_of(conn: &Connection, span: ItemId) -> Result<Vec<(ItemId, Value)>> {
     let mut stmt = conn.prepare_cached(
         "SELECT dst_item_id, props FROM edges WHERE src_item_id = ?1 AND type = ?2 ORDER BY id",
@@ -1586,20 +1981,21 @@ pub fn edit(
         ));
     }
     let Some(update) = update else {
-        return Ok(Written {
-            seq: None,
-            version: Version {
-                seq: newest_seq(conn, id)?,
-                state_vector: now.state_vector(),
-            },
-            demoted: Vec::new(),
-            span: None,
-            split: Vec::new(),
-        });
+        return Ok(Written::nothing(Version {
+            seq: newest_seq(conn, id)?,
+            state_vector: now.state_vector(),
+        }));
     };
     now.apply(&update)?;
-    let row = append_row(conn, meta, id, uid, &update)?;
-    finish(conn, meta, (id, uid), &now, &before, row, None)
+    commit(
+        conn,
+        meta,
+        (id, uid),
+        &now,
+        &before,
+        update,
+        Write::Edit(None),
+    )
 }
 
 /// Make a span over the quote (matched in `base`), to be approved by `reviewer`.
@@ -1650,27 +2046,48 @@ fn span_over(
         doc.change(|txn, body, spans| Crdt::anchor(txn, body, spans, &span, s, e))?;
     let update = update.ok_or_else(|| invalid("the span wrote nothing"))?;
     now.apply(&update)?;
+    new_span_item(
+        conn,
+        meta,
+        id,
+        &span,
+        &json!({ "design": uid, "reviewer": reviewer.as_str() }),
+    )?;
+    commit(
+        conn,
+        meta,
+        (id, uid),
+        &now,
+        &before,
+        update,
+        Write::Edit(Some(span)),
+    )
+}
+
+/// The item a new span of design `design` is mirrored to, contained in the design after its other
+/// children, with `metadata`.
+fn new_span_item(
+    conn: &Connection,
+    meta: &WriteMeta,
+    design: ItemId,
+    span: &str,
+    metadata: &Value,
+) -> Result<ItemId> {
     let span_id = item::upsert(
         conn,
         meta,
         &item::NewItem {
-            uid: span.clone(),
+            uid: span.to_owned(),
             kind: SPAN_KIND.to_owned(),
             content: None,
             content_hash: None,
             mime: None,
         },
     )?;
-    set_metadata(
-        conn,
-        meta,
-        span_id,
-        &json!({ "design": uid, "reviewer": reviewer.as_str() }),
-    )?;
-    let position = i64::try_from(containment::children(conn, id)?.len()).unwrap_or(i64::MAX);
-    containment::contain(conn, meta, span_id, id, position)?;
-    let row = append_row(conn, meta, id, uid, &update)?;
-    finish(conn, meta, (id, uid), &now, &before, row, Some(span))
+    set_metadata(conn, meta, span_id, metadata)?;
+    let position = i64::try_from(containment::children(conn, design)?.len()).unwrap_or(i64::MAX);
+    containment::contain(conn, meta, span_id, design, position)?;
+    Ok(span_id)
 }
 
 /// Replace an item's `metadata`, logged so `jkb undo` puts the old one back.
@@ -1724,12 +2141,14 @@ impl SpanItem {
     }
 }
 
-/// Whether a span's approval holds now: it has one, none of its words changed or moved, and it is
-/// anchored over at least one character. **The one predicate** behind a span's derived state
-/// ([`view`]) and the gate on staging it ([`stage`]) — two hand-copied versions once disagreed, and
-/// `stage` took an unanchored span whose state read PROPOSED.
-fn approval_holds(approved: bool, demoted: bool, range: Option<(u32, u32)>) -> bool {
-    approved && !demoted && range.is_some_and(|(s, e)| s < e)
+/// Whether a span's approval holds now: it has one, its anchors were not moved off its words
+/// (`demoted`), and it `covers` something — at least one character, or, emptied, the pending
+/// removal of the words it had. A pending change does not end it (D53.5). **The one predicate**
+/// behind a span's derived state ([`view`]) and the gate on staging it ([`stage`]) — two
+/// hand-copied versions once disagreed, and `stage` took an unanchored span whose state read
+/// PROPOSED.
+fn approval_holds(approved: bool, demoted: bool, covers: bool) -> bool {
+    approved && !demoted && covers
 }
 
 fn span_item(conn: &Connection, uid: &str) -> Result<(SpanItem, ItemId, String)> {
@@ -1857,15 +2276,56 @@ fn approved_state(
     Ok((state, steps.into_iter().map(|(_, uid)| uid).collect()))
 }
 
-/// Each span's view against `doc`, in text order (unanchored spans last).
+/// Each span's view against `doc`, in text order (unanchored spans last), moves paired.
 fn span_views(conn: &Connection, design: ItemId, doc: &Crdt) -> Result<Vec<SpanView>> {
-    let text = doc.text();
-    let mut views = span_items(conn, design)?
+    Ok(analyse(conn, design, doc)?
         .into_iter()
-        .map(|span| view(conn, &span, doc, &text))
-        .collect::<Result<Vec<_>>>()?;
-    views.sort_by_key(|v| (!v.anchored, v.start, v.end));
-    Ok(views)
+        .map(|a| a.view)
+        .collect())
+}
+
+/// One span read against the document: its item, its view, and its pending changes with their
+/// words' ids ([`RawChange`]), in the order of [`SpanView::changes`].
+struct Analysed {
+    item: SpanItem,
+    view: SpanView,
+    raw: Vec<RawChange>,
+    /// The other half of each change that is half of a move, by its index in `raw` ([`pair_moves`]).
+    partners: Vec<Option<Partner>>,
+}
+
+/// Every span of design `design` read against `doc`, in text order (unanchored spans last; two at
+/// one offset — emptied spans side by side — in the order their words were), each pending removal
+/// paired with the insertion one write moved its words to ([`pair_moves`]).
+fn analyse(conn: &Connection, design: ItemId, doc: &Crdt) -> Result<Vec<Analysed>> {
+    analyse_items(conn, design, doc, span_items(conn, design)?)
+}
+
+/// [`analyse`] over `items`, the design's span items.
+fn analyse_items(
+    conn: &Connection,
+    design: ItemId,
+    doc: &Crdt,
+    items: Vec<SpanItem>,
+) -> Result<Vec<Analysed>> {
+    let text = doc.text();
+    let mut keyed = Vec::with_capacity(items.len());
+    for item in items {
+        let (view, raw) = view_full(conn, &item, doc, &text)?;
+        keyed.push((
+            doc.sequence_key(&item.uid),
+            Analysed {
+                item,
+                view,
+                raw,
+                partners: Vec::new(),
+            },
+        ));
+    }
+    keyed.sort_by_key(|(seq, a)| (!a.view.anchored, a.view.start, *seq, a.view.end));
+    let mut out: Vec<Analysed> = keyed.into_iter().map(|(_, a)| a).collect();
+    pair_moves(conn, design, doc, &mut out)?;
+    Ok(out)
 }
 
 fn slice(text: &str, start: u32, end: u32) -> String {
@@ -1874,6 +2334,23 @@ fn slice(text: &str, start: u32, end: u32) -> String {
 
 /// One span's derived state.
 fn view(conn: &Connection, span: &SpanItem, doc: &Crdt, text: &str) -> Result<SpanView> {
+    Ok(view_full(conn, span, doc, text)?.0)
+}
+
+/// One span's derived state and its pending changes ([`RawChange`]), moves not yet paired.
+///
+/// **A change does not demote** (D53.5): the span's approved words keep their state, each pending
+/// change reads PROPOSED — its added words drawn as written, its removed words as zero-width pieces
+/// where they were — and a change whose removed text equals its added text is no change at all
+/// ([`RawChange::is_noop`]): its added words read approved and its removed words are not shown.
+/// What still demotes the span whole is its anchors moved off its approved words (`displaced`), or
+/// an approval recording no readable attestation: then every piece reads PROPOSED, provenance kept.
+fn view_full(
+    conn: &Connection,
+    span: &SpanItem,
+    doc: &Crdt,
+    text: &str,
+) -> Result<(SpanView, Vec<RawChange>)> {
     let reviewer = Reviewer::parse(
         span.metadata
             .get("reviewer")
@@ -1900,83 +2377,114 @@ fn view(conn: &Connection, span: &SpanItem, doc: &Crdt, text: &str) -> Result<Sp
             text: slice(text, start, end),
         }]
     };
-    let (pieces, displaced) = match (approval, range) {
-        (_, None) => (Vec::new(), false),
-        (None, Some(_)) => (whole(SpanState::Proposed), false),
+    let (pieces, displaced, raw) = match (approval, range) {
+        (_, None) => (Vec::new(), false, Vec::new()),
+        (None, Some(_)) => (whole(SpanState::Proposed), false, Vec::new()),
         (Some(_), Some(_)) => match span.attested() {
             // An approval with no record of which words it attests to cannot vouch for any.
-            None => (whole(SpanState::Proposed), true),
-            Some(attested) => {
-                let Pieces { pieces, displaced } =
-                    doc.pieces(&span.uid, &attested)?.unwrap_or(Pieces {
-                        pieces: Vec::new(),
-                        displaced: false,
-                    });
-                let pieces = pieces
-                    .into_iter()
-                    .map(
-                        |Piece {
-                             start,
-                             end,
-                             kind,
-                             text,
-                         }| SpanPiece {
-                            start,
-                            end,
-                            state: if kind == PieceKind::Approved {
-                                words
-                            } else {
-                                SpanState::Proposed
-                            },
-                            removed: kind == PieceKind::Removed,
-                            added: kind == PieceKind::Added,
-                            text,
-                        },
-                    )
-                    .collect();
-                (pieces, displaced)
-            }
+            None => (whole(SpanState::Proposed), true, Vec::new()),
+            Some(attested) => match doc.span_diff(&span.uid, &attested)? {
+                None => (Vec::new(), false, Vec::new()),
+                Some(diff) => read_pieces(&diff, words)?,
+            },
         },
     };
-    let demoted = approval.is_some()
-        && (displaced
-            || pieces
-                .iter()
-                .any(|p: &SpanPiece| p.state == SpanState::Proposed));
-    // ONE RULE FOR A DEMOTED SPAN: the whole span reads PROPOSED, every piece of it too. The editor
-    // draws from the pieces (`stateRuns`), and with per-word states a demoted span's untouched
-    // words drew APPROVED while `render` and `stage` said PROPOSED. Which words were removed or
-    // added since the approval is still told apart (`removed`, `added`).
-    let pieces = if demoted {
-        pieces
-            .into_iter()
-            .map(|p| SpanPiece {
-                state: SpanState::Proposed,
-                ..p
-            })
-            .collect()
-    } else {
-        pieces
-    };
-    let state = if approval_holds(approval.is_some(), demoted, range) {
+    let demoted = approval.is_some() && displaced;
+    let covers = range.is_some_and(|(s, e)| s < e) || !raw.is_empty();
+    let state = if approval_holds(approval.is_some(), demoted, covers) {
         words
     } else {
         SpanState::Proposed
     };
-    Ok(SpanView {
-        uid: span.uid.clone(),
-        reviewer,
-        anchored: range.is_some(),
-        start,
-        end,
-        text: slice(text, start, end),
-        state,
-        demoted,
+    let changes = raw
+        .iter()
+        .map(|c| Change {
+            span: span.uid.clone(),
+            word: c.word(),
+            start: c.start,
+            end: c.end,
+            removed: c.removed_text.clone(),
+            added: c.added_text.clone(),
+            moved: None,
+        })
+        .collect();
+    Ok((
+        SpanView {
+            uid: span.uid.clone(),
+            reviewer,
+            anchored: range.is_some(),
+            start,
+            end,
+            text: slice(text, start, end),
+            state,
+            demoted,
+            pieces,
+            approved_by: field("by"),
+            approved_at: field("at"),
+            steps,
+            changes,
+        },
+        raw,
+    ))
+}
+
+/// An approved span's pieces from its diff (`words` the state its approved words are in), whether
+/// it is displaced, and its pending changes. A displaced span is reviewed whole: every piece
+/// PROPOSED (its provenance kept) and no change listed.
+fn read_pieces(
+    diff: &SpanDiff,
+    words: SpanState,
+) -> Result<(Vec<SpanPiece>, bool, Vec<RawChange>)> {
+    let all = crdt::changes(diff)?;
+    let mut pieces: Vec<SpanPiece> = Vec::with_capacity(diff.runs.len());
+    for (i, run) in diff.runs.iter().enumerate() {
+        let p = &run.piece;
+        let noop = all
+            .iter()
+            .find(|c| c.runs.contains(&i))
+            .is_some_and(RawChange::is_noop);
+        let (state, removed, added) = match p.kind {
+            _ if diff.displaced => (
+                SpanState::Proposed,
+                p.kind == PieceKind::Removed,
+                p.kind == PieceKind::Added,
+            ),
+            PieceKind::Approved => (words, false, false),
+            PieceKind::Removed if noop => continue,
+            PieceKind::Added if noop => (words, false, false),
+            PieceKind::Removed => (SpanState::Proposed, true, false),
+            PieceKind::Added => (SpanState::Proposed, false, true),
+        };
+        let piece = SpanPiece {
+            start: p.start,
+            end: p.end,
+            state,
+            removed,
+            added,
+            text: p.text.clone(),
+        };
+        // The diff splits text at every Yjs item, which is noise to a reader.
+        match pieces.last_mut() {
+            Some(last)
+                if !removed
+                    && !last.removed
+                    && last.end == piece.start
+                    && (last.state, last.added) == (piece.state, piece.added) =>
+            {
+                last.end = piece.end;
+                last.text.push_str(&piece.text);
+            }
+            _ => pieces.push(piece),
+        }
+    }
+    if diff.displaced {
+        return Ok((pieces, true, Vec::new()));
+    }
+    Ok((
         pieces,
-        approved_by: field("by"),
-        approved_at: field("at"),
-        steps,
-    })
+        false,
+        all.into_iter().filter(|c| !c.is_noop()).collect(),
+    ))
 }
 
 /// A design's spans with their derived states.
@@ -1989,10 +2497,42 @@ pub fn spans(conn: &Connection, uid: &str) -> Result<Vec<SpanView>> {
     span_views(conn, id, &doc)
 }
 
-/// One span's view now.
+/// One span's view now, moves paired.
 fn span_now(conn: &Connection, span: &SpanItem, design: ItemId) -> Result<SpanView> {
     let (doc, _) = load(conn, design)?;
-    view(conn, span, &doc, &doc.text())
+    match analyse(conn, design, &doc)?
+        .into_iter()
+        .find(|a| a.item.uid == span.uid)
+    {
+        Some(a) => Ok(a.view),
+        None => view(conn, span, &doc, &doc.text()),
+    }
+}
+
+/// Refuse `approver` for a span naming the operator as its reviewer, unless it is the operator.
+fn refuse_reviewer(span: &SpanItem, approver: &Approver) -> Result<Reviewer> {
+    let reviewer = Reviewer::parse(
+        span.metadata
+            .get("reviewer")
+            .and_then(Value::as_str)
+            .unwrap_or("operator"),
+    )?;
+    if reviewer == Reviewer::Operator && *approver != Approver::Operator {
+        return Err(invalid(format!(
+            "span {} names the operator as its reviewer, so only the operator approves it",
+            span.uid
+        )));
+    }
+    Ok(reviewer)
+}
+
+/// Now, as `strftime` writes it.
+fn now_stamp(conn: &Connection) -> Result<String> {
+    Ok(
+        conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| {
+            r.get(0)
+        })?,
+    )
 }
 
 /// Approve a span **as the reviewer read it**: `base` is the version token the reviewer read the
@@ -2002,7 +2542,11 @@ fn span_now(conn: &Connection, span: &SpanItem, design: ItemId) -> Result<SpanVi
 /// read. Only the reviewer the span names approves it: a span naming the operator is the operator's
 /// alone; one naming Claude is a Claude session's, or the operator's, who holds every permission.
 ///
-/// A span whose approval already holds is answered as it is, writing nothing.
+/// **Approving a span approves all its changes** (D53.5): a span whose approval holds and that has
+/// pending changes has each of them approved as [`approve_change`] does, all as read at `base` — and
+/// refused when any of them is not, now, the change read. A span whose last words' removal this
+/// approves is gone, and is answered as it was, unanchored. A span whose approval holds with nothing
+/// pending is answered as it is, writing nothing.
 ///
 /// # Errors
 /// An unknown span, an approver it does not name, a malformed or foreign token, a span unanchored
@@ -2015,46 +2559,64 @@ pub fn approve(
     approver: &Approver,
 ) -> Result<SpanView> {
     let (mut span, design, design_uid) = span_item(conn, span_uid)?;
-    let reviewer = Reviewer::parse(
-        span.metadata
-            .get("reviewer")
-            .and_then(Value::as_str)
-            .unwrap_or("operator"),
-    )?;
-    if reviewer == Reviewer::Operator && *approver != Approver::Operator {
-        return Err(invalid(format!(
-            "span {span_uid} names the operator as its reviewer, so only the operator approves it"
-        )));
-    }
+    refuse_reviewer(&span, approver)?;
     let base = Version::parse(base)?;
     let (doc, _) = load(conn, design)?;
-    let text = doc.text();
-    let current = view(conn, &span, &doc, &text)?;
+    let current = analyse(conn, design, &doc)?
+        .into_iter()
+        .find(|a| a.item.uid == span_uid)
+        .map(|a| a.view)
+        .ok_or_else(|| not_found(format!("no span `{span_uid}` in its design")))?;
+    // Refusals of a read that no longer holds are `Stale`, and name the passage by its words: a
+    // reviewer approves text, and the screen shows this message to the operator.
+    let passage = quoted(&current.text);
     if !current.anchored {
-        return Err(invalid(format!(
-            "span {span_uid} is no longer anchored in its design — there are no words to approve"
+        return Err(Error::Stale(format!(
+            "the passage {passage} is no longer in the design — there are no words to approve; \
+             re-read with `jkb design cat`"
         )));
     }
     if current.state != SpanState::Proposed {
-        return Ok(current);
+        if current.changes.is_empty() {
+            return Ok(current);
+        }
+        let picks: Vec<(String, String)> = current
+            .changes
+            .iter()
+            .map(|c| (c.span.clone(), c.word.clone()))
+            .collect();
+        return match approve_changes(conn, meta, design, &picks, &base, approver)? {
+            Settled::Now(done) => Ok(done
+                .spans
+                .into_iter()
+                .find(|v| v.uid == span_uid)
+                .unwrap_or(SpanView {
+                    anchored: false,
+                    changes: Vec::new(),
+                    pieces: Vec::new(),
+                    text: String::new(),
+                    end: current.start,
+                    ..current
+                })),
+            Settled::Already => span_now(conn, &span, design),
+        };
     }
+    let text = doc.text();
     let read = load_base(conn, design, &base, &doc)?;
     let (s, e) = read.range(span_uid).ok_or_else(|| {
-        invalid(format!(
-            "span {span_uid} is not anchored in the version you read — re-read with `jkb design \
-             cat` and approve the version you read"
+        Error::Stale(format!(
+            "the passage {passage} is not in the version you read — re-read with `jkb design cat` \
+             and approve the version you read"
         ))
     })?;
     if s >= e {
-        return Err(invalid(format!(
-            "span {span_uid} covers no words in the version you read — an approval attests to \
-             words, so there is nothing to approve"
+        return Err(Error::Stale(format!(
+            "the passage {passage} covers no words in the version you read — an approval attests \
+             to words, so there is nothing to approve"
         )));
     }
     let attested = STANDARD.encode(crdt::encode_snapshot(&read.attest(s, e)?));
-    let at: String = conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| {
-        r.get(0)
-    })?;
+    let at = now_stamp(conn)?;
     if let Some(obj) = span.metadata.as_object_mut() {
         obj.insert(
             "approval".to_owned(),
@@ -2067,15 +2629,577 @@ pub fn approve(
         );
     }
     let signed = view(conn, &span, &doc, &text)?;
-    if signed.state == SpanState::Proposed {
-        return Err(invalid(format!(
-            "span {span_uid} changed since the version you read, so its words now are not the \
-             words you read — re-read with `jkb design cat` and approve the version you read"
+    if signed.state == SpanState::Proposed || !signed.changes.is_empty() {
+        return Err(Error::Stale(format!(
+            "the passage {passage} changed since the version you read, so its words now are not \
+             the words you read — re-read with `jkb design cat` and approve the version you read"
         )));
     }
     set_metadata(conn, meta, span.id, &span.metadata)?;
+    let signed = span_now(conn, &span, design)?;
     announce_span(conn, meta, &design_uid, &signed)?;
     Ok(signed)
+}
+
+/// `text` quoted for a refusal, cut to 40 characters: how a passage is named to a reviewer, who
+/// approves words and never sees a span.
+fn quoted(text: &str) -> String {
+    let mut w: String = text.chars().take(40).collect();
+    if w.len() < text.len() {
+        w.push('…');
+    }
+    format!("{w:?}")
+}
+
+/// What approving changes did ([`approve_change`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangesApproved {
+    /// Each span whose approval moved, as it reads now.
+    pub spans: Vec<SpanView>,
+    /// Spans whose last words' removal was approved: gone, anchors and item.
+    pub gone: Vec<String>,
+    /// Spans made for moved text that no span covered, carrying the approval and the staging of the
+    /// span the words were moved from.
+    pub made: Vec<String>,
+}
+
+/// The span `span_uid` and its design, or — for a span no longer there — whether it was once a span
+/// and has been removed (`Ok(None)`), so a handle naming it is answered as settled, never "not
+/// found".
+fn span_or_gone(conn: &Connection, span_uid: &str) -> Result<Option<(SpanItem, ItemId, String)>> {
+    match span_item(conn, span_uid) {
+        Ok(found) => Ok(Some(found)),
+        Err(Error::Types(TypeError::NotFound(why))) => {
+            let removed: bool = conn
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM changelog WHERE entity_type = ?1 AND op = ?2
+                        AND json_extract(before, '$.item.uid') = ?3
+                        AND json_extract(before, '$.item.kind') = ?4)",
+                )?
+                .query_row(
+                    params![
+                        Entity::Items.as_str(),
+                        Op::Delete.as_str(),
+                        span_uid,
+                        SPAN_KIND
+                    ],
+                    |r| r.get(0),
+                )?;
+            if removed {
+                Ok(None)
+            } else {
+                Err(not_found(why))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Approve one pending change ([`Change`]) — by its handle, `span_uid` and `word`, read at `base` —
+/// as the reviewer the span names (D53.5). The span's attestation becomes its old words less the
+/// change's removed words plus its added words, **as read at `base`**, and the approval is refused
+/// when the change is not, now, the change read. Half of a move settles the other half with it: the
+/// insertion's span takes the moved words, or, for moved text no span covered, a new span is made
+/// over it carrying this span's reviewer, approval and staging. A span whose last words' removal is
+/// approved is gone. A change no longer pending answers [`Settled::Already`].
+///
+/// # Errors
+/// An unknown span, an approver a span does not name, a malformed word or token, a change that
+/// differs from the one read at `base`, or a database error.
+pub fn approve_change(
+    conn: &Connection,
+    meta: &WriteMeta,
+    span_uid: &str,
+    word: &str,
+    base: &str,
+    approver: &Approver,
+) -> Result<Settled<ChangesApproved>> {
+    crdt::parse_word(word)?;
+    let Some((span, design, _)) = span_or_gone(conn, span_uid)? else {
+        return Ok(Settled::Already);
+    };
+    refuse_reviewer(&span, approver)?;
+    let base = Version::parse(base)?;
+    approve_changes(
+        conn,
+        meta,
+        design,
+        &[(span_uid.to_owned(), word.to_owned())],
+        &base,
+        approver,
+    )
+}
+
+/// The changes `picks` names (span uid, word) that are pending in `now`, each with the other half of
+/// a move it is part of, as `(span index, change index)` pairs and moved text no span covers
+/// (`(source span index, start, end, ids)`); each checked to be the change read in `read`.
+#[allow(clippy::type_complexity)] // two lists of plain indices, read once by the caller
+fn resolve_picks(
+    conn: &Connection,
+    picks: &[(String, String)],
+    (now, now_doc): (&[Analysed], &Crdt),
+    (read, read_doc): (&[Analysed], &Crdt),
+) -> Result<(Vec<(usize, usize)>, Vec<(usize, u32, u32, yrs::IdSet)>)> {
+    let mut chosen: Vec<(usize, usize)> = Vec::new();
+    let mut uncovered = Vec::new();
+    let find = find_change;
+    let mut queue: Vec<(usize, usize)> = Vec::new();
+    for (span, word) in picks {
+        if let Some(at) = settle_target(conn, span, word, (now, now_doc), (read, read_doc))? {
+            queue.push(at);
+        }
+    }
+    while let Some((i, k)) = queue.pop() {
+        if chosen.contains(&(i, k)) {
+            continue;
+        }
+        let change = &now[i].view.changes[k];
+        let stale = || {
+            Error::Stale(format!(
+                "the change {} is not the change in the version you read — it was edited since; \
+                 re-read with `jkb design cat` and settle the version you read",
+                change.words()
+            ))
+        };
+        let (ri, rk) = find(read, &change.span, &change.word).ok_or_else(stale)?;
+        if !now[i].raw[k].same_as(&read[ri].raw[rk]) {
+            return Err(stale());
+        }
+        match (now[i].partner(k), read[ri].partner(rk)) {
+            (None, None) => {}
+            (Some(Partner::Change(j, m)), Some(Partner::Change(rj, rm))) => {
+                if now[*j].item.uid != read[*rj].item.uid
+                    || !now[*j].raw[*m].same_as(&read[*rj].raw[*rm])
+                {
+                    return Err(stale());
+                }
+                queue.push((*j, *m));
+            }
+            (Some(Partner::Uncovered(s, e, ids, _)), Some(Partner::Uncovered(_, _, rids, _)))
+                if crdt::same_ids(ids, rids) =>
+            {
+                uncovered.push((i, *s, *e, ids.clone()));
+            }
+            _ => return Err(stale()),
+        }
+        chosen.push((i, k));
+    }
+    Ok((chosen, uncovered))
+}
+
+/// The pending change a handle (`span`, `word`) read at a version names now, as `(span index,
+/// change index)` in `now` — or `None` when the change it named then is **settled**: approved, sent
+/// back, or edited into no change, with no pending change in its place. Everything else is refused,
+/// never answered as settled: a handle naming no change in the version read (a made-up word, or one
+/// read at the wrong version), and a **stale** one — its change edited since, so a pending change
+/// sits where it was under another first word, or under the same word with other words.
+///
+/// "In its place" is the change's slot: the approved words either side of it (or the span's edge),
+/// which a change between them keeps whatever is typed or deleted inside it.
+fn settle_target(
+    conn: &Connection,
+    span: &str,
+    word: &str,
+    (now, now_doc): (&[Analysed], &Crdt),
+    (read, read_doc): (&[Analysed], &Crdt),
+) -> Result<Option<(usize, usize)>> {
+    let find = find_change;
+    if let Some(at) = find(now, span, word) {
+        // Checked against the version read by the caller, which refuses it when it differs.
+        return Ok(Some(at));
+    }
+    // The change the handle named at the version read: under the span's approval now, or — when an
+    // approval since moved the attestation, as approving this change does — under one it had then.
+    let mut named: Option<((u32, u32), u32, u32)> = find(read, span, word).map(|(ri, rk)| {
+        let (v, c) = (&read[ri].view, &read[ri].raw[rk]);
+        ((v.start, v.end), c.start, c.end)
+    });
+    if named.is_none() {
+        if let Some(a) = read.iter().find(|a| a.item.uid == span) {
+            for attested in past_attestations(conn, a.item.id)? {
+                let Some(diff) = read_doc.span_diff(span, &attested)? else {
+                    continue;
+                };
+                if let Some(c) = crdt::changes(&diff)?
+                    .into_iter()
+                    .find(|c| !c.is_noop() && c.word() == word)
+                {
+                    named = Some((diff.range, c.start, c.end));
+                    break;
+                }
+            }
+        }
+    }
+    let Some((range, start, end)) = named else {
+        return Err(invalid(format!(
+            "change {} names no pending change in the version you read — use a change `jkb \
+             design cat` listed at that version",
+            by_change::handle(span, word)
+        )));
+    };
+    let was = slot(read_doc, range, start, end);
+    if let Some(i) = now.iter().position(|a| a.item.uid == span) {
+        let v = &now[i].view;
+        if v.changes
+            .iter()
+            .any(|c| slot(now_doc, (v.start, v.end), c.start, c.end) == was)
+        {
+            return Err(Error::Stale(
+                "that change is not the change in the version you read — it was edited since; \
+                 re-read with `jkb design cat` and settle the version you read"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// The pending change `word` of span `span` in `set`, as `(span index, change index)`.
+fn find_change(set: &[Analysed], span: &str, word: &str) -> Option<(usize, usize)> {
+    let i = set.iter().position(|a| a.item.uid == span)?;
+    let k = set[i].view.changes.iter().position(|c| c.word == word)?;
+    Some((i, k))
+}
+
+/// A change's slot in a span over `range`: the approved characters either side of `[start, end)`,
+/// or `None` at the span's edge. A change keeps its slot whatever is typed or deleted inside it.
+fn slot(doc: &Crdt, range: (u32, u32), start: u32, end: u32) -> (Option<yrs::ID>, Option<yrs::ID>) {
+    let left = (start > range.0)
+        .then(|| doc.ids(start - 1, start).first().copied())
+        .flatten();
+    let right = (end < range.1)
+        .then(|| doc.ids(end, end + 1).first().copied())
+        .flatten();
+    (left, right)
+}
+
+/// Every attestation span item `span` has recorded, from its metadata's changelog — what a handle
+/// read before an approval is looked up under, since the approval moved the words it attests to.
+fn past_attestations(conn: &Connection, span: ItemId) -> Result<Vec<yrs::Snapshot>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT before, after FROM changelog WHERE entity_type = ?1 AND entity_id = ?2
+          ORDER BY id DESC",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![Entity::Items.as_str(), span.get().to_string()],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for state in rows.into_iter().flat_map(|(b, a)| [b, a]).flatten() {
+        let Some(metadata) = serde_json::from_str::<Value>(&state)
+            .ok()
+            .and_then(|v| v.get("metadata").and_then(Value::as_str).map(str::to_owned))
+            .and_then(|m| serde_json::from_str::<Value>(&m).ok())
+        else {
+            continue;
+        };
+        let Some(b64) = metadata["approval"]["attested"].as_str() else {
+            continue;
+        };
+        if seen.iter().any(|s| s == b64) {
+            continue;
+        }
+        seen.push(b64.to_owned());
+        if let Some(snap) = STANDARD
+            .decode(b64)
+            .ok()
+            .and_then(|bytes| crdt::decode_snapshot(&bytes).ok())
+        {
+            out.push(snap);
+        }
+    }
+    Ok(out)
+}
+
+/// Approve the pending changes `picks` names, with the other half of each move among them, as read
+/// at `base` ([`approve_change`]).
+fn approve_changes(
+    conn: &Connection,
+    meta: &WriteMeta,
+    design: ItemId,
+    picks: &[(String, String)],
+    base: &Version,
+    approver: &Approver,
+) -> Result<Settled<ChangesApproved>> {
+    let design_uid = item::get(conn, design)?.map(|m| m.uid).unwrap_or_default();
+    let (now, _) = load(conn, design)?;
+    let before = overlaps(&now, &span_items(conn, design)?);
+    let analysed = analyse(conn, design, &now)?;
+    let read = load_base(conn, design, base, &now)?;
+    let read_analysed = analyse(conn, design, &read)?;
+    let (chosen, uncovered) =
+        resolve_picks(conn, picks, (&analysed, &now), (&read_analysed, &read))?;
+    if chosen.is_empty() {
+        return Ok(Settled::Already);
+    }
+    let mut spans: Vec<usize> = chosen.iter().map(|(i, _)| *i).collect();
+    spans.sort_unstable();
+    spans.dedup();
+    for i in &spans {
+        refuse_reviewer(&analysed[*i].item, approver)?;
+    }
+    let at = now_stamp(conn)?;
+    let approval = |words: &yrs::IdSet| {
+        json!({
+            "attested": STANDARD.encode(crdt::encode_snapshot(&now.attestation(words))),
+            "version": base.token(),
+            "by": approver.label(),
+            "at": at,
+        })
+    };
+    let mut gone: Vec<&SpanItem> = Vec::new();
+    let mut touched: Vec<&SpanItem> = Vec::new();
+    for i in spans {
+        let a = &analysed[i];
+        let attested = a
+            .item
+            .attested()
+            .ok_or_else(|| invalid(format!("span {} has no readable approval", a.item.uid)))?;
+        let mut words = Crdt::attested_words(&attested);
+        for (_, k) in chosen.iter().filter(|(j, _)| *j == i) {
+            words = words.diff(&a.raw[*k].removed).merge(&a.raw[*k].added);
+        }
+        if crdt::no_ids(&words) {
+            gone.push(&a.item);
+            continue;
+        }
+        let mut metadata = a.item.metadata.clone();
+        if let Some(obj) = metadata.as_object_mut() {
+            obj.insert("approval".to_owned(), approval(&words));
+        }
+        set_metadata(conn, meta, a.item.id, &metadata)?;
+        touched.push(&a.item);
+    }
+    // Moved text no span covered: a span of its own, approved, staged where its words were.
+    let made: Vec<String> = uncovered
+        .iter()
+        .map(|_| mint("span", ""))
+        .collect::<Result<_>>()?;
+    let ((), update) = now.change(|txn, body, anchors| {
+        for span in &gone {
+            anchors.remove(txn, &span.uid);
+        }
+        for ((_, s, e, _), uid) in uncovered.iter().zip(&made) {
+            Crdt::anchor(txn, body, anchors, uid, *s, *e)?;
+        }
+        Ok(())
+    })?;
+    if let Some(update) = update {
+        append_row(conn, meta, design, &design_uid, &update)?;
+    }
+    for ((i, _, _, ids), uid) in uncovered.iter().zip(&made) {
+        moved_span_item(
+            conn,
+            meta,
+            (design, &design_uid),
+            &analysed[*i].item,
+            uid,
+            approval(ids),
+        )?;
+    }
+    for span in &gone {
+        item::remove(conn, meta, span.id, true)?;
+    }
+    refuse_new_overlaps(&now, &span_items(conn, design)?, &before)?;
+    let mut views = Vec::new();
+    for span in &touched {
+        let v = span_now(conn, span, design)?;
+        announce_span(conn, meta, &design_uid, &v)?;
+        views.push(v);
+    }
+    for uid in &made {
+        let (span, _, _) = span_item(conn, uid)?;
+        let v = span_now(conn, &span, design)?;
+        announce_span(conn, meta, &design_uid, &v)?;
+        views.push(v);
+    }
+    Ok(Settled::Now(ChangesApproved {
+        spans: views,
+        gone: gone.iter().map(|s| s.uid.clone()).collect(),
+        made,
+    }))
+}
+
+/// The item of span `uid`, made over moved text no span covered: it carries the reviewer of
+/// `from`, the span the words were moved from, the `approval` its move was approved with (naming
+/// `from`), and `from`'s `stages` edges, so the words stay staged where they were.
+fn moved_span_item(
+    conn: &Connection,
+    meta: &WriteMeta,
+    (design, design_uid): (ItemId, &str),
+    from: &SpanItem,
+    uid: &str,
+    mut approval: Value,
+) -> Result<()> {
+    let reviewer = from
+        .metadata
+        .get("reviewer")
+        .cloned()
+        .unwrap_or_else(|| json!("operator"));
+    approval["moved_from"] = json!(from.uid);
+    let id = new_span_item(
+        conn,
+        meta,
+        design,
+        uid,
+        &json!({ "design": design_uid, "reviewer": reviewer, "approval": approval }),
+    )?;
+    for (step, props) in stages_of(conn, from.id)? {
+        edge::link(conn, meta, id, step, EdgeType::Stages, Some(&props))?;
+    }
+    Ok(())
+}
+
+/// **Send a pending change back** (D53.5) — by its handle, `span_uid` and `word`, read at `base` —
+/// as an ordinary text write: its added words deleted and its removed words written back where they
+/// were, which the one rule ([`crdt::RawChange::is_noop`]) reads as approved, so nothing needs
+/// approving after. Half of a move sends the other half back with it. Refused when the change is
+/// not, now, the change read; a change no longer pending answers [`Settled::Already`]. Answers the
+/// design's uid with the write.
+///
+/// # Errors
+/// An unknown span, a malformed word or token, a change that differs from the one read at `base`,
+/// or a database error.
+pub fn send_back(
+    conn: &Connection,
+    meta: &WriteMeta,
+    span_uid: &str,
+    word: &str,
+    base: &str,
+) -> Result<Settled<(String, Written)>> {
+    Ok(match sent_back(conn, meta, span_uid, word, base)? {
+        Settled::Already => Settled::Already,
+        Settled::Now(s) => Settled::Now((s.design_uid, s.written)),
+    })
+}
+
+/// What [`sent_back`] did, with what an *Undo* with a note anchors its thread by.
+struct SentBack {
+    design_uid: String,
+    written: Written,
+    /// The version read, with the write applied: offsets into its text address the result.
+    read: Crdt,
+    /// The design's document after the write.
+    now: Crdt,
+    /// Where the change's removed words were written back in `read`'s text, and how many UTF-16
+    /// units they are (0 for an insertion sent back: nothing is written back, only removed).
+    restored: (u32, u32),
+}
+
+/// [`send_back`], answering what the write left as well.
+fn sent_back(
+    conn: &Connection,
+    meta: &WriteMeta,
+    span_uid: &str,
+    word: &str,
+    base: &str,
+) -> Result<Settled<SentBack>> {
+    crdt::parse_word(word)?;
+    let Some((_, design, design_uid)) = span_or_gone(conn, span_uid)? else {
+        return Ok(Settled::Already);
+    };
+    let base = Version::parse(base)?;
+    let (now, _) = load(conn, design)?;
+    let before = before_write(conn, design, &now)?;
+    let analysed = analyse(conn, design, &now)?;
+    let read = load_base(conn, design, &base, &now)?;
+    let read_analysed = analyse(conn, design, &read)?;
+    let picks = [(span_uid.to_owned(), word.to_owned())];
+    let (chosen, uncovered) =
+        resolve_picks(conn, &picks, (&analysed, &now), (&read_analysed, &read))?;
+    if chosen.is_empty() {
+        return Ok(Settled::Already);
+    }
+    // Each as (position, units to delete, text to write there), in the version read.
+    let mut ops: Vec<(u32, u32, String)> = Vec::new();
+    for (i, k) in &chosen {
+        let change = &analysed[*i].view.changes[*k];
+        let (ri, rk) = read_analysed
+            .iter()
+            .enumerate()
+            .find_map(|(ri, a)| {
+                (a.item.uid == change.span)
+                    .then(|| a.view.changes.iter().position(|c| c.word == change.word))
+                    .flatten()
+                    .map(|rk| (ri, rk))
+            })
+            .ok_or_else(|| invalid("the change is not in the version you read"))?;
+        let read_change = &read_analysed[ri].view.changes[rk];
+        ops.push((
+            read_change.start,
+            read_change.end - read_change.start,
+            read_change.removed.clone(),
+        ));
+    }
+    for (i, _, _, ids) in &uncovered {
+        let (s, e) = read_analysed[*i]
+            .partners
+            .iter()
+            .flatten()
+            .find_map(|p| match p {
+                Partner::Uncovered(s, e, rids, _) if crdt::same_ids(ids, rids) => Some((*s, *e)),
+                _ => None,
+            })
+            .ok_or_else(|| invalid("the moved text is not in the version you read"))?;
+        ops.push((s, e - s, String::new()));
+    }
+    // The change asked for is the first chosen; the rest are its move's other half. Where its
+    // removed words land once every op is applied: shifted by each op before it.
+    let restored = match ops.first() {
+        Some((at, _, text)) => {
+            let mut shift: i64 = 0;
+            for (o, len, t) in &ops {
+                if o < at {
+                    shift += i64::from(crdt::utf16_len(t)?) - i64::from(*len);
+                }
+            }
+            let at = u32::try_from(i64::from(*at) + shift)
+                .map_err(|_| invalid("the change's place is outside the text"))?;
+            (at, crdt::utf16_len(text)?)
+        }
+        None => (0, 0),
+    };
+    // Right to left, so each position still holds when it is reached.
+    ops.sort_by_key(|op| std::cmp::Reverse(op.0));
+    let ((), update) = read.change(|txn, body, _| {
+        for (at, len, text) in &ops {
+            if *len > 0 {
+                body.remove_range(txn, *at, *len);
+            }
+            if !text.is_empty() {
+                body.insert(txn, *at, text);
+            }
+        }
+        Ok(())
+    })?;
+    let Some(update) = update else {
+        return Ok(Settled::Already);
+    };
+    now.apply(&update)?;
+    let written = commit(
+        conn,
+        meta,
+        (design, &design_uid),
+        &now,
+        &before,
+        update,
+        Write::Edit(None),
+    )?;
+    Ok(Settled::Now(SentBack {
+        design_uid,
+        written,
+        read,
+        now,
+        restored,
+    }))
 }
 
 /// Approve exactly the words `words` names in design `uid` as read at `base` — the operator's
@@ -2113,9 +3237,9 @@ pub fn approve_selection(
         }
         if a < e && s < b {
             return Err(invalid(format!(
-                "the selection crosses the edge of span {} — select exactly its text to approve \
-                 it, or only text outside every span",
-                span.uid
+                "the selection crosses the edge of the passage {} — select exactly its text to \
+                 approve it, or only text outside every passage",
+                quoted(&slice(&read.text(), a, b))
             )));
         }
     }
@@ -2378,11 +3502,14 @@ pub(crate) fn unrevertable(conn: &Connection, rowid: i64) -> Result<Option<Strin
 /// inserted, puts back what it deleted — and delete nothing (D53.4). Returns 1 when it wrote one,
 /// 0 when the update's effect was already gone.
 ///
-/// **An undo never splits a span.** The words it puts back are new characters, so inside an
-/// approved span they demote it like any other change, and the operator re-approves. Its row is
-/// stored unlogged (the `undo` marker is its record), so it holds no [`Logged`] row and cannot reach
-/// [`settle`]: a split logged in the undo's own transaction was what the next bare `jkb undo` took
-/// back, and an approval undone after it left the split-off piece reading APPROVED (review round 1).
+/// **Undoing an edit needs no approval** (D53.5): the words it puts back are new characters, so in
+/// approved text they read as a change — whose removed text equals its added text, which the one
+/// rule reads as no change at all. For that the words must land inside the span they were taken
+/// from, so the undo widens anchors by the edge rule as any write does ([`settle_anchors`]), merged
+/// into its own row. It does nothing else a write does: no span is removed and no task noted,
+/// because its row is stored unlogged (the `undo` marker is its record), and anything it logged in
+/// the undo's own transaction would be what the next bare `jkb undo` took back (review round 1 of the
+/// insertion split, whose split was logged there).
 ///
 /// # Errors
 /// A compacted update ([`unrevertable`]), or a database error.
@@ -2402,6 +3529,17 @@ pub(crate) fn revert_update(conn: &Connection, meta: &WriteMeta, rowid: i64) -> 
     let before = overlaps(&doc, &items);
     let Some(revert) = doc.revert(&bytes)? else {
         return Ok(0);
+    };
+    // Read the result as every later reader will: rebuilt from the stored rows. The document the
+    // revert ran in links each deleted item to the copy that put it back (`redone`), and resolves an
+    // anchor on the deleted item to the copy — a link no update carries, so the same anchor read
+    // from the table lands on the tombstone instead, and the words put back fall outside the span.
+    let (doc, _) = load(conn, design)?;
+    doc.apply(&revert)?;
+    let (anchors, _) = settle_anchors(conn, &doc, &items, &insertions(&revert)?, false)?;
+    let revert = match anchors {
+        Some(a) => merge_updates(&revert, &a)?,
+        None => revert,
     };
     refuse_new_overlaps(&doc, &items, &before).map_err(|e| {
         invalid(format!(
@@ -2495,3 +3633,8 @@ mod found_in_tests;
 
 #[cfg(test)]
 mod approve_requests_tests;
+
+#[cfg(test)]
+mod by_change_tests;
+#[cfg(test)]
+mod pushback_tests;

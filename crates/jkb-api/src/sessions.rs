@@ -285,6 +285,24 @@ fn swap(
     take: &Take,
     labels: &transition::Labels,
 ) -> Result<Swapped, ApiError> {
+    // A session's live claim is never freed on the caller's word: displacing another owner's
+    // `claude-session` claim needs the registry to show that session ended, as a reclaim does
+    // (`claims::reclaim`). The registry is in this database, so the take judges it itself.
+    if let Some(prev) = take.displace.as_deref().filter(|p| *p != take.owner) {
+        if let Some(session) = AgentId::parse(prev).claude_session_id() {
+            let state = jkb_core::claude_session::state(conn, session)?;
+            if state != jkb_core::claude_session::SessionState::Ended {
+                return Err(ApiError::with_code(
+                    crate::ErrorCode::Invalid,
+                    format!(
+                        "it is held by `{prev}`, and the session registry does not show Claude \
+                         session {session} ended ({}) — nothing was changed",
+                        state.as_str()
+                    ),
+                ));
+            }
+        }
+    }
     let judged = match &take.displace {
         Some(prev) => claim::clear_if(conn, meta, id, prev)?,
         None => claim::holder(conn, id)?.is_none_or(|c| c == take.owner),

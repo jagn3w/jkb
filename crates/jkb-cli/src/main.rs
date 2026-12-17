@@ -10,6 +10,7 @@ mod agent_cli;
 mod archive;
 mod atomic;
 mod closed_stdout;
+mod code_cli;
 mod commands;
 mod design_cli;
 mod design_export;
@@ -270,6 +271,12 @@ enum Command {
     Exec {
         #[command(subcommand)]
         cmd: exec_cli::ExecCmd,
+    },
+    /// What Code Factory's Code tab reads of git, on the host: a repository's worktrees, a
+    /// checkout's changed files against a verified base, one file's two sides. Opens no database.
+    Code {
+        #[command(subcommand)]
+        cmd: code_cli::CodeCmd,
     },
     /// The message queue: topics, sends, NDJSON subscriptions (design r3.2 Q6).
     Mq {
@@ -647,14 +654,20 @@ enum DesignCmd {
         /// The design.
         uid: String,
     },
-    /// Approve a span — as the reviewer it names, at the version you read it in.
+    /// Approve a design's changes as you read them: every change still pending of those `jkb
+    /// design cat` showed at `--base`, new text included (it gets a span naming you as its
+    /// reviewer), or `--change` one of them. Each change is held to the reviewer its passage names,
+    /// and refused if it changed since `--base`, so you re-read. Naming a span approves that span.
     Approve {
-        /// The span — or, with `--find`, the design whose quoted words to approve.
-        span: String,
-        /// The version token `jkb design cat` printed when you read the span. Refused when the
-        /// span's words changed since: an approval is of the words you read, never of the latest.
+        /// The design — or a span to approve that span alone.
+        uid: String,
+        /// The version token `jkb design cat` printed when you read it. Refused when the words
+        /// changed since: an approval is of the words you read, never of the latest.
         #[arg(long)]
         base: String,
+        /// Approve this one change: its handle, as `jkb design cat` printed it under `changes:`.
+        #[arg(long, conflicts_with = "find")]
+        change: Option<String>,
         /// Approve exactly these words of the design (the operator's alone): the span that is
         /// exactly them, or a new span over them. A quote crossing a span's edge is refused.
         #[arg(long)]
@@ -1373,7 +1386,9 @@ enum TaskCmd {
     Claim {
         /// The task uid.
         uid: String,
-        /// The liveness-checkable owner id (default: this process's `host:pid`).
+        /// The liveness-checkable owner id (default: through an attested call, its Claude
+        /// session, the only owner `jkb serve` then accepts; else `JKB_AGENT_ID`, else
+        /// `host:pid`).
         #[arg(long)]
         owner: Option<String>,
     },
@@ -1404,7 +1419,9 @@ enum TaskCmd {
         /// The repo key (default: the basename of this git repo's root).
         #[arg(long)]
         repo: Option<String>,
-        /// The liveness-checkable owner id (default: this process's `host:pid`).
+        /// The liveness-checkable owner id (default: through an attested call, its Claude
+        /// session, the only owner `jkb serve` then accepts; else `JKB_AGENT_ID`, else
+        /// `host:pid`).
         #[arg(long)]
         owner: Option<String>,
     },
@@ -1528,7 +1545,9 @@ enum TaskCmd {
     Release {
         /// The task uid.
         uid: String,
-        /// The owner id whose claim to release (default: this process's `host:pid`).
+        /// The owner id whose claim to release (default: through an attested call, its Claude
+        /// session, the only owner `jkb serve` then accepts; else `JKB_AGENT_ID`, else
+        /// `host:pid`).
         #[arg(long)]
         owner: Option<String>,
     },
@@ -1841,6 +1860,11 @@ fn run(cli: Cli) -> Result<()> {
             return done;
         }
     }
+    // `jkb code` is git and the files themselves, likewise: Code Factory's Code tab runs it on the
+    // host.
+    if let Command::Code { cmd } = &cli.command {
+        return code_cli::run(cmd, cli.json);
+    }
 
     // (2) With JKB_REMOTE set this process must never open a database — on the dev container's
     // kernel that is the host's `jkb.db`, which a process on each side of the bind corrupts — so
@@ -2041,7 +2065,7 @@ fn run(cli: Cli) -> Result<()> {
             rbac_cli::workflow(&jkb_api::LocalBackend::new(db).with_actor("cli"), cmd, json)
         }
         Command::Attest { .. } => unreachable!("dispatched before the database is opened"),
-        Command::Serve { .. } | Command::Service { .. } => {
+        Command::Serve { .. } | Command::Service { .. } | Command::Code { .. } => {
             unreachable!("dispatched before the database is opened")
         }
         Command::Guide => {

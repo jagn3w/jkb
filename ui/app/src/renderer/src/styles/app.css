@@ -172,6 +172,33 @@ pre {
   display: none;
 }
 
+/* The Setup tab: its sections' row, one line, then the section shown, which fills the rest. A
+ * section is what its tab was, so its own `height: 100%` is the row under the sections' row. */
+.setup-tab {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.setup-sections {
+  display: flex;
+  flex: none;
+  gap: var(--space-1);
+  padding: 0 var(--space-3);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.setup-section {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.setup-section[hidden] {
+  display: none;
+}
+
 .empty-pane {
   max-width: 640px;
   margin: 0 auto;
