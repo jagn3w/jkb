@@ -80,6 +80,11 @@ pub struct HolderRow {
     pub cwd: String,
     /// When this process last started the session (Unix ms), or `None` when it was first seen otherwise.
     pub started_at: Option<i64>,
+    /// When this process first started the session (Unix ms): kept by a later start of the same pid
+    /// (a compaction, a `/clear`), so it is the process's start, not its last one. Taken anew only
+    /// when the row cannot name its process — an empty pid starting other than by `compact` or
+    /// `clear`, or a row a sweep proved [`GONE`]. `None` when it was first seen otherwise.
+    pub process_started_at: Option<i64>,
     /// How it last started (`startup`, `resume`, `clear`, `compact`, …).
     pub start_source: Option<String>,
     /// The last event from this process (Unix ms), refreshed at most every [`SEEN_REFRESH_MS`].
@@ -195,7 +200,7 @@ fn cwd(c: &str) -> String {
 }
 
 const COLUMNS: &str = "session, pid, instance, cwd, started_at, start_source, seen_at, ended_at, \
-                       end_reason, inbox_socket IS NOT NULL";
+                       end_reason, inbox_socket IS NOT NULL, process_started_at";
 
 fn row_to_holder(r: &rusqlite::Row<'_>) -> rusqlite::Result<HolderRow> {
     Ok(HolderRow {
@@ -209,6 +214,7 @@ fn row_to_holder(r: &rusqlite::Row<'_>) -> rusqlite::Result<HolderRow> {
         ended_at: r.get(7)?,
         end_reason: r.get(8)?,
         has_inbox: r.get(9)?,
+        process_started_at: r.get(10)?,
     })
 }
 
@@ -424,10 +430,16 @@ pub fn started_with_inbox(
     conn.prepare_cached(concat!(
         "INSERT INTO claude_sessions \
              (session, pid, instance, cwd, started_at, start_source, seen_at, inbox_socket, \
-              inbox_token) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5, ?7, ?8) \
+              inbox_token, process_started_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5, ?7, ?8, ?5) \
          ON CONFLICT(session, pid, instance) DO UPDATE SET cwd = excluded.cwd, \
              rowid = (SELECT max(rowid) + 1 FROM claude_sessions), \
+             process_started_at = CASE \
+                 WHEN claude_sessions.process_started_at IS NULL \
+                   OR claude_sessions.end_reason = ?9 \
+                   OR (claude_sessions.pid = '' \
+                       AND excluded.start_source NOT IN ('compact', 'clear')) \
+                 THEN excluded.started_at ELSE claude_sessions.process_started_at END, \
              started_at = excluded.started_at, start_source = excluded.start_source, \
              seen_at = excluded.seen_at, ended_at = NULL, end_reason = NULL, ",
         keep_inbox_sql!()
@@ -441,6 +453,7 @@ pub fn started_with_inbox(
         word(source),
         inbox.map(Inbox::socket),
         inbox.map(Inbox::token),
+        GONE,
     ])?;
     Ok(before)
 }

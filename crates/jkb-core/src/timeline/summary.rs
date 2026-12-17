@@ -38,6 +38,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::{invalid, last_events, ms, split_claims, summarize, Bindings, Held, SessionSummary};
+use crate::changelog::{Entity, Op};
 use crate::claude_session;
 use crate::design::{self, prompts, TaskRef};
 use crate::location::{FACET_BRANCH, FACET_REPO};
@@ -335,7 +336,8 @@ pub struct Hold {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_agents: Vec<String>,
     /// The newest thing that happened on the task, by anyone (Unix ms): a workflow move, a status
-    /// move, a review round, a binding, or its claim. Absent when none is recorded.
+    /// move, a review round, a binding, its claim, or a claim taken, released or reclaimed (the
+    /// changelog's, which outlive the claim). Absent when none is recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub touched_ms: Option<i64>,
     /// Earlier work, not held now ([`is_earlier`]): the session does not claim it, and nothing has
@@ -365,32 +367,48 @@ fn touched(conn: &Connection, task: ItemId) -> Result<Option<i64>> {
             UNION ALL SELECT {s} FROM task_transitions WHERE item_id = ?1
             UNION ALL SELECT {r} FROM reviews WHERE item_id = ?1
             UNION ALL SELECT {b} FROM agent_bindings WHERE item_id = ?1
-            UNION ALL SELECT {c} FROM items WHERE id = ?1)",
+            UNION ALL SELECT {c} FROM items WHERE id = ?1
+            UNION ALL SELECT {l} FROM changelog
+                WHERE entity_type = ?2 AND entity_id = ?3 AND op IN (?4, ?5, ?6))",
         w = ms("at"),
         s = ms("at"),
         r = ms("at"),
         b = ms("bound_at"),
         c = ms("claimed_at"),
+        l = ms("ts"),
     );
-    Ok(conn
-        .prepare_cached(&sql)?
-        .query_row([task.get()], |r| r.get::<_, Option<i64>>(0))?)
+    // The claim column above is the live claim only: a release NULLs it, so a claim taken and let go
+    // (or reclaimed) leaves its trace in the changelog alone.
+    Ok(conn.prepare_cached(&sql)?.query_row(
+        rusqlite::params![
+            task.get(),
+            Entity::Items.as_str(),
+            task.get().to_string(),
+            Op::Claim.as_str(),
+            Op::Release.as_str(),
+            Op::Reclaim.as_str(),
+        ],
+        |r| r.get::<_, Option<i64>>(0),
+    )?)
 }
 
-/// When the session's current process started: the newest start of a process that has not ended,
-/// else the start of the process that ended last. `None` when the registry holds no start.
+/// When the session's current process started: the newest first start of a process that has not
+/// ended, else the first start of the process that ended last. A process's FIRST start
+/// ([`claude_session::HolderRow::process_started_at`]), never its last: a compaction or a `/clear`
+/// is a new `SessionStart` from the same process, and judged by it everything the process did before
+/// would be earlier work. `None` when the registry holds no start.
 fn process_start(conn: &Connection, session: &str) -> Result<Option<i64>> {
     let rows = claude_session::holders(conn, session)?;
     let live = rows
         .iter()
         .filter(|h| h.ended_at.is_none())
-        .filter_map(|h| h.started_at)
+        .filter_map(|h| h.process_started_at)
         .max();
     Ok(live.or_else(|| {
         rows.iter()
             .filter(|h| h.ended_at.is_some())
             .max_by_key(|h| h.ended_at)
-            .and_then(|h| h.started_at)
+            .and_then(|h| h.process_started_at)
     }))
 }
 

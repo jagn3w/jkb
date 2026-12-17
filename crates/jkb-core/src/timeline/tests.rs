@@ -594,6 +594,7 @@ fn a_registry_events_id_does_not_move_when_another_process_is_seen() {
         instance: "h".to_owned(),
         cwd: "/w".to_owned(),
         started_at: Some(T0),
+        process_started_at: Some(T0),
         // Which process a start came from, so the ids can be checked against it.
         start_source: Some(format!("started by {pid}")),
         seen_at,

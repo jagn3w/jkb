@@ -748,3 +748,52 @@ fn a_claude_session_claim_lives_while_its_session_does() {
         "a resumed session holds it again"
     );
 }
+
+/// **A process's start is its first one.** The hook sends `session.started` for every source, so a
+/// compaction or a `/clear` moves `started_at` to it; `process_started_at` stays at the process's
+/// first start, which is what the Sessions summary judges earlier work by. It is taken anew only
+/// where the row cannot name its process: a pid a sweep proved gone (it can be reused), or an
+/// untrusted empty pid starting other than by `compact` or `clear`.
+#[test]
+fn a_process_keeps_its_first_start_across_a_compaction_and_a_clear() {
+    let db = Db::open_in_memory().unwrap();
+    let a = p("s1", "10", "h");
+    let starts = |db: &Db, s: &str| {
+        let r = one(db, s);
+        (r.started_at, r.process_started_at)
+    };
+    start(&db, &a, "startup", T0);
+    assert_eq!(starts(&db, "s1"), (Some(T0), Some(T0)));
+    start(&db, &a, "compact", T0 + 1);
+    assert_eq!(
+        starts(&db, "s1"),
+        (Some(T0 + 1), Some(T0)),
+        "a compaction is the same process"
+    );
+    // `/clear` ends the row and starts it again from the same pid.
+    end(&db, &a, "clear", T0 + 2);
+    start(&db, &a, "clear", T0 + 3);
+    assert_eq!(
+        starts(&db, "s1"),
+        (Some(T0 + 3), Some(T0)),
+        "a clear is the same process"
+    );
+    // A row first seen by another event takes its first start when one comes.
+    see(&db, &p("s2", "20", "h"), T0);
+    assert_eq!(starts(&db, "s2"), (None, None));
+    start(&db, &p("s2", "20", "h"), "compact", T0 + 4);
+    assert_eq!(starts(&db, "s2"), (Some(T0 + 4), Some(T0 + 4)));
+
+    // A pid proved gone can come back as another process.
+    assert!(prove_gone(&db, &a, T0 + 5));
+    start(&db, &a, "resume", T0 + 6);
+    assert_eq!(starts(&db, "s1"), (Some(T0 + 6), Some(T0 + 6)));
+
+    // An empty pid names no process: a startup or resume is a new one, a compaction is not.
+    let blind = p("s3", "", "h");
+    start(&db, &blind, "startup", T0);
+    start(&db, &blind, "compact", T0 + 1);
+    assert_eq!(starts(&db, "s3"), (Some(T0 + 1), Some(T0)));
+    start(&db, &blind, "resume", T0 + 2);
+    assert_eq!(starts(&db, "s3"), (Some(T0 + 2), Some(T0 + 2)));
+}

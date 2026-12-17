@@ -4,6 +4,7 @@
 use rusqlite::{params, Connection};
 
 use super::{bind, claim, db, hint, new_task, one, registry, rename, with, ISO, MIN, S1, S2, T0};
+use crate::claude_session;
 use crate::design;
 use crate::location::{set_facet, FACET_BRANCH};
 use crate::task::{create, NewTask};
@@ -454,13 +455,13 @@ fn a_hold_is_earlier_only_when_untouched_since_the_current_process_started() {
     let submitted = new_task(&db, "task:submitted", "Submitted by a finished designer");
     let leftover = new_task(&db, "task:leftover", "Left by an earlier process");
     let claimed = new_task(&db, "task:claimed", "Claimed by the coordinator");
-    let start = T0 + 10 * MIN;
+    let start = LATER;
     with(&db, move |c, _| {
         // An earlier process, ended, then the current one.
         c.execute(
             "INSERT INTO claude_sessions (session, pid, instance, cwd, started_at, start_source,
-                                          seen_at, ended_at, end_reason)
-             VALUES (?1, '6', 'h', '/w', ?2, 'startup', ?3, ?3, 'exit')",
+                                          seen_at, ended_at, end_reason, process_started_at)
+             VALUES (?1, '6', 'h', '/w', ?2, 'startup', ?3, ?3, 'exit', ?2)",
             params![S1, T0, T0 + 5 * MIN],
         )
         .unwrap();
@@ -547,4 +548,172 @@ fn a_hold_is_earlier_only_when_untouched_since_the_current_process_started() {
     let card = one(&db, hint(S2), Vec::new());
     assert_eq!(card.process_started_ms, None);
     assert!(card.holds.iter().all(|h| !h.earlier));
+}
+
+/// The current process's start in the earlier-work tests: far after anything a fixture's writes
+/// stamp with the real clock (creating a task records its first transitions at "now"), so what the
+/// fixture dates before it is before it on any day the tests run.
+const LATER: i64 = 4_000_000_000_000;
+
+/// **A compaction is not a new process.** The hook sends `session.started` for a compaction too, and
+/// the registry's `started_at` moves to it; a design this process approved before compacting must
+/// stay its work, so the process is judged by its first start. Written through the registry's own
+/// start, not a fixture row, so the upsert is what is tested.
+#[test]
+fn a_compaction_keeps_what_the_process_did_before_it_in_the_tree() {
+    let db = db();
+    let approved = new_task(&db, "task:approved", "Approved before the compaction");
+    let leftover = new_task(&db, "task:leftover", "Left by an earlier process");
+    with(&db, move |c, m| {
+        let proc_ = claude_session::Process {
+            session: S1,
+            pid: "7",
+            instance: "h",
+        };
+        claude_session::started(c, m, &proc_, "/w", "startup", LATER).unwrap();
+        for (id, agent) in [(approved, "d1"), (leftover, "d2")] {
+            bind(c, S1, agent, id);
+            moved(
+                c,
+                id,
+                T0,
+                "submit_design",
+                &format!("swarm-designer@{agent}"),
+            );
+        }
+        moved(
+            c,
+            approved,
+            LATER + MIN,
+            "approve_design",
+            &format!("session:{S1}"),
+        );
+        claude_session::started(c, m, &proc_, "/w", "compact", LATER + 30 * MIN).unwrap();
+    });
+    let card = one(&db, hint(S1), Vec::new());
+    assert_eq!(
+        card.process_started_ms,
+        Some(LATER),
+        "the process's first start"
+    );
+    let earlier: Vec<(&str, bool)> = card
+        .holds
+        .iter()
+        .map(|h| (h.uid.as_str(), h.earlier))
+        .collect();
+    assert_eq!(earlier, [("task:approved", false), ("task:leftover", true)]);
+}
+
+/// A task bound to the session with no time (so the binding itself touches nothing), whose only
+/// dated record is a design submitted long before the current process started, after `touch` has
+/// acted on it at `LATER + MIN`: whether it is earlier work, and its `touched_ms`.
+fn earlier_after(
+    touch: impl FnOnce(&Connection, &crate::WriteMeta, ItemId, i64) + Send + 'static,
+) -> (bool, Option<i64>) {
+    let db = db();
+    let id = new_task(&db, "task:old", "Old");
+    with(&db, move |c, m| {
+        registry(c, S1, LATER);
+        bind(c, S1, "d1", id);
+        moved(c, id, T0, "submit_design", "swarm-designer@d1");
+        touch(c, m, id, LATER + MIN);
+    });
+    let card = one(&db, hint(S1), Vec::new());
+    let hold = card.holds.iter().find(|h| h.uid == "task:old").unwrap();
+    (hold.earlier, hold.touched_ms)
+}
+
+/// The control for the per-source tests below: untouched since the process started, it is earlier.
+#[test]
+fn a_task_untouched_since_the_process_started_is_earlier() {
+    let (earlier, touched) = earlier_after(|_, _, _, _| {});
+    assert!(earlier);
+    assert!(touched.is_some_and(|t| t < LATER), "{touched:?}");
+}
+
+#[test]
+fn a_workflow_move_this_process_keeps_a_task_out_of_earlier() {
+    let got = earlier_after(|c, _, id, at| {
+        moved(c, id, at, "approve_design", &format!("session:{S1}"));
+    });
+    assert_eq!(got, (false, Some(LATER + MIN)));
+}
+
+#[test]
+fn a_status_move_this_process_keeps_a_task_out_of_earlier() {
+    let got = earlier_after(|c, _, id, at| {
+        c.execute(
+            &format!(
+                "INSERT INTO task_transitions (txn_id, item_id, at, event, from_status, to_status,
+                                               agent_id)
+                 VALUES ('t', ?2, {ISO}, 'move', 'open', 'in_progress', 'someone')"
+            ),
+            params![at, id.get()],
+        )
+        .unwrap();
+    });
+    assert_eq!(got, (false, Some(LATER + MIN)));
+}
+
+#[test]
+fn a_review_round_this_process_keeps_a_task_out_of_earlier() {
+    let got = earlier_after(|c, _, id, at| {
+        c.execute(
+            &format!(
+                "INSERT INTO reviews (item_id, kind, ns, sha, actor, txn_id, at)
+                 VALUES (?2, 'recorded', 'codereviews/r1', 'abc', 'reviewer', NULL, {ISO})"
+            ),
+            params![at, id.get()],
+        )
+        .unwrap();
+    });
+    assert_eq!(got, (false, Some(LATER + MIN)));
+}
+
+#[test]
+fn a_binding_this_process_keeps_a_task_out_of_earlier() {
+    let got = earlier_after(|c, _, id, at| {
+        c.execute(
+            &format!(
+                "INSERT INTO agent_bindings (session, agent_id, item_id, bound_at)
+                 VALUES (?2, 'impl-1', ?3, {ISO})"
+            ),
+            params![at, S1, id.get()],
+        )
+        .unwrap();
+    });
+    assert_eq!(got, (false, Some(LATER + MIN)));
+}
+
+/// Another session's claim: the session does not claim it, so only the claim's time can keep it.
+#[test]
+fn a_claim_by_anyone_this_process_keeps_a_task_out_of_earlier() {
+    let got = earlier_after(|c, _, id, at| claim(c, id, S2, at));
+    assert_eq!(got, (false, Some(LATER + MIN)));
+}
+
+/// **A claim let go leaves its trace in the changelog alone.** A release NULLs `items.claimed_at`,
+/// so a task claimed and released this process, with nothing else since, is still this process's.
+/// Taken and released through `claim.rs` itself; only the entries' times are set, to the fixture's
+/// clock: the claim's before the process started, the release's after.
+#[test]
+fn a_claim_released_this_process_keeps_a_task_out_of_earlier() {
+    let got = earlier_after(|c, m, id, at| {
+        let owner = format!("session:12@{S2}:/tmp/wt");
+        assert!(crate::claim::claim(c, m, id, &owner).unwrap());
+        assert!(crate::claim::release(c, m, id, &owner).unwrap());
+        for (op, when) in [("claim", T0), ("release", at)] {
+            let changed = c
+                .execute(
+                    &format!(
+                        "UPDATE changelog SET ts = {ISO}
+                         WHERE entity_type = 'items' AND entity_id = ?2 AND op = ?3"
+                    ),
+                    params![when, id.get().to_string(), op],
+                )
+                .unwrap();
+            assert_eq!(changed, 1, "{op}");
+        }
+    });
+    assert_eq!(got, (false, Some(LATER + MIN)));
 }

@@ -61,8 +61,9 @@ fn bind(c: &Connection, session: &str, agent: &str, id: ItemId) {
 
 fn registry(c: &Connection, session: &str, started: i64) {
     c.execute(
-        "INSERT INTO claude_sessions (session, pid, instance, cwd, started_at, start_source, seen_at)
-         VALUES (?1, '7', 'h', '/w', ?2, 'startup', ?2)",
+        "INSERT INTO claude_sessions (session, pid, instance, cwd, started_at, start_source, seen_at,
+                                      process_started_at)
+         VALUES (?1, '7', 'h', '/w', ?2, 'startup', ?2, ?2)",
         params![session, started],
     )
     .unwrap();
