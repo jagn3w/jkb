@@ -603,7 +603,15 @@ use jkb_types::ItemId;
 fn a_step(db: &Db, title: &str) -> (String, ItemId) {
     let title = title.to_owned();
     db.write_txn("t", move |c, m| {
-        let d = jkb_core::design::create(c, m, "proj", &title, "Build it.")?.uid;
+        let d = jkb_core::design::create(
+            c,
+            m,
+            "proj",
+            &title,
+            "Build it.",
+            &jkb_core::design::Author::operator(),
+        )?
+        .uid;
         let p = plan::create(c, m, &d, &title, &["one".to_owned()])?;
         let uid = p.steps[0].uid.clone();
         let id = item::id_for_uid(c, &uid)?.unwrap();
@@ -880,7 +888,15 @@ fn the_gate_reads_the_round_not_where_its_findings_sit() {
 fn a_design(db: &Db, title: &str) -> (String, String) {
     let title = title.to_owned();
     db.write_txn("t", move |c, m| {
-        let d = jkb_core::design::create(c, m, "proj", &title, "Build it.")?.uid;
+        let d = jkb_core::design::create(
+            c,
+            m,
+            "proj",
+            &title,
+            "Build it.",
+            &jkb_core::design::Author::operator(),
+        )?
+        .uid;
         let p = plan::create(c, m, &d, &title, &["one".to_owned()])?;
         Ok((d, p.steps[0].uid.clone()))
     })

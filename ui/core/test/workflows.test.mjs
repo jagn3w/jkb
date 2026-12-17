@@ -485,6 +485,13 @@ test("a malformed or foreign answer is refused, and a missing acts_in is null", 
   const d = decodeRoles(ok({ result: "workflow_roles", roles: { ...roles, toggles: [lands] } }));
   assert.equal(d.ok, true);
   assert.equal(d.value.toggles[0].acts_in, null);
+  // An older daemon sends a toggle with no phases: read as none.
+  const { phase_domain: _d, phases: _p, ...older } = roles.toggles.find((t) => t.name === "lands");
+  const o = decodeRoles(ok({ result: "workflow_roles", roles: { ...roles, toggles: [older] } }));
+  assert.equal(o.ok, true);
+  assert.deepEqual([o.value.toggles[0].phase_domain, o.value.toggles[0].phases], [[], []]);
+  const badPhases = { ...older, phases: "implement" };
+  assert.equal(decodeRoles(ok({ result: "workflow_roles", roles: { ...roles, toggles: [badPhases] } })).ok, false);
   const failure = { ok: false, error: { code: "bad_request", message: "unknown variant" } };
   assert.equal(decodeRoles(failure), failure, "a refusal passes through");
 });
@@ -493,9 +500,18 @@ test("a role's toggle marks say which toggle grants what, on or off in this stra
   const view = rolesFixture["design-reviewed"];
   const coordinator = view.roles.find((r) => r.name === "coordinator");
   assert.deepEqual(toggleMarks(view, coordinator), [
-    { toggle: "approves_design", label: "approves designs", on: false, controls: ["approve_design", "reject_design"] },
-    { toggle: "lands", label: "lands", on: false, controls: ["land"] },
+    { toggle: "approves_design", label: "approves designs", on: false, controls: ["approve_design", "reject_design"], phases: [] },
+    { toggle: "lands", label: "lands", on: false, controls: ["land"], phases: [] },
+    { toggle: "edits_design", label: "edits designs", on: false, controls: ["design_text"], phases: [] },
   ]);
+  // A phase-valued toggle says where its holder holds it; the operator holds it everywhere.
+  const editsDesign = (v, role) => toggleMarks(v, v.roles.find((r) => r.name === role)).find((m) => m.toggle === "edits_design");
+  assert.deepEqual(editsDesign(rolesFixture.coordinated, "coordinator").phases, ["design_review"]);
+  assert.equal(editsDesign(rolesFixture.coordinated, "coordinator").on, true);
+  assert.deepEqual(editsDesign(rolesFixture.autonomous, "coordinator").phases, ["implement"]);
+  assert.deepEqual(editsDesign(rolesFixture.coordinated, "operator").phases, []);
+  const edits = rolesFixture.coordinated.toggles.find((t) => t.name === "edits_design");
+  assert.deepEqual(edits.phase_domain, ["design_review", "implement", "review", "systemic_review", "landable"]);
   const coordinated = rolesFixture.coordinated;
   assert.equal(toggleMarks(coordinated, coordinated.roles.find((r) => r.name === "coordinator"))[0].on, true);
   assert.deepEqual(toggleMarks(view, view.roles.find((r) => r.name === "designer")), [], "no toggle can name a designer");

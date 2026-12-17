@@ -1441,6 +1441,26 @@ json.dump(d, open(p, "w"), indent=2)
 PYX
 run "a bare directory rule covers auto-memory's subtree" "covers ~/.claude/projects/<slug>/memory"
 
+# The file-edit hook that makes implementers build: dropped, and narrowed so one tool escapes it
+# (NotebookEdit kept, Edit dropped: a substring check would still find `Edit` inside it).
+seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+d["hooks"]["PreToolUse"] = [h for h in d["hooks"]["PreToolUse"] if h.get("matcher") != "Edit|Write|NotebookEdit"]
+json.dump(d, open(p, "w"), indent=2)
+PYX
+run "the attest hook's file-edit entry is dropped" "a coordinator could edit code"
+
+seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+for h in d["hooks"]["PreToolUse"]:
+    if h.get("matcher") == "Edit|Write|NotebookEdit":
+        h["matcher"] = "Write|NotebookEdit"
+json.dump(d, open(p, "w"), indent=2)
+PYX
+run "the attest hook's file-edit entry is narrowed off Edit" "missing: Edit"
+
 # The PermissionDenied registration that parks a denied line's ticket: dropped, and narrowed off Bash.
 seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
 import json, sys
@@ -2678,7 +2698,7 @@ echo "==> coverage"
 settle
 bad_sites="$(sed 's/[[:space:]]#.*$//; s/^#.*$//' "$repo/.container/check-config.sh" \
     | grep -o 'bad "' | grep -c .)"
-PINNED_BAD_SITES=131
+PINNED_BAD_SITES=132
 if [ "$bad_sites" -ne "$PINNED_BAD_SITES" ]; then
     fails=$((fails+1))
     printf '  check-config.sh has %s failure paths, pinned at %s.\n' "$bad_sites" "$PINNED_BAD_SITES"

@@ -57,6 +57,11 @@ export interface ToggleFacts {
   readonly label: string;
   /** Who holds it; `operator` always does, first. */
   readonly roles: readonly string[];
+  /**
+   * For a phase-valued toggle (`edits_design`): the phases its holder holds it in. Empty for a
+   * role-valued one, and from an older daemon.
+   */
+  readonly phases: readonly string[];
 }
 
 /** `jkb_core::timeline::StrategyFacts`. */
@@ -72,6 +77,11 @@ export interface StrategyFacts {
   readonly repeated_rounds: number;
   /** `file` or `directory`. */
   readonly repeated_scope: string;
+  /**
+   * What a design change approved by its own author gets: `refuse`, `mark` or `allow`. `refuse` from
+   * an older daemon, the value it enforced.
+   */
+  readonly self_approval: string;
   /**
    * Where it came from (`jkb_core::workflow::store::PinFrom`): `default` (the app default), `session`
    * (a session's strategy, pinned for `from_session`) or `operator` (pinned by hand). `default` from
@@ -262,7 +272,9 @@ function name(v: unknown): SessionName | undefined {
 
 function toggle(v: unknown): ToggleFacts | undefined {
   if (!isObject(v) || !isString(v["name"]) || !isString(v["label"]) || !strings(v["roles"])) return undefined;
-  return { name: v["name"], label: v["label"], roles: v["roles"] };
+  const phases = v["phases"] === undefined ? [] : v["phases"];
+  if (!strings(phases)) return undefined;
+  return { name: v["name"], label: v["label"], roles: v["roles"], phases };
 }
 
 function strategy(v: unknown): StrategyFacts | null | undefined {
@@ -280,7 +292,9 @@ function strategy(v: unknown): StrategyFacts | null | undefined {
     return undefined;
   }
   const toggles = all(v["toggles"], toggle);
-  if (toggles === undefined || !optString(v["from"]) || !optString(v["from_session"])) return undefined;
+  if (toggles === undefined || !optString(v["from"]) || !optString(v["from_session"]) || !optString(v["self_approval"])) {
+    return undefined;
+  }
   return {
     name: v["name"],
     pinned: v["pinned"],
@@ -290,6 +304,7 @@ function strategy(v: unknown): StrategyFacts | null | undefined {
     toggles,
     repeated_rounds: v["repeated_rounds"],
     repeated_scope: v["repeated_scope"],
+    self_approval: v["self_approval"] ?? "refuse",
     from: v["from"] ?? "default",
     from_session: nul(v["from_session"]),
   };

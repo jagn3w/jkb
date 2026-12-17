@@ -653,8 +653,16 @@ pub struct ToggleView {
     pub domain: Vec<String>,
     /// The phase it acts in, if it acts in only one.
     pub acts_in: Option<String>,
-    /// The roles this strategy names, as its spec stores them (the operator always holds it).
+    /// The roles this strategy names, as its spec stores them (the operator always holds it). For
+    /// a phase-valued toggle, its holder when it names any phase.
     pub value: Vec<String>,
+    /// For a phase-valued toggle (`edits_design`): the phases it may ever name. Empty for a
+    /// role-valued one; absent from an older daemon.
+    #[serde(default)]
+    pub phase_domain: Vec<String>,
+    /// For a phase-valued toggle: the phases this strategy names, where its holder holds it.
+    #[serde(default)]
+    pub phases: Vec<String>,
 }
 
 /// A toggle that can change what a role may do, and whether this strategy turns it on for the role.
@@ -727,7 +735,16 @@ fn toggle_on(spec: &StrategySpec, t: &ToggleDef, role: Role) -> bool {
         Controls::Events(events) => events
             .iter()
             .all(|e| spec.authorize(&[role], *e).is_allowed()),
+        // On when the role may write design text in some phase the toggle can name.
+        Controls::DesignText => t
+            .phase_domain()
+            .iter()
+            .any(|p| spec.may_edit_design(&[role], *p).is_allowed()),
     }
+}
+
+fn phase_names(phases: &[Phase]) -> Vec<String> {
+    phases.iter().map(|p| p.as_str().to_owned()).collect()
 }
 
 fn names(roles: &[Role]) -> Vec<String> {
@@ -798,7 +815,7 @@ pub fn roles(conn: &Connection, strategy: Option<&str>) -> Result<RolesView, Api
                 .collect(),
             toggled_by: TOGGLES
                 .iter()
-                .filter(|t| t.domain.contains(&r))
+                .filter(|t| t.role_domain().contains(&r))
                 .map(|t| ToggledBy {
                     toggle: t.name.to_owned(),
                     on: toggle_on(&spec, t, r),
@@ -823,10 +840,13 @@ pub fn roles(conn: &Connection, strategy: Option<&str>) -> Result<RolesView, Api
                         events.iter().map(|e| e.as_str().to_owned()).collect()
                     }
                     Controls::Land => vec![OpPermission::Land.name().to_owned()],
+                    Controls::DesignText => vec!["design_text".to_owned()],
                 },
-                domain: names(t.domain),
+                domain: names(&t.role_domain()),
                 acts_in: t.acts_in.map(|p| p.as_str().to_owned()),
                 value: names(spec.toggles.get(t.name)),
+                phase_domain: phase_names(t.phase_domain()),
+                phases: phase_names(spec.toggles.phases(t.name)),
             })
             .collect(),
         roles: all.iter().map(|r| view(*r)).collect(),

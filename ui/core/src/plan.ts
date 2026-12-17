@@ -109,7 +109,21 @@ export interface Strategy {
    * Its permission toggles with the roles holding each, the operator first: who approves designs and
    * who lands. Absent from an older daemon.
    */
-  readonly toggles?: readonly { readonly name: string; readonly label: string; readonly roles: readonly string[] }[];
+  readonly toggles?: readonly {
+    readonly name: string;
+    readonly label: string;
+    readonly roles: readonly string[];
+    /** For a phase-valued toggle (`edits_design`): where its holder holds it. Absent from an older daemon. */
+    readonly phases?: readonly string[];
+  }[];
+  /** Its stored spec; only the attribute a picker shows is read here. Absent from an older daemon. */
+  readonly spec?: { readonly attributes?: { readonly self_approval?: string } };
+}
+
+/** What a design change approved by its own author gets under `s`: `refuse` when not said. */
+export function selfApprovalOf(s: { readonly spec?: Strategy["spec"] }): string {
+  const v = s.spec?.attributes?.self_approval;
+  return typeof v === "string" ? v : "refuse";
 }
 
 export interface Strategies {
@@ -652,7 +666,8 @@ export function decodeStrategies(o: Outcome<OpResponse>): Outcome<Strategies> {
                   isString(t["name"]) &&
                   isString(t["label"]) &&
                   Array.isArray(t["roles"]) &&
-                  t["roles"].every(isString),
+                  t["roles"].every(isString) &&
+                  (t["phases"] === undefined || (Array.isArray(t["phases"]) && t["phases"].every(isString))),
               ))),
       ),
   );

@@ -290,6 +290,7 @@ export function RolePanel({
                 {toggleMarks(view, role).map((m) => (
                   <li key={m.toggle} data-on={m.on ? "true" : "false"}>
                     <code>{m.toggle}</code> ({m.label}): {m.on ? "on" : "off in this strategy"}
+                    {m.phases.length > 0 && ` in ${m.phases.map((p) => p.replaceAll("_", " ")).join(", ")}`}
                   </li>
                 ))}
               </ul>

@@ -27,7 +27,15 @@ fn db() -> Db {
 fn planned(db: &Db, title: &str, steps: usize) -> (String, Vec<ItemId>) {
     let title = title.to_owned();
     db.write_txn("t", move |c, m| {
-        let d = super::create(c, m, "app", &title, "Build it.")?.uid;
+        let d = super::create(
+            c,
+            m,
+            "app",
+            &title,
+            "Build it.",
+            &crate::design::Author::operator(),
+        )?
+        .uid;
         let names: Vec<String> = (0..steps).map(|i| format!("step {i}")).collect();
         let p = plan::create(c, m, &d, &title, &names)?;
         let mut ids = Vec::new();

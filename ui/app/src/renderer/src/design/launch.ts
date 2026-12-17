@@ -11,7 +11,7 @@
 // prompt is CLI output, not app string-building"), and everything that varies is a positional
 // parameter, never spliced into a script.
 
-import { isSessionUuid, type DesignPromptRecord, type Launch } from "@jkb/core";
+import { isSessionUuid, sessionOps, type DesignPromptRecord, type Launch, type OpRequest, type OpResponse, type Outcome } from "@jkb/core";
 
 import { containerPathOf, type TerminalRoots, type TerminalSpec } from "../../../shared/terminal";
 
@@ -52,6 +52,22 @@ const RECORD_THEN_CLAUDE =
   `${RECORD} \${7:+"--quote=$7"} >/dev/null || { s=$?; [ -n "\${7:-}" ] || exit "$s"; ` +
   `echo "jkb: recording the quote failed; recording this session without it" >&2; ${RECORD} >/dev/null || exit $?; }; ` +
   `${FULLSCREEN_CLAUDE}; exec claude --session-id "$2" "$6"`;
+
+/**
+ * Register the session a *Discuss* or *New prompt* is about to start as a designer of its design
+ * (`session.role`), before the terminal opens: its main agent writes that design's text without a
+ * task, as the strategy-held design edits design says, and nothing else. Answers why it failed, or
+ * `undefined` — a launch whose registration failed must not start, or its session would act as the
+ * coordinator.
+ */
+export async function registerDesigner(
+  op: (request: OpRequest) => Promise<Outcome<OpResponse>>,
+  sessionUuid: string,
+  design: string,
+): Promise<string | undefined> {
+  const answer = await op(sessionOps.designer(sessionUuid, design));
+  return answer.ok ? undefined : `The session was not started: registering it as this design's designer failed (${answer.error.message}).`;
+}
 
 /** A launch in the design's repo: record, then Claude. */
 export const LAUNCH_SCRIPT = `set -euo pipefail; ${RECORD_THEN_CLAUDE}`;

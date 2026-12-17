@@ -1153,7 +1153,14 @@ fn a_list_by_session_holds_to_whose_requests_the_reader_may_read() {
 fn design_with_an_edited_span(db: &Db) -> (String, String, String) {
     db.write_txn("t", |c, m| {
         use jkb_core::design;
-        let d = design::create(c, m, "jkb", "The parser", "Keep it strict. Never guess.")?;
+        let d = design::create(
+            c,
+            m,
+            "jkb",
+            "The parser",
+            "Keep it strict. Never guess.",
+            &jkb_core::design::Author::operator(),
+        )?;
         let base = design::read(c, &d.uid)?.version.token();
         let w = design::add_span(
             c,
@@ -1163,6 +1170,7 @@ fn design_with_an_edited_span(db: &Db) -> (String, String, String) {
             "Keep it strict.",
             None,
             design::Reviewer::Operator,
+            &jkb_core::design::Author::operator(),
         )?;
         let read_at = design::read(c, &d.uid)?.version.token();
         design::edit(
@@ -1175,6 +1183,7 @@ fn design_with_an_edited_span(db: &Db) -> (String, String, String) {
                 occurrence: None,
                 with: "very strict".into(),
             },
+            &jkb_core::design::Author::operator(),
         )?;
         Ok((d.uid, w.span.unwrap_or_default(), read_at))
     })
@@ -1297,9 +1306,25 @@ fn a_description_resolves_the_references_an_argv_names() {
 fn design_with_a_span(db: &Db, reviewer: jkb_core::design::Reviewer) -> (String, String) {
     db.write_txn("t", move |c, m| {
         use jkb_core::design;
-        let d = design::create(c, m, "jkb", "The parser", "Keep it strict. Never guess.")?;
+        let d = design::create(
+            c,
+            m,
+            "jkb",
+            "The parser",
+            "Keep it strict. Never guess.",
+            &jkb_core::design::Author::operator(),
+        )?;
         let base = design::read(c, &d.uid)?.version.token();
-        let w = design::add_span(c, m, &d.uid, &base, "Keep it strict.", None, reviewer)?;
+        let w = design::add_span(
+            c,
+            m,
+            &d.uid,
+            &base,
+            "Keep it strict.",
+            None,
+            reviewer,
+            &jkb_core::design::Author::operator(),
+        )?;
         Ok((d.uid, w.span.unwrap_or_default()))
     })
     .unwrap()

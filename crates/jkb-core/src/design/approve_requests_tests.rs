@@ -24,13 +24,32 @@ fn two_spans(db: &Db) -> (String, String, String) {
             "jkb",
             "Factory",
             "Alpha words here. Beta words there.",
+            &crate::design::Author::operator(),
         )?
         .uid;
         let base = read(c, &d)?.version.token();
         let r = Reviewer::Operator;
-        let a = add_span(c, m, &d, &base, "Alpha words here.", None, r)?;
+        let a = add_span(
+            c,
+            m,
+            &d,
+            &base,
+            "Alpha words here.",
+            None,
+            r,
+            &crate::design::Author::operator(),
+        )?;
         let base = a.version.token();
-        let b = add_span(c, m, &d, &base, "Beta words there.", None, r)?;
+        let b = add_span(
+            c,
+            m,
+            &d,
+            &base,
+            "Beta words there.",
+            None,
+            r,
+            &crate::design::Author::operator(),
+        )?;
         Ok((d, a.span.unwrap(), b.span.unwrap()))
     })
     .unwrap()

@@ -666,6 +666,7 @@ pub(crate) fn run(ops: &Ops<'_>, cmd: DesignCmd, global: bool) -> Result<()> {
             repo,
             body,
             stdin,
+            task,
         } => {
             let repo = repo_of(ops, repo)?;
             let body = if stdin {
@@ -678,6 +679,7 @@ pub(crate) fn run(ops: &Ops<'_>, cmd: DesignCmd, global: bool) -> Result<()> {
                 title: title.join(" "),
                 body,
                 under: None,
+                task,
             })? {
                 Response::DesignCreated { design } => design,
                 other => return unexpected("design.create", &other),
@@ -702,6 +704,7 @@ pub(crate) fn run(ops: &Ops<'_>, cmd: DesignCmd, global: bool) -> Result<()> {
             occurrence,
             replace,
             text,
+            task,
         } => {
             let edit = match (find, insert_after, span) {
                 (Some(find), None, None) => EditAsk::Replace {
@@ -725,7 +728,16 @@ pub(crate) fn run(ops: &Ops<'_>, cmd: DesignCmd, global: bool) -> Result<()> {
                 }
                 _ => bail!("give exactly one of --find, --insert-after or --span"),
             };
-            let w = written(ops, "design.edit", Request::DesignEdit { uid, base, edit })?;
+            let w = written(
+                ops,
+                "design.edit",
+                Request::DesignEdit {
+                    uid,
+                    base,
+                    edit,
+                    task,
+                },
+            )?;
             print_written(ops, &w)
         }
         DesignCmd::Span {
@@ -734,6 +746,7 @@ pub(crate) fn run(ops: &Ops<'_>, cmd: DesignCmd, global: bool) -> Result<()> {
             find,
             occurrence,
             reviewer,
+            task,
         } => {
             let w = written(
                 ops,
@@ -744,6 +757,7 @@ pub(crate) fn run(ops: &Ops<'_>, cmd: DesignCmd, global: bool) -> Result<()> {
                     find,
                     occurrence,
                     reviewer: Some(reviewer),
+                    task,
                 },
             )?;
             print_written(ops, &w)
@@ -809,25 +823,37 @@ pub(crate) fn run(ops: &Ops<'_>, cmd: DesignCmd, global: bool) -> Result<()> {
             )?;
             print_span(ops, &s)
         }
-        DesignCmd::Mv { uid, under } => match ops.call(Request::DesignMove { uid, under })? {
-            Response::DesignMeta { design } => {
-                if ops.json {
-                    println!("{}", serde_json::to_string_pretty(&design)?);
-                } else {
-                    // A move always names a parent; there is no un-nesting yet (`--top` is not built).
-                    println!(
-                        "{}  {}  nested under {}",
-                        design.uid,
-                        design.title,
-                        design.parent.unwrap_or_default()
-                    );
+        DesignCmd::Mv { uid, under, task } => {
+            match ops.call(Request::DesignMove { uid, under, task })? {
+                Response::DesignMeta { design } => {
+                    if ops.json {
+                        println!("{}", serde_json::to_string_pretty(&design)?);
+                    } else {
+                        // A move always names a parent; there is no un-nesting yet (`--top` is not built).
+                        println!(
+                            "{}  {}  nested under {}",
+                            design.uid,
+                            design.title,
+                            design.parent.unwrap_or_default()
+                        );
+                    }
+                    Ok(())
                 }
-                Ok(())
+                other => unexpected("design.move", &other),
             }
-            other => unexpected("design.move", &other),
-        },
-        DesignCmd::Split { uid, base, level } => {
-            match ops.call(Request::DesignSplit { uid, base, level })? {
+        }
+        DesignCmd::Split {
+            uid,
+            base,
+            level,
+            task,
+        } => {
+            match ops.call(Request::DesignSplit {
+                uid,
+                base,
+                level,
+                task,
+            })? {
                 Response::DesignSplit { split } => {
                     if ops.json {
                         println!("{}", serde_json::to_string_pretty(&split)?);
@@ -857,6 +883,7 @@ pub(crate) fn run(ops: &Ops<'_>, cmd: DesignCmd, global: bool) -> Result<()> {
                 update,
                 version,
                 seq,
+                ..
             } => {
                 if ops.json {
                     println!(
@@ -871,9 +898,13 @@ pub(crate) fn run(ops: &Ops<'_>, cmd: DesignCmd, global: bool) -> Result<()> {
             }
             other => unexpected("design.state", &other),
         },
-        DesignCmd::Apply { uid, update } => {
+        DesignCmd::Apply { uid, update, task } => {
             let update = text_arg(update)?.trim().to_owned();
-            let w = written(ops, "design.apply", Request::DesignApply { uid, update })?;
+            let w = written(
+                ops,
+                "design.apply",
+                Request::DesignApply { uid, update, task },
+            )?;
             print_written(ops, &w)
         }
         DesignCmd::Export {

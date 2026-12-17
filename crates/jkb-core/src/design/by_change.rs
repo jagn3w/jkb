@@ -69,6 +69,10 @@ pub fn parse_handle(token: &str) -> Result<(String, String)> {
 /// since is passed over. Every one is approved or none is — one refusal fails the transaction.
 /// Nothing left to approve answers [`Settled::Already`].
 ///
+/// **It also confirms self-approval marks** ([`super::self_approval::confirm`]): an approver outside
+/// a marked change's authors confirms the one `change` names, or — with `None` — every mark of the
+/// design. A change already approved is not pending, so this is how a second approval of it lands.
+///
 /// # Errors
 /// An unknown design, a malformed token or handle, a handle of another design's span, an approver a
 /// span does not name, anything changed since `base`, or a database error.
@@ -82,6 +86,15 @@ pub fn approve_design(
 ) -> Result<Settled<ChangesApproved>> {
     let design = design_id(conn, uid)?;
     if let Some(token) = change {
+        // A passage approved whole is marked by its span: nothing is pending under that name, so
+        // the only approval it can get now is the confirmation.
+        if !token.contains('.')
+            && super::self_approval::marks(conn, design)?
+                .iter()
+                .any(|m| m.handle == token)
+        {
+            return with_confirmed(conn, meta, design, approver, Some(token), Settled::Already);
+        }
         let (span, word) = parse_handle(token)?;
         let Some((_, of, of_uid)) = span_or_gone(conn, &span)? else {
             return Ok(Settled::Already);
@@ -91,7 +104,8 @@ pub fn approve_design(
                 "change {token} is a change of {of_uid}, not of {uid}"
             )));
         }
-        return approve_change(conn, meta, &span, &word, base, approver);
+        let outcome = approve_change(conn, meta, &span, &word, base, approver)?;
+        return with_confirmed(conn, meta, design, approver, Some(token), outcome);
     }
     let version = Version::parse(base)?;
     let (now, _) = load(conn, design)?;
@@ -111,6 +125,7 @@ pub fn approve_design(
         spans: Vec::new(),
         gone: Vec::new(),
         made: Vec::new(),
+        confirmed: 0,
     };
     let mut touched: Vec<String> = Vec::new();
     if !picks.is_empty() {
@@ -151,10 +166,38 @@ pub fn approve_design(
         }
     }
     out.spans.sort_by_key(|v| (!v.anchored, v.start, v.end));
-    if out.spans.is_empty() && out.gone.is_empty() && out.made.is_empty() {
-        return Ok(Settled::Already);
-    }
-    Ok(Settled::Now(out))
+    let outcome = if out.spans.is_empty() && out.gone.is_empty() && out.made.is_empty() {
+        Settled::Already
+    } else {
+        Settled::Now(out)
+    };
+    with_confirmed(conn, meta, design, approver, None, outcome)
+}
+
+/// `outcome`, with the marks `approver` confirms ([`super::self_approval::confirm`]) counted in —
+/// and a confirmation alone answered as settled now, not already.
+fn with_confirmed(
+    conn: &Connection,
+    meta: &WriteMeta,
+    design: ItemId,
+    approver: &Approver,
+    handle: Option<&str>,
+    outcome: Settled<ChangesApproved>,
+) -> Result<Settled<ChangesApproved>> {
+    let confirmed = super::self_approval::confirm(conn, meta, design, approver, handle)?;
+    Ok(match outcome {
+        Settled::Now(mut done) => {
+            done.confirmed += confirmed;
+            Settled::Now(done)
+        }
+        Settled::Already if confirmed > 0 => Settled::Now(ChangesApproved {
+            spans: Vec::new(),
+            gone: Vec::new(),
+            made: Vec::new(),
+            confirmed,
+        }),
+        Settled::Already => Settled::Already,
+    })
 }
 
 /// Everything pending in `read`, the version a reviewer read, as `approve_design` and
@@ -260,7 +303,7 @@ fn approve_new_text(
     for &(start, end) in runs {
         let selected = read.ids(start, end);
         let words = threads::Words::Range { start, end };
-        let written = span_over(conn, meta, uid, base, &words, reviewer)?;
+        let written = span_over(conn, meta, uid, base, &words, reviewer, &approver.author())?;
         let span = written
             .span
             .ok_or_else(|| invalid("giving new text its span wrote no span"))?;

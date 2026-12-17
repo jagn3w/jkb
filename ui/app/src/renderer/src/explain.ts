@@ -367,6 +367,9 @@ export const EXPLAIN = {
       moved: "These words were moved from one place to another. Approving or undoing settles both places together.",
       staged:
         "This change is in text a plan step is building. Until it is approved or undone, the step shows it as changed, and the step's open tasks are told. Approving it adds it to what the step builds.",
+      selfApproved:
+        "Changes approved by the agent that wrote them. The task's strategy allows that but flags it: the change counts as approved, and stays listed here until someone else approves it too.",
+      confirmSelfApproved: "Approves this change too, so it is no longer approved only by the agent that wrote it.",
     },
     previous: "The previous passage still to review.",
     next: (design: string | undefined) => (design === undefined ? "The next passage still to review." : `Opens ${design}, the next design with passages to review.`),

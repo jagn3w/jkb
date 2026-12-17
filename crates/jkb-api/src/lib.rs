@@ -306,6 +306,23 @@ pub enum Request {
     /// tasks it holds that have not landed, and later to each task it files or claims that has no
     /// strategy of its own yet. The operator's alone, like `workflow.set`. With `preview`, nothing is
     /// written: the answer names the tasks choosing it would change, for the confirmation.
+    #[serde(rename = "session.role")]
+    /// Register the role a Claude Code session's main agent acts as — the app's Discuss and New
+    /// prompt sessions, as `designer` for their design — before it starts. Its tickets then resolve
+    /// to it, capped by what the minting credential may grant. The operator's alone, and not
+    /// changelogged, like a grant ([`jkb_core::claude_session::roles`]).
+    SessionRole {
+        /// The session id.
+        session: String,
+        /// The role: `designer`, or any other the minting credential may grant.
+        role: String,
+        /// Its scope, one of two: the design it writes (and every design nested under it) …
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        design: Option<String>,
+        /// … or a repo whose designs (`designs/<repo>`, made before or after) it writes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+    },
     #[serde(rename = "session.strategy")]
     SessionStrategy {
         /// The session id.
@@ -1122,6 +1139,12 @@ pub enum Request {
         /// absent, so a client still creates a top-level design against a daemon that predates it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         under: Option<String>,
+        /// The task this write is for (`--task`): a caller other than the operator writes a design's
+        /// text only for a task, as its phase and strategy allow. An attested caller bound to a task
+        /// that sends none writes for its binding. Never sent when absent, so a client still writes
+        /// against a daemon that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
     },
     /// Nest a design under another design of its repo ([`designs::nest`]).
     #[serde(rename = "design.move")]
@@ -1130,6 +1153,12 @@ pub enum Request {
         uid: String,
         /// The design it goes under.
         under: String,
+        /// The task this write is for (`--task`): a caller other than the operator writes a design's
+        /// text only for a task, as its phase and strategy allow. An attested caller bound to a task
+        /// that sends none writes for its binding. Never sent when absent, so a client still writes
+        /// against a daemon that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
     },
     /// Split a design's sections into child designs, carrying their approvals
     /// ([`designs::split`]).
@@ -1142,6 +1171,12 @@ pub enum Request {
         /// The heading level to split at (2: `##`).
         #[serde(default = "designs::default_split_level")]
         level: usize,
+        /// The task this write is for (`--task`): a caller other than the operator writes a design's
+        /// text only for a task, as its phase and strategy allow. An attested caller bound to a task
+        /// that sends none writes for its binding. Never sent when absent, so a client still writes
+        /// against a daemon that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
     },
     /// A design's text, spans and version token ([`designs::cat`]).
     #[serde(rename = "design.cat")]
@@ -1259,6 +1294,12 @@ pub enum Request {
         uid: String,
         /// The update, base64.
         update: String,
+        /// The task this write is for (`--task`): a caller other than the operator writes a design's
+        /// text only for a task, as its phase and strategy allow. An attested caller bound to a task
+        /// that sends none writes for its binding. Never sent when absent, so a client still writes
+        /// against a daemon that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
     },
     /// Edit by quote, resolved against the version read ([`designs::edit`]).
     #[serde(rename = "design.edit")]
@@ -1269,6 +1310,12 @@ pub enum Request {
         base: String,
         /// What to do.
         edit: designs::EditAsk,
+        /// The task this write is for (`--task`): a caller other than the operator writes a design's
+        /// text only for a task, as its phase and strategy allow. An attested caller bound to a task
+        /// that sends none writes for its binding. Never sent when absent, so a client still writes
+        /// against a daemon that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
     },
     /// Make a span over a quote, resolved against the version read ([`designs::span`]).
     #[serde(rename = "design.span")]
@@ -1285,6 +1332,10 @@ pub enum Request {
         /// Who approves it: `operator` (the default) or `claude`.
         #[serde(default)]
         reviewer: Option<String>,
+        /// The task the span is made for: a caller held to one task spans only that task's design.
+        /// Never sent when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
     },
     /// Approve a span, as the reviewer it names, at the version the reviewer read
     /// ([`designs::approve`]).
@@ -1375,6 +1426,12 @@ pub enum Request {
         /// The reviewer's note: starting a thread is the operator's, so a note asks for it.
         #[serde(default)]
         note: Option<String>,
+        /// The task this write is for (`--task`): a caller other than the operator writes a design's
+        /// text only for a task, as its phase and strategy allow. An attested caller bound to a task
+        /// that sends none writes for its binding. Never sent when absent, so a client still writes
+        /// against a daemon that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
     },
     /// Stage an approved span into a plan step ([`designs::stage`]).
     #[serde(rename = "design.stage")]
@@ -1564,6 +1621,20 @@ pub enum Request {
     /// its type, from its start, and counts one continued after it finished as running again.
     /// `attest.mint` and `exec.inbox.take` record the same for a subagent's tool calls. Answered with
     /// [`Response::Active`].
+    #[serde(rename = "attest.may_edit")]
+    /// Whether the agent making a tool call in `session` may edit files with the harness's editing
+    /// tools ([`rbac::may_edit`]): what the container's `PreToolUse` hook asks on `Edit`, `Write` and
+    /// `NotebookEdit` outside the memory store and scratch space. The container credential's alone.
+    AttestMayEdit {
+        /// The session.
+        session: String,
+        /// The subagent, when a subagent makes the call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        /// Its type, as the hook event names it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_type: Option<String>,
+    },
     #[serde(rename = "attest.active")]
     AttestActive {
         /// The session.
@@ -2211,6 +2282,7 @@ impl Request {
         "session.list",
         "session.observe",
         "session.rename",
+        "session.role",
         "session.strategy",
         "kb.ambient",
         "kb.query",
@@ -2340,6 +2412,7 @@ impl Request {
         "attest.mint",
         "attest.park",
         "attest.release",
+        "attest.may_edit",
         "attest.active",
         "task.claims",
         "task.reclaim",
@@ -2393,6 +2466,7 @@ impl Request {
             Self::SessionObserve { .. } => "session.observe",
             Self::SessionRename { .. } => "session.rename",
             Self::SessionStrategy { .. } => "session.strategy",
+            Self::SessionRole { .. } => "session.role",
             Self::SessionList { .. } => "session.list",
             Self::KbAmbient { .. } => "kb.ambient",
             Self::KbQuery { .. } => "kb.query",
@@ -2508,6 +2582,7 @@ impl Request {
             Self::AttestPark { .. } => "attest.park",
             Self::AttestRelease { .. } => "attest.release",
             Self::AttestActive { .. } => "attest.active",
+            Self::AttestMayEdit { .. } => "attest.may_edit",
             Self::TaskClaims { .. } => "task.claims",
             Self::TaskReclaim { .. } => "task.reclaim",
             Self::KbHealth {} => "kb.health",
@@ -2644,6 +2719,8 @@ impl Request {
             | Self::SessionObserve { .. }
             | Self::SessionRename { .. }
             | Self::SessionStrategy { .. }
+            | Self::SessionRole { .. }
+            | Self::AttestMayEdit { .. }
             | Self::TaskAdd(_)
             | Self::TaskSet { .. }
             | Self::TaskEdit { .. }
@@ -2954,6 +3031,11 @@ pub enum Response {
     /// A write that answers with nothing but its success (`task.set`, `edit`, `tag`, `depend`,
     /// `undepend`, `place`, `bind`).
     Applied {},
+    /// An `attest.may_edit`.
+    MayEdit {
+        /// The answer.
+        may: rbac::MayEdit,
+    },
     /// A `task.add`.
     Added {
         /// The task created.
@@ -3450,6 +3532,10 @@ pub enum Response {
         version: String,
         /// That version's seq.
         seq: i64,
+        /// How many of its changes were approved by their own author and wait for someone else's
+        /// approval. 0 from an older daemon.
+        #[serde(default)]
+        self_approved: usize,
     },
     /// A `design.spans`.
     DesignSpans {
@@ -3686,6 +3772,7 @@ impl Response {
             | Self::Ticket { .. }
             | Self::TicketsReleased { .. }
             | Self::Active { .. }
+            | Self::MayEdit { .. }
             | Self::Designs { .. }
             | Self::DesignCreated { .. }
             | Self::DesignSplit { .. }
@@ -3859,6 +3946,7 @@ impl Response {
             | Self::Ticket { .. }
             | Self::TicketsReleased { .. }
             | Self::Active { .. }
+            | Self::MayEdit { .. }
             | Self::Designs { .. }
             | Self::DesignExports { .. }
             | Self::DesignMeta { .. }
@@ -4161,17 +4249,30 @@ impl LocalBackend {
 
     /// Resolve this backend's caller and admit `request`, binding an attested subagent to its task on
     /// its first task-targeted write. The operator is admitted without a read.
-    fn admit(&self, request: &Request) -> Result<(rbac::Principal, Option<NewBinding>), ApiError> {
+    ///
+    /// **A design write defaults its task from the caller's binding**, here and only here: a caller
+    /// held to a task that names none writes for that task, so a designer never has to remember
+    /// `--task`, while an unbound coordinator must name one. Answers the request as admitted.
+    fn admit(
+        &self,
+        request: Request,
+    ) -> Result<(rbac::Principal, Option<NewBinding>, Request), ApiError> {
         if self.caller == rbac::Caller::Operator {
-            return Ok((rbac::Principal::operator(), None));
+            return Ok((rbac::Principal::operator(), None, request));
         }
         let caller = self.caller.clone();
         let tickets = self.tickets.clone();
-        let req = request.clone();
-        let (principal, admit) = self.reads.read_with(move |c| {
+        let req = request;
+        let (principal, admit, request) = self.reads.read_with(move |c| {
+            let mut req = req;
             let p = rbac::resolve(c, &caller, tickets.as_deref())?;
+            if let (Some(scope), Some(slot)) = (p.scope, req.design_task_slot()) {
+                if slot.is_none() {
+                    *slot = jkb_core::item::get(c, scope)?.map(|m| m.uid);
+                }
+            }
             let admit = rbac::authorize(c, &p, &req)?;
-            Ok::<_, ApiError>((p, admit))
+            Ok::<_, ApiError>((p, admit, req))
         })?;
         if let rbac::Admit::BindThenRun {
             session,
@@ -4216,9 +4317,9 @@ impl LocalBackend {
             };
             let mut p = principal;
             p.scope = Some(task);
-            return Ok((p, fresh));
+            return Ok((p, fresh, request));
         }
-        Ok((principal, None))
+        Ok((principal, None, request))
     }
 
     /// The same backend, bounding every read's answer to about `bytes` of JSON, cut short and marked
@@ -4300,7 +4401,7 @@ impl Backend for LocalBackend {
             .map(|m| m.lock())
             .transpose()
             .map_err(|_| ApiError::with_code(ErrorCode::Internal, "agent lock poisoned"))?;
-        let (principal, bound) = self.admit(&request)?;
+        let (principal, bound, request) = self.admit(request)?;
         let out = self.dispatch(request, &principal);
         // A binding this call made is kept only if the op it was made for ran: a first op refused
         // for any other reason (outside the file roots, malformed) must not leave the worker bound
@@ -4664,6 +4765,30 @@ impl LocalBackend {
             Request::SessionRename { session, name } => {
                 db.write_txn(actor, move |c, m| {
                     claude_session::names::rename(c, m, &session, &name, now)
+                })?;
+                Response::Applied {}
+            }
+            Request::SessionRole {
+                session,
+                role,
+                design,
+                repo,
+            } => {
+                use jkb_core::claude_session::roles::{self as session_roles, SessionScope};
+                let role = jkb_core::roles::Role::parse(role.trim())?;
+                db.write_txn_with(actor, move |c, _| {
+                    let scope = match (design.as_deref(), repo) {
+                        (Some(d), None) => SessionScope::Design(jkb_core::design::design_id(c, d)?),
+                        (None, Some(r)) => SessionScope::Repo(r),
+                        _ => {
+                            return Err(ApiError::with_code(
+                                ErrorCode::Invalid,
+                                "session.role takes exactly one scope: `design` (one design and \
+                                 those nested under it) or `repo` (its designs)",
+                            ))
+                        }
+                    };
+                    session_roles::set(c, &session, role, &scope).map_err(ApiError::from)
                 })?;
                 Response::Applied {}
             }
@@ -5488,18 +5613,39 @@ impl LocalBackend {
                 title,
                 body,
                 under,
-            } => Response::DesignCreated {
-                design: db.write_txn_with(actor, move |c, m| {
-                    designs::create(c, m, &repo, &title, &body, under.as_deref())
-                })?,
-            },
-            Request::DesignMove { uid, under } => Response::DesignMeta {
-                design: db.write_txn_with(actor, move |c, m| designs::nest(c, m, &uid, &under))?,
-            },
-            Request::DesignSplit { uid, base, level } => Response::DesignSplit {
-                split: db
-                    .write_txn_with(actor, move |c, m| designs::split(c, m, &uid, &base, level))?,
-            },
+                task,
+            } => {
+                let p = principal.clone();
+                Response::DesignCreated {
+                    design: db.write_txn_with(actor, move |c, m| {
+                        let who = designs::writer(c, &p, task.as_deref())?;
+                        designs::create(c, m, &repo, &title, &body, under.as_deref(), &who)
+                    })?,
+                }
+            }
+            Request::DesignMove { uid, under, task } => {
+                let p = principal.clone();
+                Response::DesignMeta {
+                    design: db.write_txn_with(actor, move |c, m| {
+                        let who = designs::writer(c, &p, task.as_deref())?;
+                        designs::nest(c, m, &uid, &under, &who)
+                    })?,
+                }
+            }
+            Request::DesignSplit {
+                uid,
+                base,
+                level,
+                task,
+            } => {
+                let p = principal.clone();
+                Response::DesignSplit {
+                    split: db.write_txn_with(actor, move |c, m| {
+                        let who = designs::writer(c, &p, task.as_deref())?;
+                        designs::split(c, m, &uid, &base, level, &who)
+                    })?,
+                }
+            }
             Request::DesignExport { uid, repo } => Response::DesignExports {
                 exports: db
                     .read_with(move |c| designs::export(c, uid.as_deref(), repo.as_deref()))?,
@@ -5516,12 +5662,19 @@ impl LocalBackend {
                 design: Box::new(db.read_with(move |c| designs::cat(c, &uid))?),
             },
             Request::DesignState { uid, since } => {
-                let (update, version) =
-                    db.read_with(move |c| designs::state(c, &uid, since.as_deref()))?;
+                let (update, version, self_approved) = db.read_with(move |c| {
+                    let (update, version) = designs::state(c, &uid, since.as_deref())?;
+                    let marks = jkb_core::design::self_approval::mark_count(
+                        c,
+                        jkb_core::design::design_id(c, &uid)?,
+                    )?;
+                    Ok::<_, ApiError>((update, version, marks))
+                })?;
                 Response::DesignUpdate {
                     update,
                     seq: version.seq,
                     version: version.token(),
+                    self_approved,
                 }
             }
             Request::DesignThreads { uid } => {
@@ -5583,20 +5736,36 @@ impl LocalBackend {
             Request::DesignSpans { uid } => Response::DesignSpans {
                 spans: db.read_with(move |c| designs::spans(c, &uid))?,
             },
-            Request::DesignApply { uid, update } => Response::DesignWritten {
-                written: db
-                    .write_txn_with(actor, move |c, m| designs::apply(c, m, &uid, &update))?,
-            },
-            Request::DesignEdit { uid, base, edit } => Response::DesignWritten {
-                written: db
-                    .write_txn_with(actor, move |c, m| designs::edit(c, m, &uid, &base, edit))?,
-            },
+            Request::DesignApply { uid, update, task } => {
+                let p = principal.clone();
+                Response::DesignWritten {
+                    written: db.write_txn_with(actor, move |c, m| {
+                        let who = designs::writer(c, &p, task.as_deref())?;
+                        designs::apply(c, m, &uid, &update, &who)
+                    })?,
+                }
+            }
+            Request::DesignEdit {
+                uid,
+                base,
+                edit,
+                task,
+            } => {
+                let p = principal.clone();
+                Response::DesignWritten {
+                    written: db.write_txn_with(actor, move |c, m| {
+                        let who = designs::writer(c, &p, task.as_deref())?;
+                        designs::edit(c, m, &uid, &base, edit, &who)
+                    })?,
+                }
+            }
             Request::DesignSpan {
                 uid,
                 base,
                 find,
                 occurrence,
                 reviewer,
+                task,
             } => {
                 let ask = designs::SpanAsk {
                     uid,
@@ -5605,8 +5774,12 @@ impl LocalBackend {
                     occurrence,
                     reviewer,
                 };
+                let p = principal.clone();
                 Response::DesignWritten {
-                    written: db.write_txn_with(actor, move |c, m| designs::span(c, m, &ask))?,
+                    written: db.write_txn_with(actor, move |c, m| {
+                        let who = designs::writer(c, &p, task.as_deref())?;
+                        designs::span(c, m, &ask, &who)
+                    })?,
                 }
             }
             Request::DesignApprove { span, base } => {
@@ -5667,6 +5840,7 @@ impl LocalBackend {
                 start,
                 end,
                 note,
+                task,
             } => {
                 let target =
                     designs::push_target(change.as_deref(), start, end)?.ok_or_else(|| {
@@ -5676,18 +5850,23 @@ impl LocalBackend {
                          new text — there is no undo of every change",
                     )
                     })?;
-                let who = principal.clone();
+                let p = principal.clone();
                 Response::DesignPushed {
                     pushed: db.write_txn_with(actor, move |c, m| {
+                        let who = designs::writer(c, &p, task.as_deref())?;
                         designs::undo_change(c, m, &uid, &base, &target, note.as_deref(), &who)
                     })?,
                 }
             }
-            Request::DesignSendBack { span, change, base } => Response::DesignSettled {
-                settled: db.write_txn_with(actor, move |c, m| {
-                    designs::send_back(c, m, &span, &change, &base)
-                })?,
-            },
+            Request::DesignSendBack { span, change, base } => {
+                let p = principal.clone();
+                Response::DesignSettled {
+                    settled: db.write_txn_with(actor, move |c, m| {
+                        let who = designs::writer(c, &p, None)?;
+                        designs::send_back(c, m, &span, &change, &base, &who)
+                    })?,
+                }
+            }
             Request::DesignStage { span, step } => Response::DesignSpan {
                 span: Box::new(
                     db.write_txn_with(actor, move |c, m| designs::stage(c, m, &span, &step))?,
@@ -5844,6 +6023,18 @@ impl LocalBackend {
                     note_active(db, actor, &session, agent, agent_type.as_deref(), now);
                 }
                 Response::Ticket { token }
+            }
+            Request::AttestMayEdit {
+                session,
+                agent_id,
+                agent_type,
+            } => {
+                let p = principal.clone();
+                Response::MayEdit {
+                    may: db.read_with(move |c| {
+                        rbac::may_edit(c, &p, &session, agent_id.as_deref(), agent_type.as_deref())
+                    })?,
+                }
             }
             Request::AttestActive {
                 session,

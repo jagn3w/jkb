@@ -145,6 +145,10 @@ export interface ToggleInfo {
   readonly acts_in: string | null;
   /** The roles the strategy names, as stored (the operator always holds it). */
   readonly value: readonly string[];
+  /** For a phase-valued toggle (`edits_design`): the phases it may ever name. Empty otherwise. */
+  readonly phase_domain: readonly string[];
+  /** For a phase-valued toggle: the phases the strategy names. Empty otherwise, and from an older daemon. */
+  readonly phases: readonly string[];
 }
 
 /** `jkb_api::workflows::RoleView`: one role under a strategy. */
@@ -467,7 +471,9 @@ function isToggle(v: unknown): v is ToggleInfo {
     isStrings(v["controls"]) &&
     isStrings(v["domain"]) &&
     isOptString(v["acts_in"]) &&
-    isStrings(v["value"])
+    isStrings(v["value"]) &&
+    (v["phase_domain"] === undefined || isStrings(v["phase_domain"])) &&
+    (v["phases"] === undefined || isStrings(v["phases"]))
   );
 }
 
@@ -489,7 +495,12 @@ export function decodeRoles(o: Outcome<OpResponse>): Outcome<RolesView> {
     ok: true,
     value: {
       strategy: v["strategy"],
-      toggles: (v["toggles"] as ToggleInfo[]).map((t) => ({ ...t, acts_in: t.acts_in ?? null })),
+      toggles: (v["toggles"] as ToggleInfo[]).map((t) => ({
+        ...t,
+        acts_in: t.acts_in ?? null,
+        phase_domain: t.phase_domain ?? [],
+        phases: t.phases ?? [],
+      })),
       roles: v["roles"] as RoleInfo[],
     },
   };
@@ -511,12 +522,19 @@ export interface ToggleMark {
   readonly on: boolean;
   /** The events (or `land`) it controls. */
   readonly controls: readonly string[];
+  /**
+   * For a phase-valued toggle, the phases the role holds it in under the strategy — empty for the
+   * operator, who holds it everywhere, and for a role-valued toggle.
+   */
+  readonly phases: readonly string[];
 }
 
 export function toggleMarks(view: RolesView, role: RoleInfo): ToggleMark[] {
   return role.toggled_by.flatMap(({ toggle, on }) => {
     const t = view.toggles.find((x) => x.name === toggle);
-    return t === undefined ? [] : [{ toggle, label: t.label, on, controls: t.controls }];
+    if (t === undefined) return [];
+    const phases = on && role.name !== "operator" ? t.phases : [];
+    return [{ toggle, label: t.label, on, controls: t.controls, phases }];
   });
 }
 

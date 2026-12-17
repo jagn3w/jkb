@@ -879,3 +879,20 @@ test("every derived count and state word on the page explains itself, and link-l
   assert.match(tabSrc, /onRole=\{\(\) => nav\.openSession\(row\.session, \{ sub: "agents" \}\)\}/);
   assert.match(tabSrc, /onClick=\{\(\) => nav\.openSession\(row\.session, \{ sub: "history" \}\)\}/);
 });
+
+test("the picker and the rules say where the coordinator edits designs and what a self-approval gets", () => {
+  const toggles = [
+    { name: "lands", label: "lands", roles: ["operator"] },
+    { name: "edits_design", label: "edits designs", roles: ["operator", "coordinator"], phases: ["design_review", "implement"] },
+  ];
+  assert.equal(w.togglesWords(toggles), "Lands: you. Edits designs: you, coordinator in awaiting design approval, implementing.");
+  assert.equal(w.toggleHolderWords({ roles: ["operator"], phases: [] }), "you", "no phase: only you");
+  assert.equal(w.selfApprovalWords("refuse"), "refused");
+  assert.equal(w.selfApprovalWords("mark"), "allowed, and marked until someone else approves it");
+  const s = { name: "autonomous", describe: "No review.", toggles: [toggles[0]] };
+  assert.equal(w.strategyOptionWords(s), "autonomous — No review. Lands: you.", "the default refusal goes unsaid");
+  assert.equal(
+    w.strategyOptionWords({ ...s, spec: { attributes: { self_approval: "mark" } } }),
+    "autonomous — No review. Lands: you. Self-approved design changes: allowed, and marked until someone else approves it.",
+  );
+});

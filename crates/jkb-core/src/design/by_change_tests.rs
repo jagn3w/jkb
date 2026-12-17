@@ -13,9 +13,18 @@ fn db() -> Db {
 
 fn design(db: &Db, body: &str) -> String {
     let body = body.to_owned();
-    db.write_txn("t", move |c, m| create(c, m, "jkb", "Factory", &body))
-        .unwrap()
-        .uid
+    db.write_txn("t", move |c, m| {
+        create(
+            c,
+            m,
+            "jkb",
+            "Factory",
+            &body,
+            &crate::design::Author::operator(),
+        )
+    })
+    .unwrap()
+    .uid
 }
 
 fn cat(db: &Db, uid: &str) -> DesignText {
@@ -32,7 +41,16 @@ fn approved_span(db: &Db, uid: &str, quote: &str, reviewer: Reviewer) -> String 
     let (u, base, quote) = (uid.to_owned(), token(db, uid), quote.to_owned());
     let span = db
         .write_txn("t", move |c, m| {
-            add_span(c, m, &u, &base, &quote, None, reviewer)
+            add_span(
+                c,
+                m,
+                &u,
+                &base,
+                &quote,
+                None,
+                reviewer,
+                &crate::design::Author::operator(),
+            )
         })
         .unwrap()
         .span
@@ -52,8 +70,10 @@ fn replace(db: &Db, uid: &str, find: &str, with: &str) {
         occurrence: None,
         with: with.to_owned(),
     };
-    db.write_txn("t", move |c, m| edit(c, m, &u, &base, &e))
-        .unwrap();
+    db.write_txn("t", move |c, m| {
+        edit(c, m, &u, &base, &e, &crate::design::Author::operator())
+    })
+    .unwrap();
 }
 
 fn insert_after(db: &Db, uid: &str, find: &str, text: &str) {
@@ -63,8 +83,10 @@ fn insert_after(db: &Db, uid: &str, find: &str, text: &str) {
         occurrence: None,
         text: text.to_owned(),
     };
-    db.write_txn("t", move |c, m| edit(c, m, &u, &base, &e))
-        .unwrap();
+    db.write_txn("t", move |c, m| {
+        edit(c, m, &u, &base, &e, &crate::design::Author::operator())
+    })
+    .unwrap();
 }
 
 fn approve_at(
@@ -280,6 +302,7 @@ fn a_never_approved_span_is_approved_whole() {
                 "Marked for Claude.",
                 None,
                 Reviewer::Claude,
+                &crate::design::Author::operator(),
             )
         })
         .unwrap()

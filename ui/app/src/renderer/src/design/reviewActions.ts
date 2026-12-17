@@ -119,6 +119,17 @@ export async function approveChange(args: ReviewAction & { readonly item: Review
   return s !== undefined;
 }
 
+/**
+ * Approve a change its own author approved: the second approval that confirms it, so it is no longer
+ * approved by its author alone. A passage approved whole is confirmed by its span, which the op takes
+ * in place of a change's handle.
+ */
+export async function confirmSelfApproved(args: ReviewAction & { readonly handle: string }): Promise<boolean> {
+  const s = await run(args, APPROVING_CHANGE, designOps.approveChanges(args.design, args.base, args.handle), decodeDesignSettled);
+  if (s !== undefined) args.onNotice(s.already ? ALREADY : `Approved the change too.${warned(s)}`);
+  return s !== undefined;
+}
+
 /** Approve every change still pending of those read at `base`, new text included, all or none. */
 export async function approveAll(args: ReviewAction): Promise<boolean> {
   const s = await run(args, APPROVING_ALL, designOps.approveChanges(args.design, args.base), decodeDesignSettled);

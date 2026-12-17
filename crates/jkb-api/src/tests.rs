@@ -148,6 +148,12 @@ fn samples() -> Vec<Request> {
             session: "s".into(),
             name: "Mine".into(),
         },
+        Request::SessionRole {
+            session: "s".into(),
+            role: "designer".into(),
+            design: None,
+            repo: Some("jkb".into()),
+        },
         Request::SessionStrategy {
             session: "s".into(),
             strategy: Some("autonomous".into()),
@@ -480,16 +486,19 @@ fn samples() -> Vec<Request> {
             uid: "design:x".into(),
         },
         Request::DesignCreate {
+            task: None,
             repo: "jkb".into(),
             title: "t".into(),
             body: "b".into(),
             under: Some("design:y".into()),
         },
         Request::DesignMove {
+            task: None,
             uid: "design:x".into(),
             under: "design:y".into(),
         },
         Request::DesignSplit {
+            task: None,
             uid: "design:x".into(),
             base: "1.AA".into(),
             level: 2,
@@ -544,10 +553,12 @@ fn samples() -> Vec<Request> {
             uid: "design:x".into(),
         },
         Request::DesignApply {
+            task: None,
             uid: "design:x".into(),
             update: String::new(),
         },
         Request::DesignEdit {
+            task: None,
             uid: "design:x".into(),
             base: "0.".into(),
             edit: crate::designs::EditAsk::InsertAfter {
@@ -557,6 +568,7 @@ fn samples() -> Vec<Request> {
             },
         },
         Request::DesignSpan {
+            task: None,
             uid: "design:x".into(),
             base: "0.".into(),
             find: "a".into(),
@@ -591,6 +603,7 @@ fn samples() -> Vec<Request> {
             note: None,
         },
         Request::DesignUndoChange {
+            task: None,
             uid: "design:x".into(),
             base: "0.".into(),
             change: None,
@@ -677,6 +690,11 @@ fn samples() -> Vec<Request> {
             session: "s".into(),
             agent_id: None,
             tool_use_id: None,
+        },
+        Request::AttestMayEdit {
+            session: "s".into(),
+            agent_id: None,
+            agent_type: None,
         },
         Request::AttestActive {
             session: "s".into(),
@@ -2821,7 +2839,9 @@ fn a_claim_owner_is_bounded() {
 /// A plan step in repo `x`, by uid.
 fn a_step(db: &Db) -> String {
     db.write_txn("t", |c, m| {
-        let d = jkb_core::design::create(c, m, "x", "Work", "")?.uid;
+        let d =
+            jkb_core::design::create(c, m, "x", "Work", "", &jkb_core::design::Author::operator())?
+                .uid;
         let p = jkb_core::design::plan::create(c, m, &d, "Plan", &["one".to_owned()])?;
         Ok(p.steps[0].uid.clone())
     })
@@ -4621,6 +4641,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("session.observe", "session registry"),
     ("session.rename", "rename sessions"),
     ("session.strategy", "a session's work"),
+    ("session.role", "the role a session acts as"),
     ("kb.ambient", "knowledge base"),
     ("kb.query", "items"),
     ("kb.ls", "items"),
@@ -4747,6 +4768,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("attest.park", "vouch"),
     ("attest.release", "vouch"),
     ("attest.active", "vouch"),
+    ("attest.may_edit", "whether an agent may edit files"),
     ("exec.request", "ask the operator"),
     ("design.thread_start", "start and resolve design threads"),
     ("design.request_changes", "start and resolve design threads"),

@@ -1,0 +1,384 @@
+//! Who wrote a design's words, and which task they were written for (the strategy-held design edits
+//! design, "Authorship" and "Design text writes name their task").
+//!
+//! **One record per stored update** (`design_authorship`, V041), written by the one writer of
+//! `design_updates` ([`super::store_row`]) from the [`Author`] every writer must hand it. The row
+//! holds the principal's label, the task, and the yrs id sets the update inserted and deleted — never
+//! the Yjs client id, which a caller of `design.apply` chooses: a forged client id only adds the
+//! forger as a co-author, and never removes one. A compaction folds update rows away but never these.
+//!
+//! **The passage check** ([`hold_write`]) is the engine's half of the task-keyed rule: the dispatch
+//! (`jkb-api`'s `rbac::admit_design_write`) decides by the task's phase, the caller's role and the
+//! task's strategy *whether* the caller may write the task's design text; only the engine sees which
+//! words a write touches, so it holds a held author to its task's own passage.
+
+use std::collections::HashSet;
+
+use rusqlite::{params, Connection};
+use yrs::updates::decoder::Decode as _;
+use yrs::updates::encoder::Encode as _;
+use yrs::{IdSet, ID};
+
+use super::{crdt::Crdt, invalid, plan, quoted, slice, span_items, stages_of, tree};
+use crate::roles;
+use crate::store::WriteMeta;
+use crate::Result;
+use jkb_types::ItemId;
+
+/// Who writes a design update: the principal's label, the task the write is for, and whether the
+/// writer is held to that task's passage (everyone but the operator).
+///
+/// Built only by [`Author::operator`] and [`Author::for_principal`], the dispatcher's — so every
+/// writer of a design update names one, and the type, not a convention, makes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Author {
+    label: String,
+    task: Option<ItemId>,
+    held: bool,
+}
+
+impl Author {
+    /// The operator: never held, writing for no task.
+    #[must_use]
+    pub fn operator() -> Self {
+        Self {
+            label: "operator".to_owned(),
+            task: None,
+            held: false,
+        }
+    }
+
+    /// A resolved principal, by its label (`operator`, `session:<id>`, `<type>@<agent>`,
+    /// `grant:<n>`), the task its write names, and whether it is held to that task's passage —
+    /// `false` only for the operator.
+    #[must_use]
+    pub fn for_principal(label: impl Into<String>, task: Option<ItemId>, held: bool) -> Self {
+        Self {
+            label: label.into(),
+            task,
+            held,
+        }
+    }
+
+    /// The principal's label.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// The task the write is for.
+    #[must_use]
+    pub const fn task(&self) -> Option<ItemId> {
+        self.task
+    }
+
+    /// The task a held author is held to: `None` for the operator, and for a held author writing for
+    /// no task (a designer the dispatch admitted without one), whose passage nothing narrows.
+    #[must_use]
+    pub const fn held_to(&self) -> Option<ItemId> {
+        if self.held {
+            self.task
+        } else {
+            None
+        }
+    }
+}
+
+fn encode(set: &IdSet) -> Vec<u8> {
+    set.encode_v1()
+}
+
+fn decode(bytes: &[u8]) -> Result<IdSet> {
+    IdSet::decode_v1(bytes).map_err(|e| invalid(format!("unreadable authorship id set: {e}")))
+}
+
+/// Record that `author` wrote update `update` as seq `seq` of `design`. Called by
+/// [`super::store_row`] alone, for every row it stores, and once by a design's creation: seq 0,
+/// nothing inserted, which is how the task a design was made for is recorded ([`created_for`]). A
+/// design made before authorship was recorded has no seq-0 row, so no later edit can be mistaken for
+/// its creation.
+pub(super) fn record(
+    conn: &Connection,
+    meta: &WriteMeta,
+    design: ItemId,
+    seq: i64,
+    author: &Author,
+    update: Option<&[u8]>,
+) -> Result<()> {
+    let (inserted, deleted) = match update {
+        Some(bytes) => {
+            let u = yrs::Update::decode_v1(bytes)
+                .map_err(|e| invalid(format!("not a Yjs v1 update: {e}")))?;
+            (u.insertions(true), u.delete_set().clone())
+        }
+        None => (IdSet::new(), IdSet::new()),
+    };
+    conn.prepare_cached(
+        "INSERT INTO design_authorship (design_id, seq, principal, task_id, inserted, deleted, txn_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?
+    .execute(params![
+        design.get(),
+        seq,
+        author.label,
+        author.task.map(ItemId::get),
+        encode(&inserted),
+        encode(&deleted),
+        meta.txn_id
+    ])?;
+    Ok(())
+}
+
+/// One authorship row, decoded.
+struct Row {
+    principal: String,
+    task: Option<ItemId>,
+    inserted: IdSet,
+    deleted: IdSet,
+}
+
+fn rows(conn: &Connection, design: ItemId) -> Result<Vec<Row>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT principal, task_id, inserted, deleted FROM design_authorship
+          WHERE design_id = ?1 ORDER BY id",
+    )?;
+    let raw = stmt
+        .query_map([design.get()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, Vec<u8>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    raw.into_iter()
+        .map(|(principal, task, ins, del)| {
+            Ok(Row {
+                principal,
+                task: task.map(ItemId::new),
+                inserted: decode(&ins)?,
+                deleted: decode(&del)?,
+            })
+        })
+        .collect()
+}
+
+fn meets(set: &IdSet, ids: &IdSet) -> bool {
+    !super::crdt::no_ids(&set.intersect(ids))
+}
+
+/// Every principal whose update inserted or deleted one of `ids` in `design`, with the task it wrote
+/// for, each pair once, in the order they first wrote. Text written before authorship was recorded
+/// has no row, and no author.
+///
+/// # Errors
+/// A database error, or a stored id set that does not decode.
+pub fn authors(
+    conn: &Connection,
+    design: ItemId,
+    ids: &IdSet,
+) -> Result<Vec<(String, Option<ItemId>)>> {
+    let mut out: Vec<(String, Option<ItemId>)> = Vec::new();
+    for row in rows(conn, design)? {
+        if meets(&row.inserted, ids) || meets(&row.deleted, ids) {
+            let pair = (row.principal, row.task);
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The ids every update authored for `task` (or a task in its scope, [`roles::in_scope`]) inserted
+/// into `design` — `deleted` too, with `with_deleted`.
+fn written_for(
+    conn: &Connection,
+    design: ItemId,
+    task: ItemId,
+    with_deleted: bool,
+) -> Result<IdSet> {
+    let mut out = IdSet::new();
+    for row in rows(conn, design)? {
+        let Some(t) = row.task else { continue };
+        if t == task || roles::in_scope(conn, task, t)? {
+            out.merge_with(row.inserted);
+            if with_deleted {
+                out.merge_with(row.deleted);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The designs made for `task` or a task in its scope: those whose creation row (seq 0, [`record`])
+/// names it.
+fn created_for(conn: &Connection, task: ItemId) -> Result<Vec<ItemId>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT design_id, task_id FROM design_authorship WHERE seq = 0 AND task_id IS NOT NULL",
+    )?;
+    let found = stmt
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (design, t) in found {
+        let t = ItemId::new(t);
+        if t == task || roles::in_scope(conn, task, t)? {
+            out.push(ItemId::new(design));
+        }
+    }
+    Ok(out)
+}
+
+/// The designs that are `task`'s to write: the design its nearest plan step belongs to, every design
+/// made for it ([`created_for`]), and every design nested under one of those.
+///
+/// # Errors
+/// A database error.
+pub fn designs_of_task(conn: &Connection, task: ItemId) -> Result<Vec<ItemId>> {
+    let mut roots: Vec<ItemId> = created_for(conn, task)?;
+    if let Some((design, _)) = plan::home_of(conn, task)? {
+        roots.push(design);
+    }
+    let mut out = Vec::new();
+    for root in roots {
+        if !out.contains(&root) {
+            out.push(root);
+        }
+        for (d, _) in tree::descendants(conn, root)? {
+            if !out.contains(&d) {
+                out.push(d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The ids of the words of `design` (in `doc`) inside a span staged into `task`'s plan step.
+fn staged_for(conn: &Connection, design: ItemId, doc: &Crdt, task: ItemId) -> Result<IdSet> {
+    let mut out = IdSet::new();
+    let Some((_, Some(step))) = plan::home_of(conn, task)? else {
+        return Ok(out);
+    };
+    for span in span_items(conn, design)? {
+        if !stages_of(conn, span.id)?.iter().any(|(s, _)| *s == step) {
+            continue;
+        }
+        if let Some((a, b)) = doc.range(&span.uid) {
+            for id in doc.ids(a, b) {
+                out.insert(id, 1);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The uid of a design, for a refusal.
+fn uid_of(conn: &Connection, design: ItemId) -> Result<String> {
+    Ok(crate::item::get(conn, design)?
+        .map(|m| m.uid)
+        .unwrap_or_default())
+}
+
+/// Hold `author`'s write to `design` to its task's own design: refused when the author is held to a
+/// task whose designs ([`designs_of_task`]) do not include it. Asked by every text write before it
+/// reads anything else, and by span making.
+///
+/// # Errors
+/// A design that is not the task's, or a database error.
+pub fn hold_design(conn: &Connection, design: ItemId, author: &Author) -> Result<()> {
+    let Some(task) = author.held_to() else {
+        return Ok(());
+    };
+    if designs_of_task(conn, task)?.contains(&design) {
+        return Ok(());
+    }
+    let task_uid = crate::item::get(conn, task)?
+        .map(|m| m.uid)
+        .unwrap_or_default();
+    Err(invalid(format!(
+        "{} is held to {task_uid}, and {} is not its design: a task's design is the design of its \
+         plan step, one made for it, or one nested under either",
+        author.label,
+        uid_of(conn, design)?
+    )))
+}
+
+/// Hold the words a held author's write replaces or removes (`targeted`, ids in `doc`, read in
+/// `text`) to its task: each one written for the task, or inside a span staged into its plan step.
+/// Anything else — another task's words, unattributed and unstaged ones — is refused, naming the
+/// quote. An insertion is no targeted word, and may go anywhere in the task's design.
+///
+/// # Errors
+/// A targeted word that is not the task's, or a database error.
+pub(super) fn hold_targeted(
+    conn: &Connection,
+    design: ItemId,
+    author: &Author,
+    (doc, text): (&Crdt, &str),
+    targeted: &[ID],
+) -> Result<()> {
+    let Some(task) = author.held_to() else {
+        return Ok(());
+    };
+    if targeted.is_empty() {
+        return Ok(());
+    }
+    let mine = written_for(conn, design, task, false)?;
+    let staged = staged_for(conn, design, doc, task)?;
+    let foreign: HashSet<ID> = targeted
+        .iter()
+        .filter(|id| !mine.contains(id) && !staged.contains(id))
+        .copied()
+        .collect();
+    if foreign.is_empty() {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "{} is held to its task's passage, and {} is not its task's: it was written for another \
+         task, or before authorship was recorded, and is not staged into this task's plan step — \
+         insert beside it instead, and the reviewer settles the change",
+        author.label,
+        quoted(&words_of(doc, text, &foreign))
+    )))
+}
+
+/// Hold a held author's retraction of a change (its `ids`, added and removed) to its task: every
+/// word must have been inserted or deleted by an update authored for it.
+///
+/// # Errors
+/// A change not authored for the task, or a database error.
+pub(super) fn hold_retraction(
+    conn: &Connection,
+    design: ItemId,
+    author: &Author,
+    ids: &IdSet,
+    what: &str,
+) -> Result<()> {
+    let Some(task) = author.held_to() else {
+        return Ok(());
+    };
+    let mine = written_for(conn, design, task, true)?;
+    if super::crdt::no_ids(&ids.diff(&mine)) {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "{} is held to its task, and may retract only a change written for it — {what} was not",
+        author.label
+    )))
+}
+
+/// The text of the visible words among `ids`, in text order, for a refusal.
+fn words_of(doc: &Crdt, text: &str, ids: &HashSet<ID>) -> String {
+    let len = super::crdt::utf16_len(text).unwrap_or(0);
+    let all = doc.ids(0, len);
+    let mut out = String::new();
+    for (i, id) in all.iter().enumerate() {
+        if ids.contains(id) {
+            let i = u32::try_from(i).unwrap_or(u32::MAX);
+            out.push_str(&slice(text, i, i.saturating_add(1)));
+        }
+    }
+    out
+}

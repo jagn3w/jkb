@@ -585,7 +585,15 @@ pub fn triage_step(conn: &Connection, meta: &WriteMeta, repo: &str) -> Result<It
     let design = if let Some(id) = triage_level(conn, &design_uid, KIND, None)? {
         id
     } else {
-        super::create_as(conn, meta, &design_uid, repo, TRIAGE_TITLE, TRIAGE_BODY)?;
+        super::create_as(
+            conn,
+            meta,
+            &design_uid,
+            repo,
+            TRIAGE_TITLE,
+            TRIAGE_BODY,
+            &super::Author::operator(),
+        )?;
         design_id(conn, &design_uid)?
     };
     let plan_uid = triage_plan_uid(repo);
@@ -1170,6 +1178,15 @@ fn climb(conn: &Connection, task: ItemId) -> Result<Option<Climb>> {
 /// A database error.
 pub fn step_of(conn: &Connection, task: ItemId) -> Result<Option<ItemId>> {
     Ok(climb(conn, task)?.and_then(|c| c.step).map(|(id, _)| id))
+}
+
+/// The design task `task` is contained under, and its nearest plan step — the same walk as
+/// [`step_of`]. `None` for a task under no design.
+///
+/// # Errors
+/// A database error.
+pub(crate) fn home_of(conn: &Connection, task: ItemId) -> Result<Option<(ItemId, Option<ItemId>)>> {
+    Ok(climb(conn, task)?.map(|c| (c.design.0, c.step.map(|(id, _)| id))))
 }
 
 /// The plan `step` is a step of, and its number in that plan from 1; `None` for a step no plan

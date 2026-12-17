@@ -253,3 +253,26 @@ test("session.rename names the session; an empty name clears it", () => {
   assert.deepEqual(sessionRenameOp(S1, "Parser work"), { op: "session.rename", session: S1, name: "Parser work" });
   assert.deepEqual(sessionRenameOp(S1, ""), { op: "session.rename", session: S1, name: "" });
 });
+
+test("a strategy's phase-valued toggle and its self-approval are decoded; an older daemon's read as none and refuse", () => {
+  const older = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [card] }));
+  assert.ok(older.ok, JSON.stringify(older));
+  const s = older.value[0].holds[0].strategy;
+  assert.deepEqual(s.toggles.map((t) => t.phases), [[], []], "an older daemon sends no phases");
+  assert.equal(s.self_approval, "refuse", "an older daemon enforced refuse");
+  const newer = {
+    ...strategy,
+    toggles: [...strategy.toggles, { name: "edits_design", label: "edits designs", roles: ["operator", "coordinator"], phases: ["design_review"] }],
+    self_approval: "mark",
+  };
+  const d = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ ...card.holds[0], strategy: newer }] }] }));
+  assert.ok(d.ok, JSON.stringify(d));
+  const t = d.value[0].holds[0].strategy;
+  assert.deepEqual(t.toggles[2].phases, ["design_review"]);
+  assert.equal(t.self_approval, "mark");
+  const bad = { ...newer, toggles: [{ ...newer.toggles[2], phases: "design_review" }] };
+  assert.equal(
+    decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ ...card.holds[0], strategy: bad }] }] })).value?.[0]?.holds?.[0]?.strategy ?? "refused",
+    "refused",
+  );
+});

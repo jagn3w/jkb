@@ -39,6 +39,7 @@ use crate::notify::{check_owner_and_instance, check_session};
 use crate::{Result, WriteMeta};
 
 pub mod names;
+pub mod roles;
 pub mod strategy;
 
 /// A session none of whose rows has been seen for this long is deleted, whole, when another session

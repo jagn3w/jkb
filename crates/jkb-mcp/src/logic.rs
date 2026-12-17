@@ -562,7 +562,15 @@ mod tests {
 
         let step = db
             .write_txn("t", |c, m| {
-                let d = jkb_core::design::create(c, m, "t", "Factory", "")?.uid;
+                let d = jkb_core::design::create(
+                    c,
+                    m,
+                    "t",
+                    "Factory",
+                    "",
+                    &jkb_core::design::Author::operator(),
+                )?
+                .uid;
                 let p = jkb_core::design::plan::create(c, m, &d, "Ship", &["one".to_owned()])?;
                 Ok(p.steps[0].uid.clone())
             })

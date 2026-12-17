@@ -1567,7 +1567,15 @@ fn an_unbound_subagent_binds_to_a_task_and_nothing_else() {
     let (design, plan, step) = kb
         .db
         .write_txn("t", |c, m| {
-            let d = jkb_core::design::create(c, m, "app", "Real", "Build it.")?.uid;
+            let d = jkb_core::design::create(
+                c,
+                m,
+                "app",
+                "Real",
+                "Build it.",
+                &jkb_core::design::Author::operator(),
+            )?
+            .uid;
             let p = jkb_core::design::plan::create(c, m, &d, "Real", &["one".to_owned()])?;
             Ok((d, p.uid.clone(), p.steps[0].uid.clone()))
         })

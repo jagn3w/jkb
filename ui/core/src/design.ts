@@ -31,6 +31,11 @@ export interface Design {
   readonly retired?: boolean;
   /** Non-whitespace characters per span state, when the listing was asked for them. */
   readonly review?: ReviewCounts;
+  /**
+   * How many of its changes were approved by their own author and wait for someone else's approval.
+   * Absent when none, and from an older daemon.
+   */
+  readonly self_approved?: number;
 }
 
 /** `jkb_api::designs::ReviewCounts`: how much of a design is in each state. */
@@ -142,6 +147,28 @@ export interface DesignDoc {
    * a daemon older than the field.
    */
   readonly unapproved?: readonly Unapproved[];
+  /**
+   * Changes approved by their own author, waiting for someone else's approval: shown in *Review
+   * changes* until confirmed. Absent when none, and from an older daemon.
+   */
+  readonly self_approved?: readonly SelfApproved[];
+}
+
+/**
+ * `jkb_api::designs::SelfApproved`: a change approved by one of its own authors under a strategy
+ * that marks such an approval rather than refusing it. Its words are a snapshot of what was
+ * approved: an approved removal leaves nothing in the text to show it by.
+ */
+export interface SelfApproved {
+  /** The change's handle, or the passage's span when it was approved whole. */
+  readonly handle: string;
+  readonly approved_by: string;
+  readonly authors: readonly string[];
+  readonly added: string;
+  readonly removed: string;
+  /** The passage around it, as approved. */
+  readonly context: string;
+  readonly at: string;
 }
 
 /**
@@ -352,7 +379,17 @@ function isDesign(v: unknown): v is Design {
     (v["parent"] === undefined || v["parent"] === null || isString(v["parent"])) &&
     (v["doc_target"] === undefined || v["doc_target"] === null || isString(v["doc_target"])) &&
     (v["retired"] === undefined || typeof v["retired"] === "boolean") &&
-    (v["review"] === undefined || isCounts(v["review"]))
+    (v["review"] === undefined || isCounts(v["review"])) &&
+    (v["self_approved"] === undefined || isNumber(v["self_approved"]))
+  );
+}
+
+function isSelfApproved(v: unknown): v is SelfApproved {
+  return (
+    isObject(v) &&
+    ["handle", "approved_by", "added", "removed", "context", "at"].every((k) => isString(v[k])) &&
+    Array.isArray(v["authors"]) &&
+    v["authors"].every(isString)
   );
 }
 
@@ -371,6 +408,7 @@ function isDoc(v: unknown): v is DesignDoc {
   return (
     isObject(v) &&
     (v["unapproved"] === undefined || (Array.isArray(v["unapproved"]) && v["unapproved"].every(isUnapproved))) &&
+    (v["self_approved"] === undefined || (Array.isArray(v["self_approved"]) && v["self_approved"].every(isSelfApproved))) &&
     isString(v["uid"]) &&
     isString(v["title"]) &&
     isString(v["text"]) &&

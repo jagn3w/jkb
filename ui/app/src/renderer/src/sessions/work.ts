@@ -19,7 +19,7 @@
 // Nothing here decides a phase, a role or a strategy: `session.summary` carries them (Rust's). What is
 // decided here is presentation: order, grouping, wording.
 
-import type { AgentFacts, ExecView, Hold, SessionCard, Strategy, StrategyChange, ToggleFacts } from "@jkb/core";
+import { selfApprovalOf, type AgentFacts, type ExecView, type Hold, type SessionCard, type Strategy, type StrategyChange, type ToggleFacts } from "@jkb/core";
 
 import type { ReviewOverlay } from "../executions/review";
 import { requestsShown } from "../executions/shown";
@@ -874,20 +874,53 @@ export function rulesLine(b: RulesBlock, session: string): string {
  * "Approves designs: you, coordinator. Lands: you." Empty when the listing carries no toggles (an
  * older jkb).
  */
-export function togglesWords(toggles: readonly ToggleFacts[] | undefined): string {
+export function togglesWords(
+  toggles: readonly (Pick<ToggleFacts, "label" | "roles"> & { readonly phases?: readonly string[] })[] | undefined,
+): string {
   if (toggles === undefined) return "";
   return toggles
     .map((t) => {
       const label = t.label.charAt(0).toUpperCase() + t.label.slice(1);
-      return `${label}: ${whoWords(t.roles)}.`;
+      return `${label}: ${toggleHolderWords(t)}.`;
     })
     .join(" ");
 }
 
-/** A picker entry's line: the strategy's name, its sentence, and who approves designs and lands. */
-export function strategyOptionWords(s: Pick<Strategy, "name" | "describe" | "toggles">): string {
+/**
+ * Who holds a toggle, and — for a phase-valued one (`edits_design`) — in which phases: `you,
+ * coordinator in awaiting design approval`. Its phases are its holder's; the operator holds it in
+ * every phase.
+ */
+export function toggleHolderWords(t: Pick<ToggleFacts, "roles"> & { readonly phases?: readonly string[] }): string {
+  const phases = t.phases ?? [];
+  if (phases.length === 0) return whoWords(t.roles);
+  return `${whoWords(t.roles)} in ${phases.map((p) => PHASE_WORDS[p] ?? p.replaceAll("_", " ")).join(", ")}`;
+}
+
+/** What a design change approved by its own author gets, in words. */
+export function selfApprovalWords(policy: string): string {
+  switch (policy) {
+    case "allow":
+      return "allowed";
+    case "mark":
+      return "allowed, and marked until someone else approves it";
+    case "refuse":
+      return "refused";
+    default:
+      return policy;
+  }
+}
+
+/**
+ * A picker entry's line: the strategy's name, its sentence, who approves designs and lands, and —
+ * when it is not the default refusal — what a self-approved design change gets.
+ */
+export function strategyOptionWords(s: Pick<Strategy, "name" | "describe" | "toggles" | "spec">): string {
   const who = togglesWords(s.toggles);
-  return who === "" ? `${s.name} — ${s.describe}` : `${s.name} — ${s.describe} ${who}`;
+  const policy = selfApprovalOf(s);
+  const self = policy === "refuse" ? "" : ` Self-approved design changes: ${selfApprovalWords(policy)}.`;
+  const tail = `${who}${self}`.trim();
+  return tail === "" ? `${s.name} — ${s.describe}` : `${s.name} — ${s.describe} ${tail}`;
 }
 
 /**

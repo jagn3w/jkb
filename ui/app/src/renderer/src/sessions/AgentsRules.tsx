@@ -22,9 +22,10 @@ import {
   mustAskLine,
   rulesLine,
   rulesOf,
+  selfApprovalWords,
   strategyConfirmWords,
+  toggleHolderWords,
   togglesWords,
-  whoWords,
 } from "./work";
 import { finishedAgents, mainAgent, mustAsk, reviewGateWords, roleFromWords, runningAgents, shortSpan } from "./workspace";
 
@@ -281,9 +282,10 @@ export function AgentsRules({
             <ul className="toggle-words">
               {b.strategy.toggles.map((t) => (
                 <li key={t.name}>
-                  {t.label}: {whoWords(t.roles)}
+                  {t.label}: {toggleHolderWords(t)}
                 </li>
               ))}
+              <li>a design change approved by its own author: {selfApprovalWords(b.strategy.self_approval)}</li>
               <li>
                 <Explained text={EXPLAIN.agents.reviewGate}>before it lands</Explained>: {reviewGateWords(b.strategy)}
               </li>

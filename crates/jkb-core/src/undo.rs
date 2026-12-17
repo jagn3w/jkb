@@ -610,6 +610,13 @@ const INVERSES: &[(Op, Option<Entity>, Inverse)] = &[
         Some(Entity::ClaudeSessionStrategies),
         Inverse::Columns,
     ),
+    // A self-approval mark's confirmation (V041): an update undone like any other. Its insert is
+    // the `DeleteRow` wildcard below, undone with the approval that wrote it.
+    (
+        Op::Update,
+        Some(Entity::DesignSelfApprovals),
+        Inverse::Columns,
+    ),
     (Op::Delete, Some(Entity::Placements), Inverse::ReinsertRow),
     (
         Op::Delete,
@@ -3796,13 +3803,15 @@ mod tests {
     /// delete, so no undo of an item delete ever needs them. `vector_sources`: derived index state
     /// (V030), like the vector it describes — the GC trigger deletes that vector with the item, so
     /// a restored item has neither and is pending.
-    const CASCADE_NOT_RESTORED: [&str; 6] = [
+    const CASCADE_NOT_RESTORED: [&str; 8] = [
         "task_transitions",
         "vector_sources",
         "design_updates",
         "design_snapshots",
         "design_doc_targets",
         "design_sources",
+        "design_authorship",
+        "design_self_approvals",
     ];
 
     /// Every row of `table`, every column, sorted — so two dumps compare equal when they hold the

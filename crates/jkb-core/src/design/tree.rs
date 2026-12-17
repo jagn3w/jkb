@@ -15,9 +15,9 @@ use std::collections::BTreeMap;
 use jkb_types::ItemId;
 
 use super::{
-    append_row, before_write, commit, crdt, create, design_id, export, invalid, item, load,
-    refuse_new_overlaps, set_metadata, span_items, view, view_full, Crdt, DesignRow, SpanItem,
-    SpanState, Version, Write, KIND,
+    append_row, authorship, before_write, commit, crdt, create, design_id, export, invalid, item,
+    load, refuse_new_overlaps, set_metadata, span_items, view, view_full, Author, Crdt, DesignRow,
+    SpanItem, SpanState, Version, Write, KIND,
 };
 use crate::store::WriteMeta;
 use crate::{containment, Result};
@@ -88,9 +88,19 @@ pub fn descendants(conn: &Connection, design: ItemId) -> Result<Vec<(ItemId, Str
 /// # Errors
 /// An unknown design, a parent in another repo, a parent inside `uid` (a cycle), a staged span the
 /// move would strand, a moved design with its own doc target, or a database error.
-pub fn nest(conn: &Connection, meta: &WriteMeta, uid: &str, under: &str) -> Result<DesignRow> {
+pub fn nest(
+    conn: &Connection,
+    meta: &WriteMeta,
+    uid: &str,
+    under: &str,
+    author: &Author,
+) -> Result<DesignRow> {
     let child = design_id(conn, uid)?;
     let parent = design_id(conn, under)?;
+    // A held author restructures only its task's designs: the one it moves and the one it moves it
+    // under.
+    authorship::hold_design(conn, child, author)?;
+    authorship::hold_design(conn, parent, author)?;
     if child == parent {
         return Err(invalid(format!(
             "design {uid} cannot be nested under itself"
@@ -339,12 +349,14 @@ fn assign(
 /// An unknown design, a retired one (`child_position`), a `base` that is not its current version, a
 /// level outside 1–6, no heading of that level, a span crossing a section's edge (the split never
 /// cuts a span), or a database error.
+#[allow(clippy::too_many_lines)] // one write, in order: check, take the sections out, make the children
 pub fn split(
     conn: &Connection,
     meta: &WriteMeta,
     uid: &str,
     base: &str,
     level: usize,
+    author: &Author,
 ) -> Result<Split> {
     if !(1..=6).contains(&level) {
         return Err(invalid(format!(
@@ -352,6 +364,7 @@ pub fn split(
         )));
     }
     let id = design_id(conn, uid)?;
+    authorship::hold_design(conn, id, author)?;
     let base = Version::parse(base)?;
     let (now, version) = load(conn, id)?;
     if base != version {
@@ -418,7 +431,15 @@ pub fn split(
         Ok(())
     })?;
     let update = update.ok_or_else(|| invalid("the split removed nothing"))?;
-    commit(conn, meta, (id, uid), &now, &before, update, Write::Split)?;
+    commit(
+        conn,
+        meta,
+        (id, uid),
+        &now,
+        &before,
+        update,
+        (Write::Split, author),
+    )?;
 
     let first = child_position(conn, id)?;
     let mut children = Vec::new();
@@ -433,7 +454,7 @@ pub fn split(
         } else {
             section
         };
-        let row = create(conn, meta, &repo, title, body)?;
+        let row = create(conn, meta, &repo, title, body, author)?;
         let child = design_id(conn, &row.uid)?;
         containment::contain(conn, meta, child, id, first + i64::try_from(i).unwrap_or(0))?;
         if !spans.is_empty() {
@@ -446,7 +467,7 @@ pub fn split(
                 &row.uid,
                 &before.held,
                 spans,
-                &mut carried,
+                (&mut carried, author),
             )?;
         }
         children.push(super::row(conn, &row.uid)?);
@@ -491,7 +512,7 @@ fn carry(
     child_uid: &str,
     held: &[String],
     spans: Vec<(SpanItem, u32, u32)>,
-    carried: &mut usize,
+    (carried, author): (&mut usize, &Author),
 ) -> Result<()> {
     let (doc, _) = load(conn, child)?;
     let ((), update) = doc.change(|txn, body, anchors| {
@@ -501,7 +522,7 @@ fn carry(
         Ok(())
     })?;
     let update = update.ok_or_else(|| invalid("anchoring the moved spans wrote nothing"))?;
-    let seq = append_row(conn, meta, child, child_uid, &update)?;
+    let seq = append_row(conn, meta, child, child_uid, &update, author)?;
     let version = Version {
         seq,
         state_vector: doc.state_vector(),

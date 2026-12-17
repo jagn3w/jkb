@@ -2044,7 +2044,15 @@ mod tests {
             let db = Db::open_in_memory().unwrap();
             let (plan, step, span, a, t, loose) = db
                 .write_txn("t", |c, m| {
-                    let d = design::create(c, m, "jkb", "Code Factory", "Build it.")?.uid;
+                    let d = design::create(
+                        c,
+                        m,
+                        "jkb",
+                        "Code Factory",
+                        "Build it.",
+                        &crate::design::Author::operator(),
+                    )?
+                    .uid;
                     let p = design::plan::create(c, m, &d, "Ship it", &["one".to_owned()])?;
                     let step = item::id_for_uid(c, &p.steps[0].uid)?.unwrap();
                     let version = design::read(c, &d)?.version.token();
@@ -2056,6 +2064,7 @@ mod tests {
                         "Build it.",
                         None,
                         design::Reviewer::Operator,
+                        &crate::design::Author::operator(),
                     )?
                     .span
                     .unwrap();
@@ -2295,7 +2304,15 @@ mod tests {
             // `a` is a top-level line: under the step, not under a line of its file.
             let other =
                 f.db.write_txn("t", |c, m| {
-                    let design = design::create(c, m, "jkb", "Other", "")?.uid;
+                    let design = design::create(
+                        c,
+                        m,
+                        "jkb",
+                        "Other",
+                        "",
+                        &crate::design::Author::operator(),
+                    )?
+                    .uid;
                     let plan = design::plan::create(c, m, &design, "Next", &["two".to_owned()])?;
                     Ok(item::id_for_uid(c, &plan.steps[0].uid)?.unwrap())
                 })

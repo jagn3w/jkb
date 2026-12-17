@@ -188,8 +188,13 @@ pub struct ToggleFacts {
     pub name: String,
     /// What it grants, in a few words (`approves designs`).
     pub label: String,
-    /// The roles that hold it; `operator` always does.
+    /// The roles that hold it; `operator` always does. A phase-valued toggle is held by its holder
+    /// when it names any phase.
     pub roles: Vec<String>,
+    /// For a phase-valued toggle (`edits_design`): the phases its holder holds it in. Empty for a
+    /// role-valued one, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<String>,
 }
 
 /// The strategy a task runs.
@@ -212,6 +217,10 @@ pub struct StrategyFacts {
     pub repeated_rounds: u32,
     /// The area those rounds must share: `file` or `directory`.
     pub repeated_scope: String,
+    /// What a design change approved by its own author gets: `refuse`, `mark` or `allow`. `refuse`
+    /// from an older daemon, the value it enforced.
+    #[serde(default = "refuse")]
+    pub self_approval: String,
     /// Where it came from ([`wf::PinFrom`]): `default` (the app default), `session` (a session's
     /// strategy, pinned for [`Self::from_session`]) or `operator` (pinned by hand). `default` from an
     /// older daemon.
@@ -220,6 +229,13 @@ pub struct StrategyFacts {
     /// The session whose strategy it is, when [`Self::from`] is `session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_session: Option<String>,
+}
+
+/// [`StrategyFacts::self_approval`] when an older daemon sent none.
+fn refuse() -> String {
+    crate::workflow::strategy::SelfApproval::Refuse
+        .as_str()
+        .to_owned()
 }
 
 /// [`StrategyFacts::from`] when an older daemon sent none.
@@ -675,6 +691,7 @@ fn strategy_facts(conn: &Connection, cur: &wf::Current) -> Result<StrategyFacts>
         toggles: toggle_facts(&cur.spec),
         repeated_rounds: area.rounds,
         repeated_scope: area.scope.unit().to_owned(),
+        self_approval: cur.spec.attributes.self_approval.as_str().to_owned(),
         from: from.as_str().to_owned(),
         from_session: match from {
             wf::PinFrom::Session(s) => Some(s),
@@ -693,6 +710,12 @@ pub fn toggle_facts(spec: &crate::workflow::strategy::StrategySpec) -> Vec<Toggl
             name: t.name.to_owned(),
             label: t.label.to_owned(),
             roles: with_operator(spec.toggles.get(t.name)),
+            phases: spec
+                .toggles
+                .phases(t.name)
+                .iter()
+                .map(|p| p.as_str().to_owned())
+                .collect(),
         })
         .collect()
 }

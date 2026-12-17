@@ -17,7 +17,7 @@ import {
 
 import { useTerminals } from "../terminal/TerminalProvider";
 import { approveBlocked, approveSelection, inFlight, settle, versionOf, type Doing } from "./approve";
-import { launchSpec } from "./launch";
+import { launchSpec, registerDesigner } from "./launch";
 import type { DesignSession } from "./session";
 import type { Draft } from "./ThreadMargin";
 
@@ -196,6 +196,12 @@ export function useThreads(
       void (async () => {
         const answer = await run(() => op(promptOps.newPrompt(design.uid, ask)).then(decodeNewPrompt), ASKING);
         if (answer === undefined) return;
+        const uuid = crypto.randomUUID();
+        const refused = await registerDesigner(op, uuid, design.uid);
+        if (refused !== undefined) {
+          onNotice(refused);
+          return;
+        }
         const spec = launchSpec(
           {
             design: design.uid,
@@ -206,7 +212,7 @@ export function useThreads(
           },
           repo,
           roots,
-          crypto.randomUUID(),
+          uuid,
         );
         terminals.open(spec, "pane");
       })();

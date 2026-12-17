@@ -4617,7 +4617,15 @@ fn unplanned(db: &Db) -> Vec<String> {
 fn app_step(db: &Db, title: &str) -> String {
     let title = title.to_owned();
     db.write_txn("t", move |conn, meta| {
-        let d = jkb_core::design::create(conn, meta, "app", &title, "")?.uid;
+        let d = jkb_core::design::create(
+            conn,
+            meta,
+            "app",
+            &title,
+            "",
+            &jkb_core::design::Author::operator(),
+        )?
+        .uid;
         let p = plan::create(conn, meta, &d, &title, &["one".to_owned()])?;
         Ok(p.steps[0].uid.clone())
     })
@@ -4926,7 +4934,15 @@ fn a_file_mapped_into_a_retired_design_fails_rather_than_files() {
                 None,
                 ConflictPolicy::Manual,
             )?;
-            let d = jkb_core::design::create(conn, meta, "app", "Gone", "")?.uid;
+            let d = jkb_core::design::create(
+                conn,
+                meta,
+                "app",
+                "Gone",
+                "",
+                &jkb_core::design::Author::operator(),
+            )?
+            .uid;
             let p = plan::create(conn, meta, &d, "Gone", &["one".to_owned()])?;
             let step = p.steps[0].uid.clone();
             ns::ensure(conn, meta, "docs/x/one.md")?;

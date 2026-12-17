@@ -229,3 +229,18 @@ test("a session whose directory is gone (a landed task's worktree) is said to be
   assert.equal(abs.stdout, "");
   assert.match(abs.stderr, /^jkb: \/no\/such\/dir no longer exists/);
 });
+
+test("a Discuss or New prompt registers its session as the design's designer before it starts, and a refusal stops it", async () => {
+  const { registerDesigner } = await load(path.join(src, "renderer", "src", "design", "launch.ts"));
+  const sent = [];
+  const yes = async (r) => {
+    sent.push(r);
+    return { ok: true, value: { result: "applied" } };
+  };
+  assert.equal(await registerDesigner(yes, UUID, "design:d"), undefined);
+  assert.deepEqual(sent, [{ op: "session.role", session: UUID, role: "designer", design: "design:d" }]);
+  const no = async () => ({ ok: false, error: { code: "unreachable", message: "jkb serve is not running" } });
+  const why = await registerDesigner(no, UUID, "design:d");
+  assert.match(why, /not started/);
+  assert.match(why, /jkb serve is not running/);
+});

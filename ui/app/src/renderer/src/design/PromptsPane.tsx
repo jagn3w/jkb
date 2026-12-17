@@ -12,7 +12,7 @@ import {
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { useTerminals } from "../terminal/TerminalProvider";
-import { launchSpec, resumeSpec } from "./launch";
+import { launchSpec, registerDesigner, resumeSpec } from "./launch";
 
 type Listing =
   | { readonly kind: "loading" }
@@ -88,6 +88,12 @@ export function PromptsPane({
         onNotice(answer.error.message);
         return;
       }
+      const uuid = crypto.randomUUID();
+      const refused = await registerDesigner(op, uuid, design.uid);
+      if (refused !== undefined) {
+        onNotice(refused);
+        return;
+      }
       const spec = launchSpec(
         {
           design: design.uid,
@@ -98,7 +104,7 @@ export function PromptsPane({
         },
         repo,
         roots,
-        crypto.randomUUID(),
+        uuid,
       );
       terminals.open(spec, "pane");
       setText("");

@@ -16,9 +16,9 @@ use jkb_types::ItemId;
 
 use super::by_change::{pending, Pending};
 use super::{
-    analyse, before_write, commit, crdt, design_id, find_change, invalid, load, load_base,
-    resolve_picks, sent_back, span_or_gone, threads, Change, Crdt, Settled, SpanState, Version,
-    Write, Written,
+    analyse, authorship, before_write, commit, crdt, design_id, find_change, invalid, load,
+    load_base, resolve_picks, sent_back, span_or_gone, threads, Author, Change, Crdt, Settled,
+    SpanState, Version, Write, Written,
 };
 use crate::store::WriteMeta;
 use crate::Result;
@@ -290,11 +290,14 @@ pub fn request_changes(
 /// edited since its approval has each of its changes undone on its own, and is otherwise approved
 /// whole or has changes requested (D53.5, "Undo inverts one change"). With a `note`, a comment thread
 /// by `by` starts in the same transaction on the restored words, or beside the place the words
-/// left. A change settled since answers [`Settled::Already`].
+/// left. A change settled since answers [`Settled::Already`]. The thread is started as `author`.
+///
+/// **A held author retracts only a change written for its task** ([`authorship::hold_retraction`]).
 ///
 /// # Errors
 /// An unknown design, a malformed token, a change of another design, a range that is not new text
-/// (or touches words once approved), anything changed since `base`, or a database error.
+/// (or touches words once approved), anything changed since `base`, a held author's retraction of
+/// a change not written for its task, or a database error.
 pub fn undo_change(
     conn: &Connection,
     meta: &WriteMeta,
@@ -302,16 +305,18 @@ pub fn undo_change(
     base: &str,
     target: &Target,
     note: Option<&str>,
-    by: &str,
+    author: &Author,
 ) -> Result<Settled<Undone>> {
+    let by = author.label();
     let design = design_id(conn, uid)?;
+    authorship::hold_design(conn, design, author)?;
     let note = note_of(note);
     let (written, read, now, at) = match target {
         Target::Change { span, word } => {
             if span_of(conn, span, design, uid)?.is_none() {
                 return Ok(Settled::Already);
             }
-            let Settled::Now(s) = sent_back(conn, meta, span, word, base)? else {
+            let Settled::Now(s) = sent_back(conn, meta, span, word, base, author)? else {
                 return Ok(Settled::Already);
             };
             (s.written, s.read, s.now, s.restored)
@@ -324,6 +329,11 @@ pub fn undo_change(
             if !still_there(&read, &now, (s, e))? {
                 return Ok(Settled::Already);
             }
+            let mut ids = yrs::IdSet::new();
+            for id in read.ids(s, e) {
+                ids.insert(id, 1);
+            }
+            authorship::hold_retraction(conn, design, author, &ids, "that new text")?;
             let before = before_write(conn, design, &now)?;
             let ((), update) = read.change(|txn, body, _| {
                 body.remove_range(txn, s, e - s);
@@ -338,7 +348,7 @@ pub fn undo_change(
                 &now,
                 &before,
                 update,
-                Write::Edit(None),
+                (Write::Edit(None), author),
             )?;
             (written, read, now, (s, 0))
         }

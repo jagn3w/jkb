@@ -507,6 +507,21 @@ if [ "$fw_bin" = "$rr_hook" ] && grep -qF '"$JKB_HOOK_BIN" exec forward' "$here/
 else
     bad "the forwarder is not the pinned binary — the Dockerfile's ENV JKB_HOOK_BIN is [$fw_bin], not $rr_hook, or entrypoint.sh does not run \"\$JKB_HOOK_BIN\" exec forward"
 fi
+# IMPLEMENTERS BUILD. The attest hook's PreToolUse entry on the harness's file-editing tools asks the
+# daemon (`attest.may_edit`) whether the caller holds the `edit_files` class — the operator's and the
+# implementer's alone — for any target outside the memory store and scratch space. Dropped, or with a
+# tool missing from its matcher, a coordinator (or an untyped subagent it spawns) edits code again,
+# and nothing says so. The matcher is compared whole: `Edit` is a substring of `NotebookEdit`.
+ed_m="$(jq -r --arg h "$rr_hook attest hook" '.hooks.PreToolUse[]? | select([.hooks[]?.command] | index($h)) | .matcher // ""' "$here/managed-settings.json" 2>/dev/null | grep -vx Bash | head -1)"
+ed_missing=""
+for ed_tool in Edit Write NotebookEdit; do
+    grep -qx "$ed_tool" <<<"${ed_m//|/$'\n'}" || ed_missing="$ed_missing $ed_tool"
+done
+if [ -n "$ed_m" ] && [ -z "$ed_missing" ]; then
+    ok "the attest hook holds Edit, Write and NotebookEdit to the implementer role outside the memory store and scratch space"
+else
+    bad "a coordinator could edit code — managed-settings.json's PreToolUse attest hook does not cover the file-editing tools (matcher [$ed_m], missing:$ed_missing)"
+fi
 # A CLASSIFIER-DENIED jkb LINE'S TICKET IS PARKED, so the operator's grant can match its retry: Claude
 # Code judges the hook's rewritten line, ticket and all, and the grant names that exact text. The
 # PermissionDenied hook parks the ticket (`attest.park`), and the retry's mint hands it back. Without

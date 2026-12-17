@@ -15,6 +15,7 @@ mod commands;
 mod design_cli;
 mod design_export;
 mod doctor;
+mod edit_hook;
 mod exec_cli;
 mod git_audit;
 mod gitrepo;
@@ -552,6 +553,10 @@ enum DesignCmd {
         /// Read its first text from stdin.
         #[arg(long)]
         stdin: bool,
+        /// The task this write is for: anyone but the operator writes design text only for a task,
+        /// as its phase and strategy allow. An agent bound to its task may leave it out.
+        #[arg(long)]
+        task: Option<String>,
     },
     /// Print a design's text with span markers (`⟦<span> STATE⟧ … ⟦/<span>⟧`) and the version
     /// token an edit takes as `--base`. Quote text without the markers.
@@ -631,6 +636,10 @@ enum DesignCmd {
         /// The text `--insert-after` inserts. `-` reads it from stdin.
         #[arg(long, allow_hyphen_values = true)]
         text: Option<String>,
+        /// The task this write is for: anyone but the operator writes design text only for a task,
+        /// as its phase and strategy allow. An agent bound to its task may leave it out.
+        #[arg(long)]
+        task: Option<String>,
     },
     /// Make a span over a quote (matched in `--base`), to be approved by `--reviewer`.
     Span {
@@ -648,6 +657,10 @@ enum DesignCmd {
         /// Who approves it: `operator` (default) or `claude`.
         #[arg(long, default_value = "operator")]
         reviewer: String,
+        /// The task this write is for: anyone but the operator writes design text only for a task,
+        /// as its phase and strategy allow. An agent bound to its task may leave it out.
+        #[arg(long)]
+        task: Option<String>,
     },
     /// A design's spans and their states: PROPOSED, APPROVED, STAGED, IMPLEMENTED.
     Spans {
@@ -684,6 +697,10 @@ enum DesignCmd {
         /// The design it goes under.
         #[arg(long)]
         under: String,
+        /// The task this write is for: anyone but the operator writes design text only for a task,
+        /// as its phase and strategy allow. An agent bound to its task may leave it out.
+        #[arg(long)]
+        task: Option<String>,
     },
     /// Split a design into child designs, one per heading of `--level` (2: `##`), against the
     /// version you read. Approved spans keep their approval and their plan steps; the parent's
@@ -697,6 +714,10 @@ enum DesignCmd {
         /// The heading level to split at.
         #[arg(long, default_value_t = 2)]
         level: usize,
+        /// The task this write is for: anyone but the operator writes design text only for a task,
+        /// as its phase and strategy allow. An agent bound to its task may leave it out.
+        #[arg(long)]
+        task: Option<String>,
     },
     /// Stage an approved span into an execution plan's step.
     Stage {
@@ -719,6 +740,10 @@ enum DesignCmd {
         uid: String,
         /// The update, base64; `-` reads it from stdin.
         update: String,
+        /// The task this write is for: anyone but the operator writes design text only for a task,
+        /// as its phase and strategy allow. An agent bound to its task may leave it out.
+        #[arg(long)]
+        task: Option<String>,
     },
     /// Fold a design's updates into one snapshot (operator). Versions read before it can no
     /// longer be edited against.

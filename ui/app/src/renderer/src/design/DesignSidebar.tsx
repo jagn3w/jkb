@@ -118,6 +118,11 @@ function DesignRow({
           {design.title}
         </button>
         {review !== undefined && <StateBar counts={review} />}
+        {(design.self_approved ?? 0) > 0 && (
+          <Explained text={EXPLAIN.design.review.selfApproved} className="tree-self-approved">
+            <span data-self-approved="true">{design.self_approved} self-approved</span>
+          </Explained>
+        )}
       </div>
       {children.length > 0 && open && (
         <ul role="group">

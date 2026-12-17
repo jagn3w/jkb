@@ -90,7 +90,7 @@
             "name": "grant"
           },
           {
-            "describe": "Vouch for which agent made a tool call, and hand a session the results of the run requests it filed, as hook context or posted to its inbox socket: the dev container's credential alone.",
+            "describe": "Vouch for which agent made a tool call, and whether an agent may edit files, and hand a session the results of the run requests it filed, as hook context or posted to its inbox socket: the dev container's credential alone.",
             "name": "attest"
           },
           {
@@ -98,8 +98,12 @@
             "name": "exec_request"
           },
           {
-            "describe": "The operator's own: choose and define strategies, for a task or a session's work, edit agent templates, map agent types, rotate the container credential, rename sessions, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, and approve, decline, refuse, run and finish run requests.",
+            "describe": "The operator's own: choose and define strategies, for a task or a session's work, register the role a session acts as, edit agent templates, map agent types, rotate the container credential, rename sessions, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, and approve, decline, refuse, run and finish run requests.",
             "name": "admin"
+          },
+          {
+            "describe": "Edit files with the harness's editing tools (Edit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
+            "name": "edit_files"
           }
         ],
         "toggled_by": [
@@ -110,6 +114,10 @@
           {
             "on": true,
             "toggle": "lands"
+          },
+          {
+            "on": true,
+            "toggle": "edits_design"
           }
         ]
       },
@@ -195,6 +203,10 @@
           {
             "on": true,
             "toggle": "lands"
+          },
+          {
+            "on": true,
+            "toggle": "edits_design"
           }
         ]
       },
@@ -292,6 +304,10 @@
           {
             "describe": "Ask the operator to run one command.",
             "name": "exec_request"
+          },
+          {
+            "describe": "Edit files with the harness's editing tools (Edit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
+            "name": "edit_files"
           }
         ],
         "toggled_by": []
@@ -396,6 +412,8 @@
         ],
         "label": "approves designs",
         "name": "approves_design",
+        "phase_domain": [],
+        "phases": [],
         "value": [
           "operator"
         ]
@@ -411,8 +429,35 @@
         ],
         "label": "lands",
         "name": "lands",
+        "phase_domain": [],
+        "phases": [],
         "value": [
           "operator",
+          "coordinator"
+        ]
+      },
+      {
+        "acts_in": null,
+        "controls": [
+          "design_text"
+        ],
+        "domain": [
+          "operator",
+          "coordinator"
+        ],
+        "label": "edits designs",
+        "name": "edits_design",
+        "phase_domain": [
+          "design_review",
+          "implement",
+          "review",
+          "systemic_review",
+          "landable"
+        ],
+        "phases": [
+          "implement"
+        ],
+        "value": [
           "coordinator"
         ]
       }
@@ -509,7 +554,7 @@
             "name": "grant"
           },
           {
-            "describe": "Vouch for which agent made a tool call, and hand a session the results of the run requests it filed, as hook context or posted to its inbox socket: the dev container's credential alone.",
+            "describe": "Vouch for which agent made a tool call, and whether an agent may edit files, and hand a session the results of the run requests it filed, as hook context or posted to its inbox socket: the dev container's credential alone.",
             "name": "attest"
           },
           {
@@ -517,8 +562,12 @@
             "name": "exec_request"
           },
           {
-            "describe": "The operator's own: choose and define strategies, for a task or a session's work, edit agent templates, map agent types, rotate the container credential, rename sessions, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, and approve, decline, refuse, run and finish run requests.",
+            "describe": "The operator's own: choose and define strategies, for a task or a session's work, register the role a session acts as, edit agent templates, map agent types, rotate the container credential, rename sessions, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, and approve, decline, refuse, run and finish run requests.",
             "name": "admin"
+          },
+          {
+            "describe": "Edit files with the harness's editing tools (Edit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
+            "name": "edit_files"
           }
         ],
         "toggled_by": [
@@ -529,6 +578,10 @@
           {
             "on": true,
             "toggle": "lands"
+          },
+          {
+            "on": true,
+            "toggle": "edits_design"
           }
         ]
       },
@@ -612,6 +665,10 @@
           {
             "on": false,
             "toggle": "lands"
+          },
+          {
+            "on": true,
+            "toggle": "edits_design"
           }
         ]
       },
@@ -709,6 +766,10 @@
           {
             "describe": "Ask the operator to run one command.",
             "name": "exec_request"
+          },
+          {
+            "describe": "Edit files with the harness's editing tools (Edit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
+            "name": "edit_files"
           }
         ],
         "toggled_by": []
@@ -813,6 +874,8 @@
         ],
         "label": "approves designs",
         "name": "approves_design",
+        "phase_domain": [],
+        "phases": [],
         "value": [
           "operator",
           "coordinator"
@@ -829,8 +892,35 @@
         ],
         "label": "lands",
         "name": "lands",
+        "phase_domain": [],
+        "phases": [],
         "value": [
           "operator"
+        ]
+      },
+      {
+        "acts_in": null,
+        "controls": [
+          "design_text"
+        ],
+        "domain": [
+          "operator",
+          "coordinator"
+        ],
+        "label": "edits designs",
+        "name": "edits_design",
+        "phase_domain": [
+          "design_review",
+          "implement",
+          "review",
+          "systemic_review",
+          "landable"
+        ],
+        "phases": [
+          "design_review"
+        ],
+        "value": [
+          "coordinator"
         ]
       }
     ]
@@ -927,7 +1017,7 @@
             "name": "grant"
           },
           {
-            "describe": "Vouch for which agent made a tool call, and hand a session the results of the run requests it filed, as hook context or posted to its inbox socket: the dev container's credential alone.",
+            "describe": "Vouch for which agent made a tool call, and whether an agent may edit files, and hand a session the results of the run requests it filed, as hook context or posted to its inbox socket: the dev container's credential alone.",
             "name": "attest"
           },
           {
@@ -935,8 +1025,12 @@
             "name": "exec_request"
           },
           {
-            "describe": "The operator's own: choose and define strategies, for a task or a session's work, edit agent templates, map agent types, rotate the container credential, rename sessions, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, and approve, decline, refuse, run and finish run requests.",
+            "describe": "The operator's own: choose and define strategies, for a task or a session's work, register the role a session acts as, edit agent templates, map agent types, rotate the container credential, rename sessions, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, and approve, decline, refuse, run and finish run requests.",
             "name": "admin"
+          },
+          {
+            "describe": "Edit files with the harness's editing tools (Edit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
+            "name": "edit_files"
           }
         ],
         "toggled_by": [
@@ -947,6 +1041,10 @@
           {
             "on": true,
             "toggle": "lands"
+          },
+          {
+            "on": true,
+            "toggle": "edits_design"
           }
         ]
       },
@@ -1026,6 +1124,10 @@
           {
             "on": false,
             "toggle": "lands"
+          },
+          {
+            "on": false,
+            "toggle": "edits_design"
           }
         ]
       },
@@ -1123,6 +1225,10 @@
           {
             "describe": "Ask the operator to run one command.",
             "name": "exec_request"
+          },
+          {
+            "describe": "Edit files with the harness's editing tools (Edit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
+            "name": "edit_files"
           }
         ],
         "toggled_by": []
@@ -1227,6 +1333,8 @@
         ],
         "label": "approves designs",
         "name": "approves_design",
+        "phase_domain": [],
+        "phases": [],
         "value": [
           "operator"
         ]
@@ -1242,9 +1350,32 @@
         ],
         "label": "lands",
         "name": "lands",
+        "phase_domain": [],
+        "phases": [],
         "value": [
           "operator"
         ]
+      },
+      {
+        "acts_in": null,
+        "controls": [
+          "design_text"
+        ],
+        "domain": [
+          "operator",
+          "coordinator"
+        ],
+        "label": "edits designs",
+        "name": "edits_design",
+        "phase_domain": [
+          "design_review",
+          "implement",
+          "review",
+          "systemic_review",
+          "landable"
+        ],
+        "phases": [],
+        "value": []
       }
     ]
   }

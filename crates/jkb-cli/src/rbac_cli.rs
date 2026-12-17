@@ -159,6 +159,13 @@ pub enum WorkflowCmd {
         /// When must-fixes repeat: `file:2`, `directory:3`.
         #[arg(long)]
         repeated_area: Option<String>,
+        /// The phases where the coordinator may write a task's design text, comma-separated
+        /// (`design_review`, `implement`, `review`, `systemic_review`, `landable`); empty for never.
+        #[arg(long)]
+        edits_design: Option<String>,
+        /// What a design change approved by its own author gets: refuse, mark or allow.
+        #[arg(long)]
+        self_approval: Option<String>,
     },
     /// List the presets and definitions, and the default.
     Strategies,
@@ -480,6 +487,8 @@ pub fn workflow(b: &dyn Backend, cmd: WorkflowCmd, json_out: bool) -> Result<()>
             approves_design,
             lands,
             repeated_area,
+            edits_design,
+            self_approval,
         } => {
             // With no `--from`, start from the default preset as the daemon spells it. The client
             // never writes a graph name of its own: the daemon may be an older or newer jkb than
@@ -501,6 +510,12 @@ pub fn workflow(b: &dyn Backend, cmd: WorkflowCmd, json_out: bool) -> Result<()>
             }
             if let Some(r) = lands {
                 spec["toggles"]["lands"] = json!(roles_list(&r));
+            }
+            if let Some(p) = edits_design {
+                spec["toggles"]["edits_design"] = json!(roles_list(&p));
+            }
+            if let Some(v) = self_approval {
+                spec["attributes"]["self_approval"] = json!(v.trim());
             }
             if let Some(ra) = repeated_area {
                 let (scope, rounds) = ra
@@ -647,7 +662,22 @@ fn roles_text(v: &jkb_api::workflows::RolesView) -> String {
         let toggles: Vec<String> = r
             .toggled_by
             .iter()
-            .map(|t| format!("{} {}", t.toggle, if t.on { "on" } else { "off" }))
+            .map(|t| {
+                let state = if t.on { "on" } else { "off" };
+                // A phase-valued toggle says where its holder holds it; the operator holds it
+                // everywhere.
+                let phases = v
+                    .toggles
+                    .iter()
+                    .find(|tv| tv.name == t.toggle)
+                    .map(|tv| tv.phases.as_slice())
+                    .unwrap_or_default();
+                if t.on && !phases.is_empty() && r.name != "operator" {
+                    format!("{} {state} in {}", t.toggle, phases.join(", "))
+                } else {
+                    format!("{} {state}", t.toggle)
+                }
+            })
             .collect();
         // Writing to a `String` cannot fail.
         let _ = write!(
@@ -1195,10 +1225,30 @@ pub fn attest(cmd: &AttestCmd) {
     if p["session_id"].as_str().is_none() {
         return;
     }
+    let container = std::fs::metadata(remote::container_credential()).is_ok_and(|m| m.len() > 0);
     let backend = match remote::client(&remote::daemon_url(), Purpose::Hook) {
         Ok(b) => b,
         Err(e) => {
             log_failure(&format!("building the daemon client: {}", e.message));
+            // The file-edit hook fails closed in the container: with no client, no one can say the
+            // caller may edit outside the allowlist.
+            let edit = p["hook_event_name"].as_str() == Some("PreToolUse")
+                && p["tool_name"]
+                    .as_str()
+                    .is_some_and(|t| crate::edit_hook::TOOLS.contains(&t));
+            if container && edit {
+                let failed = DeadDaemon(e.message);
+                let out = crate::edit_hook::decide(
+                    &failed,
+                    &p,
+                    container,
+                    &crate::edit_hook::Roots::here(),
+                    &mut Vec::new(),
+                );
+                if let Some(out) = out {
+                    println!("{out}");
+                }
+            }
             return;
         }
     };
@@ -1210,6 +1260,7 @@ pub fn attest(cmd: &AttestCmd) {
     };
     let env = HookEnv {
         forced_ask: std::env::var("JKB_ATTEST_DECISION").as_deref() == Ok("ask"),
+        container,
         inbox: if is_start {
             crate::notify::inbox_from_env()
         } else {
@@ -1225,6 +1276,18 @@ pub fn attest(cmd: &AttestCmd) {
     let said = attest_event(&backend, &p, &env);
     for f in emit(&backend, said, &mut std::io::stdout().lock()) {
         log_failure(&f);
+    }
+}
+
+/// A daemon that cannot be reached: every call fails with why the client could not be built.
+struct DeadDaemon(String);
+
+impl Backend for DeadDaemon {
+    fn call(&self, _request: Request) -> std::result::Result<Response, jkb_api::ApiError> {
+        Err(jkb_api::ApiError::with_code(
+            jkb_api::ErrorCode::Unavailable,
+            self.0.clone(),
+        ))
     }
 }
 
@@ -1267,6 +1330,9 @@ fn emit(backend: &dyn Backend, said: Said, w: &mut dyn std::io::Write) -> Vec<St
 struct HookEnv {
     /// `JKB_ATTEST_DECISION=ask`.
     forced_ask: bool,
+    /// This is the dev container: its credential exists. Outside it, the file-edit hook stays out
+    /// ([`crate::edit_hook`]).
+    container: bool,
     /// At `SessionStart`: the process's inbox, from the environment.
     inbox: Option<jkb_api::Inbox>,
     /// At `SessionStart`: the `claude` process, or empty when it could not be trusted.
@@ -1453,6 +1519,15 @@ fn attest_event(backend: &dyn Backend, p: &Value, env: &HookEnv) -> Said {
             // Refused before any daemon call, so the refusal holds with the daemon down; and
             // ahead of the rollback, which forces a prompt on ticketed calls, not this denial.
             said.out = refuse_background(p)
+                .or_else(|| {
+                    crate::edit_hook::decide(
+                        backend,
+                        p,
+                        env.container,
+                        &crate::edit_hook::Roots::here(),
+                        &mut said.failures,
+                    )
+                })
                 .or_else(|| ticket_the_call(backend, p, session, env, &mut said.failures));
             return said;
         }
@@ -1602,6 +1677,8 @@ mod tests {
                 approves_design: Some("operator,coordinator".into()),
                 lands: None,
                 repeated_area: None,
+                edits_design: None,
+                self_approval: None,
             },
             true,
         )
@@ -1613,6 +1690,43 @@ mod tests {
             sent[0]["toggles"]["approves_design"],
             json!(["operator", "coordinator"])
         );
+    }
+
+    /// `--edits-design` sends the phases (empty for never) and `--self-approval` the attribute, for
+    /// the daemon to validate.
+    #[test]
+    fn define_sends_edits_design_phases_and_the_self_approval_attribute() {
+        let b = Daemon {
+            defined: RefCell::new(Vec::new()),
+        };
+        for (phases, want) in [
+            (
+                "design_review,implement",
+                json!(["design_review", "implement"]),
+            ),
+            ("", json!([])),
+        ] {
+            workflow(
+                &b,
+                WorkflowCmd::Define {
+                    name: "agent-designs-agent-lands".into(),
+                    describe: "Agents design and land.".into(),
+                    from: None,
+                    graph: None,
+                    approves_design: None,
+                    lands: None,
+                    repeated_area: None,
+                    edits_design: Some(phases.into()),
+                    self_approval: Some("refuse".into()),
+                },
+                true,
+            )
+            .unwrap();
+            let sent = b.defined.borrow();
+            let last = sent.last().unwrap();
+            assert_eq!(last["toggles"]["edits_design"], want, "{last}");
+            assert_eq!(last["attributes"]["self_approval"], "refuse", "{last}");
+        }
     }
 
     /// `jkb workflow show --graph` names what the strategy changes from the default, says when it
@@ -1627,7 +1741,9 @@ mod tests {
         assert_eq!(
             changes_block(&graph("autonomous")),
             "changes from default (design-reviewed):\n  graph: direct (default: design-gate)\n  \
-             lands: operator, coordinator (default: operator)\n"
+             lands: operator, coordinator (default: operator)\n  \
+             edits designs: coordinator in implement (default: never)\n  \
+             self-approval of a design change: mark (default: refuse)\n"
         );
         let mut reviewed = graph("design-reviewed");
         assert_eq!(

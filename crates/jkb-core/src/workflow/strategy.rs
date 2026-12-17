@@ -34,8 +34,9 @@ impl<'de> Deserialize<'de> for Role {
     }
 }
 
-/// The grants the operator chooses. Each lists roles **beyond the operator**, who always holds
-/// everything; an empty list means the operator alone.
+/// The grants the operator chooses. Each role-valued toggle lists roles **beyond the operator**, who
+/// always holds everything; an empty list means the operator alone. A phase-valued toggle
+/// ([`ToggleValue::Phases`]) lists the phases its one holder acts in; empty means never.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Toggles {
@@ -43,6 +44,9 @@ pub struct Toggles {
     pub approves_design: Vec<Role>,
     /// Who may land the task (the `task.land` op).
     pub lands: Vec<Role>,
+    /// The phases where the coordinator may write this task's design text. Empty: never. A spec
+    /// stored before this toggle existed reads empty, the strictest value.
+    pub edits_design: Vec<Phase>,
 }
 
 impl Default for Toggles {
@@ -50,6 +54,7 @@ impl Default for Toggles {
         Self {
             approves_design: vec![Role::Operator],
             lands: vec![Role::Operator],
+            edits_design: Vec::new(),
         }
     }
 }
@@ -61,9 +66,29 @@ pub enum Controls {
     Events(&'static [WorkflowEvent]),
     /// Landing — an op, not a workflow event.
     Land,
+    /// Writing a task's design text — the design ops' text writes, decided by
+    /// [`StrategySpec::may_edit_design`].
+    DesignText,
 }
 
-/// A toggle's declaration: its name, what it controls, which roles it may ever name, and the phase
+/// What a toggle's value is, and the values it may ever take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToggleValue {
+    /// A list of roles, drawn from `domain`.
+    Roles {
+        /// The roles it may name.
+        domain: &'static [Role],
+    },
+    /// A list of phases where `holder` holds the toggle, drawn from `domain`.
+    Phases {
+        /// The one role the toggle grants.
+        holder: Role,
+        /// The phases it may name.
+        domain: &'static [Phase],
+    },
+}
+
+/// A toggle's declaration: its name, what it controls, which values it may ever take, and the phase
 /// it acts in (a toggle whose graph never reaches that phase says nothing, and is refused).
 #[derive(Debug, Clone, Copy)]
 pub struct ToggleDef {
@@ -74,62 +99,189 @@ pub struct ToggleDef {
     pub label: &'static str,
     /// What it grants.
     pub controls: Controls,
-    /// The roles it may name.
-    pub domain: &'static [Role],
+    /// Its value's kind and domain.
+    pub value: ToggleValue,
     /// The phase it acts in, if it acts in only one.
     pub acts_in: Option<Phase>,
 }
 
-/// Every toggle. A new one is a row here, a field in [`Toggles`], an arm in [`Toggles::get`], and a
-/// test; nothing that asks a permission changes.
+impl ToggleDef {
+    /// The roles it may ever grant: a role-valued toggle's domain, or a phase-valued toggle's
+    /// holder with the operator, who holds every toggle.
+    #[must_use]
+    pub fn role_domain(&self) -> Vec<Role> {
+        match self.value {
+            ToggleValue::Roles { domain } => domain.to_vec(),
+            ToggleValue::Phases { holder, .. } => {
+                let mut out = vec![Role::Operator];
+                if holder != Role::Operator {
+                    out.push(holder);
+                }
+                out
+            }
+        }
+    }
+
+    /// The phases a phase-valued toggle may name; empty for a role-valued one.
+    #[must_use]
+    pub const fn phase_domain(&self) -> &'static [Phase] {
+        match self.value {
+            ToggleValue::Phases { domain, .. } => domain,
+            ToggleValue::Roles { .. } => &[],
+        }
+    }
+}
+
+/// Every toggle. A new one is a row here, a field in [`Toggles`], an arm in [`Toggles::get`] (and
+/// [`Toggles::phases`] for a phase-valued one), and a test; nothing that asks a permission changes.
 pub const TOGGLES: &[ToggleDef] = &[
     ToggleDef {
         name: "approves_design",
         label: "approves designs",
         controls: Controls::Events(&[WorkflowEvent::ApproveDesign, WorkflowEvent::RejectDesign]),
-        domain: &[Role::Operator, Role::Coordinator],
+        value: ToggleValue::Roles {
+            domain: &[Role::Operator, Role::Coordinator],
+        },
         acts_in: Some(Phase::DesignReview),
     },
     ToggleDef {
         name: "lands",
         label: "lands",
         controls: Controls::Land,
-        domain: &[Role::Operator, Role::Coordinator],
+        value: ToggleValue::Roles {
+            domain: &[Role::Operator, Role::Coordinator],
+        },
+        acts_in: None,
+    },
+    // `design` stays out of the domain: that phase is the designer's. `landed` and `cancelled` stay
+    // out: a settled task is the operator's.
+    ToggleDef {
+        name: "edits_design",
+        label: "edits designs",
+        controls: Controls::DesignText,
+        value: ToggleValue::Phases {
+            holder: Role::Coordinator,
+            domain: &[
+                Phase::DesignReview,
+                Phase::Implement,
+                Phase::Review,
+                Phase::SystemicReview,
+                Phase::Landable,
+            ],
+        },
         acts_in: None,
     },
 ];
 
 impl Toggles {
-    /// The roles the toggle named `name` lists.
+    /// The roles the toggle named `name` grants: a role-valued toggle's list, or — for a
+    /// phase-valued one — its holder when it names any phase, and nobody when it names none.
     #[must_use]
     pub fn get(&self, name: &str) -> &[Role] {
         match name {
             "approves_design" => &self.approves_design,
             "lands" => &self.lands,
+            "edits_design" if !self.edits_design.is_empty() => &[Role::Coordinator],
             _ => &[],
         }
     }
 
-    /// Set the toggle named `name`.
+    /// The phases the phase-valued toggle named `name` lists; empty for a role-valued one.
+    #[must_use]
+    pub fn phases(&self, name: &str) -> &[Phase] {
+        match name {
+            "edits_design" => &self.edits_design,
+            _ => &[],
+        }
+    }
+
+    /// Set the role-valued toggle named `name`.
     ///
     /// # Errors
-    /// [`Error::Types`] for a toggle that does not exist.
+    /// [`Error::Types`] for a toggle that does not exist, or one whose value is phases.
     pub fn set(&mut self, name: &str, roles: Vec<Role>) -> Result<()> {
         match name {
             "approves_design" => self.approves_design = roles,
             "lands" => self.lands = roles,
-            _ => {
-                return Err(invalid(format!(
-                    "no toggle `{name}` (toggles: {})",
-                    TOGGLES
-                        .iter()
-                        .map(|t| t.name)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )))
+            "edits_design" => {
+                return Err(invalid(
+                    "toggle `edits_design` names phases, not roles — set it with its phases",
+                ))
             }
+            _ => return Err(no_toggle(name)),
         }
         Ok(())
+    }
+
+    /// Set the phase-valued toggle named `name`.
+    ///
+    /// # Errors
+    /// [`Error::Types`] for a toggle that does not exist, or one whose value is roles.
+    pub fn set_phases(&mut self, name: &str, phases: Vec<Phase>) -> Result<()> {
+        match name {
+            "edits_design" => self.edits_design = phases,
+            "approves_design" | "lands" => {
+                return Err(invalid(format!(
+                    "toggle `{name}` names roles, not phases — set it with its roles"
+                )))
+            }
+            _ => return Err(no_toggle(name)),
+        }
+        Ok(())
+    }
+}
+
+fn no_toggle(name: &str) -> Error {
+    invalid(format!(
+        "no toggle `{name}` (toggles: {})",
+        TOGGLES
+            .iter()
+            .map(|t| t.name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+/// What a design change approved by its own author gets — an approver among the principals who
+/// inserted or deleted the words approved.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfApproval {
+    /// Allowed, leaving no trace. The laxest.
+    Allow,
+    /// Allowed, but marked until someone else approves it too.
+    Mark,
+    /// Refused. The default, and the strictest.
+    #[default]
+    Refuse,
+}
+
+impl SelfApproval {
+    /// Every value, laxest first.
+    pub const ALL: &'static [Self] = &[Self::Allow, Self::Mark, Self::Refuse];
+
+    /// The stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Mark => "mark",
+            Self::Refuse => "refuse",
+        }
+    }
+
+    /// The value named `name`.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|v| v.as_str() == name)
+    }
+
+    /// The stricter of two: refuse over mark over allow.
+    #[must_use]
+    pub fn strictest(self, other: Self) -> Self {
+        self.max(other)
     }
 }
 
@@ -183,6 +335,9 @@ pub const MAX_REPEATED_ROUNDS: u32 = 10;
 pub struct Attributes {
     /// When review findings count as repeating an area.
     pub repeated_area: RepeatedArea,
+    /// What a design change approved by its own author gets. A spec stored before this attribute
+    /// existed reads `refuse`, the strictest value.
+    pub self_approval: SelfApproval,
 }
 
 /// A strategy, as stored: which graph, which toggles, which attributes.
@@ -232,6 +387,7 @@ pub const PRESETS: &[Preset] = &[
             toggles: Toggles {
                 approves_design: vec![Role::Operator, Role::Coordinator],
                 lands: vec![Role::Operator],
+                edits_design: vec![Phase::DesignReview],
             },
             attributes: Attributes::default(),
         },
@@ -244,8 +400,14 @@ pub const PRESETS: &[Preset] = &[
             toggles: Toggles {
                 approves_design: vec![Role::Operator],
                 lands: vec![Role::Operator, Role::Coordinator],
+                edits_design: vec![Phase::Implement],
             },
-            attributes: Attributes::default(),
+            // With no design review, refusing would need a second Claude principal for every
+            // design change, and allowing would leave no trace.
+            attributes: Attributes {
+                self_approval: SelfApproval::Mark,
+                ..Attributes::default()
+            },
         },
     },
 ];
@@ -312,6 +474,32 @@ fn holders(roles: &[Role]) -> String {
         .join(", ")
 }
 
+/// The phases of a phase-valued toggle as a sentence names them, in [`Phase`]'s order, each once.
+fn phase_list(phases: &[Phase]) -> Vec<&'static str> {
+    <Phase as jkb_fsm::State>::ALL
+        .iter()
+        .filter(|p| phases.contains(p))
+        .map(|p| p.as_str())
+        .collect()
+}
+
+/// A toggle's value as [`StrategySpec::changes_from`] says it: who holds a role-valued toggle
+/// ([`holders`]), or `coordinator in design_review, implement` — `never` when it names no phase —
+/// for a phase-valued one.
+fn toggle_value(t: &ToggleDef, toggles: &Toggles) -> String {
+    match t.value {
+        ToggleValue::Roles { .. } => holders(toggles.get(t.name)),
+        ToggleValue::Phases { holder, .. } => {
+            let phases = phase_list(toggles.phases(t.name));
+            if phases.is_empty() {
+                "never".to_owned()
+            } else {
+                format!("{} in {}", holder.as_str(), phases.join(", "))
+            }
+        }
+    }
+}
+
 impl StrategySpec {
     /// One line per way this strategy differs from `base` (the default strategy, which each line
     /// names as `default`): its graph, then every [`TOGGLES`] row by its label, then each attribute.
@@ -329,8 +517,8 @@ impl StrategySpec {
         }
         for t in TOGGLES {
             let (mine, theirs) = (
-                holders(self.toggles.get(t.name)),
-                holders(base.toggles.get(t.name)),
+                toggle_value(t, &self.toggles),
+                toggle_value(t, &base.toggles),
             );
             if mine != theirs {
                 lines.push(format!("{}: {mine} (default: {theirs})", t.label));
@@ -338,7 +526,17 @@ impl StrategySpec {
         }
         // Destructured, so an attribute added to `Attributes` does not compile until it is
         // compared here.
-        let Attributes { repeated_area } = &self.attributes;
+        let Attributes {
+            repeated_area,
+            self_approval,
+        } = &self.attributes;
+        if *self_approval != base.attributes.self_approval {
+            lines.push(format!(
+                "self-approval of a design change: {} (default: {})",
+                self_approval.as_str(),
+                base.attributes.self_approval.as_str()
+            ));
+        }
         let base_area = &base.attributes.repeated_area;
         if repeated_area != base_area {
             lines.push(format!(
@@ -361,17 +559,39 @@ impl StrategySpec {
     pub fn validate(&self) -> Result<()> {
         for t in TOGGLES {
             let roles = self.toggles.get(t.name);
-            if let Some(r) = roles.iter().find(|r| !t.domain.contains(r)) {
+            let domain = t.role_domain();
+            if let Some(r) = roles.iter().find(|r| !domain.contains(r)) {
                 return Err(invalid(format!(
                     "toggle `{}` may name only {} (not {})",
                     t.name,
-                    t.domain
+                    domain
                         .iter()
                         .map(|r| r.as_str())
                         .collect::<Vec<_>>()
                         .join(", "),
                     r.as_str()
                 )));
+            }
+            // A phase-valued toggle names phases of its domain, each one the graph reaches without
+            // an operator override — the rule `acts_in` holds a role-valued toggle to.
+            for &phase in self.toggles.phases(t.name) {
+                if !t.phase_domain().contains(&phase) {
+                    return Err(invalid(format!(
+                        "toggle `{}` may name only the phases {} (not {})",
+                        t.name,
+                        phase_list(t.phase_domain()).join(", "),
+                        phase.as_str()
+                    )));
+                }
+                if !self.graph.reaches_unforced(phase) {
+                    return Err(invalid(format!(
+                        "toggle `{}` names `{}`, which the `{}` graph reaches only by an operator \
+                         override — it would say nothing",
+                        t.name,
+                        phase.as_str(),
+                        self.graph.as_str()
+                    )));
+                }
             }
             if let Some(phase) = t.acts_in {
                 let beyond_operator = roles.iter().any(|r| *r != Role::Operator);
@@ -475,6 +695,38 @@ impl StrategySpec {
         Decision::Deny(jkb_rbac::Refusal {
             reason: "this task's strategy does not let this caller land it".to_owned(),
             allowed_roles: allowed,
+        })
+    }
+
+    /// May a holder of `roles` write the design text of a task at `phase` under this strategy? The
+    /// operator always may; a designer in `design`, which is its phase; the coordinator in the
+    /// phases [`Toggles::edits_design`] lists. Nobody else, ever. A pure table, so every role,
+    /// phase and preset can be swept.
+    #[must_use]
+    pub fn may_edit_design(&self, roles: &[Role], phase: Phase) -> Decision {
+        let allowed = roles.iter().any(|r| match r {
+            Role::Operator => true,
+            Role::Designer => phase == Phase::Design,
+            Role::Coordinator => self.toggles.edits_design.contains(&phase),
+            Role::Implementer | Role::Reviewer | Role::SystemicReviewer => false,
+        });
+        if allowed {
+            return Decision::Allow;
+        }
+        let mut who: Vec<&'static str> = vec![Role::Operator.as_str()];
+        if phase == Phase::Design {
+            who.push(Role::Designer.as_str());
+        }
+        if self.toggles.edits_design.contains(&phase) {
+            who.push(Role::Coordinator.as_str());
+        }
+        Decision::Deny(jkb_rbac::Refusal {
+            reason: format!(
+                "this task is at `{}`, where its strategy does not let this caller write its design \
+                 text",
+                phase.as_str()
+            ),
+            allowed_roles: who,
         })
     }
 

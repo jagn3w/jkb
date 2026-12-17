@@ -72,6 +72,12 @@ export const sessionOps = {
   notified: () => ({ op: "notify.open_sessions" }),
   /** A repo's tasks, by every branch each records. */
   byBranch: (repo: string) => ({ op: "task.by_branch", repo }),
+  /**
+   * Register a session the app is about to start as a designer of `design` (and the designs nested
+   * under it): its main agent's calls then act as that designer, not as the container's coordinator.
+   * The operator's op, sent before Claude starts.
+   */
+  designer: (session: string, design: string) => ({ op: "session.role", session, role: "designer", design }),
 } as const;
 
 // ---- decoding answers -------------------------------------------------------------------------
