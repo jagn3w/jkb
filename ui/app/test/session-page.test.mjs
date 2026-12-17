@@ -936,13 +936,20 @@ test("an implementer bound to the lead names every row of its group from its sta
   assert.equal(w.agentOn(card.holds[1], [MAIN, done]), MAIN, "back to the claim's main agent");
 });
 
-test("a task whose design is approved and that nobody started says so; awaiting approval says whose", () => {
+test("a task whose design is approved and that no helper builds says so, claimed or not; awaiting approval says whose", () => {
   const free = hold("n", { claimed: false, phase: "implement", status: "open" });
   assert.equal(w.taskRow(free, [MAIN]).phase, "approved, not started");
   assert.equal(w.taskRow(free, [MAIN]).notStarted, true);
-  assert.equal(w.taskRow(hold("c"), [MAIN]).phase, "implementing", "claimed: someone is on it");
+  // Review round 1: the coordinator's own claim is not an implementer.
+  const claimed = w.taskRow(hold("c"), [MAIN]);
+  assert.equal(claimed.phase, "approved, not started", "claimed by the coordinator, no implementer: not started");
+  assert.equal(claimed.right.name, "main agent", "the claim is still the main agent's");
   const building = agent({ agent_id: "i", role: "implementer", task: "n" });
-  assert.equal(w.taskRow(free, [MAIN, building]).phase, "implementing", "an agent is on it");
+  assert.equal(w.taskRow(free, [MAIN, building]).phase, "implementing", "a running bound implementer builds it");
+  const viaLead = agent({ agent_id: "i2", role: "implementer", task: "lead" });
+  assert.equal(w.taskRow(hold("m", { group_agents: ["i2"] }), [MAIN, viaLead]).phase, "implementing", "bound to its group's lead");
+  const finished = agent({ agent_id: "i", role: "implementer", task: "n", ended_ms: 1 });
+  assert.equal(w.taskRow(free, [MAIN, finished]).phase, "approved, not started", "a finished one builds nothing");
   const s = (approves) => ({ ...hold("d").strategy, toggles: [{ name: "approves_design", label: "approves designs", roles: approves }] });
   assert.equal(w.taskRow(hold("d", { phase: "design_review", strategy: s(["operator"]) }), [MAIN]).phase, "awaiting your design approval");
   assert.equal(
@@ -952,25 +959,40 @@ test("a task whose design is approved and that nobody started says so; awaiting 
   assert.equal(w.taskRow(hold("d", { phase: "design_review", strategy: null, unreadable: "newer" }), [MAIN]).phase, "awaiting design approval", "never guessed");
 });
 
-test("open tasks only finished agents were bound to are earlier work, apart from the tree; finished ones stay landed rows", () => {
-  // Operator screenshot 2026-12-18: tasks an earlier run's designers had designed (swarm-task/fb-inbox,
-  // fix/history-fold, each "designing") were listed as this session's work. Nothing holds them: no
-  // claim, and their only agents have finished; the binding stays, as bindings do.
-  const designer = agent({ agent_id: "d1", role: "designer", task: "old", ended_ms: 1 });
-  const running = agent({ agent_id: "d2", role: "designer", task: "now" });
+test("where each row renders: the tree for what this process touched or holds, Earlier only for an earlier process's leftovers", () => {
+  // Review round 1's ruling: told apart by time. `earlier` is Rust's (`Hold.earlier`: unclaimed, and
+  // untouched since the session's current process started); the app only draws it.
+  const designer = agent({ agent_id: "d1", role: "designer", task: "submitted", ended_ms: 1 });
   const card = {
-    agents: [MAIN, designer, running],
+    agents: [MAIN, designer],
     holds: [
-      hold("mine"),
-      hold("old", { claimed: false, phase: "design", status: "open", branch: "swarm-task/fb-inbox", bound_agents: ["d1"] }),
-      hold("now", { claimed: false, phase: "design", status: "open", bound_agents: ["d2"] }),
-      hold("landed", { claimed: false, phase: "landed", status: "done", bound_agents: ["d1"] }),
+      // Approved this process (an approve_design by the main agent), unclaimed, nobody on it.
+      hold("approved", { claimed: false, phase: "implement", status: "open", earlier: false }),
+      // Submitted this process by a designer that has since finished.
+      hold("submitted", { claimed: false, phase: "design_review", status: "open", bound_agents: ["d1"], earlier: false }),
+      // Left by an earlier process: nothing on it since this process started.
+      hold("leftover", { claimed: false, phase: "design", status: "open", branch: "swarm-task/fb-inbox", bound_agents: ["d1"], earlier: true }),
+      // Claimed by the coordinator, no implementer on it.
+      hold("claimed", { claimed: true, phase: "implement", earlier: false }),
+      // A finished leftover stays a landed row: it is what the session did.
+      hold("landed", { claimed: false, phase: "landed", status: "done", bound_agents: ["d1"], earlier: true }),
     ],
   };
-  assert.deepEqual(w.earlierHolds(card).map((h) => h.uid), ["old"]);
-  const uids = w.workTree(card).flatMap((l) => [...l.groups.flatMap((g) => g.rows.map((r) => r.uid)), ...l.finished.map((r) => r.uid)]);
-  assert.deepEqual(uids.sort(), ["landed", "mine", "now"], "the tree holds what the session holds now, and what it finished");
-  assert.equal(w.holdsNow(card.holds[1], card.agents), false);
+  const tree = w.workTree(card);
+  const inTree = tree.flatMap((l) => l.groups.flatMap((g) => g.rows.map((r) => [r.uid, r.phase])));
+  assert.deepEqual(
+    inTree.sort(),
+    [
+      ["approved", "approved, not started"],
+      ["claimed", "approved, not started"],
+      ["submitted", "awaiting your design approval"],
+    ],
+  );
+  assert.deepEqual(tree.flatMap((l) => l.finished.map((r) => r.uid)), ["landed"]);
+  assert.deepEqual(w.earlierHolds(card).map((h) => h.uid), ["leftover"]);
+  // A leftover a running agent of the session is on again is held now: back in the tree.
+  const again = { ...card, agents: [MAIN, agent({ agent_id: "d1", role: "designer", task: "leftover" })] };
+  assert.deepEqual(w.earlierHolds(again), []);
   const page = read("sessions", "WorkPage.tsx");
   assert.match(page, /<Explained text=\{EXPLAIN\.work\.earlier\}>\{earlier\.length\} earlier, not held now<\/Explained>/);
 });

@@ -334,6 +334,64 @@ pub struct Hold {
     /// group. [`Self::bound_agents`] still means exactly "bound to this task". Absent when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_agents: Vec<String>,
+    /// The newest thing that happened on the task, by anyone (Unix ms): a workflow move, a status
+    /// move, a review round, a binding, or its claim. Absent when none is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touched_ms: Option<i64>,
+    /// Earlier work, not held now ([`is_earlier`]): the session does not claim it, and nothing has
+    /// happened on it since the session's current process started. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier: bool,
+}
+
+/// Whether a hold is earlier work: unclaimed, and untouched since `process_started_ms` (the
+/// session's current process's start, else its last process's). A hold of a session the registry
+/// knows no process of is never earlier: there is no "since" to judge by. The coordinator's ruling
+/// (review round 1, 2026-12-17): told apart by time, from the session's own records, so a design
+/// this process approved, or one a finished designer of it just submitted, stays the session's work,
+/// and only what an earlier process left behind goes apart.
+fn is_earlier(claimed: bool, touched_ms: Option<i64>, process_started_ms: Option<i64>) -> bool {
+    match process_started_ms {
+        Some(start) => !claimed && touched_ms.is_none_or(|t| t < start),
+        None => false,
+    }
+}
+
+/// The newest thing that happened on `task` (Unix ms): [`Hold::touched_ms`].
+fn touched(conn: &Connection, task: ItemId) -> Result<Option<i64>> {
+    let sql = format!(
+        "SELECT max(t) FROM (
+            SELECT {w} AS t FROM workflow_transitions WHERE item_id = ?1
+            UNION ALL SELECT {s} FROM task_transitions WHERE item_id = ?1
+            UNION ALL SELECT {r} FROM reviews WHERE item_id = ?1
+            UNION ALL SELECT {b} FROM agent_bindings WHERE item_id = ?1
+            UNION ALL SELECT {c} FROM items WHERE id = ?1)",
+        w = ms("at"),
+        s = ms("at"),
+        r = ms("at"),
+        b = ms("bound_at"),
+        c = ms("claimed_at"),
+    );
+    Ok(conn
+        .prepare_cached(&sql)?
+        .query_row([task.get()], |r| r.get::<_, Option<i64>>(0))?)
+}
+
+/// When the session's current process started: the newest start of a process that has not ended,
+/// else the start of the process that ended last. `None` when the registry holds no start.
+fn process_start(conn: &Connection, session: &str) -> Result<Option<i64>> {
+    let rows = claude_session::holders(conn, session)?;
+    let live = rows
+        .iter()
+        .filter(|h| h.ended_at.is_none())
+        .filter_map(|h| h.started_at)
+        .max();
+    Ok(live.or_else(|| {
+        rows.iter()
+            .filter(|h| h.ended_at.is_some())
+            .max_by_key(|h| h.ended_at)
+            .and_then(|h| h.started_at)
+    }))
 }
 
 /// The key a hold's group is drawn under: its swarm lead, else its branch, else the task alone.
@@ -416,6 +474,10 @@ pub struct SessionCard {
     /// `None` for the app default (and from an older daemon).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy: Option<String>,
+    /// When its current process started (else its last process's start), the "since" a hold is
+    /// judged earlier by ([`Hold::earlier`]). Absent when the registry holds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_started_ms: Option<i64>,
 }
 
 /// `session.summary`: `hints`' sessions, in the order asked (when `hints` is empty, the live sessions
@@ -508,6 +570,7 @@ fn card(
 ) -> Result<SessionCard> {
     let session = hint.session.as_str();
     let summary = summarize(conn, session, mine.len(), attributed_last, now_ms)?;
+    let process_started_ms = process_start(conn, session)?;
     let bound: Vec<(String, ItemId)> = bindings
         .by_session
         .get(session)
@@ -558,9 +621,12 @@ fn card(
             },
             None => Vec::new(),
         };
+        let touched_ms = touched(conn, *id)?;
         holds.push(Hold {
             group: group_key(&meta.uid, lead.as_deref(), branch.as_deref()),
             group_agents,
+            touched_ms,
+            earlier: is_earlier(claimed_at.contains_key(id), touched_ms, process_started_ms),
             uid: meta.uid.clone(),
             title: item::title_of(meta),
             status: meta.status.clone(),
@@ -629,6 +695,7 @@ fn card(
         holds,
         agents,
         strategy: claude_session::strategy::get(conn, session)?,
+        process_started_ms,
     })
 }
 

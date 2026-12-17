@@ -291,6 +291,14 @@ test("a hold's group and its lead's agents decode, derived by Rust's rule from a
   assert.equal(leadOnly.value[0].holds[0].group, "lead:task:l");
   assert.equal(groupOf({ uid: "u", lead: null, branch: "b" }), "branch:b");
   assert.equal(decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ ...card.holds[0], group_agents: "x" }] }] })).ok, false);
+  // Earlier work, as Rust judged it, and the process start it was judged by; false and null from an older daemon.
+  assert.deepEqual([older.value[0].holds[0].earlier, older.value[0].holds[0].touched_ms, older.value[0].process_started_ms], [false, null, null]);
+  const judged = decodeSessionSummaries(
+    ok({ result: "session_summaries", sessions: [{ ...card, process_started_ms: 7, holds: [{ ...card.holds[0], earlier: true, touched_ms: 3 }] }] }),
+  );
+  assert.ok(judged.ok);
+  assert.deepEqual([judged.value[0].holds[0].earlier, judged.value[0].holds[0].touched_ms, judged.value[0].process_started_ms], [true, 3, 7]);
+  assert.equal(decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ ...card.holds[0], earlier: "yes" }] }] })).ok, false);
 });
 
 test("the work rung decodes and is spelled as Rust spells it", () => {

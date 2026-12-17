@@ -172,8 +172,8 @@ export const EXPLAIN = {
     you: "Its current step is a decision only you can make under its strategy: approving its design, or landing it.",
     landed: "Tasks that have finished, landed or cancelled, folded away so the open work comes first. Open it to list them, one line each; a title opens that task.",
     earlier:
-      "Open tasks this session does not hold now: no claim, and the only agents of it that worked on them have finished, such as a designer of an earlier run whose design waits for approval. They are listed apart so they are not read as this session's work; nothing here releases or changes them.",
-    notStarted: "Its design is approved and nobody has started building it: this session holds no claim on it and no agent of it works on it.",
+      "Open tasks this session does not hold now: it has no claim on them, no agent of it is on them, and nothing has happened on them since this session's current Claude process started. Left by an earlier run, they are listed apart so they are not read as its work; nothing here releases or changes them.",
+    notStarted: "Its design is approved and no helper agent is building it yet. The session holding its claim is not the same as someone building it.",
     /** A row's phase words: not started, else the step it is at. */
     rowPhase: (notStarted: boolean, phase: string, workflow: string | null) => (notStarted ? EXPLAIN.work.notStarted : EXPLAIN.work.phase(phase, workflow)),
     end: (end: string) =>

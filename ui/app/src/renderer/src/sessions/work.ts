@@ -440,14 +440,15 @@ export function phaseBar(phases: readonly string[] | undefined, phase: string | 
 }
 
 /**
- * A row's phase in plain words, from the phase and who is on it: a task whose design is approved
- * (`implement`) that the session does not claim and no running agent works on is "approved, not
- * started", never "implementing" like one being built; one awaiting design approval says whose it
- * waits on, from its strategy's `approves_design` toggle (you alone, or a role besides you). Any
- * other phase is `phaseWords`'.
+ * A row's phase in plain words, from the phase and who builds it: a task whose design is approved
+ * (`implement`) that no running subagent is bound to (to it, or to its group's lead) is "approved,
+ * not started", never "implementing" like one being built — whether or not the coordinator holds its
+ * claim: the coordinator's own claim is not an implementer (review round 1, 2026-12-17). One awaiting
+ * design approval says whose it waits on, from its strategy's `approves_design` toggle (you alone, or
+ * a role besides you). Any other phase is `phaseWords`'.
  */
-export function rowPhaseWords(hold: Pick<Hold, "phase" | "status" | "claimed" | "strategy">, someoneOn: boolean): string {
-  if (hold.phase === "implement" && !hold.claimed && !someoneOn) return "approved, not started";
+export function rowPhaseWords(hold: Pick<Hold, "phase" | "status" | "strategy">, building: boolean): string {
+  if (hold.phase === "implement" && !building) return "approved, not started";
   if (hold.phase === "design_review" && hold.strategy !== null) {
     const roles = hold.strategy.toggles.find((t) => t.name === "approves_design")?.roles ?? [];
     const others = roles.filter((r) => r !== "operator");
@@ -505,6 +506,16 @@ export function agentOn(hold: Pick<Hold, "uid" | "claimed"> & Partial<Pick<Hold,
 }
 
 /**
+ * The running subagent building `hold`: one bound to it, else one bound to its group's lead. Never
+ * the main agent: a coordinator's claim is not an implementer.
+ */
+export function builderOn(hold: Pick<Hold, "uid"> & Partial<Pick<Hold, "group_agents">>, agents: readonly AgentFacts[]): AgentFacts | undefined {
+  const running = runningAgents(agents);
+  const group = new Set(hold.group_agents ?? []);
+  return running.find((a) => a.task === hold.uid) ?? running.find((a) => a.agent_id !== null && group.has(a.agent_id));
+}
+
+/**
  * What a row says on its right: waiting on you, the agent on it, or, for a task the session claims
  * once the session has ended, that resuming the session picks it up.
  */
@@ -541,7 +552,7 @@ export interface TaskRow {
 export function taskRow(hold: Hold, agents: readonly AgentFacts[]): TaskRow {
   const you = waitingOnYou(hold);
   const agent = you === undefined ? agentOn(hold, agents) : undefined;
-  const on = agentOn(hold, agents);
+  const building = builderOn(hold, agents) !== undefined;
   const ended = mainAgent(agents)?.ended_ms ?? null;
   const resume = you === undefined && agent === undefined && hold.claimed && ended !== null;
   return {
@@ -550,9 +561,9 @@ export function taskRow(hold: Hold, agents: readonly AgentFacts[]): TaskRow {
     glyph: hold.claimed ? "●" : "○",
     claimed: hold.claimed,
     bar: phaseBar(hold.strategy?.phases, hold.phase),
-    phase: rowPhaseWords(hold, on !== undefined),
+    phase: rowPhaseWords(hold, building),
     rawPhase: hold.phase ?? hold.status ?? "none",
-    notStarted: hold.phase === "implement" && !hold.claimed && on === undefined,
+    notStarted: hold.phase === "implement" && !building,
     strategy: hold.strategy?.name ?? null,
     right:
       you !== undefined
@@ -755,13 +766,20 @@ export function holdsNow(hold: Pick<Hold, "claimed" | "bound_agents" | "group_ag
 }
 
 /**
- * Earlier work: open tasks the session does not hold now (`holdsNow`), which only finished agents of
- * it were bound to — a design an earlier run's designer submitted, say. Shown apart from the tree, in
- * hold order, never as the session's work. Finished tasks stay in the tree's landed rows: they are
- * what the session did.
+ * Whether `hold` is earlier work, drawn apart from the tree: open, not held now (`holdsNow`), and
+ * judged earlier by `session.summary` (`Hold.earlier`: unclaimed, and nothing happened on it since
+ * the session's current process started — Rust's rule, told by time from the session's own
+ * records). So a design this process approved, or one its finished designer just submitted, stays
+ * in the tree; only what an earlier process left behind goes apart. Finished tasks stay in the
+ * tree's landed rows: they are what the session did.
  */
+export function isEarlier(hold: Hold, agents: readonly AgentFacts[]): boolean {
+  return hold.earlier === true && !holdsNow(hold, agents) && finishedAs(hold) === undefined;
+}
+
+/** The session's earlier work (`isEarlier`), in hold order. */
 export function earlierHolds(card: Pick<SessionCard, "holds" | "agents">): readonly Hold[] {
-  return card.holds.filter((h) => !holdsNow(h, card.agents) && finishedAs(h) === undefined);
+  return card.holds.filter((h) => isEarlier(h, card.agents));
 }
 
 /**
@@ -775,7 +793,7 @@ export function earlierHolds(card: Pick<SessionCard, "holds" | "agents">): reado
 export function workTree(card: Pick<SessionCard, "holds" | "agents">): readonly WorkLanding[] {
   const groups = new Map<string, Hold[]>();
   for (const h of card.holds) {
-    if (!holdsNow(h, card.agents) && finishedAs(h) === undefined) continue;
+    if (isEarlier(h, card.agents)) continue;
     // Rust's key; a hold built without one (an older daemon's is derived on decoding) by the same rule.
     const key = h.group || groupOf(h);
     const g = groups.get(key);

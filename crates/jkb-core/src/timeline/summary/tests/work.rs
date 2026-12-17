@@ -428,3 +428,123 @@ proptest::proptest! {
         .unwrap();
     }
 }
+
+/// A workflow move on `id` at `at`, by `actor`.
+fn moved(c: &Connection, id: ItemId, at: i64, event: &str, actor: &str) {
+    c.execute(
+        &format!(
+            "INSERT INTO workflow_transitions (txn_id, item_id, at, event, from_phase, to_phase,
+                                               role, actor)
+             VALUES ('t', ?2, {ISO}, ?3, 'design_review', 'implement', 'operator', ?4)"
+        ),
+        params![at, id.get(), event, actor],
+    )
+    .unwrap();
+}
+
+/// A hold is earlier work only when the session does not claim it and nothing has happened on it
+/// since the session's current process started (the coordinator's ruling, review round 1): a design
+/// this process approved and one a finished designer just submitted stay the session's; a leftover
+/// of an earlier process goes apart; a claimed task never does. An ended session is judged by its
+/// last process.
+#[test]
+fn a_hold_is_earlier_only_when_untouched_since_the_current_process_started() {
+    let db = db();
+    let approved = new_task(&db, "task:approved", "Approved this process");
+    let submitted = new_task(&db, "task:submitted", "Submitted by a finished designer");
+    let leftover = new_task(&db, "task:leftover", "Left by an earlier process");
+    let claimed = new_task(&db, "task:claimed", "Claimed by the coordinator");
+    let start = T0 + 10 * MIN;
+    with(&db, move |c, _| {
+        // An earlier process, ended, then the current one.
+        c.execute(
+            "INSERT INTO claude_sessions (session, pid, instance, cwd, started_at, start_source,
+                                          seen_at, ended_at, end_reason)
+             VALUES (?1, '6', 'h', '/w', ?2, 'startup', ?3, ?3, 'exit')",
+            params![S1, T0, T0 + 5 * MIN],
+        )
+        .unwrap();
+        registry(c, S1, start);
+        for (id, agent) in [(approved, "d1"), (submitted, "d2"), (leftover, "d3")] {
+            bind(c, S1, agent, id);
+            moved(
+                c,
+                id,
+                T0 + MIN,
+                "submit_design",
+                &format!("swarm-designer@{agent}"),
+            );
+        }
+        moved(
+            c,
+            approved,
+            start + MIN,
+            "approve_design",
+            &format!("session:{S1}"),
+        );
+        moved(
+            c,
+            submitted,
+            start + 2 * MIN,
+            "submit_design",
+            "swarm-designer@d2",
+        );
+        claim(c, claimed, S1, T0);
+    });
+    let card = one(&db, hint(S1), Vec::new());
+    assert_eq!(
+        card.process_started_ms,
+        Some(start),
+        "the live process's start"
+    );
+    let earlier: Vec<(&str, bool)> = card
+        .holds
+        .iter()
+        .map(|h| (h.uid.as_str(), h.earlier))
+        .collect();
+    assert_eq!(
+        earlier,
+        [
+            ("task:claimed", false),
+            ("task:approved", false),
+            ("task:submitted", false),
+            ("task:leftover", true),
+        ]
+    );
+    let leftover_hold = card
+        .holds
+        .iter()
+        .find(|h| h.uid == "task:leftover")
+        .unwrap();
+    assert_eq!(leftover_hold.touched_ms, Some(T0 + MIN));
+    let json = serde_json::to_value(&card.holds[0]).unwrap();
+    assert!(json.get("earlier").is_none(), "absent when false: {json}");
+
+    // An ended session is judged by its last process: everything since its start stays.
+    with(&db, move |c, _| {
+        c.execute(
+            "UPDATE claude_sessions SET ended_at = ?2, end_reason = 'exit' WHERE session = ?1 AND pid = '7'",
+            params![S1, start + 30 * MIN],
+        )
+        .unwrap();
+    });
+    let card = one(&db, hint(S1), Vec::new());
+    assert_eq!(
+        card.process_started_ms,
+        Some(start),
+        "the process that ended last"
+    );
+    assert!(card
+        .holds
+        .iter()
+        .any(|h| h.uid == "task:leftover" && h.earlier));
+    assert!(card
+        .holds
+        .iter()
+        .any(|h| h.uid == "task:approved" && !h.earlier));
+
+    // A session the registry holds no process of has no "since": nothing is earlier.
+    let card = one(&db, hint(S2), Vec::new());
+    assert_eq!(card.process_started_ms, None);
+    assert!(card.holds.iter().all(|h| !h.earlier));
+}

@@ -136,6 +136,13 @@ export interface Hold {
   readonly group: string;
   /** The session's subagents bound to its group's lead when the lead is another task; else none. */
   readonly group_agents: readonly string[];
+  /** The newest thing that happened on the task, by anyone; `null` when none is recorded. */
+  readonly touched_ms: number | null;
+  /**
+   * Earlier work, not held now, as Rust judged it: unclaimed, and untouched since the session's
+   * current process started. `false` from an older daemon.
+   */
+  readonly earlier: boolean;
 }
 
 /** A hold's group by Rust's rule (`summary.rs` `group_key`), for an answer from a daemon that sent none. */
@@ -184,6 +191,8 @@ export interface SessionCard {
   readonly agents: readonly AgentFacts[];
   /** The strategy the operator chose for its work, or `null` for the app default (and from an older daemon). */
   readonly strategy: string | null;
+  /** When its current process started (else its last one's): the "since" `Hold.earlier` is judged by. */
+  readonly process_started_ms: number | null;
 }
 
 /**
@@ -371,7 +380,9 @@ function hold(v: unknown): Hold | undefined {
     !optNumber(v["pr"]) ||
     !optNumber(v["review_rounds"]) ||
     !optString(v["group"]) ||
-    !(v["group_agents"] === undefined || strings(v["group_agents"]))
+    !(v["group_agents"] === undefined || strings(v["group_agents"])) ||
+    !optNumber(v["touched_ms"]) ||
+    !(v["earlier"] === undefined || isBool(v["earlier"]))
   ) {
     return undefined;
   }
@@ -396,6 +407,8 @@ function hold(v: unknown): Hold | undefined {
     review_rounds: v["review_rounds"] ?? 0,
     group,
     group_agents: (v["group_agents"] as string[] | undefined) ?? [],
+    touched_ms: nul(v["touched_ms"]),
+    earlier: (v["earlier"] as boolean | undefined) ?? false,
   };
 }
 
@@ -431,7 +444,7 @@ function agent(v: unknown): AgentFacts | undefined {
 }
 
 function card(v: unknown): SessionCard | undefined {
-  if (!isObject(v) || !optString(v["branch"]) || !optString(v["repo"]) || !optString(v["prompt"]) || !optString(v["strategy"])) return undefined;
+  if (!isObject(v) || !optString(v["branch"]) || !optString(v["repo"]) || !optString(v["prompt"]) || !optString(v["strategy"]) || !optNumber(v["process_started_ms"])) return undefined;
   const summary = decodeTimelineSummary(v["summary"]);
   const n = name(v["name"]);
   const holds = all(v["holds"], hold);
@@ -446,6 +459,7 @@ function card(v: unknown): SessionCard | undefined {
     holds,
     agents,
     strategy: nul(v["strategy"]),
+    process_started_ms: nul(v["process_started_ms"]),
   };
 }
 
