@@ -77,6 +77,10 @@ test("who Code Factory is connected as decodes from role.whoami, and a malformed
   assert.deepEqual(decodeWhoAmI(whoami(vouched)), { ok: true, value: vouched }, "a ticket's owner is kept");
   assert.equal("owner" in decodeWhoAmI(whoami({ ...grant, owner: null })).value, false, "a null owner is absent");
   assert.equal(decodeWhoAmI(whoami({ ...grant, owner: 3 })).ok, false, "an owner neither a string nor absent");
+  const subagent = { ...vouched, agent_id: "ag1" };
+  assert.deepEqual(decodeWhoAmI(whoami(subagent)), { ok: true, value: subagent }, "a subagent's id is kept");
+  assert.equal("agent_id" in decodeWhoAmI(whoami({ ...grant, agent_id: null })).value, false, "a null agent id is absent");
+  assert.equal(decodeWhoAmI(whoami({ ...grant, agent_id: 3 })).ok, false, "an agent id neither a string nor absent");
   const refused = { ok: false, error: { code: "unauthorized", message: "no such token" } };
   assert.equal(decodeWhoAmI(refused), refused, "a refusal passes through unchanged");
 });

@@ -266,19 +266,15 @@ fn a_timeout_reads_as_seconds_minutes_or_hours() {
     }
 }
 
+/// The rule is the op's (`jkb_core::exec::check_reachable`), asked by the CLI before the pin.
 #[test]
 fn the_host_runs_only_what_it_can_see() {
-    let repos = Path::new(crate::session::CONTAINER_REPOS);
-    check_visible(&repos.join("jkb"), TargetArg::Container, TargetArg::Host).unwrap();
-    let e = check_visible(Path::new("/tmp/x"), TargetArg::Container, TargetArg::Host).unwrap_err();
+    let repos = format!("{}/jkb", crate::session::CONTAINER_REPOS);
+    check_visible(&repos, TargetArg::Container, TargetArg::Host).unwrap();
+    let e = check_visible("/tmp/x", TargetArg::Container, TargetArg::Host).unwrap_err();
     assert!(e.to_string().contains("--target container"), "{e}");
-    check_visible(
-        Path::new("/tmp/x"),
-        TargetArg::Container,
-        TargetArg::Container,
-    )
-    .unwrap();
-    check_visible(Path::new("/tmp/x"), TargetArg::Host, TargetArg::Host).unwrap();
+    check_visible("/tmp/x", TargetArg::Container, TargetArg::Container).unwrap();
+    check_visible("/tmp/x", TargetArg::Host, TargetArg::Host).unwrap();
 }
 
 #[test]
@@ -474,6 +470,33 @@ fn a_pin_refusal_names_its_reason() {
     assert!(format!("{e:#}").contains("filter.x.clean"), "{e:#}");
 }
 
+/// An entry the sandbox masks is its own refusal, `sandbox_masked`, with the remedy in its message;
+/// read through `NotPinnable` (as `jkb exec diff` reads it) it is still unpinnable. No test can mknod
+/// a mask into a tree, so the walk's own classifier is pinned in `gitrepo`, and the error it returns
+/// is classified here.
+#[test]
+fn a_masked_entry_is_refused_as_sandbox_masked_with_its_remedy() {
+    use super::{pin_failure_json, pin_tree_refusal, PinRefusal};
+    let e = anyhow::Error::new(crate::gitrepo::SandboxMasked::at(Path::new(
+        "/r/.claude/settings.json",
+    )))
+    .context("pinning /r");
+    assert_eq!(pin_tree_refusal(&e), Some(PinRefusal::SandboxMasked));
+    assert!(super::in_chain::<crate::gitrepo::NotPinnable>(&e));
+    let printed = pin_failure_json(Path::new("/r"), pin_tree_refusal(&e), &e);
+    assert_eq!(printed["refused"]["reason"], "sandbox_masked");
+    let message = printed["refused"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("/r/.claude/settings.json is masked by your sandbox")
+            && message.contains("--dir at the repository root")
+            && message.contains("--manifest-path <worktree>/Cargo.toml"),
+        "{message}"
+    );
+    let plain = anyhow::Error::new(crate::gitrepo::NotPinnable("not pinnable: x".into()));
+    assert_eq!(pin_tree_refusal(&plain), Some(PinRefusal::Unpinnable));
+    assert_eq!(pin_tree_refusal(&anyhow::anyhow!("io")), None);
+}
+
 /// A fault on the host is no refusal: a request must not be consumed as "tree changed" or "gone"
 /// because the host could not read a file or a directory. Each stays unclassified, and the runner
 /// reports it and refuses nothing.
@@ -521,6 +544,7 @@ fn the_pin_failure_object_has_one_exact_shape() {
         (PinRefusal::DirGone, "dir_gone"),
         (PinRefusal::AuditRefused, "audit_refused"),
         (PinRefusal::Unpinnable, "unpinnable"),
+        (PinRefusal::SandboxMasked, "sandbox_masked"),
     ] {
         assert_eq!(
             pin_failure_json(dir, Some(r), &e),

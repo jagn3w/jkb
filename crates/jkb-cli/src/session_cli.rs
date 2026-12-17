@@ -2858,6 +2858,7 @@ mod tests {
                     roles: vec![],
                     task: None,
                     owner: self.0.map(str::to_owned),
+                    agent_id: None,
                 },
             })
         }

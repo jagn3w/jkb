@@ -33,6 +33,7 @@ mod rbac_cli;
 mod remote;
 mod repo;
 mod review;
+mod scratch;
 mod service;
 mod session;
 mod session_cli;
@@ -41,6 +42,7 @@ mod stop;
 mod task_cli;
 mod timeline_cli;
 mod transcripts;
+mod worktree_ops;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

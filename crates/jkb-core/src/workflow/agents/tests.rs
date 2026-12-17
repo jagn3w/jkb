@@ -203,7 +203,7 @@ fn the_packaged_templates_are_what_the_coordinators_fill() {
         assert_eq!(get(c).def.role, Role::Coordinator, "{c}");
     }
     // `/task-swarm` fills the swarm's coordinator, the designer budget included.
-    assert_eq!(get("swarm-coordinator").version, 12);
+    assert_eq!(get("swarm-coordinator").version, 13);
     assert_eq!(
         placeholders(&get("swarm-coordinator").def.template).unwrap(),
         [
@@ -252,7 +252,10 @@ fn the_swarm_templates_drive_the_workflow() {
         !rev.def.template.contains("<<"),
         "swarm-reviewer uses no heredoc"
     );
-    assert!(rev.def.template.contains("--from \"$TMPDIR/<the file>\""));
+    assert!(rev
+        .def
+        .template
+        .contains("--from \"<your scratch directory>/<the file>\""));
     let coord = &get("swarm-coordinator").def.template;
     for call in [
         "jkb workflow fire <lead uid> submit_work",
@@ -2089,6 +2092,8 @@ fn the_coordinator_lands_through_a_container_run_request_one_at_a_time() {
     assert!(!landed.contains("Do not close them yourself"));
     assert!(flat5.contains("one LANDED, UNRECORDED, and a stalled one, are SETTLED"));
 
+    the_queue_lock_is_the_guard(&squash(coord), &flat5);
+
     // No previewable command is wrapped in a shell or shares a request: each is one of its own.
     assert!(squash(&coord[at("RUN REQUESTS\n")..]).contains(
         "`jkb design approve`, `jkb workflow set` and `jkb task landed`, goes in a request of its \
@@ -2114,6 +2119,99 @@ fn the_coordinator_lands_through_a_container_run_request_one_at_a_time() {
             }
         }
     }
+}
+
+/// A subagent writes only its own scratch directory: the attest hook refuses a subagent's call that
+/// names the shared `$TMPDIR` anywhere else, so no template may ask a worker to. Every worker learns
+/// its directory from `jkb role whoami` — the swarm's step templates right after `jkb role attach`
+/// (or after the branch, for the implementer, which attaches to nothing), and every subagent type in
+/// its standing rules — and no template names a path under `$TMPDIR/` or `${TMPDIR}/` at all.
+#[test]
+fn every_worker_keeps_its_files_in_its_own_scratch_directory() {
+    let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let agents = packaged().unwrap();
+    let get = |n: &str| &agents.iter().find(|a| a.name == n).unwrap().def.template;
+    for a in agents {
+        let t = &a.def.template;
+        assert!(
+            !t.contains("$TMPDIR/") && !t.contains("${TMPDIR}/") && !t.contains("echo \"$TMPDIR\""),
+            "{} names a path under the shared $TMPDIR, which the hook refuses a subagent",
+            a.name
+        );
+    }
+    for name in [
+        "jkb-designer",
+        "jkb-implementer",
+        "jkb-reviewer",
+        "jkb-systemic-reviewer",
+    ] {
+        assert!(
+            squash(get(name)).contains(
+                "- Keep every file you write outside the repository in your own scratch directory: \
+                 `jkb role whoami` prints it as `scratch:` and creates it."
+            ),
+            "{name}"
+        );
+    }
+    for name in [
+        "swarm-designer",
+        "swarm-reviewer",
+        "swarm-systemic-reviewer",
+        "swarm-implementer",
+    ] {
+        let t = squash(get(name));
+        let whoami = t
+            .find("Then `jkb role whoami`: keep every file you write")
+            .unwrap_or_else(|| panic!("{name} has no whoami step"));
+        let first = t
+            .find("jkb role attach")
+            .or_else(|| t.find("{{branch_step}}"));
+        assert!(
+            first.is_some_and(|f| f < whoami),
+            "{name}: whoami after attach"
+        );
+        assert!(
+            t[whoami..].contains("under the `scratch:` directory it prints (and creates)"),
+            "{name}"
+        );
+    }
+    // The reviewer's findings file and the review coordinator's contract are written there.
+    assert!(get("swarm-reviewer").contains("--from \"<your scratch directory>/<the file>\""));
+    let review = get("review-coordinator");
+    assert!(review.contains("> \"<scratch>/review-contract-$(basename {{findings_ns}}).txt\""));
+    assert_eq!(
+        review
+            .matches("$(cat \"<scratch>/review-contract-$(basename {{findings_ns}}).txt\")")
+            .count(),
+        2
+    );
+    assert!(squash(review).contains(
+        "Run `jkb role whoami` first: <scratch> below is the `scratch:` directory it prints (and \
+         creates)."
+    ));
+}
+
+/// The queue's own lock is the guard, and its stall (exit 7) is the one a coordinator files again:
+/// after the holder's result, checked as every filing is, and using no attempt. `flat` and `flat5`
+/// are the coordinator and its step 5 with whitespace collapsed.
+fn the_queue_lock_is_the_guard(flat: &str, flat5: &str) {
+    let stall = &flat5[flat5.find("- stall:").unwrap()..];
+    assert!(stall.contains(
+        "One stall is the queue's lock, `merge-queue: stall (exit 7)`: another merge-queue run held \
+         this repository's queue, and nothing was read or moved. That one is not the group's: file \
+         the branch again after that request's result arrives, checking `jkb exec list` first as \
+         above. It uses no attempt."
+    ));
+    assert!(!flat5.contains("takes no lock"));
+    assert!(flat.contains(
+        "retry the merge queue on a branch it stalled (except the lock's stall, exit 7, which step 5 \
+         files again)"
+    ));
+    // ...and the pool the build scripts hold a container build to is named where the pool is.
+    assert!(flat5.contains(
+        "In the container the build scripts refuse any other: it is `$HOME/.cargo/target` or \
+         `$HOME/.cargo/target-pool-<n>`."
+    ));
 }
 
 /// One at a time: the next merge-queue request is filed only once the last one's result has

@@ -2433,6 +2433,23 @@ impl Attested {
     }
 }
 
+/// `role.whoami` names the subagent its ticket was minted for — what the agent's own scratch
+/// directory is named by — and nothing for the main agent or the operator.
+#[test]
+fn whoami_names_the_subagent_its_ticket_was_minted_for() {
+    let at = Attested::new();
+    let agent_id = |b: &LocalBackend| match ok(b, json!({ "op": "role.whoami" })) {
+        Response::WhoAmI { whoami } => whoami.agent_id,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        agent_id(&at.mint("sess-1", Some("ag1"), "t-1")).as_deref(),
+        Some("ag1")
+    );
+    assert_eq!(agent_id(&at.mint("sess-1", None, "t-2")), None);
+    assert_eq!(agent_id(&at.kb.op), None);
+}
+
 fn whoami_owner(b: &LocalBackend) -> Option<String> {
     match ok(b, json!({ "op": "role.whoami" })) {
         Response::WhoAmI { whoami } => whoami.owner,

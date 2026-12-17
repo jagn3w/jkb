@@ -114,6 +114,9 @@ export interface Caller {
   /** The owner its claims are held to, when a ticket vouches for the call. Absent for the operator
    *  and a grant token, and from an older daemon (Rust skips it when `None`). */
   readonly owner?: string;
+  /** The subagent its ticket was minted for, which names its scratch directory. Absent for the main
+   *  agent, the operator and a grant token, and from an older daemon (Rust skips it when `None`). */
+  readonly agent_id?: string;
 }
 
 /** `role.whoami`'s answer (`who_am_i`). A refusal passes through unchanged. */
@@ -126,14 +129,22 @@ export function decodeWhoAmI(o: Outcome<OpResponse>): Outcome<Caller> {
     !Array.isArray(w["roles"]) ||
     !w["roles"].every(isString) ||
     !(w["task"] === null || w["task"] === undefined || isString(w["task"])) ||
-    !(w["owner"] === null || w["owner"] === undefined || isString(w["owner"]))
+    !(w["owner"] === null || w["owner"] === undefined || isString(w["owner"])) ||
+    !(w["agent_id"] === null || w["agent_id"] === undefined || isString(w["agent_id"]))
   ) {
     return failed("internal", "jkb serve did not answer with a well-formed `who_am_i`");
   }
   const owner = w["owner"];
+  const agentId = w["agent_id"];
   return {
     ok: true,
-    value: { label: w["label"], roles: w["roles"], task: w["task"] ?? null, ...(isString(owner) ? { owner } : {}) },
+    value: {
+      label: w["label"],
+      roles: w["roles"],
+      task: w["task"] ?? null,
+      ...(isString(owner) ? { owner } : {}),
+      ...(isString(agentId) ? { agent_id: agentId } : {}),
+    },
   };
 }
 

@@ -25,6 +25,8 @@ repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 
 new_workdir
 isolate_git "$work"
+# The queue's lock and logs live under the cache directory: the suite's own, never the machine's.
+export XDG_CACHE_HOME="$work/cache"
 
 # A repository with the queue in it, a stubbed gate, and a stubbed jkb on PATH.
 mkrepo() {
@@ -192,8 +194,16 @@ case_conflict() {
     # ...NAMING THE COMMIT AND THE PATH, and leaving nothing behind: the graft is built in the object
     # database, so there is no half-done rebase to abort and no switch back that could fail.
     local d bad=""; d="$(queue_detail "$r")"
-    [[ "$d" =~ ^eject:\ rebase\ conflict\ onto\ trunk\ —\ [0-9a-f]+\ theirs:\ f\ \(see\ /tmp/merge-queue\.log\)$ ]] \
-        || bad="$bad the detail does not name the commit and the path: $d;"
+    local log=""
+    if [[ "$d" =~ ^eject:\ rebase\ conflict\ onto\ trunk\ —\ [0-9a-f]+\ theirs:\ f\ \(see\ (.+/jkb/merge-queue/[0-9a-f]{64}/graft\.log)\)$ ]]; then
+        log="${BASH_REMATCH[1]}"
+    else
+        bad="$bad the detail does not name the commit, the path and the repository's own log: $d;"
+    fi
+    # ...and the log it names is this repository's, under the cache directory, holding merge-tree's
+    # report: the fixed /tmp name it replaced was shared by every queue run of every repository.
+    [ -z "$log" ] || { [ "${log#"$XDG_CACHE_HOME/"}" != "$log" ] && grep -q '^conflict replaying' "$log"; } \
+        || bad="$bad the log it names ($log) is not under the cache directory or holds no conflict report;"
     [ "$(git -C "$r" symbolic-ref -q --short HEAD)" = trunk ] || bad="$bad the worktree is not on trunk;"
     [ -z "$(git -C "$r" status --porcelain --untracked-files=no)" ] || bad="$bad the worktree is not clean;"
     [ ! -e "$(git -C "$r" rev-parse --absolute-git-dir)/rebase-merge" ] || bad="$bad a rebase-merge directory was left;"
@@ -545,6 +555,25 @@ echo "==> scripts/merge-queue.sh: what it exits, and whether the base moved"
 # unblocks its dependents. A run can report the right code, leave the base alone, and still have
 # made that call — so the call is now evidence the cases check.
 mkdir -p "$work/bin"
+# A MACHINE WITH NO flock (macOS ships none) gets a stand-in, so the queue's cases still run there:
+# the queue refuses to run unlocked, which case_no_flock pins. Perl's `flock` takes the same lock
+# util-linux's does — on the open file description the shell's fd 9 names, which outlives the
+# helper — for `flock [-n] <fd>`, the one form the queue and this suite use.
+# MQ_TEST_FLOCK_SHIM=1 installs it where a real flock exists too, so the stand-in can be exercised.
+if ! command -v flock >/dev/null 2>&1 || [ -n "${MQ_TEST_FLOCK_SHIM:-}" ]; then
+    cat >"$work/bin/flock" <<'SHIM'
+#!/usr/bin/env perl
+use Fcntl qw(:flock);
+my $nb = 0;
+if (@ARGV && $ARGV[0] eq '-n') { $nb = 1; shift @ARGV; }
+my $fd = $ARGV[0];
+exit 64 unless defined $fd && $fd =~ /^\d+$/;
+open(my $fh, '>&=', $fd) or exit 1;
+flock($fh, LOCK_EX | ($nb ? LOCK_NB : 0)) or exit 1;
+exit 0;
+SHIM
+    chmod +x "$work/bin/flock"
+fi
 # `task landed --check` answers APPROVE_RC: whether jkb finds a reviewer's approval of the head.
 # With RACE_REPO set, answering the question also commits to the branch, as a racing implementer.
 cat >"$work/bin/jkb" <<'STUB'
@@ -601,7 +630,109 @@ case_signalled() {   # killed mid-gate by any signal: never `landed`, and the ba
     [ -n "$bad" ] || ok "a queue killed mid-gate by TERM, HUP, USR1 or USR2 reports a stall and leaves the base (TERM/HUP after the gate)"
 }
 
-run_cases case_signalled case_land case_claude_code_worktree case_unapproved case_moved_after_approval case_red_gate case_red_suite case_nothing_ahead case_empty_work \
+# --- one landing at a time: the lock ----------------------------------------------------------
+# lock_of <repo> — the lock file the queue takes for <repo>: keyed by the physical path of the
+# repository's common git directory, so every worktree of one repository shares it.
+lock_of() {
+    local common key
+    common="$(cd "$1" && cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+    if command -v sha256sum >/dev/null 2>&1; then
+        key="$(printf '%s' "$common" | sha256sum | cut -c1-64)"
+    else
+        key="$(printf '%s' "$common" | shasum -a 256 | cut -c1-64)"
+    fi
+    printf '%s\n' "$XDG_CACHE_HOME/jkb/merge-queue/$key.lock"
+}
+
+# A HELD LOCK IS A STALL, AND NOTHING IS READ OR MOVED. The rule was a sentence in the coordinator's
+# prompt; two runs in one repository gate a mixed tree and move the base under each other's gate.
+case_lock_busy() {
+    local r lock d holder i; r="$(mkrepo lock-busy)"
+    git -C "$r" checkout -qb feat; echo x >>"$r/f"; git -C "$r" commit -qam work
+    git -C "$r" checkout -q trunk
+    lock="$(lock_of "$r")"; mkdir -p "$(dirname "$lock")"
+    printf '4242 other-branch trunk 1700000000\n' >"$lock"
+    rm -f "$work/lock-held"
+    ( flock 9; : >"$work/lock-held"; exec sleep 30 ) 9>>"$lock" &
+    holder=$!
+    for i in $(seq 50); do [ -e "$work/lock-held" ] && break; sleep 0.1; done
+    check "a run while another holds the repository's queue stalls, and the base never moves" "$r" 7 still 0
+    kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+    d="$(queue_detail "$r")"
+    [[ "$d" == "stall: another merge-queue run holds this repository's queue (pid 4242, landing other-branch onto trunk since "* ]] \
+        && ok "the stall names the holder's pid, branch and base" \
+        || fail "queue: lock busy detail" "the detail does not name the holder: $d"
+    [ ! -s "$r/.jkb-calls" ] \
+        && ok "a stalled run asks jkb nothing" \
+        || fail "queue: lock busy jkb" "the run asked jkb before taking the lock: $(cat "$r/.jkb-calls")"
+    [ ! -e "${lock%.lock}" ] \
+        && ok "a stalled run writes no log, so the holder's logs are its own" \
+        || fail "queue: lock busy logs" "a run that never held the lock wrote ${lock%.lock}: $(ls "${lock%.lock}")"
+    [ "$(cat "$lock")" = "4242 other-branch trunk 1700000000" ] \
+        && ok "a stalled run leaves the holder's note intact" \
+        || fail "queue: lock busy note" "the contender rewrote the holder's note: $(cat "$lock")"
+}
+
+# A KILLED HOLDER RELEASES THE LOCK, with no stale-lock arm: the kernel drops a flock with the last
+# descriptor. The gate's children must not inherit the descriptor either — a gate orphaned by
+# `kill -9` keeps running, and holding the lock it would stall every run after it.
+case_lock_released_on_kill() {
+    local r pid i gate; r="$(mkrepo lock-kill)"
+    printf '#!/bin/sh\nif [ -n "${SLOW_PID:-}" ]; then echo $$ >"$SLOW_PID"; exec sleep 30; fi\nexit 0\n' \
+        >"$r/scripts/build.sh"
+    git -C "$r" add -A; git -C "$r" commit -qm slow-gate
+    git -C "$r" checkout -qb feat; echo x >>"$r/f"; git -C "$r" commit -qam work
+    git -C "$r" checkout -q trunk
+    rm -f "$work/gate.pid"
+    ( cd "$r" && PATH="$work/bin:$PATH" JKB=jkb JKB_CALLS="$r/.jkb-calls" SLOW_PID="$work/gate.pid" \
+        exec bash scripts/merge-queue.sh feat trunk "$r" >/dev/null 2>&1 ) &
+    pid=$!
+    for i in $(seq 100); do [ -s "$work/gate.pid" ] && break; sleep 0.1; done
+    gate="$(cat "$work/gate.pid" 2>/dev/null)"
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    if [ -z "$gate" ]; then
+        fail "queue: lock kill premise" "the slow gate never started, so nothing was killed mid-run"
+        return
+    fi
+    # The killed run left the worktree detached at its graft; the next run switches back on its own.
+    check "a run after a holder died by kill -9, its gate still running, takes the lock and lands" "$r" 0 moved 1
+    kill "$gate" 2>/dev/null
+}
+
+# NO flock, NO RUN. macOS ships none, and a queue that cannot lock must not run unlocked.
+case_no_flock() {
+    local r nf d p f; r="$(mkrepo no-flock)"
+    git -C "$r" checkout -qb feat; echo x >>"$r/f"; git -C "$r" commit -qam work
+    git -C "$r" checkout -q trunk
+    nf="$work/no-flock-bin"; mkdir -p "$nf"
+    # Every program on PATH but flock, first one of each name winning, as PATH would pick it.
+    local IFS=:
+    for d in $work/bin:$PATH; do
+        for f in "$d"/*; do
+            p="$(basename "$f")"
+            [ "$p" = flock ] || [ -e "$nf/$p" ] || [ ! -x "$f" ] || ln -s "$f" "$nf/$p"
+        done
+    done
+    unset IFS
+    check "a queue with no flock refuses to run, and the base never moves" "$r" 3 still 0 PATH="$nf"
+    d="$(queue_detail "$r")"
+    [ "$d" = "error: flock not found: the merge queue will not run unlocked" ] \
+        && ok "the refusal says the queue will not run unlocked" \
+        || fail "queue: no flock detail" "the detail is: $d"
+}
+
+# NO FIXED NAME UNDER /tmp. The logs were `/tmp/merge-queue-*.log`, shared by every queue run of every
+# repository, so one repository's run overwrote another's evidence.
+case_no_tmp_paths() {
+    local hits
+    hits="$(grep -n '/tmp/' "$repo_root/scripts/merge-queue.sh" || true)"
+    [ -z "$hits" ] \
+        && ok "merge-queue.sh names no path under /tmp" \
+        || fail "queue: tmp paths" "merge-queue.sh still names /tmp paths: $hits"
+}
+
+run_cases case_lock_busy case_lock_released_on_kill case_no_flock case_no_tmp_paths \
+          case_signalled case_land case_claude_code_worktree case_unapproved case_moved_after_approval case_red_gate case_red_suite case_nothing_ahead case_empty_work \
           case_conflict case_phantom case_parity case_parity_ff case_dirty_tracked case_untracked_collision \
           case_untracked_rename_collision case_untracked_prefix_collision \
           case_multi_author case_base_unswitchable \

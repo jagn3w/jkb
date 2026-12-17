@@ -2294,6 +2294,11 @@ pub struct WhoAmI {
     /// the operator and a grant token, and from an older daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// The subagent that made the call, as its ticket names it: what its own scratch directory is
+    /// named by (`jkb role whoami` prints it). Absent for the main agent, the operator and a grant
+    /// token, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
 }
 
 /// `role.whoami`.
@@ -2314,6 +2319,10 @@ pub fn whoami(conn: &Connection, principal: &Principal) -> Result<WhoAmI, ApiErr
         },
         // An unrepresentable session is reported by the claim it refuses, not by `whoami`.
         owner: principal.claim_owner().ok().flatten().map(|o| o.as_str()),
+        agent_id: match &principal.kind {
+            PrincipalKind::Ticket(t) => t.agent_id.clone(),
+            _ => None,
+        },
     })
 }
 

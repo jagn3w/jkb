@@ -479,6 +479,32 @@ if [ -z "$rr_bad" ]; then
 else
     bad "a run request's result would go unheard — managed-settings.json:$rr_bad"
 fi
+# THE ATTEST HOOK SEES EVERY BASH CALL BEFORE IT RUNS. It tickets jkb lines, and it is where every
+# agent's own `git worktree prune` and /tmp worktree are refused, along with a subagent's background
+# call and shared-$TMPDIR write: managed, so a project setting cannot drop it, and the pinned binary,
+# so no tool call can rewrite it. Dropped or narrowed off Bash, every one of those refusals is off
+# and nothing else says so.
+pt_m="$(jq -r --arg h "$rr_hook attest hook" '.hooks.PreToolUse[]? | select([.hooks[]?.command] | index($h)) | .matcher // ""' "$here/managed-settings.json" 2>/dev/null)"
+if grep -qx Bash <<<"$pt_m"; then
+    ok "the attest hook sees every Bash call before it runs (its worktree, background and scratch refusals)"
+else
+    bad "managed-settings.json runs no PreToolUse attest hook on Bash (matchers [$(tr '\n' ' ' <<<"$pt_m")]) — a worktree prune, a background subagent call and a shared-\$TMPDIR write would all go unrefused"
+fi
+# A SUBAGENT WRITES ONLY ITS OWN SCRATCH DIRECTORY. Every agent in the container shares one $TMPDIR,
+# and agents writing fixed names there overwrote each other's files; the attest hook denies a
+# subagent's call naming it outside `$TMPDIR/agents/<agent_id>/`. A Bash call reaches the hook through
+# its Bash entry; a file tool only through this one, so every tool that writes a file must be in its
+# matcher. Compared as a SET of alternatives, never by substring: `Edit` hides inside `NotebookEdit`.
+fw_m="$(jq -r --arg h "$rr_hook attest hook" '.hooks.PreToolUse[]? | select([.hooks[]?.command] | index($h)) | .matcher // ""' "$here/managed-settings.json" 2>/dev/null | grep -vx Bash | head -1)"
+fw_missing=""
+for fw_t in Write Edit MultiEdit NotebookEdit; do
+    case "|$fw_m|" in *"|$fw_t|"*) ;; *) fw_missing="$fw_missing $fw_t" ;; esac
+done
+if [ -n "$fw_m" ] && [ -z "$fw_missing" ]; then
+    ok "the attest hook sees every file-writing tool, so a subagent writes only its own scratch directory"
+else
+    bad "a subagent's file tool could write the shared \$TMPDIR unchecked — managed-settings.json's PreToolUse attest hook for file tools has matcher [$fw_m], missing:${fw_missing}"
+fi
 # A SUBAGENT COUNTS FROM ITS START. The attest hook records Claude Code's SubagentStart
 # (`attest.active`), so the Sessions card lists a subagent, with its type, as running before its first
 # jkb call; dropped, an implementer that edits and builds is invisible until its first tool call ends.

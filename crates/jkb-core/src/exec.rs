@@ -522,10 +522,12 @@ impl Ask {
 
     fn check(&self) -> Result<String> {
         let argv = self.argv_json()?;
+        guard::refuse_worktree_prune(&self.argv)?;
         check_text("dir", &self.dir, MAX_PATH_BYTES, false)?;
         if !self.dir.starts_with('/') {
             return Err(validation(format!("dir {:?} is not absolute", self.dir)));
         }
+        guard::check_reachable(&self.dir, self.dir_side, self.target)?;
         if self.reason.chars().count() > MAX_REASON_CHARS {
             return Err(validation(format!(
                 "the reason is longer than {MAX_REASON_CHARS} characters"
@@ -931,7 +933,9 @@ fn end_payload(row: &ExecRow) -> Value {
 /// # Errors
 /// A validation error for a malformed requester or ask (an empty argv, an option as `argv[0]`, a NUL
 /// byte, more than [`MAX_ARGV_BYTES`], a relative directory, a reason over [`MAX_REASON_CHARS`], a
-/// malformed pin, a timeout outside [`MIN_TIMEOUT_MS`]`..=`[`MAX_TIMEOUT_MS`]); a database error.
+/// malformed pin, a timeout outside [`MIN_TIMEOUT_MS`]`..=`[`MAX_TIMEOUT_MS`]); a host run of a
+/// container-side directory the host cannot reach ([`check_reachable`]) or a `git worktree prune`
+/// ([`WORKTREE_PRUNE_REFUSED`]), refused for every client of the op; a database error.
 pub fn request(
     conn: &Connection,
     meta: &WriteMeta,
@@ -1701,8 +1705,11 @@ pub fn index_ack(
     mq::ack_reserved(conn, meta, INDEX_TOPIC, group, seq, now)
 }
 
+mod guard;
 mod text;
 pub mod warnings;
+
+pub use guard::{check_reachable, runs_worktree_prune, CONTAINER_REPOS, WORKTREE_PRUNE_REFUSED};
 
 pub use text::{delivery_text, escape, DELIVERY_TEXT_MAX_BYTES, NOT_AN_INSTRUCTION};
 
