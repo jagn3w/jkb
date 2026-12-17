@@ -416,6 +416,19 @@ export const EXPLAIN = {
     /** A changed file's one-letter status in the tree, and where a rename or copy came from. */
     status: (status: string, from?: string) => `${statusWords(status)}${from === undefined ? "" : ` From ${from}.`}`,
     holdsChanges: "This folder holds changed files.",
+    mask: "An empty placeholder file the agents' sandbox creates and covers here, so nothing an agent runs can write a file of this name. It is not part of the change and is not counted.",
+    /** The note beside the changes when placeholder files were left out of them. */
+    masks: (n: number) =>
+      `${n === 1 ? "One empty placeholder file" : `${n} empty placeholder files`} the agents' sandbox leaves at fixed names (such as .bashrc) ${n === 1 ? "is" : "are"} on disk here, and not counted as changes.`,
+    /** The picker's sections. */
+    ownCheckout: "The repository's own folder: the copy it was cloned into.",
+    otherCheckouts: "Other copies of the repository checked out beside it, each on a branch or at a commit.",
+    agentCopies:
+      "Copies Claude Code made for its agents to work in. It keeps any whose agent changed or committed something, so they pile up; they are folded here so they do not bury the rest.",
+    agentsLanded: "How many of these copies hold nothing that is not already on the main branch.",
+    agentsHidden:
+      "How many of these copies this machine cannot find: made in a folder only the container sees, or deleted. They cannot be opened from here.",
+    landed: "Every commit in this copy is already on the repository's main branch, so it holds no work that is not there, apart from any files changed and not yet committed.",
     /** A link the tree does not follow: one that leads out of the folder, or to nothing. */
     link: (where: "outside" | "missing") =>
       where === "outside"

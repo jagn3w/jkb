@@ -1,5 +1,5 @@
 //! The colours of a selection's actions (the column of buttons the Design document and the Code tab
-//! draw at the right end of a selection's first line), from the app's tokens.
+//! draw beside a selection), and of the Code tab's selected text, from the app's tokens.
 //
 // CodeMirror's base theme paints every `.cm-tooltip` a light grey with a grey border, scoped under
 // its light-theme class, so it outranks a plain stylesheet rule of the same specificity, and the app
@@ -41,3 +41,26 @@ export const SELECTION_THEME_SPEC = {
 
 /** The editor theme every editor that offers a selection's actions carries. */
 export const selectionTheme = EditorView.theme(SELECTION_THEME_SPEC);
+
+/**
+ * The colour of selected text in the Code tab's editors, kept apart from `SELECTION_THEME_SPEC`
+ * because the Design document keeps its own.
+ *
+ * CodeMirror's base theme paints a focused selection a pale lavender under its light-theme class
+ * (`&light.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground`: five class-level
+ * selectors), and the app never tells CodeMirror it is dark, so in dark mode light ink sat on it. The
+ * focused rule here names the editor's class beside the theme's, six, so it outranks the base by
+ * specificity rather than by mount order. The unfocused one ties the base's two and wins by being
+ * mounted after it, as every editor theme is.
+ */
+export const CODE_SELECTION_THEME_SPEC = {
+  "&.cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground": {
+    background: "var(--terminal-selection)",
+  },
+  "& .cm-selectionBackground": {
+    background: "var(--terminal-selection)",
+  },
+} as const;
+
+/** The editor theme every Code editor carries, whether or not it offers *Ask a session…*. */
+export const codeSelectionTheme = EditorView.theme(CODE_SELECTION_THEME_SPEC);

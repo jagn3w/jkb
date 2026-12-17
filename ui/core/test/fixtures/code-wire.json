@@ -9,7 +9,8 @@
         "detached": false,
         "bare": false,
         "locked": false,
-        "prunable": false
+        "prunable": false,
+        "landed": true
       },
       {
         "path": "/c/wt",
@@ -18,7 +19,18 @@
         "detached": true,
         "bare": false,
         "locked": true,
-        "prunable": true
+        "prunable": true,
+        "landed": null
+      },
+      {
+        "path": "/r/jkb/.claude/worktrees/agent-0a1b",
+        "head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "branch": null,
+        "detached": true,
+        "bare": false,
+        "locked": false,
+        "prunable": false,
+        "landed": false
       }
     ]
   },
@@ -35,7 +47,8 @@
       { "status": "M", "path": "a.rs", "old_path": null },
       { "status": "R", "path": "new.rs", "old_path": "old.rs" }
     ],
-    "files_truncated": false
+    "files_truncated": false,
+    "masks": [".bashrc", ".claude/settings.json"]
   },
   "file": {
     "dir": "/r/jkb",

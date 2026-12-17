@@ -18,10 +18,17 @@ test("the worktrees are parsed from the wire", () => {
   assert.deepEqual(r, {
     state: "listed",
     worktrees: [
-      { path: "/r/jkb", head: A, branch: "main", detached: false, bare: false, locked: false, prunable: false },
-      { path: "/c/wt", head: null, branch: null, detached: true, bare: false, locked: true, prunable: true },
+      { path: "/r/jkb", head: A, branch: "main", detached: false, bare: false, locked: false, prunable: false, landed: true },
+      { path: "/c/wt", head: null, branch: null, detached: true, bare: false, locked: true, prunable: true, landed: null },
+      { path: "/r/jkb/.claude/worktrees/agent-0a1b", head: "e".repeat(40), branch: null, detached: true, bare: false, locked: false, prunable: false, landed: false },
     ],
   });
+  // An older host jkb says nothing of landing, and a value that is not a boolean is not one.
+  const older = { dir: "/r", worktrees: [{ path: "/r", head: A }, { path: "/s", landed: "yes" }] };
+  assert.deepEqual(
+    parseWorktreesOutput(0, out(older), "").worktrees.map((w) => w.landed),
+    [null, null],
+  );
   assert.deepEqual(parseWorktreesOutput(0, out({ dir: "/x", repo: null }), ""), { state: "no_repo" });
   const failed = parseWorktreesOutput(1, "", "error: the audit refused core.fsmonitor\n");
   assert.equal(failed.state, "error");
@@ -44,7 +51,13 @@ test("the changes are parsed from the wire, renames with their old path", () => 
       { status: "R", path: "new.rs", oldPath: "old.rs" },
     ],
     filesTruncated: false,
+    masks: [".bashrc", ".claude/settings.json"],
   });
+  // An older host jkb lists no placeholders; a malformed list is not an answer.
+  const { masks: _, ...older } = wire.changes;
+  assert.deepEqual(parseChangesOutput(0, out(older), "").masks, []);
+  assert.equal(parseChangesOutput(0, out({ ...wire.changes, masks: [1] }), "").state, "error");
+  assert.equal(parseChangesOutput(0, out({ ...wire.changes, masks: ".bashrc" }), "").state, "error");
   // Without `--fork` there is no tip.
   const exact = parseChangesOutput(0, out({ ...wire.changes, tip: null }), "");
   assert.equal(exact.state, "listed");

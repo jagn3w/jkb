@@ -17,8 +17,10 @@ pub const FILE_MAX_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Subcommand)]
 pub enum CodeCmd {
     /// The worktrees of the repository containing a directory, its main checkout first. With
+    /// `--base`, each is marked landed when its HEAD is in that verified commit's history. With
     /// `--json`, one object: `{dir, worktrees: [{path, head, branch, detached, bare, locked,
-    /// prunable}]}`, or `{dir, repo: null}`.
+    /// prunable, landed}]}` (`landed` true, false, or null when not asked or not known), or `{dir,
+    /// repo: null}`.
     Worktrees {
         /// A directory in the repository.
         #[arg(long, default_value = ".")]
@@ -28,12 +30,22 @@ pub enum CodeCmd {
         /// Defaults to `--dir` itself, so `--dir` must then be the top level.
         #[arg(long)]
         within: Option<PathBuf>,
+        /// A commit the host verified (`jkb exec base`): a full object id. Each worktree whose
+        /// HEAD is in its history (asked over commits held to their own hashes) is landed.
+        #[arg(long)]
+        base: Option<String>,
+        /// Another repository to copy the base's history from when the checkout's has none (the
+        /// clean clone the base came from).
+        #[arg(long)]
+        objects_from: Vec<PathBuf>,
     },
     /// The files a checkout changes against a verified base commit (`jkb exec base`), each with its
     /// status — `A` added, `M` modified, `D` deleted, `R` renamed (with its old path), `C` copied,
     /// `T` type changed, `I` tracked by the base but ignored here — read as `jkb exec diff` reads the
-    /// tree. With `--json`, one object: `{dir, top, pin, tip, base, files: [{status, path,
-    /// old_path}], files_truncated}`, `{dir, repo: null}`, or `{dir, refused: {reason, message}}`.
+    /// tree. The sandbox's mask placeholders (empty, untracked files the sandbox mounts over, at a
+    /// fixed set of paths) are not changes: they are listed apart, in `masks`. With `--json`, one
+    /// object: `{dir, top, pin, tip, base, files: [{status, path, old_path}], files_truncated,
+    /// masks: [path]}`, `{dir, repo: null}`, or `{dir, refused: {reason, message}}`.
     Changes {
         /// The checkout.
         #[arg(long, default_value = ".")]
@@ -96,7 +108,12 @@ pub enum CodeCmd {
 /// cannot be pinned) is printed as one object before the command fails.
 pub fn run(cmd: &CodeCmd, json: bool) -> Result<()> {
     match cmd {
-        CodeCmd::Worktrees { dir, within } => worktrees(dir, within.as_deref(), json),
+        CodeCmd::Worktrees {
+            dir,
+            within,
+            base,
+            objects_from,
+        } => worktrees(dir, within.as_deref(), base.as_deref(), objects_from, json),
         CodeCmd::Changes {
             dir,
             within,
@@ -150,10 +167,17 @@ fn no_repo(dir: &Path, within: &Path, json: bool) {
     }
 }
 
-fn worktrees(dir: &Path, within: Option<&Path>, json: bool) -> Result<()> {
+fn worktrees(
+    dir: &Path,
+    within: Option<&Path>,
+    base: Option<&str>,
+    objects_from: &[PathBuf],
+    json: bool,
+) -> Result<()> {
     let dir = resolve(dir)?;
     let within = within.unwrap_or(&dir);
-    let Some(list) = crate::gitrepo::code_worktrees(&dir, within)? else {
+    let objects_from = resolve_all(objects_from)?;
+    let Some(list) = crate::gitrepo::code_worktrees(&dir, within, base, &objects_from)? else {
         no_repo(&dir, within, json);
         return Ok(());
     };
@@ -172,7 +196,12 @@ fn worktrees(dir: &Path, within: Option<&Path>, json: bool) -> Result<()> {
                 str::to_owned,
             );
             let note = if w.prunable { "  [not found]" } else { "" };
-            println!("{}\t{what}{note}", w.path.display());
+            let landed = if w.landed == Some(true) {
+                "  [landed]"
+            } else {
+                ""
+            };
+            println!("{}\t{what}{note}{landed}", w.path.display());
         }
     }
     Ok(())
@@ -225,6 +254,12 @@ fn changes(
         if c.files_truncated {
             println!("[jkb: more files changed than are listed]");
         }
+        if !c.masks.is_empty() {
+            println!(
+                "[jkb: {} sandbox mask placeholder(s) not counted as changes]",
+                c.masks.len()
+            );
+        }
     }
     Ok(())
 }
@@ -236,7 +271,7 @@ fn worktrees_json(dir: &Path, list: &[CodeWorktree]) -> serde_json::Value {
         .map(|w| {
             serde_json::json!({
                 "path": w.path, "head": w.head, "branch": w.branch, "detached": w.detached,
-                "bare": w.bare, "locked": w.locked, "prunable": w.prunable,
+                "bare": w.bare, "locked": w.locked, "prunable": w.prunable, "landed": w.landed,
             })
         })
         .collect();
@@ -252,7 +287,7 @@ fn changes_json(dir: &Path, c: &CodeChanges) -> serde_json::Value {
         .collect();
     serde_json::json!({
         "dir": dir, "top": c.top, "pin": jkb_api::exec::Pin::from(c.pin.clone()), "tip": c.tip,
-        "base": c.base, "files": files, "files_truncated": c.files_truncated,
+        "base": c.base, "files": files, "files_truncated": c.files_truncated, "masks": c.masks,
     })
 }
 
@@ -345,6 +380,7 @@ mod tests {
                 path: dir.into(),
                 head: Some(head.clone()),
                 branch: Some("main".into()),
+                landed: Some(true),
                 ..CodeWorktree::default()
             },
             CodeWorktree {
@@ -352,6 +388,13 @@ mod tests {
                 detached: true,
                 locked: true,
                 prunable: true,
+                ..CodeWorktree::default()
+            },
+            CodeWorktree {
+                path: PathBuf::from("/r/jkb/.claude/worktrees/agent-0a1b"),
+                head: Some("e".repeat(40)),
+                detached: true,
+                landed: Some(false),
                 ..CodeWorktree::default()
             },
         ];
@@ -374,6 +417,7 @@ mod tests {
                 },
             ],
             files_truncated: false,
+            masks: vec![".bashrc".into(), ".claude/settings.json".into()],
         };
         assert_eq!(super::changes_json(dir, &listed), wire["changes"]);
         let sides = [

@@ -54,12 +54,15 @@ test("the picker offers the folders under the repos folder, not a dot-folder, a 
   assert.deepEqual(m.repoChoices(listing), ["jkb", "notes", "zed"]);
 });
 
+const wt = (over) => ({ path: "/Users/me/repos/jkb", head: H, branch: "refs/heads/main", detached: false, bare: false, locked: false, prunable: false, landed: null, ...over });
+const B = "b".repeat(40);
+const C = "c".repeat(40);
+
 test("the checkouts offered are the ones the host can see, under the repos folder, the repository's own first", () => {
-  const wt = (over) => ({ path: "/Users/me/repos/jkb", head: H, branch: "refs/heads/main", detached: false, bare: false, locked: false, prunable: false, ...over });
   const answer = {
     state: "listed",
     worktrees: [
-      wt({}),
+      wt({ branch: "refs/heads/zzz-main" }),
       // Made in the container, under its spelling of the repos folder: read on the host's.
       wt({ path: "/home/vscode/repos/jkb/.claude/worktrees/zz", branch: "refs/heads/zz" }),
       wt({ path: "/Users/me/repos/jkb-wt/aa", branch: null, detached: true }),
@@ -70,16 +73,106 @@ test("the checkouts offered are the ones the host can see, under the repos folde
       wt({ path: "/Users/me/repos/bare.git", branch: null, bare: true }),
     ],
   };
-  assert.deepEqual(m.checkoutChoices(answer, roots), [
-    { path: "/Users/me/repos/jkb", label: "main", main: true },
-    { path: "/Users/me/repos/jkb-wt/aa", label: `detached at ${H.slice(0, 10)}`, main: false },
-    { path: "/Users/me/repos/jkb/.claude/worktrees/zz", label: "zz", main: false },
+  const g = m.checkoutGroups(answer, roots);
+  // The repository's own is git's first, whatever its name sorts as.
+  assert.deepEqual(g.own, { path: "/Users/me/repos/jkb", name: "zzz-main", detail: "the repository's own", landed: null, main: true });
+  assert.deepEqual(g.checkouts, [
+    { path: "/Users/me/repos/jkb/.claude/worktrees/zz", name: "zz", detail: "zz", landed: null, main: false },
+    { path: "/Users/me/repos/jkb-wt/aa", name: "aa", detail: `detached at ${H.slice(0, 10)}`, landed: null, main: false },
   ]);
-  assert.deepEqual(m.checkoutChoices({ state: "error", message: "x" }, roots), []);
-  assert.deepEqual(m.checkoutChoices({ state: "no_repo" }, roots), []);
-  // The repository's own checkout gone from the host: the rest keep git's order, none called its own.
-  const rest = m.checkoutChoices({ state: "listed", worktrees: [wt({ prunable: true }), wt({ path: "/Users/me/repos/b", branch: "refs/heads/b" })] }, roots);
-  assert.deepEqual(rest, [{ path: "/Users/me/repos/b", label: "b", main: false }]);
+  assert.deepEqual(g.agents, { choices: [], landed: 0, hidden: 0 });
+  assert.deepEqual(m.checkoutGroups({ state: "error", message: "x" }, roots), m.NO_CHECKOUTS);
+  assert.deepEqual(m.checkoutGroups({ state: "no_repo" }, roots), m.NO_CHECKOUTS);
+  // The repository's own checkout gone from the host: the rest are offered, none called its own.
+  const rest = m.checkoutGroups({ state: "listed", worktrees: [wt({ prunable: true }), wt({ path: "/Users/me/repos/b", branch: "refs/heads/b" })] }, roots);
+  assert.equal(rest.own, undefined);
+  assert.deepEqual(m.allChoices(rest).map((c) => c.path), ["/Users/me/repos/b"]);
+});
+
+test("the picker groups the checkouts: the repository's own, then branches by name, then detached ones by folder, then agent copies", () => {
+  const agent = (hex, over) => wt({ path: `/home/vscode/repos/jkb/.claude/worktrees/agent-${hex}`, branch: null, detached: true, ...over });
+  const answer = {
+    state: "listed",
+    worktrees: [
+      wt({}),
+      agent("aa01", { landed: true }),
+      wt({ path: "/Users/me/repos/jkb-wt/zeta", branch: "refs/heads/alpha" }),
+      agent("bb02", { landed: false, head: B }),
+      wt({ path: "/Users/me/repos/jkb-wt/graft", branch: null, detached: true, head: C }),
+      agent("cc03", { landed: null }),
+      // Gone from the host: counted, never offered.
+      agent("dd04", { prunable: true }),
+      agent("ee05", { landed: true, branch: "refs/heads/worktree-agent-ee05" }),
+      wt({ path: "/Users/me/repos/jkb-wt/beta", branch: "refs/heads/beta" }),
+      wt({ path: "/Users/me/repos/jkb-wt/docs-export", branch: null, detached: true }),
+      // Named like an agent's copy, but not where Claude Code puts them: a named checkout.
+      wt({ path: "/Users/me/repos/jkb-wt/agent-ff06", branch: null, detached: true }),
+      wt({ path: "/Users/me/repos/jkb/.claude/worktrees/agent-x", branch: null, detached: true }),
+    ],
+  };
+  const g = m.checkoutGroups(answer, roots);
+  assert.equal(g.own.path, "/Users/me/repos/jkb");
+  assert.deepEqual(
+    g.checkouts.map((c) => c.name),
+    ["alpha", "beta", "agent-ff06", "agent-x", "docs-export", "graft"],
+    "branches by name, then detached ones by their folder",
+  );
+  assert.deepEqual(
+    g.agents.choices.map((c) => [c.name, c.landed]),
+    [["agent-bb02", false], ["agent-cc03", null], ["agent-aa01", true], ["worktree-agent-ee05", true]],
+    "the unlanded (they hold work) first, then the landed, each by name",
+  );
+  assert.equal(g.agents.landed, 2);
+  assert.equal(g.agents.hidden, 1);
+  assert.ok(!m.allChoices(g).some((c) => c.path.endsWith("agent-dd04")), "a copy the host cannot find is not offered");
+  // No name is a commit id when a branch, a task or a folder names it: the head goes to the detail.
+  for (const c of m.allChoices(g)) assert.doesNotMatch(c.name, /[0-9a-f]{10}/, c.name);
+  assert.equal(g.agents.choices[0].detail, `detached at ${B.slice(0, 10)}`);
+  // A session the app knows of names a detached copy by its task.
+  const named = m.checkoutGroups(answer, roots, [{ dir: "/Users/me/repos/jkb/.claude/worktrees/agent-bb02", task: { uid: "task:t", title: "Fix the lexer" } }]);
+  const lexer = named.agents.choices.find((c) => c.path.endsWith("agent-bb02"));
+  assert.equal(lexer.name, "Fix the lexer");
+  assert.deepEqual(lexer.task, { uid: "task:t", title: "Fix the lexer" });
+  assert.equal(lexer.detail, `agent-bb02, detached at ${B.slice(0, 10)}`);
+  // An agent copy is told by its place under the repository's own checkout, not its name alone.
+  assert.equal(m.isAgentCopy("/r/jkb/.claude/worktrees/agent-0a1b", "/r/jkb"), true);
+  assert.equal(m.isAgentCopy("/r/jkb/.claude/worktrees/agent-0a1b/sub", "/r/jkb"), false);
+  assert.equal(m.isAgentCopy("/r/other/.claude/worktrees/agent-0a1b", "/r/jkb"), false);
+  assert.equal(m.isAgentCopy("/r/jkb/.claude/worktrees/agent-XYZ", "/r/jkb"), false);
+});
+
+test("the checkout picker folds the agent copies under their count, and unfolds them for the open one", async () => {
+  const { render, agentsShown } = await load(
+    path.join(src, "checkout-picker-entry.tsx"),
+    `import { renderToString } from "react-dom/server";
+     import { CheckoutPicker, agentsShown } from "./code/CheckoutPicker";
+     export { agentsShown };
+     export const render = (props) => renderToString(<CheckoutPicker disabled={false} onAgentsOpen={() => {}} onPick={() => {}} initiallyOpen {...props} />);`,
+  );
+  const agent = (hex, over) => wt({ path: `/Users/me/repos/jkb/.claude/worktrees/agent-${hex}`, branch: null, detached: true, ...over });
+  const answer = { state: "listed", worktrees: [wt({}), wt({ path: "/Users/me/repos/jkb-wt/b", branch: "refs/heads/b" }), agent("a1", { landed: true }), agent("b2", { landed: false }), agent("c3", { prunable: true })] };
+  const groups = m.checkoutGroups(answer, roots);
+  const folded = render({ groups, value: "/Users/me/repos/jkb", agentsOpen: false }).replaceAll("<!-- -->", "");
+  assert.match(folded, /role="listbox"/);
+  assert.match(folded, /role="group"/);
+  assert.match(folded, /aria-expanded="false"[^>]*>[\s\S]*?Agent copies[\s\S]*?>2[\s\S]*?1 landed[\s\S]*?1 not visible from here/, "folded, with the count, the landed and the hidden");
+  assert.doesNotMatch(folded, />agent-a1</, "no agent copy is listed while folded");
+  assert.match(folded, />main</);
+  assert.match(folded, />b</);
+  // Open on one of the copies: unfolded, so the open one is never hidden.
+  const inside = render({ groups, value: "/Users/me/repos/jkb/.claude/worktrees/agent-a1", agentsOpen: false }).replaceAll("<!-- -->", "");
+  assert.match(inside, /aria-expanded="true"/);
+  assert.match(inside, /aria-selected="true"[^>]*data-landed="true"[^>]*>[\s\S]*?>agent-a1<[\s\S]*?landed/, "the open copy, marked landed");
+  assert.match(inside, />agent-b2</);
+  assert.equal(agentsShown(groups, "/Users/me/repos/jkb", false), false);
+  assert.equal(agentsShown(groups, "/Users/me/repos/jkb", true), true, "as the operator left them");
+  // A review's directory keeps a row of its own.
+  const review = render({ groups, value: "/Users/me/repos/x", agentsOpen: false, extra: { path: "/Users/me/repos/x", name: "exec-7's directory", detail: "x" } }).replaceAll("<!-- -->", "");
+  assert.match(review, /aria-selected="true"[^>]*>[\s\S]*?exec-7&#x27;s directory/);
+  // The tab remembers the fold per repository, beside the checkout it last opened.
+  const tab = fs.readFileSync(path.join(src, "tabs", "CodeTab.tsx"), "utf8");
+  assert.match(tab, /const agentsOpenKey = \(repo: string\): string => `jkb\.app\.code\.agentsOpen\.\$\{repo\}`/);
+  assert.match(tab, /store\(agentsOpenKey\(repo\), open \? "open" : "folded"\)/);
 });
 
 const changes = [
@@ -209,6 +302,37 @@ test("the tree draws statuses, a gone file struck, a link out not followed, and 
   assert.doesNotMatch(filtered, /Reading…/, "the filter reads nothing: it is built from the changes");
   const none = render({ listings: new Map(), open: new Set(), changes: m.NO_CHANGES, changedOnly: true, selected: undefined });
   assert.match(none, /No changed files\./);
+});
+
+test("a sandbox mask placeholder is listed muted and explained, never marked a change nor counted", async () => {
+  const { render } = await load(
+    path.join(src, "code-tree-mask-entry.tsx"),
+    `import { renderToString } from "react-dom/server";
+     import { CodeTree } from "./code/CodeTree";
+     export const render = (props) => renderToString(<CodeTree onToggle={() => {}} onPick={() => {}} {...props} />);`,
+  );
+  const { EXPLAIN } = await load(path.join(src, "explain.ts"));
+  const index = m.indexChanges([{ status: "A", path: "new.txt" }], [".bashrc", ".claude/settings.json"]);
+  // The count and the filter come from the changes alone: the placeholders are not among them.
+  assert.equal(index.files.size, 1);
+  assert.deepEqual(m.changedEntries("", index).map((e) => e.path), ["new.txt"]);
+  const rows = m.treeEntries("", { entries: [{ name: ".bashrc", kind: "file" }, { name: "new.txt", kind: "file" }, { name: ".claude", kind: "dir" }], truncated: false }, index);
+  const bashrc = rows.find((e) => e.name === ".bashrc");
+  assert.equal(bashrc.mask, true);
+  assert.equal(bashrc.change, undefined);
+  assert.equal(rows.find((e) => e.name === ".claude").holdsChanges, false, "a folder holding only a placeholder holds no change");
+  assert.equal(rows.find((e) => e.name === "new.txt").mask, undefined);
+  const listings = new Map([["", { kind: "listed", listing: { entries: [{ name: ".bashrc", kind: "file" }, { name: "new.txt", kind: "file" }], truncated: false } }]]);
+  const out = render({ listings, open: new Set(), changes: index, changedOnly: false, selected: undefined }).replaceAll("<!-- -->", "");
+  const row = out.match(/<button[^>]*data-mask="true"[^>]*>[\s\S]*?<\/button>/)?.[0];
+  assert.ok(row, "the placeholder's row is marked a placeholder");
+  assert.doesNotMatch(row, /data-changed|data-status/, "and carries no change mark");
+  assert.ok(row.includes(EXPLAIN.code.mask.replaceAll("'", "&#x27;")), "it explains itself on hover");
+  assert.match(out, /new\.txt[\s\S]*?data-status="A"/);
+  // The tab hands the placeholders to the index with the files, and counts only the files.
+  const tab = fs.readFileSync(path.join(src, "tabs", "CodeTab.tsx"), "utf8");
+  assert.match(tab, /indexChanges\(listed\.files, listed\.masks\)/);
+  assert.match(tab, /\{listed\.files\.length\}\{listed\.filesTruncated \? "\+" : ""\}/);
 });
 
 test("a file too large or not text is named and not drawn; an absent side diffs as empty", async () => {

@@ -227,7 +227,11 @@ export function machineCodeGit(
   return {
     async worktrees(hostDir, within) {
       if (!hostJkbOk(jkb)) return { state: "error", message: noJkb };
-      const r = await run(jkb, ["--json", "code", "worktrees", "--dir", hostDir, "--within", within], CODE_WORKTREES_TIMEOUT_MS);
+      // Each checkout is marked landed against the verified default branch the Changes read uses;
+      // with none verified, the list is asked without it, so nothing is called landed.
+      const b = await base(hostDir).catch(() => undefined);
+      const landed = b?.state === "verified" && OID.test(b.sha) ? ["--base", b.sha, ...objects()] : [];
+      const r = await run(jkb, ["--json", "code", "worktrees", "--dir", hostDir, "--within", within, ...landed], CODE_WORKTREES_TIMEOUT_MS);
       return parseWorktreesOutput(r.code, r.stdout, r.stderr);
     },
     async changes(hostDir, within, against) {

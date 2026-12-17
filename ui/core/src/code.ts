@@ -40,6 +40,12 @@ export interface CodeWorktree {
   readonly locked: boolean;
   /** Git cannot find it from the host: made under a directory only the container sees, or deleted. */
   readonly prunable: boolean;
+  /**
+   * Every commit it holds is on the verified default branch (`true`), or it holds commits that are
+   * not (`false`); `null` when that was not asked or could not be known (an older host jkb, no
+   * verified base, no head, or not found from the host).
+   */
+  readonly landed: boolean | null;
 }
 
 /** What `jkb code worktrees --json` answered. */
@@ -65,6 +71,7 @@ export function parseWorktreesOutput(code: number | null, stdout: string, stderr
           bare: w["bare"] === true,
           locked: w["locked"] === true,
           prunable: w["prunable"] === true,
+          landed: typeof w["landed"] === "boolean" ? w["landed"] : null,
         })),
       };
     }
@@ -96,6 +103,11 @@ export type ChangesAnswer =
       readonly base: string;
       readonly files: readonly CodeChange[];
       readonly filesTruncated: boolean;
+      /**
+       * The sandbox's mask placeholders: empty, untracked files it mounts over at a fixed set of
+       * paths, on disk but not changes, so not in `files`. Empty from a host jkb older than them.
+       */
+      readonly masks: readonly string[];
     }
   | { readonly state: "no_repo" }
   | { readonly state: "refused"; readonly reason: string; readonly message: string }
@@ -113,8 +125,11 @@ export function parseChangesOutput(code: number | null, stdout: string, stderr: 
     const pin = o["pin"];
     const base = o["base"];
     const tip = o["tip"];
+    const masks = o["masks"] ?? [];
     if (
       code === 0 &&
+      Array.isArray(masks) &&
+      masks.every((m) => typeof m === "string") &&
       isPin(pin) &&
       typeof base === "string" &&
       OID.test(base) &&
@@ -140,6 +155,7 @@ export function parseChangesOutput(code: number | null, stdout: string, stderr: 
           ...(typeof f["old_path"] === "string" ? { oldPath: f["old_path"] } : {}),
         })),
         filesTruncated: o["files_truncated"] === true,
+        masks: masks as string[],
       };
     }
   }

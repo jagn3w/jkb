@@ -187,6 +187,7 @@ const SAMPLES = {
   "code.base": [["0123456789abcdef0123456789abcdef01234567", true], ["0123456789abcdef0123456789abcdef01234567", false]],
   "code.layout": [[true], [false]],
   "code.link": [["outside"], ["missing"]],
+  "code.masks": [[1], [10]],
   "code.unverified": [["git ls-remote failed"]],
   "code.changesFailed": [["jkb code changes failed (exit 1)"]],
   "full.name": [["Write the parser"]],

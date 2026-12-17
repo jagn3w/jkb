@@ -24,6 +24,7 @@
 //! parent, and the top it answers is then held to the bound by real path, since a `.git` file or a
 //! `core.worktree` can still name a work tree elsewhere. Outside the bound is answered `no_repo`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStringExt as _;
@@ -34,8 +35,8 @@ use anyhow::{Context as _, Result};
 
 use super::{
     checked, git_cmd, has_commit, import_base_from, import_listed, import_pinned, is_oid,
-    pack_into, pin_tree, pinned_names, read_capped, DiffRepo, PinnedNames, DIFF_COMMON,
-    IGNORED_STATUS, MAX_DIFF_FILES, NAMES_MAX_BYTES,
+    pack_into, pin_tree, pinned_names, read_capped, DiffRepo, PinKind, PinnedNames, PinnedTree,
+    DIFF_COMMON, IGNORED_STATUS, MAX_DIFF_FILES, NAMES_MAX_BYTES,
 };
 
 // ---- the bound ----------------------------------------------------------------------------------
@@ -135,14 +136,36 @@ pub struct CodeWorktree {
     /// Git cannot find it from here: a worktree another side of the mount made, under a directory
     /// this side does not see, or one deleted without being removed.
     pub prunable: bool,
+    /// Whether every commit it holds is in the verified base's history ([`code_worktrees`]'s
+    /// `base`): `Some(true)` landed, `Some(false)` it has commits the base does not. `None` when no
+    /// base was asked, it has no head, it is bare or prunable, or its commits could not be read by
+    /// their own hashes — never guessed.
+    pub landed: Option<bool>,
 }
 
 /// Every worktree of the repository containing `dir`, its main checkout first. `Ok(None)` when
 /// `dir` is in no repository whose top level is inside `within` ([`contained_top`]).
 ///
+/// With `base` (a full object id the host verified, `jkb exec base`), each worktree is also marked
+/// [`CodeWorktree::landed`]: whether its `HEAD` is in the base's history, asked in a throwaway
+/// repository over commits copied in by their own hashes ([`landed_by_head`]), so the request
+/// repository's refs, grafts or replace refs cannot make an unlanded checkout look landed.
+/// `objects_from` is searched after the repository for the base's history (the clean clone).
+///
 /// # Errors
-/// `dir` outside `within`, or either unresolvable; the audit's refusal (a repository whose own config names a program), or git failing.
-pub fn code_worktrees(dir: &Path, within: &Path) -> Result<Option<Vec<CodeWorktree>>> {
+/// `base` not a full object id; `dir` outside `within`, or either unresolvable; the audit's refusal (a repository whose own config names a program), or git failing.
+pub fn code_worktrees(
+    dir: &Path,
+    within: &Path,
+    base: Option<&str>,
+    objects_from: &[PathBuf],
+) -> Result<Option<Vec<CodeWorktree>>> {
+    if let Some(b) = base {
+        anyhow::ensure!(
+            is_oid(b),
+            "`{b}` is not a full object id: the base is a commit the host verified, never a name"
+        );
+    }
     let Some(top) = contained_top(dir, within)? else {
         return Ok(None);
     };
@@ -157,7 +180,119 @@ pub fn code_worktrees(dir: &Path, within: &Path) -> Result<Option<Vec<CodeWorktr
         "`git worktree list` failed: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    Ok(Some(parse_worktree_list(&out.stdout)))
+    let mut list = parse_worktree_list(&out.stdout);
+    if let Some(base) = base {
+        let askable = |w: &CodeWorktree| !w.bare && !w.prunable;
+        let heads: BTreeSet<String> = list
+            .iter()
+            .filter(|w| askable(w))
+            .filter_map(|w| w.head.clone())
+            .collect();
+        let answers = landed_by_head(&top, &heads, base, objects_from)?;
+        for w in list.iter_mut().filter(|w| askable(w)) {
+            w.landed = w
+                .head
+                .as_ref()
+                .and_then(|h| answers.get(h).copied().flatten());
+        }
+    }
+    Ok(Some(list))
+}
+
+/// Whether each of `heads` (commits of the repository at `top`) is in `base`'s history, each
+/// distinct head asked once. Asked in one [`DiffRepo`] holding `base`'s history (from the first of
+/// `top` and `objects_from` that holds it) and the heads' own commits (from `top`), every commit
+/// named by the hash of its own bytes and its parents by the names in those bytes — so an ancestry
+/// found there is the commits' genuine one, whatever `top`'s refs, grafts or replace refs say.
+///
+/// `Some(true)`: `merge-base --is-ancestor` answered yes. `Some(false)`: it answered no — which is
+/// also what a squash- or rebase-landed branch answers, an error only ever toward "not landed".
+/// `None` for a head whose commit did not arrive, or any other git failure; every head `None` when
+/// no source holds the base.
+///
+/// # Errors
+/// The audit's refusal, or git failing to run.
+pub(super) fn landed_by_head(
+    top: &Path,
+    heads: &BTreeSet<String>,
+    base: &str,
+    objects_from: &[PathBuf],
+) -> Result<BTreeMap<String, Option<bool>>> {
+    let mut answers: BTreeMap<String, Option<bool>> =
+        heads.iter().map(|h| (h.clone(), None)).collect();
+    if heads.is_empty() {
+        return Ok(answers);
+    }
+    let sha256 = base.len() == 64;
+    let repo = DiffRepo::new(sha256)?;
+    let mut have_base = false;
+    for source in std::iter::once(top).chain(objects_from.iter().map(PathBuf::as_path)) {
+        if import_listed(&repo, source, &["rev-list", base], sha256)?
+            && has_commit(&repo, base, sha256)?
+        {
+            have_base = true;
+            break;
+        }
+    }
+    if !have_base {
+        return Ok(answers);
+    }
+    // The heads' own commits, all at once: those not in the base's history when the repository
+    // holds the base, else every one. A head the repository lacks fails the whole list, so then
+    // each is copied alone.
+    let missing: Vec<&str> = {
+        let mut m = Vec::new();
+        for h in heads {
+            if !has_commit(&repo, h, sha256)? {
+                m.push(h.as_str());
+            }
+        }
+        m
+    };
+    if !missing.is_empty() {
+        let not_base = format!("^{base}");
+        let list = |hs: &[&str], exclude: bool| -> Vec<String> {
+            let mut args: Vec<String> = vec!["rev-list".into()];
+            args.extend(hs.iter().map(|h| (*h).to_owned()));
+            if exclude {
+                args.push(not_base.clone());
+            }
+            args
+        };
+        let import = |hs: &[&str]| -> Result<bool> {
+            for exclude in [true, false] {
+                let args = list(hs, exclude);
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                if import_listed(&repo, top, &args, sha256)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if !import(&missing)? {
+            for h in &missing {
+                import(&[*h])?;
+            }
+        }
+    }
+    for (head, answer) in &mut answers {
+        if !has_commit(&repo, head, sha256)? {
+            continue;
+        }
+        let out = repo
+            .cmd(&["merge-base", "--is-ancestor", head, base], sha256)?
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("running `git merge-base --is-ancestor`")?;
+        *answer = match out.code() {
+            Some(0) => Some(true),
+            Some(1) => Some(false),
+            _ => None,
+        };
+    }
+    Ok(answers)
 }
 
 /// `git worktree list --porcelain -z`: NUL-ended lines, a record ended by an empty one. A path is
@@ -225,9 +360,166 @@ pub struct CodeChanges {
     pub tip: Option<String>,
     /// The commit the files are diffed against.
     pub base: String,
-    /// Every changed path, sorted by path, complete up to [`MAX_DIFF_FILES`].
+    /// Every changed path, sorted by path, complete up to [`MAX_DIFF_FILES`]. The sandbox's mask
+    /// placeholders are not among them ([`CodeChanges::masks`]).
     pub files: Vec<CodeChange>,
     pub files_truncated: bool,
+    /// The added paths held out of `files` as the sandbox's mask placeholders ([`SANDBOX_MASKS`]),
+    /// sorted: each an empty, plain, untracked file at one of the fixed mask paths. Never cut by
+    /// [`MAX_DIFF_FILES`], which counts only `files`.
+    pub masks: Vec<String>,
+}
+
+/// The paths, from a checkout's top, where Claude Code's sandbox mounts a read-only placeholder:
+/// the names it protects in every directory it lets a command write. Where the name does not exist,
+/// bubblewrap first creates an **empty regular file** to mount over, and leaves it behind. Measured
+/// in the dev container on 2026-12-17: in the jkb main checkout `.bash_profile .bashrc .gitconfig
+/// .gitmodules .idea .mcp.json .profile .ripgreprc .zprofile .zshrc` were each 0 bytes, mode 0444,
+/// regular files (`.idea` too, which is a directory when real), and `/proc/self/mountinfo` inside a
+/// sandboxed shell showed each bound read-only over itself. The `.claude/` names are the sandbox
+/// configuration's own list of what it masks in a writable directory.
+///
+/// A list behind Claude Code's only lets a new placeholder show as a change, as before; and a path
+/// is held out only when it is also added, untracked and empty ([`code_changes`]), so nothing with
+/// content is ever hidden.
+pub(crate) const SANDBOX_MASKS: &[&str] = &[
+    ".bashrc",
+    ".bash_profile",
+    ".zshrc",
+    ".zprofile",
+    ".profile",
+    ".gitconfig",
+    ".gitmodules",
+    ".ripgreprc",
+    ".mcp.json",
+    ".idea",
+    ".vscode",
+    ".claude/commands",
+    ".claude/agents",
+    ".claude/hooks",
+    ".claude/skills",
+    ".claude/workflows",
+    ".claude/routines",
+    ".claude/output-styles",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/launch.json",
+    ".claude/scheduled_tasks.json",
+    ".claude/loop.md",
+];
+
+/// The sandbox's mask placeholders in `tree`, short of being added (which only the diff against
+/// the base says): at one of [`SANDBOX_MASKS`]' paths, empty and plain in the pin, and untracked —
+/// absent from `HEAD`'s own tree, since an empty `.bashrc` committed on the branch would land on
+/// main.
+///
+/// # Errors
+/// The audit's refusal, or git failing to run.
+fn untracked_placeholders(
+    repo: &DiffRepo,
+    tree: &PinnedTree,
+    sha256: bool,
+) -> Result<BTreeSet<String>> {
+    let candidates: Vec<String> = SANDBOX_MASKS
+        .iter()
+        .filter(|p| empty_plain_in_pin(tree, p))
+        .map(|p| (*p).to_owned())
+        .collect();
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    Ok(
+        absent_at_head(repo, &tree.top, &tree.pin.head, &candidates, sha256)?
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// Take out of `files` each of `held_out` that is added — absent from the base; one the base has is
+/// a change as before — and answer them, sorted: the mask placeholders.
+fn take_masks(files: &mut Vec<CodeChange>, held_out: &BTreeSet<String>) -> Vec<String> {
+    let mut masks = Vec::new();
+    files.retain(|f| {
+        let mask = f.status == "A" && held_out.contains(&f.path);
+        if mask {
+            masks.push(f.path.clone());
+        }
+        !mask
+    });
+    masks.sort();
+    masks
+}
+
+/// Whether `path` is in the pin as an empty regular file — not executable, not a link — by the
+/// bytes the pin hashed, so the disk is not read a second time and cannot change in between.
+fn empty_plain_in_pin(tree: &PinnedTree, path: &str) -> bool {
+    let empty = blake3::hash(b"");
+    tree.entries
+        .binary_search_by(|(p, _, _)| p.as_slice().cmp(path.as_bytes()))
+        .ok()
+        .and_then(|i| tree.entries.get(i))
+        .is_some_and(|(_, kind, digest)| {
+            *kind == PinKind::File && digest.as_slice() == empty.as_bytes().as_slice()
+        })
+}
+
+/// Which of `paths` commit `head`'s tree has no entry at, asked in `repo` over objects copied from
+/// `source` by their own hashes: the commit, its tree, and the tree of each directory a path is in.
+/// A path is answered absent only when that lookup succeeded and named nothing there: anything
+/// that could not be read — an object missing or forged, which `index-pack` names by its true hash
+/// — leaves the path tracked, and so shown as a change.
+///
+/// # Errors
+/// The audit's refusal, or git failing to run.
+fn absent_at_head(
+    repo: &DiffRepo,
+    source: &Path,
+    head: &str,
+    paths: &[String],
+    sha256: bool,
+) -> Result<Vec<String>> {
+    if !is_oid(head) {
+        return Ok(Vec::new());
+    }
+    let mut ids = vec![head.to_owned()];
+    match object_id(source, &format!("{head}^{{tree}}"))? {
+        Some(tree) => ids.push(tree),
+        None => return Ok(Vec::new()),
+    }
+    let dirs: BTreeSet<&str> = paths
+        .iter()
+        .filter_map(|p| p.rsplit_once('/').map(|(d, _)| d))
+        .collect();
+    for dir in dirs {
+        if let Some(id) = object_id(source, &format!("{head}:{dir}"))? {
+            ids.push(id);
+        }
+    }
+    if !pack_into(repo, source, id_list(&ids), sha256)? || !has_commit(repo, head, sha256)? {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["ls-tree", "-z", "--name-only", head, "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let ls = repo
+        .cmd(&args, sha256)?
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .context("running `git ls-tree`")?;
+    if !ls.status.success() {
+        return Ok(Vec::new());
+    }
+    let named: BTreeSet<&[u8]> = ls
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|n| !n.is_empty())
+        .collect();
+    Ok(paths
+        .iter()
+        .filter(|p| !named.contains(p.as_bytes()))
+        .cloned()
+        .collect())
 }
 
 /// The files the tree at `dir` changes against `base` — the tree a run request's pin covers (every
@@ -235,6 +527,11 @@ pub struct CodeChanges {
 /// [`super::tree_diff`] reads it — each with its status, renames found. With `fork`, `base` is the
 /// verified tip and the files are diffed against where the checkout's `HEAD` left it
 /// ([`CodeChanges::tip`] is then `base`, and [`CodeChanges::base`] the fork point).
+///
+/// An added path is held out of [`CodeChanges::files`] and listed in [`CodeChanges::masks`] exactly
+/// when it is one of the sandbox's mask placeholders: an empty regular file in the pin, at one of
+/// [`SANDBOX_MASKS`]' paths, absent from the checkout's own `HEAD` tree (read from objects copied by
+/// hash). Anything with content, executable, a link, committed, or at another path is a change.
 ///
 /// `objects_from` is searched after the repository itself for the base's objects (the clean clone
 /// the base came from). `Ok(None)` when `dir` is in no repository whose top level is inside
@@ -281,12 +578,14 @@ pub fn code_changes(
     };
     import_base_from(&repo, &sources, &base, sha256)?;
     import_pinned(&repo, &tree, sha256)?;
+    // Held out before the lists are cut, so the cap counts real changes.
+    let held_out = untracked_placeholders(&repo, &tree, sha256)?;
     let PinnedNames {
         files: plain,
         files_truncated,
         outside,
         outside_paths,
-    } = pinned_names(&repo, &tree, &base, sha256)?;
+    } = pinned_names(&repo, &tree, &base, sha256, &held_out)?;
 
     // Read again with renames found, every path outside the pin left out of it: such a path, shown
     // `D` there, could otherwise be paired with an added file and shown renamed.
@@ -337,6 +636,7 @@ pub fn code_changes(
                 old_path: None,
             }),
     );
+    let masks = take_masks(&mut files, &held_out);
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let mut files_truncated = files_truncated || renames_truncated;
     if files.len() > MAX_DIFF_FILES {
@@ -350,6 +650,7 @@ pub fn code_changes(
         base,
         files,
         files_truncated,
+        masks,
     }))
 }
 

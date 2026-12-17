@@ -419,3 +419,77 @@ test("a selection's actions draw their ground, frame and ink from the tokens, ou
     assert.doesNotMatch(body, /(^|;|\n)\s*(color|background|background-color|border-color)\s*:/, `design.css leaves ${sel.trim()}'s colours to the theme`);
   }
 });
+
+const codeEditor = () =>
+  load(
+    path.join(renderer, "code", "editor.ts"),
+    `export { askAnchor, askOnSelection, readOnly } from "./editor";
+     export { EditorState, EditorSelection } from "@codemirror/state";
+     export { EditorView, showTooltip, tooltips } from "@codemirror/view";`,
+  );
+
+/** Class-level selectors (classes, pseudo-classes, attributes): the part of specificity these rules differ in. */
+const classCount = (sel) => (sel.match(/\.[^\s.>:[]+|\[[^\]]+\]|:(?!has\b)[\w-]+/g) ?? []).length;
+
+test("selected code reads in both modes: a token outranking CodeMirror's focused lavender, with or without Ask", async () => {
+  const m = await codeEditor();
+  // CodeMirror's own focused selection, from the installed @codemirror/view: its base theme is mounted
+  // by the view, not carried by the state, so it is read from the package. `&light` is one class.
+  const view = fs.readFileSync(require.resolve("@codemirror/view", { paths: [path.join(here, "..")] }), "utf8");
+  const baseKey = view.match(/"(&light\.cm-focused[^"]*\.cm-selectionBackground)"/);
+  assert.ok(baseKey, "CodeMirror's base theme has a focused, light-scoped selection rule");
+  const baseSel = baseKey[1].replace("&light", ".base-light");
+  assert.equal(classCount(baseSel), 5, baseSel);
+  const tokens = fs.readFileSync(path.join(renderer, "styles", "tokens.css"), "utf8");
+  const [light, dark] = tokens.split("@media (prefers-color-scheme: dark)");
+  const noop = () => undefined;
+  for (const [name, onAsk] of [["without Ask", undefined], ["with Ask", noop]]) {
+    const rules = themeRules(m, m.readOnly("a.rs", "a.rs", "now", onAsk));
+    const focused = rules.find(([sel]) => /\.cm-focused\b/.test(sel) && sel.endsWith(".cm-selectionBackground"));
+    assert.ok(focused, `${name}: a focused selection rule`);
+    assert.ok(classCount(focused[0]) > classCount(baseSel), `${name}: ${focused[0]} outranks ${baseSel}`);
+    const unfocused = rules.find(([sel]) => !/\.cm-focused\b/.test(sel) && sel.endsWith(" .cm-selectionBackground"));
+    assert.ok(unfocused, `${name}: an unfocused selection rule`);
+    for (const [sel, body] of [focused, unfocused]) {
+      const value = body.match(/background(?:-color)?\s*:\s*([^;]+)/)?.[1];
+      assert.ok(value, `${name}: ${sel} sets a background`);
+      const token = value.match(/^var\((--[\w-]+)\)$/)?.[1];
+      assert.ok(token, `${name}: ${sel}'s colour is a token, never a literal (${value})`);
+      assert.match(light, new RegExp(`${token}:`), `${token} has a light value`);
+      assert.match(dark, new RegExp(`${token}:`), `${token} has a dark value`);
+    }
+  }
+  // One copy: code.css sets no selection colour of its own, which lost to the base theme when focused.
+  const css = fs.readFileSync(path.join(renderer, "styles", "code.css"), "utf8");
+  assert.doesNotMatch(css, /cm-selectionBackground/);
+});
+
+test("Ask a session… sits at the selection's right edge on its first line, not at a long line's end", async () => {
+  const m = await codeEditor();
+  const line = "let value = compute(first_argument, second_argument, third_argument); // a long trailing comment";
+  const doc = `${line}\nnext line\n`;
+  const state = (from, to) => m.EditorState.create({ doc, selection: m.EditorSelection.single(from, to) });
+  // In the middle of the long first line: just under its end, not the line's.
+  assert.equal(m.askAnchor(state(4, 9)), 9);
+  assert.equal(m.askAnchor(state(9, 4)), 9, "a backwards selection, the same");
+  // Across lines: the end of the selected part of the first line, which is that line's end.
+  assert.equal(m.askAnchor(state(4, line.length + 3)), line.length);
+  // The tooltip itself is placed there.
+  const asked = m.EditorState.create({ doc, extensions: [m.askOnSelection("now", noopAsk)] }).update({ selection: m.EditorSelection.single(4, 9) }).state;
+  const [tip] = asked.facet(m.showTooltip).filter((t) => t !== null);
+  assert.equal(tip.pos, 9);
+  assert.equal(tip.above, false);
+});
+
+const noopAsk = () => undefined;
+
+test("every Code editor keeps its tooltips inside the editor's pane, not the window", async () => {
+  const m = await codeEditor();
+  const facet = m.tooltips({}).facet;
+  for (const onAsk of [undefined, noopAsk]) {
+    const config = [m.readOnly("a.rs", "a.rs", "now", onAsk)].flat(Infinity).find((e) => e?.facet === facet);
+    assert.ok(config, "the tooltips facet is set");
+    const rect = { left: 1, top: 2, right: 3, bottom: 4 };
+    assert.equal(config.value.tooltipSpace({ scrollDOM: { getBoundingClientRect: () => rect } }), rect, "the space is the editor's scroller");
+  }
+});

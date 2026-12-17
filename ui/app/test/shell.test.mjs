@@ -261,7 +261,7 @@ test("the shell renders every tab and pane, with only the active pane shown", as
     // from an effect once main has said where the repos folder is, never during render.
     assert.match(html, /id="pane-code"[^>]*hidden[^>]*>[\s\S]*<div class="code-tab">/, "the Code tab's pane");
     assert.match(html, /<select aria-label="Repository"[^>]*disabled/, "the repository picker waits for the listing");
-    assert.match(html, /<select aria-label="Checkout"[^>]*disabled/, "and so does the checkout picker");
+    assert.match(html, /<button type="button" class="checkout-button" aria-label="Checkout"[^>]*disabled/, "and so does the checkout picker");
     assert.match(html, /Waiting for the app to say where the repos folder is…/);
     // The Workflows tab (D53.7): its pickers wait for the agents and strategies, asked for from
     // effects, never during render.

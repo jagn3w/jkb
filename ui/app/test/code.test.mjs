@@ -212,12 +212,16 @@ test("the host jkb is asked for the changes against where HEAD left the verified
   const f = await git.file(repo, repos, "new.rs", "old.rs", d);
   assert.equal(f.state, "read");
   assert.deepEqual(ran.pop(), [jkb, "--json", "code", "file", "--dir", repo, "--within", repos, "--path=new.rs", "--max", String(1024 * 1024), "--old-path=old.rs", "--base", d, "--objects-from", clone]);
+  // The checkouts are marked landed against the same verified base the changes are read against.
   await git.worktrees(repo, repos);
-  assert.deepEqual(ran.pop(), [jkb, "--json", "code", "worktrees", "--dir", repo, "--within", repos]);
+  assert.deepEqual(ran.pop(), [jkb, "--json", "code", "worktrees", "--dir", repo, "--within", repos, "--base", tip, "--objects-from", clone]);
   // No verified base: said so, and nothing is diffed against an unverified one.
   baseAnswer = { state: "unverified", message: "remote chosen by the repository" };
   assert.deepEqual(await git.changes(repo, repos), { state: "unverified", message: "remote chosen by the repository" });
   assert.equal(ran.length, 0);
+  // Nor is any checkout called landed against one: the list is asked without a base.
+  await git.worktrees(repo, repos);
+  assert.deepEqual(ran.pop(), [jkb, "--json", "code", "worktrees", "--dir", repo, "--within", repos]);
   // No host jkb: said so, nothing run.
   fs.rmSync(jkb);
   assert.match((await git.worktrees(repo, repos)).message, /no jkb at/);

@@ -4081,11 +4081,16 @@ struct PinnedNames {
 /// real directories only: it is outside the pin. It is listed as `I`, and a diff that would show it
 /// removed leaves that exact path out ([`PinnedNames::outside`]). Anything else — a file replaced by
 /// a directory, a path behind a parent that is now a link — stays `D`, and what replaced it is shown.
+///
+/// A path in `held_out` listed `A` is left out of [`PinnedNames::files`] and not counted toward
+/// its cap: the Code tab's sandbox mask placeholders ([`code::SANDBOX_MASKS`]). [`tree_diff`] holds
+/// nothing out, so a review lists every path its pin covers.
 fn pinned_names(
     repo: &DiffRepo,
     tree: &PinnedTree,
     base: &str,
     sha256: bool,
+    held_out: &std::collections::BTreeSet<String>,
 ) -> Result<PinnedNames> {
     let mut names_args = vec!["diff"];
     names_args.extend_from_slice(&DIFF_COMMON);
@@ -4108,6 +4113,9 @@ fn pinned_names(
     let mut outside = Vec::new();
     let mut outside_paths = std::collections::HashSet::new();
     for (status, path) in pairs {
+        if status == b"A" && std::str::from_utf8(path).is_ok_and(|p| held_out.contains(p)) {
+            continue;
+        }
         if files.len() == MAX_DIFF_FILES {
             files_truncated = true;
             break;
@@ -4179,7 +4187,13 @@ pub fn tree_diff(
         files_truncated,
         outside,
         ..
-    } = pinned_names(&repo, &tree, base, sha256)?;
+    } = pinned_names(
+        &repo,
+        &tree,
+        base,
+        sha256,
+        &std::collections::BTreeSet::new(),
+    )?;
     // `--text`: one NUL byte would otherwise turn a script's hunk into "Binary files differ" while
     // a shell still runs every line of it. Every renderer escapes control bytes.
     let mut patch_args = vec!["diff", "--text"];
