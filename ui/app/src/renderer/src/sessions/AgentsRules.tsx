@@ -209,7 +209,7 @@ export function AgentsRules({
                 {a.task === null ? (
                   <span className="muted">—</span>
                 ) : (
-                  <button type="button" className="link" onClick={() => onTask(a.task as string)}>
+                  <button type="button" className="link task-link" onClick={() => onTask(a.task as string)}>
                     {a.task_title ?? a.task}
                   </button>
                 )}
@@ -244,7 +244,7 @@ export function AgentsRules({
                     {a.task === null ? (
                       <span className="muted">—</span>
                     ) : (
-                      <button type="button" className="link" onClick={() => onTask(a.task as string)}>
+                      <button type="button" className="link task-link" onClick={() => onTask(a.task as string)}>
                         {a.task_title ?? a.task}
                       </button>
                     )}
@@ -292,7 +292,7 @@ export function AgentsRules({
         ))}
         {unreadable.map((h) => (
           <p key={h.uid} className="rules-unreadable">
-            <button type="button" className="link" onClick={() => onTask(h.uid)}>
+            <button type="button" className="link task-link" onClick={() => onTask(h.uid)}>
               {h.title}
             </button>
             <span className="muted">: {h.unreadable === null ? "no strategy recorded" : `its strategy cannot be read: ${h.unreadable}`}</span>

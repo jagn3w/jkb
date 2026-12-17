@@ -167,6 +167,11 @@ const SAMPLES = {
   "workflows.contribute": [["dirty"], ["same"], ["ready"]],
   "workflows.rows": [["Leaves"], ["Arrives"], ["Not drawn"]],
   "work.phase": [["implement", "design-reviewed"], ["review", null]],
+  "work.end": [["landed"], ["cancelled"]],
+  "sessions.endedAt": [["3h"]],
+  "sessions.landedOn": [[1, "fleet/x"], [3, null]],
+  "sessions.landedPr": [[87]],
+  "sessions.landedBranches": [[[{ onto: "fleet/x", landed: 2, pr: 87 }, { onto: null, landed: 1, pr: null }]]],
   "workflows.strategyGraph": [["A written design goes straight to implementation."]],
   "workflows.graphPath": [["design → implement → review"]],
   "history.processes": [[3400, 3400], [2, 1], [3, 0], [0, 3]],
@@ -335,7 +340,7 @@ test("only the explanation look opens a hover card: one card, at the root, for e
        inBar: renderToString(<TargetBadge target="container" focusable />),
      };`,
   );
-  assert.match(html.text, /^<span class="explained" tabindex="0" aria-describedby="([^"]+)">landed<span id="\1" class="explain-text" hidden="">Groups whose every task has landed/);
+  assert.match(html.text, /^<span class="explained" tabindex="0" aria-describedby="([^"]+)">landed<span id="\1" class="explain-text" hidden="">Tasks that have finished, landed or cancelled/);
   assert.match(html.mark, /^<span class="explained explained-mark" tabindex="0" aria-describedby="([^"]+)">●<span id="\1" class="explain-text" hidden="">/);
   assert.match(html.inTab, /^<span class="explained" aria-describedby="([^"]+)"><span class="target-badge" data-target="host">host<\/span><span id="\1" class="explain-text" hidden="">[^<]*full access/);
   assert.match(html.inBar, /^<span class="explained" tabindex="0" aria-describedby=/);
@@ -403,7 +408,7 @@ const ELLIPSIS = new Set(
 );
 
 test("a name cut short is the explained element itself, never a span nested inside one", () => {
-  for (const c of ["chip-name", "prompt-title", "terminal-title", "session-name", "task-title"]) assert.ok(ELLIPSIS.has(c), `${c} cuts with an ellipsis`);
+  for (const c of ["chip-name", "prompt-title", "terminal-title", "session-name", "task-title", "finished-title", "task-link"]) assert.ok(ELLIPSIS.has(c), `${c} cuts with an ellipsis`);
   let wrapped = 0;
   for (const { file, text } of tsx) {
     for (const m of text.matchAll(/<Explained\b/g)) {

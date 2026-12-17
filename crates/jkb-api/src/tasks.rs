@@ -194,6 +194,9 @@ pub(crate) fn ns_writable(
     Ok(())
 }
 
+/// The title limit and how its refusal ends, for a client that says how a body is given there.
+pub use jkb_core::task::{MAX_TITLE_CHARS, TITLE_REFUSAL};
+
 /// The largest body a task write may leave. An append loop otherwise grew one item — and its
 /// changelog, which logs the before-state each round — without bound.
 pub const MAX_CONTENT_BYTES: usize = 256 * 1024;
@@ -322,6 +325,11 @@ pub struct AddAsk {
     /// A namespace to also place it under, as a reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub also: Option<String>,
+    /// The task's body, stored after its title. Left off the wire when unset; an older `jkb serve`,
+    /// which does not know it, refuses a request carrying one (`deny_unknown_fields`) rather than
+    /// dropping it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 /// Why `task.add` created nothing.
@@ -379,7 +387,7 @@ pub fn add(
     scope: Option<ItemId>,
 ) -> Result<Added, AddFailure> {
     let invalid = |why: String| ApiError::with_code(ErrorCode::Invalid, why);
-    check_len("a task line", &ask.text, MAX_CONTENT_BYTES)?;
+    check_add_len(ask)?;
     let mut qa = if ask.literal {
         let title = ask.text.trim();
         if title.is_empty() {
@@ -435,6 +443,8 @@ pub fn add(
     // Settled below, once the parent (`--under`) or the ambient repo is known.
     let mut spec =
         task::NewTask::from_quick_add(uid.clone(), qa, task::Under::Default { ambient_repo: None });
+    // `task::create` composes it after the title, and refuses a title of more than one line with it.
+    spec.body.clone_from(&ask.body);
 
     // `--home` wins over a `+<ns>` in the line: it is the unambiguous form, and the only one that
     // can carry a path containing whitespace.
@@ -490,6 +500,21 @@ pub fn add(
         home: spec.home,
         binding: synced,
     })
+}
+
+/// `task.add`'s line, and its line and body together as they are stored, at most
+/// [`MAX_CONTENT_BYTES`].
+fn check_add_len(ask: &AddAsk) -> Result<(), ApiError> {
+    check_len("a task line", &ask.text, MAX_CONTENT_BYTES)?;
+    if let Some(body) = &ask.body {
+        if ask.text.len() + body.len() > MAX_CONTENT_BYTES {
+            return Err(ApiError::with_code(
+                ErrorCode::Invalid,
+                format!("a task line and body of at most {MAX_CONTENT_BYTES} bytes together"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Where `task.add` files its task: exactly the `--under` parent, else the default step for its

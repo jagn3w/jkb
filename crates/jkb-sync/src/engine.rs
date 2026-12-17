@@ -2564,6 +2564,9 @@ fn create_task(
     );
     home_path.clone_into(&mut spec.home);
     uri.clone_into(&mut spec.binding);
+    // The user's own line in a file jkb mirrors: not held to the title limit, which would
+    // quarantine the whole file over a style rule.
+    spec.title_source = task::TitleSource::Existing;
     let id = task::create(conn, meta, &spec)?;
     binding::set(
         conn,

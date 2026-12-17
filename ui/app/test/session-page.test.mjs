@@ -181,7 +181,13 @@ test("the Work tree: landing branches, then groups by swarm lead or branch, land
   assert.equal(x.groups[0].state, "implementer working ←");
   assert.equal(x.groups[1].state, "reviewer on it · review round 2");
   assert.deepEqual(x.landed.map((g) => g.branch), ["swarm-task/g3"], "a landed group folds");
-  assert.equal(w.landedLine(x.landed), "1 landed: Task g3a");
+  // Its tasks are one-line finished rows behind the fold, not one joined line of every title.
+  assert.deepEqual(
+    x.finished.map((r) => [r.uid, r.title, r.end]),
+    [["g3a", "Task g3a", "landed"]],
+  );
+  assert.equal(w.landedLine, undefined, "the joined landed line is gone");
+  assert.deepEqual(tree[1].finished, [], "a landing with nothing landed folds nothing");
   assert.equal(x.groups[0].rows[1].waitsOn[0].uid, "g1a", "a blocked task says what it waits on");
   assert.equal(tree[2].groups[0].rows[0].uid, "loose", "a task with no branch is a group of its own");
   assert.equal(w.groupState([hold("a", { phase: "review" })], [MAIN]), "no reviewer on it");
@@ -194,6 +200,83 @@ test("the Work tree: landing branches, then groups by swarm lead or branch, land
   const busy = agent({ agent_id: "r2", role: "reviewer", task: "a" });
   assert.equal(w.agentOn({ uid: "a", claimed: false }, [MAIN, doneReviewer, busy]), busy);
   assert.deepEqual(w.workTree({ agents: [], holds: [] }), []);
+});
+
+// ---- a session's work, as the terminal area draws it ---------------------------------------------
+
+test("a session's work splits open from finished: landed by phase or done, cancelled by phase or status", () => {
+  assert.equal(w.finishedAs({ phase: "landed", status: "in_progress" }), "landed");
+  assert.equal(w.finishedAs({ phase: null, status: "done" }), "landed");
+  assert.equal(w.finishedAs({ phase: "cancelled", status: "open" }), "cancelled");
+  assert.equal(w.finishedAs({ phase: "implement", status: "cancelled" }), "cancelled");
+  assert.equal(w.finishedAs({ phase: "review", status: "needs_review" }), undefined);
+  const card = {
+    agents: [MAIN],
+    holds: [
+      hold("open1"),
+      hold("done", { phase: null, status: "done" }),
+      hold("landed", { phase: "landed" }),
+      hold("you", { phase: "landable" }),
+      hold("cancelled", { phase: "cancelled" }),
+      hold("cancelled2", { status: "cancelled" }),
+    ],
+  };
+  const s = w.sessionWork(card);
+  assert.deepEqual(s.open.map((r) => r.uid), ["you", "open1"], "open in row order: waiting on you first");
+  assert.deepEqual(
+    s.finished.map((r) => [r.uid, r.end]),
+    [
+      ["done", "landed"],
+      ["landed", "landed"],
+      ["cancelled", "cancelled"],
+      ["cancelled2", "cancelled"],
+    ],
+    "finished in hold order",
+  );
+});
+
+test("the landing counts: branches first held, null last, each with its newest PR; the Ended summary counts them", () => {
+  const card = {
+    agents: [MAIN],
+    holds: [
+      hold("a", { onto: "fleet/x", pr: 80, phase: "landed" }),
+      hold("none", { phase: "landed" }),
+      hold("b", { onto: "fleet/y", pr: 90, phase: "landed" }),
+      hold("c", { onto: "fleet/x", pr: 87, phase: "landed" }),
+      hold("d", { onto: "fleet/x", phase: "cancelled" }),
+      hold("open", { onto: "fleet/z", pr: 99 }),
+      hold("gone", { onto: "fleet/w", status: "cancelled" }),
+    ],
+  };
+  const s = w.sessionWork(card);
+  assert.deepEqual(s.landings, [
+    { onto: "fleet/x", pr: 87, landed: 2, cancelled: 1 },
+    { onto: "fleet/y", pr: 90, landed: 1, cancelled: 0 },
+    { onto: "fleet/w", pr: null, landed: 0, cancelled: 1 },
+    { onto: null, pr: null, landed: 1, cancelled: 0 },
+  ]);
+  const sum = w.endedSummary(1234, s);
+  assert.equal(sum.endedAt, 1234);
+  assert.deepEqual([sum.landed, sum.cancelled, sum.open], [4, 2, 1]);
+  assert.deepEqual(
+    sum.landings.map((l) => l.onto),
+    ["fleet/x", "fleet/y", null],
+    "a landing where nothing landed is not said to have landed anything",
+  );
+  assert.deepEqual(w.endedSummary(null, w.sessionWork({ agents: [], holds: [] })), { endedAt: null, landings: [], landed: 0, cancelled: 0, open: 0 });
+});
+
+test("an ended agent is on nothing; a claimed open task of an ended session is a resume's to pick up", () => {
+  const ended = agent({ ended_ms: 5 });
+  const endedSub = agent({ agent_id: "s", role: "implementer", task: "a", ended_ms: 4 });
+  assert.equal(w.agentOn({ uid: "a", claimed: true }, [ended]), undefined, "an ended main agent works on nothing");
+  assert.equal(w.agentOn({ uid: "a", claimed: true }, [ended, endedSub]), undefined, "nor does an ended subagent");
+  assert.deepEqual(w.taskRow(hold("a"), [ended]).right, { kind: "resume" }, "the session claims it and has ended");
+  assert.deepEqual(w.taskRow(hold("a"), [agent({ ended_ms: null })]).right, { kind: "agent", name: "main agent", live: false }, "live: the main agent, as before");
+  assert.deepEqual(w.taskRow(hold("a", { phase: "landable" }), [ended]).right, { kind: "you", what: "land it" }, "waiting on you outranks resume");
+  assert.deepEqual(w.taskRow(hold("b", { claimed: false }), [ended]).right, { kind: "none" }, "not claimed: not a resume's work");
+  const live = agent({ agent_id: "x", role: "implementer", task: "a", live: true });
+  assert.deepEqual(w.taskRow(hold("a"), [ended, live]).right, { kind: "agent", name: "implementer", live: true }, "a running subagent is on it");
 });
 
 test("the header's branch is the checkout's alone; else how many its claimed tasks are on, never one of them", () => {

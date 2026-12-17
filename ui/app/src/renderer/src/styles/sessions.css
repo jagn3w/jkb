@@ -506,10 +506,6 @@
   color: var(--alert);
 }
 
-.area-holds li[data-claimed="false"] {
-  color: var(--ink-faint);
-}
-
 /* The terminal area: the rest of the column, whatever state it is in. */
 .terminal-area {
   display: flex;
@@ -558,13 +554,59 @@
   color: var(--ink-muted);
 }
 
-.area-holds,
+/* Ended: Resume here (or the gone note in its place) and the summary on one line, wrapping only on a
+ * very narrow window. */
+.area-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: var(--space-3);
+  row-gap: var(--space-1);
+  margin: 0 0 var(--space-3);
+}
+
+.area-summary > p {
+  margin: 0;
+}
+
+.area-summary-text {
+  font-size: var(--text-sm);
+}
+
+/* A session's tasks in the terminal area: the Work tab's rows, open first, then the finished fold. */
+.session-work {
+  margin: 0 0 var(--space-3);
+}
+
+.session-work > .task-rows {
+  margin: 0 0 var(--space-2);
+}
+
 .area-requests,
 .area-events {
   margin: 0 0 var(--space-3);
   padding: 0;
   list-style: none;
   font-size: var(--text-sm);
+}
+
+/* An agent's last step names its task: one line, cut, however long the title. */
+.area-events li {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* A task title as a link in a list (Agents & rules): one line, cut, however long the title. The
+ * whole title is in the task it opens. */
+.task-link {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  text-align: left;
 }
 
 .area-requests code {
@@ -825,6 +867,37 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Finished tasks, folded: closed each time it is drawn. Opened, a row is the title cut to one line,
+ * then how it ended. Rows are told apart by the grid and its hairline, not by underlines. */
+.finished-fold > summary {
+  cursor: pointer;
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.finished-rows {
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.finished-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  align-items: center;
+  column-gap: var(--space-2);
+  padding: 2px 0;
+  font-size: var(--text-sm);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.finished-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
 }
 
 .task-right {

@@ -4,74 +4,10 @@ import { decodeTaskDetail, planOps, type Hold, type SessionCard, type TaskDetail
 
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
-import { PHASE_WORDS, landedLine, phaseBar, waitsOnWords, workTree, type PhaseBar, type TaskRow, type WorkGroup } from "./work";
+import { FinishedRows, TaskRowView } from "./TaskRows";
+import { PHASE_WORDS, phaseBar, workTree, type WorkGroup } from "./work";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
-
-/** The five-step progress bar, from the strategy's phases. */
-export function PhaseBarView({ bar }: { readonly bar: PhaseBar }): React.JSX.Element {
-  return (
-    <span className="phase-bar" aria-hidden="true">
-      {bar.steps.map((s, i) => (
-        <span key={s} className="phase-step" data-done={i < bar.done || undefined} data-current={i === bar.current || undefined} />
-      ))}
-    </span>
-  );
-}
-
-/**
- * One task row, the anatomy of the approved header rows: the claim glyph, the title (a link: it opens
- * the task's detail beside the tree), the phase bar, the phase in plain words (the raw phase and the
- * strategy in its explanation), and on the right "waiting on you: <what>" in the alert colour, else
- * the agent on it with ← when it is in a tool call. A task a dependency blocks says what it waits on.
- */
-export function TaskRowView({
-  row,
-  selected,
-  onOpen,
-}: {
-  readonly row: TaskRow;
-  readonly selected: boolean;
-  readonly onOpen: (uid: string) => void;
-}): React.JSX.Element {
-  const waits = waitsOnWords(row);
-  return (
-    <li className="task-row" data-claimed={row.claimed ? "true" : "false"} data-selected={selected || undefined}>
-      <span className="task-glyph" aria-label={row.claimed ? "claimed" : "worked by an agent"}>
-        <Explained text={EXPLAIN.work.glyph} mark>
-          {row.glyph}
-        </Explained>
-      </span>
-      <button type="button" className="link task-title" onClick={() => onOpen(row.uid)} aria-current={selected || undefined}>
-        {row.title}
-      </button>
-      <PhaseBarView bar={row.bar} />
-      <span className="task-phase">
-        <Explained text={EXPLAIN.work.phase(row.rawPhase, row.strategy)}>{row.phase}</Explained>
-      </span>
-      <span className="task-right">
-        {row.right.kind === "you" && (
-          <span className="needs-text">
-            <Explained text={EXPLAIN.work.you}>waiting on you</Explained>: {row.right.what}
-          </span>
-        )}
-        {row.right.kind === "agent" && (
-          <span className="muted">
-            <Explained text={EXPLAIN.work.agentOnIt}>
-              {row.right.name}
-              {row.right.live && " ←"}
-            </Explained>
-          </span>
-        )}
-      </span>
-      {waits !== undefined && (
-        <span className="task-waits muted">
-          <Explained text={EXPLAIN.work.waits}>{waits}</Explained>
-        </span>
-      )}
-    </li>
-  );
-}
 
 function Group({ group, selected, onOpen }: { readonly group: WorkGroup; readonly selected: string | undefined; readonly onOpen: (uid: string) => void }): React.JSX.Element {
   return (
@@ -182,7 +118,8 @@ function TaskDetailView({
 /**
  * The Work sub-tab: the session's in-flight tree, full page (the Sessions tab design, "A session is a
  * page of sub-tabs"): each landing branch its work lands on, with its pull request; then each group's
- * branch with its implementer or reviewer state; then the task rows. Landed groups fold into one line.
+ * branch with its implementer or reviewer state; then the task rows. Landed groups' tasks fold behind
+ * one disclosure of one-line finished rows (`FinishedRows`, the same rows the terminal area draws).
  * Clicking a task opens its detail beside the tree.
  */
 export function WorkPage({
@@ -229,10 +166,10 @@ export function WorkPage({
             {l.groups.map((g) => (
               <Group key={g.key} group={g} selected={selected} onOpen={onSelect} />
             ))}
-            {l.landed.length > 0 && (
-              <p className="work-landed muted">
-                <Explained text={EXPLAIN.work.landed}>{landedLine(l.landed)}</Explained>
-              </p>
+            {l.finished.length > 0 && (
+              <div className="work-landed">
+                <FinishedRows rows={l.finished} onOpen={onSelect} />
+              </div>
             )}
           </section>
         ))}

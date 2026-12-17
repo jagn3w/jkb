@@ -5,7 +5,10 @@
 //!   the strategy's phases, the phase in plain words, and "waiting on you: <what>" only when the step
 //!   needs a decision no role but the operator's can make, else the agent on it (← in a tool call);
 //! - **the Work tree**: each landing branch the session works toward, then each group's branch with
-//!   its implementer or reviewer state, then the tasks; a landed group folds into one line;
+//!   its implementer or reviewer state, then the tasks; a landed group's tasks fold behind one
+//!   disclosure of one-line finished rows;
+//! - **a session's work** (`sessionWork`): the open rows a resume picks up and the finished rows, which
+//!   the terminal area's Live elsewhere and Ended states draw, and the Ended summary's counts;
 //! - **the needs-you rail**: pending run requests, tasks waiting on the operator, unseen failures —
 //!   nothing else;
 //! - **the sub-tab each session remembers**, and which sub-tab a jump opens;
@@ -462,22 +465,31 @@ export function agentName(a: Pick<AgentFacts, "agent_id" | "agent_type" | "role"
   return a.agent_type ?? a.role ?? "subagent";
 }
 
+/** The session's main agent, whether it runs or has ended. */
+const mainAgent = (agents: readonly AgentFacts[]): AgentFacts | undefined => agents.find((a) => a.agent_id === null);
+
 /**
  * The agent working on `hold`: a running subagent bound to it (one in a tool call first), else the main
- * agent when the session claims it. A finished subagent's binding stays, but it works on nothing.
+ * agent when the session claims it and has not ended. A finished agent works on nothing: a finished
+ * subagent's binding stays, and an ended session's claim stays, but neither is anyone on the task.
  */
 export function agentOn(hold: Pick<Hold, "uid" | "claimed">, agents: readonly AgentFacts[]): AgentFacts | undefined {
   const bound = runningAgents(agents).filter((a) => a.task === hold.uid);
   const busy = bound.find((a) => a.live);
   if (busy !== undefined) return busy;
   if (bound[0] !== undefined) return bound[0];
-  return hold.claimed ? agents.find((a) => a.agent_id === null) : undefined;
+  const main = mainAgent(agents);
+  return hold.claimed && main !== undefined && (main.ended_ms ?? null) === null ? main : undefined;
 }
 
-/** What a row says on its right. */
+/**
+ * What a row says on its right: waiting on you, the agent on it, or, for a task the session claims
+ * once the session has ended, that resuming the session picks it up.
+ */
 export type RowRight =
   | { readonly kind: "you"; readonly what: string }
   | { readonly kind: "agent"; readonly name: string; readonly live: boolean }
+  | { readonly kind: "resume" }
   | { readonly kind: "none" };
 
 /** One task as a row draws it. */
@@ -498,10 +510,15 @@ export interface TaskRow {
   readonly hold: Hold;
 }
 
-/** A hold as a row. */
+/**
+ * A hold as a row. Its right slot, in order: waiting on you; else the agent on it; else, for a task the
+ * session claims whose main agent has ended, a resume of this session picks it up; else nothing.
+ */
 export function taskRow(hold: Hold, agents: readonly AgentFacts[]): TaskRow {
   const you = waitingOnYou(hold);
   const agent = you === undefined ? agentOn(hold, agents) : undefined;
+  const ended = mainAgent(agents)?.ended_ms ?? null;
+  const resume = you === undefined && agent === undefined && hold.claimed && ended !== null;
   return {
     uid: hold.uid,
     title: hold.title,
@@ -516,7 +533,9 @@ export function taskRow(hold: Hold, agents: readonly AgentFacts[]): TaskRow {
         ? { kind: "you", what: you }
         : agent !== undefined
           ? { kind: "agent", name: agentName(agent), live: agent.live }
-          : { kind: "none" },
+          : resume
+            ? { kind: "resume" }
+            : { kind: "none" },
     waitsOn: hold.waits_on,
     hold,
   };
@@ -568,11 +587,110 @@ export interface WorkLanding {
   readonly pr: number | null;
   /** The groups still in flight. */
   readonly groups: readonly WorkGroup[];
-  /** The landed groups, folded into one line. */
+  /** The landed groups. */
   readonly landed: readonly WorkGroup[];
+  /** The landed groups' tasks as one-line finished rows, folded behind one disclosure. */
+  readonly finished: readonly FinishedRow[];
 }
 
-const isLanded = (h: Hold): boolean => h.phase === "landed" || h.phase === "cancelled" || h.status === "done" || h.status === "cancelled";
+/** How a finished task ended. */
+export type FinishedEnd = "landed" | "cancelled";
+
+/**
+ * How `h` finished, or `undefined` while it is open: landed when its phase is landed or its status
+ * done; cancelled when its phase or status is cancelled.
+ */
+export function finishedAs(h: Pick<Hold, "phase" | "status">): FinishedEnd | undefined {
+  if (h.phase === "landed" || h.status === "done") return "landed";
+  if (h.phase === "cancelled" || h.status === "cancelled") return "cancelled";
+  return undefined;
+}
+
+const isLanded = (h: Hold): boolean => finishedAs(h) !== undefined;
+
+/** A finished task as its one-line row: the title (cut by the layout), and how it ended. */
+export interface FinishedRow {
+  readonly uid: string;
+  /** The whole title; the layout cuts it to one line. */
+  readonly title: string;
+  readonly end: FinishedEnd;
+  readonly onto: string | null;
+  readonly pr: number | null;
+}
+
+/** A finished hold as its row. */
+function finishedRow(h: Hold, end: FinishedEnd): FinishedRow {
+  return { uid: h.uid, title: h.title, end, onto: h.onto, pr: h.pr };
+}
+
+/** A landing branch's finished work: how many of its tasks landed and how many were cancelled. */
+export interface LandingCount {
+  /** The landing branch; `null` for finished work that records none. */
+  readonly onto: string | null;
+  /** The newest pull request among the holds landing there. */
+  readonly pr: number | null;
+  readonly landed: number;
+  readonly cancelled: number;
+}
+
+/** A session's tasks split for drawing: the open work a resume picks up, then the finished work. */
+export interface SessionWork {
+  /** The open tasks, as rows, in row order (waiting on you first). */
+  readonly open: readonly TaskRow[];
+  /** The finished tasks, in hold order: there is no landed time to order them by. */
+  readonly finished: readonly FinishedRow[];
+  /** The finished work per landing branch, branches in the order first held, `null` last. */
+  readonly landings: readonly LandingCount[];
+}
+
+/**
+ * The one split of a session's holds that the terminal area (Live elsewhere and Ended) and the Ended
+ * summary read: open rows (`taskRow`, in `orderRows` order) and finished rows (`finishedAs`), with
+ * the finished counts per landing branch. Nothing here decides a phase: `session.summary` carries it.
+ */
+export function sessionWork(card: Pick<SessionCard, "holds" | "agents">): SessionWork {
+  const open: TaskRow[] = [];
+  const finished: FinishedRow[] = [];
+  const counts = new Map<string | null, { pr: number | null; landed: number; cancelled: number }>();
+  for (const h of card.holds) {
+    const c = counts.get(h.onto) ?? { pr: null, landed: 0, cancelled: 0 };
+    if (h.pr !== null && (c.pr === null || h.pr > c.pr)) c.pr = h.pr;
+    counts.set(h.onto, c);
+    const end = finishedAs(h);
+    if (end === undefined) {
+      open.push(taskRow(h, card.agents));
+      continue;
+    }
+    finished.push(finishedRow(h, end));
+    c[end] += 1;
+  }
+  const landings = [...counts]
+    .filter(([, c]) => c.landed + c.cancelled > 0)
+    .map(([onto, c]) => ({ onto, pr: c.pr, landed: c.landed, cancelled: c.cancelled }));
+  return {
+    open: orderRows(open),
+    finished,
+    landings: [...landings.filter((l) => l.onto !== null), ...landings.filter((l) => l.onto === null)],
+  };
+}
+
+/** What the Ended state's one-line summary says, beside *Resume here*. */
+export interface EndedSummary {
+  /** When the session ended, as the registry recorded it. */
+  readonly endedAt: number | null;
+  /** The landing branches that something landed on. */
+  readonly landings: readonly LandingCount[];
+  readonly landed: number;
+  readonly cancelled: number;
+  readonly open: number;
+}
+
+/** The Ended summary of a session's work (`sessionWork`). */
+export function endedSummary(endedAt: number | null, w: SessionWork): EndedSummary {
+  const landed = w.landings.reduce((n, l) => n + l.landed, 0);
+  const cancelled = w.landings.reduce((n, l) => n + l.cancelled, 0);
+  return { endedAt, landings: w.landings.filter((l) => l.landed > 0), landed, cancelled, open: w.open.length };
+}
 
 /**
  * A group's implementer or reviewer state: each agent bound to one of its tasks, by role, with ←
@@ -601,7 +719,7 @@ export function groupState(holds: readonly Hold[], agents: readonly AgentFacts[]
  * The session's in-flight tree from its holds: landing branches in the order their first task was
  * held (work that records none last), each with its groups — a swarm's group by its lead, else the
  * tasks on one branch, else one task alone — and each group's rows in row order. A group whose every
- * task has landed folds into its landing's one line.
+ * task has landed folds into its landing's finished rows.
  */
 export function workTree(card: Pick<SessionCard, "holds" | "agents">): readonly WorkLanding[] {
   const groups = new Map<string, Hold[]>();
@@ -628,14 +746,13 @@ export function workTree(card: Pick<SessionCard, "holds" | "agents">): readonly 
     (group.landed ? l.landed : l.groups).push(group);
     landings.set(onto, l);
   }
-  const out = [...landings].map(([onto, l]) => ({ onto, pr: l.pr, groups: l.groups, landed: l.landed }));
+  const out = [...landings].map(([onto, l]) => ({ onto, pr: l.pr, groups: l.groups, landed: l.landed, finished: finishedRowsOf(l.landed) }));
   return [...out.filter((l) => l.onto !== null), ...out.filter((l) => l.onto === null)];
 }
 
-/** A landed fold's one line: "2 landed: Parser, Lexer". */
-export function landedLine(groups: readonly WorkGroup[]): string {
-  const titles = groups.flatMap((g) => g.rows.map((r) => r.title));
-  return `${titles.length} landed: ${titles.join(", ")}`;
+/** Landed groups' tasks as finished rows, in group then row order. */
+function finishedRowsOf(groups: readonly WorkGroup[]): readonly FinishedRow[] {
+  return groups.flatMap((g) => g.rows.map((r) => finishedRow(r.hold, finishedAs(r.hold) ?? "landed")));
 }
 
 /**

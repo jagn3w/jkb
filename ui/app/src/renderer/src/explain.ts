@@ -126,7 +126,19 @@ export const EXPLAIN = {
       "Looks in the container for this session's process: if it is gone, the session is marked ended. Then reads the list again.",
     resume: "Starts claude --resume for this session in the container, in its own directory, here in this pane.",
     resumeNotUuid: "Only a session whose id is a lowercase uuid can be resumed.",
-    taskDimmed: "Dimmed: one of this session's agents works on the task, but the session has not claimed it.",
+    // The Ended state's summary line, beside Resume here.
+    endedAt: (ago: string) => `When this session ended, as jkb recorded it: ${ago} ago.`,
+    landedOn: (n: number, onto: string | null) =>
+      onto === null
+        ? `${count(n, "of its tasks has", "of its tasks have")} landed, with no landing branch recorded.`
+        : `${count(n, "of its tasks has", "of its tasks have")} landed on ${onto}, the branch the work joins before it reaches main.`,
+    landedPr: (pr: number) => `The pull request that branch reaches main through, as its tasks recorded it: #${pr}.`,
+    landedBranches: (landings: readonly { readonly onto: string | null; readonly landed: number; readonly pr: number | null }[]) =>
+      `Its finished work landed on these branches: ${landings
+        .map((l) => `${l.onto ?? "no branch recorded"}, ${l.landed} landed${l.pr === null ? "" : ` (pull request #${l.pr})`}`)
+        .join("; ")}.`,
+    cancelledCount: "Its tasks that were cancelled: they will not be done. They are listed with the finished work.",
+    openCount: "Its tasks not finished yet. They are listed first below: what resuming this session picks up.",
     ended:
       "How the session ended, as jkb recorded it: exited or cleared from inside Claude, closed, its process gone (found by a check, often after a rebuild), or you ended it here with End session.",
   },
@@ -140,7 +152,10 @@ export const EXPLAIN = {
     pr: "The pull request this branch lands through, as its tasks recorded it.",
     glyph: "● this session has claimed the task, so it is its work. ○ one of its agents works on it, and the session has not claimed it.",
     you: "Its current step is a decision only you can make under its strategy: approving its design, or landing it.",
-    landed: "Groups whose every task has landed, folded into one line.",
+    landed: "Tasks that have finished, landed or cancelled, folded away so the open work comes first. Open it to list them, one line each; a title opens that task.",
+    end: (end: string) =>
+      end === "cancelled" ? "Cancelled: this task will not be done." : "Landed: this task's work is in its landing branch.",
+    resume: "No agent works on this task now: the session that claimed it has ended. Resume this session and it picks the task up.",
     groupState:
       'Who is on this group\'s work: each agent working on one of its tasks, by role, with ← while it is in a tool call. ' +
       '"no implementer on it" or "no reviewer on it": a task is being built or reviewed, and no agent of this session works on it. ' +

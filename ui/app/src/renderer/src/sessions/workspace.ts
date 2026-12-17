@@ -397,11 +397,6 @@ export function finishedAgents<A extends Pick<AgentFacts, "agent_id" | "ended_ms
   return agents.filter((a) => a.agent_id !== null && (a.ended_ms ?? null) !== null).sort((a, b) => (b.ended_ms ?? 0) - (a.ended_ms ?? 0));
 }
 
-/** A hold as the header lists it: "title — phase". */
-export function holdLine(h: Pick<Hold, "title" | "phase" | "status">): string {
-  return `${h.title} — ${h.phase ?? h.status ?? "no phase"}`;
-}
-
 /** The holds the header shows before "+N", claimed first (bound-only ones dimmed). */
 export const HOLDS_SHOWN = 2;
 

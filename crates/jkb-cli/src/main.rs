@@ -1245,6 +1245,10 @@ enum TaskCmd {
     Add {
         #[arg(required = true, num_args = 1..)]
         text: Vec<String>,
+        /// The task's body, stored after its title (`-` reads it from stdin). The title is at most
+        /// 72 characters, after the quick-add modifiers are taken out; the detail goes here.
+        #[arg(long)]
+        body: Option<String>,
         /// Home the task in the ambient mount's backlog (`tasks/<mount>/.backlog`, e.g.
         /// `tasks/repos/jkb/.backlog`)
         /// instead of its inbox; filed in the same Open work › Inbox step. Outside a repo (with

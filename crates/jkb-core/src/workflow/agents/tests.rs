@@ -1088,7 +1088,12 @@ fn every_filing_instruction_names_a_step() {
             template(worker).contains("FOLLOW-UP <the uid of the task whose work found it>"),
             "{worker} reports its follow-ups"
         );
+        assert!(
+            template(worker).contains("one line of at most 72 characters"),
+            "{worker} states the title limit"
+        );
     }
+    assert_eq!(crate::task::MAX_TITLE_CHARS, 72, "the templates state 72");
     let coord = template("swarm-coordinator");
     let section = coord
         .split_once("FILING FOLLOW-UPS\n")
@@ -1098,8 +1103,25 @@ fn every_filing_instruction_names_a_step() {
         "place.step.uid",
         "--under step:inbox@",
         "swarm-settled={{run}}",
+        "at most 72 characters",
     ] {
         assert!(section.contains(needle), "FILING FOLLOW-UPS: {needle}");
+    }
+    // The summary is the title and everything else the body, on every filing line.
+    let filings: Vec<String> = logical_lines(section)
+        .into_iter()
+        .filter(|l| l.contains("jkb task add"))
+        .collect();
+    assert_eq!(filings.len(), 2, "{filings:?}");
+    for line in &filings {
+        assert!(
+            line.contains("--body \""),
+            "a filing line gives a body: {line}"
+        );
+        assert!(
+            line.contains("\"<summary> !p<n>"),
+            "the title is the summary alone: {line}"
+        );
     }
     let review = template("review-coordinator");
     assert!(review.contains("--backlog --under {{triage_step}}"));

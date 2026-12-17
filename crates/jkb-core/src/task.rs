@@ -84,14 +84,58 @@ impl Under {
     }
 }
 
+/// The longest title a task is given, in characters (Unicode scalar values, so a title in any script
+/// gets the same room): the conventional ceiling of a commit subject line. Anything longer belongs in
+/// the task's body. [`create`] holds every new task to it, and [`crate::item::edit_content`] every
+/// edit that changes a task's title; a title that already exists is never judged.
+pub const MAX_TITLE_CHARS: usize = 72;
+
+/// Where a new task's title comes from, which decides whether [`create`] holds it to
+/// [`MAX_TITLE_CHARS`]. The default is [`TitleSource::New`], so forgetting it gets the check, never the
+/// exemption.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TitleSource {
+    /// Written for this task now: held to [`MAX_TITLE_CHARS`].
+    #[default]
+    New,
+    /// Text that already exists outside jkb — a `tasks.md` line the user wrote, imported by file
+    /// sync. Refusing it would quarantine the whole file over a style rule, so it is not judged.
+    Existing,
+}
+
+/// Refuse a task title over [`MAX_TITLE_CHARS`]: the first non-blank line of `content`, counted in
+/// characters. The one check [`create`] and [`crate::item::edit_content`] make.
+///
+/// # Errors
+/// A validation error naming the limit and the length given, and that the rest belongs in the body.
+pub fn check_title(content: &str) -> Result<()> {
+    let n = item::first_nonblank(content).chars().count();
+    if n > MAX_TITLE_CHARS {
+        return Err(Error::Types(TypeError::Validation(format!(
+            "a task title of at most {MAX_TITLE_CHARS} characters ({n} given) — {TITLE_REFUSAL}"
+        ))));
+    }
+    Ok(())
+}
+
+/// How [`check_title`]'s refusal ends: what a surface looks for to add how a body is given there
+/// (the CLI's `--body`, MCP's `body` argument), so the refusal is worded once.
+pub const TITLE_REFUSAL: &str = "put the rest in the task's body";
+
 /// A specification for creating a task. Build it directly (fields are public) or via
 /// [`NewTask::new`] / [`NewTask::from_quick_add`] for sane defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewTask {
     /// Stable string identity (e.g. `task:fix-flaky-test`).
     pub uid: String,
-    /// The task's title, stored as the item's `content`.
+    /// The task's title, stored as the item's `content` — with [`NewTask::body`] after it when one is
+    /// given. Its first non-blank line is the title [`create`] holds to [`MAX_TITLE_CHARS`].
     pub title: String,
+    /// The task's body, stored after the title, separated as an append would be
+    /// ([`crate::item::body_separator`]). With a body, the title must be one line.
+    pub body: Option<String>,
+    /// Whether the title is held to [`MAX_TITLE_CHARS`] (default [`TitleSource::New`]: it is).
+    pub title_source: TitleSource,
     /// Optional priority (lower is more important; `!p1` is above `!p2`).
     pub priority: Option<i64>,
     /// Optional ISO due date (e.g. `2026-07-15`).
@@ -118,6 +162,8 @@ impl NewTask {
         Self {
             uid: uid.into(),
             title: title.into(),
+            body: None,
+            title_source: TitleSource::New,
             priority: None,
             due: None,
             home: DEFAULT_HOME.to_owned(),
@@ -143,6 +189,8 @@ impl NewTask {
         Self {
             uid: uid.into(),
             title: qa.title,
+            body: None,
+            title_source: TitleSource::New,
             priority: qa.priority,
             due: qa.due,
             home,
@@ -190,15 +238,38 @@ fn check_due(due: Option<&str>) -> Result<()> {
 ///
 /// The parent is settled before the task is written: an [`Under::Parent`] that is no plan step and
 /// no task under one is refused, as is an [`Under::Default`] with no step to fall back to. This is
-/// the one check every creator inherits; no caller makes it itself.
+/// the one check every creator inherits; no caller makes it itself. So is the title's: a
+/// [`TitleSource::New`] title over [`MAX_TITLE_CHARS`] is refused ([`check_title`]), as is a title of
+/// more than one line given with a body. A body is stored after the title, separated as an append
+/// would be ([`crate::item::body_separator`]).
 ///
 /// # Errors
-/// Returns a validation error if the parent is unplanned or none can be found, a named dependency
+/// Returns a validation error if the title is over [`MAX_TITLE_CHARS`] or is more than one line
+/// with a body, the parent is unplanned or none can be found, a named dependency
 /// uid does not exist or a dependency edge would create a cycle, or the due date is over
 /// [`MAX_DUE_BYTES`]; [`TypeError::NotFound`] for a parent that does not exist; otherwise a
 /// database error.
 pub fn create(conn: &Connection, meta: &WriteMeta, task: &NewTask) -> Result<ItemId> {
+    if task.title_source == TitleSource::New {
+        check_title(&task.title)?;
+    }
     check_due(task.due.as_deref())?;
+    let content = match &task.body {
+        Some(body) => {
+            let title = task.title.trim();
+            if title.contains('\n') {
+                return Err(Error::Types(TypeError::Validation(
+                    "a task title of one line when a body is given — the lines after the first \
+                     would become the start of the body"
+                        .to_owned(),
+                )));
+            }
+            let tasks_file =
+                binding::serializer_of_uri(conn, &task.binding, None)?.as_deref() == Some("tasks");
+            item::join_body(title, body, tasks_file)
+        }
+        None => task.title.clone(),
+    };
     let parent = match &task.under {
         Under::Parent(parent) => {
             check_parent(conn, *parent)?;
@@ -215,13 +286,7 @@ pub fn create(conn: &Connection, meta: &WriteMeta, task: &NewTask) -> Result<Ite
              VALUES (?1, 'task', ?2, ?3, ?4, ?5) RETURNING id",
         )?
         .query_row(
-            params![
-                task.uid,
-                task.title,
-                status.as_str(),
-                task.priority,
-                task.due
-            ],
+            params![task.uid, content, status.as_str(), task.priority, task.due],
             |row| row.get(0),
         )?;
     let item_id = ItemId::new(id);
@@ -2245,3 +2310,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "task_title_tests.rs"]
+mod title_tests;
