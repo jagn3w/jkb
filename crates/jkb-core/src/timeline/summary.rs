@@ -459,8 +459,21 @@ pub struct AgentFacts {
     pub task_title: Option<String>,
     /// A ticket of its is live now: it is making a tool call.
     pub live: bool,
-    /// Its newest event (Unix ms).
+    /// Its newest recorded step (Unix ms): a workflow move, review round, status transition or run
+    /// request it wrote. A subagent that reads and reports (a code reviewer) or has not yet made its
+    /// first write has none; [`Self::last_active_ms`] still says it is at work.
     pub last_event_ms: Option<i64>,
+    /// When a subagent was first seen (Unix ms): its start, else the first of its tool calls jkb
+    /// heard (`claude_session::SubagentActivity::started_at`). `None` for the main agent and for a
+    /// subagent jkb knows only from a binding or a run request.
+    #[serde(default)]
+    pub started_ms: Option<i64>,
+    /// The newest moment jkb recorded it at work (Unix ms): the later of its recorded activity
+    /// (`claude_session::SubagentActivity::last_active`, its start or its latest resume — jkb does not
+    /// record each tool call) and [`Self::last_event_ms`]; the main agent's is its newest step. Set
+    /// for every subagent jkb heard start, so a running one never reads as never active.
+    #[serde(default)]
+    pub last_active_ms: Option<i64>,
     /// When it finished (Unix ms), or `None` while it runs: a subagent's recorded end (its
     /// `SubagentStop`, or its session's last process end, `claude_session::end_open_subagents`)
     /// unless it was active again after it (`claude_session::subagent_active`), else its session's
@@ -997,6 +1010,8 @@ fn agents(
         task_title: None,
         live: live.iter().any(|l| l.agent_id.is_none()),
         last_event_ms: activity.main_newest(session),
+        started_ms: None,
+        last_active_ms: activity.main_newest(session),
         ended_ms: ends.session,
     }];
 
@@ -1038,7 +1053,11 @@ fn agents(
             .iter()
             .any(|l| l.agent_id.as_deref() == Some(agent.as_str()));
         let last_event_ms = activity.agent_newest(session, &agent);
+        let seen = ends.activity.get(&agent);
+        let last_active_ms = seen.map(|a| a.last_active).max(last_event_ms);
         out.push(AgentFacts {
+            started_ms: seen.map(|a| a.started_at),
+            last_active_ms,
             role_from: if role.is_some() { "agent_type" } else { "none" }.to_owned(),
             role: role.map(|r| r.as_str().to_owned()),
             grant: None,

@@ -847,6 +847,17 @@ const ROWS: &[Transition<TaskStatus, TaskEvent, TaskFacts, TaskEffect>] = &[
     },
 ];
 
+/// The statuses a task passes through when nothing goes back, in order: the lifecycle's main path,
+/// which the Workflows tab draws as its spine. Its last status is the success ending; every other
+/// settled status is a side ending. Each consecutive pair is an edge of [`machine`] (pinned by a
+/// test).
+pub const SPINE: &[TaskStatus] = &[
+    TaskStatus::Open,
+    TaskStatus::InProgress,
+    TaskStatus::NeedsReview,
+    TaskStatus::Done,
+];
+
 /// The task lifecycle.
 #[must_use]
 pub fn machine() -> TaskMachine {

@@ -1328,6 +1328,45 @@ fn a_started_subagent_is_listed_with_its_type_and_ends_with_its_session() {
     assert_eq!(running, [None], "only the main agent");
 }
 
+/// A subagent that started and has written nothing (a code reviewer reads and reports; an implementer
+/// before its first attested write) still says when it started and was last at work, so no running
+/// agent reads as never active; its last recorded step stays empty.
+#[test]
+fn a_started_silent_subagent_says_when_it_started_and_was_last_active() {
+    use crate::claude_session::{started_with_inbox, subagent_active, subagent_ended, Process};
+    let p = Process {
+        session: S1,
+        pid: "7",
+        instance: "h",
+    };
+    let db = db();
+    with(&db, move |c, m| {
+        started_with_inbox(c, m, &p, "/w", "startup", None, T0).unwrap();
+        subagent_active(c, m, S1, "quiet", Some("reviewer"), T0 + MIN).unwrap();
+        subagent_active(c, m, S1, "resumed", Some("implementer"), T0 + MIN).unwrap();
+        subagent_ended(c, m, S1, "resumed", T0 + 2 * MIN).unwrap();
+        subagent_active(c, m, S1, "resumed", None, T0 + 3 * MIN).unwrap();
+    });
+    let card = one(&db, hint(S1), Vec::new());
+    let find = |id: &str| {
+        card.agents
+            .iter()
+            .find(|a| a.agent_id.as_deref() == Some(id))
+            .unwrap()
+            .clone()
+    };
+    let quiet = find("quiet");
+    assert_eq!(quiet.last_event_ms, None);
+    assert_eq!(quiet.started_ms, Some(T0 + MIN));
+    assert_eq!(quiet.last_active_ms, Some(T0 + MIN));
+    let resumed = find("resumed");
+    assert_eq!(resumed.started_ms, Some(T0 + MIN));
+    assert_eq!(resumed.last_active_ms, Some(T0 + 3 * MIN));
+    let main = &card.agents[0];
+    assert_eq!(main.started_ms, None);
+    assert_eq!(main.last_active_ms, main.last_event_ms);
+}
+
 /// Activity is refused for a malformed session or an empty agent id, and pruned with its session.
 #[test]
 fn subagent_activity_is_checked_and_goes_with_its_session() {

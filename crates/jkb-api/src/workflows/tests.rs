@@ -353,6 +353,102 @@ fn the_graph_says_what_its_strategy_changes_from_the_default() {
     assert_eq!(default.changes_from_default, Vec::<String>::new());
 }
 
+/// Each machine names its main path (the spine the app draws), and each workflow state who makes its
+/// main-path move under the strategy and under the default.
+#[test]
+fn the_graph_names_its_spine_and_who_acts_on_it() {
+    let kb = Kb::new();
+    let graph = |r: Value| match ok(&kb.op, r) {
+        Response::WorkflowGraph { graph } => *graph,
+        other => panic!("{other:?}"),
+    };
+    for preset in jkb_core::workflow::strategy::PRESETS {
+        let g = graph(json!({ "op": "workflow.graph", "strategy": preset.name }));
+        let id = jkb_core::workflow::GraphId::parse(&g.graph).unwrap();
+        let phases: Vec<&str> = id.phases().iter().map(|p| p.as_str()).collect();
+        assert_eq!(g.workflow.spine, phases, "{}", preset.name);
+        let statuses: Vec<&str> = jkb_core::lifecycle::SPINE
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        assert_eq!(g.lifecycle.spine, statuses, "{}", preset.name);
+        // The success ending acts no further; the lifecycle machine names no actors.
+        let last = g
+            .workflow
+            .states
+            .iter()
+            .find(|s| s.name == "landed")
+            .unwrap();
+        assert!(last.actors.is_empty());
+        assert!(g.lifecycle.states.iter().all(|s| s.actors.is_empty()));
+    }
+    let actors = |g: &super::GraphView, state: &str| {
+        let s = g
+            .workflow
+            .states
+            .iter()
+            .find(|s| s.name == state)
+            .unwrap()
+            .clone();
+        (s.actors, s.default_actors)
+    };
+    let coordinated = graph(json!({ "op": "workflow.graph", "strategy": "coordinated" }));
+    let (now, default) = actors(&coordinated, "design_review");
+    assert!(now.contains(&"coordinator".to_owned()), "{now:?}");
+    assert!(!default.contains(&"coordinator".to_owned()), "{default:?}");
+    // An observation's move is made by the phase's next actor: review passes on the reviewer's round.
+    let (review, review_default) = actors(&coordinated, "review");
+    assert_eq!(review, vec!["reviewer"]);
+    assert_eq!(review, review_default);
+    // Off the spine, no one makes a main-path move.
+    let (systemic, _) = actors(&coordinated, "systemic_review");
+    assert!(systemic.is_empty());
+}
+
+/// `workflow.graph` draws one exact version of a definition, so the version a pinned task runs can
+/// be drawn after a newer one is defined; a bare name is the newest.
+#[test]
+fn the_graph_draws_an_exact_version_and_a_bare_name_is_the_newest() {
+    let kb = Kb::new();
+    let graph = |r: Value| match ok(&kb.op, r) {
+        Response::WorkflowGraph { graph } => *graph,
+        other => panic!("{other:?}"),
+    };
+    let define = |approvers: Value| {
+        ok(
+            &kb.op,
+            json!({ "op": "workflow.define", "name": "mine", "describe": "Mine.",
+                    "spec": { "graph": "design-gate",
+                              "toggles": { "approves_design": approvers } } }),
+        );
+    };
+    define(json!(["operator"]));
+    define(json!(["operator", "coordinator"]));
+    let approvers = |g: &super::GraphView| {
+        g.workflow
+            .transitions
+            .iter()
+            .find(|t| t.from == "design_review" && t.event == "approve_design")
+            .unwrap()
+            .roles
+            .clone()
+    };
+    let v1 = graph(json!({ "op": "workflow.graph", "strategy": "mine@1" }));
+    assert_eq!(v1.strategy, "mine@1");
+    assert_eq!(approvers(&v1), vec!["operator"]);
+    let newest = graph(json!({ "op": "workflow.graph", "strategy": "mine" }));
+    assert_eq!(newest.strategy, "mine@2");
+    assert_eq!(approvers(&newest), vec!["operator", "coordinator"]);
+    let exact = graph(json!({ "op": "workflow.graph", "strategy": "mine@2" }));
+    assert_eq!(exact.strategy, "mine@2");
+    let e = call(
+        &kb.op,
+        json!({ "op": "workflow.graph", "strategy": "mine@3" }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+}
+
 /// A stored `default` this jkb cannot read (a newer jkb's spec) leaves the diff unknown for a named
 /// strategy and a pinned task, whose machines do not need it; the default's own graph is refused.
 #[test]

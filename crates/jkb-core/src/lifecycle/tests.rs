@@ -10,7 +10,24 @@
 use jkb_fsm::{Acceptance, Event, Fact, Machine, Outcome, Reconciliation, State, Verdict};
 use jkb_types::{AgentId, TaskStatus};
 
-use super::{apply, machine, reconcile, TaskEffect, TaskEvent, TaskFacts};
+use super::{apply, machine, reconcile, TaskEffect, TaskEvent, TaskFacts, SPINE};
+
+#[test]
+fn the_spine_is_a_walk_of_the_machine_from_its_initial_status() {
+    let m = machine();
+    assert_eq!(SPINE.first(), Some(&m.initial));
+    assert_eq!(SPINE.last(), Some(&TaskStatus::Done));
+    for pair in SPINE.windows(2) {
+        assert!(
+            m.transitions.iter().any(
+                |t| t.from == pair[0] && matches!(t.to, jkb_fsm::Dest::To(to) if to == pair[1])
+            ),
+            "no edge {:?} -> {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+}
 
 fn agent(id: &str) -> AgentId {
     AgentId::agent(id)
