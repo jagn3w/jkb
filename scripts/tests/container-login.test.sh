@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fast-tier-paths: .container/*
+# fast-tier-paths: .container/* scripts/auto-mode-posture.json scripts/auto-mode.sh scripts/link-claude-memory.sh
 # `dc_persist_login` (.container/lib.sh): carrying the container's Claude login into the state
 # volume after Claude Code has replaced the link with a regular file.
 #

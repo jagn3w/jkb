@@ -81,15 +81,25 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 # names the copy. JKB_CHECK_BIN is a name only this gate sets: the shell tests must not adopt an
 # ambient JKB_BIN built from some other checkout. JKB_REQUIRE_BUILT_JKB makes a missing binary a
 # failure there.
-gate_bin_dir="$(mktemp -d)"
-trap 'rm -rf "$gate_bin_dir"' EXIT
-JKB_CHECK_BIN="$gate_bin_dir/jkb"
+#
+# The same private directory holds the run's ledger (lib.sh's gate_init), which every step records
+# into, whatever process it runs in.
+gate_run_dir="$(mktemp -d)"
+trap 'rm -rf "$gate_run_dir"' EXIT
+gate_init "$gate_run_dir"
+JKB_CHECK_BIN="$gate_run_dir/jkb"
 JKB_REQUIRE_BUILT_JKB=1
 export JKB_CHECK_BIN JKB_REQUIRE_BUILT_JKB
 
 # --- what the fast tier covers ---------------------------------------------------------------------
 # changed: every path the change touches since the merge-base. crates: the workspace crates it
-# reaches (the ones holding a changed path, and every crate depending on those), `ALL`, or nothing.
+# reaches (the ones holding a changed path, every crate depending on those, and the crates whose
+# tests scan every crate), `ALL` (any path outside crates/ that a crate might read), or nothing.
+# container_inputs: what the container and self-test group reads (lib.sh's gate_container_inputs).
+container_inputs=()
+while IFS= read -r p; do
+    [ -n "$p" ] && container_inputs+=("$p")
+done <<<"$(gate_container_inputs "$root")"
 changed=()
 crates=""
 if [ "$mode" = fast ]; then
@@ -117,12 +127,14 @@ if [ "$mode" = fast ]; then
     [ "$crates" != ALL ] || echo "   ALL"
 fi
 
-# changed_under <prefix>… — whether the fast tier's change touches a path under any <prefix>.
+# changed_under <prefix>… — whether the fast tier's change touches <prefix> itself or a path under it
+# (a trailing `/` on <prefix> is optional).
 changed_under() {
     local p prefix
     for p in ${changed[@]+"${changed[@]}"}; do
         for prefix in "$@"; do
-            case "$p" in "$prefix"*) return 0 ;; esac
+            prefix="${prefix%/}"
+            case "$p" in "$prefix" | "$prefix"/*) return 0 ;; esac
         done
     done
     return 1
@@ -295,7 +307,7 @@ step_ui() {
 # The static container and self-test group runs in the fast tier only when the change touches what
 # it checks.
 container_group_unchanged() {
-    [ "$mode" = fast ] && ! changed_under .container/ scripts/ .claude/
+    [ "$mode" = fast ] && ! changed_under "${container_inputs[@]}"
 }
 
 # The auto-mode posture (design D48) is committed data that a script consumes, so it is part of the
@@ -303,7 +315,7 @@ container_group_unchanged() {
 # generate their drift cases FROM the posture file, so a key added there is covered without anyone
 # remembering to add a case.
 step_auto_mode() {
-    ! container_group_unchanged || gate_skip "nothing under .container/, scripts/ or .claude/ changed"
+    ! container_group_unchanged || gate_skip "nothing this group reads changed (lib.sh gate_container_inputs)"
     command -v jq >/dev/null 2>&1 || gate_skip "jq not installed — 'brew install jq'; CI runs this gate"
     "$root/scripts/auto-mode-test.sh"
 }
@@ -323,7 +335,7 @@ step_auto_mode() {
 # line: check-config.sh reads that list out of this file to hold it equal to ci.yml's, and
 # mutate-config.sh drops lines of exactly that spelling to prove the comparison can fail.
 step_container_config() {
-    ! container_group_unchanged || gate_skip "nothing under .container/, scripts/ or .claude/ changed"
+    ! container_group_unchanged || gate_skip "nothing this group reads changed (lib.sh gate_container_inputs)"
     command -v jq >/dev/null 2>&1 || gate_skip "jq not installed — 'brew install jq'; CI runs these gates"
     "$(dirname "$0")/../.container/check-config.sh"
     # ...and every assertion in it, watched failing. check-config.sh had no such harness while
@@ -365,7 +377,7 @@ step_container_config() {
 # drift, a hand-edit, or unattributable, plus the digest extractor against both artifact formats it
 # has to read. Outside the jq group: it reads no container.json.
 step_check_drift() {
-    ! container_group_unchanged || gate_skip "nothing under .container/, scripts/ or .claude/ changed"
+    ! container_group_unchanged || gate_skip "nothing this group reads changed (lib.sh gate_container_inputs)"
     "$(dirname "$0")/../.container/check-drift.sh" --self-test
 }
 
@@ -374,7 +386,7 @@ step_check_drift() {
 # security policy. Guarded on python3, which drives its fixtures: a fact about the machine is a NAMED
 # skip rather than a red gate. CI always has python3, so a local skip never becomes a CI skip.
 step_apparmor() {
-    ! container_group_unchanged || gate_skip "nothing under .container/, scripts/ or .claude/ changed"
+    ! container_group_unchanged || gate_skip "nothing this group reads changed (lib.sh gate_container_inputs)"
     command -v python3 >/dev/null 2>&1 || gate_skip "python3 not installed; CI runs this gate"
     "$(dirname "$0")/../.container/generate-apparmor.sh" --self-test
 }
@@ -386,7 +398,7 @@ step_apparmor() {
 # PATH: the self-test's program rows run the sweep with its real-run PATH pin (/usr/bin:/bin), so a
 # Homebrew or nix jq passed a `command -v` gate and then five rows failed (review round 11).
 step_sweep() {
-    ! container_group_unchanged || gate_skip "nothing under .container/, scripts/ or .claude/ changed"
+    ! container_group_unchanged || gate_skip "nothing this group reads changed (lib.sh gate_container_inputs)"
     [ -x /usr/bin/jq ] || [ -x /bin/jq ] \
         || gate_skip "no jq in /usr/bin or /bin, where the sweep's pinned PATH looks; CI runs this gate"
     "$(dirname "$0")/../.container/sweep-transcripts.sh" --self-test
@@ -396,7 +408,7 @@ step_sweep() {
 # encoding and its migration step is the only thing here that can lose a file, so both are exercised
 # against a scratch HOME. No container, no Docker, no network, and no container.json.
 step_memory_link() {
-    ! container_group_unchanged || gate_skip "nothing under .container/, scripts/ or .claude/ changed"
+    ! container_group_unchanged || gate_skip "nothing this group reads changed (lib.sh gate_container_inputs)"
     "$root/scripts/link-claude-memory.sh" --self-test
 }
 

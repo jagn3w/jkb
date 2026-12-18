@@ -326,7 +326,9 @@ case17() {
 
 # --- 18. gate_affected_crates: a change, and every crate depending on it -----------------------
 # A fixture shaped like this workspace: types; core on types; index on types with a DEV edge to core;
-# cli on index; and core-extra, whose directory shares core's prefix.
+# cli on index; and core-extra, whose directory shares core's prefix. jkb-core's tests scan every
+# crate, so it joins every non-empty selection; any path outside crates/ that a crate might read
+# makes the selection ALL.
 case18() {
     local m="$work/meta18.json" bad="" got
     cat >"$m" <<'META'
@@ -345,15 +347,28 @@ META
         got="$(gate_affected_crates "$@" <"$m" 2>/dev/null | tr '\n' ' ')"
         [ "$got" = "$want" ] || bad="$bad [$*: got '$got', wanted '$want']"
     }
-    expect "jkb-cli " crates/jkb-cli/src/main.rs
+    expect "jkb-cli jkb-core " crates/jkb-cli/src/main.rs
     expect "jkb-cli jkb-core jkb-index jkb-types " crates/jkb-types/src/lib.rs
     expect "jkb-cli jkb-core jkb-index " crates/jkb-core/src/item.rs
-    expect "jkb-core-extra " crates/jkb-core-extra/src/lib.rs
-    expect "jkb-cli jkb-core-extra " crates/jkb-cli/src/main.rs crates/jkb-core-extra/x.rs docs/y.md
+    expect "jkb-core jkb-core-extra " crates/jkb-core-extra/src/lib.rs
+    expect "jkb-cli jkb-core jkb-core-extra " crates/jkb-cli/src/main.rs crates/jkb-core-extra/x.rs docs/y.md
     expect "ALL " Cargo.lock
     expect "ALL " crates/jkb-cli/src/main.rs .cargo/config.toml
     expect "ALL " crates/jkb-gone/x.rs
-    expect "" docs/x.md scripts/check.sh ui/app/x.ts
+    # Paths crate tests read, through include_str! or the manifest directory: never "nothing".
+    expect "ALL " .claude/commands/review.md
+    expect "ALL " scripts/setup.sh
+    expect "ALL " AGENTS.md
+    expect "ALL " ui/core/test/fixtures/board-wire.json
+    expect "ALL " .container/sweep-transcripts.sh
+    expect "ALL " docs/x.md scripts/check.sh
+    # Only the prefixes no crate reads select nothing.
+    expect "" docs/x.md .github/workflows/ci.yml macos/notifier/main.swift
+    got="$(gate_affected_crates crates/jkb-cli/src/main.rs <"$m" 2>&1 >/dev/null)"
+    case "$got" in
+        *"jkb-cli (changed)"*"jkb-core (scans every crate's sources)"*) ;;
+        *) bad="$bad [the scanner's reason: '$got']" ;;
+    esac
     got="$(gate_affected_crates crates/jkb-core/src/item.rs <"$m" 2>&1 >/dev/null)"
     case "$got" in
         *"jkb-core (changed)"*"jkb-index (depends on jkb-core)"*) ;;
@@ -365,7 +380,7 @@ META
     grep -q 'jq not found: every crate treated as affected' "$work/nojq.err" \
         || bad="$bad [without jq it did not say so: $(cat "$work/nojq.err")]"
     if [ -z "$bad" ]; then
-        ok "gate_affected_crates: a change and its reverse dependencies; workspace files, unknown crates and no jq mean ALL"
+        ok "gate_affected_crates: a change, its reverse dependencies and the every-crate scanner; any read path outside crates/, unknown crates and no jq mean ALL"
     else
         fail "gate affected" "$bad"
     fi
@@ -408,11 +423,20 @@ case19() {
 # it. gate_step is driven here under `set -e`, as check.sh runs it: a failing step first, then a
 # passing one, one needing the failed one, and a skipping one. Remove the continue-on-failure from
 # gate_step (return the step's status) and the steps after the first are never reached.
+#
+# _gate_run <dir> <script> — run <script> in a fresh shell with lib.sh sourced and a ledger opened
+# in <dir>, its stdout and status the case's to judge.
+_gate_run() {
+    local d="$1"
+    rm -rf "$d"
+    mkdir -p "$d"
+    bash -c '. "$1/scripts/lib.sh"; gate_init "$2"; eval "$3"' _ "$repo_root" "$d" "$2" 2>/dev/null
+}
+
 case20() {
-    local out rc bad=""
-    out="$(
+    local out rc bad="" form
+    out="$(_gate_run "$work/g20a" '
         set -e
-        _GATE_NAMES=(); _GATE_VERDICTS=(); _GATE_SECS=(); _GATE_DETAILS=()
         s_fail() { false; echo "after-false"; }
         s_pass() { echo "passing"; }
         s_skip() { gate_skip "a reason"; echo "after-skip"; }
@@ -420,8 +444,7 @@ case20() {
         gate_step "one" s_pass
         gate_step --needs build "needs build" s_pass
         gate_step "two" s_skip
-        gate_summary
-    )"
+        gate_summary')"
     rc=$?
     [ "$rc" = 1 ] || bad="$bad [exit $rc, wanted 1]"
     case "$out" in *"after-false"*) bad="$bad [a step ran on past its own failing command]" ;; esac
@@ -437,27 +460,58 @@ case20() {
         fail "gate runner: report-all" "$bad: $(printf '%s' "$out" | tr '\n' '|' | tail -c 600)"
     fi
 
-    out="$(
+    out="$(_gate_run "$work/g20b" '
         set -e
-        _GATE_NAMES=(); _GATE_VERDICTS=(); _GATE_SECS=(); _GATE_DETAILS=()
         s_pass() { :; }
         gate_step "a" s_pass
         gate_step --needs a "b" s_pass
-        gate_summary
-    )"
+        gate_summary')"
     rc=$?
     case "$rc:$out" in
         0:*"PASS  b"*"All checks passed.") ok "an all-passing run exits 0 and says All checks passed." ;;
         *) fail "gate runner: all pass" "rc=$rc: $out" ;;
     esac
 
-    out="$(
-        _GATE_NAMES=(); _GATE_VERDICTS=(); _GATE_SECS=(); _GATE_DETAILS=()
+    # A step's FAIL survives whatever process it ran in: the records are a file, not variables
+    # that die with a pipe's, a subshell's, a `$(…)`'s or a background job's copy of the shell.
+    bad=""
+    for form in 'gate_step "b" s_fail | cat' '( gate_step "b" s_fail )' \
+        'x="$(gate_step "b" s_fail)"' 'gate_step "b" s_fail & wait'; do
+        out="$(_gate_run "$work/g20c" "
+            set -e
+            s_fail() { false; }
+            s_pass() { :; }
+            gate_step \"a\" s_pass
+            $form
+            gate_summary")"
+        rc=$?
+        case "$rc:$out" in
+            1:*"FAIL  b"*"1 of 2 steps failed: b"*) ;;
+            *) bad="$bad [$form: rc=$rc: $(printf '%s' "$out" | tr '\n' '|' | tail -c 200)]" ;;
+        esac
+    done
+    if [ -z "$bad" ]; then
+        ok "a step failing in a pipe, a subshell, a \$(…) or a background job still fails the run"
+    else
+        fail "gate runner: lost result" "$bad"
+    fi
+
+    out="$(_gate_run "$work/g20d" '
         s_pass() { :; }
-        exec 2>/dev/null
+        gate_step "a" s_pass
+        _gate_line start killed-id "killed"
+        gate_summary')"
+    rc=$?
+    case "$rc:$out" in
+        1:*"FAIL  killed"*"started but never recorded a result"*)
+            ok "a step that started and never recorded a result is a failure" ;;
+        *) fail "gate runner: unfinished" "rc=$rc: $out" ;;
+    esac
+
+    out="$(_gate_run "$work/g20e" '
+        s_pass() { :; }
         if gate_step "in a condition" s_pass; then :; fi
-        gate_summary
-    )"
+        gate_summary')"
     rc=$?
     case "$rc:$out" in
         1:*"FAIL  in a condition"*"called inside a condition"*)
@@ -465,16 +519,21 @@ case20() {
         *) fail "gate runner: condition" "rc=$rc: $out" ;;
     esac
 
-    out="$(_GATE_NAMES=(); gate_summary 2>&1)"
+    out="$(_gate_run "$work/g20f" 'gate_summary')"
     rc=$?
     [ "$rc" = 1 ] && ok "a run of no steps is a failure" || fail "gate runner: empty" "rc=$rc: $out"
+    out="$(bash -c '. "$1/scripts/lib.sh"; s() { :; }; gate_step a s; echo "rc=$?"; gate_summary; echo "rc=$?"' \
+        _ "$repo_root" 2>/dev/null)"
+    case "$out" in
+        rc=1*rc=1) ok "with no ledger, gate_step refuses and gate_summary fails" ;;
+        *) fail "gate runner: no ledger" "$out" ;;
+    esac
     if (gate_skip "outside" >/dev/null 2>&1); then
         fail "gate runner: stray skip" "gate_skip outside a step returned 0"
     else
         ok "gate_skip outside a step is refused"
     fi
 }
-
 # --- 21. every suite names its fast-tier paths, spelled right -----------------------------------
 # A suite without the header always runs in the fast tier, and a misspelt header is no header: a
 # suite would silently become always-run, or never be selected for the paths it meant. So every
@@ -2288,10 +2347,142 @@ PROBE
         || fail "tmp names: fixed" "use mktemp, a \$\$, or a directory keyed by its owner instead:$bad"
 }
 
+
+# --- 22. what the fast tier's selection rests on ------------------------------------------------
+# gate_affected_crates makes every path outside crates/ select ALL, except the prefixes in
+# _GATE_UNREAD_BY_CRATES, which no crate may read. That exception is only safe while it is true, so
+# this case finds every read of a path outside crates/ in crates/' Rust and fails if one lands under
+# an exempt prefix: a test starting to read docs/ must take docs/ out of the list in the same change.
+#
+# A read is a string literal beginning `../`: an include_str!/include_bytes! literal resolves
+# against its file's directory, any other against the crate's manifest directory (every
+# `manifest_dir().join("../…")` in the tree). One that resolves to the repository root itself reads
+# paths it builds at run time, so every literal in that file whose first component names a
+# top-level entry of the repository counts as read too (that is how `CLAUDE.md` is found).
+#
+# _norm_path <path> — <path> with `.` and `..` components resolved, no leading or trailing `/`.
+_norm_path() {
+    local IFS=/ part out=()
+    for part in $1; do
+        case "$part" in
+            '' | .) ;;
+            ..) [ "${#out[@]}" -eq 0 ] || unset 'out[${#out[@]}-1]' ;;
+            *) out+=("$part") ;;
+        esac
+    done
+    printf '%s\n' "${out[*]}"
+}
+
+# _crate_outside_reads <repo root> — every path outside crates/ that crates/' Rust reads, one per
+# line, relative to <repo root>; the root itself never appears (its file's literals stand in).
+_crate_outside_reads() {
+    local root="$1" f crate_dir line lit base resolved top entries
+    entries=" $(cd "$root" && ls -A | tr '\n' ' ')"
+    while IFS= read -r f; do
+        crate_dir="${f#"$root"/}"
+        crate_dir="crates/$(cut -d/ -f2 <<<"${crate_dir#crates/}")"
+        while IFS= read -r line; do
+            while IFS= read -r lit; do
+                [ -n "$lit" ] || continue
+                lit="${lit#\"}"
+                lit="${lit%\"}"
+                case "$line" in
+                    *include_str!\(*|*include_bytes!\(*) base="$(dirname "${f#"$root"/}")" ;;
+                    *) base="$crate_dir" ;;
+                esac
+                resolved="$(_norm_path "$base/$lit")"
+                case "$resolved" in crates | crates/*) continue ;; esac
+                if [ -z "$resolved" ]; then
+                    grep -oE '"[^"]+"' "$f" | tr -d '"' | while IFS= read -r top; do
+                        case "$entries" in *" ${top%%/*} "*) _norm_path "$top" ;; esac
+                    done
+                else
+                    printf '%s\n' "$resolved"
+                fi
+            done <<<"$(grep -oE '"(\.\./)+[^"]*"|"\.\."' <<<"$line" || true)"
+        done <<<"$(grep -E '"(\.\./)+[^"]*"|"\.\."' "$f" | grep -vE '^[[:space:]]*//' || true)"
+    done <<<"$(find "$root/crates" -name '*.rs' -not -path '*/target/*')"
+}
+
+# _unread_violations <reads file> — each read under (or containing) an exempt prefix.
+_unread_violations() {
+    local r prefix
+    while IFS= read -r r; do
+        [ -n "$r" ] || continue
+        for prefix in $_GATE_UNREAD_BY_CRATES; do
+            prefix="${prefix%/}"
+            case "$r" in "$prefix" | "$prefix"/*) printf '%s (under %s/)\n' "$r" "$prefix" ;; esac
+            case "$prefix" in "$r"/*) printf '%s (contains %s/)\n' "$r" "$prefix" ;; esac
+        done
+    done <"$1"
+}
+
+case22() {
+    local reads="$work/reads22" probe="$work/probe22" bad="" want got scanners
+    # The detector, against a planted crate: an include_str! of docs/ from src/, a manifest-relative
+    # ui/ fixture, a path inside crates/ (not a read outside it), and a repository-root reader.
+    rm -rf "$probe"
+    mkdir -p "$probe/crates/x/src" "$probe/docs" "$probe/ui"
+    : >"$probe/CLAUDE.md"
+    cat >"$probe/crates/x/src/lib.rs" <<'RS'
+const A: &str = include_str!("../../../docs/x.md");
+fn f() { let p = manifest_dir().join("../../ui/fixture.json"); }
+fn g() { let p = manifest_dir().join("../other/src/lib.rs"); }
+// let commented = manifest_dir().join("../../commented.md");
+RS
+    cat >"$probe/crates/x/src/root.rs" <<'RS'
+fn h() { let root = manifest_dir().join("../.."); read(root.join("CLAUDE.md")); let s = "not a path"; }
+RS
+    got="$(_crate_outside_reads "$probe" | LC_ALL=C sort -u | tr '\n' ' ')"
+    want="CLAUDE.md docs/x.md ui/fixture.json "
+    [ "$got" = "$want" ] || {
+        fail "crate reads: detector" "the planted crate's reads came out as [$got], wanted [$want]"
+        return
+    }
+
+    _crate_outside_reads "$repo_root" | LC_ALL=C sort -u >"$reads"
+    for want in AGENTS.md CLAUDE.md scripts/setup.sh .claude/commands/review.md .container/sweep-transcripts.sh \
+        ui/core/test/fixtures/board-wire.json; do
+        grep -qxF "$want" "$reads" || bad="$bad [$want not found]"
+    done
+    if [ -n "$bad" ]; then
+        fail "crate reads: coverage" "reads every crate test is known to make were not found, so this \
+case asserts less than it says:$bad (found: $(tr '\n' ' ' <"$reads"))"
+    elif got="$(_unread_violations "$reads")" && [ -n "$got" ]; then
+        fail "crate reads: exempt prefix read" "these paths are read by crates/' Rust but sit under a \
+prefix _GATE_UNREAD_BY_CRATES (scripts/lib.sh) exempts, so a change to them would select no crate: \
+$(tr '\n' ' ' <<<"$got")— take the prefix out of the list"
+    else
+        ok "no crate reads a path under _GATE_UNREAD_BY_CRATES ($(grep -c . "$reads") outside reads checked)"
+    fi
+
+    # The crates whose tests walk every crate (`manifest_dir().join("..")`) are exactly
+    # _GATE_SCANS_EVERY_CRATE, which gate_affected_crates adds to every selection.
+    scanners="$(grep -rlE 'manifest_dir\(\)\.join\("\.\."\)' "$repo_root"/crates --include='*.rs' \
+        | sed "s#^$repo_root/crates/##; s#/.*##" | LC_ALL=C sort -u | tr '\n' ' ')"
+    if [ "$scanners" = "$_GATE_SCANS_EVERY_CRATE " ]; then
+        ok "the crates that scan every crate's sources are exactly _GATE_SCANS_EVERY_CRATE ($scanners)"
+    else
+        fail "crate reads: scanners" "crates walking manifest_dir().join(\"..\") are [$scanners] but \
+_GATE_SCANS_EVERY_CRATE in scripts/lib.sh is [$_GATE_SCANS_EVERY_CRATE]"
+    fi
+
+    # The container group's trigger paths include every input check-config.sh reads outside .container/.
+    got="$(gate_container_inputs "$repo_root" | tr '\n' ' ')"
+    bad=""
+    for want in .container/ .github/workflows/ci.yml crates/jkb-cli/src/transcripts.rs ui/vscode/package.json; do
+        case " $got" in *" $want "*) ;; *) bad="$bad $want" ;; esac
+    done
+    if [ -z "$bad" ]; then
+        ok "the container group triggers on every file its checks read outside .container/"
+    else
+        fail "container inputs" "gate_container_inputs is missing:$bad (it said: $got)"
+    fi
+}
 # ONE `run_cases`, because the harness requires the call to name every defined case — which is how
 # it catches a case written and never wired up.
 echo "==> scripts/*.sh: a reachable toolchain, and no pipe into a quiet grep"
 run_cases case0 case1 case2 case3 case4 case5 case6 case7 case8 case9 case10 case11 case12 case13 case14 \
-    case15 case16 case17 case18 case19 case20 case21
+    case15 case16 case17 case18 case19 case20 case21 case22
 
 finish

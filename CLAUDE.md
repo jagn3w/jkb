@@ -270,10 +270,12 @@ Raw `cargo build|test|clippy|fmt|check` is denied by a PreToolUse hook
   a reviewer runs the same command on the branch. Run it in the foreground (600000 ms timeout).
   It checks what the change since the merge-base with `--base` (default `$JKB_CHECK_BASE`, else
   `main`) can reach: shell syntax, rustfmt, default-features clippy and the tests (no doctests) of
-  the affected crates and every crate depending on them, the jkb build and the generated-docs
-  check, the shell suites whose `# fast-tier-paths:` header matches, and the ui and container
-  steps only when `ui/` or `.container/`/`scripts/`/`.claude/` changed. It prints the crates it
-  covered and why.
+  the affected crates, every crate depending on them and jkb-core (whose tests scan every crate),
+  the jkb build and the generated-docs check, the shell suites whose `# fast-tier-paths:` header
+  matches, and the ui and container steps only when what they read changed. Crate tests read files
+  outside `crates/` (`.claude/commands`, `scripts/setup.sh`, `AGENTS.md`, `ui/` fixtures), so any
+  change outside `crates/` except under `docs/`, `.github/` or `macos/` tests every crate. It
+  prints the crates it covered and why.
 - **The full gate, `./scripts/check.sh`**, is `jkb task land`'s, the operator's before a PR, and
   CI's (in its own jobs): everything, including `clippy --all-features`, doctests (their own
   step), `cargo deny` and the ui. The merge queue runs its own gate (build, every test including

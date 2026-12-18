@@ -2230,16 +2230,30 @@ def close($edges):
   end
 '
 
+# The paths outside crates/ that no crate reads, at build or test time. EVERY OTHER path outside
+# crates/ makes every crate affected: crate tests read .claude/commands/*.md, scripts/setup.sh,
+# AGENTS.md, ui/ fixtures and .container/sweep-transcripts.sh (several through include_str!), so a
+# hand-kept map from such paths to crates would be one more list that drifts. This list is kept
+# TINY instead, and dev-scripts.test.sh case22 greps crates/ for every read of a path outside it and
+# fails if one lands under a prefix here.
+_GATE_UNREAD_BY_CRATES="docs/ .github/ macos/"
+
+# The crates whose tests scan EVERY crate's sources (jkb-core's db.rs and lib.rs walk crates/), so a
+# change to any crate is a change they check. Added to every non-empty selection. dev-scripts.test.sh
+# case22 holds this equal to the crates that walk `manifest_dir().join("..")`.
+_GATE_SCANS_EVERY_CRATE="jkb-core"
+
 # gate_affected_crates <changed path>… — `cargo metadata --no-deps --format-version 1` on stdin;
 # prints the workspace crates the change reaches, one per line and sorted, or the single word `ALL`.
-# Nothing at all when no crate is reached (a docs- or scripts-only change). Each crate's reason
-# ("changed", or "depends on jkb-core") goes to stderr, so the caller shows what the tier covered.
+# Nothing at all when no crate is reached (a change only under the unread prefixes above). Each
+# crate's reason ("changed", "depends on jkb-core", "scans every crate's sources") goes to stderr,
+# so the caller shows what the tier covered.
 #
-# Fails toward more testing, never less: a workspace-wide file (the manifests, the toolchain pin,
-# the cargo, deny, clippy and rustfmt configuration), a path under crates/ that no member owns,
-# metadata jq cannot read, or no jq at all, each make it `ALL`.
+# Fails toward more testing, never less: any path outside crates/ that is not under an unread prefix
+# (the manifests and toolchain pin included), a path under crates/ that no member owns, metadata jq
+# cannot read, or no jq at all, each make it `ALL`.
 gate_affected_crates() {
-    local p out name why crate_paths=()
+    local p out name why prefix unread crate_paths=() names="" scanner
     if ! command -v jq >/dev/null 2>&1; then
         echo "   jq not found: every crate treated as affected" >&2
         echo ALL
@@ -2247,13 +2261,17 @@ gate_affected_crates() {
     fi
     for p in "$@"; do
         case "$p" in
-            Cargo.toml | Cargo.lock | rust-toolchain | rust-toolchain.toml | .cargo/* | deny.toml \
-                | clippy.toml | .clippy.toml | rustfmt.toml | .rustfmt.toml)
-                echo "   $p is workspace-wide: every crate treated as affected" >&2
-                echo ALL
-                return 0 ;;
-            crates/*) crate_paths+=("$p") ;;
+            crates/*) crate_paths+=("$p"); continue ;;
         esac
+        unread=""
+        for prefix in $_GATE_UNREAD_BY_CRATES; do
+            case "$p" in "$prefix"*) unread=1 ;; esac
+        done
+        if [ -z "$unread" ]; then
+            echo "   $p is outside crates/ and may be read by a crate's build or tests: every crate treated as affected" >&2
+            echo ALL
+            return 0
+        fi
     done
     [ "${#crate_paths[@]}" -gt 0 ] || return 0
     if ! out="$(jq -r --args "$_GATE_AFFECTED_JQ" "${crate_paths[@]}")"; then
@@ -2266,11 +2284,32 @@ gate_affected_crates() {
         echo ALL
         return 0
     fi
+    for scanner in $_GATE_SCANS_EVERY_CRATE; do
+        case "$(printf '\n%s' "$out" | cut -f1 | tr '\n' ' ') " in
+            *" $scanner "*) ;;
+            *) out="$out"$'\n'"$scanner"$'\t'"scans every crate's sources" ;;
+        esac
+    done
     while IFS=$'\t' read -r name why; do
         [ -n "$name" ] || continue
         printf '   %s (%s)\n' "$name" "$why" >&2
-        printf '%s\n' "$name"
+        names="$names$name"$'\n'
     done <<<"$out"
+    printf '%s' "$names" | LC_ALL=C sort
+}
+
+# gate_container_inputs <repo root> — the path prefixes whose change makes the fast tier run the
+# static container and self-test group, one per line: .container/, scripts/ and .claude/, plus every
+# file outside them that a .container/ script reads as `$here/../<path>` (check-config.sh reads
+# .github/workflows/ci.yml, crates/jkb-cli/src/transcripts.rs and ui/vscode/package.json). Derived
+# from the scripts, so a new input is covered the day a check starts reading it.
+gate_container_inputs() {
+    local root="$1" f
+    printf '%s\n' .container/ scripts/ .claude/
+    for f in "$root"/.container/*.sh; do
+        [ -f "$f" ] || continue
+        grep -oE '\$\{?here\}?/\.\./[A-Za-z0-9_./-]+' "$f" || true
+    done | sed -e 's#^[^/]*/\.\./##' -e 's#/*$##' | LC_ALL=C sort -u
 }
 
 # gate_select_suites <tests dir> <changed path>… — the `*.test.sh` files under <tests dir> the fast
@@ -2310,32 +2349,50 @@ gate_select_suites() {
     done
 }
 
-# The runner: gate_step runs one step and records it, gate_summary prints every step's verdict and
-# fails if any failed. It REPORTS EVERY STEP. The gate used to stop at its first failure under
-# `set -e`, so one failing doctest hid cargo-deny, the ui and every container check behind it, and
-# each of five doctest failures on 2026-12-18 cost a whole re-run to see what came next.
-_GATE_NAMES=()
-_GATE_VERDICTS=()
-_GATE_SECS=()
-_GATE_DETAILS=()
+# The runner: gate_init opens a run's ledger, gate_step runs one step and records it there, and
+# gate_summary prints every step's verdict and fails if any failed. It REPORTS EVERY STEP. The gate
+# used to stop at its first failure under `set -e`, so one failing doctest hid cargo-deny, the ui and
+# every container check behind it, and each of five doctest failures on 2026-12-18 cost a whole
+# re-run to see what came next.
+#
+# THE RECORDS ARE A FILE, not shell variables. Kept in bash arrays, a step run in a pipe, a subshell,
+# a `$(…)` or a background job recorded its FAIL in a copy of the arrays that died with it, and the
+# summary printed "All checks passed." over it. The ledger is one line per event, each appended by a
+# single short write (atomic under O_APPEND), so every process the run starts writes to the same
+# record. A step logs `start` before it runs and `end` after; one that started and never ended (its
+# shell was killed) is a FAILURE in the summary.
+#
+#   start <TAB> <id> <TAB> <name>
+#   end   <TAB> <id> <TAB> <PASS|FAIL|SKIP> <TAB> <seconds> <TAB> <detail>
+_GATE_LEDGER=""
 _GATE_SKIP_FILE=""
 
-# _gate_record <name> <verdict> <seconds> <detail>
-_gate_record() {
-    _GATE_NAMES+=("$1")
-    _GATE_VERDICTS+=("$2")
-    _GATE_SECS+=("$3")
-    _GATE_DETAILS+=("$4")
+# gate_init <dir> — start a run whose ledger lives in <dir> (the caller's private temp directory,
+# removed by its own EXIT trap). Every gate_step and gate_summary after it, in any process the
+# caller starts, records into and reads from that one file.
+gate_init() {
+    _GATE_LEDGER="$1/gate-ledger"
+    : >"$_GATE_LEDGER"
 }
 
-# _gate_verdict_of <name> — the verdict recorded for step <name>, or nothing if it never ran.
-_gate_verdict_of() {
-    local i=0 v=""
-    while [ "$i" -lt "${#_GATE_NAMES[@]}" ]; do
-        if [ "${_GATE_NAMES[$i]}" = "$1" ]; then v="${_GATE_VERDICTS[$i]}"; fi
-        i=$((i + 1))
+# _gate_line <field>… — append one ledger line; tabs and newlines inside a field become spaces.
+_gate_line() {
+    local f line=""
+    for f in "$@"; do
+        f="${f//$'\t'/ }"
+        f="${f//$'\n'/ }"
+        line="$line${line:+$'\t'}$f"
     done
-    [ -z "$v" ] || printf '%s\n' "$v"
+    printf '%s\n' "$line" >>"$_GATE_LEDGER"
+}
+
+# _gate_verdict_of <name> — the verdict last recorded for step <name>, or nothing if none ended.
+_gate_verdict_of() {
+    awk -F '\t' -v n="$1" '
+        $1 == "start" && $3 == n { want[$2] = 1 }
+        $1 == "end" && want[$2] { v = $3 }
+        END { if (v != "") print v }
+    ' "$_GATE_LEDGER"
 }
 
 # gate_skip <reason> — called INSIDE a step: end it, recorded as SKIP with <reason>. A skip is a
@@ -2354,7 +2411,7 @@ gate_skip() {
 # gate_step [--needs <step>] <name> <function> — announce <name>, run <function> in a subshell under
 # `set -euo pipefail` (so a step of several commands still stops at its own first failure), stream
 # its output, and record PASS, FAIL (with the exit status) or SKIP (with gate_skip's reason) and the
-# elapsed seconds. Always returns 0: the next step runs whatever this one did.
+# elapsed seconds in the ledger. Always returns 0: the next step runs whatever this one did.
 #
 # --needs: a step that uses an earlier step's result (the jkb binary the build step made) is not run
 # when that step did not pass, and is recorded as a FAILURE, never a skip, so a broken build can
@@ -2365,19 +2422,25 @@ gate_skip() {
 # report the status of its LAST command. That is detected rather than only documented: a step
 # started there is not run and is recorded as FAIL.
 gate_step() {
-    local needs="" name fn rc start had_e="" dep skip_reason
+    local needs="" name fn rc start had_e="" dep skip_reason id
     if [ "${1:-}" = --needs ]; then
         needs="$2"
         shift 2
     fi
     name="$1"
     fn="$2"
+    if [ -z "$_GATE_LEDGER" ] || [ ! -f "$_GATE_LEDGER" ]; then
+        echo "gate_step: no ledger: call gate_init <dir> first; step '$name' not run" >&2
+        return 1
+    fi
     echo "==> $name"
+    id="$$.${BASHPID:-0}.$RANDOM.$RANDOM.$SECONDS"
+    _gate_line start "$id" "$name"
     case "$-" in *e*) had_e=1; set +e ;; esac
     ( set -e; false; exit 0 )
     if [ "$?" -eq 0 ]; then
         echo "   (not run: gate_step was called inside a condition, where set -e cannot stop a failing step)" >&2
-        _gate_record "$name" FAIL 0 "not run: gate_step called inside a condition"
+        _gate_line end "$id" FAIL 0 "not run: gate_step called inside a condition"
         [ -z "$had_e" ] || set -e
         return 0
     fi
@@ -2385,13 +2448,13 @@ gate_step() {
         dep="$(_gate_verdict_of "$needs")"
         if [ "$dep" != PASS ]; then
             echo "   (not run: needs $needs, which ${dep:+did not pass}${dep:-never ran})"
-            _gate_record "$name" FAIL 0 "not run: needs $needs, which failed"
+            _gate_line end "$id" FAIL 0 "not run: needs $needs, which failed"
             [ -z "$had_e" ] || set -e
             return 0
         fi
     fi
     if ! _GATE_SKIP_FILE="$(mktemp)"; then
-        _gate_record "$name" FAIL 0 "mktemp failed"
+        _gate_line end "$id" FAIL 0 "mktemp failed"
         [ -z "$had_e" ] || set -e
         return 0
     fi
@@ -2402,42 +2465,49 @@ gate_step() {
     rm -f "$_GATE_SKIP_FILE"
     _GATE_SKIP_FILE=""
     if [ "$rc" -ne 0 ]; then
-        _gate_record "$name" FAIL "$((SECONDS - start))" "exit $rc"
+        _gate_line end "$id" FAIL "$((SECONDS - start))" "exit $rc"
     elif [ -n "$skip_reason" ]; then
-        _gate_record "$name" SKIP "$((SECONDS - start))" "$skip_reason"
+        _gate_line end "$id" SKIP "$((SECONDS - start))" "$skip_reason"
     else
-        _gate_record "$name" PASS "$((SECONDS - start))" ""
+        _gate_line end "$id" PASS "$((SECONDS - start))" ""
     fi
     [ -z "$had_e" ] || set -e
     return 0
 }
 
-# gate_summary [<passed line>] — a table of every step recorded, `PASS|FAIL|SKIP  <name>  <s>s`,
-# then <passed line> (default "All checks passed.") and 0 when none failed, or "N of M steps
-# failed: …" and 1. No steps at all is a failure: a runner that ran nothing must not read as one
-# that passed.
+# gate_summary [<passed line>] — a table of every step in the ledger, in the order they started,
+# `PASS|FAIL|SKIP  <name>  <s>s`, then <passed line> (default "All checks passed.") and 0 when none
+# failed, or "N of M steps failed: …" and 1. A step that started and never ended is a FAIL. No ledger,
+# or no steps in it, is a failure: a runner that ran nothing must not read as one that passed.
 gate_summary() {
-    local ok_line="${1:-All checks passed.}" i=0 n="${#_GATE_NAMES[@]}" failed=0 names="" detail
+    local ok_line="${1:-All checks passed.}" table
     echo
     echo "==> summary"
-    while [ "$i" -lt "$n" ]; do
-        detail="${_GATE_DETAILS[$i]}"
-        printf '%-4s  %-44s %5ss%s\n' "${_GATE_VERDICTS[$i]}" "${_GATE_NAMES[$i]}" \
-            "${_GATE_SECS[$i]}" "${detail:+  ($detail)}"
-        if [ "${_GATE_VERDICTS[$i]}" = FAIL ]; then
-            failed=$((failed + 1))
-            names="$names${names:+, }${_GATE_NAMES[$i]}"
-        fi
-        i=$((i + 1))
-    done
-    if [ "$n" -eq 0 ]; then
-        echo "no steps ran: this gate is broken, not idle" >&2
+    if [ -z "$_GATE_LEDGER" ] || [ ! -f "$_GATE_LEDGER" ]; then
+        echo "no gate ledger: this gate is broken, not idle" >&2
         return 1
     fi
-    if [ "$failed" -gt 0 ]; then
-        echo "$failed of $n steps failed: $names"
+    if ! table="$(awk -F '\t' '
+        $1 == "start" { order[++n] = $2; name[$2] = $3 }
+        $1 == "end" { verdict[$2] = $3; secs[$2] = $4; detail[$2] = $5 }
+        END {
+            failed = 0; names = ""
+            for (i = 1; i <= n; i++) {
+                id = order[i]
+                if (!(id in verdict)) {
+                    verdict[id] = "FAIL"; secs[id] = "?"; detail[id] = "started but never recorded a result"
+                }
+                d = detail[id] == "" ? "" : "  (" detail[id] ")"
+                printf "%-4s  %-44s %5ss%s\n", verdict[id], name[id], secs[id], d
+                if (verdict[id] == "FAIL") { failed++; names = names (names == "" ? "" : ", ") name[id] }
+            }
+            if (n == 0) { print "no steps ran: this gate is broken, not idle"; exit 1 }
+            if (failed > 0) { printf "%d of %d steps failed: %s\n", failed, n, names; exit 1 }
+        }' "$_GATE_LEDGER")"; then
+        printf '%s\n' "$table"
         return 1
     fi
+    printf '%s\n' "$table"
     echo "$ok_line"
     return 0
 }
