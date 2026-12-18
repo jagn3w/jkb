@@ -5017,3 +5017,88 @@ fn a_tasks_import_leaves_a_findings_found_in_edge_alone() {
     assert_eq!(report.count(Outcome::Failed), 0, "{:?}", report.results);
     assert_eq!(edges(&db), [t], "the import left the edge");
 }
+
+/// An import-only mount never writes its file: a task file with no `^id`s is imported with the ids
+/// its parse mints, left byte-for-byte as it was, and the next sync finds it up to date rather than
+/// changed — the minted ids are deterministic, so the unstamped file parses to the same items.
+#[test]
+fn an_import_only_mount_never_stamps_ids_into_its_file() {
+    let dir = real_tempdir();
+    let file = dir.path().join("tasks.md");
+    let text = "## Backend\n\n- [ ] Build the API\n- [x] Pick a database\n";
+    fs::write(&file, text).unwrap();
+    let db = Db::open_in_memory().unwrap();
+    db.write_txn("t", |c, m| plan::triage_step(c, m, "x").map(|_| ()))
+        .unwrap();
+    mount_dir(
+        &db,
+        "repos/x/plan",
+        dir.path(),
+        SyncMode::Import,
+        "tasks",
+        Some("tasks.md"),
+        None,
+        ConflictPolicy::Manual,
+    );
+    let first = sync(&db, "repos/x/plan").unwrap();
+    assert_eq!(first.count(Outcome::Created), 1, "{:?}", first.results);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        text,
+        "the import wrote the file"
+    );
+    for _ in 0..2 {
+        let again = sync(&db, "repos/x/plan").unwrap();
+        assert!(again.conflicts().is_empty(), "{:?}", again.results);
+        assert_eq!(again.count(Outcome::UpToDate), 1, "{:?}", again.results);
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    }
+}
+
+/// A mount nested below another is the only one that reconciles its files: a repo's root `document`
+/// mount over a checkout holding a `tasks` mount further down neither imports the task file as a
+/// document nor reports it as a conflict on every sync.
+#[test]
+fn a_nested_mount_s_file_is_not_reconciled_by_the_mount_above_it() {
+    let dir = real_tempdir();
+    fs::write(dir.path().join("README.md"), "# X\n").unwrap();
+    fs::create_dir_all(dir.path().join("design")).unwrap();
+    let file = dir.path().join("design/tasks.md");
+    let text = "## Backend\n\n- [ ] Build the API\n";
+    fs::write(&file, text).unwrap();
+    let db = Db::open_in_memory().unwrap();
+    db.write_txn("t", |c, m| plan::triage_step(c, m, "x").map(|_| ()))
+        .unwrap();
+    mount_dir(
+        &db,
+        "repos/x",
+        dir.path(),
+        SyncMode::Import,
+        "document",
+        Some("{README.md,docs/**/*.md}"),
+        None,
+        ConflictPolicy::Manual,
+    );
+    mount_dir(
+        &db,
+        "repos/x/design",
+        &dir.path().join("design"),
+        SyncMode::Import,
+        "tasks",
+        Some("tasks.md"),
+        None,
+        ConflictPolicy::Manual,
+    );
+    for _ in 0..2 {
+        let root = sync(&db, "repos/x").unwrap();
+        assert!(root.conflicts().is_empty(), "{:?}", root.results);
+        assert!(
+            root.results.iter().all(|r| r.path != file),
+            "the root mount reconciled the nested task file: {:?}",
+            root.results
+        );
+        let nested = sync(&db, "repos/x/design").unwrap();
+        assert!(nested.conflicts().is_empty(), "{:?}", nested.results);
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
+}

@@ -1136,11 +1136,38 @@ fn discover(db: &Db, ctx: &Ctx, filter: &Filter) -> Result<Vec<PathBuf>> {
 ///
 /// Deduplicated per file, not per binding: the `tasks` serializer binds one uri per checkbox
 /// line, so a file with 262 tasks yielded 262 identical paths to whatever came next.
+///
+/// A file whose items a **nested** mount owns (homed in a mount namespace below this one) is that
+/// mount's, not this one's: a repo's root `document` mount over a checkout holding a `tasks` mount
+/// further down would otherwise reconcile the task file with the wrong serializer on every sync and
+/// report it as a conflict.
 fn bound_paths(db: &Db, ctx: &Ctx) -> Result<BTreeSet<PathBuf>> {
     let mount_ns = ctx.mount_ns.clone();
     Ok(db.read(move |conn| {
+        let below = format!("{mount_ns}/");
+        let nested: Vec<String> = mount::all_paths(conn)?
+            .into_iter()
+            .filter(|p| p.starts_with(&below))
+            .collect();
+        let owned_below = |ns: &str| {
+            nested.iter().any(|m| {
+                ns == m
+                    || ns
+                        .strip_prefix(m.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+            })
+        };
         let mut out = BTreeSet::new();
         for uri in binding::synced_uris_under(conn, &mount_ns)? {
+            if !nested.is_empty() {
+                let home = match binding::item_for_uri(conn, &uri)? {
+                    Some(id) => item::primary_namespace(conn, id)?,
+                    None => None,
+                };
+                if home.as_deref().is_some_and(owned_below) {
+                    continue;
+                }
+            }
             if let Some(path) = binding::file_of(conn, &uri)? {
                 out.insert(PathBuf::from(path));
             }
@@ -1522,8 +1549,8 @@ fn resolve_serializer(
     Ok((name, serializer))
 }
 
-/// Import `doc` into the KB, write the canonical rendered bytes back if they differ
-/// from what is on disk (persisting minted `^ids`), and record the base + journal.
+/// Import `doc` into the KB, write the canonical rendered bytes back if they differ from what is
+/// on disk (persisting minted `^ids`) when the mount exports, and record the base + journal.
 #[allow(clippy::too_many_arguments)]
 fn finish_import(
     conn: &Connection,
@@ -1548,8 +1575,12 @@ fn finish_import(
     }
     let Applied { items, doc } = apply_doc(conn, meta, f, doc)?;
     let rendered = serializer.render(&doc)?;
-    // Persist identity / normalization back to disk (the rendered form is authoritative).
-    if rendered != disk_bytes {
+    // Persist identity / normalization back to disk (the rendered form is authoritative) — on a
+    // mount that writes its files. An import-only mount never does: its file is the disk's, and
+    // stamping minted `^id`s into a tracked file is an unreviewed change to someone's repository
+    // (repo onboarding mounts task files import-only for exactly that). The ids a parse mints are
+    // deterministic, so the next parse of the unstamped file finds the same items.
+    if rendered != disk_bytes && ctx.exports() {
         // `snapshot`, not `Some(disk_bytes)`: they differ exactly when the file was absent,
         // where the first says "expect nothing there" and the second "expect an empty file".
         // Constructing a snapshot at the call site is what this refactor exists to stop.
