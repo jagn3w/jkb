@@ -1,6 +1,6 @@
 //! `jkb onboard` end to end, over a temp database and a temp checkout: the preview writes nothing,
-//! the setup writes nothing into the checkout but an imported task file's `^id` stamps, once, the
-//! repo key's resolution and refusals, task-file mounts,
+//! the setup writes nothing into the checkout, the repo key's resolution and refusals, the root
+//! mount beside a mount already under the checkout,
 //! the root found without git, remote mode, `onboard new`, and the inventory's facts.
 
 use std::collections::BTreeMap;
@@ -133,42 +133,6 @@ fn hashes(dir: &Path) -> BTreeMap<String, String> {
     out
 }
 
-/// Assert the checkout at `repo` is `before` byte for byte, but for `task_file`, whose every line is
-/// the line it was with at most a ` ^<id>` appended — and every checkbox line carries one. Answers the
-/// stamped task file.
-fn assert_only_stamped(repo: &Path, before: &BTreeMap<String, String>, task_file: &str) -> String {
-    let now = hashes(repo);
-    for (path, hash) in before {
-        if path != task_file {
-            assert_eq!(now.get(path), Some(hash), "{path} was written");
-        }
-    }
-    assert_eq!(now.len(), before.len(), "a file was added or removed");
-    let original = REPO_FILES.iter().find(|(p, _)| *p == task_file).unwrap().1;
-    let stamped = std::fs::read_to_string(repo.join(task_file)).unwrap();
-    let (old, new): (Vec<&str>, Vec<&str>) =
-        (original.lines().collect(), stamped.lines().collect());
-    assert_eq!(
-        old.len(),
-        new.len(),
-        "lines were added or removed:\n{stamped}"
-    );
-    for (o, n) in old.iter().zip(&new) {
-        if o.trim_start().starts_with("- [") {
-            let rest = n
-                .strip_prefix(o)
-                .unwrap_or_else(|| panic!("`{o}` became `{n}`"));
-            let id = rest
-                .strip_prefix(" ^")
-                .unwrap_or_else(|| panic!("`{n}` has no stamp"));
-            assert!(!id.is_empty() && !id.contains(' '), "`{n}`");
-        } else {
-            assert_eq!(o, n, "a non-task line changed");
-        }
-    }
-    stamped
-}
-
 const REPO_FILES: &[(&str, &str)] = &[
     ("README.md", "# Thing\n\nWhat it is.\n"),
     ("CLAUDE.md", "# Rules\n"),
@@ -181,10 +145,57 @@ const REPO_FILES: &[(&str, &str)] = &[
     ("src/main.rs", "fn main() {} // TODO: handle errors\n"),
 ];
 
+/// The systemic review's layouts as one checkout: a root `tasks.md` with caret-less lines, and
+/// `docs/tasks.md` beside `docs/guide.md`, with `[X]`, trailing spaces and CRLF lines in both.
+const LAYOUT: &[(&str, &str)] = &[
+    ("README.md", "# Thing\n\nWhat it is.\n"),
+    ("CLAUDE.md", "# Rules\n"),
+    (
+        "tasks.md",
+        "# Tasks\n\n## Backend\n\n- [ ] Build the API\n- [X] Pick a database   \r\n- [ ] Ship it\r\n",
+    ),
+    ("docs/guide.md", "# Guide\n\nHow to use it.  \r\n"),
+    (
+        "docs/tasks.md",
+        "## Docs\r\n\r\n- [X] Write the guide  \r\n- [ ] Add a tutorial\n",
+    ),
+    ("src/main.rs", "fn main() {} // TODO: handle errors\n"),
+];
+
+/// The namespace path of the item bound to `uri`, one row per binding.
+fn homes_of(f: &Fixture, uri: &str) -> Vec<String> {
+    let uri = uri.to_owned();
+    jkb_core::Db::open(&f.db)
+        .unwrap()
+        .read(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT n.path FROM bindings b
+                   JOIN placements p ON p.item_id = b.item_id AND p.role = 'primary'
+                   JOIN namespaces n ON n.id = p.namespace_id
+                  WHERE b.uri = ?1",
+            )?;
+            let rows = stmt
+                .query_map([&uri], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .unwrap()
+}
+
+/// The mount, of `mounts`, whose namespace is the longest prefix of `home`.
+fn owner<'a>(home: &str, mounts: &[&'a str]) -> &'a str {
+    mounts
+        .iter()
+        .copied()
+        .filter(|m| home == *m || home.starts_with(&format!("{m}/")))
+        .max_by_key(|m| m.len())
+        .unwrap_or_else(|| panic!("{home} is under no mount"))
+}
+
 #[test]
 fn the_preview_writes_nothing_and_the_setup_never_writes_the_checkout() {
     let f = Fixture::new();
-    let repo = f.checkout("thing", REPO_FILES);
+    let repo = f.checkout("thing", LAYOUT);
     let before_files = hashes(&repo);
     let before = f.changelog_len();
     let preview = f.json(&["onboard", repo.to_str().unwrap()]);
@@ -200,81 +211,66 @@ fn the_preview_writes_nothing_and_the_setup_never_writes_the_checkout() {
         .collect();
     assert_eq!(todo, ["ns_mk", "root_mount", "triage_step"]);
 
-    let applied = f.json(&[
-        "onboard",
-        repo.to_str().unwrap(),
-        "--apply",
-        "--tasks",
-        "design/tasks.md",
-    ]);
+    let applied = f.json(&["onboard", repo.to_str().unwrap(), "--apply"]);
     assert_eq!(applied["applied"], true);
     let checks = &applied["status"]["checks"];
-    let state = |name: &str| {
+    let check = |name: &str| {
         checks
             .as_array()
             .unwrap()
             .iter()
             .find(|c| c["name"] == name)
-            .unwrap()["state"]
+            .unwrap()
             .clone()
     };
-    assert_eq!(state("repo"), "done");
-    assert_eq!(state("triage_step"), "done");
-    assert_eq!(state("gate"), "missing");
-    // The promise: nothing in the checkout is written but the `^id` each line of the imported task
-    // file gets, once, on its first import (the operator's decision).
-    let stamped = assert_only_stamped(&repo, &before_files, "design/tasks.md");
-    let after_apply = hashes(&repo);
+    assert_eq!(check("repo")["state"], "done");
+    assert_eq!(check("triage_step")["state"], "done");
+    assert_eq!(check("gate")["state"], "missing");
+    // Both task lists are inventory, not migrated yet.
+    assert_eq!(check("task_files")["state"], "missing");
+    let detail = check("task_files")["detail"].as_str().unwrap().to_owned();
+    assert!(
+        detail.contains("tasks.md") && detail.contains("docs/tasks.md"),
+        "{detail}"
+    );
 
-    // Both mounts are import-mode, so a sync of everything writes nothing more.
+    // Onboarding writes nothing to the checkout: not the apply, and not a sync of everything.
+    assert_eq!(hashes(&repo), before_files, "the apply wrote the checkout");
     f.jkb().arg("sync").assert().success();
-    assert_eq!(hashes(&repo), after_apply, "a sync wrote the checkout");
-    assert_eq!(
-        std::fs::read_to_string(repo.join("design/tasks.md")).unwrap(),
-        stamped
-    );
+    assert_eq!(hashes(&repo), before_files, "a sync wrote the checkout");
     let mounts = f.json(&["mount", "ls"]);
-    for m in mounts.as_array().unwrap() {
-        assert_eq!(m["sync_mode"], "import", "{m}");
-    }
-    // The tasks file's items landed in the repo's triage step.
-    let in_inbox = f.sql_count(
-        "SELECT count(*) FROM items t JOIN containment c ON c.child_item_id = t.id
-           JOIN items s ON s.id = c.parent_item_id
-          WHERE s.uid = ?1 AND t.kind = 'task'",
-        "step:inbox@thing",
-    );
-    assert_eq!(
-        in_inbox, 2,
-        "both tasks of design/tasks.md are in the inbox"
-    );
-    // The README and the docs are searchable through the root mount.
-    for doc in ["README.md", "CLAUDE.md", "docs/backend.md"] {
-        let uri = format!("file://{}/{doc}", repo.display());
-        assert_eq!(
-            f.sql_count("SELECT count(*) FROM bindings WHERE uri = ?1", &uri),
-            1,
-            "{doc} is imported"
-        );
-    }
+    let mounts = mounts.as_array().unwrap();
+    assert_eq!(mounts.len(), 1, "one mount per repo: {mounts:?}");
+    assert_eq!(mounts[0]["namespace"], "repos/thing");
+    assert_eq!(mounts[0]["serializer"], "document");
+    assert_eq!(mounts[0]["sync_mode"], "import");
+
+    // No task item comes from either list. `docs/guide.md` and `docs/tasks.md` are each bound
+    // exactly once, as documents of the root mount. The root `tasks.md` is outside the root mount's
+    // include (the top-level README, CLAUDE, AGENTS and CONTRIBUTING by name, and `docs/**/*.md`).
     assert_eq!(
         f.sql_count(
-            "SELECT count(*) FROM bindings WHERE uri = ?1",
-            &format!("file://{}/src/main.rs", repo.display()),
+            "SELECT count(*) FROM items WHERE kind = 'task' AND ?1 = ?1",
+            ""
         ),
         0,
-        "the root mount imports only the README, the top-level Markdown and docs/"
+        "a task list is never imported as tasks"
     );
+    for doc in ["README.md", "CLAUDE.md", "docs/guide.md", "docs/tasks.md"] {
+        let homes = homes_of(&f, &format!("file://{}/{doc}", repo.display()));
+        assert_eq!(homes.len(), 1, "{doc} is bound once: {homes:?}");
+        assert!(homes[0].starts_with("repos/thing"), "{doc}: {homes:?}");
+    }
+    for unbound in ["tasks.md", "src/main.rs"] {
+        assert!(
+            homes_of(&f, &format!("file://{}/{unbound}", repo.display())).is_empty(),
+            "{unbound} is outside the root mount's include"
+        );
+    }
 
     // A second apply finds every action done and writes nothing.
     let before = f.changelog_len();
-    let again = f.json(&[
-        "onboard",
-        repo.to_str().unwrap(),
-        "--apply",
-        "--tasks",
-        "design/tasks.md",
-    ]);
+    let again = f.json(&["onboard", repo.to_str().unwrap(), "--apply"]);
     assert!(
         again["actions"]
             .as_array()
@@ -284,6 +280,61 @@ fn the_preview_writes_nothing_and_the_setup_never_writes_the_checkout() {
         "{again}"
     );
     assert_eq!(f.changelog_len(), before, "the second apply wrote nothing");
+    assert_eq!(hashes(&repo), before_files);
+}
+
+/// A mount already under the checkout (`repos/thing/sub` over `docs/sub`): the root mount excludes
+/// its directory, and after a full sync of both every file is bound under exactly one of them.
+#[test]
+fn a_mount_already_under_the_checkout_keeps_its_files_and_the_root_mount_the_rest() {
+    let f = Fixture::new();
+    let mut files = LAYOUT.to_vec();
+    files.push(("docs/sub/x.md", "# X\n"));
+    let repo = f.checkout("thing", &files);
+    f.jkb()
+        .args(["mount", "create", "repos/thing/sub"])
+        .arg(repo.join("docs/sub"))
+        .args(["--mode", "import"])
+        .assert()
+        .success();
+    let applied = f.json(&["onboard", repo.to_str().unwrap(), "--apply"]);
+    let root = applied["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["action"] == "root_mount")
+        .unwrap()
+        .clone();
+    assert_eq!(root["exclude"], "{docs/sub/**}", "{root}");
+    f.jkb().arg("sync").assert().success();
+    let mounts = ["repos/thing", "repos/thing/sub"];
+    let mut seen = 0;
+    for (rel, _) in &files {
+        let homes = homes_of(&f, &format!("file://{}/{rel}", repo.display()));
+        if homes.is_empty() {
+            continue;
+        }
+        seen += 1;
+        assert_eq!(homes.len(), 1, "{rel} has one binding: {homes:?}");
+        let owners: std::collections::BTreeSet<&str> =
+            homes.iter().map(|h| owner(h, &mounts)).collect();
+        assert_eq!(owners.len(), 1, "{rel}: {homes:?}");
+    }
+    assert!(seen >= 3, "the fixture's files were synced");
+    let home = |rel: &str| homes_of(&f, &format!("file://{}/{rel}", repo.display()));
+    assert_eq!(owner(&home("docs/sub/x.md")[0], &mounts), "repos/thing/sub");
+    assert_eq!(owner(&home("docs/guide.md")[0], &mounts), "repos/thing");
+}
+
+#[test]
+fn a_task_list_is_never_mounted_so_tasks_is_no_flag() {
+    let f = Fixture::new();
+    let repo = f.checkout("thing", LAYOUT);
+    f.jkb()
+        .args(["onboard", repo.to_str().unwrap(), "--tasks", "tasks.md"])
+        .assert()
+        .failure()
+        .code(2);
 }
 
 #[test]

@@ -1,13 +1,15 @@
 //! Repo onboarding's store half: every check derived, never stored; the setup plan guarded by the
-//! facts that report it; the TODO source key; and the drafting prompt's rules.
+//! facts that report it; the task-list check; the TODO and task-list source keys; and the drafting
+//! prompt's rules.
 
 use proptest::prelude::*;
 
 use jkb_types::{ConflictPolicy, SyncMode, TaskStatus};
 
 use super::{
-    filed, is_todo_line, plan_setup, prompt, root_include, source_key, status, CheckState, Entry,
-    FileFact, Inventory, NoteFact, SetupAction, TaskFileChoice, TodoFact,
+    filed, is_todo_line, plan_setup, prompt, root_include, source_key, status, task_files_check,
+    tasklist_key, CheckState, Entry, FileFact, Inventory, NoteFact, SetupAction, TaskFileFact,
+    TodoFact,
 };
 use crate::design::plan;
 use crate::task::{self, NewTask, Under};
@@ -96,19 +98,9 @@ fn apply(db: &Db, actions: &[SetupAction]) {
                     ns: path,
                     dir,
                     include,
-                    ..
-                }
-                | SetupAction::TaskFileMount {
-                    ns: path,
-                    dir,
-                    include,
+                    exclude,
                     ..
                 } => {
-                    let serializer = if matches!(a, SetupAction::RootMount { .. }) {
-                        "document"
-                    } else {
-                        "tasks"
-                    };
                     let id = ns::ensure(c, m, path)?;
                     mount::create(
                         c,
@@ -116,9 +108,9 @@ fn apply(db: &Db, actions: &[SetupAction]) {
                         id,
                         &format!("file://{dir}"),
                         SyncMode::Import,
-                        serializer,
+                        "document",
                         Some(include),
-                        None,
+                        exclude.as_deref(),
                         ConflictPolicy::Manual,
                     )?;
                 }
@@ -132,13 +124,17 @@ fn apply(db: &Db, actions: &[SetupAction]) {
     .unwrap();
 }
 
-fn setup_plan(db: &Db, tasks: &[TaskFileChoice]) -> Vec<SetupAction> {
-    let tasks = tasks.to_vec();
-    db.read(move |c| {
-        let s = status(c, "x")?;
-        plan_setup(&s, &inventory(), "/r/x", &tasks)
-    })
-    .unwrap()
+fn setup_plan(db: &Db) -> Vec<SetupAction> {
+    db.read(|c| Ok(plan_setup(&status(c, "x")?, &inventory(), "/r/x")))
+        .unwrap()
+}
+
+/// The root mount the plan proposes.
+fn root_mount(actions: &[SetupAction]) -> &SetupAction {
+    actions
+        .iter()
+        .find(|a| matches!(a, SetupAction::RootMount { .. }))
+        .unwrap()
 }
 
 #[test]
@@ -147,7 +143,7 @@ fn a_fresh_key_is_missing_every_store_fact_until_setup_runs() {
     for check in ["repo", "triage_step", "overview", "gate"] {
         assert_eq!(state(&db, "x", check), CheckState::Missing, "{check}");
     }
-    let actions = setup_plan(&db, &[]);
+    let actions = setup_plan(&db);
     assert!(actions.iter().all(|a| !a.done()), "{actions:?}");
     apply(&db, &actions);
     assert_eq!(state(&db, "x", "repo"), CheckState::Done);
@@ -161,13 +157,10 @@ fn a_fresh_key_is_missing_every_store_fact_until_setup_runs() {
 #[test]
 fn a_second_apply_does_nothing_and_logs_nothing() {
     let db = Db::open_in_memory().unwrap();
-    let choice = [TaskFileChoice {
-        path: "design/tasks.md".into(),
-        bidirectional: false,
-    }];
-    apply(&db, &setup_plan(&db, &choice));
+    mount_at(&db, "repos/x/design", "/r/x/design", "document", None);
+    apply(&db, &setup_plan(&db));
     let before = changelog_len(&db);
-    let again = setup_plan(&db, &choice);
+    let again = setup_plan(&db);
     assert!(again.iter().all(SetupAction::done), "{again:?}");
     apply(&db, &again);
     assert_eq!(changelog_len(&db), before, "the second apply wrote nothing");
@@ -200,13 +193,7 @@ fn a_partial_repo_gets_only_its_root_mount_and_its_legacy_partition_is_named() {
         Ok(())
     })
     .unwrap();
-    let actions = setup_plan(
-        &db,
-        &[TaskFileChoice {
-            path: "design/tasks.md".into(),
-            bidirectional: false,
-        }],
-    );
+    let actions = setup_plan(&db);
     let missing: Vec<&SetupAction> = actions.iter().filter(|a| !a.done()).collect();
     assert_eq!(missing.len(), 1, "{actions:?}");
     assert!(
@@ -224,25 +211,100 @@ fn a_partial_repo_gets_only_its_root_mount_and_its_legacy_partition_is_named() {
     assert!(legacy.detail.contains("tasks/x"), "{}", legacy.detail);
 }
 
+/// contextual-translate's shape: mounts at `repos/x/design` over `<root>/design` and at
+/// `repos/x/codereviews` over `<root>/.codereviews`. The plan is exactly one root mount, excluding
+/// both directories; with no nested mount there is no exclude; and a mount whose directory is the
+/// root already covers it.
 #[test]
-fn a_task_file_mount_namespace_held_by_another_mount_is_refused() {
+fn the_root_mount_excludes_every_mount_already_under_the_checkout() {
     let db = Db::open_in_memory().unwrap();
+    assert!(
+        matches!(
+            root_mount(&setup_plan(&db)),
+            SetupAction::RootMount { exclude: None, .. }
+        ),
+        "no nested mount, no exclude"
+    );
     mount_at(&db, "repos/x/design", "/r/x/design", "document", None);
-    let e = db
-        .read(|c| {
-            let s = status(c, "x")?;
-            plan_setup(
-                &s,
-                &inventory(),
-                "/r/x",
-                &[TaskFileChoice {
-                    path: "design/tasks.md".into(),
-                    bidirectional: false,
-                }],
-            )
+    mount_at(
+        &db,
+        "repos/x/codereviews",
+        "/r/x/.codereviews",
+        "tasks",
+        Some("tasks.md"),
+    );
+    let actions = setup_plan(&db);
+    let mounts: Vec<&SetupAction> = actions
+        .iter()
+        .filter(|a| matches!(a, SetupAction::RootMount { .. }))
+        .collect();
+    assert_eq!(mounts.len(), 1, "{actions:?}");
+    match mounts[0] {
+        SetupAction::RootMount { exclude, done, .. } => {
+            assert!(!done);
+            assert_eq!(exclude.as_deref(), Some("{.codereviews/**,design/**}"));
+        }
+        _ => unreachable!(),
+    }
+    let db = Db::open_in_memory().unwrap();
+    mount_at(&db, "repos/x/all", "/r/x", "document", None);
+    assert!(
+        root_mount(&setup_plan(&db)).done(),
+        "a mount on the root covers it"
+    );
+}
+
+/// Check 2 reads each task list against the design sources: unrecorded is Missing, recorded with the
+/// current blake3 is Done, recorded and since edited is Attention, and with no checkout it is Unknown.
+#[test]
+fn the_task_files_check_reads_each_list_against_the_design_sources() {
+    let db = Db::open_in_memory().unwrap();
+    let design = db
+        .write_txn("t", |c, m| {
+            ns::ensure(c, m, "repos/x")?;
+            Ok(crate::design::create(
+                c,
+                m,
+                "x",
+                "X",
+                "Overview.",
+                &crate::design::Author::operator(),
+            )?
+            .uid)
         })
-        .unwrap_err();
-    assert!(e.to_string().contains("repos/x/design"), "{e}");
+        .unwrap();
+    assert_eq!(state(&db, "x", "task_files"), CheckState::Unknown);
+    let list = |hash: &str| Inventory {
+        task_files: vec![TaskFileFact {
+            path: "tasks.md".into(),
+            blake3: hash.repeat(64),
+            items: Vec::new(),
+            has_ids: false,
+        }],
+        ..Inventory::default()
+    };
+    let check = |inv: &Inventory| {
+        let mut s = db.read(|c| status(c, "x")).unwrap();
+        task_files_check(&mut s, inv);
+        s.check("task_files").unwrap().state
+    };
+    assert_eq!(check(&list("a")), CheckState::Missing);
+    let d = design.clone();
+    db.write_txn("t", move |c, m| {
+        crate::design::export::add_sources(
+            c,
+            m,
+            &d,
+            &[crate::design::Source {
+                path: "tasks.md".into(),
+                blake3: "a".repeat(64),
+            }],
+        )
+    })
+    .unwrap();
+    assert_eq!(check(&list("a")), CheckState::Done);
+    assert_eq!(check(&list("b")), CheckState::Attention, "edited since");
+    assert_eq!(check(&Inventory::default()), CheckState::Done, "no list");
 }
 
 #[test]
@@ -255,8 +317,17 @@ fn the_root_include_names_each_top_level_file_and_the_docs_tree() {
 
 #[test]
 fn filed_finds_a_key_on_a_cancelled_task() {
+    for key in [
+        source_key("src/a.rs", "// TODO: real"),
+        tasklist_key("tasks.md", "- [ ] Build the API"),
+    ] {
+        filed_finds_on_a_cancelled_task(&key);
+    }
+}
+
+fn filed_finds_on_a_cancelled_task(key: &str) {
+    let key = key.to_owned();
     let db = Db::open_in_memory().unwrap();
-    let key = source_key("src/a.rs", "// TODO: real");
     let k = key.clone();
     db.write_txn("t", move |c, m| {
         ns::ensure(c, m, "repos/x")?;
@@ -323,10 +394,16 @@ fn the_prompt_carries_the_repo_its_sources_and_its_rules() {
         "Budget",
         "at most 3",
         "onboard_source=",
+        "jkb design source",
+        "never runs jkb mount rm",
     ] {
         assert!(p.contains(needle), "the prompt lacks {needle:?}:\n{p}");
     }
     assert!(!p.contains("options with their tradeoffs"));
+    assert!(
+        !p.contains("--tasks"),
+        "task lists are migrated, never mounted"
+    );
     let new = prompt(
         &s,
         &inv,
@@ -388,5 +465,27 @@ proptest! {
         prop_assert_ne!(source_key("a.rs", &plain), source_key("a.rs", &changed));
         prop_assert_ne!(source_key("a.rs", &plain), source_key("b.rs", &plain));
         prop_assert!(source_key("a.rs", &plain).starts_with("todo:a.rs#"));
+    }
+
+    #[test]
+    fn a_task_list_key_ignores_the_checkbox_modifiers_and_whitespace_and_differs_by_title(
+        words in prop::collection::vec("[a-zA-Z0-9:()]{1,8}", 1..6),
+        pad in " {1,4}",
+        mark in "[ xX~-]",
+        modifiers in prop::collection::vec("(!p[0-3]|@2026-0[1-9]-1[0-9]|#area=[a-z]{1,5}|\\+ns/[a-z]{1,4}|\\^[a-z]{1,6}|needs:\\^[a-z]{1,4})", 0..3),
+        indent in " {0,4}",
+        other in "[a-zA-Z0-9]{1,8}",
+    ) {
+        let title = words.join(" ");
+        let plain = format!("- [ ] {title}");
+        let dressed = format!(
+            "{indent}-{pad}[{mark}]{pad}{}{pad}{}",
+            words.join(&pad),
+            modifiers.join(" ")
+        );
+        prop_assert_eq!(tasklist_key("t.md", &plain), tasklist_key("t.md", &dressed));
+        let retitled = format!("- [ ] {title} {other}");
+        prop_assert_ne!(tasklist_key("t.md", &plain), tasklist_key("t.md", &retitled));
+        prop_assert!(tasklist_key("t.md", &plain).starts_with("tasklist:t.md#"));
     }
 }

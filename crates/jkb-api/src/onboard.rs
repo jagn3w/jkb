@@ -66,6 +66,14 @@ mod tests {
         assert_eq!(check["name"], "repo");
         assert_eq!(check["state"], "missing");
         assert!(check["detail"].is_string());
+        // Whether each task list is migrated is read from the checkout, which the op never reads.
+        let task_files = wire["status"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "task_files")
+            .unwrap();
+        assert_eq!(task_files["state"], "unknown");
         // A key that is no one segment is refused, not read.
         let bad: Request =
             serde_json::from_value(json!({ "op": "onboard.status", "repo": "a/b" })).unwrap();

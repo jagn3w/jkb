@@ -62,7 +62,8 @@ function statusWords(status: string): string {
 /** What each line of a repository's onboarding checklist is about (`onboard.status`'s check names). */
 const ONBOARD_CHECKS: Readonly<Record<string, string>> = {
   repo: "Whether jkb knows this repository and reads its README and docs, so commands run anywhere in it know which repository they are in.",
-  task_files: "Checklists in the repository that jkb reads as tasks. Which files count is your choice, so an unread one is only listed.",
+  task_files:
+    "Checklists in the repository, and whether each is migrated into plans: done once a design records the file it was drafted from, needs a look when the file changed since, missing until then.",
   triage_step: "The inbox where this repository's new work waits until it is placed in a plan.",
   overview: "The top design that describes the whole repository, with the designs for its parts nested under it.",
   proposed: "How much design text is waiting for your approval. Nothing a session writes counts until you approve it.",
@@ -670,7 +671,7 @@ export const EXPLAIN = {
     /** How a line of the checklist reads. */
     state: (state: string) => ONBOARD_STATES[state] ?? "How this line reads.",
     setup:
-      "Asks for the setup as a run request, which you run in Requests: it gives the repository its place in jkb, a read-only copy of its README and docs for search, and an inbox for unplanned work. Nothing in the repository is changed, except that a task checklist you choose to import gets an identity mark appended to each line, once.",
+      "Asks for the setup as a run request, which you run in Requests: it gives the repository its place in jkb, a read-only copy of its README and docs for search, and an inbox for unplanned work. Nothing in the repository is changed.",
     draft:
       "Starts a Claude session in this repository that proposes its designs, plans and task placements with you. It may write this repository's designs and nothing else, and approves nothing: you approve each design.",
     draftWaits: "The drafting session starts once the setup has run, because it records itself under the repository's designs.",

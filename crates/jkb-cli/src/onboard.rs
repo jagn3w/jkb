@@ -3,10 +3,10 @@
 //!
 //! The deterministic half lives here and in `jkb_core::onboard`. `jkb onboard <dir>` previews the
 //! setup actions still missing and, with `--apply`, runs them through their existing write paths
-//! (`ns::ensure`, `mount::create`, `plan::triage_step`) and syncs the new mounts once. It writes
-//! nothing into the checkout except, once, the `^id` stamps an imported task file's caret-less lines
-//! get on their first import (the operator's decision; file-sync, "Stable in-file identity"): every
-//! mount it creates is import-mode. `jkb onboard inventory`
+//! (`ns::ensure`, `mount::create`, `plan::triage_step`) and syncs the new mount once. It writes
+//! nothing into the checkout: the one mount it makes is the root `document` mount, import-only, and
+//! a task list is never mounted — it is inventory, which the drafting session migrates into plans and
+//! tasks and records as a design source. `jkb onboard inventory`
 //! reads the checkout into facts, `status` derives the onboarding state (the store half through the
 //! `onboard.status` op, the checkout half here), and `prompt` prints what the drafting session —
 //! the judgment half, with the operator present — starts from. `jkb onboard new` scaffolds a minimal
@@ -25,7 +25,7 @@ use clap::{Args, Subcommand};
 use jkb_api::{Backend, Request, Response};
 use jkb_core::onboard::{
     self, CheckState, Entry, FileFact, Inventory, NoteFact, OnboardStatus, SetupAction,
-    TaskFileChoice, TaskFileFact, TodoFact, TreeFact,
+    TaskFileFact, TaskItemFact, TodoFact, TreeFact,
 };
 use jkb_core::{mount, ns, Db};
 use jkb_types::{ConflictPolicy, SyncMode};
@@ -41,14 +41,6 @@ pub struct OnboardArgs {
     /// The repo key (default: an existing mount's, else the checkout directory's name).
     #[arg(long)]
     pub name: Option<String>,
-    /// A task file to mount with the `tasks` serializer, relative to the checkout root
-    /// (repeatable). Never automatic: a CHANGELOG full of checkboxes is not a task list.
-    #[arg(long = "tasks")]
-    pub tasks: Vec<String>,
-    /// Mount the `--tasks` files bidirectionally (default: import, which writes the file only to
-    /// append an `^id` to each line that has none, on its first import).
-    #[arg(long)]
-    pub bidirectional: bool,
     /// Run the missing setup actions (default: only show them). Host only.
     #[arg(long)]
     pub apply: bool,
@@ -299,8 +291,9 @@ fn headings(text: &str) -> Vec<String> {
     out
 }
 
-/// A task-file candidate: the `tasks` serializer parses it with at least one checkbox item.
-fn task_file(rel: &str, bytes: &[u8]) -> Option<TaskFileFact> {
+/// A task-file candidate: the `tasks` serializer parses it with at least one checkbox item. Each
+/// item carries its source key ([`onboard::tasklist_key`]) and the task already filed from it.
+fn task_file(rel: &str, bytes: &[u8], filed: &BTreeMap<String, String>) -> Option<TaskFileFact> {
     let text = std::str::from_utf8(bytes).ok()?;
     let checkbox = |l: &str| {
         let t = l.trim_start();
@@ -310,10 +303,24 @@ fn task_file(rel: &str, bytes: &[u8]) -> Option<TaskFileFact> {
         return None;
     }
     let doc = jkb_sync::resolve("tasks").ok()?.parse(bytes).ok()?;
-    let items = doc.items.iter().filter(|i| i.kind == "task").count();
-    if items == 0 {
+    if !doc.items.iter().any(|i| i.kind == "task") {
         return None;
     }
+    let items = text
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let mark = onboard::checkbox_of(line)?;
+            let key = onboard::tasklist_key(rel, line);
+            Some(TaskItemFact {
+                line: i + 1,
+                title: onboard::tasklist_title(line),
+                mark,
+                filed: filed.get(&key).cloned(),
+                key,
+            })
+        })
+        .collect();
     let has_ids = text.lines().filter(|l| checkbox(l)).any(|l| {
         l.split_whitespace()
             .last()
@@ -321,6 +328,7 @@ fn task_file(rel: &str, bytes: &[u8]) -> Option<TaskFileFact> {
     });
     Some(TaskFileFact {
         path: rel.to_owned(),
+        blake3: hash_hex(bytes),
         items,
         has_ids,
     })
@@ -474,7 +482,7 @@ pub fn inventory(root: &Path, filed: &BTreeMap<String, String>) -> Result<Invent
             });
         }
         if markdown {
-            if let Some(t) = task_file(&rel, &bytes) {
+            if let Some(t) = task_file(&rel, &bytes, filed) {
                 inv.task_files.push(t);
             }
         }
@@ -525,69 +533,19 @@ fn store_status(backend: &dyn Backend, repo: &str) -> Result<OnboardStatus> {
     }
 }
 
-/// The checkout's path for a mount's stored directory: relative to the root mount's directory (the
-/// host's spelling of the checkout, which a container sees elsewhere), or to `root`.
-fn rel_in_checkout<'a>(status: &OnboardStatus, root: &str, dir: &'a str) -> Option<&'a str> {
-    let bases = status
-        .root_mount
-        .as_ref()
-        .map(|m| m.dir.as_str())
-        .into_iter()
-        .chain(std::iter::once(root));
-    for base in bases {
-        let base = base.trim_end_matches('/');
-        if dir == base {
-            return Some("");
-        }
-        if let Some(rest) = dir.strip_prefix(base).and_then(|r| r.strip_prefix('/')) {
-            return Some(rest);
-        }
-    }
-    None
-}
-
-/// Add the checkout half to `status`: unmounted task-file candidates, whether recorded sources moved
-/// on (and which docs no design records), the repo's jkb pointer and generated docs, and the gate the
+/// Add the checkout half to `status`: whether each task list is migrated, whether recorded sources
+/// moved on (and which docs no design records), the repo's jkb pointer and generated docs, and the gate the
 /// inventory would propose.
 #[allow(clippy::too_many_lines)] // one block per checkout fact, in the design's order
 fn checkout_checks(status: &mut OnboardStatus, root: &Path, inv: &Inventory) {
-    let root_s = root.to_string_lossy().into_owned();
-    // 2. Task-file candidates nobody mounted: information, never missing.
-    let mounted = |path: &str| {
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        status.mounts.iter().any(|m| {
-            m.serializer == "tasks"
-                && rel_in_checkout(status, &root_s, &m.dir) == Some(dir)
-                && m.include
-                    .as_deref()
-                    .is_none_or(|g| g == name || g == onboard::glob_literal(name) || g == "*.md")
-        })
-    };
-    let unmounted: Vec<&str> = inv
-        .task_files
-        .iter()
-        .map(|t| t.path.as_str())
-        .filter(|p| !mounted(p))
-        .collect();
-    if !unmounted.is_empty() {
-        let before = status
-            .check("task_files")
-            .map(|c| c.detail.clone())
-            .unwrap_or_default();
-        status.set_check(
-            "task_files",
-            CheckState::Info,
-            format!(
-                "{before}; unmounted candidates (mount one with --tasks): {}",
-                unmounted.join(", ")
-            ),
-        );
-    }
-    // 6. Sources.
+    // 2. Task lists: migrated, moved on or not migrated, by their design-source records.
+    onboard::task_files_check(status, inv);
+    // 6. Sources: docs and design notes; a task list is check 2's alone.
+    let is_task_list = |path: &str| inv.task_files.iter().any(|t| t.path == path);
     let mut moved = Vec::new();
     let mut recorded = std::collections::BTreeSet::new();
     for d in &status.designs {
-        for s in &d.sources {
+        for s in d.sources.iter().filter(|s| !is_task_list(&s.path)) {
             recorded.insert(s.path.clone());
             match std::fs::read(root.join(&s.path)) {
                 Ok(bytes) if hash_hex(&bytes) == s.blake3 => {}
@@ -697,15 +655,15 @@ fn print_actions(actions: &[SetupAction]) {
         let what = match a {
             SetupAction::NsMk { paths, .. } => format!("ns mk {}", paths.join(" ")),
             SetupAction::RootMount {
-                ns, dir, include, ..
-            } => format!("mount {ns} -> {dir} [document, import, include {include}]"),
-            SetupAction::TaskFileMount {
                 ns,
                 dir,
-                mode,
                 include,
+                exclude,
                 ..
-            } => format!("mount {ns} -> {dir} [tasks, {mode}, include {include}]"),
+            } => format!(
+                "mount {ns} -> {dir} [document, import, include {include}, exclude {}]",
+                exclude.as_deref().unwrap_or("(none)")
+            ),
             SetupAction::TriageStep { step, .. } => format!("triage step {step}"),
         };
         println!("  [{mark}] {what}");
@@ -735,6 +693,7 @@ fn apply(db: &Db, repo: &str, actions: &[SetupAction]) -> Result<Vec<String>> {
                     ns: path,
                     dir,
                     include,
+                    exclude,
                     ..
                 } => {
                     let id = ns::ensure(c, m, path)?;
@@ -746,33 +705,7 @@ fn apply(db: &Db, repo: &str, actions: &[SetupAction]) -> Result<Vec<String>> {
                         SyncMode::Import,
                         "document",
                         Some(include),
-                        None,
-                        ConflictPolicy::Manual,
-                    )?;
-                    mounted.push(path.clone());
-                }
-                SetupAction::TaskFileMount {
-                    ns: path,
-                    dir,
-                    mode,
-                    include,
-                    ..
-                } => {
-                    let id = ns::ensure(c, m, path)?;
-                    let mode = if mode == "bidirectional" {
-                        SyncMode::Bidirectional
-                    } else {
-                        SyncMode::Import
-                    };
-                    mount::create(
-                        c,
-                        m,
-                        id,
-                        &format!("file://{dir}"),
-                        mode,
-                        "tasks",
-                        Some(include),
-                        None,
+                        exclude.as_deref(),
                         ConflictPolicy::Manual,
                     )?;
                     mounted.push(path.clone());
@@ -841,24 +774,7 @@ pub fn run(
                 .dir
                 .context("name the checkout: `jkb onboard <dir>` (or a subcommand)")?;
             let host = host.context("`jkb onboard <dir>` runs on the host")?;
-            let tasks: Vec<TaskFileChoice> = args
-                .tasks
-                .iter()
-                .map(|p| TaskFileChoice {
-                    path: p.clone(),
-                    bidirectional: args.bidirectional,
-                })
-                .collect();
-            setup(
-                backend,
-                host,
-                &dir,
-                args.name.as_deref(),
-                &tasks,
-                args.apply,
-                json,
-            )
-            .map(|_| ())
+            setup(backend, host, &dir, args.name.as_deref(), args.apply, json).map(|_| ())
         }
     }
 }
@@ -913,15 +829,13 @@ fn setup(
     host: &Host<'_>,
     dir: &Path,
     name: Option<&str>,
-    tasks: &[TaskFileChoice],
     apply_it: bool,
     json: bool,
 ) -> Result<OnboardStatus> {
     let (root, status) = resolve(backend, Some(host), dir, name)?;
     let root_s = utf8(&root)?.to_owned();
     let inv = inventory(&root, &status.filed)?;
-    let actions =
-        onboard::plan_setup(&status, &inv, &root_s, tasks).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let actions = onboard::plan_setup(&status, &inv, &root_s);
     let mut synced = Vec::new();
     if apply_it {
         for ns in apply(host.db, &status.repo, &actions)? {
@@ -1020,7 +934,7 @@ fn cmd_new(
     std::fs::write(dir.join("CLAUDE.md"), claude_md(key))?;
     std::fs::create_dir_all(dir.join("docs"))?;
     std::fs::write(dir.join("docs/.keep"), "")?;
-    setup(backend, host, &dir, Some(key), &[], true, json)?;
+    setup(backend, host, &dir, Some(key), true, json)?;
     if !json {
         let brief = brief.unwrap_or(key);
         println!(
@@ -1053,9 +967,10 @@ fn print_inventory(inv: &Inventory) {
             .iter()
             .map(|t| {
                 format!(
-                    "{} ({} item(s){})",
+                    "{} ({} item(s), {} filed{})",
                     t.path,
-                    t.items,
+                    t.items.len(),
+                    t.items.iter().filter(|i| i.filed.is_some()).count(),
                     if t.has_ids { ", ^ids" } else { "" }
                 )
             })

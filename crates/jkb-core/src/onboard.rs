@@ -338,6 +338,64 @@ pub fn source_key(path: &str, line_text: &str) -> String {
     format!("todo:{path}#{}", &hash.as_str()[..12])
 }
 
+/// The dedup key of a task-list item: `tasklist:<relpath>#<first 12 hex of the blake3 of its title>`,
+/// the title being the line with its list marker and checkbox stripped, its trailing modifiers
+/// (`!p1`, `@date`, `#facet=value`, `+ns`, `^id`, `needs:…`) stripped, trimmed and whitespace runs
+/// collapsed. Ticking the box or moving the line keeps the key; retitling the item changes it.
+#[must_use]
+pub fn tasklist_key(path: &str, line_text: &str) -> String {
+    let hash = blake3::hash(tasklist_title(line_text).as_bytes()).to_hex();
+    format!("tasklist:{path}#{}", &hash.as_str()[..12])
+}
+
+/// A task-list line's title: [`tasklist_key`]'s normalization.
+#[must_use]
+pub fn tasklist_title(line_text: &str) -> String {
+    let t = line_text.trim_start();
+    let t = t
+        .strip_prefix("- ")
+        .or_else(|| t.strip_prefix("* "))
+        .unwrap_or(t)
+        .trim_start();
+    let t = match t.strip_prefix('[') {
+        Some(rest) => {
+            let mut chars = rest.chars();
+            match (chars.next(), chars.next()) {
+                (Some(_), Some(']')) => chars.as_str(),
+                _ => t,
+            }
+        }
+        None => t,
+    };
+    let mut words: Vec<&str> = t.split_whitespace().collect();
+    while words.last().is_some_and(|w| is_modifier(w)) {
+        words.pop();
+    }
+    words.join(" ")
+}
+
+/// Whether `word` is a trailing quick-add modifier, which is not part of a task's title.
+fn is_modifier(word: &str) -> bool {
+    let after = |p: &str| word.strip_prefix(p).is_some_and(|r| !r.is_empty());
+    after("!p")
+        || after("@")
+        || after("#")
+        || after("+")
+        || after("^")
+        || word.starts_with("needs:")
+}
+
+/// The checkbox mark of a task-list line (`' '`, `'x'`, `'~'`, `'-'`, …), or `None` for a line that
+/// is no checkbox item.
+#[must_use]
+pub fn checkbox_of(line_text: &str) -> Option<char> {
+    let t = line_text.trim_start();
+    let rest = t.strip_prefix("- [").or_else(|| t.strip_prefix("* ["))?;
+    let mut chars = rest.chars();
+    let mark = chars.next()?;
+    (chars.next() == Some(']')).then_some(mark)
+}
+
 /// Whether `line` carries a TODO marker: one of [`TODO_MARKERS`] as a whole word, followed directly
 /// by `:` or `(` — so `\uXXXX` and placeholder strings do not match.
 #[must_use]
@@ -457,20 +515,30 @@ pub fn status(conn: &Connection, repo: &str) -> Result<OnboardStatus> {
     };
     s.set_check("repo", state, detail);
 
-    // 2. Task-file mounts: listed, never missing (which ones to mount is the operator's choice).
+    // 2. Task lists: whether each is migrated is read from the checkout (its blake3 against the
+    // design sources), so the store half is Unknown. An existing `tasks` mount is reported, never
+    // retired: that is the operator's call.
     let task_mounts: Vec<String> = s
         .mounts
         .iter()
         .filter(|m| m.serializer == "tasks")
-        .map(|m| format!("{} ({}, {})", m.namespace, m.dir, m.sync_mode))
+        .map(|m| {
+            format!(
+                "synced by mount {}; migrating it does not retire the mount",
+                m.namespace
+            )
+        })
         .collect();
     s.set_check(
         "task_files",
-        CheckState::Info,
+        CheckState::Unknown,
         if task_mounts.is_empty() {
-            "no task file is mounted".to_owned()
+            "whether each task list is migrated is read from the checkout".to_owned()
         } else {
-            format!("mounted: {}", task_mounts.join("; "))
+            format!(
+                "whether each task list is migrated is read from the checkout; {}",
+                task_mounts.join("; ")
+            )
         },
     );
 
@@ -611,6 +679,70 @@ pub fn status(conn: &Connection, repo: &str) -> Result<OnboardStatus> {
     Ok(s)
 }
 
+/// Check 2, `task_files`, from the checkout's task lists: each candidate is migrated (Done) when a
+/// design of the repo records it as a source with its current blake3, moved on (Attention) when the
+/// record's blake3 is older, and not migrated (Missing) when no design records it. The check reads
+/// the worst of them; with no candidate it is Done. Any existing `tasks` mount the store half named
+/// stays in the detail.
+pub fn task_files_check(status: &mut OnboardStatus, inventory: &Inventory) {
+    let recorded = |path: &str| {
+        status
+            .designs
+            .iter()
+            .flat_map(|d| d.sources.iter())
+            .filter(|s| s.path == path)
+            .map(|s| s.blake3.clone())
+            .collect::<Vec<_>>()
+    };
+    let (mut migrated, mut moved, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    for t in &inventory.task_files {
+        let hashes = recorded(&t.path);
+        if hashes.contains(&t.blake3) {
+            migrated.push(t.path.as_str());
+        } else if hashes.is_empty() {
+            missing.push(t.path.as_str());
+        } else {
+            moved.push(t.path.as_str());
+        }
+    }
+    let state = if !missing.is_empty() {
+        CheckState::Missing
+    } else if !moved.is_empty() {
+        CheckState::Attention
+    } else {
+        CheckState::Done
+    };
+    let mut parts = Vec::new();
+    if inventory.task_files.is_empty() {
+        parts.push("no task list in the checkout".to_owned());
+    }
+    if !migrated.is_empty() {
+        parts.push(format!("migrated: {}", migrated.join(", ")));
+    }
+    if !moved.is_empty() {
+        parts.push(format!(
+            "moved on since migrated (new or changed lines may not be in jkb yet): {}",
+            moved.join(", ")
+        ));
+    }
+    if !missing.is_empty() {
+        parts.push(format!("not migrated: {}", missing.join(", ")));
+    }
+    parts.extend(
+        status
+            .mounts
+            .iter()
+            .filter(|m| m.serializer == "tasks")
+            .map(|m| {
+                format!(
+                    "synced by mount {}; migrating it does not retire the mount",
+                    m.namespace
+                )
+            }),
+    );
+    status.set_check("task_files", state, parts.join("; "));
+}
+
 // ---- the inventory --------------------------------------------------------------------------------
 
 /// A file the inventory found, with its hash.
@@ -637,15 +769,33 @@ pub struct NoteFact {
     pub headings: Vec<String>,
 }
 
-/// A Markdown file the `tasks` serializer parses with at least one checkbox item.
+/// A Markdown file the `tasks` serializer parses with at least one checkbox item: a task list, which
+/// the drafting session migrates into plans and tasks and then records as a design source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskFileFact {
     /// Repo-relative path.
     pub path: String,
-    /// How many checkbox items it holds.
-    pub items: usize,
+    /// Lowercase hex blake3 of its bytes, which a design source records once it is migrated.
+    pub blake3: String,
+    /// Its checkbox items, in file order.
+    pub items: Vec<TaskItemFact>,
     /// Whether its items already carry `^id`s.
     pub has_ids: bool,
+}
+
+/// One checkbox item of a task list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskItemFact {
+    /// 1-based line number.
+    pub line: usize,
+    /// Its title ([`tasklist_title`]).
+    pub title: String,
+    /// Its checkbox mark: `' '` open, `'x'`/`'X'` done, `'-'` cancelled, `'~'` in progress.
+    pub mark: char,
+    /// Its source key ([`tasklist_key`]).
+    pub key: String,
+    /// The task already filed from this key, if any ([`filed`]).
+    pub filed: Option<String>,
 }
 
 /// A TODO line.
@@ -708,13 +858,15 @@ impl Inventory {
             .collect()
     }
 
-    /// Every file classed as a design source or a doc, by path.
+    /// Every file classed as a design source or a doc, by path — task lists excepted: those are
+    /// reported by check 2 alone ([`task_files_check`]), so no file is counted twice.
     #[must_use]
     pub fn source_paths(&self) -> Vec<&str> {
         self.docs
             .iter()
             .map(|d| d.path.as_str())
             .chain(self.design_notes.iter().map(|n| n.path.as_str()))
+            .filter(|p| !self.task_files.iter().any(|t| t.path == *p))
             .collect()
     }
 }
@@ -748,23 +900,9 @@ pub enum SetupAction {
         mode: String,
         /// The include glob: the top-level Markdown files and `docs/**/*.md`.
         include: String,
-        /// Already there.
-        done: bool,
-        /// Why, in a line.
-        reason: String,
-    },
-    /// A `tasks` mount over a task file the operator named.
-    TaskFileMount {
-        /// The namespace, `repos/<key>/<dir>`.
-        ns: String,
-        /// The file's directory.
-        dir: String,
-        /// `tasks`.
-        serializer: String,
-        /// `import`, or `bidirectional` when the operator asked for it.
-        mode: String,
-        /// The file's name, as an include glob.
-        include: String,
+        /// The exclude glob: each mount already under the checkout root, by directory
+        /// ([`root_exclude`]), so no file is selected by two mounts.
+        exclude: Option<String>,
         /// Already there.
         done: bool,
         /// Why, in a line.
@@ -788,7 +926,6 @@ impl SetupAction {
         match self {
             Self::NsMk { done, .. }
             | Self::RootMount { done, .. }
-            | Self::TaskFileMount { done, .. }
             | Self::TriageStep { done, .. } => *done,
         }
     }
@@ -799,19 +936,9 @@ impl SetupAction {
         match self {
             Self::NsMk { reason, .. }
             | Self::RootMount { reason, .. }
-            | Self::TaskFileMount { reason, .. }
             | Self::TriageStep { reason, .. } => reason,
         }
     }
-}
-
-/// A task file the operator named for mounting.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskFileChoice {
-    /// Repo-relative path, `/`-separated.
-    pub path: String,
-    /// Mount it bidirectionally (the default is import).
-    pub bidirectional: bool,
 }
 
 /// `name` as a glob matching exactly that name: every glob metacharacter (and the `,` of an
@@ -842,101 +969,33 @@ pub fn root_include(top_level: &[&str]) -> String {
     format!("{{{}}}", parts.join(","))
 }
 
-/// Whether a `tasks` mount already covers the file `dir/name`: one over that directory whose
-/// include is absent or names it.
-fn covers_task_file(m: &MountFact, dir: &str, name: &str) -> bool {
-    m.serializer == "tasks"
-        && m.dir == dir
-        && m.include
-            .as_deref()
-            .is_none_or(|g| g == name || g == glob_literal(name) || g == "*.md")
-}
-
-/// The setup action for one task file the operator named: done when a `tasks` mount already covers it.
-fn task_file_action(
-    status: &OnboardStatus,
-    root: &str,
-    ns_path: &str,
-    choice: &TaskFileChoice,
-) -> Result<SetupAction> {
-    let path = choice.path.trim_start_matches("./");
-    if path.is_empty()
-        || path.starts_with('/')
-        || path
-            .split('/')
-            .any(|c| c.is_empty() || c == "." || c == "..")
-    {
-        return Err(crate::Error::Types(jkb_types::Error::Validation(format!(
-            "task file `{}` must be a path relative to the checkout root",
-            choice.path
-        ))));
-    }
-    let (rel_dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let dir = if rel_dir.is_empty() {
-        root.to_owned()
-    } else {
-        format!("{root}/{rel_dir}")
-    };
-    let mount_ns = if rel_dir.is_empty() {
-        format!("{ns_path}/tasks")
-    } else {
-        format!("{ns_path}/{rel_dir}")
-    };
-    let existing = status
-        .mounts
+/// The root mount's exclude glob: `<rel>/**` for each mount whose directory is strictly under the
+/// checkout `root`, or `None` when there is none. Excluding each nested mount's whole directory keeps
+/// the two selections disjoint for every file, files created later included.
+#[must_use]
+pub fn root_exclude(root: &str, mounts: &[MountFact]) -> Option<String> {
+    let root = root.trim_end_matches('/');
+    let mut parts: Vec<String> = mounts
         .iter()
-        .find(|m| covers_task_file(m, &dir, name));
-    if existing.is_none() {
-        if let Some(other) = status.mounts.iter().find(|m| m.namespace == mount_ns) {
-            return Err(crate::Error::Types(jkb_types::Error::Validation(format!(
-                "task file `{path}` would be mounted at {mount_ns}, which already mounts {} \
-                 ({}); mount it yourself with `jkb mount create <ns> {dir} --serializer tasks \
-                 --mode import --include {name}`",
-                other.dir, other.serializer
-            ))));
-        }
-    }
-    let mode = if choice.bidirectional {
-        "bidirectional"
-    } else {
-        "import"
-    };
-    Ok(SetupAction::TaskFileMount {
-        ns: existing.map_or(mount_ns, |m| m.namespace.clone()),
-        dir,
-        serializer: "tasks".to_owned(),
-        mode: mode.to_owned(),
-        include: glob_literal(name),
-        done: existing.is_some(),
-        reason: existing.map_or_else(
-            || {
-                format!(
-                    "the operator named {path}; {mode} mode{}",
-                    if choice.bidirectional {
-                        ""
-                    } else {
-                        ": the file is read, and its first import appends an ^id to each \
-                         line that has none, once; nothing else in it is written"
-                    }
-                )
-            },
-            |m| format!("{path} is already mounted at {}", m.namespace),
-        ),
-    })
+        .filter_map(|m| {
+            let rel = m
+                .dir
+                .trim_end_matches('/')
+                .strip_prefix(root)?
+                .strip_prefix('/')?;
+            (!rel.is_empty()).then(|| format!("{}/**", glob_literal(rel)))
+        })
+        .collect();
+    parts.sort();
+    parts.dedup();
+    (!parts.is_empty()).then(|| format!("{{{}}}", parts.join(",")))
 }
 
 /// The setup actions for repo `status.repo` at checkout `root`, each with whether it already holds:
-/// the namespace, the root import mount, a `tasks` mount per task file the operator named, and the
-/// triage step.
-///
-/// # Errors
-/// A task file path that is not repo-relative, or whose mount namespace is held by another mount.
-pub fn plan_setup(
-    status: &OnboardStatus,
-    inventory: &Inventory,
-    root: &str,
-    tasks: &[TaskFileChoice],
-) -> Result<Vec<SetupAction>> {
+/// the namespace, the root import mount (excluding every mount already under the root), and the
+/// triage step. A task list is never mounted: it is inventory, which the drafting session migrates.
+#[must_use]
+pub fn plan_setup(status: &OnboardStatus, inventory: &Inventory, root: &str) -> Vec<SetupAction> {
     let root = root.trim_end_matches('/');
     let ns_path = status.namespace.clone();
     let mut actions = vec![SetupAction::NsMk {
@@ -957,6 +1016,7 @@ pub fn plan_setup(
         serializer: "document".to_owned(),
         mode: "import".to_owned(),
         include: root_include(&inventory.top_level_markdown()),
+        exclude: root_exclude(root, &status.mounts),
         done: root_covered,
         reason: if root_covered {
             "a mount already covers the checkout root".to_owned()
@@ -966,9 +1026,6 @@ pub fn plan_setup(
                 .to_owned()
         },
     });
-    for choice in tasks {
-        actions.push(task_file_action(status, root, &ns_path, choice)?);
-    }
     actions.push(SetupAction::TriageStep {
         step: status.triage_step.clone(),
         done: status.triage_exists,
@@ -978,7 +1035,7 @@ pub fn plan_setup(
             "where the repo's tasks wait to be placed".to_owned()
         },
     });
-    Ok(actions)
+    actions
 }
 
 // ---- the drafting prompt ---------------------------------------------------------------------------
@@ -1088,11 +1145,13 @@ pub fn prompt(status: &OnboardStatus, inventory: &Inventory, entry: &Entry) -> S
             .task_files
             .iter()
             .map(|t| {
+                let filed = t.items.iter().filter(|i| i.filed.is_some()).count();
                 format!(
-                    "{} ({} item(s){})",
+                    "{} ({} item(s){}, {filed} already filed, blake3 {})",
                     t.path,
-                    t.items,
-                    if t.has_ids { ", with ^ids" } else { "" }
+                    t.items.len(),
+                    if t.has_ids { ", with ^ids" } else { "" },
+                    t.blake3
                 )
             })
             .collect(),
@@ -1141,8 +1200,8 @@ pub fn prompt(status: &OnboardStatus, inventory: &Inventory, entry: &Entry) -> S
         p,
         "- Never approve anything: every passage you write is PROPOSED, and only the operator \
          approves (`jkb design approve <design> --base <version>`). Never commit. Never edit, move \
-         or delete a source file in the checkout: onboarding writes nothing into the repo but \
-         the ^id stamps an imported task file's lines get once."
+         or delete a source file in the checkout, task lists included: onboarding writes nothing \
+         into the repo."
     );
     let _ = writeln!(
         p,
@@ -1176,8 +1235,18 @@ pub fn prompt(status: &OnboardStatus, inventory: &Inventory, entry: &Entry) -> S
     );
     let _ = writeln!(
         p,
-        "3. Plans, deterministic links first: a task-file `##` section becomes a step, in file \
-         order, of a plan under the design it belongs to; a task a design source names explicitly \
+        "3. Plans, deterministic links first. A task list is migrated, never synced: its `##` \
+         sections become steps, in file order, of a plan (`jkb design plan`) under the design they \
+         belong to; its open items become tasks under those steps (`jkb task add \"…\" \
+         #{SOURCE_TAG}=<key> --under <step>`, each key from `jkb onboard inventory --json`), \
+         nesting as subtasks and `needs:` as `jkb task depend`; an item already done or cancelled \
+         in the file is not filed, and a key the inventory reports as filed is never filed again; \
+         then `jkb design source` records the file on the design whose plan absorbed its work, \
+         which is what migrated means. A candidate that is not a task list (a CHANGELOG) is \
+         recorded as a source of the overview, marked \"read, not work\" in its opening line. A \
+         task list a `tasks` mount already syncs keeps its tasks: they are placed, never refiled, \
+         and the session never runs jkb mount rm (retiring the mount is the operator's call; raise \
+         it in your report). A task a design source names explicitly \
          goes under the step that design's plan gives it; a review finding goes under the step of \
          the task it was `found_in`, or of the task whose `branch=` tag matches its round's branch. \
          Then your proposals, batched per design, each placement with a one-line reason. Only \

@@ -2427,12 +2427,11 @@ RECOVERY (the archive nothing else exposes)
       so a bad write that already landed on disk is recoverable.
 
 REPO ONBOARDING
-  jkb onboard <dir> [--tasks <file>]… [--apply]
+  jkb onboard <dir> [--apply]
                               what a repo still needs to be developed with jkb, and (on the host,
                               with --apply) the missing setup; then `jkb onboard prompt <dir>`
                               starts the drafting session. `status`, `inventory`, `new` too.
-                              It writes nothing into the repo but, once, an ^id on each line of
-                              a --tasks file that has none.
+                              It writes nothing into the repo; task lists are migrated, not synced.
 
 GRAPH
   jkb related <uid> [--edge T] [--depth N] [--direction out|in|both]

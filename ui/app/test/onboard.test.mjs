@@ -40,7 +40,7 @@ test("the setup is a run request for `jkb onboard <repo> --apply` on the host, f
   assert.equal(r.dir, "/Users/me/repos");
   assert.equal(r.dir_side, "host");
   assert.deepEqual(r.argv, ["jkb", "onboard", "ct", "--apply"]);
-  assert.match(r.reason, /Nothing in the repository is written; only a task file named with --tasks gets an \^id appended to its lines, once/);
+  assert.match(r.reason, /Nothing in the repository is written\.$/);
 });
 
 test("the drafting session starts in the container, in the repository, recorded under its design", () => {
