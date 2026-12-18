@@ -74,7 +74,7 @@ const BOARD_STAGE: Readonly<Record<string, string>> = {
   review: "Waiting for, or in, a review round.",
   systemic_review: "Review kept finding problems in the same place, so the cause is being looked for.",
   landable: "The last review was clean: it waits to be landed.",
-  landed: "It landed.",
+  landed: "Finished: it landed, or was marked done.",
   cancelled: "It will not be done.",
 };
 
@@ -537,7 +537,8 @@ export const EXPLAIN = {
         : kind === "board"
           ? "Every task as a card, one column per stage of its work. Drag a card, or use its menu, to move it on; jkb checks each move before it happens."
           : "The same tasks and stages as the board, as rows under each stage: easier to read when a column is long. Each row's menu moves it the same way.",
-    column: (stage: string) => `${BOARD_STAGE[stage] ?? "A stage of the work."} The cards here are in the queue's order.`,
+    column: (stage: string, queueRead: boolean) =>
+      `${BOARD_STAGE[stage] ?? "A stage of the work."} ${queueRead ? "The cards here are in the queue's order." : "The queue could not be read, so the cards here are by priority, then age."}`,
     systemicEmpty:
       "No task is in a systemic review. One goes there when review keeps finding problems in the same place, so the cause is looked for before more fixes.",
     settled: (landed: number, cancelled: number) =>

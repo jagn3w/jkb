@@ -121,7 +121,7 @@ export function BoardView({
               {narrow ? (
                 <Explained text={EXPLAIN.board.systemicEmpty}>{words(phase)}</Explained>
               ) : (
-                <Explained text={EXPLAIN.board.column(phase)}>{words(phase)}</Explained>
+                <Explained text={EXPLAIN.board.column(phase, board.queue_unreadable === null)}>{words(phase)}</Explained>
               )}
               {!narrow && <span className="muted board-count">{cards.length}</span>}
             </header>

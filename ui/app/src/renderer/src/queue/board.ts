@@ -5,7 +5,7 @@
 
 import type { Board, Card, MoveOption } from "@jkb/core";
 
-import { phaseWords, waitingOnYou } from "../sessions/work";
+import { phaseBar, phaseWords, waitingOnYou, type PhaseBar } from "../sessions/work";
 
 /** One column: a phase and its cards, in the answer's order. */
 export interface Column {
@@ -74,25 +74,44 @@ export function readPhase(card: Card): string | undefined {
   return card.hold.phase ?? undefined;
 }
 
+/**
+ * **The one rule** for the stage a card is shown at: for a settled card (in the finished strip) its
+ * column, `landed` or `cancelled` — a task marked done whose workflow still reads `design` is shown
+ * done, never "designing" — else its stage as read, else its status. The words, the hover and the
+ * phase bar of every view are drawn from this one value, so no view can prefer a stale stage.
+ *
+ * Not the fire's `from` ([`readPhase`]): a move is sent from the stage jkb holds. The two agree on
+ * every card that has a move, because a settled card's only move, `reopen`, is offered only from a
+ * settled stage (`board::card_moves`).
+ */
+export function displayStage(card: Card): string {
+  if (SETTLED.includes(card.column)) return card.column;
+  return card.hold.phase ?? card.hold.status ?? "none";
+}
+
 /** A List row's facts, in board terms: none of a session's (who builds it in this session, "you resume"). */
 export interface BoardRowFacts {
   /** ● someone holds its claim; ○ no one does. */
   readonly glyph: "●" | "○";
   /** "claimed by <owner>" or "unclaimed": what the glyph says to a screen reader. */
   readonly claimLabel: string;
-  /** Its stage in plain words: `phaseWords`, never a guess at whether anyone has started. */
+  /** Its stage in plain words, from [`displayStage`]: never a guess at whether anyone has started. */
   readonly phase: string;
-  /** The raw stage (or status), for the explanation. */
+  /** That stage, raw, for the explanation. */
   readonly rawPhase: string;
+  /** The phase bar, drawn at that same stage. */
+  readonly bar: PhaseBar;
 }
 
 /** A card as a List row's facts. */
 export function boardRow(card: Card): BoardRowFacts {
+  const stage = displayStage(card);
   return {
     glyph: card.claimed_by === null ? "○" : "●",
     claimLabel: card.claimed_by === null ? "unclaimed" : `claimed by ${card.claimed_by}`,
-    phase: phaseWords(card.hold.phase, card.hold.status),
-    rawPhase: card.hold.phase ?? card.hold.status ?? "none",
+    phase: phaseWords(stage, null),
+    rawPhase: stage,
+    bar: phaseBar(card.hold.strategy?.phases, stage),
   };
 }
 

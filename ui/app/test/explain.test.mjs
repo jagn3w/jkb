@@ -218,7 +218,7 @@ const SAMPLES = {
   "queue.proposal": [["claude"]],
   "queue.diffMove": [["up", 2, 3], ["down", 1, 1], ["same", 0, 4]],
   "board.view": [["queue"], ["board"], ["list"]],
-  "board.column": [["design"], ["systemic_review"], ["landable"], ["something_new"]],
+  "board.column": [["design", true], ["systemic_review", true], ["landable", false], ["something_new", false]],
   "board.settled": [[3, 1], [1, 0]],
   "board.priority": [[1]],
   "board.claim": [["claude-session:abc"]],

@@ -44,7 +44,7 @@ export function ListView({
       {columns.map(({ phase, cards }) => (
         <section key={phase} className="board-list-group" aria-label={words(phase)}>
           <h2 className="board-list-head">
-            <Explained text={EXPLAIN.board.column(phase)}>{words(phase)}</Explained> <span className="muted">{cards.length}</span>
+            <Explained text={EXPLAIN.board.column(phase, board.queue_unreadable === null)}>{words(phase)}</Explained> <span className="muted">{cards.length}</span>
           </h2>
           {cards.length > 0 && rows(cards)}
         </section>

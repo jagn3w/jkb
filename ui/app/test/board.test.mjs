@@ -102,6 +102,7 @@ const board = (cards, over = {}) => ({
   total: cards.length,
   truncated: 0,
   facets: { plans: [], no_plan: 0, steps: [], strategies: [], claimed: 0, unclaimed: 0 },
+  queue_unreadable: null,
   ...over,
 });
 
@@ -238,7 +239,11 @@ test("the Board and List views send only task.board and workflow.fire, and every
 test("a List row states only true facts: a claimed task being built reads as implementing, by its owner", () => {
   const c = card("a", "implement", { claimed_by: "claude-session:abc", hold: { phase: "implement", status: "in_progress", claimed: true } });
   const facts = rules.boardRow(c);
-  assert.deepEqual(facts, { glyph: "●", claimLabel: "claimed by claude-session:abc", phase: "implementing", rawPhase: "implement" });
+  assert.deepEqual(
+    { ...facts, bar: undefined },
+    { glyph: "●", claimLabel: "claimed by claude-session:abc", phase: "implementing", rawPhase: "implement", bar: undefined },
+  );
+  assert.equal(facts.bar.current, facts.bar.steps.indexOf("implement"), "the bar is on the stage shown");
   const html = views.rowHtml(c);
   assert.match(html, /aria-label="claimed by claude-session:abc"/);
   assert.match(html, />implementing</);
@@ -271,4 +276,37 @@ test("a settled card's confirm and refused drop name the stage the fire sends, n
   assert.match(html, /cancelled → implementing/);
   const shifted = { ...parked, column: "landed" };
   assert.match(views.confirmHtml(shifted, shifted.moves), /cancelled → implementing/, "the read stage, whatever the column");
+});
+
+test("a task marked done while its workflow still reads design is shown done everywhere in its row", () => {
+  const done = card("d", "landed", { hold: { phase: "design", status: "done" }, moves: [] });
+  assert.equal(rules.displayStage(done), "landed");
+  const facts = rules.boardRow(done);
+  assert.equal(facts.phase, "landed");
+  assert.equal(facts.bar.current, null, "no step is current");
+  assert.equal(facts.bar.done, facts.bar.steps.length, "every step done");
+  const html = views.rowHtml(done);
+  assert.doesNotMatch(html, /designing/);
+  assert.doesNotMatch(html, /Being designed/);
+  assert.match(html, />landed</);
+  const gone = card("g", "cancelled", { hold: { phase: "design", status: "cancelled" }, moves: [] });
+  assert.equal(rules.displayStage(gone), "cancelled");
+  assert.doesNotMatch(views.rowHtml(gone), /designing|Being designed/);
+  // A live row still reads its own stage.
+  assert.equal(rules.displayStage(card("i", "implement")), "implement");
+});
+
+test("every card with a move is shown at the stage its fire is sent from", () => {
+  // The displayed stage and the fire's from may differ only on a card with no move.
+  const parked = card("p", "cancelled", { hold: { phase: "cancelled", status: "open" }, moves: [move("reopen", "implement")] });
+  const live = card("l", "review", { moves: [move("cancel", "cancelled")] });
+  for (const c of [parked, live]) assert.equal(rules.displayStage(c), rules.readPhase(c));
+});
+
+test("a column's hover claims the queue's order only when the queue was read", () => {
+  const read = views.boardHtml(board([card("a", "design")]), undefined);
+  assert.match(read, /in the queue&#x27;s order|in the queue's order/);
+  const unread = views.boardHtml(board([card("a", "design")], { queue_unreadable: "queue queue:jkb has unreadable metadata" }), undefined);
+  assert.doesNotMatch(unread, /in the queue&#x27;s order|in the queue's order/);
+  assert.match(unread, /by priority, then age/);
 });

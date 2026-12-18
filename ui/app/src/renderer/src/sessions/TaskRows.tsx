@@ -7,7 +7,7 @@ import type { Card } from "@jkb/core";
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { boardRow, cardWaits, depsWords, placeWords, roleWords, strategyMark } from "../queue/board";
-import { phaseBar, waitsOnWords, type FinishedRow, type PhaseBar, type SessionWork, type TaskRow } from "./work";
+import { waitsOnWords, type FinishedRow, type PhaseBar, type SessionWork, type TaskRow } from "./work";
 
 /** What a board card or List row waits on: you, else its dependencies, else who acts next. */
 function CardWaitsView({ card }: { readonly card: Card }): React.JSX.Element | null {
@@ -155,7 +155,7 @@ export function BoardRowView({
       <button type="button" className="link task-title" onClick={() => onOpen(card)}>
         {card.hold.title}
       </button>
-      <PhaseBarView bar={phaseBar(card.hold.strategy?.phases, card.hold.phase)} />
+      <PhaseBarView bar={row.bar} />
       <span className="task-phase">
         <Explained text={EXPLAIN.board.stage(row.rawPhase)}>{row.phase}</Explained>
       </span>
