@@ -116,7 +116,9 @@ test("Lanes: every label is uncovered, the range picker sits above the legend, a
 
   const seen = await page.evaluate(() => {
     const box = (el) => el.getBoundingClientRect();
+    // Each label is scrolled into view first: below the window's fold, elementFromPoint finds nothing.
     const labels = [...document.querySelectorAll(".lanes-grid button.lanes-label")].map((l) => {
+      l.scrollIntoView({ block: "center" });
       const b = box(l);
       const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
       return { text: l.textContent ?? "", covered: hit === null || !(hit === l || l.contains(hit)), by: hit === null ? null : hit.className };
