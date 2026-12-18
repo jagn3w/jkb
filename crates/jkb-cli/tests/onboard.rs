@@ -351,7 +351,24 @@ fn the_repo_key_comes_from_a_mount_or_the_directory_and_a_collision_is_refused()
         .args(["--mode", "import"])
         .assert()
         .success();
-    // A mount over the root that is outside `repos/` names no repo, however close it is.
+    let root_mount = |out: &serde_json::Value| {
+        out["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["action"] == "root_mount")
+            .unwrap()
+            .clone()
+    };
+    let out = f.json(&["onboard", repo.join("src").to_str().unwrap()]);
+    assert_eq!(out["repo"], "ct");
+    assert_eq!(
+        root_mount(&out)["done"],
+        false,
+        "a sub-path mount is not a root mount"
+    );
+    // A mount over the root that is outside `repos/` names no repo, however close it is; it does
+    // cover the root, whatever its namespace, so no second mount is planned over it.
     f.jkb()
         .args(["mount", "create", "notes/ct"])
         .arg(&repo)
@@ -360,17 +377,7 @@ fn the_repo_key_comes_from_a_mount_or_the_directory_and_a_collision_is_refused()
         .success();
     let out = f.json(&["onboard", repo.join("src").to_str().unwrap()]);
     assert_eq!(out["repo"], "ct");
-    let root_mount = out["actions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["action"] == "root_mount")
-        .unwrap()
-        .clone();
-    assert_eq!(
-        root_mount["done"], false,
-        "a sub-path mount is not a root mount"
-    );
+    assert_eq!(root_mount(&out)["done"], true, "{out}");
     // Another checkout under the same key is refused, naming --name.
     let other = f.checkout("ct", &[("README.md", "# Other\n")]);
     f.jkb()
