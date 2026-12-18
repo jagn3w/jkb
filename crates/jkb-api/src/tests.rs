@@ -4740,7 +4740,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("queue.accept", "accept"),
     ("queue.reject", "reject"),
     ("queue.pin", "pin"),
-    ("queue.unpin", "pin"),
+    ("queue.unpin", "unpin"),
     ("queue.move", "move work-queue"),
     ("task.pr_facts", "tasks"),
     ("task.open_in_repo", "tasks"),

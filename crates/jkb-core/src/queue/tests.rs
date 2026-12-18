@@ -748,3 +748,140 @@ proptest! {
         prop_assert!(placed.iter().all(|p| p.slot.is_some()), "every merged entry is placed");
     }
 }
+
+fn accept_now(db: &Db, scope: Scope, order: &[&str]) -> super::QueueView {
+    let v = view(db, scope.clone());
+    let v = do_propose(db, scope.clone(), v.seq, order).unwrap();
+    let seq = v.proposal.unwrap().seq;
+    db.write_txn("t", move |c, m| accept(c, m, &scope, seq))
+        .unwrap()
+}
+
+/// A global move past entries with no global position yet moves, and reads back moved: every
+/// global write stores the whole interleaving it read.
+#[test]
+fn a_global_move_past_unpositioned_entries_reads_back_moved() {
+    let db = db();
+    let (_, a1, _) = plan_in(&db, "app", "A1", 0);
+    let (_, a2, _) = plan_in(&db, "app", "A2", 0);
+    let (_, w1, _) = plan_in(&db, "web", "W1", 0);
+    let g = view(&db, Scope::Global);
+    assert_eq!(uids(&g), vec![a1.clone(), a2.clone(), w1.clone()]);
+    let moved = db
+        .write_txn("t", {
+            let w1 = w1.clone();
+            move |c, m| move_to(c, m, &Scope::Global, &w1, 1, g.seq)
+        })
+        .unwrap();
+    assert_eq!(uids(&moved), vec![a1.clone(), w1.clone(), a2.clone()]);
+    assert_eq!(
+        uids(&view(&db, Scope::Global)),
+        vec![a1.clone(), w1.clone(), a2.clone()]
+    );
+
+    // After a global accept, an entry a repo adds has no global position; a move past it holds too.
+    accept_now(&db, Scope::Global, &[&a1, &w1, &a2]);
+    let (_, a3, _) = plan_in(&db, "app", "A3", 0);
+    let (_, w2, _) = plan_in(&db, "web", "W2", 0);
+    let g = view(&db, Scope::Global);
+    assert_eq!(
+        uids(&g),
+        vec![a1.clone(), w1.clone(), w2.clone(), a2.clone(), a3.clone()]
+    );
+    let g = db
+        .write_txn("t", {
+            let w2 = w2.clone();
+            move |c, m| move_to(c, m, &Scope::Global, &w2, 4, g.seq)
+        })
+        .unwrap();
+    assert_eq!(uids(&g), vec![a1, w1, a2, a3, w2]);
+    assert_eq!(uids(&view(&db, Scope::Global)), uids(&g));
+}
+
+/// Only a global accept clears a repo's reorder from the global queue's staleness: a proposal and
+/// its rejection, or a pin, rewrite the stored slots but leave it stale.
+#[test]
+fn only_a_global_accept_clears_a_reorder() {
+    let db = db();
+    let (_, a1, _) = plan_in(&db, "app", "A1", 0);
+    let (_, a2, _) = plan_in(&db, "app", "A2", 0);
+    let (_, w1, _) = plan_in(&db, "web", "W1", 0);
+    accept_now(&db, repo("app"), &[&a1, &a2]);
+    accept_now(&db, repo("web"), &[&w1]);
+    let g = accept_now(&db, Scope::Global, &[&a1, &w1, &a2]);
+    assert!(!g.stale, "{:?}", g.stale_because);
+    let v = view(&db, repo("app"));
+    db.write_txn("t", {
+        let a2 = a2.clone();
+        move |c, m| move_to(c, m, &repo("app"), &a2, 0, v.seq)
+    })
+    .unwrap();
+    let reordered =
+        |g: &super::QueueView| g.stale_because.iter().any(|r| r.why == StaleWhy::Reordered);
+    let g = view(&db, Scope::Global);
+    assert!(reordered(&g), "{:?}", g.stale_because);
+    let g = do_propose(&db, Scope::Global, g.seq, &[&a2, &w1, &a1]).unwrap();
+    let seq = g.proposal.as_ref().unwrap().seq;
+    let g = db
+        .write_txn("t", move |c, m| reject(c, m, &Scope::Global, seq))
+        .unwrap();
+    assert!(
+        reordered(&g),
+        "a reject keeps it stale: {:?}",
+        g.stale_because
+    );
+    let g = db
+        .write_txn("t", {
+            let w1 = w1.clone();
+            move |c, m| pin(c, m, &Scope::Global, &w1, g.seq)
+        })
+        .unwrap();
+    assert!(reordered(&g), "a pin keeps it stale: {:?}", g.stale_because);
+    let g = accept_now(&db, Scope::Global, &[&a2, &w1, &a1]);
+    assert!(!g.stale, "{:?}", g.stale_because);
+}
+
+/// An entry that another repo now ranks leaves its old repo's queue rather than staying there as a
+/// stub, so the global queue lists it once.
+#[test]
+fn an_entry_moved_to_another_repo_leaves_the_old_repos_queue() {
+    let db = db();
+    let t = inbox_task(&db, "task:wanders", "app");
+    inbox_task(&db, "task:stays", "web");
+    accept_now(&db, repo("app"), &["task:wanders"]);
+    let web_inbox = id(&db, &plan::triage_step_uid("web"));
+    db.write_txn("t", move |c, m| {
+        task::move_under(c, m, t, web_inbox).map(|_| ())
+    })
+    .unwrap();
+    let app = view(&db, repo("app"));
+    assert!(app.entries.is_empty(), "{:?}", uids(&app));
+    assert!(app
+        .stale_because
+        .iter()
+        .any(|r| r.uid == "task:wanders" && r.why == StaleWhy::Gone));
+    let all = uids(&view(&db, Scope::Global));
+    assert_eq!(
+        all.iter().filter(|u| *u == "task:wanders").count(),
+        1,
+        "{all:?}"
+    );
+}
+
+/// An item deleted here is dropped, not kept as another machine's stub.
+#[test]
+fn a_deleted_item_is_dropped_not_kept_as_a_stub() {
+    let db = db();
+    let (_, p1, _) = plan_in(&db, "app", "One", 0);
+    let (_, p2, _) = plan_in(&db, "app", "Two", 0);
+    accept_now(&db, repo("app"), &[&p1, &p2]);
+    let gone = id(&db, &p2);
+    db.write_txn("t", move |c, m| item::remove(c, m, gone, true).map(|_| ()))
+        .unwrap();
+    let v = view(&db, repo("app"));
+    assert_eq!(uids(&v), vec![p1]);
+    assert!(v
+        .stale_because
+        .iter()
+        .any(|r| r.uid == p2 && r.why == StaleWhy::Gone));
+}

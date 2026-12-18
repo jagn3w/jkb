@@ -174,7 +174,8 @@ impl OpPermission {
                  leases, waive reviews, record what ran on the host, remove items, move \
                  namespaces, compact the \
                  queue and designs, start and resolve design threads, approve selections, retire \
-                 and restore designs, accept, reject, pin and move work-queue entries, and \
+                 and restore designs, accept, reject, pin, unpin and move work-queue \
+                 entries, and \
                  approve, decline, refuse, run and finish run requests."
             }
             Self::EditFiles => {

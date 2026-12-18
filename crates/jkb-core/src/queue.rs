@@ -192,6 +192,9 @@ pub struct Accepted {
     /// Each entry's unfinished-task count then: a different count now marks the queue stale.
     #[serde(default)]
     pub seen: BTreeMap<String, usize>,
+    /// The order the accept wrote, by uid: what the global queue's staleness is judged against.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
 }
 
 /// A proposal: Claude's order and reasons, waiting for the operator.
@@ -398,6 +401,21 @@ fn remote_of(conn: &Connection, repo: &str) -> Result<Option<String>> {
         .filter(|r| !r.is_empty()))
 }
 
+/// Whether item `uid` is on this machine, or was and has been deleted here: its creation is in the
+/// changelog. Either way an entry naming it is not a stub of another machine's work. Only an item
+/// this knowledge base never held is one (read for stored entries alone, which are few).
+fn known_here(conn: &Connection, uid: &str) -> Result<bool> {
+    if item::id_for_uid(conn, uid)?.is_some() {
+        return Ok(true);
+    }
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM changelog WHERE entity_type = 'items' AND op = 'insert'
+                AND json_extract(after, '$.uid') = ?1)",
+        )?
+        .query_row([uid], |r| r.get(0))?)
+}
+
 fn load_world(conn: &Connection) -> Result<World> {
     let rankable = rankable_all(conn)?;
     let mut stmt =
@@ -419,18 +437,13 @@ fn load_world(conn: &Connection) -> Result<World> {
             _ => {}
         }
     }
-    let ranked: HashSet<&str> = rankable
-        .values()
-        .flatten()
-        .map(|r| r.uid.as_str())
-        .collect();
     let mut present = HashSet::new();
     for uid in stored
         .values()
         .chain(std::iter::once(&global))
         .flat_map(|s| s.entries.keys())
     {
-        if !ranked.contains(uid.as_str()) && item::id_for_uid(conn, uid)?.is_some() {
+        if !present.contains(uid) && known_here(conn, uid)? {
             present.insert(uid.clone());
         }
     }
@@ -616,6 +629,74 @@ fn repo_views(world: &World) -> BTreeMap<String, QueueView> {
         .collect()
 }
 
+/// Why the global queue is stale, judged against the order its last accept wrote — never against
+/// the stored slots, which any global write may relabel or extend, so only an accept clears it:
+/// - an entry the accepted order does not hold is new (every entry, when nothing was accepted);
+/// - one it holds that is no longer listed is gone;
+/// - one whose place within its repo differs from the accepted order's was reordered by that repo's
+///   queue (a global move never reorders a repo, so only the repo's own queue does this);
+/// - one whose unfinished-task count changed since the accept.
+fn global_stale(
+    stored: &Stored,
+    entries: &[ViewEntry],
+    orders: &BTreeMap<String, Vec<String>>,
+) -> Vec<StaleReason> {
+    let reason = |e: &ViewEntry, why| StaleReason {
+        uid: e.uid.clone(),
+        title: e.title.clone(),
+        why,
+    };
+    let Some(accepted) = &stored.accepted else {
+        return entries.iter().map(|e| reason(e, StaleWhy::Added)).collect();
+    };
+    let held: Vec<&String> = if accepted.order.is_empty() {
+        accepted.seen.keys().collect()
+    } else {
+        accepted.order.iter().collect()
+    };
+    let held_set: HashSet<&str> = held.iter().map(|u| u.as_str()).collect();
+    let mut because: Vec<StaleReason> = entries
+        .iter()
+        .filter(|e| !held_set.contains(e.uid.as_str()))
+        .map(|e| reason(e, StaleWhy::Added))
+        .collect();
+    let listed: HashSet<&str> = entries.iter().map(|e| e.uid.as_str()).collect();
+    for uid in held.iter().filter(|u| !listed.contains(u.as_str())) {
+        because.push(StaleReason {
+            uid: (*uid).clone(),
+            title: stored
+                .entries
+                .get(*uid)
+                .map_or_else(|| (*uid).clone(), |s| s.title.clone()),
+            why: StaleWhy::Gone,
+        });
+    }
+    if !accepted.order.is_empty() {
+        let by_uid: HashMap<&str, &ViewEntry> =
+            entries.iter().map(|e| (e.uid.as_str(), e)).collect();
+        for order in orders.values() {
+            let then: Vec<&String> = accepted
+                .order
+                .iter()
+                .filter(|u| order.contains(u))
+                .collect();
+            let now: Vec<&String> = order
+                .iter()
+                .filter(|u| held_set.contains(u.as_str()))
+                .collect();
+            for (a, b) in now.iter().zip(&then) {
+                if a != b {
+                    if let Some(e) = by_uid.get(a.as_str()) {
+                        because.push(reason(e, StaleWhy::Reordered));
+                    }
+                }
+            }
+        }
+    }
+    changed_counts(stored, entries, &mut because);
+    because
+}
+
 /// The global queue as it reads now: the stored interleaving over every repo's order now.
 fn global_view(world: &World, views: &BTreeMap<String, QueueView>) -> QueueView {
     let stored = &world.global;
@@ -632,47 +713,27 @@ fn global_view(world: &World, views: &BTreeMap<String, QueueView>) -> QueueView 
         .map(|e| (e.uid.as_str(), e))
         .collect();
     let mut entries = Vec::new();
-    let mut because = Vec::new();
-    let filled: HashSet<usize> = placed.iter().filter_map(|p| p.slot).collect();
-    for (i, (uid, s)) in slots_sorted.iter().enumerate() {
-        if !filled.contains(&i) {
-            because.push(StaleReason {
-                uid: (*uid).clone(),
-                title: s.title.clone(),
-                why: StaleWhy::Gone,
-            });
-        }
-    }
     for p in &placed {
         let Some(base) = by_uid.get(p.uid.as_str()) else {
             continue;
         };
         let mut e = (*base).clone();
-        let why = if let Some(i) = p.slot {
-            let (slot_uid, s) = slots_sorted[i];
+        if let Some(i) = p.slot {
+            let (_, s) = slots_sorted[i];
             e.pinned = s.pinned;
             e.unranked = false;
             e.moved_from = s.moved_from;
-            (*slot_uid != p.uid).then_some(StaleWhy::Reordered)
         } else {
             e.pinned = false;
             e.unranked = true;
             e.moved_from = None;
-            Some(StaleWhy::Added)
-        };
-        if let Some(why) = why {
-            because.push(StaleReason {
-                uid: p.uid.clone(),
-                title: e.title.clone(),
-                why,
-            });
         }
         if let Some(own) = stored.entries.get(&p.uid).filter(|s| !s.reason.is_empty()) {
             e.reason.clone_from(&own.reason);
         }
         entries.push(e);
     }
-    changed_counts(stored, &entries, &mut because);
+    let because = global_stale(stored, &entries, &orders);
     for (i, e) in entries.iter_mut().enumerate() {
         e.position = i;
     }
@@ -913,6 +974,14 @@ fn write(
     let world = load_world(conn)?;
     let view = view_in(&world, scope);
     let mut keys = keys_of(&world, scope, &view);
+    // A global write stores the whole interleaving it read: an entry with no global position is
+    // placed only by its repo's last positioned entry, so keying part of the order let a later read
+    // put a passed-over entry back where it was, undoing a move it reported done. Staleness does not
+    // depend on this: it is judged against the last accept (`global_stale`).
+    if matches!(scope, Scope::Global) && !keys.is_empty() {
+        let last = keys.len() - 1;
+        order::assign_keys(&mut keys, last);
+    }
     let mut stored = match scope {
         Scope::Repo(r) => world.stored.get(r).cloned().unwrap_or_default(),
         Scope::Global => world.global.clone(),
@@ -1125,6 +1194,7 @@ pub fn accept(
                 .iter()
                 .filter_map(|e| e.facts.as_ref().map(|f| (e.uid.clone(), f.unfinished())))
                 .collect(),
+            order: ordered.iter().map(|e| e.uid.clone()).collect(),
         });
         stored.proposal = None;
         Ok(())
