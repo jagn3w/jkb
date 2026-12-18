@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: scripts/merge-queue.sh scripts/build.sh scripts/test.sh scripts/cargo-env.sh
 # Behavioural regression test for scripts/merge-queue.sh — the swarm's landing step.
 #
 # WHY THIS FILE EXISTS. Every behaviour below was verified by hand, in scratch repositories, at

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: .container/*
 # What the Code Factory app's Container tab drives (docs/code-factory.md, D53.8): run.sh's --status,
 # --verify and --install-extensions, the image's jkb.built-at / jkb.source-commit / jkb.source-branch
 # labels, and lib.sh's dc_git_head, which reads the commit and branch without running git.

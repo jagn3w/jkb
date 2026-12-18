@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: .container/* scripts/setup.sh scripts/auto-mode.sh scripts/link-claude-memory.sh scripts/hooks/*
 # The host's global git hooks reaching the dev container (.container/lib.sh's dc_container_hooks_dir,
 # dc_mirror_hooks, dc_mirror_host_hooks), and setup.sh's remote-mode profile.
 #

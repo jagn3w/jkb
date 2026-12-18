@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: .container/*
 # `dc_persist_login` (.container/lib.sh): carrying the container's Claude login into the state
 # volume after Claude Code has replaced the link with a regular file.
 #

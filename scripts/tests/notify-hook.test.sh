@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: .claude/hooks/notify-sticky.sh .claude/settings.json crates/jkb-cli/* crates/jkb-core/src/notify.rs scripts/build-notifier.sh macos/notifier/*
 # Tests for the Claude Code hooks under .claude/hooks/.
 #
 # These are shell, not Rust, so they are not reached by `cargo test` — `scripts/check.sh` and CI

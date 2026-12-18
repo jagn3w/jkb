@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: scripts/lib.sh
 # Regression test for scripts/lib.sh::install_exec.
 #
 # The bug it exists for: setup.sh installed the post-merge hook with `cp`, and the

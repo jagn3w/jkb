@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: scripts/* .claude/hooks/* .container/* crates/jkb-cli/src/gitrepo.rs crates/jkb-core/src/shared_fs.rs
 # Every script here that invokes `cargo` must make the toolchain reachable first.
 #
 # The bug it exists for: scripts/check.sh — the gate CLAUDE.md tells you to run before every
@@ -173,28 +174,346 @@ almost nothing — the glob or the detector has regressed"
 # The symptom, not the spelling. `env -i` with a PATH that has no cargo, and a HOME whose
 # `.cargo/env` puts a STUB cargo on PATH: if check.sh sources it, the stub runs and check.sh
 # dies on the stub's own exit status; if it does not, bash says `command not found` (127).
-# The stub exits 1 at the first call, so nothing expensive runs and the shell-test loop below
-# clippy is never reached — this suite does not re-enter itself.
+# Every cargo call fails on the stub, and the gate now reports every step rather than stopping at its
+# first failure, so it is run from a PLANTED repository holding only check.sh and the two files it
+# sources: the steps after the cargo ones find nothing to run and fail at once, nothing expensive
+# runs, and this suite does not re-enter itself. Both tiers, the fast one against a real merge-base.
+#
+# _plant_gate_repo <dir> — a repository holding scripts/{check,lib,cargo-env}.sh, committed on
+# `main`, then a branch `work` whose commit changes docs/x.md.
+_plant_gate_repo() {
+    local r="$1" f
+    rm -rf "$r"
+    mkdir -p "$r/scripts" "$r/docs"
+    for f in check.sh lib.sh cargo-env.sh; do cp "$repo_root/scripts/$f" "$r/scripts/$f"; done
+    printf 'one\n' >"$r/docs/x.md"
+    git_q -C "$r" init -q -b main && git_q -C "$r" add -A && git_q -C "$r" commit -qm base \
+        && git_q -C "$r" checkout -qb work && printf 'two\n' >"$r/docs/x.md" \
+        && git_q -C "$r" commit -qam change
+}
+
 case2() {
-    local h="$work/home" out status
+    local h="$work/home2" r="$work/gate2" out status args
     mkdir -p "$h/.cargo" "$work/bin"
     printf '%s\n' '#!/bin/sh' 'echo "STUB-CARGO $*" >&2' 'exit 1' >"$work/bin/cargo"
     chmod +x "$work/bin/cargo"
     printf 'export PATH="%s:$PATH"\n' "$work/bin" >"$h/.cargo/env"
-    # Not the dev container, whatever this runs in: the build-directory pool (case13) is not this
-    # case's subject, and a bare environment names no pool directory.
-    out="$(env -i HOME="$h" PATH="/usr/bin:/bin" JKB_CONTAINER_MARKER="$work/not-a-container" \
-        bash "$repo_root/scripts/check.sh" 2>&1)"
-    status=$?
-    case "$out" in
-        *"cargo: command not found"*|*"cargo: No such file"*)
-            fail "toolchain: check.sh" "check.sh cannot find cargo in a non-interactive shell (127)" ;;
-        *"STUB-CARGO"*)
-            ok "and check.sh reaches cargo itself when only ~/.cargo/env provides it" ;;
-        *)
-            fail "toolchain: premise" \
-                 "check.sh neither found nor missed the stub (status=$status): $(printf '%s' "$out" | tr '\n' '|' | tail -c 200)" ;;
+    if ! _plant_gate_repo "$r" >/dev/null 2>&1; then
+        fail "toolchain: plant" "could not plant a repository under $r"
+        return
+    fi
+    for args in "" "--fast --base main"; do
+        # Not the dev container, whatever this runs in: the build-directory pool (case13) is not
+        # this case's subject, and a bare environment names no pool directory.
+        # shellcheck disable=SC2086
+        out="$(cd "$r" && env -i HOME="$h" PATH="/usr/bin:/bin" JKB_CONTAINER_MARKER="$work/not-a-container" \
+            bash "$r/scripts/check.sh" $args 2>&1)"
+        status=$?
+        case "$out" in
+            *"cargo: command not found"*|*"cargo: No such file"*)
+                fail "toolchain: check.sh $args" "check.sh cannot find cargo in a non-interactive shell (127)" ;;
+            *"STUB-CARGO"*)
+                ok "and check.sh ${args:-(full)} reaches cargo itself when only ~/.cargo/env provides it" ;;
+            *)
+                fail "toolchain: premise ${args:-(full)}" \
+                     "check.sh neither found nor missed the stub (status=$status): $(printf '%s' "$out" | tr '\n' '|' | tail -c 300)" ;;
+        esac
+        # ...and a failing cargo no longer hides what follows: the last step still ran and was
+        # reported, and the run failed.
+        case "$status:$out" in
+            1:*"==> link-claude-memory self-test"*"steps failed:"*)
+                ok "check.sh ${args:-(full)} reports every step after a failing one, and fails" ;;
+            *)
+                fail "gate: report-all ${args:-(full)}" \
+                     "status=$status, wanted 1 and every step reported: $(printf '%s' "$out" | tr '\n' '|' | tail -c 300)" ;;
+        esac
+    done
+}
+
+# --- 15. check.sh's arguments are strict --------------------------------------------------------
+# It once took none and ignored any it was given, so `check.sh -p jkb-core` ran the whole gate while
+# reading like a one-crate check. An argument it does not know is refused with usage (2) BEFORE any
+# cargo runs: a stub cargo records every call it gets.
+case15() {
+    local h="$work/home15" out rc a bad=""
+    mkdir -p "$h/.cargo" "$work/bin15"
+    printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>\"$work/cargo15.log\"" 'exit 1' >"$work/bin15/cargo"
+    chmod +x "$work/bin15/cargo"
+    printf 'export PATH="%s:$PATH"\n' "$work/bin15" >"$h/.cargo/env"
+    for a in "-p jkb-core" "--base main" "--bogus" "--fast --base" "--fast extra"; do
+        # shellcheck disable=SC2086
+        out="$(env -i HOME="$h" PATH="/usr/bin:/bin" JKB_CONTAINER_MARKER="$work/not-a-container" \
+            bash "$repo_root/scripts/check.sh" $a 2>&1)"
+        rc=$?
+        case "$rc:$out" in
+            2:*"usage: scripts/check.sh"*) ;;
+            *) bad="$bad [$a: exit $rc: $(printf '%s' "$out" | head -c 200)]" ;;
+        esac
+    done
+    [ ! -e "$work/cargo15.log" ] || bad="$bad [cargo was called: $(tr '\n' '|' <"$work/cargo15.log")]"
+    out="$(env -i HOME="$h" PATH="/usr/bin:/bin" bash "$repo_root/scripts/check.sh" --help 2>&1)"
+    rc=$?
+    case "$rc:$out" in
+        0:*"usage: scripts/check.sh"*) ;;
+        *) bad="$bad [--help: exit $rc: $(printf '%s' "$out" | head -c 200)]" ;;
     esac
+    if [ -z "$bad" ]; then
+        ok "check.sh refuses an unknown argument (and --base without --fast) with usage, before any cargo; --help is 0"
+    else
+        fail "gate: arguments" "$bad"
+    fi
+}
+
+# --- 16. gate_base: a base that cannot be measured from is a refusal ---------------------------
+case16() {
+    local r="$work/base16" out rc bad=""
+    rm -rf "$r"
+    mkdir -p "$r"
+    if ! { git_q -C "$r" init -q -b main && printf 'a\n' >"$r/a" && git_q -C "$r" add a \
+        && git_q -C "$r" commit -qm a && git_q -C "$r" checkout -q --orphan lone \
+        && git_q -C "$r" commit -qm lone; } >/dev/null 2>&1; then
+        fail "gate base: plant" "could not plant $r"
+        return
+    fi
+    out="$(gate_base "$r" no-such-ref 2>&1)"; rc=$?
+    case "$rc:$out" in 2:*"'no-such-ref'"*) ;; *) bad="$bad [unresolvable: $rc: $out]" ;; esac
+    out="$(gate_base "$r" main 2>&1)"; rc=$?
+    case "$rc:$out" in 2:*"'main'"*"no merge-base"*) ;; *) bad="$bad [no merge-base: $rc: $out]" ;; esac
+    out="$(gate_base "$r" --all 2>&1)"; rc=$?
+    case "$rc" in 2) ;; *) bad="$bad [an option as the ref: $rc: $out]" ;; esac
+    git_q -C "$r" checkout -q main >/dev/null 2>&1
+    out="$(gate_base "$r" main 2>/dev/null)"; rc=$?
+    [ "$rc:$out" = "0:$(git -C "$r" rev-parse main)" ] || bad="$bad [a real base: $rc: $out]"
+    if [ -z "$bad" ]; then
+        ok "gate_base refuses (2, naming the ref) a ref that resolves to nothing or shares no history"
+    else
+        fail "gate base" "$bad"
+    fi
+}
+
+# --- 17. gate_changed_paths: everything the change touches, and nothing else --------------------
+case17() {
+    local r="$work/changed17" other="$work/other17" got want rc
+    rm -rf "$r" "$other"
+    mkdir -p "$r" "$other"
+    if ! { git_q -C "$r" init -q -b main && printf 'ignored.log\n' >"$r/.gitignore" \
+        && for f in a.txt old.txt keep.txt; do printf '%s\n' "$f" >"$r/$f"; done \
+        && git_q -C "$r" add -A && git_q -C "$r" commit -qm base \
+        && git_q -C "$r" checkout -qb work && printf 'changed\n' >>"$r/a.txt" \
+        && git_q -C "$r" mv old.txt new.txt && git_q -C "$r" commit -qam committed \
+        && printf 'uncommitted\n' >>"$r/keep.txt" && printf 'u\n' >"$r/u.txt" \
+        && printf 'i\n' >"$r/ignored.log" \
+        && git_q -C "$other" init -q && printf 'z\n' >"$other/zzz" && git_q -C "$other" add zzz; } \
+        >/dev/null 2>&1; then
+        fail "gate changed: plant" "could not plant $r"
+        return
+    fi
+    want="a.txt keep.txt new.txt old.txt u.txt "
+    got="$(gate_changed_paths "$r" main | tr '\n' ' ')"; rc=$?
+    if [ "$rc" = 0 ] && [ "$got" = "$want" ]; then
+        ok "gate_changed_paths: committed, uncommitted, untracked and both sides of a rename; not an ignored file"
+    else
+        fail "gate changed: paths" "rc=$rc got [$got] wanted [$want]"
+    fi
+    got="$(GIT_DIR="$other/.git" GIT_WORK_TREE="$other" GIT_INDEX_FILE="$other/.git/index" \
+        gate_changed_paths "$r" main | tr '\n' ' ')"
+    if [ "$got" = "$want" ]; then
+        ok "gate_changed_paths ignores an inherited GIT_DIR naming another repository"
+    else
+        fail "gate changed: selection" "with GIT_DIR at $other: got [$got] wanted [$want]"
+    fi
+}
+
+# --- 18. gate_affected_crates: a change, and every crate depending on it -----------------------
+# A fixture shaped like this workspace: types; core on types; index on types with a DEV edge to core;
+# cli on index; and core-extra, whose directory shares core's prefix.
+case18() {
+    local m="$work/meta18.json" bad="" got
+    cat >"$m" <<'META'
+{"workspace_root":"/ws","packages":[
+ {"name":"jkb-types","manifest_path":"/ws/crates/jkb-types/Cargo.toml","dependencies":[{"name":"serde","kind":null}]},
+ {"name":"jkb-core","manifest_path":"/ws/crates/jkb-core/Cargo.toml","dependencies":[{"name":"jkb-types","path":"/ws/crates/jkb-types","kind":null}]},
+ {"name":"jkb-index","manifest_path":"/ws/crates/jkb-index/Cargo.toml","dependencies":[{"name":"jkb-types","path":"/ws/crates/jkb-types","kind":null},{"name":"jkb-core","path":"/ws/crates/jkb-core","kind":"dev"}]},
+ {"name":"jkb-cli","manifest_path":"/ws/crates/jkb-cli/Cargo.toml","dependencies":[{"name":"jkb-index","path":"/ws/crates/jkb-index","kind":null}]},
+ {"name":"jkb-core-extra","manifest_path":"/ws/crates/jkb-core-extra/Cargo.toml","dependencies":[]}
+]}
+META
+    # expect <wanted, space-separated> <changed path>…
+    expect() {
+        local want="$1"
+        shift
+        got="$(gate_affected_crates "$@" <"$m" 2>/dev/null | tr '\n' ' ')"
+        [ "$got" = "$want" ] || bad="$bad [$*: got '$got', wanted '$want']"
+    }
+    expect "jkb-cli " crates/jkb-cli/src/main.rs
+    expect "jkb-cli jkb-core jkb-index jkb-types " crates/jkb-types/src/lib.rs
+    expect "jkb-cli jkb-core jkb-index " crates/jkb-core/src/item.rs
+    expect "jkb-core-extra " crates/jkb-core-extra/src/lib.rs
+    expect "jkb-cli jkb-core-extra " crates/jkb-cli/src/main.rs crates/jkb-core-extra/x.rs docs/y.md
+    expect "ALL " Cargo.lock
+    expect "ALL " crates/jkb-cli/src/main.rs .cargo/config.toml
+    expect "ALL " crates/jkb-gone/x.rs
+    expect "" docs/x.md scripts/check.sh ui/app/x.ts
+    got="$(gate_affected_crates crates/jkb-core/src/item.rs <"$m" 2>&1 >/dev/null)"
+    case "$got" in
+        *"jkb-core (changed)"*"jkb-index (depends on jkb-core)"*) ;;
+        *) bad="$bad [the reasons: '$got']" ;;
+    esac
+    mkdir -p "$work/nojq"
+    got="$(PATH="$work/nojq" gate_affected_crates crates/jkb-cli/src/main.rs <"$m" 2>"$work/nojq.err" | tr '\n' ' ')"
+    [ "$got" = "ALL " ] || bad="$bad [without jq: got '$got', wanted 'ALL']"
+    grep -q 'jq not found: every crate treated as affected' "$work/nojq.err" \
+        || bad="$bad [without jq it did not say so: $(cat "$work/nojq.err")]"
+    if [ -z "$bad" ]; then
+        ok "gate_affected_crates: a change and its reverse dependencies; workspace files, unknown crates and no jq mean ALL"
+    else
+        fail "gate affected" "$bad"
+    fi
+}
+
+# --- 19. gate_select_suites: which shell suites the fast tier runs -----------------------------
+case19() {
+    local d="$work/suites19/scripts/tests" bad="" got
+    mkdir -p "$d"
+    printf '#!/bin/sh\n# no header here\n' >"$d/none.test.sh"
+    printf '#!/bin/sh\n# fast-tier-paths: docs/* crates/jkb-cli/*\n' >"$d/hit.test.sh"
+    printf '#!/bin/sh\n# fast-tier-paths: ui/x.ts\n' >"$d/ui.test.sh"
+    # expect <wanted basenames, space-separated> <changed path>…
+    expect() {
+        local want="$1" t
+        shift
+        got=""
+        while IFS= read -r t; do
+            [ -n "$t" ] && got="$got${t##*/} "
+        done <<<"$(gate_select_suites "$d" "$@")"
+        [ "$got" = "$want" ] || bad="$bad [$*: got '$got', wanted '$want']"
+    }
+    expect "hit.test.sh none.test.sh " docs/a.md
+    expect "hit.test.sh none.test.sh " crates/jkb-cli/src/deep/x.rs
+    expect "none.test.sh ui.test.sh " ui/x.ts
+    expect "none.test.sh " ui/y.ts crates/jkb-core/src/x.rs
+    expect "none.test.sh " docs
+    expect "hit.test.sh none.test.sh " scripts/tests/hit.test.sh
+    expect "hit.test.sh none.test.sh ui.test.sh " scripts/lib.sh
+    expect "hit.test.sh none.test.sh ui.test.sh " scripts/tests/harness.sh
+    if [ -z "$bad" ]; then
+        ok "gate_select_suites: no header always runs; a header glob (crossing /) selects; the suite itself, lib.sh and harness.sh select"
+    else
+        fail "gate suites" "$bad"
+    fi
+}
+
+# --- 20. the runner reports every step ----------------------------------------------------------
+# The gate stopped at its first failure under `set -e`, so a failing doctest hid every step after
+# it. gate_step is driven here under `set -e`, as check.sh runs it: a failing step first, then a
+# passing one, one needing the failed one, and a skipping one. Remove the continue-on-failure from
+# gate_step (return the step's status) and the steps after the first are never reached.
+case20() {
+    local out rc bad=""
+    out="$(
+        set -e
+        _GATE_NAMES=(); _GATE_VERDICTS=(); _GATE_SECS=(); _GATE_DETAILS=()
+        s_fail() { false; echo "after-false"; }
+        s_pass() { echo "passing"; }
+        s_skip() { gate_skip "a reason"; echo "after-skip"; }
+        gate_step "build" s_fail
+        gate_step "one" s_pass
+        gate_step --needs build "needs build" s_pass
+        gate_step "two" s_skip
+        gate_summary
+    )"
+    rc=$?
+    [ "$rc" = 1 ] || bad="$bad [exit $rc, wanted 1]"
+    case "$out" in *"after-false"*) bad="$bad [a step ran on past its own failing command]" ;; esac
+    case "$out" in *"after-skip"*) bad="$bad [gate_skip did not end its step]" ;; esac
+    case "$out" in *"All checks passed."*) bad="$bad [a failing run said All checks passed]" ;; esac
+    for want in "FAIL  build" "PASS  one" "FAIL  needs build" "SKIP  two" "(exit 1)" \
+        "(not run: needs build, which failed)" "(a reason)" "2 of 4 steps failed: build, needs build"; do
+        case "$out" in *"$want"*) ;; *) bad="$bad [no '$want']" ;; esac
+    done
+    if [ -z "$bad" ]; then
+        ok "gate_step runs every step under set -e and gate_summary lists each verdict and fails"
+    else
+        fail "gate runner: report-all" "$bad: $(printf '%s' "$out" | tr '\n' '|' | tail -c 600)"
+    fi
+
+    out="$(
+        set -e
+        _GATE_NAMES=(); _GATE_VERDICTS=(); _GATE_SECS=(); _GATE_DETAILS=()
+        s_pass() { :; }
+        gate_step "a" s_pass
+        gate_step --needs a "b" s_pass
+        gate_summary
+    )"
+    rc=$?
+    case "$rc:$out" in
+        0:*"PASS  b"*"All checks passed.") ok "an all-passing run exits 0 and says All checks passed." ;;
+        *) fail "gate runner: all pass" "rc=$rc: $out" ;;
+    esac
+
+    out="$(
+        _GATE_NAMES=(); _GATE_VERDICTS=(); _GATE_SECS=(); _GATE_DETAILS=()
+        s_pass() { :; }
+        exec 2>/dev/null
+        if gate_step "in a condition" s_pass; then :; fi
+        gate_summary
+    )"
+    rc=$?
+    case "$rc:$out" in
+        1:*"FAIL  in a condition"*"called inside a condition"*)
+            ok "a step started inside a condition, where set -e is ignored, is refused as a failure" ;;
+        *) fail "gate runner: condition" "rc=$rc: $out" ;;
+    esac
+
+    out="$(_GATE_NAMES=(); gate_summary 2>&1)"
+    rc=$?
+    [ "$rc" = 1 ] && ok "a run of no steps is a failure" || fail "gate runner: empty" "rc=$rc: $out"
+    if (gate_skip "outside" >/dev/null 2>&1); then
+        fail "gate runner: stray skip" "gate_skip outside a step returned 0"
+    else
+        ok "gate_skip outside a step is refused"
+    fi
+}
+
+# --- 21. every suite names its fast-tier paths, spelled right -----------------------------------
+# A suite without the header always runs in the fast tier, and a misspelt header is no header: a
+# suite would silently become always-run, or never be selected for the paths it meant. So every
+# suite carries exactly one `# fast-tier-paths:` line, and a near-miss spelling is named.
+#
+# _tier_header_faults <file> — `missing`, `near-miss:<line>` or `duplicate`, or nothing.
+_tier_header_faults() {
+    local n
+    n="$(grep -c '^# fast-tier-paths:' "$1")"
+    grep -niE '^#[[:space:]]*fast[-_ ]?tier' "$1" | grep -vE '^[0-9]+:# fast-tier-paths:( |$)' \
+        | sed 's/^/near-miss:/' || true
+    case "$n" in
+        0) echo missing ;;
+        1) ;;
+        *) echo duplicate ;;
+    esac
+}
+
+case21() {
+    local f faults bad="" seen=0 probe="$work/probe21.test.sh"
+    printf '#!/bin/sh\n# fast-tier-path: docs/*\n' >"$probe"
+    faults="$(_tier_header_faults "$probe" | tr '\n' ' ')"
+    case "$faults" in
+        *near-miss:2*missing*) ;;
+        *) fail "tier header: detector" "a misspelt header read as [$faults], wanted a near-miss and missing"
+           return ;;
+    esac
+    for f in "$repo_root"/scripts/tests/*.test.sh; do
+        seen=$((seen + 1))
+        faults="$(_tier_header_faults "$f" | tr '\n' ' ')"
+        [ -z "$faults" ] || bad="$bad ${f##*/}: $faults;"
+    done
+    if [ "$seen" -lt 10 ]; then
+        fail "tier header: coverage" "only $seen suite(s) found under scripts/tests"
+    elif [ -n "$bad" ]; then
+        fail "tier header: suites" "each suite needs exactly one '# fast-tier-paths: <glob>…' line:$bad"
+    else
+        ok "every shell suite carries one correctly spelt fast-tier-paths header ($seen)"
+    fi
 }
 
 # --- a pipe into a quiet grep, under pipefail ----------------------------------------------
@@ -1972,6 +2291,7 @@ PROBE
 # ONE `run_cases`, because the harness requires the call to name every defined case — which is how
 # it catches a case written and never wired up.
 echo "==> scripts/*.sh: a reachable toolchain, and no pipe into a quiet grep"
-run_cases case0 case1 case2 case3 case4 case5 case6 case7 case8 case9 case10 case11 case12 case13 case14
+run_cases case0 case1 case2 case3 case4 case5 case6 case7 case8 case9 case10 case11 case12 case13 case14 \
+    case15 case16 case17 case18 case19 case20 case21
 
 finish

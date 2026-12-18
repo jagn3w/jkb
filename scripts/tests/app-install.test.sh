@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: scripts/build-app.sh scripts/install-app.sh scripts/setup.sh ui/.gitignore
 # Code Factory's installed copy (docs/code-factory.md, D53.3): the clean clone setup.sh keeps at
 # origin/main (lib.sh's app_clone_refresh / app_clone_check), the builder that stages a build and
 # refuses any tree but that clone (scripts/build-app.sh), the one step that swaps a staged copy in

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: scripts/setup.sh scripts/hooks/*
 # Regression test for scripts/lib.sh's global post-merge chainer: `install_chainer`'s four
 # outcomes, and the installed chainer's actual dispatch.
 #

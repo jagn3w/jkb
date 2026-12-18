@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: .container/mutate-verify.sh .container/lib.sh
 # .container/mutate-verify.sh's offline preflight: with no usable docker it runs no container guard,
 # and it must then exit 77 with a summary saying nothing was tested -- never 0, which read as a pass
 # to everything that ran it (exec-164).

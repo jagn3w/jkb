@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: scripts/swarm-status.sh
 # Regression test for scripts/swarm-status.sh: its FILE view (`--file <tasks.md> --db <db>`), cases
 # 1-10, and the status counts of its RUN view, case 11.
 #
