@@ -94,14 +94,15 @@ impl Fixture {
         if !self.db.exists() {
             return 0;
         }
-        let c = rusqlite::Connection::open(&self.db).unwrap();
-        c.query_row("SELECT count(*) FROM changelog", [], |r| r.get(0))
-            .unwrap()
+        self.sql_count("SELECT count(*) FROM changelog WHERE ?1 = ?1", "")
     }
 
     fn sql_count(&self, sql: &str, arg: &str) -> i64 {
-        let c = rusqlite::Connection::open(&self.db).unwrap();
-        c.query_row(sql, [arg], |r| r.get(0)).unwrap()
+        let (sql, arg) = (sql.to_owned(), arg.to_owned());
+        jkb_core::Db::open(&self.db)
+            .unwrap()
+            .read(move |c| Ok(c.query_row(&sql, [&arg], |r| r.get(0))?))
+            .unwrap()
     }
 }
 
@@ -253,6 +254,13 @@ fn the_repo_key_comes_from_a_mount_or_the_directory_and_a_collision_is_refused()
         .args(["mount", "create", "repos/ct/design"])
         .arg(repo.join("design"))
         .args(["--mode", "import"])
+        .assert()
+        .success();
+    // A mount over the root that is outside `repos/` names no repo, however close it is.
+    f.jkb()
+        .args(["mount", "create", "notes/ct"])
+        .arg(&repo)
+        .args(["--mode", "import", "--include", "README.md"])
         .assert()
         .success();
     let out = f.json(&["onboard", repo.join("src").to_str().unwrap()]);

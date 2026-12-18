@@ -206,10 +206,14 @@ fn resolve_key(
     let from_mount = || {
         mounts?
             .iter()
-            .filter_map(|(ns, m)| Some((ns, onboard::mount_dir(&m.backing_uri)?)))
-            .filter(|(_, dir)| under_root(dir))
-            .min_by_key(|(_, dir)| dir.len())
-            .and_then(|(ns, _)| jkb_core::mount::repo_of_namespace(ns))
+            .filter_map(|(ns, m)| {
+                let dir = onboard::mount_dir(&m.backing_uri)?;
+                let repo =
+                    jkb_core::mount::repo_of_namespace(ns).filter(|_| ns.starts_with("repos/"))?;
+                under_root(dir).then_some((repo, dir.len()))
+            })
+            .min_by_key(|(_, len)| *len)
+            .map(|(repo, _)| repo)
     };
     let key = match name {
         Some(n) => n.to_owned(),
@@ -438,7 +442,7 @@ pub fn inventory(root: &Path, filed: &BTreeMap<String, String>) -> Result<Invent
                 *n += 1;
             }
         }
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let size = entry.metadata().map_or(0, |m| m.len());
         if entry.depth() == 1 && MANIFESTS.contains(&rel.as_str()) {
             inv.manifests.push(rel.clone());
         }

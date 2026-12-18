@@ -21,6 +21,7 @@ pub fn status(conn: &Connection, repo: &str) -> Result<OnboardStatus, ApiError> 
 mod tests {
     use jkb_core::roles::Role;
     use jkb_core::Db;
+    use jkb_rbac::Grants as _;
     use serde_json::json;
 
     use crate::rbac::{OpPermission, OP_GRANTS};

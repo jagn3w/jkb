@@ -833,6 +833,78 @@ fn covers_task_file(m: &MountFact, dir: &str, name: &str) -> bool {
             .is_none_or(|g| g == name || g == glob_literal(name) || g == "*.md")
 }
 
+/// The setup action for one task file the operator named: done when a `tasks` mount already covers it.
+fn task_file_action(
+    status: &OnboardStatus,
+    root: &str,
+    ns_path: &str,
+    choice: &TaskFileChoice,
+) -> Result<SetupAction> {
+    let path = choice.path.trim_start_matches("./");
+    if path.is_empty()
+        || path.starts_with('/')
+        || path
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return Err(crate::Error::Types(jkb_types::Error::Validation(format!(
+            "task file `{}` must be a path relative to the checkout root",
+            choice.path
+        ))));
+    }
+    let (rel_dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let dir = if rel_dir.is_empty() {
+        root.to_owned()
+    } else {
+        format!("{root}/{rel_dir}")
+    };
+    let mount_ns = if rel_dir.is_empty() {
+        format!("{ns_path}/tasks")
+    } else {
+        format!("{ns_path}/{rel_dir}")
+    };
+    let existing = status
+        .mounts
+        .iter()
+        .find(|m| covers_task_file(m, &dir, name));
+    if existing.is_none() {
+        if let Some(other) = status.mounts.iter().find(|m| m.namespace == mount_ns) {
+            return Err(crate::Error::Types(jkb_types::Error::Validation(format!(
+                "task file `{path}` would be mounted at {mount_ns}, which already mounts {} \
+                 ({}); mount it yourself with `jkb mount create <ns> {dir} --serializer tasks \
+                 --mode import --include {name}`",
+                other.dir, other.serializer
+            ))));
+        }
+    }
+    let mode = if choice.bidirectional {
+        "bidirectional"
+    } else {
+        "import"
+    };
+    Ok(SetupAction::TaskFileMount {
+        ns: existing.map_or(mount_ns, |m| m.namespace.clone()),
+        dir,
+        serializer: "tasks".to_owned(),
+        mode: mode.to_owned(),
+        include: glob_literal(name),
+        done: existing.is_some(),
+        reason: existing.map_or_else(
+            || {
+                format!(
+                    "the operator named {path}; {mode} mode{}",
+                    if choice.bidirectional {
+                        ""
+                    } else {
+                        ", so the import never stamps ^ids into the tracked file"
+                    }
+                )
+            },
+            |m| format!("{path} is already mounted at {}", m.namespace),
+        ),
+    })
+}
+
 /// The setup actions for repo `status.repo` at checkout `root`, each with whether it already holds:
 /// the namespace, the root import mount, a `tasks` mount per task file the operator named, and the
 /// triage step.
@@ -875,69 +947,7 @@ pub fn plan_setup(
         },
     });
     for choice in tasks {
-        let path = choice.path.trim_start_matches("./");
-        if path.is_empty()
-            || path.starts_with('/')
-            || path
-                .split('/')
-                .any(|c| c.is_empty() || c == "." || c == "..")
-        {
-            return Err(crate::Error::Types(jkb_types::Error::Validation(format!(
-                "task file `{}` must be a path relative to the checkout root",
-                choice.path
-            ))));
-        }
-        let (rel_dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let dir = if rel_dir.is_empty() {
-            root.to_owned()
-        } else {
-            format!("{root}/{rel_dir}")
-        };
-        let mount_ns = if rel_dir.is_empty() {
-            format!("{ns_path}/tasks")
-        } else {
-            format!("{ns_path}/{rel_dir}")
-        };
-        let existing = status
-            .mounts
-            .iter()
-            .find(|m| covers_task_file(m, &dir, name));
-        if existing.is_none() {
-            if let Some(other) = status.mounts.iter().find(|m| m.namespace == mount_ns) {
-                return Err(crate::Error::Types(jkb_types::Error::Validation(format!(
-                    "task file `{path}` would be mounted at {mount_ns}, which already mounts {} \
-                     ({}); mount it yourself with `jkb mount create <ns> {dir} --serializer tasks \
-                     --mode import --include {name}`",
-                    other.dir, other.serializer
-                ))));
-            }
-        }
-        let mode = if choice.bidirectional {
-            "bidirectional"
-        } else {
-            "import"
-        };
-        actions.push(SetupAction::TaskFileMount {
-            ns: existing.map_or(mount_ns, |m| m.namespace.clone()),
-            dir,
-            serializer: "tasks".to_owned(),
-            mode: mode.to_owned(),
-            include: glob_literal(name),
-            done: existing.is_some(),
-            reason: existing.map_or_else(
-                || {
-                    format!(
-                        "the operator named {path}; {mode} mode{}",
-                        if choice.bidirectional {
-                            ""
-                        } else {
-                            ", so the import never stamps ^ids into the tracked file"
-                        }
-                    )
-                },
-                |m| format!("{path} is already mounted at {}", m.namespace),
-            ),
-        });
+        actions.push(task_file_action(status, root, &ns_path, choice)?);
     }
     actions.push(SetupAction::TriageStep {
         step: status.triage_step.clone(),
