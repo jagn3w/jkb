@@ -252,6 +252,73 @@ impl WorkflowEvent {
     }
 }
 
+impl serde::Serialize for WorkflowEvent {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for WorkflowEvent {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let name = String::deserialize(d)?;
+        Self::parse(&name)
+            .ok_or_else(|| serde::de::Error::custom(format!("no workflow event `{name}`")))
+    }
+}
+
+/// One move a caller could make on a task's workflow from where it stands: an applied event the
+/// task's graph takes from its phase to a fixed phase, with the caller's verdict.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MoveOption {
+    /// The event.
+    pub event: WorkflowEvent,
+    /// The phase it goes to.
+    pub to: Phase,
+    /// Whether it must carry a written reason ([`WorkflowEvent::needs_reason`]).
+    pub needs_reason: bool,
+    /// Whether the caller's roles may fire it under the task's strategy.
+    pub allowed: bool,
+    /// Why not, when refused: the strategy's denial, naming the roles that may.
+    pub refusal: Option<String>,
+}
+
+/// **The one rule** for what a caller may do to a task's workflow from where it stands: every
+/// applied event the task's graph moves from its phase to a fixed phase (`Dest::To`), in event
+/// order, each with `roles`' verdict from the strategy ([`strategy::StrategySpec::authorize`]).
+/// Refused events are listed too, so a surface can say why before anything is sent.
+///
+/// Never listed: a reconciled event (only observation fires one), an `override` (its destination
+/// is stated by the caller, not the graph), and an event the phase only absorbs as a no-op.
+/// `workflow.show`'s `may_fire` is this filtered to the allowed, and the work board's moves are
+/// this, so the two cannot disagree. A preview: guards are not run here, and [`store::fire`]
+/// checks the role again and decides.
+#[must_use]
+pub fn moves(current: &store::Current, roles: &[crate::roles::Role]) -> Vec<MoveOption> {
+    let machine = current.spec.graph.machine();
+    <WorkflowEvent as Event>::ALL
+        .iter()
+        .copied()
+        .filter(|e| e.kind() == EventKind::Applied)
+        .filter_map(|e| match machine.accepts(current.phase, e) {
+            jkb_fsm::Acceptance::Moves(to) => Some((e, to)),
+            _ => None,
+        })
+        .map(|(event, to)| {
+            let (allowed, refusal) = match current.spec.authorize(roles, event) {
+                jkb_rbac::Decision::Allow => (true, None),
+                jkb_rbac::Decision::Deny(no) => (false, Some(no.to_string())),
+            };
+            MoveOption {
+                event,
+                to,
+                needs_reason: event.needs_reason(),
+                allowed,
+                refusal,
+            }
+        })
+        .collect()
+}
+
 /// Everything a workflow guard may look at.
 #[derive(Debug, Clone)]
 pub struct WorkflowFacts {

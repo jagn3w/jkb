@@ -390,6 +390,22 @@ pub fn current(conn: &Connection, task: ItemId) -> Result<Current> {
 }
 
 impl Current {
+    /// Who acts next on the task and what they do: the strategy's answer for its phase
+    /// ([`StrategySpec::next_actor`]), except that a settled workflow whose task is back to work
+    /// (`task_status` not terminal) waits on the operator's `reopen`, not on nothing. The one rule
+    /// `workflow.show` and the work board ([`crate::board`]) both read.
+    #[must_use]
+    pub fn next_actor(&self, task_status: Option<&str>) -> (Role, &'static str) {
+        if self.phase.is_settled() && !TaskStatus::is_terminal_str(task_status) {
+            return (
+                Role::Operator,
+                "the task is back to work but its workflow is parked: `jkb workflow fire <uid> \
+                 reopen`",
+            );
+        }
+        self.spec.next_actor(self.phase)
+    }
+
     /// Whether a row of the task's history pinned its strategy.
     #[must_use]
     pub fn pinned(&self) -> bool {

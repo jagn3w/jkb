@@ -66,6 +66,31 @@ const ASK_SELECTION =
 /** "1 thing" / "2 things". */
 const count = (n: number, one: string, many: string): string => (n === 1 ? `1 ${one}` : `${n} ${many}`);
 
+/** What each board column holds: the stage of the work its tasks are at. */
+const BOARD_STAGE: Readonly<Record<string, string>> = {
+  design: "Being designed: the design is gathered and written.",
+  design_review: "Its design waits for approval before any code is written.",
+  implement: "Being built: the code is written, first or again after a review found problems.",
+  review: "Waiting for, or in, a review round.",
+  systemic_review: "Review kept finding problems in the same place, so the cause is being looked for.",
+  landable: "The last review was clean: it waits to be landed.",
+  landed: "It landed.",
+  cancelled: "It will not be done.",
+};
+
+/** What each move does, as the board's confirm says it. */
+const BOARD_EVENT: Readonly<Record<string, string>> = {
+  submit_design: "Hands the written design on: to approval, or straight to building where the rules skip approval.",
+  approve_design: "Approves the design, so building can start.",
+  reject_design: "Sends the design back to be written again.",
+  submit_work: "Hands the built work to review.",
+  submit_systemic: "Records the cause a systemic review found as a fix to the code, and sends the work back to building.",
+  systemic_redesign: "Records that the cause found changes the design itself, and sends the work back to design.",
+  rework: "Sends work that was ready to land back to building.",
+  cancel: "Cancels the work: it will not be done. Any agents working on it lose their access.",
+  reopen: "Picks finished or cancelled work back up, in building. The task itself must be reopened first.",
+};
+
 export const EXPLAIN = {
   // ---- a value shown cut short ---------------------------------------------------------------------
   /** A name, a command or a path the layout cuts off: the card has all of it. */
@@ -502,6 +527,51 @@ export const EXPLAIN = {
     expand: "Shows its steps and their tasks.",
     refresh: "Reads the queues again.",
     changed: "The queue changed since it was read, so nothing was done. It has been read again: look, then try once more.",
+  },
+
+  // ---- Board and List: the work manager's other views ------------------------------------------------
+  board: {
+    view: (kind: "queue" | "board" | "list") =>
+      kind === "queue"
+        ? "The order to work in: plans and Open work tasks, ranked."
+        : kind === "board"
+          ? "Every task as a card, one column per stage of its work. Drag a card, or use its menu, to move it on; jkb checks each move before it happens."
+          : "The same tasks and stages as the board, as rows under each stage: easier to read when a column is long. Each row's menu moves it the same way.",
+    column: (stage: string) => `${BOARD_STAGE[stage] ?? "A stage of the work."} The cards here are in the queue's order.`,
+    systemicEmpty:
+      "No task is in a systemic review. One goes there when review keeps finding problems in the same place, so the cause is looked for before more fixes.",
+    settled: (landed: number, cancelled: number) =>
+      `Finished work: ${count(landed, "task", "tasks")} landed (or marked done) and ${count(cancelled, "task", "tasks")} cancelled. Show it to list the most recent ones; a finished task can only be reopened.`,
+    unreadable:
+      "Tasks whose rules were written by a newer jkb than this one, so their stage cannot be read. They are shown, never guessed at, and cannot be moved until jkb is updated.",
+    priority: (p: number) => `Priority ${p}: lower is more urgent.`,
+    claim: (who: string) => `${who} has taken this task and is working on it. Only the one holding a task starts or gives it up.`,
+    place: "The plan and step this task belongs to.",
+    you: "Waiting on a decision only you can make. The menu or a drag makes it.",
+    deps: "Waiting on these tasks to finish first.",
+    next: (role: string) => `Waiting on the ${role.replaceAll("_", " ")} to act next, by the task's rules.`,
+    strategy: (name: string) => `Follows the "${name}" rules, not the app default: they decide who may make each move.`,
+    menu: "The moves this task can make from where it stands. A move you may not make says why.",
+    droppable: "A move you may make lands here. Drop to choose and confirm it.",
+    refusedRole: (why: string) => `Your role may not make this move: ${why}${/[.!?)]$/.test(why) ? "" : "."}`,
+    noEdge: (from: string, to: string, moves: readonly string[]) =>
+      `Nothing goes straight from "${from}" to "${to}" under this task's rules.${moves.length === 0 ? "" : ` From here it can: ${moves.join(", ")}.`}`,
+    refused: "jkb refused the move, so nothing changed. This is why; the board has been read again.",
+    stale: "The task moved since the board was read, so nothing was done. The board has been read again: look, then try once more.",
+    event: (name: string) => BOARD_EVENT[name] ?? `The move "${name}".`,
+    reason: "This move needs a written reason: it decides who sees the work next. It is kept with the task's history.",
+    choose: "More than one move lands in that column. Choose which one you mean.",
+    confirm: "Makes the move. jkb checks it again as it happens and refuses it if it may not be made.",
+    keep: "Leaves the task where it is.",
+    filter: {
+      plan: "Show only the tasks of one plan, or those under no plan. Each choice says how many tasks it shows.",
+      step: "Show only the tasks of one step of the chosen plan.",
+      strategy: "Show only the tasks following one set of rules.",
+      claimed: "Show every task, only those someone has taken, or only those no one has.",
+      settled: "Also show the most recently finished tasks.",
+    },
+    truncated: (n: number) => `${count(n, "more task", "more tasks")} not shown. Choose a plan, step or rule set to see fewer at once.`,
+    refresh: "Reads the board again.",
   },
 
   // ---- Code -----------------------------------------------------------------------------------------------

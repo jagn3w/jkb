@@ -9,6 +9,7 @@
 mod agent_cli;
 mod archive;
 mod atomic;
+mod board_cli;
 mod closed_stdout;
 mod code_cli;
 mod commands;
@@ -1751,6 +1752,38 @@ enum TaskCmd {
         #[arg(long)]
         repo: Option<String>,
     },
+    /// The work board: a repo's tasks by workflow phase, one block per phase, each task with its
+    /// claim holder and what it waits on. Moving one is `jkb workflow fire <uid> <event> --from
+    /// <phase>`.
+    Board {
+        /// Only this repo's tasks (default: the repo you are in; every repo's outside one).
+        #[arg(long, conflicts_with = "all_repos")]
+        repo: Option<String>,
+        /// Every repo's tasks.
+        #[arg(long)]
+        all_repos: bool,
+        /// Only the tasks under this plan's steps.
+        #[arg(long, conflicts_with = "no_plan")]
+        plan: Option<String>,
+        /// Only the tasks under no plan.
+        #[arg(long)]
+        no_plan: bool,
+        /// Only the tasks under this plan step.
+        #[arg(long)]
+        step: Option<String>,
+        /// Only the tasks running this strategy (`name@2` matches `name`).
+        #[arg(long)]
+        strategy: Option<String>,
+        /// Only the claimed tasks.
+        #[arg(long, conflicts_with = "unclaimed")]
+        claimed: bool,
+        /// Only the unclaimed tasks.
+        #[arg(long)]
+        unclaimed: bool,
+        /// Also list the most recently landed and cancelled tasks.
+        #[arg(long)]
+        settled: bool,
+    },
     /// Show or record the pull request that will prove this task's work landed.
     ///
     /// With no number, discovers it from the task's branch and records what it finds. The number
@@ -2963,6 +2996,7 @@ fn cmd_task(db: &Db, db_path: &Path, cmd: TaskCmd, json: bool) -> Result<()> {
         | TaskCmd::Subtasks { .. }
         | TaskCmd::Why { .. }
         | TaskCmd::Unplanned { .. }
+        | TaskCmd::Board { .. }
         | TaskCmd::Add { .. }
         | TaskCmd::Set { .. }
         | TaskCmd::Edit { .. }

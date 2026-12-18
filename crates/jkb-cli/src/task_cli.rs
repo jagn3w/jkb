@@ -308,6 +308,46 @@ pub fn run(ops: &Ops<'_>, cmd: TaskCmd) -> Result<()> {
         TaskCmd::Release { uid, owner } => claim(ops, &uid, owner, false),
         TaskCmd::Why { uid } => why(ops, &uid),
         TaskCmd::Unplanned { repo } => unplanned(ops, repo),
+        TaskCmd::Board {
+            repo,
+            all_repos,
+            plan,
+            no_plan,
+            step,
+            strategy,
+            claimed,
+            unclaimed,
+            settled,
+        } => {
+            // Outside a repo every repo's tasks are listed, as `jkb design ls` lists designs; an
+            // ambient lookup that fails is an error, never a reason to list everything.
+            let repo = if all_repos {
+                None
+            } else {
+                match repo {
+                    Some(r) => Some(r),
+                    None => ops.ambient_repo()?,
+                }
+            };
+            let claimed = match (claimed, unclaimed) {
+                (true, _) => Some(jkb_api::tasks::BoardClaimed::Claimed),
+                (_, true) => Some(jkb_api::tasks::BoardClaimed::Unclaimed),
+                _ => None,
+            };
+            crate::board_cli::board(
+                ops,
+                Request::TaskBoard {
+                    repo,
+                    plan,
+                    no_plan,
+                    step,
+                    strategy,
+                    claimed,
+                    settled,
+                    limit: None,
+                },
+            )
+        }
         _ => bail!("internal: a task subcommand the op set does not handle"),
     }
 }

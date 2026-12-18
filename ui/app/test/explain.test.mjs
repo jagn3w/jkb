@@ -217,6 +217,17 @@ const SAMPLES = {
   "queue.facts": [[2, 1, 3, "on 2026-12-01"], [0, 0, 1, "at an unknown time"]],
   "queue.proposal": [["claude"]],
   "queue.diffMove": [["up", 2, 3], ["down", 1, 1], ["same", 0, 4]],
+  "board.view": [["queue"], ["board"], ["list"]],
+  "board.column": [["design"], ["systemic_review"], ["landable"], ["something_new"]],
+  "board.settled": [[3, 1], [1, 0]],
+  "board.priority": [[1]],
+  "board.claim": [["claude-session:abc"]],
+  "board.next": [["systemic_reviewer"], ["implementer"]],
+  "board.strategy": [["team"]],
+  "board.refusedRole": [["this task's strategy does not let this caller (allowed: operator, coordinator)"], ["only the operator."]],
+  "board.noEdge": [["designing", "ready to land", ["submit design", "cancel"]], ["landed", "designing", []]],
+  "board.event": [["submit_design"], ["cancel"], ["something_new"]],
+  "board.truncated": [[1], [30]],
 };
 
 /** Every explanation the module can say, by key. */

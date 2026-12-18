@@ -361,7 +361,8 @@ function strategy(v: unknown): StrategyFacts | null | undefined {
   };
 }
 
-function hold(v: unknown): Hold | undefined {
+/** One hold, checked; `undefined` when malformed: what a session card and a board card carry. */
+export function decodeHold(v: unknown): Hold | undefined {
   if (
     !isObject(v) ||
     !isString(v["uid"]) ||
@@ -463,7 +464,7 @@ function card(v: unknown): SessionCard | undefined {
   if (!isObject(v) || !optString(v["branch"]) || !optString(v["repo"]) || !optString(v["prompt"]) || !optString(v["strategy"]) || !optNumber(v["process_started_ms"])) return undefined;
   const summary = decodeTimelineSummary(v["summary"]);
   const n = name(v["name"]);
-  const holds = all(v["holds"], hold);
+  const holds = all(v["holds"], decodeHold);
   const agents = all(v["agents"], agent);
   if (summary === undefined || n === undefined || holds === undefined || agents === undefined) return undefined;
   return {

@@ -128,6 +128,7 @@ pub const fn support(command: &Command) -> Support {
                 | TaskCmd::Subtasks { .. }
                 | TaskCmd::Why { .. }
                 | TaskCmd::Unplanned { .. }
+                | TaskCmd::Board { .. }
                 // The task-mutate set (tasks S6.2); `jkb_api::tasks` refuses the writes that would
                 // have this host's sync write a file outside the container's view.
                 | TaskCmd::Add { .. }

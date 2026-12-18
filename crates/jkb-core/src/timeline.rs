@@ -30,7 +30,7 @@ use crate::{design, item, transition, Error, Result};
 
 mod summary;
 pub use summary::{
-    name_for_notification, summaries, toggle_facts, AgentFacts, Hold, LiveAgent, SessionCard,
+    hold, name_for_notification, summaries, toggle_facts, AgentFacts, Hold, LiveAgent, SessionCard,
     SessionHint, SessionName, StrategyFacts, ToggleFacts, MAX_SUMMARY_SESSIONS,
     ROLE_FROM_CONTAINER_DEFAULT, ROLE_FROM_CREDENTIAL,
 };
@@ -45,7 +45,7 @@ pub const PAGE_CAP: usize = 500;
 
 /// The SQL that turns an ISO-8601 column, as jkb writes them (`strftime('%Y-%m-%dT%H:%M:%fZ')`), into
 /// Unix milliseconds. A column name goes in, never a value.
-fn ms(column: &str) -> String {
+pub(crate) fn ms(column: &str) -> String {
     format!("CAST(round((julianday({column}) - 2440587.5) * 86400000.0) AS INTEGER)")
 }
 

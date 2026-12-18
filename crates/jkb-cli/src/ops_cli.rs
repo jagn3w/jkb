@@ -64,6 +64,7 @@ pub const fn handles(command: &Command) -> bool {
                 | TaskCmd::Subtasks { .. }
                 | TaskCmd::Why { .. }
                 | TaskCmd::Unplanned { .. }
+                | TaskCmd::Board { .. }
                 | TaskCmd::Add { .. }
                 | TaskCmd::Set { .. }
                 | TaskCmd::Edit { .. }

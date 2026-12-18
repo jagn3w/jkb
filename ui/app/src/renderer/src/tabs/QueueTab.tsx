@@ -38,6 +38,7 @@ import {
   stepsBar,
 } from "../queue/queueView";
 import { rerankSpec } from "../queue/rerank";
+import { BoardPane, ViewSwitch, type WorkView } from "../queue/WorkViews";
 import { PhaseBarView } from "../sessions/TaskRows";
 import { useTerminals } from "../terminal/TerminalProvider";
 
@@ -65,6 +66,10 @@ export function QueueTab(): React.JSX.Element {
   const [open, setOpen] = useState<string | undefined>(undefined);
   const [strategies, setStrategies] = useState<Strategies | undefined>(undefined);
   const [strategy, setStrategy] = useState<string | undefined>(undefined);
+  // The view on screen, per window: Queue, Board or List. The repo picker is all three's.
+  const [mode, setMode] = useState<WorkView>("queue");
+  // Bumped by the refresh button, so the Board and List views read again too.
+  const [refresh, setRefresh] = useState(0);
 
   const load = useCallback(async () => {
     const [answer, listed] = await Promise.all([op(queueOps.all()).then(decodeQueues), op(planOps.strategies()).then(decodeStrategies)]);
@@ -79,7 +84,9 @@ export function QueueTab(): React.JSX.Element {
   // every read, so a re-read is how work landed elsewhere shows up here.
   const shown = nav.active === "queue";
   useEffect(() => {
-    if (shown) void load();
+    if (!shown) return;
+    void load();
+    setRefresh((n) => n + 1);
   }, [shown, load]);
 
   const queues = loaded.kind === "loaded" ? loaded.queues : undefined;
@@ -152,9 +159,12 @@ export function QueueTab(): React.JSX.Element {
     <div className="queue-tab">
       <header className="design-bar queue-bar">
         <h1>Queue</h1>
-        <Explained text={EXPLAIN.queue.what} className="muted">
-          Claude proposes, you decide
-        </Explained>
+        <ViewSwitch view={mode} onChange={setMode} />
+        {mode === "queue" && (
+          <Explained text={EXPLAIN.queue.what} className="muted">
+            Claude proposes, you decide
+          </Explained>
+        )}
         <label className="picker">
           <Explained text={EXPLAIN.queue.picker}>Queue</Explained>
           <select aria-label="Queue" value={picked} disabled={queues === undefined} onChange={(e) => setPicked(e.target.value)}>
@@ -166,6 +176,7 @@ export function QueueTab(): React.JSX.Element {
             ))}
           </select>
         </label>
+        {mode === "queue" && (
         <label className="picker">
           <Explained text={EXPLAIN.design.strategyPicker}>Strategy</Explained>
           <select
@@ -182,11 +193,23 @@ export function QueueTab(): React.JSX.Element {
             ))}
           </select>
         </label>
+        )}
         <span className="spacer" />
-        <button type="button" className="bar-button" disabled={view === undefined || busy} onClick={() => void rerank()} aria-description={EXPLAIN.queue.rerank}>
-          Re-rank
-        </button>
-        <button type="button" className="bar-button" onClick={() => void load()} aria-label="Refresh the queue" aria-description={EXPLAIN.queue.refresh}>
+        {mode === "queue" && (
+          <button type="button" className="bar-button" disabled={view === undefined || busy} onClick={() => void rerank()} aria-description={EXPLAIN.queue.rerank}>
+            Re-rank
+          </button>
+        )}
+        <button
+          type="button"
+          className="bar-button"
+          onClick={() => {
+            void load();
+            setRefresh((n) => n + 1);
+          }}
+          aria-label={mode === "queue" ? "Refresh the queue" : "Refresh the board"}
+          aria-description={mode === "queue" ? EXPLAIN.queue.refresh : EXPLAIN.board.refresh}
+        >
           ↻
         </button>
       </header>
@@ -196,7 +219,9 @@ export function QueueTab(): React.JSX.Element {
             {notice}
           </p>
         )}
-        {loaded.kind === "failed" ? (
+        {mode !== "queue" ? (
+          <BoardPane view={mode} repo={picked === EVERY ? undefined : picked} refresh={refresh} />
+        ) : loaded.kind === "failed" ? (
           <p className="muted plan-hint">Cannot read the queue: {loaded.message}</p>
         ) : view === undefined ? (
           <p className="muted plan-hint">Reading the queue…</p>

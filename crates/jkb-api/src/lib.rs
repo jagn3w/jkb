@@ -1012,6 +1012,11 @@ pub enum Request {
         /// The phase an `override` names.
         #[serde(default)]
         to: Option<String>,
+        /// The phase the caller read the task in: when given, nothing fires unless the task is
+        /// still there ([`rbac::fire`]). Left out of the request when absent, so a daemon that
+        /// predates the field understands an asker that does not send it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Take the one reconciliation that applies ([`rbac::observe`]).
     #[serde(rename = "workflow.observe")]
@@ -1699,6 +1704,35 @@ pub enum Request {
         /// an asker that does not split is understood by a daemon that predates the field.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         of: Vec<String>,
+    },
+    /// The work board ([`tasks::board`]): a repo's tasks (or every repo's) by workflow phase, with
+    /// the moves the caller could make on each.
+    #[serde(rename = "task.board")]
+    TaskBoard {
+        /// Only this repo's tasks; every repo's when absent.
+        #[serde(default)]
+        repo: Option<String>,
+        /// Only the tasks under this plan's steps.
+        #[serde(default)]
+        plan: Option<String>,
+        /// Only the tasks under no plan (a one-off under a design, or a task under no design).
+        #[serde(default)]
+        no_plan: bool,
+        /// Only the tasks under this plan step.
+        #[serde(default)]
+        step: Option<String>,
+        /// Only the tasks running this strategy (`name@2` matches `name`).
+        #[serde(default)]
+        strategy: Option<String>,
+        /// `any` (the default), `claimed` or `unclaimed`.
+        #[serde(default)]
+        claimed: Option<jkb_core::board::Claimed>,
+        /// Include the landed and cancelled tasks (at most [`jkb_core::board::MAX_SETTLED`]).
+        #[serde(default)]
+        settled: bool,
+        /// At most this many unsettled tasks (at most [`jkb_core::board::MAX_CARDS`]).
+        #[serde(default)]
+        limit: Option<usize>,
     },
     /// A work queue as it reads now ([`jkb_core::queue::show`]): a repo's (`repo`), the global one
     /// (`global`), or with neither, every queue ([`queue::Queues`]).
@@ -2535,6 +2569,7 @@ impl Request {
         "kb.health",
         "task.staging",
         "task.unplanned",
+        "task.board",
         "queue.show",
         "queue.prompt",
         "queue.propose",
@@ -2712,6 +2747,7 @@ impl Request {
             Self::KbHealth {} => "kb.health",
             Self::TaskStaging { .. } => "task.staging",
             Self::TaskUnplanned { .. } => "task.unplanned",
+            Self::TaskBoard { .. } => "task.board",
             Self::QueueShow { .. } => "queue.show",
             Self::QueuePrompt { .. } => "queue.prompt",
             Self::QueuePropose { .. } => "queue.propose",
@@ -2790,6 +2826,7 @@ impl Request {
             | Self::TaskClaims { .. }
             | Self::TaskStaging { .. }
             | Self::TaskUnplanned { .. }
+            | Self::TaskBoard { .. }
             | Self::QueueShow { .. }
             | Self::QueuePrompt { .. }
             | Self::ItemShow { .. }
@@ -3413,6 +3450,11 @@ pub enum Response {
         #[serde(flatten)]
         list: tasks::UnplannedList,
     },
+    /// A `task.board`.
+    Board {
+        /// The board.
+        board: Box<tasks::Board>,
+    },
     /// One work queue: `queue.show` naming one, and every `queue.*` write.
     Queue {
         /// The queue as it reads now.
@@ -3862,6 +3904,7 @@ impl Response {
             Self::GrepHits { answer } => answer.truncated,
             // Capped per repo, and each repo's count says how many there are in all.
             Self::Unplanned { .. }
+            | Self::Board { .. }
             | Self::Queue { .. }
             | Self::Queues { .. }
             | Self::QueuePrompt { .. }
@@ -4046,6 +4089,7 @@ impl Response {
             | Self::Task { .. }
             | Self::StagingTasks { .. }
             | Self::Unplanned { .. }
+            | Self::Board { .. }
             | Self::Queue { .. }
             | Self::Queues { .. }
             | Self::QueuePrompt { .. }
@@ -5677,13 +5721,23 @@ impl LocalBackend {
                 event,
                 reason,
                 to,
+                from,
             } => {
                 let p = principal.clone();
                 let roots = self.file_roots.clone();
                 Response::WorkflowMoved {
                     outcome: db.write_txn_with(actor, move |c, m| {
                         tasks::writable(c, &uid, roots.as_ref())?;
-                        rbac::fire(c, m, &p, &uid, &event, reason.as_deref(), to.as_deref())
+                        rbac::fire(
+                            c,
+                            m,
+                            &p,
+                            &uid,
+                            &event,
+                            reason.as_deref(),
+                            to.as_deref(),
+                            from.as_deref(),
+                        )
                     })?,
                 }
             }
@@ -6302,6 +6356,24 @@ impl LocalBackend {
             Request::TaskUnplanned { repo, limit, of } => Response::Unplanned {
                 list: db.read_with(move |c| tasks::unplanned(c, repo.as_deref(), limit, &of))?,
             },
+            Request::TaskBoard {
+                repo,
+                plan,
+                no_plan,
+                step,
+                strategy,
+                claimed,
+                settled,
+                limit,
+            } => {
+                let filter = tasks::board_filter(
+                    repo, plan, no_plan, step, strategy, claimed, settled, limit,
+                )?;
+                let roles = principal.roles.clone();
+                Response::Board {
+                    board: Box::new(db.read_with(move |c| tasks::board(c, &roles, &filter))?),
+                }
+            }
             Request::QueueShow { repo, global } => {
                 if repo.is_none() && !global {
                     Response::Queues {
