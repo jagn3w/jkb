@@ -19,7 +19,7 @@
 // Nothing here decides a phase, a role or a strategy: `session.summary` carries them (Rust's). What is
 // decided here is presentation: order, grouping, wording.
 
-import { groupOf, selfApprovalOf, type AgentFacts, type ExecView, type Hold, type SessionCard, type Strategy, type StrategyChange, type ToggleFacts } from "@jkb/core";
+import { groupOf, onlyYou, phaseWord, selfApprovalOf, strategyLabel, strategyParts, whoWords, type AgentFacts, type DecisionKey, type ExecView, type Hold, type SessionCard, type Strategy, type StrategyChange, type ToggleFacts } from "@jkb/core";
 
 import type { ReviewOverlay } from "../executions/review";
 import { FINISHED_SHOWN, requestsShown } from "../executions/shown";
@@ -398,24 +398,15 @@ export function subTabFor(target: JumpTarget): SubTab {
 
 // ---- a task row --------------------------------------------------------------------------------------
 
-/** A phase in plain words; the raw phase goes in the row's explanation. */
-export const PHASE_WORDS: Readonly<Record<string, string>> = {
-  design: "designing",
-  design_review: "awaiting design approval",
-  implement: "implementing",
-  review: "in review",
-  systemic_review: "in systemic review",
-  landable: "ready to land",
-  landed: "landed",
-  cancelled: "cancelled",
-};
+/** A phase in plain words (`@jkb/core`'s words, the one source; re-exported where the Work tab reads it). */
+export { PHASE_WORDS } from "@jkb/core";
 
 /** The phases a task whose strategy cannot be read is drawn against: the default graph's. */
 export const DEFAULT_PHASES: readonly string[] = ["design", "design_review", "implement", "review", "landable", "landed"];
 
 /** A phase, or a status when there is no phase, in plain words; a word this app does not know, unchanged but spaced. */
 export function phaseWords(phase: string | null, status: string | null): string {
-  if (phase !== null) return PHASE_WORDS[phase] ?? phase.replaceAll("_", " ");
+  if (phase !== null) return phaseWord(phase);
   return status === null ? "no phase" : status.replaceAll("_", " ");
 }
 
@@ -458,9 +449,9 @@ export function rowPhaseWords(hold: Pick<Hold, "phase" | "status" | "strategy">,
 }
 
 /** Which decision a step asks of the operator. */
-const DECISIONS: readonly { readonly phase: string; readonly toggle: string; readonly what: string }[] = [
-  { phase: "design_review", toggle: "approves_design", what: "approve its design" },
-  { phase: "landable", toggle: "lands", what: "land it" },
+const DECISIONS: readonly { readonly phase: string; readonly key: DecisionKey; readonly what: string }[] = [
+  { phase: "design_review", key: "approve_design", what: "approve its design" },
+  { phase: "landable", key: "land", what: "land it" },
 ];
 
 /**
@@ -473,8 +464,7 @@ export function waitingOnYou(hold: Pick<Hold, "phase" | "strategy">): string | u
   if (hold.strategy === null || hold.phase === null) return undefined;
   const d = DECISIONS.find((x) => x.phase === hold.phase);
   if (d === undefined) return undefined;
-  const roles = hold.strategy.toggles.find((t) => t.name === d.toggle)?.roles;
-  return roles !== undefined && roles.length > 0 && roles.every((r) => r === "operator") ? d.what : undefined;
+  return onlyYou(hold.strategy.toggles, d.key) ? d.what : undefined;
 }
 
 /** An agent as a row names it. */
@@ -969,8 +959,19 @@ export function fromWords(s: { readonly from: string; readonly from_session: str
 }
 
 /** A strategy's collapsed line: "design-reviewed · 3 tasks · this session". */
-export function rulesLine(b: RulesBlock, session: string): string {
-  return `${b.strategy.name} · ${b.tasks.length === 1 ? "1 task" : `${b.tasks.length} tasks`} · ${fromWords(b.strategy, session)}`;
+export function rulesLine(b: RulesBlock, session: string, newest?: string): string {
+  return `${strategyVersionWords(b.strategy.name, newest)} · ${b.tasks.length === 1 ? "1 task" : `${b.tasks.length} tasks`} · ${fromWords(b.strategy, session)}`;
+}
+
+/**
+ * A strategy identity by its label ("agent-designs-agent-lands · v1"), saying so when it is an older
+ * version than `newest`, the listing's identity for the same name: never the raw `name@1`.
+ */
+export function strategyVersionWords(identity: string, newest?: string): string {
+  const mine = strategyParts(identity);
+  const latest = newest === undefined ? undefined : strategyParts(newest);
+  const older = latest !== undefined && latest.name === mine.name && mine.version !== null && latest.version !== null && mine.version < latest.version;
+  return `${strategyLabel(identity)}${older ? ", an older version" : ""}`;
 }
 
 /**
@@ -998,7 +999,7 @@ export function togglesWords(
 export function toggleHolderWords(t: Pick<ToggleFacts, "roles"> & { readonly phases?: readonly string[] }): string {
   const phases = t.phases ?? [];
   if (phases.length === 0) return whoWords(t.roles);
-  return `${whoWords(t.roles)} in ${phases.map((p) => PHASE_WORDS[p] ?? p.replaceAll("_", " ")).join(", ")}`;
+  return `${whoWords(t.roles)} in ${phases.map(phaseWord).join(", ")}`;
 }
 
 /** What a design change approved by its own author gets, in words. */
@@ -1054,10 +1055,8 @@ export function strategyConfirmWords(
   return `Pin ${to} to ${tasks} of this session that ${changes.length === 1 ? "has" : "have"} not landed: ${froms}. ${later}`;
 }
 
-/** Who holds a toggle, in words, the operator read as "you" (plain ink: red is only for "waiting on you"). */
-export function whoWords(roles: readonly string[]): string {
-  return roles.length === 0 ? "nobody" : roles.map((r) => (r === "operator" ? "you" : r)).join(", ");
-}
+/** Who holds a toggle, in words, the operator read as "you" (`@jkb/core`'s words, re-exported where it was). */
+export { whoWords } from "@jkb/core";
 
 /**
  * The credential an agent acts through, in a few words for *Acts as*' one line; where that came from
@@ -1076,9 +1075,4 @@ export function credentialWords(a: Pick<AgentFacts, "role_from" | "grant" | "age
     default:
       return a.role_from;
   }
-}
-
-/** *Must ask you* as one line: "run requests · approve designs · land · grant reviewers". */
-export function mustAskLine(asks: readonly string[]): string {
-  return asks.map((a) => (a.startsWith("run anything outside its sandbox") ? "run requests" : a)).join(" · ");
 }

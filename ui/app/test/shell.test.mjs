@@ -319,7 +319,7 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
        task: renderToString(<TaskTimelineView view={f.task} />),
        review: panel(f, { kind: "state", machine: "workflow", name: "review" }),
        edge: panel(f, { kind: "edge", machine: "workflow", from: "implement", event: "submit_work" }),
-       marker: panel(f, { kind: "marker", machine: "workflow", to: "landed" }),
+       marker: panel(f, { kind: "bundle", machine: "workflow", to: "landed" }),
        plan: renderToString(<PlanChart plan={f.plan} nowMs={f.now} offsetMin={0} />),
      });`,
   );
@@ -344,7 +344,7 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
         edge("implement", "submit_systemic", "review"),
         edge("review", "request_changes", "implement"),
         edge("review", "override", null),
-        // One observation from two phases: drawn as one marker on `landed`, not two arrows.
+        // One observation from two phases: drawn as one bundle on `landed`, not two arrows.
         { ...edge("implement", "observed_landed", "landed"), reconciled: true },
         { ...edge("review", "observed_landed", "landed"), reconciled: true },
       ],
@@ -438,28 +438,34 @@ test("the timeline renders a session's swimlanes, a task's path and a plan's cha
   assert.doesNotMatch(html.journal, /journal-notice|journal-failed/, "a current daemon says nothing");
   // A task: its path inked and counted over its strategy's machine, and the override it took listed.
   assert.match(html.task, /class="machine-edge"[^>]*data-visited="true"/);
-  assert.match(html.task, /submit_work ×2/);
+  assert.match(html.task, /work submitted ×2/, "a move in words, with how often it was taken");
   assert.match(html.task, /class="machine-state" data-state="review"[^>]*data-visited="true"/);
   // No transitions table under the picture, and nothing picked until a click.
   assert.doesNotMatch(html.task, /machine-table|<table[^>]*>\s*<thead>\s*<tr>\s*<th>from/);
   assert.doesNotMatch(html.task, /class="machine-panel"/);
   // Keyed by (from, event): the untaken row between the same states is not inked.
-  assert.match(html.task, /<g class="machine-edge"(?![^>]*data-visited)[^>]*role="button"[^>]*aria-label="implement --submit_systemic--&gt; review"/);
-  assert.match(html.task, /<g class="machine-edge" data-visited="true"[^>]*aria-label="implement --submit_work--&gt; review"/);
+  assert.match(html.task, /<g class="machine-edge"(?![^>]*data-visited)[^>]*role="button"[^>]*aria-label="cause found: implementing to in review"/);
+  assert.match(html.task, /<g class="machine-edge" data-visited="true"[^>]*aria-label="work submitted: implementing to in review"/);
   // How often each row was taken is in the panels now: a state's leaves count its edges, and an
   // override — one row whatever its destination — is summed, under the rows the picture omits.
-  assert.match(html.review, /aria-label="Not drawn"[\s\S]*review --override--&gt; \(stated\)[\s\S]*taken ×3/);
+  // The state's panel speaks plainly first: the move by hand said once, with how often it was taken;
+  // jkb's own rows are in the fold.
+  assert.match(html.review, /<h2[^>]*>in review<\/h2><code class="machine-id muted">review<\/code>/);
+  assert.match(html.review, /data-override="true">You can always move a task to any step by hand\. Moved by hand ×3\./);
+  assert.match(html.review, /aria-label="Where it goes next"[\s\S]*changes asked for to implementing/);
+  assert.match(html.review, /<details class="machine-fold"[\s\S]*review --override--&gt; \(stated\)[\s\S]*taken ×3/);
   assert.match(html.review, /the operator names the destination/);
   // Each fact's label explains itself.
   assert.match(html.edge, /<dt><span class="explained" tabindex="0" aria-describedby="[^"]+">taken<span id="[^"]+" class="explain-text" hidden="">How many times this task has made this move\.<\/span><\/span><\/dt><dd>×2<\/dd>/);
-  assert.match(html.edge, /<dt><span class="explained" tabindex="0" aria-describedby="[^"]+">fired by<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span><\/dt><dd>implementer<\/dd>/);
-  // A folded step is counted against its source on the marker's panel.
-  assert.match(html.marker, /review<\/button><span class="muted"> · unguarded · implementer · taken ×1<\/span>/);
-  assert.match(html.marker, /implement<\/button><span class="muted"> · unguarded · implementer<\/span>/, "an untaken source has no count");
+  assert.match(html.edge, /<dt><span class="explained" tabindex="0" aria-describedby="[^"]+">who makes it<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span><\/dt><dd>implementer<\/dd>/);
+  assert.match(html.edge, /<dt><span class="explained" tabindex="0" aria-describedby="[^"]+">fired by<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span><\/dt><dd>implementer<\/dd>/, "jkb's own word, in the fold");
+  // A folded step is counted against its source on the bundle's panel.
+  assert.match(html.marker, /from <button type="button" class="link">in review<\/button><span class="muted"> · taken ×1<\/span>/);
+  assert.match(html.marker, /from <button type="button" class="link">implementing<\/button><span class="muted"><\/span>/, "an untaken source has no count");
   // A move this graph has no row for is listed, not dropped.
-  assert.match(html.task, /design --approve_design--&gt; implement ×1/);
-  // A step folded into an observed marker is inked on the marker, not lost from the picture.
-  assert.match(html.task, /class="machine-marker" data-visited="true"/);
+  assert.match(html.task, /design approved: designing to implementing ×1/);
+  // A step folded into a bundle is inked on the bundle, not lost from the picture.
+  assert.match(html.task, /class="machine-marker machine-bundle" data-bus="landed" data-visited="true"/);
   // No native hover on the picture: a step's, a move's or a marker's facts are in its panel.
   assert.doesNotMatch(html.task, /<title>/);
   // A plan: hourly bins, stacked, through now.
@@ -696,19 +702,24 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     assert.match(out.work, /○[\s\S]*Bound only/);
     assert.match(out.work, /Not landing anywhere yet[\s\S]*Approve me[\s\S]*awaiting your design approval[\s\S]*waiting on you<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span>: approve its design/);
     assert.match(out.work, /class="phase-bar"(?:(?!<\/span><\/span>)[\s\S])*data-done="true"/, "the bar marks the steps done");
-    // Agents & rules: each fact once. One strategy block for three tasks, "you" in plain ink.
-    assert.match(out.rules, /<summary>design-reviewed · 3 tasks · this session<\/summary>/);
-    assert.match(out.rules, /<legend>.*Strategy for this session&#x27;s work/, "Rules opens with the session's strategy picker");
-    assert.equal((out.rules.match(/<details/g) ?? []).length, 1, "one block per strategy, not per task");
-    assert.match(out.rules, /<details class="rules-block" open="">/, "the only block opens by default");
-    assert.match(out.rules, /approves designs: you</);
-    assert.match(out.rules, /lands: you, coordinator</);
+    // Agents & rules: five sections, each a block with its heading and the question it answers.
+    const sections = [...out.rules.matchAll(/<section class="rules-section" aria-label="([^"]+)"/g)].map((m) => m[1]);
+    assert.deepEqual(sections, ["This session", "Decisions", "Agents", "Choose the strategy for this session&#x27;s work"], "every task runs the session's own strategy: no Tasks on other rules");
+    assert.match(out.rules, /Acts as <strong>coordinator<\/strong><span class="muted"> · container credential<\/span> <span class="explained" tabindex="0" aria-describedby="[^"]+">ⓘ<span id="[^"]+" class="explain-text" hidden="">the container credential, checked on each call\./, "the credential on the line, its provenance behind the ⓘ");
+    // Decisions read the session's own strategy, which lets the coordinator land: never a contradiction.
+    const may = /data-group="may"[\s\S]*?<\/div>/.exec(out.rules)[0];
+    const waits = /data-group="waits"[\s\S]*?<\/div>/.exec(out.rules)[0];
+    assert.match(may, /data-decision="land"/);
+    assert.doesNotMatch(may, /data-decision="approve_design"/);
+    for (const d of ["approve_design", "run_outside", "grant_reviewer"]) assert.match(waits, new RegExp(`data-decision="${d}"`));
+    assert.doesNotMatch(waits, /data-decision="land"/, "it may land, so landing does not wait for you");
+    assert.match(out.rules, /The coordinator may, without asking you/);
+    assert.doesNotMatch(out.rules, /must-ask|Must ask you/);
     assert.doesNotMatch(out.rules, /class="you"/, "red is only for waiting on you");
-    assert.match(out.rules, /designing<\/li><li>awaiting design approval<\/li><li>implementing/, "the phase path in plain words");
-    assert.match(out.rules, /<strong>coordinator<\/strong><span class="muted"> · container credential<\/span> <span class="explained" tabindex="0" aria-describedby="[^"]+">ⓘ<span id="[^"]+" class="explain-text" hidden="">the container credential, checked on each call\./, "the credential on the line, its provenance behind the ⓘ");
     assert.match(out.rules, /class="agents-grid" role="table"/);
     assert.match(out.rules, /implementer<span class="agent-live"> ←<\/span>/);
-    assert.match(out.rules, /<p class="must-ask">run requests · approve designs · grant reviewers<\/p>/, "it may land, so it need not ask");
+    assert.match(out.rules, /Started<span/);
+    assert.match(out.rules, /Last active<span/);
     // The rail: the task waiting on you; with nothing, it says so.
     assert.match(out.rail, /Approve me<\/button><span class="needs-text">waiting on you: approve its design/);
     assert.doesNotMatch(out.rail, /Write the parser/, "nothing else");
@@ -729,3 +740,124 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
   }
 });
 
+
+// Agents & rules on the operator's 2026-12-18 card: the session chose agent-designs-agent-lands, whose
+// newest version (v2) lets the coordinator approve designs and land; its tasks run v2, v1 pinned by
+// hand, v1 from an earlier choice of the session, and design-reviewed as the app default.
+test("Agents & rules on the 2026-12-18 card: decisions from the session's own strategy, other rules apart, each strategy listed once", async () => {
+  const { render } = await load(
+    path.join(src, "rules-entry.tsx"),
+    `import { renderToString } from "react-dom/server";
+     import { AgentsRules } from "./sessions/AgentsRules";
+     import { SessionHeader } from "./tabs/SessionsTab";
+     export const render = (f) => ({
+       rules: renderToString(<AgentsRules card={f.card} onTask={() => {}} onChanged={async () => {}} strategies={f.listing} />),
+       header: renderToString(<SessionHeader row={f.row} card={f.card} name="Sessions feedback" need={undefined} count={0} onRole={() => {}} defaultStrategy="design-reviewed" listed={f.listing.strategies} />),
+     });`,
+  );
+  const S = "5b0a2f3e-0000-4000-8000-000000000001";
+  const toggles = (approves, lands, edits = ["operator"], phases = []) => [
+    { name: "approves_design", label: "approves designs", roles: approves, phases: [] },
+    { name: "lands", label: "lands", roles: lands, phases: [] },
+    { name: "edits_design", label: "edits designs", roles: edits, phases },
+  ];
+  const v2 = toggles(["operator", "coordinator"], ["operator", "coordinator"], ["operator", "coordinator"], ["design_review", "implement"]);
+  const v1 = toggles(["operator"], ["operator", "coordinator"]);
+  const reviewed = toggles(["operator"], ["operator"]);
+  const strategy = (name, t, from, from_session = null) => ({
+    name, pinned: true, describe: "Its own rules.", graph: "design-gate", phases: ["design", "design_review", "implement", "review", "landable", "landed"],
+    toggles: t, repeated_rounds: 2, repeated_scope: "file", self_approval: "refuse", from, from_session,
+  });
+  const hold = (uid, s, over = {}) => ({
+    uid, title: `Task ${uid}`, status: "in_progress", phase: "implement", claimed: true, claimed_at_ms: 1, bound_agents: [], strategy: s, unreadable: null,
+    branch: null, onto: null, lead: null, pr: null, waits_on: [], review_rounds: 0, group_agents: [], earlier: false, ...over,
+  });
+  const NOW = Date.now();
+  const listing = {
+    default: "design-reviewed",
+    strategies: [
+      { name: "design-reviewed", preset: true, describe: "The operator approves each design and lands each task.", toggles: reviewed },
+      { name: "coordinated", preset: true, describe: "The coordinator may approve designs; the operator lands each task.", toggles: toggles(["operator", "coordinator"], ["operator"]) },
+      { name: "agent-designs-agent-lands@2", preset: false, describe: "Agents design and land.", toggles: v2 },
+      { name: "factory@1", preset: false, describe: "No description recorded (graph: A written design waits for approval before implementation starts.)", toggles: v1 },
+    ],
+  };
+  const f = {
+    listing,
+    row: { session: S, live: true, holders: [], cwd: "/w", startedAt: 1, seenAt: 2, endedAt: null, endReason: null, notify: null, needsInput: false, prompt: null },
+    card: {
+      summary: { session: S, state: "live", cwd: "/w", started_at_ms: 1, ended_at_ms: null, claims: 4, last_event_ms: null, stalled: false, stalled_for_ms: null },
+      name: { rung: "operator", name: "Sessions feedback" },
+      branch: null,
+      repo: "jkb",
+      prompt: null,
+      strategy: "agent-designs-agent-lands",
+      process_started_ms: 1,
+      holds: [
+        hold("v2", strategy("agent-designs-agent-lands@2", v2, "session", S)),
+        hold("v1-pinned", strategy("agent-designs-agent-lands@1", v1, "operator")),
+        hold("v1-session", strategy("agent-designs-agent-lands@1", v1, "session", S)),
+        hold("default", strategy("design-reviewed", reviewed, "default")),
+        hold("done", strategy("design-reviewed", reviewed, "default"), { phase: "landed", status: "done" }),
+      ],
+      agents: [
+        { agent_id: null, agent_type: null, role: "coordinator", role_from: "credential", grant: null, task: null, task_title: null, live: false, last_event_ms: NOW - 60_000, started_ms: null, last_active_ms: NOW - 60_000, ended_ms: null },
+        // A reviewer reads and reports and never writes: started, at work, no step of its own.
+        { agent_id: "rv", agent_type: "jkb-reviewer", role: "reviewer", role_from: "agent_type", grant: null, task: null, task_title: null, live: false, last_event_ms: null, started_ms: NOW - 120_000, last_active_ms: NOW - 120_000, ended_ms: null },
+      ],
+    },
+  };
+  globalThis.window = { jkb: {}, localStorage: { getItem: () => null, setItem: () => {} } };
+  try {
+    const out = Object.fromEntries(Object.entries(render(f)).map(([k, h]) => [k, h.replaceAll("<!-- -->", "")]));
+    const section = (name) => new RegExp(`<section class="rules-section" aria-label="${name}"[^>]*>([\\s\\S]*?)</section>`).exec(out.rules)?.[1] ?? "";
+    // Decisions: approve designs and land the coordinator may; run requests and reviewers wait for you.
+    const decisions = section("Decisions");
+    const may = /data-group="may"[\s\S]*?<\/div>/.exec(decisions)[0];
+    const waits = /data-group="waits"[\s\S]*?<\/div>/.exec(decisions)[0];
+    for (const d of ["approve_design", "land", "edit_design"]) assert.match(may, new RegExp(`data-decision="${d}"`), d);
+    assert.match(may, /edit designs, while awaiting design approval or implementing/);
+    for (const d of ["run_outside", "grant_reviewer"]) assert.match(waits, new RegExp(`data-decision="${d}"`), d);
+    for (const d of ["approve_design", "land"]) assert.doesNotMatch(waits, new RegExp(`data-decision="${d}"`), `${d} never waits for you under v2`);
+    assert.match(decisions, /3 open tasks follow other rules/);
+    // Tasks on other rules: v1 pinned by you, v1 from this session, design-reviewed as app default; v2 nowhere.
+    const other = section("Tasks on other rules");
+    const blocks = [...other.matchAll(/<details class="rules-block" data-strategy="([^"]+)">([\s\S]*?)<\/details>/g)].map((m) => ({ name: m[1], body: m[2] }));
+    assert.deepEqual(
+      blocks.map((b) => /<summary>([^<]*)<\/summary>/.exec(b.body)[1]),
+      [
+        "agent-designs-agent-lands · v1, an older version · 1 task · pinned by you",
+        "agent-designs-agent-lands · v1, an older version · 1 task · this session",
+        "design-reviewed · 1 task · app default",
+      ],
+      "by label, never the raw name@1, and saying the version is older than the newest",
+    );
+    assert.doesNotMatch(other.replace(/<[^>]+>/g, ""), /@\d/, "no raw identity is printed");
+    assert.doesNotMatch(other, /<summary>[^<]*· v2/, "the session's own version is not other rules");
+    assert.doesNotMatch(other, /Task done/, "a finished task is not listed");
+    const [pinned, earlier, dflt] = blocks;
+    assert.match(pinned.body, /only you may approve designs/, "what differs, in decisions");
+    assert.doesNotMatch(pinned.body, /Move these onto/, "tasks you pinned by hand are never moved");
+    assert.match(earlier.body, /Move these onto agent-designs-agent-lands · v2/, "an earlier choice of the session can be updated");
+    assert.match(dflt.body, /only you may approve designs[\s\S]*only you may land/);
+    // Agents: a running reviewer that wrote nothing shows when it started and was last at work.
+    const agents = section("Agents");
+    assert.match(agents, /jkb-reviewer|reviewer/);
+    assert.match(agents, /2m ago[\s\S]*2m ago/, "started and last active");
+    assert.doesNotMatch(agents, /none yet/);
+    assert.match(agents, /not on a task/);
+    // Choose: each strategy once; the default with its tag; factory's description derived.
+    const choose = section("Choose the strategy for this session&#x27;s work");
+    assert.equal((choose.match(/data-strategy="design-reviewed"/g) ?? []).length, 1, "the default is listed once");
+    assert.match(choose, /data-strategy="design-reviewed"[\s\S]*?app default<span/);
+    assert.match(choose, /data-strategy="agent-designs-agent-lands@2" data-checked="true"/, "the session's choice is checked");
+    assert.match(choose, /Like design-reviewed, except the coordinator may land\./);
+    assert.doesNotMatch(choose, /No description recorded/);
+    // The header: the session's strategy by its label, then how many open tasks follow other rules.
+    assert.match(out.header, />agent-designs-agent-lands · v2<span/);
+    assert.match(out.header, /data-other-rules="3"[^>]*>3 open tasks follow other rules<\/button>/);
+    assert.doesNotMatch(out.header, /tasks differ/);
+  } finally {
+    delete globalThis.window;
+  }
+});

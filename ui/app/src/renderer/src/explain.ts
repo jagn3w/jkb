@@ -113,10 +113,12 @@ export const EXPLAIN = {
       `This session's strategy is ${own}: what its unlanded tasks and the tasks it takes on from now get. ${
         differ.length === 0
           ? "Every open task of it runs that one."
-          : `${count(differ.length, "open task runs", "open tasks run")} another: ${differ
+          : `${count(differ.length, "open task follows", "open tasks follow")} other rules: ${differ
               .map((d) => (d.runs === null ? `${d.title} (its strategy cannot be read: ${d.why})` : `${d.title} runs ${d.runs} (${d.why})`))
-              .join("; ")}.`
+              .join("; ")}. Click to see how their rules differ, in Agents & rules.`
       } Finished tasks ran what they ran and are not counted.`,
+    ownStrategy:
+      "The strategy this session's work follows: who approves designs, who lands, and what the reviews must show. Its version is the newest one. Agents & rules says what it lets this session decide alone.",
     role: "Opens Agents & rules: the role this session acts as, how many helper agents are running now (named by their kind when they are all one kind, like implementers), and the strategy its tasks follow. A helper runs from when it starts until it finishes, and runs again if it is sent more work after that. Helpers that have finished are listed there, folded.",
     /** Where a session's name came from (Rust picks the source; this only says which). */
     name: (n: SessionName, shown: string, landings: readonly { readonly onto: string | null; readonly landed: number; readonly pr: number | null }[] = []) =>
@@ -198,6 +200,33 @@ export const EXPLAIN = {
       "Helper agents this session started that have finished: Claude Code reported each one's stop, or the session itself ended. They keep their task and their review records.",
     lastStep:
       "When this agent last recorded a step in jkb: a task move, a claim, a review round, a run request. Typing and tool calls in its terminal don't count.",
+    started: "When jkb first saw this helper agent: when it started.",
+    lastActiveColumn:
+      "The latest time jkb saw this agent at work: when it started or was sent more work, or the last step it recorded, whichever is later. A running agent that has recorded nothing yet still shows when it started.",
+    /** A row's last-active time, with its last recorded step. */
+    lastActive: (step: string | undefined) =>
+      step === undefined
+        ? "It has recorded no step in jkb yet: no task move, review round or run request. That is normal for a reviewer, which reads and reports, and for an agent that has just started."
+        : `Its last recorded step in jkb, a task move, a review round or a run request, was ${step}.`,
+    noTask:
+      "Not on a task: an agent is tied to a task when it first changes one in jkb. A code reviewer reviews a change, not a task, so it never is. The main agent works for the whole session.",
+    /** The decisions a strategy hands out, each said once. */
+    decision: {
+      approve_design: "Approving a task's design, so building it can start.",
+      land: "Landing a task: merging its reviewed work onto its target branch.",
+      edit_design: "Changing the text of a task's design after it was written.",
+      run_outside: "Running a command outside the sandbox, such as a push: the session files a run request and you run it. No strategy changes this.",
+      grant_reviewer: "Starting a reviewer with its own credential. Only you may, so no session reviews its own work. No strategy changes this.",
+    },
+    mayAlone: "Decisions this session's strategy lets its main agent make without asking you.",
+    waitsForYou: "Decisions that wait for you under this session's strategy. Run requests and granting reviewers always do.",
+    appDefault:
+      "The strategy every task follows unless something else is chosen. Choosing it here means this session follows the app default, and follows it again if the default changes later.",
+    pinnedDefault: "This session chose the default strategy by name, so it keeps it even if the app default changes later. Choose app default again to follow the default instead.",
+    followsDefault: "This session chose nothing, so its new work follows the app default strategy, set in Setup › Workflows.",
+    sameDecisions: "Its decisions are the same as this session's: the difference is elsewhere, such as its review rules or an older version.",
+    moveOnto: "Asks jkb what would change, shows you how many tasks move, and moves them onto this session's strategy if you confirm. Tasks you pinned by hand are never moved.",
+    pinnedByYou: "You pinned these tasks to this strategy by hand, so they keep it. Change one from its own task page.",
     /** Where the main agent's role comes from, and what it may grant. */
     actsAs: (from: string, grants: readonly string[] | undefined) =>
       `${from}.${grants === undefined ? "" : grants.length === 0 ? " It may start no other agents." : ` It may start ${grants.join(" and ")} agents for its own work${grants.includes("reviewer") ? "" : ", never a reviewer"}.`}`,
@@ -206,7 +235,6 @@ export const EXPLAIN = {
       "A task's strategy is its workflow: it decides who approves its design, who lands it, and what its reviews must show first. Each strategy is shown once, with how many of this session's tasks follow it.",
     sessionStrategy:
       "The strategy this session's work runs. Choosing one pins it now to every task this session holds that has not landed, and later to each task it or its helper agents file or claim that has no strategy of its own. It never changes a task another session holds, a landed one, or one you pinned by hand since. App default clears the choice; the app-wide default is changed in Setup › Workflows.",
-    mustAsk: "What this session cannot do itself and has to ask you for: a run request outside its sandbox, and each decision its strategies leave to you alone.",
     reviewGate: "What the reviews must show before the task can land: the last review round found nothing, and an area flagged again and again goes to you.",
   },
 
@@ -540,15 +568,41 @@ export const EXPLAIN = {
       actsNext: "The steps of the workflow where this role makes the next move.",
       agents: "The agent templates that act as this role, and the agent types you have set to act as it.",
     },
-    /** The headings of a step's moves in the side panel. */
-    rows: (title: string) =>
-      title === "Leaves"
-        ? "The moves that take a task out of this step."
-        : title === "Arrives"
-          ? "The moves that bring a task into this step."
-          : title === "Not drawn"
-            ? "Moves jkb allows here that the picture leaves out to stay readable, such as an override you can always make."
-            : "The moves of this step.",
+    /** The Lifecycle pane's two pictures. */
+    machine: {
+      workflow: "The steps a task goes through under this strategy, and who acts at each one.",
+      lifecycle:
+        "The status jkb keeps for every task: whether someone has claimed it, whether its work waits for review, and whether it landed. It is what claiming and landing read.",
+    },
+    sideMoves:
+      "Shows the moves off the main path: loops back for more work, and the ways out (cancelled, reopened). Turn it off to see only where a task starts, the main path, and where it ends.",
+    /** The key under the picture. */
+    key: {
+      spine: "The main path: the steps a task takes when nothing sends it back.",
+      loop: "A loop back: a move that sends the task to an earlier step for more work.",
+      side: "A side exit: one move a task can make from any of several steps, drawn once under the main path.",
+      jkb: "A dashed line is a move jkb makes on its own when it sees what it waits for, such as a review round recorded or work landed. Nobody presses a button for it.",
+      changed: "A dot on a step: this strategy changes who acts there from the default strategy. Hover the step to see who would act under the default.",
+    },
+    start: "Where a task enters: a task starts here when it is filed.",
+    startStatus: "Where a task enters: a new task is not started until someone claims it.",
+    startsHere: "A task starts here when it is filed.",
+    endsHere: "The success ending: the task is finished and its work has landed.",
+    sideEnding: "A side ending: the task stops here without landing.",
+    stepPlain: "A step on the way. Click it to see who acts here and where it can go next.",
+    stepUnknown: "A step this app has no record of. Click it to see what jkb says about it.",
+    actsHere: (who: string) => `Who acts here under this strategy: ${who}.`,
+    changedFrom: (who: string) => `This strategy changes that: under the default strategy, ${who} would act here.`,
+    fold: "jkb's own names for what this panel says in words: the table's rows, the move names, and the commands an agent runs. You need them only to work from the command line.",
+    /** The panel's lists of moves. */
+    moves: {
+      main: "Moves along the main path, towards landing.",
+      back: "Moves that send the task back to an earlier step, for more work.",
+      out: "Moves off the main path: to a step that ends the task, or to a step aside from it.",
+    },
+    stays: (moves: readonly string[]) => `Some moves leave the task at this step: ${moves.join(", ")}.`,
+    byHand: "You can always move a task to any step by hand.",
+    bundle: (n: number) => `The same move from any of ${n} steps, drawn once under the main path.`,
   },
 } as const;
 
@@ -603,23 +657,27 @@ export function badgeWords(tab: SubTab, b: Badge): string {
  * plainly. A label with no entry is shown as it is.
  */
 export const FACTS: Readonly<Record<string, string>> = {
+  "who acts here": "Who makes the move that takes a task on from this step, under this strategy. You may always act too.",
+  "under the default": "Who would act here under the default strategy: this strategy changes it.",
+  "what they do": "What whoever acts here does, in a sentence.",
   "agent template": "The agent templates that act as this role.",
-  "may run": "The kinds of jkb commands this role may run.",
-  "may fire": "The moves this role may make on a task under this strategy.",
-  kind: "What sort of step this is: where a task starts, or a step with no way out.",
-  "who acts": "The role whose move comes next at this step.",
-  "next step": "What that role does next at this step.",
-  "phase of": "The task whose step this is.",
+  "step of": "The task that is at this step now.",
   "status of": "The task whose status this is.",
   from: "The step the move leaves.",
-  event: "The move's name, and whether a person or jkb itself makes it.",
   to: "The step the move arrives at.",
-  "fired by": "Who makes this move.",
-  roles: "The roles that may make this move.",
-  guard: "A check that must pass before jkb lets the move happen.",
-  effects: "What else happens when the move is made.",
-  command: "The jkb command that makes this move.",
+  "who makes it": "Who makes this move: a person, an agent, or jkb on its own when it sees what it waits for.",
+  "only when": "What must be true before jkb lets the move happen.",
+  also: "What else happens when the move is made.",
   taken: "How many times this task has made this move.",
+  state: "jkb's own name for this step.",
+  "next step": "What an agent at this step is told to do, as the command line says it.",
+  role: "jkb's own name for the role that acts here.",
+  "may run": "The kinds of jkb commands this role may run.",
+  "may fire": "The moves this role may make on a task under this strategy, by jkb's own names.",
+  event: "jkb's own name for this move.",
+  "fired by": "Who makes this move, as jkb's own listing says it.",
+  guard: "The check jkb makes before the move, as jkb words it.",
+  command: "The jkb command that makes this move.",
 };
 
 /** A fact label's explanation, or `undefined` when it has none. */

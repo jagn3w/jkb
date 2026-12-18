@@ -385,17 +385,22 @@ test("the header and Agents & rules word the facts session.summary carries, the 
   assert.equal(ws.roleFromWords(agent({ grant: 7 })), "role token (grant 7)");
   assert.match(ws.roleFromWords(agent({ role_from: "container_default", grant: 3 })), /^the container credential — assumed/);
   assert.equal(ws.roleFromWords(agent({ role_from: "agent_type", agent_type: "reviewer" })), "agent type reviewer");
-  assert.deepEqual(ws.mustAsk(card), ["run anything outside its sandbox (run requests)", "approve designs", "land", "grant reviewers"]);
-  // Under `autonomous` the coordinator lands, so landing is not something it must ask for.
+  assert.equal(ws.mustAsk, undefined, "Must ask you is gone: its every-held-task rule contradicted the session's own strategy");
+  const may = (ds) => ds.filter((d) => d.may).map((d) => d.key);
+  // The session's own strategy decides, read from a task that runs it when no listing says.
   const autonomous = hold("c", {
     strategy: strategy("autonomous", [
       { name: "approves_design", label: "approves designs", roles: ["operator"] },
       { name: "lands", label: "lands", roles: ["operator", "coordinator"] },
     ]),
   });
-  assert.deepEqual(ws.mustAsk({ agents: [agent()], holds: [autonomous] }), ["run anything outside its sandbox (run requests)", "approve designs", "grant reviewers"]);
-  // One held task that still needs the operator keeps it on the list.
-  assert.deepEqual(ws.mustAsk({ agents: [agent()], holds: [autonomous, hold("d")] }), ["run anything outside its sandbox (run requests)", "approve designs", "land", "grant reviewers"]);
+  assert.deepEqual(may(ws.sessionDecisions({ agents: [agent()], holds: [autonomous], strategy: "autonomous" })), ["land"]);
+  // Another task on stricter rules does not take landing away from the session's own rules.
+  assert.deepEqual(may(ws.sessionDecisions({ agents: [agent()], holds: [autonomous, hold("d")], strategy: "autonomous" })), ["land"]);
+  // The listing's entry wins over a held task's, and an unknown strategy decides nothing for the coordinator.
+  const listed = [{ name: "autonomous", toggles: [{ name: "approves_design", label: "", roles: ["operator", "coordinator"] }] }];
+  assert.deepEqual(may(ws.sessionDecisions({ agents: [agent()], holds: [autonomous], strategy: "autonomous" }, "design-reviewed", listed)), ["approve_design"]);
+  assert.deepEqual(may(ws.sessionDecisions({ agents: [agent()], holds: [], strategy: "unknown" })), []);
 });
 
 test("a request's command: the summary when there is one, else the argv shown escaped and ellipsized", () => {
@@ -574,9 +579,30 @@ test("the header names the session's own strategy and how many of its open tasks
     hold("d", { strategy: null, unreadable: "a newer jkb's spec" }),
   ];
   const card = { agents: [agent()], holds, strategy: "autonomous" };
-  assert.equal(ws.strategyWords(card, "design-reviewed"), "autonomous, 2 tasks differ", "the picker's choice; an unreadable one counts; a landed one does not");
+  assert.equal(ws.strategyWords(card, "design-reviewed"), "autonomous, 2 open tasks follow other rules", "the picker's choice; an unreadable one counts; a landed one does not");
   assert.deepEqual(ws.strategyDiffers(card, "design-reviewed").map((h) => h.uid), ["b", "d"]);
-  assert.equal(ws.strategyWords({ holds, strategy: null }, "design-reviewed"), "design-reviewed, 2 tasks differ", "no choice: the app default's name");
+  assert.equal(ws.strategyWords({ holds, strategy: null }, "design-reviewed"), "design-reviewed, 2 open tasks follow other rules", "no choice: the app default's name");
   assert.equal(ws.strategyWords({ holds: [holds[1], holds[2]], strategy: null }, "design-reviewed"), "design-reviewed", "none differing: no count");
-  assert.equal(ws.roleSummary(card, "design-reviewed"), "coordinator, autonomous, 2 tasks differ");
+  assert.equal(ws.roleSummary(card, "design-reviewed"), "coordinator, autonomous, 2 open tasks follow other rules");
+});
+
+test("the header compares a definition by name and version: the session's own newest version never counts", () => {
+  // Operator screenshot 2026-12-18: "agent-designs-agent-lands, 17 tasks differ" counted the
+  // session's own v2 tasks too, because a bare name was compared with `name@2`.
+  const strat = (name, from = "session") => ({ ...hold("x").strategy, name, from });
+  const holds = [
+    hold("v2a", { strategy: strat("agent-designs-agent-lands@2") }),
+    hold("v2b", { strategy: strat("agent-designs-agent-lands@2") }),
+    hold("v1", { strategy: strat("agent-designs-agent-lands@1") }),
+    hold("pinned", { strategy: strat("agent-designs-agent-lands@1", "operator") }),
+    hold("dflt", { strategy: strat("design-reviewed", "default") }),
+  ];
+  const card = { agents: [agent()], holds, strategy: "agent-designs-agent-lands" };
+  const listed = [{ name: "design-reviewed" }, { name: "agent-designs-agent-lands@2" }];
+  assert.deepEqual(ws.strategyDiffers(card, "design-reviewed", listed).map((h) => h.uid), ["v1", "pinned", "dflt"]);
+  assert.equal(ws.sessionIdentity(card, "design-reviewed", listed), "agent-designs-agent-lands@2");
+  assert.equal(ws.strategyWords(card, "design-reviewed", listed), "agent-designs-agent-lands · v2, 3 open tasks follow other rules");
+  // Without the listing no version is claimed: the name alone is compared.
+  assert.deepEqual(ws.strategyDiffers(card, "design-reviewed").map((h) => h.uid), ["dflt"]);
+  assert.equal(ws.otherRulesWords(1), "1 open task follows other rules");
 });

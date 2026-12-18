@@ -21,7 +21,9 @@ import {
   isAgentName,
   layered,
   machineDrawing,
-  markerSources,
+  bundleSources,
+  isSpineRow,
+  moveSide,
   placeholdersOf,
   rowKey,
   sameSelection,
@@ -238,6 +240,8 @@ const obs = (from, event, to, over = {}) => tr(from, event, to, { reconciled: tr
 // Shaped like `design-reviewed`: six live phases, each with an observed landing and cancelling.
 const PHASES = ["design", "design_review", "implement", "review", "landable", "changes_requested"];
 const sixPhase = {
+  // Its main path stops short of `landed`, so every phase's landing is one bundle.
+  spine: ["design", "design_review", "implement", "review", "landable"],
   states: [
     ...PHASES.map((p, i) => st(p, { initial: i === 0 })),
     st("landed", { settled: true, next_role: null, next_step: null }),
@@ -257,18 +261,18 @@ const sixPhase = {
   ],
 };
 
-test("observations from two or more phases collapse into one marker per target", () => {
+test("one event from two or more states bundles into one per target", () => {
   const d = machineDrawing(sixPhase);
   assert.deepEqual(
-    d.markers.map((m) => [m.to, m.groups.map((g) => [g.event, g.rows.map((r) => r.from)])]),
+    d.bundles.map((m) => [m.to, m.groups.map((g) => [g.event, g.rows.map((r) => r.from)])]),
     [
       ["landed", [["observed_landed", PHASES]]],
       ["cancelled", [["observed_cancelled", PHASES]]],
     ],
   );
-  assert.equal(markerSources(d.markers[0]).length, 6, "every live phase is still counted, not hidden as 'from any'");
+  assert.equal(bundleSources(d.bundles[0]).length, 6, "every live phase is still counted, not hidden as 'from any'");
   assert.deepEqual(
-    d.markers[0].groups[0].rows.map((r) => r.guarded),
+    d.bundles[0].groups[0].rows.map((r) => r.guarded),
     PHASES.map((p) => p !== "landable"),
     "a guarded and an unguarded row of one (to, event) share a group, each keeping its own flag",
   );
@@ -278,49 +282,87 @@ test("observations from two or more phases collapse into one marker per target",
     ["submit_design", "approve_design", "submit_work", "review_passed", "request_changes", "submit_work"],
     "the graph draws only the real phase-to-phase edges",
   );
-  assert.ok(d.states.some((s) => s.name === "landed") && d.states.some((s) => s.name === "cancelled"), "a state only markers reach is still drawn");
+  assert.ok(d.states.some((s) => s.name === "landed") && d.states.some((s) => s.name === "cancelled"), "a state only bundles reach is still drawn");
 
-  // Two collapsed events reaching one target: one marker, two groups.
+  // Two bundled events reaching one target: one bundle, two groups.
   const two = {
     ...sixPhase,
     transitions: [...sixPhase.transitions, obs("design", "observed_merged", "landed"), obs("review", "observed_merged", "landed")],
   };
-  const m = machineDrawing(two).markers.filter((x) => x.to === "landed");
+  const m = machineDrawing(two).bundles.filter((x) => x.to === "landed");
   assert.equal(m.length, 1);
   assert.deepEqual(
     m[0].groups.map((g) => g.event),
     ["observed_landed", "observed_merged"],
   );
-  assert.equal(markerSources(m[0]).length, 6, "N counts distinct source states, not rows");
+  assert.equal(bundleSources(m[0]).length, 6, "N counts distinct source states, not rows");
+
+  // A person's moves bundle too: cancel from every phase is one bundle, not six arrows.
+  const cancels = { ...sixPhase, transitions: [...sixPhase.transitions, ...PHASES.map((p) => tr(p, "cancel", "cancelled"))] };
+  const cancelled = machineDrawing(cancels).bundles.find((b) => b.to === "cancelled");
+  assert.deepEqual(
+    cancelled.groups.map((g) => [g.event, g.rows.length]),
+    [
+      ["observed_cancelled", 6],
+      ["cancel", 6],
+    ],
+    "a person's cancel and jkb's share the bundle into cancelled",
+  );
 });
 
-test("a single-source observation stays an edge", () => {
+test("a step of the main path is always its own arrow, and never counts towards a bundle", () => {
+  const spine = ["design", "design_review", "implement", "review", "landable", "landed"];
+  const m = { ...sixPhase, spine };
+  const d = machineDrawing(m);
+  assert.equal(isSpineRow(spine, { from: "landable", to: "landed" }), true);
+  assert.equal(isSpineRow(spine, { from: "design", to: "implement" }), false, "a skip is not a step");
+  assert.equal(isSpineRow(spine, { from: "landed", to: null }), false);
+  // `observed_landed` from ready-to-land is the spine's last step; from the others, a bundle.
+  assert.ok(d.edges.some((e) => e.from === "landable" && e.event === "observed_landed"));
+  const landed = d.bundles.find((b) => b.to === "landed");
+  assert.deepEqual(bundleSources(landed), PHASES.filter((p) => p !== "landable"));
+  for (const b of d.bundles) for (const g of b.groups) for (const r of g.rows) assert.equal(isSpineRow(spine, r), false, `${r.from} ${r.event} is bundled`);
+  // A spine row whose event reaches its target from one other state only: that other is an arrow.
+  const one = { states: [st("a", { initial: true }), st("b"), st("c")], spine: ["a", "b"], transitions: [tr("a", "go", "b"), tr("c", "go", "b")] };
+  assert.deepEqual(machineDrawing(one).bundles, [], "one source besides the spine's own is not a bundle");
+});
+
+test("a single-source move stays an edge", () => {
   const d = machineDrawing(sixPhase);
   assert.ok(d.edges.some((e) => e.from === "review" && e.event === "review_passed" && e.to === "landable"));
-  assert.ok(!d.markers.some((m) => m.to === "landable"));
+  assert.ok(!d.bundles.some((m) => m.to === "landable"));
   // One live phase collapses nothing.
   const one = {
     states: [st("implement", { initial: true }), st("landed", { settled: true })],
     transitions: [obs("implement", "observed_landed", "landed"), tr("implement", "override", null)],
   };
   const o = machineDrawing(one);
-  assert.deepEqual(o.markers, []);
+  assert.deepEqual(o.bundles, []);
   assert.deepEqual(
     o.edges.map((e) => e.event),
     ["observed_landed"],
   );
-  // The same event from two states, but not observed: arrows, never a marker.
-  const fired = { ...one, states: [...one.states, st("review")], transitions: [tr("implement", "land", "landed"), tr("review", "land", "landed")] };
-  assert.deepEqual(machineDrawing(fired).markers, []);
+});
+
+test("a move is on the main path, back down it, or out of it", () => {
+  const m = { spine: ["design", "implement", "review", "landed"] };
+  assert.equal(moveSide(m, { from: "design", to: "implement" }), "main");
+  assert.equal(moveSide(m, { from: "design", to: "review" }), "main", "a shortcut ahead");
+  assert.equal(moveSide(m, { from: "review", to: "implement" }), "back");
+  assert.equal(moveSide(m, { from: "landed", to: "implement" }), "back", "reopening a landed task");
+  assert.equal(moveSide(m, { from: "review", to: "cancelled" }), "out");
+  assert.equal(moveSide(m, { from: "systemic", to: "implement" }), "out");
+  assert.equal(moveSide(m, { from: "review", to: null }), "out");
+  assert.equal(moveSide({ spine: [] }, { from: "a", to: "b" }), "main", "without a spine, nothing is told apart");
 });
 
 test("every row is drawn, collapsed or listed, exactly once", () => {
   for (const m of [machine, sixPhase]) {
     const d = machineDrawing(m);
-    const seen = [...d.edges, ...d.markers.flatMap((x) => x.groups.flatMap((g) => g.rows)), ...d.listed];
+    const seen = [...d.edges, ...d.bundles.flatMap((x) => x.groups.flatMap((g) => g.rows)), ...d.listed];
     assert.equal(seen.length, m.transitions.length);
     assert.deepEqual(new Set(seen), new Set(m.transitions), "each row is the table's own object, none invented or lost");
-    assert.equal(new Set(d.markers.map((x) => x.to)).size, d.markers.length, "one marker per target");
+    assert.equal(new Set(d.bundles.map((x) => x.to)).size, d.bundles.length, "one bundle per target");
     assert.ok(d.listed.every((t) => t.to === null || t.to === t.from));
     assert.ok(d.edges.every((t) => t.to !== null && t.to !== t.from));
     assert.equal(d.states, m.states);
@@ -360,10 +402,14 @@ test("a state's rows are what leaves it, what arrives, and what is not drawn", (
   const d = machineDrawing(sixPhase);
   const ev = (rows) => rows.map((t) => `${t.from}|${t.event}|${t.to}`);
   const implement = stateRows(d, "implement");
-  assert.deepEqual(ev(implement.leaves), ["implement|submit_work|review"]);
+  assert.deepEqual(
+    ev(implement.leaves),
+    ["implement|submit_work|review", "implement|observed_landed|landed", "implement|observed_cancelled|cancelled"],
+    "its drawn edges, then its rows a bundle collapsed",
+  );
   assert.deepEqual(ev(implement.arrives), ["design_review|approve_design|implement"]);
   assert.deepEqual(ev(implement.listed), ["implement|override|null", "implement|note|implement"], "its override and its self-loop, in table order");
-  // A marker's rows arrive at its target, after the drawn edges into it.
+  // A bundle's rows arrive at its target, after the drawn edges into it.
   const landed = stateRows(d, "landed");
   assert.deepEqual(landed.leaves, []);
   assert.deepEqual(ev(landed.arrives), PHASES.map((p) => `${p}|observed_landed|landed`));
@@ -396,15 +442,15 @@ test("a selection survives a strategy switch only if it still names something dr
   // A row that is listed or collapsed is not an edge of the picture.
   assert.equal(selectionIn(d, { kind: "edge", machine: "workflow", from: "implement", event: "override" }), false);
   assert.equal(selectionIn(d, { kind: "edge", machine: "workflow", from: "implement", event: "observed_landed" }), false);
-  assert.equal(selectionIn(d, { kind: "marker", machine: "workflow", to: "landed" }), true);
-  assert.equal(selectionIn(d, { kind: "marker", machine: "workflow", to: "landable" }), false);
+  assert.equal(selectionIn(d, { kind: "bundle", machine: "workflow", to: "landed" }), true);
+  assert.equal(selectionIn(d, { kind: "bundle", machine: "workflow", to: "landable" }), false);
 });
 
 test("two selections are the same only for the same part of the same machine", () => {
   const s = { kind: "state", machine: "workflow", name: "review" };
   assert.equal(sameSelection(s, { name: "review", machine: "workflow", kind: "state" }), true, "key order does not matter");
   assert.equal(sameSelection(s, { ...s, machine: "lifecycle" }), false);
-  assert.equal(sameSelection(s, { kind: "marker", machine: "workflow", to: "review" }), false);
+  assert.equal(sameSelection(s, { kind: "bundle", machine: "workflow", to: "review" }), false);
   assert.equal(sameSelection({ kind: "edge", machine: "workflow", from: "a", event: "x" }, { kind: "edge", machine: "workflow", from: "a", event: "y" }), false);
   assert.equal(sameSelection(undefined, undefined), true);
   assert.equal(sameSelection(s, undefined), false);

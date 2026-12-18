@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   agentSetSentence,
@@ -10,6 +10,7 @@ import {
   machineDrawing,
   planOps,
   selectionIn,
+  strategyLabel,
   strategyName,
   strategyOption,
   workflowOps,
@@ -104,12 +105,31 @@ export function WorkflowsTab(): React.JSX.Element {
     void loadStrategies();
   }, [loadAgents, loadStrategies]);
 
-  // The machines of the chosen strategy; the default's until one is chosen.
+  // The listing is read again whenever the tab is shown again (it stays mounted, hidden, while
+  // another is shown): a strategy defined meanwhile is listed without a poll (D53.1).
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = root.current;
+    if (el === null || typeof ResizeObserver === "undefined") return undefined;
+    let shown = el.clientWidth > 0;
+    const ro = new ResizeObserver(() => {
+      const now = el.clientWidth > 0;
+      if (now && !shown) void loadStrategies();
+      shown = now;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [loadStrategies]);
+
+  // The machines of the chosen strategy, asked for by the identity the listing names (`name@version`,
+  // so the version picked is the version drawn); the default's until one is chosen.
   useEffect(() => {
     let live = true;
     setGraph({ kind: "loading" });
     void (async () => {
-      const answer = decodeWorkflowGraph(await op(workflowOps.graph(strategy === undefined ? undefined : strategyName(strategy))));
+      let answer = decodeWorkflowGraph(await op(workflowOps.graph(strategy)));
+      // A jkb from before exact versions refuses `name@version`: ask it for the name, its newest.
+      if (!answer.ok && strategy !== undefined && strategyName(strategy) !== strategy) answer = decodeWorkflowGraph(await op(workflowOps.graph(strategyName(strategy))));
       if (live) setGraph(answer.ok ? { kind: "loaded", value: answer.value } : { kind: "failed", message: answer.error.message });
     })();
     return () => {
@@ -127,7 +147,8 @@ export function WorkflowsTab(): React.JSX.Element {
     let live = true;
     setRoles({ kind: "loading" });
     void (async () => {
-      const answer = decodeRoles(await op(workflowOps.roles(strategy === undefined ? undefined : strategyName(strategy))));
+      let answer = decodeRoles(await op(workflowOps.roles(strategy)));
+      if (!answer.ok && strategy !== undefined && strategyName(strategy) !== strategy) answer = decodeRoles(await op(workflowOps.roles(strategyName(strategy))));
       if (live) setRoles(answer.ok ? { kind: "loaded", value: answer.value } : { kind: "failed", message: answer.error.message });
     })();
     return () => {
@@ -141,8 +162,11 @@ export function WorkflowsTab(): React.JSX.Element {
   const activeAgentSet = agentSet !== undefined && agentSets.includes(agentSet) ? agentSet : agentSets[0];
   // Each picker's selection, in one sentence: absent from an older daemon, and then not shown.
   const agentSetLine = agentSetSentence(agents.kind === "loaded" ? agents.value.agent_sets : [], activeAgentSet);
-  const strategyValue = strategy ?? strategies?.default ?? "";
+  // The picker shows what is drawn: the loaded graph's own identity, so the two cannot disagree on a
+  // version (they did, when the listing was read before a newer version was defined).
+  const strategyValue = graph.kind === "loaded" ? graph.value.strategy : (strategy ?? strategies?.default ?? "");
   const pickedStrategy = strategies?.strategies.find((s) => s.name === strategyValue);
+  const unlisted = strategies !== undefined && strategyValue !== "" && pickedStrategy === undefined;
   const agent = list.find((a) => a.name === selected && a.workflow === activeAgentSet);
   const fragments = list.filter((a) => a.workflow === activeAgentSet && a.fragment);
 
@@ -192,6 +216,17 @@ export function WorkflowsTab(): React.JSX.Element {
     if (machinePart(side) !== undefined && graph.kind === "loaded" && shown === undefined) setSide(AGENT);
   }, [side, graph, shown]);
 
+  // A graph whose identity the listing does not hold (a version defined since it was read): read the
+  // listing again, once per identity.
+  const reread = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (graph.kind !== "loaded" || strategies === undefined) return;
+    const id = graph.value.strategy;
+    if (strategies.strategies.some((s) => s.name === id) || reread.current === id) return;
+    reread.current = id;
+    void loadStrategies();
+  }, [graph, strategies, loadStrategies]);
+
   const onNotice = useCallback((text: string, failed = false) => setNotice({ text, failed }), []);
   const onSaved = useCallback(
     (name: string) => {
@@ -202,7 +237,7 @@ export function WorkflowsTab(): React.JSX.Element {
   );
 
   return (
-    <div className="workflows-tab">
+    <div className="workflows-tab" ref={root}>
       <header className="design-bar">
         <h1>Workflows</h1>
         <label className="picker">
@@ -228,6 +263,7 @@ export function WorkflowsTab(): React.JSX.Element {
                 {strategyOption(s, strategies?.default ?? "")}
               </option>
             ))}
+            {unlisted && <option value={strategyValue}>{`${strategyLabel(strategyValue)} (an older version)`}</option>}
           </select>
         </label>
         <button
@@ -257,6 +293,13 @@ export function WorkflowsTab(): React.JSX.Element {
       )}
       <div className="workflows-split">
         <div className="workflows-main">
+          {graph.kind === "loaded" ? (
+            <LifecyclePane graph={graph.value} role={selectedRole ?? (showingRoles ? undefined : agent?.role)} which={which} onWhich={pickMachine} selected={shown} onSelect={onSelectPart} />
+          ) : (
+            <p className="muted plan-hint lifecycle-pending">
+              {graph.kind === "failed" ? `Cannot draw the lifecycle: ${graph.message}` : "Loading the lifecycle…"}
+            </p>
+          )}
           <section className="agents-pane" aria-label={showingRoles ? "Roles" : "Agents"}>
             <header className="pane-bar">
               <div className="segmented" role="radiogroup" aria-label="Agents or roles">
@@ -312,13 +355,6 @@ export function WorkflowsTab(): React.JSX.Element {
               )}
             </div>
           </section>
-          {graph.kind === "loaded" ? (
-            <LifecyclePane graph={graph.value} role={selectedRole ?? (showingRoles ? undefined : agent?.role)} which={which} onWhich={pickMachine} selected={shown} onSelect={onSelectPart} />
-          ) : (
-            <p className="muted plan-hint lifecycle-pending">
-              {graph.kind === "failed" ? `Cannot draw the lifecycle: ${graph.message}` : "Loading the lifecycle…"}
-            </p>
-          )}
         </div>
         <aside className="workflows-side">
           {shown !== undefined && graph.kind === "loaded" && (

@@ -172,7 +172,15 @@ export interface AgentFacts {
   readonly task_title: string | null;
   /** A ticket of its is live: it is making a tool call. */
   readonly live: boolean;
+  /** Its newest recorded step (a move, a review round, a run request); `null` for one that wrote none. */
   readonly last_event_ms: number | null;
+  /** When a subagent was first seen (its start); `null` for the main agent, and from an older jkb. */
+  readonly started_ms: number | null;
+  /**
+   * The newest moment jkb recorded it at work: its start or latest resume, or its newest step, the
+   * later. From an older jkb, its newest step.
+   */
+  readonly last_active_ms: number | null;
   /**
    * When it finished, or `null` while it runs: a subagent's recorded end (its stop, or its session's
    * last process end), else its session's end. An older jkb sends none, read as `null`.
@@ -424,7 +432,9 @@ function agent(v: unknown): AgentFacts | undefined {
     !optString(v["task_title"]) ||
     !isBool(v["live"]) ||
     !optNumber(v["last_event_ms"]) ||
-    !optNumber(v["ended_ms"])
+    !optNumber(v["ended_ms"]) ||
+    !optNumber(v["started_ms"]) ||
+    !optNumber(v["last_active_ms"])
   ) {
     return undefined;
   }
@@ -440,6 +450,9 @@ function agent(v: unknown): AgentFacts | undefined {
     live: v["live"],
     last_event_ms: nul(v["last_event_ms"]),
     ended_ms: nul(v["ended_ms"]),
+    started_ms: nul(v["started_ms"]),
+    // An older jkb sends no activity time: its newest recorded step stands in.
+    last_active_ms: nul(v["last_active_ms"]) ?? nul(v["last_event_ms"]),
   };
 }
 

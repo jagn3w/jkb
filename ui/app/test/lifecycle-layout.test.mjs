@@ -1,6 +1,8 @@
-//! The Lifecycle pane's layout without a window: `machineGeometry` over both machines of every preset
-//! strategy, as `workflow.graph` answers them (fixtures/workflow-graphs.json, which
-//! `graph_fixture_matches_presets` in crates/jkb-api holds to the tables), and over the edge cases.
+//! The Lifecycle pane's layout without a window: `spineGeometry` (the spine layout every current jkb
+//! gets) and `machineGeometry` (the layered fallback for a jkb that names no spine) over both machines
+//! of every preset strategy, as `workflow.graph` answers them (fixtures/workflow-graphs.json, which
+//! `graph_fixture_matches_presets` in crates/jkb-api holds to the tables), over the edge cases, and
+//! `fitScale`, which keeps the whole picture in its pane.
 //
 // Bundled with esbuild, as in workflows.test.mjs. The same properties are checked against the real
 // renderer's text metrics by lifecycle-smoke.test.mjs.
@@ -24,17 +26,17 @@ const require = createRequire(import.meta.url);
 const dir = path.join(here, "..", "src", "renderer", "src", "workflows");
 const outfile = path.join(work, "geometry.cjs");
 await esbuild.build({
-  stdin: { contents: 'export * from "./machineGeometry.ts"; export { machineDrawing } from "@jkb/core";', resolveDir: dir, loader: "ts" },
+  stdin: { contents: 'export * from "./machineGeometry.ts"; export { machineDrawing, isSpineRow } from "@jkb/core";', resolveDir: dir, loader: "ts" },
   bundle: true,
   format: "cjs",
   platform: "node",
   outfile,
   logLevel: "silent",
 });
-const { machineGeometry, machineDrawing, estimate } = require(outfile);
+const { machineGeometry, machineDrawing, estimate, spineGeometry, fitScale, MIN_SCALE, wrap, isSpineRow } = require(outfile);
 const paneOut = path.join(work, "pane.cjs");
 await esbuild.build({ entryPoints: [path.join(dir, "LifecyclePane.tsx")], bundle: true, format: "cjs", platform: "node", jsx: "automatic", outfile: paneOut, logLevel: "silent" });
-const { pathThrough } = require(paneOut);
+const { pathThrough, pathAlong, spineText } = require(paneOut);
 
 const presets = JSON.parse(fs.readFileSync(path.join(here, "fixtures", "workflow-graphs.json"), "utf8"));
 const machines = Object.entries(presets).flatMap(([name, g]) => [
@@ -47,7 +49,8 @@ test("the fixture holds both machines of every preset", () => {
   for (const [, m] of machines) assert.ok(m.states.length > 0 && m.transitions.length > 0);
 });
 
-const lay = (m, ...rest) => machineGeometry(machineDrawing(m), ...rest);
+// The fallback is what a jkb that names no spine gets: its machines without one.
+const lay = (m, ...rest) => machineGeometry(machineDrawing({ ...m, spine: [] }), ...rest);
 
 for (const [name, m] of machines) {
   test(`${name}: no two node boxes intersect`, () => {
@@ -65,10 +68,10 @@ for (const [name, m] of machines) {
     assert.deepEqual(overlaps(labels, labels), []);
   });
 
-  test(`${name}: no marker intersects a node or a label`, () => {
+  test(`${name}: no bundle intersects a node or a label`, () => {
     const g = lay(m);
     const markers = g.markers.map((x) => ({ id: `marker ${x.to}`, ...x }));
-    assert.equal(markers.length, machineDrawing(m).markers.length);
+    assert.equal(markers.length, machineDrawing({ ...m, spine: [] }).bundles.length);
     const labels = g.edges.map((e) => ({ id: e.key, ...e.label }));
     assert.deepEqual(overlaps(markers, g.nodes), []);
     assert.deepEqual(overlaps(markers, labels), []);
@@ -111,7 +114,7 @@ for (const [name, m] of machines) {
     }
   });
 
-  test(`${name}: no edge crosses a marker, but the edges of the state it sits on`, () => {
+  test(`${name}: no edge crosses a bundle, but the edges of the state it sits on`, () => {
     const g = lay(m);
     const crossings = g.markers.flatMap((mk) =>
       g.edges
@@ -159,14 +162,16 @@ function onBorder(b, p) {
 test("back edges are the ones running to a state no later than their source, drawn source to target", () => {
   const g = lay(presets["design-reviewed"].workflow);
   const back = g.edges.filter((e) => e.back).map((e) => e.key);
-  for (const k of ["design_review|reject_design", "review|review_failed", "landable|rework", "landed|reopen", "cancelled|reopen"]) {
+  for (const k of ["design_review|reject_design", "review|review_failed", "landable|rework"]) {
     assert.ok(back.includes(k), `${k} is a back edge: ${back}`);
   }
   for (const k of ["design|submit_design", "implement|submit_work", "review|review_passed"]) assert.ok(!back.includes(k), `${k} runs forward`);
   const x = new Map(g.nodes.map((n) => [n.id, n.x]));
-  const reopen = g.edges.find((e) => e.key === "landed|reopen");
-  assert.ok(x.get("landed") > x.get("implement"), "landed is drawn after implement, which reopen runs back to");
-  assert.ok(reopen.points[0].x > reopen.points.at(-1).x, "reopen's points run from landed back to implement");
+  const rework = g.edges.find((e) => e.key === "landable|rework");
+  assert.ok(x.get("landable") > x.get("implement"), "landable is drawn after implement, which rework runs back to");
+  assert.ok(rework.points[0].x > rework.points.at(-1).x, "rework's points run from landable back to implement");
+  // Reopen from both endings is one bundle on implement now, not two arrows.
+  assert.ok(g.markers.some((m) => m.to === "implement"), "reopen is bundled");
 });
 
 const st = (name, over = {}) => ({ name, initial: false, settled: false, awaits_input: false, next_role: "implementer", next_step: "s", ...over });
@@ -210,7 +215,7 @@ test("two edges between the same pair are both drawn, keyed by source and event,
   assert.deepEqual(overlaps(labels, g.nodes), []);
 });
 
-test("a state only collapsed rows reach ranks after their sources, a marker above it", () => {
+test("a state only bundled rows reach ranks after their sources, its bundle above it", () => {
   // `landed`'s only drawn edge is its outgoing `reopen`; the invisible marker rows place it.
   const m = {
     states: [st("design", { initial: true }), st("implement"), st("review"), st("landed", { settled: true, next_role: null })],
@@ -222,7 +227,7 @@ test("a state only collapsed rows reach ranks after their sources, a marker abov
     ],
   };
   const d = machineDrawing(m);
-  assert.equal(d.markers.length, 1);
+  assert.equal(d.bundles.length, 1);
   const g = machineGeometry(d);
   const box = new Map(g.nodes.map((n) => [n.id, n]));
   assert.ok(box.get("landed").x > box.get("review").x + box.get("review").w);
@@ -264,4 +269,208 @@ test("an edge's path passes through every point the layout gave, in order", () =
   assert.deepEqual(ends, pts.slice(1));
   // Straight points stay straight: the control points lie on the line.
   assert.equal(pathThrough([{ x: 0, y: 0 }, { x: 6, y: 0 }, { x: 12, y: 0 }]), "M0,0 C1,0 4,0 6,0 C8,0 11,0 12,0");
+});
+
+// ---- the spine layout ------------------------------------------------------------------------------
+
+const text = (which) => spineText(which, (r) => r.event.replaceAll("_", " "));
+const spineLay = (m, which, sideMoves = true, measure) => spineGeometry(machineDrawing(m), measure, text(which), sideMoves);
+const spines = Object.entries(presets).flatMap(([name, g]) => [
+  [`${name} workflow`, g.workflow, "workflow"],
+  [`${name} lifecycle`, g.lifecycle, "lifecycle"],
+]);
+
+/** Every box the spine picture draws: nodes, labels (moves' and buses'), bus lines, the start mark. */
+function spineBoxes(g) {
+  const nodes = g.nodes.map((n) => ({ ...n, id: `node ${n.id}` }));
+  const labels = [...g.edges.map((e) => ({ ...e.label, id: `label ${e.key}` })), ...g.buses.map((b, i) => ({ ...b.label, id: `bus label ${i} ${b.to}` }))];
+  const buses = g.buses.map((b, i) => ({ id: `bus ${i} ${b.to}`, x: b.x1, y: b.y, w: b.x2 - b.x1, h: 0 }));
+  const start = g.start === undefined ? [] : [{ id: "start", x: g.start.cx - g.start.r, y: g.start.cy - g.start.r, w: 2 * g.start.r, h: 2 * g.start.r }];
+  return { nodes, labels, buses, start };
+}
+
+/** Whether two axis-aligned segments cross or overlap, their shared end points apart. */
+function segmentsMeet(a, b) {
+  const e = 0.01;
+  const av = Math.abs(a[0].x - a[1].x) < e;
+  const bv = Math.abs(b[0].x - b[1].x) < e;
+  const span = (p, q, k) => [Math.min(p[k], q[k]), Math.max(p[k], q[k])];
+  if (av && !bv) return segmentsMeet(b, a);
+  if (!av && bv) {
+    const [x0, x1] = span(a[0], a[1], "x");
+    const [y0, y1] = span(b[0], b[1], "y");
+    const x = b[0].x;
+    const y = a[0].y;
+    return x > x0 + e && x < x1 - e && y > y0 + e && y < y1 - e;
+  }
+  if (av && bv) {
+    if (Math.abs(a[0].x - b[0].x) > e) return false;
+    const [p0, p1] = span(a[0], a[1], "y");
+    const [q0, q1] = span(b[0], b[1], "y");
+    return Math.min(p1, q1) - Math.max(p0, q0) > e;
+  }
+  if (Math.abs(a[0].y - b[0].y) > e) return false;
+  const [p0, p1] = span(a[0], a[1], "x");
+  const [q0, q1] = span(b[0], b[1], "x");
+  return Math.min(p1, q1) - Math.max(p0, q0) > e;
+}
+
+for (const [name, m, which] of spines) {
+  test(`${name}: the spine runs in one row, left to right in jkb's order, its success ending last`, () => {
+    const g = spineLay(m, which);
+    assert.ok(m.spine.length >= 2, "the fixture names a spine");
+    const box = new Map(g.nodes.map((n) => [n.id, n]));
+    const row = m.spine.map((id) => box.get(id));
+    assert.ok(row.every((n) => n !== undefined && n.lane === "spine"));
+    for (const n of row) assert.equal(n.y, row[0].y, `${n.id} is on the spine's row`);
+    for (let i = 1; i < row.length; i++) assert.ok(row[i].x >= row[i - 1].x + row[i - 1].w, `${row[i].id} is right of ${row[i - 1].id}`);
+    const success = box.get(m.spine.at(-1));
+    assert.equal(success.ending, "success");
+    for (const n of g.nodes) if (n !== success) assert.ok(n.x + n.w <= success.x + success.w + 0.01, `${n.id} is not right of the success ending`);
+  });
+
+  test(`${name}: every other ending sits in the success ending's column, below the spine`, () => {
+    const g = spineLay(m, which);
+    const box = new Map(g.nodes.map((n) => [n.id, n]));
+    const success = box.get(m.spine.at(-1));
+    const sides = m.states.filter((s) => s.settled && !m.spine.includes(s.name)).map((s) => box.get(s.name));
+    assert.ok(sides.length > 0, "the fixture has a side ending");
+    for (const n of sides) {
+      assert.equal(n.ending, "side");
+      assert.equal(n.lane, "lower");
+      assert.ok(n.y >= success.y + success.h, `${n.id} is below the spine`);
+      assert.ok(n.x < success.x + success.w && n.x + n.w > success.x, `${n.id} is in the success ending's column`);
+    }
+  });
+
+  test(`${name}: the start mark is left of the first spine state, with its arrow into it`, () => {
+    const g = spineLay(m, which);
+    const first = g.nodes.find((n) => n.id === m.spine[0]);
+    assert.equal(g.start.to, m.spine[0]);
+    assert.ok(g.start.cx + g.start.r <= first.x, "left of the first state");
+    assert.ok(Math.abs(g.start.points.at(-1).x - first.x) < 0.01, "its arrow ends on the first state");
+    assert.ok(m.states.find((s) => s.name === m.spine[0]).initial, "the first spine state is where a task starts");
+  });
+
+  test(`${name}: no node, label, bus or start mark meets another`, () => {
+    const g = spineLay(m, which);
+    const { nodes, labels, buses, start } = spineBoxes(g);
+    assert.ok(labels.every((l) => l.w > 0 && l.h > 0));
+    assert.deepEqual(overlaps(nodes, nodes), []);
+    assert.deepEqual(overlaps(labels, nodes), []);
+    assert.deepEqual(overlaps(labels, labels), []);
+    assert.deepEqual(overlaps(buses, nodes), []);
+    assert.deepEqual(overlaps(buses, labels), []);
+    assert.deepEqual(overlaps(start, [...nodes, ...labels, ...buses]), []);
+  });
+
+  test(`${name}: no two loops cross, nested ones drawn under the ones around them`, () => {
+    const g = spineLay(m, which);
+    const loops = g.edges.filter((e) => e.kind === "loop");
+    const segs = (e) => e.points.slice(1).map((p, i) => [e.points[i], p]);
+    const crossings = [];
+    for (let i = 0; i < loops.length; i++) {
+      for (let j = i + 1; j < loops.length; j++) {
+        for (const a of segs(loops[i])) for (const b of segs(loops[j])) if (segmentsMeet(a, b)) crossings.push([loops[i].key, loops[j].key]);
+      }
+    }
+    assert.deepEqual(crossings, []);
+    const top = new Map(g.nodes.map((n) => [n.id, n.y]));
+    for (const e of loops) assert.ok(e.points[1].y < top.get(e.row.from) && e.points[2].y < top.get(e.row.to), `${e.key} arcs above the spine`);
+  });
+
+  test(`${name}: every bundle's ticks are its rows' sources, and a spine step is never bundled`, () => {
+    const g = spineLay(m, which);
+    const d = machineDrawing(m);
+    const bundles = g.buses.filter((b) => b.kind === "bundle");
+    assert.equal(bundles.length, d.bundles.length);
+    for (const b of bundles) {
+      assert.deepEqual(b.ticks.map((t) => t.from).sort(), [...new Set(b.rows.map((r) => r.from))].sort(), `${b.to}'s ticks`);
+      for (const r of b.rows) assert.equal(isSpineRow(m.spine, r), false, `${r.from} ${r.event} is a spine step`);
+    }
+    for (const r of m.transitions) {
+      if (isSpineRow(m.spine, r)) assert.ok(g.edges.some((e) => e.kind === "spine" && e.row === r), `${r.from} ${r.event} is drawn on the spine`);
+    }
+  });
+
+  test(`${name}: everything drawn is inside the picture, and it lays out the same twice`, () => {
+    const g = spineLay(m, which);
+    const { nodes, labels, buses, start } = spineBoxes(g);
+    for (const b of [...nodes, ...labels, ...buses, ...start]) assert.ok(b.x >= 0 && b.y >= 0 && b.x + b.w <= g.width + 0.01 && b.y + b.h <= g.height + 0.01, `${b.id} is inside ${g.width}×${g.height}`);
+    for (const e of g.edges) for (const p of e.points) assert.ok(p.x >= 0 && p.y >= 0 && p.x <= g.width && p.y <= g.height, `${e.key} stays in the picture`);
+    assert.deepEqual(spineLay(m, which), spineLay(structuredClone(m), which));
+  });
+
+  test(`${name}: without side moves, only the start, the spine and the endings`, () => {
+    const g = spineLay(m, which, false);
+    assert.ok(g.edges.every((e) => e.kind === "spine"));
+    assert.deepEqual(g.buses, []);
+    assert.ok(g.nodes.every((n) => n.lane !== "upper"));
+    const ends = m.states.filter((s) => s.settled || m.spine.includes(s.name)).map((s) => s.name);
+    assert.deepEqual(g.nodes.map((n) => n.id).sort(), [...new Set(ends)].sort());
+    assert.ok(g.start !== undefined);
+  });
+
+  test(`${name}: a wider measure still leaves nothing meeting`, () => {
+    const g = spineLay(m, which, true, (t, f) => estimate(t, f) * 1.4);
+    const { nodes, labels, buses } = spineBoxes(g);
+    assert.deepEqual(overlaps(nodes, nodes), []);
+    assert.deepEqual(overlaps(labels, nodes), []);
+    assert.deepEqual(overlaps(labels, labels), []);
+    assert.deepEqual(overlaps(buses, labels), []);
+  });
+}
+
+test("the design-gate picture fits the main column of a 1280px window at or above the least scale", () => {
+  // The Workflows tab's side panel takes at most 420px of 1280; the main column has the rest, less a
+  // scrollbar's width.
+  for (const name of ["design-reviewed", "coordinated", "autonomous"]) {
+    const g = spineLay(presets[name].workflow, "workflow");
+    const fit = fitScale(g.width, 1280 - 420 - 16);
+    assert.equal(fit.scrolls, false, `${name}: ${g.width} wide needs scale ${(844 / g.width).toFixed(2)}`);
+    assert.ok(fit.scale >= MIN_SCALE);
+  }
+});
+
+test("fitScale keeps the picture in its pane down to the least scale, never above 1:1, and says when it scrolls", () => {
+  assert.deepEqual(fitScale(500, 800), { scale: 1, scrolls: false }, "never enlarged");
+  for (const pane of [400, 560, 700, 999, 1000]) {
+    const fit = fitScale(1000, pane);
+    if (pane >= 1000 * MIN_SCALE) {
+      assert.equal(fit.scrolls, false, `${pane}`);
+      assert.ok(1000 * fit.scale <= pane + 1e-9, `${pane}: the scaled width fits`);
+      assert.ok(fit.scale <= 1);
+    } else {
+      assert.deepEqual(fit, { scale: MIN_SCALE, scrolls: true }, `${pane}: below the least scale it scrolls`);
+    }
+  }
+  assert.deepEqual(fitScale(1000, 0), { scale: 1, scrolls: false }, "an unmeasured pane draws at 1:1");
+});
+
+test("wrap breaks at spaces within the width, a long word alone on its line", () => {
+  const m = (t) => t.length * 10;
+  assert.deepEqual(wrap("design approved", 100, "label", m), ["design", "approved"]);
+  assert.deepEqual(wrap("in review", 100, "label", m), ["in review"]);
+  assert.deepEqual(wrap("extraordinarily long", 100, "label", m), ["extraordinarily", "long"]);
+  assert.deepEqual(wrap("", 100, "label", m), []);
+});
+
+test("a polyline's corners are rounded, its ends where the layout put them", () => {
+  assert.equal(pathAlong([]), "");
+  const d = pathAlong([
+    { x: 0, y: 20 },
+    { x: 0, y: 0 },
+    { x: 30, y: 0 },
+    { x: 30, y: 20 },
+  ]);
+  assert.match(d, /^M0,20 /);
+  assert.match(d, / L30,20$/);
+  assert.match(d, /Q0,0 /, "the corner is rounded about its point");
+});
+
+test("a machine whose spine names fewer than two states is the fallback's", () => {
+  const m = presets["design-reviewed"].workflow;
+  const g = spineGeometry(machineDrawing({ ...m, spine: ["design"] }), undefined, text("workflow"));
+  // The pane uses the fallback for it; asked anyway, the spine layout still draws without failing.
+  assert.ok(g.nodes.length > 0);
 });

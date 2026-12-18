@@ -141,7 +141,7 @@ test("every key the renderer asks explain.ts for exists", () => {
   }
   // The side panel's facts are looked up by label: every label it draws has an explanation.
   const panel = sources.find((s) => s.file === path.join("workflows", "MachinePanel.tsx")).text;
-  const labels = [...panel.matchAll(/<Fact name="([^"]+)"/g)].map((m) => m[1]).concat(["phase of", "status of"]);
+  const labels = [...panel.matchAll(/<Fact name="([^"]+)"/g)].map((m) => m[1]).concat(["step of", "status of"]);
   assert.ok(labels.length > 10);
   for (const l of labels) assert.equal(typeof explainFact(l), "string", `the fact "${l}" has no explanation`);
   assert.equal(explainFact("toString"), undefined, "only its own labels");
@@ -173,7 +173,11 @@ const SAMPLES = {
   "design.next": [[undefined], ["Another design"]],
   "design.restore": [[true], [false]],
   "workflows.contribute": [["dirty"], ["same"], ["ready"]],
-  "workflows.rows": [["Leaves"], ["Arrives"], ["Not drawn"]],
+  "workflows.stays": [[["reopened"]], [["reopened", "its owner went away"]]],
+  "workflows.actsHere": [["you or coordinator"]],
+  "workflows.changedFrom": [["you"]],
+  "workflows.bundle": [[6]],
+  "agents.lastActive": [[undefined], ["3m ago"]],
   "work.phase": [["implement", "design-reviewed"], ["review", null]],
   "work.end": [["landed"], ["cancelled"]],
   "sessions.endedAt": [["3h"]],

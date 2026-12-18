@@ -10,6 +10,7 @@
 import type { OpRequest, OpResponse, Outcome } from "./daemon.js";
 import { failed } from "./daemon.js";
 import type { Span } from "./design.js";
+import { roleWord } from "./words.js";
 
 /** `jkb_api::designs::plans::PlanTask`: a task under a plan's step, or a one-off. */
 export interface PlanTask {
@@ -252,6 +253,51 @@ export function localTime(at: string): string {
 export function strategyOption(s: Strategy, defaultIdentity: string, time: (at: string) => string = localTime): string {
   const own = s.preset ? "" : ` — operator-defined${s.defined_at == null ? "" : ` ${time(s.defined_at)}`}`;
   return `${strategyLabel(s.name)}${own}${sameStrategy(s.name, defaultIdentity) ? " (default)" : ""}`;
+}
+
+/**
+ * Whether two strategy identities name the same strategy and version: `name@2` and `name@2`, a preset
+ * and itself. A `default:` prefix is read through. A side with no version (a bare name, or a preset)
+ * matches the other's name alone only when the other has none either.
+ */
+export function sameIdentity(a: string, b: string): boolean {
+  const x = strategyParts(a);
+  const y = strategyParts(b);
+  return x.name === y.name && x.version === y.version;
+}
+
+/** The fallback sentence jkb sends for a definition that recorded no description. */
+const UNDESCRIBED = /^No description recorded\b/;
+
+/** What a toggle-holding role list grants, in words for a derived description. */
+const DERIVED_WORDS: Readonly<Record<string, string>> = {
+  approves_design: "approve designs",
+  lands: "land",
+  edits_design: "edit designs",
+};
+
+/**
+ * A strategy's one line of description: its own, or — for a definition that recorded none — one
+ * derived from how its decisions differ from the app default's ("Like design-reviewed, except the
+ * coordinator may land."), never jkb's "No description recorded" fallback.
+ */
+export function describeStrategy(
+  s: { readonly name: string; readonly describe: string; readonly toggles?: Strategy["toggles"] },
+  defaultEntry: { readonly name: string; readonly toggles?: Strategy["toggles"] } | undefined,
+): string {
+  if (!UNDESCRIBED.test(s.describe)) return s.describe;
+  if (defaultEntry === undefined || s.toggles === undefined || defaultEntry.toggles === undefined) return "A strategy you defined; it recorded no description.";
+  const diffs: string[] = [];
+  for (const [toggle, words] of Object.entries(DERIVED_WORDS)) {
+    const mine = s.toggles.find((t) => t.name === toggle)?.roles.filter((r) => r !== "operator") ?? [];
+    const theirs = defaultEntry.toggles.find((t) => t.name === toggle)?.roles.filter((r) => r !== "operator") ?? [];
+    const gained = mine.filter((r) => !theirs.includes(r));
+    const lost = theirs.filter((r) => !mine.includes(r));
+    if (gained.length > 0) diffs.push(`the ${gained.map(roleWord).join(" and the ")} may ${words}`);
+    if (lost.length > 0) diffs.push(`the ${lost.map(roleWord).join(" and the ")} may not ${words}`);
+  }
+  const base = strategyLabel(defaultEntry.name);
+  return diffs.length === 0 ? `Like ${base}.` : `Like ${base}, except ${diffs.join(" and ")}.`;
 }
 
 // ---- decisions --------------------------------------------------------------------------------

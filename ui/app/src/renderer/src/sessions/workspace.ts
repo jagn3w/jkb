@@ -7,14 +7,20 @@
 // spells them. What is decided here is presentation: order, grouping, wording.
 
 import {
+  decisionsFor,
   sessionLabel,
+  strategyLabel,
+  strategyName,
+  strategyParts,
   type AgentFacts,
+  type Decision,
+  type DecisionToggle,
   type Hold,
   type NotifyRecord,
   type SessionCard,
   type SessionRow,
+  type Strategy,
   type StrategyFacts,
-  type ToggleFacts,
 } from "@jkb/core";
 
 /** How many live sessions the strip shows before the rest go to *More sessions*. */
@@ -379,24 +385,68 @@ export function ownStrategy(card: Pick<SessionCard, "strategy">, defaultName?: s
 }
 
 /**
- * The open tasks of the session that run a strategy other than its own (`ownStrategy`), in hold
- * order: each with the strategy it runs, or `null` when that cannot be read (which counts as
- * differing). Finished tasks ran what they ran and are not counted.
+ * The session's own strategy as an identity — `name@version` for a definition, a preset's name — so
+ * it is compared and labelled by version: its listed (newest) version when the listing names it, else
+ * the bare name (no version is then claimed). `undefined` when neither the session nor the app
+ * default names one yet.
  */
-export function strategyDiffers(card: Pick<SessionCard, "holds" | "strategy">, defaultName?: string): readonly Hold[] {
-  const own = ownStrategy(card, defaultName);
-  const finished = (h: Hold): boolean => h.phase === "landed" || h.phase === "cancelled" || h.status === "done" || h.status === "cancelled";
-  return card.holds.filter((h) => !finished(h) && (h.strategy === null || h.strategy.name !== own));
+export function sessionIdentity(card: Pick<SessionCard, "strategy">, defaultName?: string, listed?: readonly Pick<Strategy, "name">[]): string | undefined {
+  const name = card.strategy ?? defaultName;
+  if (name === undefined) return undefined;
+  return listed?.find((s) => strategyName(s.name) === strategyName(name))?.name ?? name;
 }
 
 /**
- * The header's strategy words: the session's own strategy, then how many open tasks run another —
- * "design-reviewed, 2 tasks differ" — never a join of every task's strategy.
+ * The toggles of the session's own strategy, for `decisionsFor`: the listing's entry for it, else a
+ * held task that runs exactly it (by name and version); `undefined` when neither says.
  */
-export function strategyWords(card: Pick<SessionCard, "holds" | "strategy">, defaultName?: string): string {
-  const own = ownStrategy(card, defaultName);
-  const n = strategyDiffers(card, defaultName).length;
-  return n === 0 ? own : `${own}, ${n === 1 ? "1 task differs" : `${n} tasks differ`}`;
+export function sessionToggles(
+  card: Pick<SessionCard, "strategy" | "holds">,
+  defaultName?: string,
+  listed?: readonly Pick<Strategy, "name" | "toggles">[],
+): readonly DecisionToggle[] | undefined {
+  const identity = sessionIdentity(card, defaultName, listed);
+  if (identity === undefined) return undefined;
+  const entry = listed?.find((s) => strategyName(s.name) === strategyName(identity));
+  if (entry?.toggles !== undefined) return entry.toggles;
+  const held = card.holds.find((h) => h.strategy !== null && sameRun(h.strategy.name, identity));
+  return held?.strategy?.toggles;
+}
+
+/** Whether a task's strategy identity is the session's: the same name, and the same version when the session's is known. */
+function sameRun(held: string, own: string): boolean {
+  const h = strategyParts(held);
+  const o = strategyParts(own);
+  return h.name === o.name && (o.version === null || h.version === o.version);
+}
+
+/**
+ * The open tasks of the session that run a strategy other than its own (`sessionIdentity`), in hold
+ * order: another name, or the same name at another version than its newest listed one. Each comes
+ * with the strategy it runs, or `null` when that cannot be read (which counts as differing). Finished
+ * tasks ran what they ran and are not counted. Tasks on the session's own current version never
+ * count: comparing a bare name with `name@2` once counted every one of them.
+ */
+export function strategyDiffers(card: Pick<SessionCard, "holds" | "strategy">, defaultName?: string, listed?: readonly Pick<Strategy, "name">[]): readonly Hold[] {
+  const own = sessionIdentity(card, defaultName, listed) ?? ownStrategy(card, defaultName);
+  const finished = (h: Hold): boolean => h.phase === "landed" || h.phase === "cancelled" || h.status === "done" || h.status === "cancelled";
+  return card.holds.filter((h) => !finished(h) && (h.strategy === null || !sameRun(h.strategy.name, own)));
+}
+
+/** How many open tasks follow other rules, in words: "1 open task follows other rules". */
+export function otherRulesWords(n: number): string {
+  return n === 1 ? "1 open task follows other rules" : `${n} open tasks follow other rules`;
+}
+
+/**
+ * The header's strategy words: the session's own strategy by its label ("agent-designs-agent-lands ·
+ * v2"), then — only when some open tasks run other rules — how many: "…, 3 open tasks follow other
+ * rules". Never a join of every task's strategy.
+ */
+export function strategyWords(card: Pick<SessionCard, "holds" | "strategy">, defaultName?: string, listed?: readonly Pick<Strategy, "name">[]): string {
+  const own = strategyLabel(sessionIdentity(card, defaultName, listed) ?? ownStrategy(card, defaultName));
+  const n = strategyDiffers(card, defaultName, listed).length;
+  return n === 0 ? own : `${own}, ${otherRulesWords(n)}`;
 }
 
 /**
@@ -435,10 +485,8 @@ export const HOLDS_SHOWN = 2;
 
 // ---- *Agents & rules* -----------------------------------------------------------------------
 
-/** Who a toggle names, with the operator read as **you**. */
-export function toggleWho(t: Pick<ToggleFacts, "roles">): readonly { readonly name: string; readonly you: boolean }[] {
-  return t.roles.map((r) => (r === "operator" ? { name: "you", you: true } : { name: r, you: false }));
-}
+/** Who a toggle names, with the operator read as **you** (`@jkb/core`'s words, re-exported where it was). */
+export { toggleWho } from "@jkb/core";
 
 /** The review gate's attributes, in words. */
 export function reviewGateWords(s: Pick<StrategyFacts, "repeated_rounds" | "repeated_scope">): string {
@@ -463,18 +511,16 @@ export function roleFromWords(a: Pick<AgentFacts, "role_from" | "grant" | "agent
 }
 
 /**
- * What the session must ask the operator to do: run anything outside its sandbox, always; approve
- * designs and land where a held task's toggle does not name its role (or when it holds none); grant
- * reviewers, always — a coordinator never may.
+ * The operator-reserved decisions under the session's OWN strategy, for its main agent's role
+ * (`decisionsFor`): what it may decide alone and what waits for the operator. Never mixed with the
+ * rules other tasks of the session run, which *Tasks on other rules* lists apart: requiring every
+ * held task's strategy made "approve designs" and "land" read as the operator's under a strategy
+ * that gives both to the coordinator (operator screenshot, 2026-12-18).
  */
-export function mustAsk(card: Pick<SessionCard, "agents" | "holds">): readonly string[] {
-  const role = mainAgent(card.agents)?.role ?? null;
-  const strategies = strategiesOf(card.holds);
-  const toggled = (name: string): boolean =>
-    strategies.length > 0 && role !== null && strategies.every((s) => s.toggles.find((t) => t.name === name)?.roles.includes(role) === true);
-  const out = ["run anything outside its sandbox (run requests)"];
-  if (!toggled("approves_design")) out.push("approve designs");
-  if (!toggled("lands")) out.push("land");
-  out.push("grant reviewers");
-  return out;
+export function sessionDecisions(
+  card: Pick<SessionCard, "agents" | "holds" | "strategy">,
+  defaultName?: string,
+  listed?: readonly Pick<Strategy, "name" | "toggles">[],
+): readonly Decision[] {
+  return decisionsFor(sessionToggles(card, defaultName, listed), mainAgent(card.agents)?.role ?? null);
 }

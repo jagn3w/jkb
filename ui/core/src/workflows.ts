@@ -79,6 +79,13 @@ export interface GraphState {
   readonly awaits_input: boolean;
   readonly next_role: string | null;
   readonly next_step: string | null;
+  /**
+   * The roles that may make this state's main-path move under the strategy; empty off the spine, at
+   * its end, on the lifecycle machine, and from an older daemon.
+   */
+  readonly actors: readonly string[];
+  /** The same under the default strategy: a step whose two lists differ is one the strategy changes. */
+  readonly default_actors: readonly string[];
 }
 
 /** `jkb_api::workflows::GraphEdge`. */
@@ -104,6 +111,12 @@ export interface GraphEdge {
 export interface MachineTable {
   readonly states: readonly GraphState[];
   readonly transitions: readonly GraphEdge[];
+  /**
+   * The states a task passes when nothing goes back, in order (jkb's, never the app's guess): its
+   * last is the success ending, every other settled state a side ending. Empty from an older daemon,
+   * whose machines are drawn by the fallback layout.
+   */
+  readonly spine: readonly string[];
 }
 
 /** `jkb_api::workflows::GraphView`: `workflow.graph`'s answer. */
@@ -364,7 +377,9 @@ function isState(v: unknown): v is GraphState {
     isBool(v["settled"]) &&
     isBool(v["awaits_input"]) &&
     isOptString(v["next_role"]) &&
-    isOptString(v["next_step"])
+    isOptString(v["next_step"]) &&
+    (v["actors"] === undefined || isStrings(v["actors"])) &&
+    (v["default_actors"] === undefined || isStrings(v["default_actors"]))
   );
 }
 
@@ -390,14 +405,22 @@ function isMachine(v: unknown): v is MachineTable {
     Array.isArray(v["states"]) &&
     v["states"].every(isState) &&
     Array.isArray(v["transitions"]) &&
-    v["transitions"].every(isEdge)
+    v["transitions"].every(isEdge) &&
+    (v["spine"] === undefined || isStrings(v["spine"]))
   );
 }
 
 function normalMachine(m: MachineTable): MachineTable {
   return {
-    states: m.states.map((s) => ({ ...s, next_role: s.next_role ?? null, next_step: s.next_step ?? null })),
+    states: m.states.map((s) => ({
+      ...s,
+      next_role: s.next_role ?? null,
+      next_step: s.next_step ?? null,
+      actors: s.actors ?? [],
+      default_actors: s.default_actors ?? [],
+    })),
     transitions: m.transitions.map((t) => ({ ...t, to: t.to ?? null, guard: t.guard ?? null, command: t.command ?? null })),
+    spine: m.spine ?? [],
   };
 }
 
@@ -660,50 +683,62 @@ export function agentGraph(agents: readonly AgentTemplate[], workflow: string): 
 /** The pseudo-state an override's edge runs to: a destination the operator names. */
 export const STATED = "(stated)";
 
-/** Rows of one observed event reaching one state, from two or more states: drawn as one marker. */
-export interface ObservedGroup {
+/** Rows of one event reaching one state from two or more states: drawn as one bundle. */
+export interface BundleGroup {
   readonly event: string;
   /** The per-state rows, in table order; each keeps its own `guarded` flag. */
   readonly rows: readonly GraphEdge[];
 }
 
-/** One marker on a target state: every collapsed observation that reaches it. */
-export interface ObservedMarker {
+/** One bundle on a target state: every grouped move that reaches it, by event. */
+export interface Bundle {
   /** The target state. */
   readonly to: string;
   /** One per event that reaches it, in table order. */
-  readonly groups: readonly ObservedGroup[];
+  readonly groups: readonly BundleGroup[];
 }
 
 /** What the Lifecycle pane draws of a machine, and how. */
 export interface MachineDrawing {
   readonly states: readonly GraphState[];
+  /** The main path, as jkb names it (`MachineTable.spine`); empty from an older daemon. */
+  readonly spine: readonly string[];
   /** Drawn as arrows. */
   readonly edges: readonly GraphEdge[];
-  /** Drawn as one marker per target state. */
-  readonly markers: readonly ObservedMarker[];
+  /** Drawn as one bundle per target state. */
+  readonly bundles: readonly Bundle[];
   /** Self-loops and overrides (`to: null`): listed, never drawn, or they bury the graph. */
   readonly listed: readonly GraphEdge[];
 }
 
-/** The distinct source states of a marker's rows: the `N` of `observed ×N`. */
-export function markerSources(m: ObservedMarker): string[] {
-  return [...new Set(m.groups.flatMap((g) => g.rows.map((r) => r.from)))];
+/** The distinct source states of a bundle's rows. */
+export function bundleSources(b: Bundle): string[] {
+  return [...new Set(b.groups.flatMap((g) => g.rows.map((r) => r.from)))];
+}
+
+/** Whether a row is a step of the main path: it runs from one spine state to the next. */
+export function isSpineRow(spine: readonly string[], t: Pick<GraphEdge, "from" | "to">): boolean {
+  const i = spine.indexOf(t.from);
+  return i >= 0 && t.to !== null && spine[i + 1] === t.to;
 }
 
 /**
- * Split a machine's table into what is drawn. An observation (`reconciled`) that reaches one state
- * by one event from two or more distinct states — `observed_landed` from every live phase — is one
- * marker on that state rather than one arrow per phase, which would be most of the picture. One
- * from a single state stays an arrow. Self-loops and overrides are listed. Every transition lands in
- * exactly one of `edges`, `markers[].groups[].rows` or `listed`, each in table order.
+ * Split a machine's table into what is drawn. Any one event reaching one state from two or more
+ * distinct states — `cancel` from every live phase, `observed_landed`, `reopen` from both endings — is
+ * one bundle on that state rather than one arrow per source, which would be most of the picture. A
+ * step of the main path (`isSpineRow`) is always its own arrow and is not counted towards a bundle:
+ * so "landed" from ready-to-land stays the spine's last step while the same event from the other
+ * phases is a bundle. One from a single other state stays an arrow. Self-loops and overrides are
+ * listed. Every transition lands in exactly one of `edges`, `bundles[].groups[].rows` or `listed`,
+ * each in table order.
  */
 export function machineDrawing(m: MachineTable): MachineDrawing {
+  const spine = m.spine ?? [];
   const drawable = (t: GraphEdge): t is GraphEdge & { readonly to: string } => t.to !== null && t.to !== t.from;
   const key = (to: string, event: string): string => JSON.stringify([to, event]);
   const sources = new Map<string, Set<string>>();
   for (const t of m.transitions) {
-    if (t.reconciled && drawable(t)) {
+    if (drawable(t) && !isSpineRow(spine, t)) {
       const k = key(t.to, t.event);
       const s = sources.get(k) ?? new Set<string>();
       s.add(t.from);
@@ -712,24 +747,25 @@ export function machineDrawing(m: MachineTable): MachineDrawing {
   }
   const edges: GraphEdge[] = [];
   const listed: GraphEdge[] = [];
-  const markers = new Map<string, Map<string, GraphEdge[]>>();
+  const bundles = new Map<string, Map<string, GraphEdge[]>>();
   for (const t of m.transitions) {
     if (!drawable(t)) {
       listed.push(t);
-    } else if (t.reconciled && (sources.get(key(t.to, t.event))?.size ?? 0) >= 2) {
-      const groups = markers.get(t.to) ?? new Map<string, GraphEdge[]>();
+    } else if (!isSpineRow(spine, t) && (sources.get(key(t.to, t.event))?.size ?? 0) >= 2) {
+      const groups = bundles.get(t.to) ?? new Map<string, GraphEdge[]>();
       const rows = groups.get(t.event) ?? [];
       rows.push(t);
       groups.set(t.event, rows);
-      markers.set(t.to, groups);
+      bundles.set(t.to, groups);
     } else {
       edges.push(t);
     }
   }
   return {
     states: m.states,
+    spine,
     edges,
-    markers: [...markers].map(([to, groups]) => ({
+    bundles: [...bundles].map(([to, groups]) => ({
       to,
       groups: [...groups].map(([event, rows]) => ({ event, rows })),
     })),
@@ -737,20 +773,38 @@ export function machineDrawing(m: MachineTable): MachineDrawing {
   };
 }
 
+/** Where a move takes a task relative to the main path: along it, back down it, or off it. */
+export type MoveSide = "main" | "back" | "out";
+
+/**
+ * Where move `t` takes a task, for the panel's lists: `main` for a step of the main path or a
+ * shortcut ahead along it; `back` for a move from one main-path state to an earlier one (a loop, or
+ * reopening a landed task); `out` for everything else (to or from a side ending, or a state off the
+ * path). Without a spine (an older jkb), every move is `main`.
+ */
+export function moveSide(m: Pick<MachineTable, "spine">, t: Pick<GraphEdge, "from" | "to">): MoveSide {
+  const spine = m.spine ?? [];
+  if (spine.length === 0) return "main";
+  const a = spine.indexOf(t.from);
+  const b = t.to === null ? -1 : spine.indexOf(t.to);
+  if (a < 0 || b < 0) return "out";
+  return b > a ? "main" : "back";
+}
+
 /** The two machines a strategy draws: its workflow (phases) and the task lifecycle (statuses). */
 export type MachineName = "workflow" | "lifecycle";
 
-/** What of a drawn machine the Lifecycle pane's side panel shows: a state, a drawn edge, or a marker. */
+/** What of a drawn machine the Lifecycle pane's side panel shows: a state, a drawn edge, or a bundle. */
 export type MachineSelection =
   | { readonly kind: "state"; readonly machine: MachineName; readonly name: string }
   | { readonly kind: "edge"; readonly machine: MachineName; readonly from: string; readonly event: string }
-  | { readonly kind: "marker"; readonly machine: MachineName; readonly to: string };
+  | { readonly kind: "bundle"; readonly machine: MachineName; readonly to: string };
 
 /** A state's rows, as its panel lists them. */
 export interface StateRows {
-  /** The drawn edges out of it. */
+  /** The moves out of it: its drawn edges, then its rows a bundle collapsed. */
   readonly leaves: readonly GraphEdge[];
-  /** The drawn edges into it, then the rows its marker collapsed. */
+  /** The drawn edges into it, then the rows a bundle collapsed. */
   readonly arrives: readonly GraphEdge[];
   /** Its self-loops and its override: rows the picture does not draw. */
   readonly listed: readonly GraphEdge[];
@@ -758,16 +812,14 @@ export interface StateRows {
 
 /**
  * A state's rows, each in table order: what leaves it and what arrives along the drawn edges and its
- * marker, and its rows the picture does not draw. With the table gone this is where rows are read,
+ * bundles, and its rows the picture does not draw. With the table gone this is where rows are read,
  * so every transition is in some state's lists (a collapsed row in its target's `arrives`).
  */
 export function stateRows(d: MachineDrawing, name: string): StateRows {
+  const bundled = d.bundles.flatMap((b) => b.groups.flatMap((g) => g.rows));
   return {
-    leaves: d.edges.filter((t) => t.from === name),
-    arrives: [
-      ...d.edges.filter((t) => t.to === name),
-      ...d.markers.filter((m) => m.to === name).flatMap((m) => m.groups.flatMap((g) => g.rows)),
-    ],
+    leaves: [...d.edges.filter((t) => t.from === name), ...bundled.filter((t) => t.from === name)],
+    arrives: [...d.edges.filter((t) => t.to === name), ...bundled.filter((t) => t.to === name)],
     listed: d.listed.filter((t) => t.from === name),
   };
 }
@@ -779,8 +831,8 @@ export function selectionIn(d: MachineDrawing, sel: MachineSelection): boolean {
       return d.states.some((s) => s.name === sel.name);
     case "edge":
       return d.edges.some((t) => t.from === sel.from && t.event === sel.event);
-    case "marker":
-      return d.markers.some((m) => m.to === sel.to);
+    case "bundle":
+      return d.bundles.some((b) => b.to === sel.to);
   }
 }
 
@@ -793,8 +845,8 @@ export function sameSelection(a: MachineSelection | undefined, b: MachineSelecti
       return b.kind === "state" && a.name === b.name;
     case "edge":
       return b.kind === "edge" && a.from === b.from && a.event === b.event;
-    case "marker":
-      return b.kind === "marker" && a.to === b.to;
+    case "bundle":
+      return b.kind === "bundle" && a.to === b.to;
   }
 }
 
