@@ -572,6 +572,61 @@ fn an_unreadable_queue_leaves_every_card_unranked() {
     let b = read(&db, &[Role::Operator], in_repo("app"));
     assert!(b.cards.iter().all(|c| c.queue.is_none()));
     assert_eq!(uids(&b), vec!["task:b", "task:a"], "by priority, then age");
+    // Never silently: the answer says why the order is not the queue's.
+    let why = b.queue_unreadable.expect("the reason is carried");
+    assert!(why.contains("queue:app"), "{why}");
+}
+
+#[test]
+fn a_readable_queue_carries_no_reason() {
+    let db = db();
+    let (_, _, steps) = plan_in(&db, "app", "P", 1);
+    task_under(&db, "task:a", &steps[0]);
+    assert_eq!(
+        read(&db, &[Role::Operator], in_repo("app")).queue_unreadable,
+        None
+    );
+}
+
+/// A settled card's only move is `reopen`, and only where it moves the card: a task marked done
+/// whose workflow never left `design`, or that sits at `implement`, has none; one whose workflow
+/// settled at `cancelled` offers `reopen` alone.
+#[test]
+fn a_settled_card_offers_only_a_reopen_that_moves_it() {
+    let db = db();
+    let (_, _, steps) = plan_in(&db, "app", "P", 1);
+    let at_design = task_under(&db, "task:at-design", &steps[0]);
+    let at_implement = task_under(&db, "task:at-implement", &steps[0]);
+    let parked = task_under(&db, "task:parked", &steps[0]);
+    fire(&db, at_implement, WorkflowEvent::SubmitDesign);
+    fire(&db, at_implement, WorkflowEvent::ApproveDesign);
+    set_status(&db, at_design, TaskStatus::Done);
+    set_status(&db, at_implement, TaskStatus::Done);
+    fire(&db, parked, WorkflowEvent::Cancel);
+    let b = read(
+        &db,
+        &[Role::Operator],
+        BoardFilter {
+            settled: true,
+            ..in_repo("app")
+        },
+    );
+    let card = |uid: &str| b.cards.iter().find(|c| c.hold.uid == uid).unwrap();
+    let design = card("task:at-design");
+    assert_eq!(design.column, "landed");
+    assert_eq!(design.hold.phase.as_deref(), Some("design"));
+    assert!(design.moves.is_empty(), "{:?}", design.moves);
+    let implement = card("task:at-implement");
+    assert_eq!(implement.column, "landed");
+    assert!(implement.moves.is_empty(), "{:?}", implement.moves);
+    let cancelled = card("task:parked");
+    assert_eq!(cancelled.column, "cancelled");
+    let events: Vec<(WorkflowEvent, &str)> = cancelled
+        .moves
+        .iter()
+        .map(|m| (m.event, m.to.as_str()))
+        .collect();
+    assert_eq!(events, vec![(WorkflowEvent::Reopen, "implement")]);
 }
 
 #[test]

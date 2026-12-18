@@ -5,7 +5,7 @@
 
 import type { Board, Card, MoveOption } from "@jkb/core";
 
-import { waitingOnYou } from "../sessions/work";
+import { phaseWords, waitingOnYou } from "../sessions/work";
 
 /** One column: a phase and its cards, in the answer's order. */
 export interface Column {
@@ -62,12 +62,38 @@ export function dropVerdict(card: Card, column: string): DropVerdict {
   if (first !== undefined) return allowed.length === 1 ? { kind: "fire", move: first } : { kind: "choose", moves: allowed };
   const refused = there[0];
   if (refused !== undefined) return { kind: "role", move: refused, why: refused.refusal ?? "" };
-  return { kind: "no_edge", from: card.column, to: column, moves: card.moves };
+  return { kind: "no_edge", from: readPhase(card) ?? card.column, to: column, moves: card.moves };
 }
 
-/** The phase a card was read in: what its fire names as `from`. `undefined` for an unreadable one. */
+/**
+ * The stage a card was read in: what its fire names as `from`, and the only "from" the confirm and a
+ * refused drop ever name — never its column, which for a task marked done or cancelled is the
+ * finished strip while its stage may still read, say, `design`. `undefined` for an unreadable one.
+ */
 export function readPhase(card: Card): string | undefined {
   return card.hold.phase ?? undefined;
+}
+
+/** A List row's facts, in board terms: none of a session's (who builds it in this session, "you resume"). */
+export interface BoardRowFacts {
+  /** ● someone holds its claim; ○ no one does. */
+  readonly glyph: "●" | "○";
+  /** "claimed by <owner>" or "unclaimed": what the glyph says to a screen reader. */
+  readonly claimLabel: string;
+  /** Its stage in plain words: `phaseWords`, never a guess at whether anyone has started. */
+  readonly phase: string;
+  /** The raw stage (or status), for the explanation. */
+  readonly rawPhase: string;
+}
+
+/** A card as a List row's facts. */
+export function boardRow(card: Card): BoardRowFacts {
+  return {
+    glyph: card.claimed_by === null ? "○" : "●",
+    claimLabel: card.claimed_by === null ? "unclaimed" : `claimed by ${card.claimed_by}`,
+    phase: phaseWords(card.hold.phase, card.hold.status),
+    rawPhase: card.hold.phase ?? card.hold.status ?? "none",
+  };
 }
 
 /** What a card waits on, in order: you, else its open dependencies, else who acts next. */

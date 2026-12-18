@@ -546,6 +546,13 @@ export const EXPLAIN = {
       "Tasks whose rules were written by a newer jkb than this one, so their stage cannot be read. They are shown, never guessed at, and cannot be moved until jkb is updated.",
     priority: (p: number) => `Priority ${p}: lower is more urgent.`,
     claim: (who: string) => `${who} has taken this task and is working on it. Only the one holding a task starts or gives it up.`,
+    holder: (who: string | null) =>
+      who === null
+        ? "No one has taken this task yet. An agent takes it when it starts the work."
+        : `${who} has taken this task and is working on it. Only the one holding a task starts or gives it up.`,
+    stage: (stage: string) => `${BOARD_STAGE[stage] ?? "The stage of the work this task is at."}`,
+    queueUnreadable: (why: string) =>
+      `The work queue could not be read, so these tasks are not in its order: they are listed by priority, then age. jkb said: ${why}${/[.!?)]$/.test(why) ? "" : "."}`,
     place: "The plan and step this task belongs to.",
     you: "Waiting on a decision only you can make. The menu or a drag makes it.",
     deps: "Waiting on these tasks to finish first.",

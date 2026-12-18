@@ -228,6 +228,9 @@ const SAMPLES = {
   "board.noEdge": [["designing", "ready to land", ["submit design", "cancel"]], ["landed", "designing", []]],
   "board.event": [["submit_design"], ["cancel"], ["something_new"]],
   "board.truncated": [[1], [30]],
+  "board.stage": [["implement"], ["something_new"]],
+  "board.holder": [[null], ["claude-session:abc"]],
+  "board.queueUnreadable": [["queue queue:jkb has unreadable metadata: expected value"], ["it broke."]],
 };
 
 /** Every explanation the module can say, by key. */

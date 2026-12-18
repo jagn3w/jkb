@@ -80,6 +80,13 @@ fn render(board: &Board) -> String {
         board.repo.as_deref().unwrap_or("every repo"),
         board.total
     );
+    if let Some(why) = &board.queue_unreadable {
+        let _ = writeln!(
+            out,
+            "not in the queue's order: the work queue could not be read ({why}); listed by \
+             priority, then age"
+        );
+    }
     for column in &board.columns {
         let cards: Vec<&Card> = board.cards.iter().filter(|c| &c.column == column).collect();
         let _ = writeln!(out, "\n{column} ({})", cards.len());
@@ -120,4 +127,33 @@ fn render(board: &Board) -> String {
     }
     out.push_str("\nmove one with `jkb workflow fire <uid> <event> --from <phase>`\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use jkb_api::tasks::{Board, Facets, SettledCounts};
+
+    fn board(queue_unreadable: Option<&str>) -> Board {
+        Board {
+            repo: Some("jkb".into()),
+            columns: vec!["design".into()],
+            cards: Vec::new(),
+            unreadable: Vec::new(),
+            settled_counts: SettledCounts::default(),
+            total: 0,
+            truncated: 0,
+            facets: Facets::default(),
+            queue_unreadable: queue_unreadable.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn an_unreadable_queue_is_said_never_shown_as_its_order() {
+        let text = super::render(&board(Some("queue queue:jkb has unreadable metadata")));
+        assert!(
+            text.contains("not in the queue's order: the work queue could not be read (queue queue:jkb has unreadable metadata)"),
+            "{text}"
+        );
+        assert!(!super::render(&board(None)).contains("queue's order"));
+    }
 }

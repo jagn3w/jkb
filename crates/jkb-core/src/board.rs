@@ -31,7 +31,7 @@ use crate::design::{self, export, plan, TaskRef};
 use crate::roles::Role;
 use crate::timeline::{self, Hold};
 use crate::workflow::store::{self as wf, CURRENT_PHASE_SQL};
-use crate::workflow::{self, MoveOption, Phase};
+use crate::workflow::{self, MoveOption, Phase, WorkflowEvent};
 use crate::{item, mount, queue, reviews, tag, Error, Result};
 
 /// The most unsettled cards one answer carries (and the default).
@@ -240,6 +240,10 @@ pub struct Board {
     pub truncated: usize,
     /// What the pickers offer.
     pub facets: Facets,
+    /// Why the work queue could not be read, when it could not: every card is then unranked, in
+    /// priority-then-age order, and a client says so rather than showing that order as the queue's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_unreadable: Option<String>,
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -295,6 +299,24 @@ pub struct Candidate {
     pub claimed: bool,
     /// Landed or cancelled.
     pub settled: bool,
+}
+
+impl Candidate {
+    /// A card's filter facts from where it sits; its strategy is read later, if at all.
+    fn of(place: Option<&Place>, repo: Option<String>, claimed: bool, settled: bool) -> Self {
+        let plan = place.and_then(|p| p.plan.as_ref());
+        let step = place.and_then(|p| p.step.as_ref());
+        Self {
+            repo,
+            plan: plan.map(|(uid, _)| uid.clone()),
+            plan_title: plan.map(|(_, title)| title.clone()).unwrap_or_default(),
+            step: step.map(|s| s.uid.clone()),
+            step_text: step.map(|s| s.text.clone()).unwrap_or_default(),
+            strategy: None,
+            claimed,
+            settled,
+        }
+    }
 }
 
 /// Whether the card is in the repo and settled scope: the base the facets count.
@@ -677,10 +699,18 @@ pub fn repo_of_task(conn: &Connection, task: ItemId) -> Result<Option<String>> {
 
 /// Every queue entry's positions, by entry uid. A queue that cannot be read (an entry's strategy a
 /// newer jkb wrote, say) leaves every card unranked rather than failing the board.
-fn queue_places(conn: &Connection) -> Result<HashMap<String, QueuePlace>> {
+///
+/// Every entry the queue's own view lists has a place, ranked or not: the view lists the entries no
+/// accept placed ([`queue::ViewEntry::unranked`], decided by the queue's one rule) after the placed
+/// ones, and the board takes that order as it is. A triage step's entry is its top task, as the
+/// queue lists it ([`entry_of`]).
+///
+/// The second value says why the queue could not be read, when it could not: the board still
+/// loads, every card unranked, and says so ([`Board::queue_unreadable`]) — never silently.
+fn queue_places(conn: &Connection) -> Result<(HashMap<String, QueuePlace>, Option<String>)> {
     let queues = match queue::show_all(conn) {
         Ok(q) => q,
-        Err(Error::Types(_)) => return Ok(HashMap::new()),
+        Err(Error::Types(e)) => return Ok((HashMap::new(), Some(e.to_string()))),
         Err(e) => return Err(e),
     };
     let global: HashMap<&str, usize> = queues
@@ -703,7 +733,7 @@ fn queue_places(conn: &Connection) -> Result<HashMap<String, QueuePlace>> {
             }
         }
     }
-    Ok(out)
+    Ok((out, None))
 }
 
 /// The queue entry a card belongs to: its top task's in its repo's triage step, else its plan's.
@@ -742,12 +772,12 @@ struct Building {
 /// Every task in `f`'s repo, with what the filters and the order read of it; the settled ones not
 /// asked for are only counted, into the returned [`SettledCounts`], and their strategy is read only
 /// when a strategy filter needs it (settled tasks are most of a long-lived database).
-fn gather(conn: &Connection, f: &BoardFilter) -> Result<(Vec<Building>, SettledCounts)> {
+fn gather(conn: &Connection, f: &BoardFilter) -> Result<Gathered> {
     let design_ns = design_namespaces(conn)?;
     let all = rows(conn)?;
     let uids: HashMap<i64, String> = all.iter().map(|r| (r.id.get(), r.uid.clone())).collect();
     let places = Tree::read(conn)?.places(&design_ns, &uids);
-    let queue = queue_places(conn)?;
+    let (queue, queue_unreadable) = queue_places(conn)?;
     // The phase as stored, read once for every task: what decides whether a task is settled before
     // its strategy is read (settled tasks are most of a long-lived database).
     let phases: HashMap<i64, String> = {
@@ -774,26 +804,7 @@ fn gather(conn: &Connection, f: &BoardFilter) -> Result<(Vec<Building>, SettledC
             .map(|p| column_of(p, row.status.as_deref()));
         let settled_guess = stored.as_ref().is_some_and(|(_, settled)| *settled)
             || TaskStatus::is_terminal_str(row.status.as_deref());
-        let mut cand = Candidate {
-            repo,
-            plan: place
-                .as_ref()
-                .and_then(|p| p.plan.as_ref().map(|(u, _)| u.clone())),
-            plan_title: place
-                .as_ref()
-                .and_then(|p| p.plan.as_ref().map(|(_, t)| t.clone()))
-                .unwrap_or_default(),
-            step: place
-                .as_ref()
-                .and_then(|p| p.step.as_ref().map(|s| s.uid.clone())),
-            step_text: place
-                .as_ref()
-                .and_then(|p| p.step.as_ref().map(|s| s.text.clone()))
-                .unwrap_or_default(),
-            strategy: None,
-            claimed: row.claimant.is_some(),
-            settled: settled_guess,
-        };
+        let mut cand = Candidate::of(place.as_ref(), repo, row.claimant.is_some(), settled_guess);
         if !in_scope(&cand, &with_settled) {
             continue;
         }
@@ -846,7 +857,18 @@ fn gather(conn: &Connection, f: &BoardFilter) -> Result<(Vec<Building>, SettledC
             key,
         });
     }
-    Ok((built, settled_counts))
+    Ok(Gathered {
+        built,
+        settled_counts,
+        queue_unreadable,
+    })
+}
+
+/// What [`gather`] read.
+struct Gathered {
+    built: Vec<Building>,
+    settled_counts: SettledCounts,
+    queue_unreadable: Option<String>,
 }
 
 /// What a shown card needs beyond its own row, read once for every card shown.
@@ -884,7 +906,7 @@ impl Shown {
         let (next_role, moves) = match &b.current {
             Ok(c) => (
                 c.next_actor(b.row.status.as_deref()).0.as_str().to_owned(),
-                workflow::moves(c, roles),
+                card_moves(c, roles, b.cand.settled),
             ),
             Err(_) => (String::new(), Vec::new()),
         };
@@ -909,6 +931,17 @@ impl Shown {
     }
 }
 
+/// A card's moves ([`workflow::moves`]). A settled card's only move is `reopen`, and only where it
+/// moves the card: a task marked done or cancelled whose workflow never left, say, `design` has none
+/// (no graph reopens from there), and one at `implement` would "reopen" to where it already is.
+fn card_moves(current: &wf::Current, roles: &[Role], settled: bool) -> Vec<MoveOption> {
+    let mut moves = workflow::moves(current, roles);
+    if settled {
+        moves.retain(|m| m.event == WorkflowEvent::Reopen && m.to != current.phase);
+    }
+    moves
+}
+
 /// `f` with the settled cards in scope: what the folded strip's counts are filtered by.
 fn with_settled(f: &BoardFilter) -> BoardFilter {
     BoardFilter {
@@ -926,7 +959,11 @@ pub fn board(conn: &Connection, roles: &[Role], f: &BoardFilter) -> Result<Board
         return Err(invalid("a limit of at least 1"));
     }
     let limit = f.limit.unwrap_or(MAX_CARDS).min(MAX_CARDS);
-    let (built, mut settled_counts) = gather(conn, f)?;
+    let Gathered {
+        built,
+        mut settled_counts,
+        queue_unreadable,
+    } = gather(conn, f)?;
     let with_settled = with_settled(f);
     let facets = facets(built.iter().map(|b| &b.cand), f);
     let mut live = Vec::new();
@@ -1002,5 +1039,6 @@ pub fn board(conn: &Connection, roles: &[Role], f: &BoardFilter) -> Result<Board
         total,
         truncated,
         facets,
+        queue_unreadable,
     })
 }

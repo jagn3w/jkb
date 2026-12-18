@@ -39,6 +39,10 @@ test("a board decodes with its cards, their moves and the facets", () => {
   assert.equal(b.facets.plans[0].count, 1);
   assert.equal(b.facets.steps[0].plan, "plan:p-1");
   assert.equal(b.facets.strategies[0].name, "design-reviewed");
+  assert.match(b.queue_unreadable, /unreadable metadata/);
+  const readable = structuredClone(wire.board);
+  delete readable.board.queue_unreadable;
+  assert.equal(decodeBoard(ok(readable)).value.queue_unreadable, null, "absent when the queue reads");
 });
 
 test("a malformed board is refused, never half-read", () => {

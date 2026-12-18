@@ -82,6 +82,8 @@ export interface Board {
   readonly total: number;
   readonly truncated: number;
   readonly facets: Facets;
+  /** Why the work queue could not be read: every card is then unranked, by priority then age. */
+  readonly queue_unreadable: string | null;
 }
 
 /** Which cards by claim. */
@@ -195,7 +197,7 @@ function facets(v: unknown): Facets | undefined {
 
 /** One board, checked; `undefined` when malformed. */
 export function decodeBoardValue(v: unknown): Board | undefined {
-  if (!isObject(v) || !isOptStr(v["repo"]) || !isCount(v["total"]) || !isCount(v["truncated"])) return undefined;
+  if (!isObject(v) || !isOptStr(v["repo"]) || !isCount(v["total"]) || !isCount(v["truncated"]) || !isOptStr(v["queue_unreadable"])) return undefined;
   const columns = list(v["columns"], (c) => (isStr(c) ? c : undefined));
   const cards = list(v["cards"], card);
   const unreadable = list(v["unreadable"], card);
@@ -212,6 +214,7 @@ export function decodeBoardValue(v: unknown): Board | undefined {
     total: v["total"],
     truncated: v["truncated"],
     facets: f,
+    queue_unreadable: v["queue_unreadable"] ?? null,
   };
 }
 

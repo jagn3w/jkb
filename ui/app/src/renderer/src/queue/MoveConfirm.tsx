@@ -6,6 +6,7 @@ import { confirmKey } from "../confirm";
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { PHASE_WORDS } from "../sessions/work";
+import { readPhase } from "./board";
 
 /** A stage in plain words. */
 const words = (phase: string): string => PHASE_WORDS[phase] ?? phase.replaceAll("_", " ");
@@ -151,7 +152,7 @@ export function MoveConfirm({
         {move !== undefined && (
           <>
             <p className="confirm-detail">
-              <Explained text={EXPLAIN.board.event(move.event)}>{move.event.replaceAll("_", " ")}</Explained>: {words(card.column)} → {words(move.to)}
+              <Explained text={EXPLAIN.board.event(move.event)}>{move.event.replaceAll("_", " ")}</Explained>: {words(readPhase(card) ?? card.column)} → {words(move.to)}
             </p>
             {move.needs_reason && (
               <label className="move-reason">

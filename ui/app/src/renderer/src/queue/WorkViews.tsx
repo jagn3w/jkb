@@ -126,6 +126,11 @@ export function BoardPane({ view, repo, refresh }: { readonly view: "board" | "l
           <Explained text={EXPLAIN.board.truncated(board.truncated)}>{board.truncated} more not shown</Explained>
         </p>
       )}
+      {board?.queue_unreadable != null && (
+        <p className="queue-notice" role="status">
+          <Explained text={EXPLAIN.board.queueUnreadable(board.queue_unreadable)}>Not in the queue's order: the queue could not be read</Explained>
+        </p>
+      )}
       {loaded.kind === "failed" ? (
         <p className="muted plan-hint">Cannot read the board: {loaded.message}</p>
       ) : board === undefined ? (

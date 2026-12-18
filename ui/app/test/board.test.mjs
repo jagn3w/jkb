@@ -177,7 +177,11 @@ const views = await load(
    import { BoardView } from "./BoardView";
    import { ListView } from "./ListView";
    import { ViewSwitch } from "./WorkViews";
+   import { MoveConfirm } from "./MoveConfirm";
+   import { BoardRowView } from "../sessions/TaskRows";
    const none = () => {};
+   export const rowHtml = (c) => renderToStaticMarkup(<ul><BoardRowView card={c} filteredPlan={undefined} onOpen={none} onMenu={none} notice={undefined} /></ul>);
+   export const confirmHtml = (c, moves) => renderToStaticMarkup(<MoveConfirm card={c} moves={moves} onConfirm={none} onKeep={none} />);
    export const boardHtml = (b, dragging) => renderToStaticMarkup(<BoardView board={b} filteredPlan={undefined} dragging={dragging} refused={undefined} onDragStart={none} onDragEnd={none} onDrop={none} onOpen={none} onMenu={none} onShowSettled={none} showSettled={false} notices={new Map([["c", "the task is no longer in \`design\`"]])} />);
    export const listHtml = (b) => renderToStaticMarkup(<ListView board={b} filteredPlan={undefined} onOpen={none} onMenu={none} onShowSettled={none} showSettled={false} notices={new Map()} />);
    export const switchHtml = (v) => renderToStaticMarkup(<ViewSwitch view={v} onChange={none} />);`,
@@ -229,4 +233,42 @@ test("the Board and List views send only task.board and workflow.fire, and every
   assert.deepEqual([...new Set(ops)].sort(), ["board", "fire"]);
   const fires = [...all.matchAll(/boardOps\.fire\(([^)]*)\)/g)].map((m) => m[1].split(",").length);
   assert.ok(fires.length > 0 && fires.every((n) => n >= 3), "a fire passes the uid, the event and the stage it was read in");
+});
+
+test("a List row states only true facts: a claimed task being built reads as implementing, by its owner", () => {
+  const c = card("a", "implement", { claimed_by: "claude-session:abc", hold: { phase: "implement", status: "in_progress", claimed: true } });
+  const facts = rules.boardRow(c);
+  assert.deepEqual(facts, { glyph: "●", claimLabel: "claimed by claude-session:abc", phase: "implementing", rawPhase: "implement" });
+  const html = views.rowHtml(c);
+  assert.match(html, /aria-label="claimed by claude-session:abc"/);
+  assert.match(html, />implementing</);
+  for (const lie of [/not started/, /worked by an agent/, /this session/, /resume/]) assert.doesNotMatch(html, lie, `${lie}`);
+});
+
+test("a List row of an unclaimed task says so, and guesses nothing about who builds it", () => {
+  const c = card("b", "implement", { hold: { phase: "implement" } });
+  const facts = rules.boardRow(c);
+  assert.equal(facts.glyph, "○");
+  assert.equal(facts.claimLabel, "unclaimed");
+  assert.equal(facts.phase, "implementing");
+  const html = views.rowHtml(c);
+  assert.match(html, /aria-label="unclaimed"/);
+  assert.match(html, /No one has taken this task yet/);
+  for (const lie of [/not started/, /worked by an agent/, /this session/]) assert.doesNotMatch(html, lie, `${lie}`);
+});
+
+test("a settled card's confirm and refused drop name the stage the fire sends, never its column", () => {
+  // Marked done while its workflow still reads `design`: in the finished strip, with no moves.
+  const done = card("d", "landed", { hold: { phase: "design", status: "done" }, moves: [] });
+  const verdict = rules.dropVerdict(done, "implement");
+  assert.equal(verdict.kind, "no_edge");
+  assert.equal(verdict.from, "design", "the stage the card was read in");
+  assert.equal(rules.readPhase(done), "design");
+  // Parked at `cancelled`: its one move, reopen, confirmed from where the fire says it is.
+  const parked = card("p", "cancelled", { hold: { phase: "cancelled", status: "open" }, moves: [move("reopen", "implement")] });
+  assert.deepEqual(rules.dropVerdict(parked, "implement"), { kind: "fire", move: parked.moves[0] });
+  const html = views.confirmHtml(parked, parked.moves);
+  assert.match(html, /cancelled → implementing/);
+  const shifted = { ...parked, column: "landed" };
+  assert.match(views.confirmHtml(shifted, shifted.moves), /cancelled → implementing/, "the read stage, whatever the column");
 });

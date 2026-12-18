@@ -1473,6 +1473,7 @@ mod board_wire {
                 claimed: 1,
                 unclaimed: 0,
             },
+            queue_unreadable: Some("queue queue:jkb has unreadable metadata".into()),
         }
     }
 

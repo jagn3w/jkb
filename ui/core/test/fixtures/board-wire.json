@@ -114,6 +114,7 @@
         ],
         "unclaimed": 0
       },
+      "queue_unreadable": "queue queue:jkb has unreadable metadata",
       "repo": "jkb",
       "settled_counts": {
         "cancelled": 1,
