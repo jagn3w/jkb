@@ -1343,6 +1343,26 @@ fn git(dir: &Path, args: &[&str]) -> Result<Option<String>> {
     Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned()))
 }
 
+/// `git init` a NEW repository at `dir`, an empty directory the caller just created (`jkb onboard
+/// new`): the default branch is the operator's own `init.defaultBranch`, no remote is added and
+/// nothing is committed. With [`git_cmd`]'s neutralizers, hooks off. Not through [`checked`]: the
+/// directory is not a repository until this runs, it is ours, and it holds no submodule or config
+/// for the audit to judge — the same reasoning as the tree pin's throwaway repository.
+///
+/// # Errors
+/// `git` cannot be run, or refuses.
+pub fn init_new(dir: &Path) -> Result<()> {
+    let out = git_cmd(dir, &["init", "-q"])
+        .output()
+        .with_context(|| format!("running `git init` in {}", dir.display()))?;
+    anyhow::ensure!(
+        out.status.success(),
+        "`git init` failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
 /// Whether the repository containing `dir` has a remote called `name` (one with a URL).
 ///
 /// # Errors
@@ -4455,6 +4475,8 @@ mod tests {
         ("tests/sessions.rs", "git_cmd"), // the_fixture_isolation_covers_selection_and_config
         ("tests/sessions.rs", "jkb"),     // the_session_fixture_jkb_does_not_inherit_a_repository
         ("tests/cli.rs", "jkb_bare"),     // the_cli_fixture_does_not_inherit_a_repository
+        ("tests/onboard.rs", "jkb_bare"), // the_onboard_fixtures_do_not_inherit_a_repository
+        ("tests/onboard.rs", "git_cmd"),  // the_onboard_fixtures_do_not_inherit_a_repository
     ];
     /// `(file, fn)` — spawns that do NOT resolve a repository, listed so that adding one
     /// is a decision rather than an omission.

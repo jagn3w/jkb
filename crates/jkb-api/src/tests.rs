@@ -775,6 +775,7 @@ fn samples() -> Vec<Request> {
             to: 0,
             expected: 6,
         },
+        Request::OnboardStatus { repo: "r".into() },
         Request::ItemShow {
             uid: "u".into(),
             preview: None,
@@ -2206,6 +2207,7 @@ const READS: &[&str] = &[
     "task.board",
     "queue.show",
     "queue.prompt",
+    "onboard.status",
     "item.show",
     "kb.related",
     "kb.blobs",
@@ -4755,6 +4757,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("queue.pin", "pin"),
     ("queue.unpin", "unpin"),
     ("queue.move", "move work-queue"),
+    ("onboard.status", "tasks"),
     ("task.pr_facts", "tasks"),
     ("task.open_in_repo", "tasks"),
     ("repo.gate", "tasks"),

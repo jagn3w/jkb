@@ -294,6 +294,7 @@ impl Request {
             | Self::TaskBoard { .. }
             | Self::QueueShow { .. }
             | Self::QueuePrompt { .. }
+            | Self::OnboardStatus { .. }
             | Self::ItemShow { .. }
             | Self::KbRelated { .. }
             | Self::KbBlobs { .. }
@@ -524,6 +525,7 @@ impl Request {
             | Self::TaskStaging { .. }
             | Self::TaskUnplanned { .. }
             | Self::TaskBoard { .. }
+            | Self::OnboardStatus { .. }
             | Self::ItemShow { .. }
             | Self::KbRelated { .. }
             | Self::KbBlobs { .. }
@@ -858,6 +860,7 @@ impl Request {
             | Self::TaskBoard { .. }
             | Self::QueueShow { .. }
             | Self::QueuePrompt { .. }
+            | Self::OnboardStatus { .. }
             | Self::ItemShow { .. }
             | Self::KbRelated { .. }
             | Self::KbBlobs { .. }

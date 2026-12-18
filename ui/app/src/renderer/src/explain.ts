@@ -59,6 +59,31 @@ function statusWords(status: string): string {
   }
 }
 
+/** What each line of a repository's onboarding checklist is about (`onboard.status`'s check names). */
+const ONBOARD_CHECKS: Readonly<Record<string, string>> = {
+  repo: "Whether jkb knows this repository and reads its README and docs, so commands run anywhere in it know which repository they are in.",
+  task_files: "Checklists in the repository that jkb reads as tasks. Which files count is your choice, so an unread one is only listed.",
+  triage_step: "The inbox where this repository's new work waits until it is placed in a plan.",
+  overview: "The top design that describes the whole repository, with the designs for its parts nested under it.",
+  proposed: "How much design text is waiting for your approval. Nothing a session writes counts until you approve it.",
+  sources: "The repository's documents, and whether each design records the ones it was drafted from and still matches them.",
+  inbox: "How many open tasks are still in the inbox, waiting to be placed in a plan.",
+  legacy_partition: "Tasks filed in an older place that this repository's views no longer reach. The drafting session proposes where they move.",
+  unplanned: "Open tasks of this repository that no plan reaches, so no queue shows them.",
+  gate: "The check a task's work must pass before it lands. Only you set it, on this machine.",
+  repo_changes: "Whether the repository itself points at jkb and holds its generated docs. That change is filed as one task, never written by the setup.",
+  strategy: "How new tasks in this repository move from design to landing: the default way, for now.",
+};
+
+/** How a line of the onboarding checklist reads. */
+const ONBOARD_STATES: Readonly<Record<string, string>> = {
+  done: "Done: this holds.",
+  missing: "Missing: the setup or the drafting session adds it.",
+  attention: "Needs a look: it holds in a way you may want to change.",
+  info: "For your information: never a problem in itself.",
+  unknown: "Not known from here: it is read from the repository's files.",
+};
+
 /** *Ask a session…* beside a selection, in Code and in a design's document alike. */
 const ASK_SELECTION =
   "Asks a Claude session about the selected text: one this app is running, or a new one. Your question is typed in as you, after a note of where the text is and the text itself.";
@@ -634,6 +659,22 @@ export const EXPLAIN = {
       `Code shows this directory as it is now, not a copy. When ${id} was asked for, its files were fingerprinted (its pin). This says whether they still match, checked again every few seconds while you look. If they changed, Run refuses the request. Run is only in the review, which checks again itself.`,
     backToReview: (id: string) => `Opens ${id}'s review again, in its session, where Run is.`,
     ask: ASK_SELECTION,
+  },
+
+  // ---- Onboard a repository ------------------------------------------------------------------------------
+  onboard: {
+    action:
+      "Shows what this repository still needs to be developed with jkb, asks for its setup, and starts the session that drafts its designs with you.",
+    /** One line of the checklist, by the check's name. */
+    check: (name: string) => ONBOARD_CHECKS[name] ?? "A fact about how far this repository is set up with jkb.",
+    /** How a line of the checklist reads. */
+    state: (state: string) => ONBOARD_STATES[state] ?? "How this line reads.",
+    setup:
+      "Asks for the setup as a run request, which you run in Requests: it gives the repository its place in jkb, a read-only copy of its README and docs for search, and an inbox for unplanned work. Nothing in the repository is changed.",
+    draft:
+      "Starts a Claude session in this repository that proposes its designs, plans and task placements with you. It may write this repository's designs and nothing else, and approves nothing: you approve each design.",
+    draftWaits: "The drafting session starts once the setup has run, because it records itself under the repository's designs.",
+    refresh: "Reads the checklist again, after a setup or a drafting session has changed it.",
   },
 
   // ---- Container ------------------------------------------------------------------------------------------

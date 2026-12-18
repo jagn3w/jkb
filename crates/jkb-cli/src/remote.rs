@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Result};
 
 use super::exec_cli::ExecCmd;
+use super::onboard::OnboardCmd;
 use super::rbac_cli::RoleCmd;
 use super::{Cli, Command, CommandsCmd, DesignCmd, NsCmd, TaskCmd, TaskReviewCmd};
 
@@ -59,6 +60,11 @@ pub const fn support(command: &Command) -> Support {
         Command::Mount { .. }
         | Command::Sync { .. }
         | Command::Service { .. }
+        // Setting a repo up binds its checkout (`jkb onboard <dir>`, `onboard new`), as `mount` does.
+        | Command::Onboard(super::onboard::OnboardArgs {
+            cmd: None | Some(OnboardCmd::New { .. }),
+            ..
+        })
         // Writes the credential to this host's own filesystem.
         | Command::Role {
             cmd: RoleCmd::RotateContainer { .. },
@@ -83,7 +89,9 @@ pub const fn support(command: &Command) -> Support {
         } => Support::Refused(HOST_ONLY),
         // The queue, and the agent read set (tasks S6.1). `ops_cli::handles` names the same reads for
         // dispatch; `the_ported_reads_are_the_ones_ops_cli_handles` holds the two together.
-        Command::Mq { .. }
+        // The store half through `onboard.status`; the checkout read here.
+        Command::Onboard(_)
+        | Command::Mq { .. }
         // A run request is a record: the daemon takes the requester from the caller's ticket, and
         // runs nothing (the Executions design).
         | Command::Exec { .. }
@@ -212,7 +220,9 @@ pub fn beyond_rbac(command: &Command) -> bool {
             cmd: DesignCmd::Source { .. },
         }
         // Prints the files, and the git, of the directory the caller names.
-        | Command::Code { .. } => true,
+        | Command::Code { .. }
+        // Reads the checkout the caller names: its docs, notes, TODO lines and git config.
+        | Command::Onboard(_) => true,
         // The review result, from a file -- or from stdin with `-`, which an approved line can fill
         // only from `echo`, with text the model wrote: a redirect, or any other command piping in,
         // is never approved.
@@ -552,6 +562,7 @@ pub fn run(cli: Cli, remote: &str) -> Result<()> {
                 Command::Exec { cmd } => super::exec_cli::run(&backend, cmd, cli.json),
                 Command::Role { cmd } => super::rbac_cli::role(&backend, cmd, cli.json),
                 Command::Workflow { cmd } => super::rbac_cli::workflow(&backend, cmd, cli.json),
+                Command::Onboard(args) => super::onboard::run(&backend, None, args, cli.json),
                 Command::Mcp => jkb_mcp::run_stdio(jkb_mcp::Tools {
                     backend: std::sync::Arc::new(backend),
                 }),

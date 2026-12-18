@@ -24,6 +24,7 @@ mod inv_cli;
 mod item_cli;
 mod mq_cli;
 mod notify;
+mod onboard;
 mod ops_cli;
 mod output;
 mod owner;
@@ -169,6 +170,10 @@ enum Command {
         #[command(subcommand)]
         cmd: MountCmd,
     },
+    /// Set a repo up to be developed with jkb, and say what is missing: `jkb onboard <dir>`
+    /// previews the setup (`--apply` runs it, on the host), then `jkb onboard prompt <dir>` prints
+    /// what the drafting session starts from. Also `status`, `inventory` and `new`.
+    Onboard(onboard::OnboardArgs),
     /// Reconcile a mount (one-shot, or `--watch`). With no namespace, all mounts.
     Sync {
         /// The mounted namespace (omit to reconcile every mount).
@@ -2166,6 +2171,12 @@ fn run(cli: Cli) -> Result<()> {
         Command::Ns { cmd } => cmd_ns(&db, cmd, json),
         Command::Tag { cmd } => cmd_tag(&db, cmd, json),
         Command::Mount { cmd } => cmd_mount(&db, cmd, json),
+        Command::Onboard(args) => onboard::run(
+            &jkb_api::LocalBackend::new(db.clone()).with_actor("cli"),
+            Some(&onboard::Host { db: &db }),
+            args,
+            json,
+        ),
         Command::Sync {
             ns,
             watch,
@@ -2414,6 +2425,12 @@ RECOVERY (the archive nothing else exposes)
   jkb blob cat <hash>         write those bytes to stdout (pipe to a file or `diff`).
       File sync stores the bytes of every version it settles and blobs are never deleted,
       so a bad write that already landed on disk is recoverable.
+
+REPO ONBOARDING
+  jkb onboard <dir> [--tasks <file>]… [--apply]
+                              what a repo still needs to be developed with jkb, and (on the host,
+                              with --apply) the missing setup; then `jkb onboard prompt <dir>`
+                              starts the drafting session. `status`, `inventory`, `new` too.
 
 GRAPH
   jkb related <uid> [--edge T] [--depth N] [--direction out|in|both]

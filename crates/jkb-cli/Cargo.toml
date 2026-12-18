@@ -43,6 +43,8 @@ serde = { workspace = true }
 serde_json.workspace = true
 # SIGTERM alone, safely (src/stop.rs); the tokio jkb-daemon already locks, these features of it.
 tokio = { version = "1.52.3", features = ["rt", "signal"] }
+# The onboarding inventory's walk of a checkout (src/onboard.rs); the version jkb-sync already locks.
+walkdir = "2"
 
 [dev-dependencies]
 # The forwarder's tests send a run's output chunk as `exec.output` does; the version jkb-api locks.

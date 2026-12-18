@@ -29,3 +29,4 @@ export * from "./exec.js";
 export * from "./code.js";
 export * from "./sessionSummary.js";
 export * from "./describeArgv.js";
+export * from "./onboard.js";

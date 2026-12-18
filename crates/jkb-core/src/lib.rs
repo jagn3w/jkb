@@ -36,6 +36,7 @@ pub mod nofollow;
 pub mod notify;
 pub mod ns;
 pub mod nstype;
+pub mod onboard;
 pub mod placement;
 pub mod query;
 pub mod queue;

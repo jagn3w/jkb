@@ -38,6 +38,7 @@ pub mod inv;
 pub mod items;
 pub mod kb;
 pub mod namespaces;
+pub mod onboard;
 pub mod prs;
 pub mod queue;
 pub mod rbac;
@@ -1837,6 +1838,12 @@ pub enum Request {
         /// The queue's version read.
         expected: u64,
     },
+    /// A repo's onboarding state, the store half ([`onboard::status`]).
+    #[serde(rename = "onboard.status")]
+    OnboardStatus {
+        /// The repo key.
+        repo: String,
+    },
     /// Any item's details ([`items::show`]).
     #[serde(rename = "item.show")]
     ItemShow {
@@ -2578,6 +2585,7 @@ impl Request {
         "queue.pin",
         "queue.unpin",
         "queue.move",
+        "onboard.status",
         "item.show",
         "item.rm",
         "kb.related",
@@ -2756,6 +2764,7 @@ impl Request {
             Self::QueuePin { .. } => "queue.pin",
             Self::QueueUnpin { .. } => "queue.unpin",
             Self::QueueMove { .. } => "queue.move",
+            Self::OnboardStatus { .. } => "onboard.status",
             Self::ItemShow { .. } => "item.show",
             Self::ItemRm { .. } => "item.rm",
             Self::KbRelated { .. } => "kb.related",
@@ -2829,6 +2838,7 @@ impl Request {
             | Self::TaskBoard { .. }
             | Self::QueueShow { .. }
             | Self::QueuePrompt { .. }
+            | Self::OnboardStatus { .. }
             | Self::ItemShow { .. }
             | Self::KbRelated { .. }
             | Self::KbBlobs { .. }
@@ -3444,6 +3454,11 @@ pub enum Response {
         #[serde(flatten)]
         health: health::Health,
     },
+    /// An `onboard.status`.
+    Onboarding {
+        /// The repo's onboarding state, the store half.
+        status: jkb_core::onboard::OnboardStatus,
+    },
     /// A `task.unplanned`.
     Unplanned {
         /// The tasks, by repo.
@@ -3908,6 +3923,7 @@ impl Response {
             | Self::Queue { .. }
             | Self::Queues { .. }
             | Self::QueuePrompt { .. }
+            | Self::Onboarding { .. }
             | Self::Created { .. }
             | Self::Sent { .. }
             | Self::Messages { .. }
@@ -4093,6 +4109,7 @@ impl Response {
             | Self::Queue { .. }
             | Self::Queues { .. }
             | Self::QueuePrompt { .. }
+            | Self::Onboarding { .. }
             | Self::Related { .. }
             | Self::Blobs { .. }
             | Self::Versions { .. }
@@ -6353,6 +6370,9 @@ impl LocalBackend {
                     })?,
                 }
             }
+            Request::OnboardStatus { repo } => Response::Onboarding {
+                status: db.read_with(move |c| onboard::status(c, &repo))?,
+            },
             Request::TaskUnplanned { repo, limit, of } => Response::Unplanned {
                 list: db.read_with(move |c| tasks::unplanned(c, repo.as_deref(), limit, &of))?,
             },
