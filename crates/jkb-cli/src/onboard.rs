@@ -3,8 +3,10 @@
 //!
 //! The deterministic half lives here and in `jkb_core::onboard`. `jkb onboard <dir>` previews the
 //! setup actions still missing and, with `--apply`, runs them through their existing write paths
-//! (`ns::ensure`, `mount::create`, `plan::triage_step`) and syncs the new mounts once. Nothing it
-//! does writes into the checkout: every mount it creates is import-mode. `jkb onboard inventory`
+//! (`ns::ensure`, `mount::create`, `plan::triage_step`) and syncs the new mounts once. It writes
+//! nothing into the checkout except, once, the `^id` stamps an imported task file's caret-less lines
+//! get on their first import (the operator's decision; file-sync, "Stable in-file identity"): every
+//! mount it creates is import-mode. `jkb onboard inventory`
 //! reads the checkout into facts, `status` derives the onboarding state (the store half through the
 //! `onboard.status` op, the checkout half here), and `prompt` prints what the drafting session —
 //! the judgment half, with the operator present — starts from. `jkb onboard new` scaffolds a minimal
@@ -43,7 +45,8 @@ pub struct OnboardArgs {
     /// (repeatable). Never automatic: a CHANGELOG full of checkboxes is not a task list.
     #[arg(long = "tasks")]
     pub tasks: Vec<String>,
-    /// Mount the `--tasks` files bidirectionally (default: import, which never writes the file).
+    /// Mount the `--tasks` files bidirectionally (default: import, which writes the file only to
+    /// append an `^id` to each line that has none, on its first import).
     #[arg(long)]
     pub bidirectional: bool,
     /// Run the missing setup actions (default: only show them). Host only.
@@ -166,24 +169,6 @@ pub fn checkout_root(dir: &Path) -> Result<PathBuf> {
         })
 }
 
-/// A directory name slugged to one namespace segment: lower case, anything outside `[a-z0-9._-]`
-/// a `-`, runs collapsed, no leading or trailing `-`/`.`.
-fn slug(name: &str) -> String {
-    let mut out = String::new();
-    for c in name.chars().flat_map(char::to_lowercase) {
-        let c = if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
-            c
-        } else {
-            '-'
-        };
-        if c == '-' && out.ends_with('-') {
-            continue;
-        }
-        out.push(c);
-    }
-    out.trim_matches(|c| c == '-' || c == '.').to_owned()
-}
-
 fn utf8(path: &Path) -> Result<&str> {
     path.to_str()
         .with_context(|| format!("{} is not valid UTF-8", path.display()))
@@ -215,21 +200,21 @@ fn resolve_key(
             .min_by_key(|(_, len)| *len)
             .map(|(repo, _)| repo)
     };
-    let key = match name {
+    // Every key goes through the one rule (`onboard::repo_key`), as `onboard.status` does, so the
+    // app asking by folder name and the CLI asking by key read the same repo.
+    let named = match name {
         Some(n) => n.to_owned(),
         None => match from_mount() {
             Some(k) => k,
-            None => slug(
-                root.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default(),
-            ),
+            None => root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_owned(),
         },
     };
-    if key.is_empty() || key.contains('/') || key == "." || key == ".." {
-        bail!("`{key}` is not a repo key: name one segment with --name");
-    }
-    ns::normalize(&format!("repos/{key}")).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let key = onboard::repo_key(&named)
+        .map_err(|e| anyhow::anyhow!("{e}; name the repo with --name <key>"))?;
     if let Some(mounts) = mounts {
         let namespace = format!("repos/{key}");
         let below = format!("{namespace}/");
@@ -1109,14 +1094,7 @@ fn print_inventory(inv: &Inventory) {
 
 #[cfg(test)]
 mod tests {
-    use super::{slug, url_host};
-
-    #[test]
-    fn a_directory_name_slugs_to_one_segment() {
-        assert_eq!(slug("contextual-translate"), "contextual-translate");
-        assert_eq!(slug("My Repo!"), "my-repo");
-        assert_eq!(slug("..x.."), "x");
-    }
+    use super::url_host;
 
     #[test]
     fn a_remote_url_names_its_host() {

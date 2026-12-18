@@ -340,6 +340,28 @@ fn the_prompt_carries_the_repo_its_sources_and_its_rules() {
 }
 
 #[test]
+fn a_folder_name_and_its_key_read_the_same_repo() {
+    for (name, key) in [
+        ("contextual-translate", "contextual-translate"),
+        ("MyApp", "myapp"),
+        ("My Repo!", "my-repo"),
+        ("..x..", "x"),
+    ] {
+        assert_eq!(super::repo_key(name).unwrap(), key, "{name}");
+    }
+    let db = Db::open_in_memory().unwrap();
+    db.write_txn("t", |c, m| plan::triage_step(c, m, "myapp").map(|_| ()))
+        .unwrap();
+    let by_folder = db.read(|c| status(c, "MyApp")).unwrap();
+    assert_eq!(by_folder.repo, "myapp");
+    assert!(
+        by_folder.triage_exists,
+        "the folder name reads the key's repo"
+    );
+    assert_eq!(by_folder, db.read(|c| status(c, "myapp")).unwrap());
+}
+
+#[test]
 fn a_key_that_is_not_one_segment_is_refused() {
     let db = Db::open_in_memory().unwrap();
     for bad in ["", "a/b", "..", "."] {

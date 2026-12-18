@@ -2431,6 +2431,8 @@ REPO ONBOARDING
                               what a repo still needs to be developed with jkb, and (on the host,
                               with --apply) the missing setup; then `jkb onboard prompt <dir>`
                               starts the drafting session. `status`, `inventory`, `new` too.
+                              It writes nothing into the repo but, once, an ^id on each line of
+                              a --tasks file that has none.
 
 GRAPH
   jkb related <uid> [--edge T] [--depth N] [--direction out|in|both]

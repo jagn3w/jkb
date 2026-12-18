@@ -1,5 +1,6 @@
 //! `jkb onboard` end to end, over a temp database and a temp checkout: the preview writes nothing,
-//! the setup never writes the checkout, the repo key's resolution and refusals, task-file mounts,
+//! the setup writes nothing into the checkout but an imported task file's `^id` stamps, once, the
+//! repo key's resolution and refusals, task-file mounts,
 //! the root found without git, remote mode, `onboard new`, and the inventory's facts.
 
 use std::collections::BTreeMap;
@@ -132,6 +133,42 @@ fn hashes(dir: &Path) -> BTreeMap<String, String> {
     out
 }
 
+/// Assert the checkout at `repo` is `before` byte for byte, but for `task_file`, whose every line is
+/// the line it was with at most a ` ^<id>` appended — and every checkbox line carries one. Answers the
+/// stamped task file.
+fn assert_only_stamped(repo: &Path, before: &BTreeMap<String, String>, task_file: &str) -> String {
+    let now = hashes(repo);
+    for (path, hash) in before {
+        if path != task_file {
+            assert_eq!(now.get(path), Some(hash), "{path} was written");
+        }
+    }
+    assert_eq!(now.len(), before.len(), "a file was added or removed");
+    let original = REPO_FILES.iter().find(|(p, _)| *p == task_file).unwrap().1;
+    let stamped = std::fs::read_to_string(repo.join(task_file)).unwrap();
+    let (old, new): (Vec<&str>, Vec<&str>) =
+        (original.lines().collect(), stamped.lines().collect());
+    assert_eq!(
+        old.len(),
+        new.len(),
+        "lines were added or removed:\n{stamped}"
+    );
+    for (o, n) in old.iter().zip(&new) {
+        if o.trim_start().starts_with("- [") {
+            let rest = n
+                .strip_prefix(o)
+                .unwrap_or_else(|| panic!("`{o}` became `{n}`"));
+            let id = rest
+                .strip_prefix(" ^")
+                .unwrap_or_else(|| panic!("`{n}` has no stamp"));
+            assert!(!id.is_empty() && !id.contains(' '), "`{n}`");
+        } else {
+            assert_eq!(o, n, "a non-task line changed");
+        }
+    }
+    stamped
+}
+
 const REPO_FILES: &[(&str, &str)] = &[
     ("README.md", "# Thing\n\nWhat it is.\n"),
     ("CLAUDE.md", "# Rules\n"),
@@ -184,11 +221,18 @@ fn the_preview_writes_nothing_and_the_setup_never_writes_the_checkout() {
     assert_eq!(state("repo"), "done");
     assert_eq!(state("triage_step"), "done");
     assert_eq!(state("gate"), "missing");
-    assert_eq!(hashes(&repo), before_files, "the apply wrote the checkout");
+    // The promise: nothing in the checkout is written but the `^id` each line of the imported task
+    // file gets, once, on its first import (the operator's decision).
+    let stamped = assert_only_stamped(&repo, &before_files, "design/tasks.md");
+    let after_apply = hashes(&repo);
 
-    // Both mounts are import-mode, so even a sync of everything leaves the checkout as it was.
+    // Both mounts are import-mode, so a sync of everything writes nothing more.
     f.jkb().arg("sync").assert().success();
-    assert_eq!(hashes(&repo), before_files, "a sync wrote the checkout");
+    assert_eq!(hashes(&repo), after_apply, "a sync wrote the checkout");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("design/tasks.md")).unwrap(),
+        stamped
+    );
     let mounts = f.json(&["mount", "ls"]);
     for m in mounts.as_array().unwrap() {
         assert_eq!(m["sync_mode"], "import", "{m}");
@@ -285,6 +329,21 @@ fn the_repo_key_comes_from_a_mount_or_the_directory_and_a_collision_is_refused()
         .stderr(predicate::str::contains("--name"));
     let out = f.json(&["onboard", other.to_str().unwrap(), "--name", "ct-2"]);
     assert_eq!(out["repo"], "ct-2");
+}
+
+/// Code Factory asks `onboard.status` by the folder name as the repos folder lists it; a mixed-case
+/// folder still reads the repo the CLI set up under its key.
+#[test]
+fn a_mixed_case_folder_reads_the_repo_the_setup_made() {
+    let f = Fixture::new();
+    let repo = f.checkout("MyApp", REPO_FILES);
+    let applied = f.json(&["onboard", repo.to_str().unwrap(), "--apply"]);
+    assert_eq!(applied["repo"], "myapp");
+    // What the dialog sends: `{"op":"onboard.status","repo":"MyApp"}`.
+    let status = f.json(&["onboard", "status", "MyApp"]);
+    assert_eq!(status["repo"], "myapp");
+    assert_eq!(status["triage_exists"], true);
+    assert!(status["root_mount"].is_object(), "{status}");
 }
 
 #[test]

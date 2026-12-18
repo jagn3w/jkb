@@ -271,7 +271,7 @@ pub fn sync_with_policy(
         p.as_str().clone_into(&mut ctx.conflict_policy);
     }
 
-    let filter = Filter::build(&read_globs(db, mount_ns)?)?;
+    let filter = Filter::for_mount(db, &ctx)?;
     settle_out_of_scope(db, &ctx, &filter)?;
     let paths = discover(db, &ctx, &filter)?;
     reconcile_all(db, &ctx, paths)
@@ -304,6 +304,10 @@ fn settle_out_of_scope(db: &Db, ctx: &Ctx, filter: &Filter) -> Result<usize> {
             let Some(path) = row.uri.strip_prefix("file://").map(PathBuf::from) else {
                 return false;
             };
+            // A nested mount's file is never this mount's to settle: its flag is that mount's.
+            if filter.nested_owns(&path) {
+                return false;
+            }
             // Two ways this mount is finished with a file, and only these two:
             //   - the globs no longer select it, or
             //   - it is gone from disk AND nothing in the KB is bound to it, so `discover`
@@ -358,7 +362,7 @@ pub fn sync_paths(db: &Db, mount_ns: &str, paths: &[PathBuf]) -> Result<SyncRepo
     let ctx = load_ctx(db, mount_ns)?;
     let _ = resolve(&ctx.serializer)?;
 
-    let filter = Filter::build(&read_globs(db, mount_ns)?)?;
+    let filter = Filter::for_mount(db, &ctx)?;
     let mut relevant: Vec<PathBuf> = Vec::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     let mut bound: Option<BTreeSet<PathBuf>> = None;
@@ -437,7 +441,7 @@ pub fn sync_kb_changes(
     if !ctx.exports() {
         return Ok(SyncReport::default());
     }
-    let filter = Filter::build(&read_globs(db, mount_ns)?)?;
+    let filter = Filter::for_mount(db, &ctx)?;
     let bound: Vec<PathBuf> = bound_paths(db, &ctx)?
         .into_iter()
         .filter(|path| filter.accepts_bound(&ctx.dir, path))
@@ -1023,14 +1027,50 @@ fn read_globs(db: &Db, mount_ns: &str) -> Result<(Option<String>, Option<String>
     Ok(m.map_or((None, None), |m| (m.include_glob, m.exclude_glob)))
 }
 
-/// The mount's compiled include/exclude globs.
+/// The directories of the `file://` mounts nested below this one: every other mount whose backing
+/// directory is strictly inside this mount's. Judged by the backing uri alone — where a mount's
+/// files are — never by where its items are homed, which a move or an undo can change.
+fn nested_dirs(db: &Db, ctx: &Ctx) -> Result<Vec<PathBuf>> {
+    let dir = ctx.dir.clone();
+    Ok(db.read(move |conn| {
+        Ok(mount::all(conn)?
+            .into_iter()
+            .filter_map(|(_, m)| {
+                m.backing_uri
+                    .strip_prefix("file://")
+                    .map(|d| PathBuf::from(d.trim_end_matches('/')))
+            })
+            .filter(|d| d != &dir && d.starts_with(&dir))
+            .collect())
+    })?)
+}
+
+/// **The one rule for nested mounts:** a path under a nested mount's directory belongs to that mount,
+/// and the mount above never reconciles, discovers, settles or watches it. A repo's root `document`
+/// mount over a checkout holding a `tasks` mount further down otherwise read the task file with the
+/// wrong serializer whenever its globs or its bindings reached it, and reported a conflict on every
+/// sync. [`Filter::accepts`], [`Filter::accepts_bound`], [`bound_paths`] and [`settle_out_of_scope`]
+/// all ask it, so the full sync, the watcher's `sync_paths` and the database pass agree.
+fn owned_by_nested(nested: &[PathBuf], path: &Path) -> bool {
+    nested.iter().any(|d| path.starts_with(d))
+}
+
+/// The mount's compiled include/exclude globs, and the directories of the mounts nested below it.
 #[derive(Clone)]
 struct Filter {
     include: Option<GlobMatcher>,
     exclude: Option<GlobMatcher>,
+    nested: Vec<PathBuf>,
 }
 
 impl Filter {
+    /// The filter of the mount `ctx` names: its globs, and the mounts nested below it.
+    fn for_mount(db: &Db, ctx: &Ctx) -> Result<Self> {
+        let mut filter = Self::build(&read_globs(db, &ctx.mount_ns)?)?;
+        filter.nested = nested_dirs(db, ctx)?;
+        Ok(filter)
+    }
+
     fn build(globs: &(Option<String>, Option<String>)) -> Result<Self> {
         let compile = |g: &Option<String>| -> Result<Option<GlobMatcher>> {
             Ok(g.as_ref()
@@ -1041,12 +1081,18 @@ impl Filter {
         Ok(Self {
             include: compile(&globs.0)?,
             exclude: compile(&globs.1)?,
+            nested: Vec::new(),
         })
+    }
+
+    /// Whether `path` belongs to a mount nested below this one ([`owned_by_nested`]).
+    fn nested_owns(&self, path: &Path) -> bool {
+        owned_by_nested(&self.nested, path)
     }
 
     /// Whether an absolute `path` under `dir` is in scope.
     fn accepts(&self, dir: &Path, path: &Path) -> bool {
-        if !path.starts_with(dir) {
+        if !path.starts_with(dir) || self.nested_owns(path) {
             return false;
         }
         let rel = rel_str(dir, path);
@@ -1058,6 +1104,7 @@ impl Filter {
     /// Like [`Self::accepts`] but ignoring `include` — for already-bound files.
     fn accepts_bound(&self, dir: &Path, path: &Path) -> bool {
         path.starts_with(dir)
+            && !self.nested_owns(path)
             && !self
                 .exclude
                 .as_ref()
@@ -1137,39 +1184,19 @@ fn discover(db: &Db, ctx: &Ctx, filter: &Filter) -> Result<Vec<PathBuf>> {
 /// Deduplicated per file, not per binding: the `tasks` serializer binds one uri per checkbox
 /// line, so a file with 262 tasks yielded 262 identical paths to whatever came next.
 ///
-/// A file whose items a **nested** mount owns (homed in a mount namespace below this one) is that
-/// mount's, not this one's: a repo's root `document` mount over a checkout holding a `tasks` mount
-/// further down would otherwise reconcile the task file with the wrong serializer on every sync and
-/// report it as a conflict.
+/// A file under a mount nested below this one is that mount's ([`owned_by_nested`]), whatever
+/// namespace its items are homed in.
 fn bound_paths(db: &Db, ctx: &Ctx) -> Result<BTreeSet<PathBuf>> {
+    let nested = nested_dirs(db, ctx)?;
     let mount_ns = ctx.mount_ns.clone();
     Ok(db.read(move |conn| {
-        let below = format!("{mount_ns}/");
-        let nested: Vec<String> = mount::all_paths(conn)?
-            .into_iter()
-            .filter(|p| p.starts_with(&below))
-            .collect();
-        let owned_below = |ns: &str| {
-            nested.iter().any(|m| {
-                ns == m
-                    || ns
-                        .strip_prefix(m.as_str())
-                        .is_some_and(|r| r.starts_with('/'))
-            })
-        };
         let mut out = BTreeSet::new();
         for uri in binding::synced_uris_under(conn, &mount_ns)? {
-            if !nested.is_empty() {
-                let home = match binding::item_for_uri(conn, &uri)? {
-                    Some(id) => item::primary_namespace(conn, id)?,
-                    None => None,
-                };
-                if home.as_deref().is_some_and(owned_below) {
-                    continue;
-                }
-            }
             if let Some(path) = binding::file_of(conn, &uri)? {
-                out.insert(PathBuf::from(path));
+                let path = PathBuf::from(path);
+                if !owned_by_nested(&nested, &path) {
+                    out.insert(path);
+                }
             }
         }
         Ok(out)
@@ -1549,8 +1576,8 @@ fn resolve_serializer(
     Ok((name, serializer))
 }
 
-/// Import `doc` into the KB, write the canonical rendered bytes back if they differ from what is
-/// on disk (persisting minted `^ids`) when the mount exports, and record the base + journal.
+/// Import `doc` into the KB, write the canonical rendered bytes back if they differ
+/// from what is on disk (persisting minted `^ids`), and record the base + journal.
 #[allow(clippy::too_many_arguments)]
 fn finish_import(
     conn: &Connection,
@@ -1575,12 +1602,11 @@ fn finish_import(
     }
     let Applied { items, doc } = apply_doc(conn, meta, f, doc)?;
     let rendered = serializer.render(&doc)?;
-    // Persist identity / normalization back to disk (the rendered form is authoritative) — on a
-    // mount that writes its files. An import-only mount never does: its file is the disk's, and
-    // stamping minted `^id`s into a tracked file is an unreviewed change to someone's repository
-    // (repo onboarding mounts task files import-only for exactly that). The ids a parse mints are
-    // deterministic, so the next parse of the unstamped file finds the same items.
-    if rendered != disk_bytes && ctx.exports() {
+    // Persist identity / normalization back to disk (the rendered form is authoritative). On an
+    // import-only mount too: a minted `^id` is the line's identity, and without it on disk a line
+    // retitled there would read as a new task beside a cancelled one (file-sync, "Stable in-file
+    // identity"; kept by the operator's decision for repo onboarding).
+    if rendered != disk_bytes {
         // `snapshot`, not `Some(disk_bytes)`: they differ exactly when the file was absent,
         // where the first says "expect nothing there" and the second "expect an empty file".
         // Constructing a snapshot at the call site is what this refactor exists to stop.

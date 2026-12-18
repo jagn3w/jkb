@@ -45,7 +45,7 @@ export function setupRequest(repo: string, hostRepos: string): OpRequest {
     dir: hostRepos,
     dir_side: "host",
     argv: ["jkb", "onboard", repo, "--apply"],
-    reason: `Set ${repo} up for jkb: its namespace, a read-only mount of its README and docs, and its triage step. Nothing in the repository is written.`,
+    reason: `Set ${repo} up for jkb: its namespace, a read-only mount of its README and docs, and its triage step. Nothing in the repository is written; only a task file named with --tasks gets an ^id appended to its lines, once.`,
   };
 }
 

@@ -50,6 +50,9 @@ export function OnboardDialog({ repo, hostRepos, onClose }: { readonly repo: str
   useEffect(() => {
     let live = true;
     setLoaded({ kind: "loading" });
+    // Asked by the folder name as listed: `onboard.status` keys it by the one rule the CLI keys a
+    // checkout by (`jkb_core::onboard::repo_key`), so `MyApp` reads the repo set up as `myapp`. The
+    // key it answers (`status.repo`) is what the designer registration names.
     window.jkb.op(onboardOps.status(repo)).then(
       (o) => {
         if (!live) return;

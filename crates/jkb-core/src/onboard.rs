@@ -179,18 +179,35 @@ impl OnboardStatus {
     }
 }
 
-/// Refuse a repo key that is not one namespace segment.
-fn check_key(repo: &str) -> Result<()> {
-    let ok = !repo.is_empty()
-        && repo != "."
-        && repo != ".."
-        && !repo.contains('/')
-        && ns::normalize(&format!("repos/{repo}")).is_ok();
+/// **The one rule** for a repo's key, from a checkout directory's name or a name the operator gave:
+/// lower case, anything outside `[a-z0-9._-]` a `-`, runs of `-` collapsed, no leading or trailing
+/// `-`/`.`. `jkb onboard` keys a checkout by it, and [`status`] keys whatever it is asked by it, so
+/// Code Factory, which knows only the folder name (`MyApp`), reads the same repo (`myapp`) the CLI
+/// set up.
+///
+/// # Errors
+/// A name with a `/` (a path, not a name), or one with nothing left once slugged.
+pub fn repo_key(name: &str) -> Result<String> {
+    let mut out = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        let c = if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+            c
+        } else {
+            '-'
+        };
+        if c == '-' && out.ends_with('-') {
+            continue;
+        }
+        out.push(c);
+    }
+    let key = out.trim_matches(|c| c == '-' || c == '.').to_owned();
+    let ok =
+        !name.contains('/') && !key.is_empty() && ns::normalize(&format!("repos/{key}")).is_ok();
     if ok {
-        Ok(())
+        Ok(key)
     } else {
         Err(crate::Error::Types(jkb_types::Error::Validation(format!(
-            "`{repo}` is not a repo key: a repo key is one namespace segment, as in `repos/<key>`"
+            "`{name}` is not a repo name: a repo key is one namespace segment, as in `repos/<key>`"
         ))))
     }
 }
@@ -307,8 +324,8 @@ fn filed_keys(conn: &Connection, repo: &str) -> Result<BTreeMap<String, String>>
 /// # Errors
 /// A malformed repo key, or a database error.
 pub fn filed(conn: &Connection, repo: &str, key: &str) -> Result<Option<String>> {
-    check_key(repo)?;
-    Ok(filed_keys(conn, repo)?.remove(key))
+    let repo = repo_key(repo)?;
+    Ok(filed_keys(conn, &repo)?.remove(key))
 }
 
 /// The dedup key of a TODO line: `todo:<relpath>#<first 12 hex of the blake3 of its text>`, the text
@@ -336,13 +353,15 @@ pub fn is_todo_line(line: &str) -> bool {
     })
 }
 
-/// A repo's onboarding state, read from the store alone.
+/// A repo's onboarding state, read from the store alone. `repo` is keyed by [`repo_key`], so a
+/// folder name and the key it slugs to read the same repo.
 ///
 /// # Errors
-/// A malformed repo key, or a database error.
+/// A name [`repo_key`] refuses, or a database error.
 #[allow(clippy::too_many_lines)] // one block per check, in the design's order
 pub fn status(conn: &Connection, repo: &str) -> Result<OnboardStatus> {
-    check_key(repo)?;
+    let key = repo_key(repo)?;
+    let repo = key.as_str();
     let namespace = format!("repos/{repo}");
     let ns_id = ns::get(conn, &namespace)?;
     let root_mount = match ns_id {
@@ -896,7 +915,8 @@ fn task_file_action(
                     if choice.bidirectional {
                         ""
                     } else {
-                        ", so the import never stamps ^ids into the tracked file"
+                        ": the file is read, and its first import appends an ^id to each \
+                         line that has none, once; nothing else in it is written"
                     }
                 )
             },
@@ -1121,7 +1141,8 @@ pub fn prompt(status: &OnboardStatus, inventory: &Inventory, entry: &Entry) -> S
         p,
         "- Never approve anything: every passage you write is PROPOSED, and only the operator \
          approves (`jkb design approve <design> --base <version>`). Never commit. Never edit, move \
-         or delete a source file in the checkout: onboarding writes nothing into the repo."
+         or delete a source file in the checkout: onboarding writes nothing into the repo but \
+         the ^id stamps an imported task file's lines get once."
     );
     let _ = writeln!(
         p,

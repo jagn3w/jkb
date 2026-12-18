@@ -670,7 +670,7 @@ export const EXPLAIN = {
     /** How a line of the checklist reads. */
     state: (state: string) => ONBOARD_STATES[state] ?? "How this line reads.",
     setup:
-      "Asks for the setup as a run request, which you run in Requests: it gives the repository its place in jkb, a read-only copy of its README and docs for search, and an inbox for unplanned work. Nothing in the repository is changed.",
+      "Asks for the setup as a run request, which you run in Requests: it gives the repository its place in jkb, a read-only copy of its README and docs for search, and an inbox for unplanned work. Nothing in the repository is changed, except that a task checklist you choose to import gets an identity mark appended to each line, once.",
     draft:
       "Starts a Claude session in this repository that proposes its designs, plans and task placements with you. It may write this repository's designs and nothing else, and approves nothing: you approve each design.",
     draftWaits: "The drafting session starts once the setup has run, because it records itself under the repository's designs.",
