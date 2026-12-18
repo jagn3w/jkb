@@ -462,6 +462,48 @@ export const EXPLAIN = {
       "Passages still proposed: written, and not yet approved. Previous and Next step through them, and so do the keys p and n.",
   },
 
+  // ---- Queue ----------------------------------------------------------------------------------------------
+  queue: {
+    what: "The order to work in: each repository's plans and its Open work tasks, best first. Claude proposes the order and a reason for each place; you accept it, pin and move. Nothing starts until you press Execute.",
+    picker:
+      "Which queue to show: one repository's, or every repository's together. Together keeps each repository's own order, and only decides whose work comes next.",
+    position: "Its place in the queue, counted from the top.",
+    pinned: "Pinned by you: a new ranking from Claude does not move it. Unpin it to let the next ranking you accept place it.",
+    moved: (dir: "up" | "down" | "new", by: number) =>
+      dir === "new"
+        ? "New since the last ranking you accepted: listed at the bottom, oldest first, until a ranking places it."
+        : `Moved ${dir} ${count(by, "place", "places")} at the last ranking you accepted, or when you moved it.`,
+    kind: (kind: "plan" | "task") =>
+      kind === "plan"
+        ? "A plan: a design's stages of work, each with its tasks. A roadmap plan is one too."
+        : "A task waiting in its repository's Open work list, planned under no design of its own.",
+    stub: "Not on this machine: shown as it was last seen. It keeps its place until it is here again or you move it.",
+    progress: (done: number, total: number) =>
+      `${done} of ${count(total, "step is", "steps are")} finished: every task under a finished step is done or cancelled.`,
+    facts: (unblocks: number, mustFix: number, open: number, created: string) =>
+      `It unblocks ${count(unblocks, "task", "tasks")} elsewhere, has ${count(mustFix, "must-fix review finding", "must-fix review findings")} open and ${count(open, "unfinished task", "unfinished tasks")}, and was created ${created}. Claude's reasons cite these; they do not set the order.`,
+    reason: "Claude's reason for this place, from the ranking you accepted. You decide the order; the reason only explains it.",
+    stale:
+      "Work was added, finished or reordered since you last accepted an order, so the order may be out of date. Re-rank asks Claude for a new one; nothing changes until you accept it.",
+    rerank:
+      "Opens a Claude session that reads this queue and proposes a new order with a reason for each place. The order changes only when you accept it.",
+    proposal: (by: string) =>
+      `A new order proposed by ${by}. Accept takes it and keeps what you pinned where it is; Reject drops it.`,
+    accept: "Takes the proposed order, as shown here. Pinned entries keep their places.",
+    reject: "Drops the proposed order. The queue stays as it is.",
+    diffMove: (change: "up" | "down" | "same", by: number, now: number) =>
+      change === "same" ? `Stays at ${now}.` : `Moves ${change} ${count(by, "place", "places")} from ${now}.`,
+    pin: "Pins it where it is, so no ranking moves it.",
+    unpin: "Unpins it: it stays here until the next ranking you accept places it.",
+    up: "Moves it up one place and pins it there.",
+    down: "Moves it down one place and pins it there.",
+    execute:
+      "Starts its work: a Claude session on the plan, or on the task in its own checkout, as Play does in the Design tab. The strategy picker chooses what its tasks follow.",
+    expand: "Shows its steps and their tasks.",
+    refresh: "Reads the queues again.",
+    changed: "The queue changed since it was read, so nothing was done. It has been read again: look, then try once more.",
+  },
+
   // ---- Code -----------------------------------------------------------------------------------------------
   code: {
     readOnly: "Code is for reading and reviewing: nothing here changes a file. Agents write the code; you read it here.",

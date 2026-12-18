@@ -1202,6 +1202,53 @@ pub fn set_unresolved_needs(
     Ok(())
 }
 
+/// Replace the item's whole `metadata` column with `value`, an object. Writes nothing when the value
+/// is unchanged; a write is logged as an items update whose before- and after-states are the column,
+/// so `jkb undo` restores the previous `metadata` through the existing items update inverse.
+///
+/// # Errors
+/// [`jkb_types::Error::Validation`] for a value that is not an object, [`jkb_types::Error::NotFound`]
+/// for an unknown item, unreadable `metadata`, or a failed write.
+pub fn set_metadata(
+    conn: &Connection,
+    meta: &WriteMeta,
+    item: ItemId,
+    value: &serde_json::Value,
+) -> Result<()> {
+    if !value.is_object() {
+        return Err(Error::Types(TypeError::Validation(format!(
+            "item {item}'s metadata must be an object"
+        ))));
+    }
+    let before = metadata_of(conn, item)?;
+    if before == *value {
+        return Ok(());
+    }
+    let (before, after) = (before.to_string(), value.to_string());
+    conn.prepare_cached(
+        "UPDATE items SET metadata = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+          WHERE id = ?1",
+    )?
+    .execute(params![item.get(), after])?;
+    changelog::upsert(
+        conn,
+        meta,
+        Entity::Items,
+        &item.get().to_string(),
+        Some(&json!({ "metadata": before })),
+        Some(&json!({ "metadata": after })),
+    )?;
+    Ok(())
+}
+
+/// The item's `metadata` object.
+///
+/// # Errors
+/// [`jkb_types::Error::NotFound`] for an unknown item, or unreadable `metadata`.
+pub fn metadata(conn: &Connection, item: ItemId) -> Result<serde_json::Value> {
+    metadata_of(conn, item)
+}
+
 /// The item's `metadata` object.
 fn metadata_of(conn: &Connection, item: ItemId) -> Result<serde_json::Value> {
     let raw: String = conn

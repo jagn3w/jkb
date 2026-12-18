@@ -14,6 +14,7 @@ export * from "./review.js";
 export * from "./threads.js";
 export * from "./plan.js";
 export * from "./unplanned.js";
+export * from "./queue.js";
 export * from "./prompts.js";
 export * from "./workflows.js";
 export * from "./words.js";

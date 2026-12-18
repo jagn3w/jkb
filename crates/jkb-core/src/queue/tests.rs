@@ -1,0 +1,750 @@
+//! The work queue: what it ranks, its facts, its views, its writes and their undo, and the ordering
+//! invariants by proptest.
+
+use std::collections::{BTreeMap, HashSet};
+
+use proptest::prelude::*;
+
+use jkb_types::{EdgeType, ItemId, TaskStatus};
+
+use super::order::{self, assign_keys, interleave, is_key, key_between, merge, spread};
+use super::{
+    accept, move_to, pin, prompt, propose, reject, show, show_all, unpin, ProposedEntry, Scope,
+    StaleWhy,
+};
+use crate::design::{self, plan, Author};
+use crate::task::{self, NewTask, Under};
+use crate::{edge, item, ns, reviews, Db, Error};
+
+fn db() -> Db {
+    let db = Db::open_in_memory().unwrap();
+    db.write_txn("t", |c, m| {
+        for repo in ["repos/app", "repos/web"] {
+            ns::ensure(c, m, repo)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    db
+}
+
+fn repo(r: &str) -> Scope {
+    Scope::Repo(r.to_owned())
+}
+
+/// A design in `repo` with one plan of `steps` steps: `(design uid, plan uid, step uids)`.
+fn plan_in(db: &Db, repo: &str, title: &str, steps: usize) -> (String, String, Vec<String>) {
+    let (repo, title) = (repo.to_owned(), title.to_owned());
+    db.write_txn("t", move |c, m| {
+        let d = design::create(c, m, &repo, &title, "Body.", &Author::operator())?.uid;
+        let steps: Vec<String> = (0..steps).map(|i| format!("step {i}")).collect();
+        let p = plan::create(c, m, &d, &title, &steps)?;
+        Ok((d, p.uid, p.steps.into_iter().map(|s| s.uid).collect()))
+    })
+    .unwrap()
+}
+
+fn id(db: &Db, uid: &str) -> ItemId {
+    let uid = uid.to_owned();
+    db.read(move |c| item::id_for_uid(c, &uid))
+        .unwrap()
+        .unwrap()
+}
+
+fn task_under(db: &Db, uid: &str, parent: &str) -> ItemId {
+    let parent = id(db, parent);
+    let uid = uid.to_owned();
+    db.write_txn("t", move |c, m| {
+        task::create(c, m, &NewTask::new(uid.clone(), uid, Under::Parent(parent)))
+    })
+    .unwrap()
+}
+
+fn inbox_task(db: &Db, uid: &str, repo: &str) -> ItemId {
+    let (uid, repo) = (uid.to_owned(), repo.to_owned());
+    db.write_txn("t", move |c, m| {
+        task::create(c, m, &NewTask::new(uid.clone(), uid, Under::inbox_of(repo)))
+    })
+    .unwrap()
+}
+
+fn set_status(db: &Db, id: ItemId, status: TaskStatus) {
+    db.write_txn("t", move |c, m| task::set_status(c, m, id, status))
+        .unwrap();
+}
+
+fn view(db: &Db, scope: Scope) -> super::QueueView {
+    db.read(move |c| show(c, &scope)).unwrap()
+}
+
+fn uids(v: &super::QueueView) -> Vec<String> {
+    v.entries.iter().map(|e| e.uid.clone()).collect()
+}
+
+fn entries(uids: &[&str]) -> Vec<ProposedEntry> {
+    uids.iter()
+        .map(|u| ProposedEntry {
+            uid: (*u).to_owned(),
+            reason: format!("because {u}"),
+        })
+        .collect()
+}
+
+fn do_propose(
+    db: &Db,
+    scope: Scope,
+    against: u64,
+    order: &[&str],
+) -> crate::Result<super::QueueView> {
+    let e = entries(order);
+    db.write_txn("t", move |c, m| propose(c, m, &scope, against, e, "claude"))
+}
+
+fn metadata(db: &Db, scope: &Scope) -> Option<String> {
+    let uid = scope.uid();
+    db.read(move |c| {
+        Ok(
+            c.query_row("SELECT metadata FROM items WHERE uid = ?1", [&uid], |r| {
+                r.get(0)
+            })
+            .ok(),
+        )
+    })
+    .unwrap()
+}
+
+fn changelog_len(db: &Db) -> i64 {
+    db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM changelog", [], |r| r.get(0))?))
+        .unwrap()
+}
+
+// -------------------------------------------------------------------------------------------------
+// What is rankable, and the facts
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn rankable_takes_live_plans_and_open_inbox_tasks_of_the_repo_only() {
+    let db = db();
+    let (_, draft, _) = plan_in(&db, "app", "Draft plan", 0);
+    let (_, live, steps) = plan_in(&db, "app", "Live plan", 1);
+    task_under(&db, "task:live-1", &steps[0]);
+    let (_, archived, steps) = plan_in(&db, "app", "Archived plan", 1);
+    let done = task_under(&db, "task:arch-1", &steps[0]);
+    set_status(&db, done, TaskStatus::Done);
+    let (retired_design, retired, _) = plan_in(&db, "app", "Retired plan", 0);
+    db.write_txn("t", move |c, m| {
+        design::retire(c, m, &retired_design).map(|_| ())
+    })
+    .unwrap();
+    let (_, other, _) = plan_in(&db, "web", "Web plan", 0);
+    inbox_task(&db, "task:inbox-open", "app");
+    let closed = inbox_task(&db, "task:inbox-done", "app");
+    set_status(&db, closed, TaskStatus::Cancelled);
+
+    let all = db.read(super::rankable_all).unwrap();
+    let app: Vec<&str> = all["app"].iter().map(|r| r.uid.as_str()).collect();
+    assert!(
+        app.contains(&draft.as_str()),
+        "a draft plan is rankable: {app:?}"
+    );
+    assert!(app.contains(&live.as_str()));
+    assert!(app.contains(&"task:inbox-open"));
+    assert!(!app.contains(&archived.as_str()), "an archived plan is not");
+    assert!(
+        !app.contains(&retired.as_str()),
+        "a retired design's plan is not"
+    );
+    assert!(!app.contains(&other.as_str()), "another repo's plan is not");
+    assert!(
+        !app.contains(&"task:inbox-done"),
+        "a finished inbox task is not"
+    );
+    assert!(
+        !app.iter().any(|u| plan::is_triage_plan_uid(u)),
+        "the Open work plan itself is not: {app:?}"
+    );
+    assert_eq!(all["web"].len(), 1);
+}
+
+#[test]
+fn facts_count_steps_tasks_must_fixes_and_only_outside_dependents() {
+    let db = db();
+    let (_, a, a_steps) = plan_in(&db, "app", "A", 2);
+    let a1 = task_under(&db, "task:a1", &a_steps[0]);
+    let a2 = task_under(&db, "task:a2", &a_steps[1]);
+    set_status(&db, a1, TaskStatus::Done);
+    let (_, b, b_steps) = plan_in(&db, "app", "B", 1);
+    let b1 = task_under(&db, "task:b1", &b_steps[0]);
+    // b1 depends on a2 (outside A: counts); a2's sibling depending on it inside A would not.
+    let a3 = task_under(&db, "task:a3", &a_steps[1]);
+    db.write_txn("t", move |c, m| {
+        edge::link(c, m, b1, a2, EdgeType::DependsOn, None)?;
+        edge::link(c, m, a3, a2, EdgeType::DependsOn, None)?;
+        Ok(())
+    })
+    .unwrap();
+    // A must-fix finding found in a2, and a minor one that does not count.
+    let fix = task_under(&db, "task:fix", &b_steps[0]);
+    let nit = task_under(&db, "task:nit", &b_steps[0]);
+    db.write_txn("t", move |c, m| {
+        task::set_priority(c, m, fix, Some(1))?;
+        task::set_priority(c, m, nit, Some(3))?;
+        reviews::link_findings(c, m, a2, &[fix, nit])?;
+        Ok(())
+    })
+    .unwrap();
+
+    let all = db.read(super::rankable_all).unwrap();
+    let fa = &all["app"].iter().find(|r| r.uid == a).unwrap().facts;
+    assert_eq!((fa.steps_total, fa.steps_done), (2, 1));
+    assert_eq!(fa.open, 2, "a2 and a3");
+    assert_eq!(fa.unblocks, 1, "only b1, outside A");
+    assert_eq!(fa.unblocks_entries, vec![b.clone()]);
+    assert_eq!(fa.must_fix, 1, "the p1 finding, not the p3");
+    let fb = &all["app"].iter().find(|r| r.uid == b).unwrap().facts;
+    assert_eq!(fb.unblocks, 0);
+    assert_eq!(fb.best_priority, Some(1));
+}
+
+// -------------------------------------------------------------------------------------------------
+// Views and staleness
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn new_entries_are_appended_unranked_and_an_accept_clears_the_staleness() {
+    let db = db();
+    let (_, p1, _) = plan_in(&db, "app", "One", 0);
+    let (_, p2, _) = plan_in(&db, "app", "Two", 0);
+    let v = view(&db, repo("app"));
+    assert!(v.stale, "never ranked");
+    assert!(v.entries.iter().all(|e| e.unranked));
+    assert_eq!(uids(&v), vec![p1.clone(), p2.clone()], "oldest first");
+
+    let v = do_propose(&db, repo("app"), 0, &[&p2, &p1]).unwrap();
+    let seq = v.proposal.as_ref().unwrap().seq;
+    assert_eq!(
+        uids(&v),
+        vec![p1.clone(), p2.clone()],
+        "a proposal changes no order"
+    );
+    let v = db
+        .write_txn("t", move |c, m| accept(c, m, &repo("app"), seq))
+        .unwrap();
+    assert_eq!(uids(&v), vec![p2.clone(), p1.clone()]);
+    assert!(!v.stale, "{:?}", v.stale_because);
+    assert_eq!(v.entries[0].reason, format!("because {p2}"));
+    assert_eq!(v.entries[0].moved_from, None, "it was unranked: new");
+
+    // A plan added makes it stale, naming the plan, appended unranked.
+    let (_, p3, steps3) = plan_in(&db, "app", "Three", 1);
+    let v = view(&db, repo("app"));
+    assert!(v.stale);
+    assert_eq!(v.stale_because[0].uid, p3);
+    assert_eq!(v.stale_because[0].why, StaleWhy::Added);
+    assert!(v.entries[2].unranked);
+    let _ = steps3;
+}
+
+#[test]
+fn a_task_landing_and_a_plan_archiving_make_the_queue_stale() {
+    let db = db();
+    let (_, p1, s1) = plan_in(&db, "app", "One", 1);
+    let t1 = task_under(&db, "task:t1", &s1[0]);
+    task_under(&db, "task:t1b", &s1[0]);
+    let (_, p2, s2) = plan_in(&db, "app", "Two", 1);
+    let t2 = task_under(&db, "task:t2", &s2[0]);
+    let v = do_propose(&db, repo("app"), 0, &[&p1, &p2]).unwrap();
+    let seq = v.proposal.unwrap().seq;
+    db.write_txn("t", move |c, m| accept(c, m, &repo("app"), seq))
+        .unwrap();
+    assert!(!view(&db, repo("app")).stale);
+
+    set_status(&db, t1, TaskStatus::Done);
+    let v = view(&db, repo("app"));
+    assert!(v.stale);
+    assert_eq!(v.stale_because[0].uid, p1);
+    assert_eq!(v.stale_because[0].why, StaleWhy::Changed);
+
+    // Plan Two archives: dropped from the answer, named as gone.
+    set_status(&db, t2, TaskStatus::Done);
+    let v = view(&db, repo("app"));
+    assert_eq!(uids(&v), vec![p1.clone()]);
+    assert!(v
+        .stale_because
+        .iter()
+        .any(|r| r.uid == p2 && r.why == StaleWhy::Gone));
+}
+
+#[test]
+fn an_entry_whose_item_is_not_here_is_kept_as_a_stub() {
+    let db = db();
+    let (_, p1, _) = plan_in(&db, "app", "One", 0);
+    let v = do_propose(&db, repo("app"), 0, &[&p1]).unwrap();
+    let seq = v.proposal.unwrap().seq;
+    db.write_txn("t", move |c, m| accept(c, m, &repo("app"), seq))
+        .unwrap();
+    // Another machine's entry: recorded in the stored state, its item absent here.
+    let scope = repo("app");
+    let raw = metadata(&db, &scope).unwrap();
+    let mut stored: super::Stored = serde_json::from_str(&raw).unwrap();
+    stored.entries.insert(
+        "plan:elsewhere".to_owned(),
+        super::StoredEntry {
+            key: "z".to_owned(),
+            repo: "app".to_owned(),
+            title: "Their plan".to_owned(),
+            state: "2 of 3 steps done".to_owned(),
+            ..super::StoredEntry::default()
+        },
+    );
+    let qid = id(&db, &scope.uid());
+    db.write_txn("t", move |c, m| {
+        item::set_metadata(c, m, qid, &serde_json::to_value(&stored).unwrap())
+    })
+    .unwrap();
+    let v = view(&db, repo("app"));
+    let stub = v
+        .entries
+        .iter()
+        .find(|e| e.uid == "plan:elsewhere")
+        .unwrap();
+    assert!(!stub.here);
+    assert_eq!(stub.title, "Their plan");
+    assert_eq!(stub.state, "2 of 3 steps done");
+    assert!(stub.facts.is_none());
+    // A write keeps it.
+    let v = db
+        .write_txn("t", move |c, m| pin(c, m, &repo("app"), &p1, v.seq))
+        .unwrap();
+    assert!(v.entries.iter().any(|e| e.uid == "plan:elsewhere"));
+}
+
+// -------------------------------------------------------------------------------------------------
+// Writes, refusals and undo
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn propose_accept_then_undo_restores_the_previous_metadata_exactly() {
+    let db = db();
+    let (_, p1, _) = plan_in(&db, "app", "One", 0);
+    let (_, p2, _) = plan_in(&db, "app", "Two", 0);
+    let v = do_propose(&db, repo("app"), 0, &[&p2, &p1]).unwrap();
+    let before = metadata(&db, &repo("app")).unwrap();
+    let rows = changelog_len(&db);
+    let seq = v.proposal.unwrap().seq;
+    db.write_txn("t", move |c, m| accept(c, m, &repo("app"), seq))
+        .unwrap();
+    assert_eq!(changelog_len(&db), rows + 1, "one items update per write");
+    db.write_txn("t", |c, m| crate::undo::undo_last(c, m).map(|_| ()))
+        .unwrap();
+    assert_eq!(metadata(&db, &repo("app")).unwrap(), before);
+}
+
+#[test]
+fn a_superseded_accept_is_stale_and_writes_nothing() {
+    let db = db();
+    let (_, p1, _) = plan_in(&db, "app", "One", 0);
+    let (_, p2, _) = plan_in(&db, "app", "Two", 0);
+    let first = do_propose(&db, repo("app"), 0, &[&p2, &p1]).unwrap();
+    let old = first.proposal.unwrap().seq;
+    do_propose(&db, repo("app"), first.seq, &[&p1, &p2]).unwrap();
+    let before = metadata(&db, &repo("app"));
+    let rows = changelog_len(&db);
+    let e = db
+        .write_txn("t", move |c, m| accept(c, m, &repo("app"), old))
+        .unwrap_err();
+    assert!(matches!(e, Error::Stale(_)), "{e:?}");
+    assert_eq!(metadata(&db, &repo("app")), before);
+    assert_eq!(changelog_len(&db), rows);
+    // Reject likewise names the proposal it read.
+    let e = db
+        .write_txn("t", move |c, m| reject(c, m, &repo("app"), old))
+        .unwrap_err();
+    assert!(matches!(e, Error::Stale(_)), "{e:?}");
+}
+
+#[test]
+fn a_pin_or_move_against_the_wrong_version_is_stale() {
+    let db = db();
+    let (_, p1, _) = plan_in(&db, "app", "One", 0);
+    let e = db
+        .write_txn("t", {
+            let p1 = p1.clone();
+            move |c, m| pin(c, m, &repo("app"), &p1, 7)
+        })
+        .unwrap_err();
+    assert!(matches!(e, Error::Stale(_)), "{e:?}");
+    let e = db
+        .write_txn("t", move |c, m| move_to(c, m, &repo("app"), &p1, 0, 7))
+        .unwrap_err();
+    assert!(matches!(e, Error::Stale(_)), "{e:?}");
+    assert_eq!(metadata(&db, &repo("app")), None, "nothing was created");
+}
+
+#[test]
+fn a_proposal_naming_a_stranger_a_duplicate_or_leaving_out_a_pin_is_refused() {
+    let db = db();
+    let (_, p1, _) = plan_in(&db, "app", "One", 0);
+    let (_, p2, _) = plan_in(&db, "app", "Two", 0);
+    let (_, web, _) = plan_in(&db, "web", "Web", 0);
+    for bad in [
+        vec![p1.as_str(), web.as_str()],
+        vec![p1.as_str(), p1.as_str()],
+    ] {
+        let e = do_propose(&db, repo("app"), 0, &bad).unwrap_err();
+        assert!(
+            matches!(e, Error::Types(jkb_types::Error::Validation(_))),
+            "{e:?}"
+        );
+    }
+    let v = db
+        .write_txn("t", {
+            let p2 = p2.clone();
+            move |c, m| pin(c, m, &repo("app"), &p2, 0)
+        })
+        .unwrap();
+    let e = do_propose(&db, repo("app"), v.seq, &[&p1]).unwrap_err();
+    assert!(e.to_string().contains("pinned"), "{e}");
+    // Against an older version: stale.
+    let e = do_propose(&db, repo("app"), 0, &[&p1, &p2]).unwrap_err();
+    assert!(matches!(e, Error::Stale(_)), "{e:?}");
+}
+
+#[test]
+fn a_move_pins_and_survives_the_next_accept_until_unpinned() {
+    let db = db();
+    let (_, p1, _) = plan_in(&db, "app", "One", 0);
+    let (_, p2, _) = plan_in(&db, "app", "Two", 0);
+    let (_, p3, _) = plan_in(&db, "app", "Three", 0);
+    let v = do_propose(&db, repo("app"), 0, &[&p1, &p2, &p3]).unwrap();
+    let seq = v.proposal.unwrap().seq;
+    let v = db
+        .write_txn("t", move |c, m| accept(c, m, &repo("app"), seq))
+        .unwrap();
+    let rows = changelog_len(&db);
+    let v = db
+        .write_txn("t", {
+            let p3 = p3.clone();
+            move |c, m| move_to(c, m, &repo("app"), &p3, 0, v.seq)
+        })
+        .unwrap();
+    assert_eq!(changelog_len(&db), rows + 1);
+    assert_eq!(uids(&v), vec![p3.clone(), p1.clone(), p2.clone()]);
+    assert!(v.entries[0].pinned);
+    assert_eq!(v.entries[0].moved_from, Some(2));
+    // Claude proposes p3 last; the pin holds it first.
+    let v = do_propose(&db, repo("app"), v.seq, &[&p2, &p1, &p3]).unwrap();
+    let seq = v.proposal.as_ref().unwrap().seq;
+    let row = &v.proposal.as_ref().unwrap().entries[0];
+    assert_eq!((row.uid.as_str(), row.pinned), (p3.as_str(), true));
+    let v = db
+        .write_txn("t", move |c, m| accept(c, m, &repo("app"), seq))
+        .unwrap();
+    assert_eq!(uids(&v), vec![p3.clone(), p2.clone(), p1.clone()]);
+    // Unpinned, the next accept may move it.
+    let v = db
+        .write_txn("t", {
+            let p3 = p3.clone();
+            move |c, m| unpin(c, m, &repo("app"), &p3, v.seq)
+        })
+        .unwrap();
+    assert!(!v.entries[0].pinned);
+    let v = do_propose(&db, repo("app"), v.seq, &[&p2, &p1, &p3]).unwrap();
+    let seq = v.proposal.unwrap().seq;
+    let v = db
+        .write_txn("t", move |c, m| accept(c, m, &repo("app"), seq))
+        .unwrap();
+    assert_eq!(uids(&v), vec![p2, p1, p3]);
+}
+
+#[test]
+fn a_move_rewrites_only_the_moved_entrys_key() {
+    let db = db();
+    let ps: Vec<String> = (0..4)
+        .map(|i| plan_in(&db, "app", &format!("P{i}"), 0).1)
+        .collect();
+    let order: Vec<&str> = ps.iter().map(String::as_str).collect();
+    let v = do_propose(&db, repo("app"), 0, &order).unwrap();
+    let seq = v.proposal.unwrap().seq;
+    let v = db
+        .write_txn("t", move |c, m| accept(c, m, &repo("app"), seq))
+        .unwrap();
+    let keys = |db: &Db| -> BTreeMap<String, String> {
+        let s: super::Stored = serde_json::from_str(&metadata(db, &repo("app")).unwrap()).unwrap();
+        s.entries.into_iter().map(|(u, e)| (u, e.key)).collect()
+    };
+    let before = keys(&db);
+    let moved = ps[3].clone();
+    db.write_txn("t", move |c, m| {
+        move_to(c, m, &repo("app"), &moved, 1, v.seq)
+    })
+    .unwrap();
+    let after = keys(&db);
+    for p in &ps[..3] {
+        assert_eq!(before[p], after[p], "{p} kept its key");
+    }
+    assert_ne!(before[&ps[3]], after[&ps[3]]);
+}
+
+// -------------------------------------------------------------------------------------------------
+// The global queue
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn the_global_queue_interleaves_and_refuses_a_move_that_reorders_one_repo() {
+    let db = db();
+    let (_, a1, _) = plan_in(&db, "app", "A1", 0);
+    let (_, a2, _) = plan_in(&db, "app", "A2", 0);
+    let (_, w1, _) = plan_in(&db, "web", "W1", 0);
+    for (r, order) in [
+        ("app", vec![a1.as_str(), a2.as_str()]),
+        ("web", vec![w1.as_str()]),
+    ] {
+        let v = do_propose(&db, repo(r), 0, &order).unwrap();
+        let seq = v.proposal.unwrap().seq;
+        let scope = repo(r);
+        db.write_txn("t", move |c, m| accept(c, m, &scope, seq))
+            .unwrap();
+    }
+    let g = view(&db, Scope::Global);
+    assert_eq!(g.entries.len(), 3);
+    // Propose W1 first: allowed (app keeps its order).
+    let g = do_propose(&db, Scope::Global, g.seq, &[&w1, &a1, &a2]).unwrap();
+    let seq = g.proposal.unwrap().seq;
+    let g = db
+        .write_txn("t", move |c, m| accept(c, m, &Scope::Global, seq))
+        .unwrap();
+    assert_eq!(uids(&g), vec![w1.clone(), a1.clone(), a2.clone()]);
+    assert!(!g.stale, "{:?}", g.stale_because);
+    // Proposing a2 before a1 is refused, naming app's queue.
+    let e = do_propose(&db, Scope::Global, g.seq, &[&a2, &a1, &w1]).unwrap_err();
+    assert!(e.to_string().contains("queue:app"), "{e}");
+    // So is moving a2 above a1.
+    let e = db
+        .write_txn("t", {
+            let a2 = a2.clone();
+            move |c, m| move_to(c, m, &Scope::Global, &a2, 0, g.seq)
+        })
+        .unwrap_err();
+    assert!(e.to_string().contains("queue:app"), "{e}");
+    // Moving w1 between them is fine.
+    let g = db
+        .write_txn("t", {
+            let w1 = w1.clone();
+            move |c, m| move_to(c, m, &Scope::Global, &w1, 1, g.seq)
+        })
+        .unwrap();
+    assert_eq!(uids(&g), vec![a1.clone(), w1.clone(), a2.clone()]);
+
+    // Reordering app's own queue flows into the global view, keeping the interleaving.
+    let v = view(&db, repo("app"));
+    let v = db
+        .write_txn("t", {
+            let a2 = a2.clone();
+            move |c, m| move_to(c, m, &repo("app"), &a2, 0, v.seq)
+        })
+        .unwrap();
+    assert_eq!(uids(&v), vec![a2.clone(), a1.clone()]);
+    let g = view(&db, Scope::Global);
+    assert_eq!(uids(&g), vec![a2.clone(), w1, a1.clone()]);
+    assert!(
+        g.stale,
+        "a repo's reorder marks the global queue out of date"
+    );
+    assert!(g.stale_because.iter().all(|r| r.why == StaleWhy::Reordered));
+
+    let all = db.read(show_all).unwrap();
+    assert_eq!(all.queues.len(), 2);
+    assert_eq!(all.global.entries.len(), 3);
+}
+
+#[test]
+fn the_prompt_names_every_entry_its_facts_the_pins_and_the_command() {
+    let db = db();
+    let (_, p1, s1) = plan_in(&db, "app", "One", 1);
+    task_under(&db, "task:x", &s1[0]);
+    let (_, p2, _) = plan_in(&db, "app", "Two", 0);
+    let v = db
+        .write_txn("t", {
+            let p2 = p2.clone();
+            move |c, m| pin(c, m, &repo("app"), &p2, 0)
+        })
+        .unwrap();
+    let text = db.read(|c| prompt(c, &repo("app"))).unwrap();
+    for uid in [&p1, &p2] {
+        assert!(text.contains(uid.as_str()), "{text}");
+    }
+    assert!(text.contains("steps 0/1 done"), "{text}");
+    assert!(text.contains("1 open"), "{text}");
+    assert!(
+        text.contains(&format!("{p2} at 2")) || text.contains(&format!("{p2} at 1")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("jkb queue propose --repo app --against {}", v.seq)),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_scope_names_exactly_one_queue() {
+    assert!(Scope::of(None, false).is_err());
+    assert!(Scope::of(Some("app"), true).is_err());
+    assert!(Scope::of(Some("a/b"), false).is_err());
+    assert!(Scope::of(Some("*"), false).is_err());
+    assert_eq!(Scope::of(None, true).unwrap().uid(), "queue:*");
+    assert_eq!(Scope::of(Some("app"), false).unwrap().uid(), "queue:app");
+}
+
+// -------------------------------------------------------------------------------------------------
+// The pure rules
+// -------------------------------------------------------------------------------------------------
+
+#[test]
+fn keys_between_the_ends_and_spread_are_well_formed_and_ascending() {
+    assert_eq!(key_between(None, None).as_deref(), Some("V"));
+    assert_eq!(key_between(Some("V"), Some("V")), None);
+    assert_eq!(key_between(Some("W"), Some("V")), None);
+    assert_eq!(
+        key_between(Some("V0"), None),
+        None,
+        "a trailing zero is no key"
+    );
+    let s = spread(500);
+    assert!(s.iter().all(|k| is_key(k)));
+    assert!(s.windows(2).all(|w| w[0] < w[1]));
+    let mut keys = vec![Some("V".to_owned()), None, None, Some("W".to_owned())];
+    assign_keys(&mut keys, 2);
+    let k: Vec<String> = keys.into_iter().flatten().collect();
+    assert_eq!(k.len(), 4);
+    assert!(k.windows(2).all(|w| w[0] < w[1]), "{k:?}");
+    // No room between equal keys: everything is respread, in order.
+    let mut keys = vec![Some("V".to_owned()), None, Some("V".to_owned())];
+    assign_keys(&mut keys, 1);
+    let k: Vec<String> = keys.into_iter().flatten().collect();
+    assert!(k.windows(2).all(|w| w[0] < w[1]), "{k:?}");
+}
+
+#[test]
+fn merge_keeps_pins_fills_the_proposal_and_appends_what_it_left_out() {
+    let cur: Vec<(String, bool)> = ["a", "b", "c", "d", "e"]
+        .iter()
+        .enumerate()
+        .map(|(i, u)| ((*u).to_owned(), i == 1))
+        .collect();
+    let out = merge(&cur, &["e".to_owned(), "a".to_owned()]);
+    let names: Vec<&str> = out.iter().map(|&i| cur[i].0.as_str()).collect();
+    assert_eq!(names, vec!["e", "b", "a", "c", "d"]);
+}
+
+fn key_strategy() -> impl Strategy<Value = String> {
+    "[0-9A-Za-z]{0,5}[1-9A-Za-z]"
+}
+
+/// Repo orders over disjoint uids, and slots drawn from them (some stale, some repeated, some of
+/// entries no repo holds).
+/// Repo orders, and stored global slots `(uid, repo)`.
+type World = (BTreeMap<String, Vec<String>>, Vec<(String, String)>);
+
+fn world_strategy() -> impl Strategy<Value = World> {
+    prop::collection::vec(0usize..6, 1..4).prop_flat_map(|sizes| {
+        let repos: BTreeMap<String, Vec<String>> = sizes
+            .iter()
+            .enumerate()
+            .map(|(r, n)| {
+                (
+                    format!("r{r}"),
+                    (0..*n).map(|i| format!("r{r}-{i}")).collect(),
+                )
+            })
+            .collect();
+        let pool: Vec<(String, String)> = repos
+            .iter()
+            .flat_map(|(r, o)| o.iter().map(move |u| (u.clone(), r.clone())))
+            .chain(std::iter::once(("gone".to_owned(), "r0".to_owned())))
+            .collect();
+        let slots = prop::collection::vec(prop::sample::select(pool), 0..12);
+        (Just(repos), slots)
+    })
+}
+
+proptest! {
+    #[test]
+    fn a_key_between_two_keys_is_strictly_between(a in key_strategy(), b in key_strategy()) {
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        prop_assume!(lo != hi);
+        let k = key_between(Some(&lo), Some(&hi)).unwrap();
+        prop_assert!(is_key(&k));
+        prop_assert!(lo < k && k < hi, "{lo} < {k} < {hi}");
+        let after = key_between(Some(&hi), None).unwrap();
+        prop_assert!(is_key(&after) && hi < after);
+        let before = key_between(None, Some(&lo)).unwrap();
+        prop_assert!(is_key(&before) && before < lo);
+    }
+
+    /// For any order, pin set and proposal over the same entries, the merge is a permutation of
+    /// them and every pinned entry is where it was.
+    #[test]
+    fn merge_is_a_permutation_with_every_pin_in_place(
+        pins in prop::collection::vec(any::<bool>(), 0..12),
+        picks in prop::collection::vec(0usize..14, 0..20),
+    ) {
+        let cur: Vec<(String, bool)> = pins.iter().enumerate().map(|(i, p)| (format!("e{i}"), *p)).collect();
+        let proposal: Vec<String> = picks.iter().map(|i| format!("e{i}")).collect();
+        let out = merge(&cur, &proposal);
+        let mut sorted = out.clone();
+        sorted.sort_unstable();
+        prop_assert_eq!(sorted, (0..cur.len()).collect::<Vec<_>>());
+        for (i, (_, pinned)) in cur.iter().enumerate() {
+            if *pinned {
+                prop_assert_eq!(out[i], i);
+            }
+        }
+    }
+
+    /// The global order, restricted to any one repo, is that repo's order, and it holds every
+    /// entry of every repo once — whatever the stored slots say.
+    #[test]
+    fn the_interleaving_keeps_every_repos_order((repos, slots) in world_strategy()) {
+        let placed = interleave(&slots, &repos);
+        let all: Vec<&String> = placed.iter().map(|p| &p.uid).collect();
+        let unique: HashSet<&String> = all.iter().copied().collect();
+        prop_assert_eq!(unique.len(), all.len());
+        prop_assert_eq!(all.len(), repos.values().map(Vec::len).sum::<usize>());
+        for (r, o) in &repos {
+            let mine: Vec<String> = placed.iter().filter(|p| &p.repo == r).map(|p| p.uid.clone()).collect();
+            prop_assert_eq!(&mine, o);
+        }
+        let named: Vec<(String, String)> = placed.iter().map(|p| (p.uid.clone(), p.repo.clone())).collect();
+        prop_assert!(order::breaks_repo_order(&named, &repos).is_none());
+    }
+
+    /// A global merge, refilled, keeps the invariant too: what accept stores.
+    #[test]
+    fn a_refilled_global_merge_keeps_every_repos_order(
+        (repos, _) in world_strategy(),
+        pins in prop::collection::vec(any::<bool>(), 0..20),
+        shuffle in Just(()).prop_perturb(|(), mut rng| rng.next_u64()),
+    ) {
+        let flat: Vec<(String, String)> = repos.iter().flat_map(|(r, o)| o.iter().map(move |u| (u.clone(), r.clone()))).collect();
+        let cur: Vec<(String, bool)> = flat.iter().enumerate().map(|(i, (u, _))| (u.clone(), pins.get(i).copied().unwrap_or(false))).collect();
+        let mut proposal: Vec<String> = flat.iter().map(|(u, _)| u.clone()).collect();
+        let n = proposal.len();
+        if n > 1 {
+            let mut s = shuffle;
+            for i in (1..n).rev() {
+                s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                proposal.swap(i, usize::try_from(s % (i as u64 + 1)).unwrap_or(0));
+            }
+        }
+        let perm = merge(&cur, &proposal);
+        let slots: Vec<(String, String)> = perm.iter().map(|&i| flat[i].clone()).collect();
+        let placed = interleave(&slots, &repos);
+        for (r, o) in &repos {
+            let mine: Vec<String> = placed.iter().filter(|p| &p.repo == r).map(|p| p.uid.clone()).collect();
+            prop_assert_eq!(&mine, o);
+        }
+        prop_assert_eq!(placed.len(), flat.len());
+        prop_assert!(placed.iter().all(|p| p.slot.is_some()), "every merged entry is placed");
+    }
+}

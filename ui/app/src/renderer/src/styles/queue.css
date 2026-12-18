@@ -1,0 +1,168 @@
+/* The Queue tab: the bar, then the queue's body, which scrolls under it. Each entry is one grid row:
+ * place, marks, kind, the title cut to one line, progress and actions, then the reason and facts on a
+ * second line. */
+
+.queue-tab {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.queue-bar {
+  flex: none;
+}
+
+.queue-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--space-2) var(--space-4) var(--space-6);
+}
+
+.queue-notice {
+  margin: var(--space-2) 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius);
+  background: var(--accent-proposed-soft);
+  font-size: var(--text-sm);
+}
+
+.queue-stale {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin: var(--space-2) 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius);
+  background: var(--accent-proposed-soft);
+  font-size: var(--text-sm);
+}
+
+.queue-stale-why {
+  flex: 1;
+  min-width: 0;
+}
+
+.queue-proposal {
+  margin: var(--space-2) 0 var(--space-4);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+}
+
+.queue-diff,
+.queue-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.queue-diff > li {
+  display: grid;
+  grid-template-columns: 2.5em 3.5em minmax(0, 1fr) minmax(0, 1.5fr);
+  gap: var(--space-2);
+  align-items: baseline;
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.queue-row {
+  display: grid;
+  grid-template-columns: 2.5em auto 3em minmax(0, 1fr) auto auto;
+  grid-template-areas:
+    "pos marks kind title progress actions"
+    ". . . reason reason reason"
+    "steps steps steps steps steps steps";
+  column-gap: var(--space-2);
+  row-gap: var(--space-1);
+  align-items: center;
+  padding: var(--space-2) 0;
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.queue-row[data-here="false"] {
+  color: var(--ink-muted);
+}
+
+.queue-row > .queue-pos {
+  grid-area: pos;
+}
+
+.queue-pos {
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-muted);
+  text-align: right;
+}
+
+.queue-marks {
+  grid-area: marks;
+  display: inline-flex;
+  gap: var(--space-1);
+  font-size: var(--text-xs);
+}
+
+.queue-pin {
+  color: var(--accent-approved);
+}
+
+.queue-moved[data-dir="up"] {
+  color: var(--accent-implemented);
+}
+
+.queue-moved[data-dir="down"] {
+  color: var(--alert);
+}
+
+.queue-moved[data-dir="new"] {
+  color: var(--accent-proposed);
+}
+
+.queue-kind {
+  grid-area: kind;
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+}
+
+.queue-row > .queue-title {
+  grid-area: title;
+}
+
+.queue-title {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: left;
+}
+
+.queue-progress {
+  grid-area: progress;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+}
+
+.queue-actions {
+  grid-area: actions;
+  display: inline-flex;
+  gap: var(--space-1);
+}
+
+.queue-row > .queue-reason {
+  grid-area: reason;
+  display: flex;
+  gap: var(--space-3);
+  min-width: 0;
+  font-size: var(--text-sm);
+}
+
+.queue-facts,
+.queue-repo {
+  font-size: var(--text-xs);
+}
+
+.queue-steps {
+  grid-area: steps;
+  margin: var(--space-1) 0 0 5.5em;
+}

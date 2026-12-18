@@ -112,7 +112,7 @@ test("the window opens on Sessions, with the tabs in order of use", { skip }, as
   // container is stopped).
   assert.deepEqual(
     await page.locator('.tablist [role="tab"]').evaluateAll((tabs) => tabs.map((t) => t.id)),
-    ["tab-sessions", "tab-design", "tab-code", "tab-shells", "tab-setup"],
+    ["tab-sessions", "tab-queue", "tab-design", "tab-code", "tab-shells", "tab-setup"],
   );
   assert.equal(await page.getByRole("tab", { name: "Sessions", exact: true }).getAttribute("aria-selected"), "true");
 });
@@ -142,6 +142,7 @@ for (const [id, label] of [
 for (const [id, label] of [
   ["design", "Design"],
   ["code", "Code"],
+  ["queue", "Queue"],
   ["sessions", "Sessions"],
 ]) {
   test(`the ${label} tab opens its pane`, { skip }, async () => {
@@ -180,6 +181,7 @@ for (const { id, label, section, root, region, headers, tallIn = region, by } of
   { id: "setup", label: "Container", section: "container", root: ".container-tab", region: ".container-body", headers: [".container-tab > .design-bar"] },
   { id: "sessions", label: "Sessions", root: ".sessions-tab", region: ".sessions-list", headers: [".sessions-tab > .design-bar"] },
   { id: "code", label: "Code", root: ".code-tab", region: ".code-files", headers: [".code-tab > .design-bar", ".code-files > .pane-bar"] },
+  { id: "queue", label: "Queue", root: ".queue-tab", region: ".queue-body", headers: [".queue-tab > .design-bar"] },
 ]) {
   const how = by === undefined ? "to the end" : `${by}px within ${tallIn}`;
   const what = section === undefined ? `the ${label} tab` : `Setup's ${label} section`;

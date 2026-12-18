@@ -37,6 +37,7 @@ pub mod ns;
 pub mod nstype;
 pub mod placement;
 pub mod query;
+pub mod queue;
 pub mod removal;
 pub mod reviews;
 pub mod roles;

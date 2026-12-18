@@ -3,11 +3,12 @@
 // Pure (no React, no DOM), so the shell's navigation rules are tested without a window.
 //
 // The order is the order of use (the shell design, "Five tabs, in order of use, and Setup"):
-// Sessions · Design · Code · Shells · Setup, and the app opens on Sessions. Code is its own tab,
-// after Design (the Code tab design, "A Code tab, read-only, after Design"). Workflows and Container
-// are the two sections of Setup, not tabs.
+// Sessions · Queue · Design · Code · Shells · Setup, and the app opens on Sessions. The work queue
+// is right after Sessions: the operator starts work from it (the work queue design). Code is its own
+// tab, after Design (the Code tab design, "A Code tab, read-only, after Design"). Workflows and
+// Container are the two sections of Setup, not tabs.
 
-export type TabId = "sessions" | "design" | "code" | "shells" | "setup";
+export type TabId = "sessions" | "queue" | "design" | "code" | "shells" | "setup";
 
 export interface TabSpec {
   readonly id: TabId;
@@ -26,6 +27,14 @@ export const TABS: readonly TabSpec[] = [
     // side panel, and the timeline is reached by its *Timeline* link.
     summary: "Drive one Claude Code session: its terminal, the tasks it holds, its run requests, and who it acts as.",
     decision: "The Sessions tab is the session workspace, and the Executions tab folds into it",
+  },
+  {
+    id: "queue",
+    label: "Queue",
+    // The work manager (operator, 2026-12-17): each repository's plans and Open work tasks in the
+    // order to work them, which is also the roadmap. Claude proposes the order; the operator decides.
+    summary: "The work queue: each repository's plans and backlog tasks in the order to work them, ranked by Claude with a reason each, decided by you, started with Execute.",
+    decision: "The work queue: Claude proposes an order, the operator decides",
   },
   {
     id: "design",

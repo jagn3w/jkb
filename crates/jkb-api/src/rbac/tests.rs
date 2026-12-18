@@ -2774,3 +2774,87 @@ fn only_the_operator_chooses_a_sessions_strategy_and_the_sessions_filings_run_it
     }
     assert_eq!(chosen(&kb), None);
 }
+
+/// The work queue: Claude proposes (the design permission, never a caller held to one task); only
+/// the operator accepts, rejects, pins, unpins and moves; anyone may read it and its prompt.
+#[test]
+fn queue_proposals_are_claudes_and_decisions_the_operators() {
+    let kb = Kb::new();
+    crate::test_repo::know(&kb.db, &["app"]);
+    let plan = kb
+        .db
+        .write_txn("t", |c, m| {
+            let d = jkb_core::design::create(
+                c,
+                m,
+                "app",
+                "Queue",
+                "Body.",
+                &jkb_core::design::Author::operator(),
+            )?
+            .uid;
+            Ok(jkb_core::design::plan::create(c, m, &d, "Ship", &[])?.uid)
+        })
+        .unwrap();
+    let a = add(&kb.op, "task a");
+    let (_, designer) = grant(&kb.op, "designer", None, "d");
+    let (_, scoped) = grant(&kb.op, "coordinator", Some(&a), "c");
+    let (_, worker) = grant(&kb.op, "implementer", Some(&a), "i");
+    let d = kb.as_token(&designer);
+
+    for reader in [&d, &kb.as_token(&worker)] {
+        ok(reader, json!({ "op": "queue.show", "repo": "app" }));
+        ok(reader, json!({ "op": "queue.show" }));
+        match ok(reader, json!({ "op": "queue.prompt", "repo": "app" })) {
+            Response::QueuePrompt { prompt } => assert!(prompt.contains(&plan), "{prompt}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    let propose = json!({ "op": "queue.propose", "repo": "app", "against": 0,
+                          "entries": [{ "uid": plan, "reason": "the only plan" }] });
+    let e = refused(&kb.as_token(&scoped), propose.clone());
+    assert!(e.message.contains("no one task owns"), "{e:?}");
+    let seq = match ok(&d, propose) {
+        Response::Queue { queue } => {
+            assert!(!queue.proposal.as_ref().unwrap().by.is_empty());
+            queue.proposal.unwrap().seq
+        }
+        other => panic!("{other:?}"),
+    };
+    for decision in [
+        json!({ "op": "queue.accept", "repo": "app", "proposal": seq }),
+        json!({ "op": "queue.reject", "repo": "app", "proposal": seq }),
+        json!({ "op": "queue.pin", "repo": "app", "uid": plan, "expected": seq }),
+        json!({ "op": "queue.unpin", "repo": "app", "uid": plan, "expected": seq }),
+        json!({ "op": "queue.move", "repo": "app", "uid": plan, "to": 0, "expected": seq }),
+        json!({ "op": "queue.move", "global": true, "uid": plan, "to": 0, "expected": 0 }),
+    ] {
+        for who in [&d, &kb.as_token(&scoped), &kb.as_token(&worker)] {
+            let e = refused(who, decision.clone());
+            assert!(e.message.contains("operator"), "{decision}: {e:?}");
+        }
+    }
+    match ok(
+        &kb.op,
+        json!({ "op": "queue.accept", "repo": "app", "proposal": seq }),
+    ) {
+        Response::Queue { queue } => {
+            assert_eq!(queue.entries[0].uid, plan);
+            assert_eq!(queue.entries[0].reason, "the only plan");
+            assert!(queue.proposal.is_none());
+        }
+        other => panic!("{other:?}"),
+    }
+    let e = call(
+        &kb.op,
+        json!({ "op": "queue.accept", "repo": "app", "proposal": seq }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Stale, "{e:?}");
+    let e = call(
+        &kb.op,
+        json!({ "op": "queue.show", "repo": "app", "global": true }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+}

@@ -31,12 +31,14 @@ import type { Placement } from "./terminal/state";
 import { TerminalProvider } from "./terminal/TerminalProvider";
 import { CodeTab } from "./tabs/CodeTab";
 import { DesignTab } from "./tabs/DesignTab";
+import { QueueTab } from "./tabs/QueueTab";
 import { SessionsTab } from "./tabs/SessionsTab";
 import { SetupTab } from "./tabs/SetupTab";
 import { ShellsTab } from "./tabs/ShellsTab";
 
 const PANES: Record<TabId, () => React.JSX.Element> = {
   sessions: SessionsTab,
+  queue: QueueTab,
   design: DesignTab,
   code: CodeTab,
   shells: ShellsTab,

@@ -46,7 +46,7 @@
         "name": "operator",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -78,7 +78,7 @@
             "name": "workflow"
           },
           {
-            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources.",
+            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources; propose a work queue's order.",
             "name": "design"
           },
           {
@@ -98,7 +98,7 @@
             "name": "exec_request"
           },
           {
-            "describe": "The operator's own: choose and define strategies, for a task or a session's work, register the role a session acts as, edit agent templates, map agent types, rotate the container credential, rename sessions, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, and approve, decline, refuse, run and finish run requests.",
+            "describe": "The operator's own: choose and define strategies, for a task or a session's work, register the role a session acts as, edit agent templates, map agent types, rotate the container credential, rename sessions, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, accept, reject, pin and move work-queue entries, and approve, decline, refuse, run and finish run requests.",
             "name": "admin"
           },
           {
@@ -151,7 +151,7 @@
         "name": "coordinator",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -179,7 +179,7 @@
             "name": "workflow"
           },
           {
-            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources.",
+            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources; propose a work queue's order.",
             "name": "design"
           },
           {
@@ -231,7 +231,7 @@
         "name": "designer",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -247,7 +247,7 @@
             "name": "workflow"
           },
           {
-            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources.",
+            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources; propose a work queue's order.",
             "name": "design"
           },
           {
@@ -282,7 +282,7 @@
         "name": "implementer",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -328,7 +328,7 @@
         "name": "reviewer",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -375,7 +375,7 @@
         "name": "systemic_reviewer",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -510,7 +510,7 @@
         "name": "operator",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -542,7 +542,7 @@
             "name": "workflow"
           },
           {
-            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources.",
+            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources; propose a work queue's order.",
             "name": "design"
           },
           {
@@ -562,7 +562,7 @@
             "name": "exec_request"
           },
           {
-            "describe": "The operator's own: choose and define strategies, for a task or a session's work, register the role a session acts as, edit agent templates, map agent types, rotate the container credential, rename sessions, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, and approve, decline, refuse, run and finish run requests.",
+            "describe": "The operator's own: choose and define strategies, for a task or a session's work, register the role a session acts as, edit agent templates, map agent types, rotate the container credential, rename sessions, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, accept, reject, pin and move work-queue entries, and approve, decline, refuse, run and finish run requests.",
             "name": "admin"
           },
           {
@@ -617,7 +617,7 @@
         "name": "coordinator",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -641,7 +641,7 @@
             "name": "workflow"
           },
           {
-            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources.",
+            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources; propose a work queue's order.",
             "name": "design"
           },
           {
@@ -693,7 +693,7 @@
         "name": "designer",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -709,7 +709,7 @@
             "name": "workflow"
           },
           {
-            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources.",
+            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources; propose a work queue's order.",
             "name": "design"
           },
           {
@@ -744,7 +744,7 @@
         "name": "implementer",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -790,7 +790,7 @@
         "name": "reviewer",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -837,7 +837,7 @@
         "name": "systemic_reviewer",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -973,7 +973,7 @@
         "name": "operator",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -1005,7 +1005,7 @@
             "name": "workflow"
           },
           {
-            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources.",
+            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources; propose a work queue's order.",
             "name": "design"
           },
           {
@@ -1025,7 +1025,7 @@
             "name": "exec_request"
           },
           {
-            "describe": "The operator's own: choose and define strategies, for a task or a session's work, register the role a session acts as, edit agent templates, map agent types, rotate the container credential, rename sessions, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, and approve, decline, refuse, run and finish run requests.",
+            "describe": "The operator's own: choose and define strategies, for a task or a session's work, register the role a session acts as, edit agent templates, map agent types, rotate the container credential, rename sessions, reclaim work, break leases, waive reviews, record what ran on the host, remove items, move namespaces, compact the queue and designs, start and resolve design threads, approve selections, retire and restore designs, accept, reject, pin and move work-queue entries, and approve, decline, refuse, run and finish run requests.",
             "name": "admin"
           },
           {
@@ -1076,7 +1076,7 @@
         "name": "coordinator",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -1100,7 +1100,7 @@
             "name": "workflow"
           },
           {
-            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources.",
+            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources; propose a work queue's order.",
             "name": "design"
           },
           {
@@ -1152,7 +1152,7 @@
         "name": "designer",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -1168,7 +1168,7 @@
             "name": "workflow"
           },
           {
-            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources.",
+            "describe": "Write design documents: create, move, split, edit and stage them and their parts, apply changes, reply to threads, and record plans, prompts, targets and sources; propose a work queue's order.",
             "name": "design"
           },
           {
@@ -1203,7 +1203,7 @@
         "name": "implementer",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -1249,7 +1249,7 @@
         "name": "reviewer",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {
@@ -1296,7 +1296,7 @@
         "name": "systemic_reviewer",
         "ops": [
           {
-            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, leases, removals and its own run requests; and bind an attested agent to its task.",
+            "describe": "Read the knowledge base: tasks, items, namespaces, views, history, designs, workflows, roles, timelines, work queues, leases, removals and its own run requests; and bind an attested agent to its task.",
             "name": "read"
           },
           {

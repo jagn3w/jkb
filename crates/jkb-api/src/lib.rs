@@ -39,6 +39,7 @@ pub mod items;
 pub mod kb;
 pub mod namespaces;
 pub mod prs;
+pub mod queue;
 pub mod rbac;
 pub mod removals;
 pub mod review;
@@ -1699,6 +1700,109 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         of: Vec<String>,
     },
+    /// A work queue as it reads now ([`jkb_core::queue::show`]): a repo's (`repo`), the global one
+    /// (`global`), or with neither, every queue ([`queue::Queues`]).
+    #[serde(rename = "queue.show")]
+    QueueShow {
+        /// This repo's queue.
+        #[serde(default)]
+        repo: Option<String>,
+        /// The global queue.
+        #[serde(default)]
+        global: bool,
+    },
+    /// The ranking prompt for a queue ([`jkb_core::queue::prompt`]): built here, never in a client.
+    #[serde(rename = "queue.prompt")]
+    QueuePrompt {
+        /// This repo's queue.
+        #[serde(default)]
+        repo: Option<String>,
+        /// The global queue.
+        #[serde(default)]
+        global: bool,
+    },
+    /// Record a proposed order for a queue ([`jkb_core::queue::propose`]); changes no order.
+    #[serde(rename = "queue.propose")]
+    QueuePropose {
+        /// This repo's queue.
+        #[serde(default)]
+        repo: Option<String>,
+        /// The global queue.
+        #[serde(default)]
+        global: bool,
+        /// The queue's version the proposal was made against.
+        against: u64,
+        /// The proposed order, each with its reason.
+        entries: Vec<queue::ProposedEntry>,
+    },
+    /// Accept a queue's pending proposal, by its seq ([`jkb_core::queue::accept`]).
+    #[serde(rename = "queue.accept")]
+    QueueAccept {
+        /// This repo's queue.
+        #[serde(default)]
+        repo: Option<String>,
+        /// The global queue.
+        #[serde(default)]
+        global: bool,
+        /// The proposal read.
+        proposal: u64,
+    },
+    /// Reject a queue's pending proposal, by its seq ([`jkb_core::queue::reject`]).
+    #[serde(rename = "queue.reject")]
+    QueueReject {
+        /// This repo's queue.
+        #[serde(default)]
+        repo: Option<String>,
+        /// The global queue.
+        #[serde(default)]
+        global: bool,
+        /// The proposal read.
+        proposal: u64,
+    },
+    /// Pin a queue entry where it is ([`jkb_core::queue::pin`]).
+    #[serde(rename = "queue.pin")]
+    QueuePin {
+        /// This repo's queue.
+        #[serde(default)]
+        repo: Option<String>,
+        /// The global queue.
+        #[serde(default)]
+        global: bool,
+        /// The entry.
+        uid: String,
+        /// The queue's version read.
+        expected: u64,
+    },
+    /// Unpin a queue entry ([`jkb_core::queue::unpin`]).
+    #[serde(rename = "queue.unpin")]
+    QueueUnpin {
+        /// This repo's queue.
+        #[serde(default)]
+        repo: Option<String>,
+        /// The global queue.
+        #[serde(default)]
+        global: bool,
+        /// The entry.
+        uid: String,
+        /// The queue's version read.
+        expected: u64,
+    },
+    /// Move a queue entry to a position, pinning it there ([`jkb_core::queue::move_to`]).
+    #[serde(rename = "queue.move")]
+    QueueMove {
+        /// This repo's queue.
+        #[serde(default)]
+        repo: Option<String>,
+        /// The global queue.
+        #[serde(default)]
+        global: bool,
+        /// The entry.
+        uid: String,
+        /// Its new position, from 0.
+        to: usize,
+        /// The queue's version read.
+        expected: u64,
+    },
     /// Any item's details ([`items::show`]).
     #[serde(rename = "item.show")]
     ItemShow {
@@ -2431,6 +2535,14 @@ impl Request {
         "kb.health",
         "task.staging",
         "task.unplanned",
+        "queue.show",
+        "queue.prompt",
+        "queue.propose",
+        "queue.accept",
+        "queue.reject",
+        "queue.pin",
+        "queue.unpin",
+        "queue.move",
         "item.show",
         "item.rm",
         "kb.related",
@@ -2600,6 +2712,14 @@ impl Request {
             Self::KbHealth {} => "kb.health",
             Self::TaskStaging { .. } => "task.staging",
             Self::TaskUnplanned { .. } => "task.unplanned",
+            Self::QueueShow { .. } => "queue.show",
+            Self::QueuePrompt { .. } => "queue.prompt",
+            Self::QueuePropose { .. } => "queue.propose",
+            Self::QueueAccept { .. } => "queue.accept",
+            Self::QueueReject { .. } => "queue.reject",
+            Self::QueuePin { .. } => "queue.pin",
+            Self::QueueUnpin { .. } => "queue.unpin",
+            Self::QueueMove { .. } => "queue.move",
             Self::ItemShow { .. } => "item.show",
             Self::ItemRm { .. } => "item.rm",
             Self::KbRelated { .. } => "kb.related",
@@ -2670,6 +2790,8 @@ impl Request {
             | Self::TaskClaims { .. }
             | Self::TaskStaging { .. }
             | Self::TaskUnplanned { .. }
+            | Self::QueueShow { .. }
+            | Self::QueuePrompt { .. }
             | Self::ItemShow { .. }
             | Self::KbRelated { .. }
             | Self::KbBlobs { .. }
@@ -2840,6 +2962,12 @@ impl Request {
             | Self::ExecDecline { .. }
             | Self::ExecRefuse { .. }
             | Self::ExecFinish { .. }
+            | Self::QueuePropose { .. }
+            | Self::QueueAccept { .. }
+            | Self::QueueReject { .. }
+            | Self::QueuePin { .. }
+            | Self::QueueUnpin { .. }
+            | Self::QueueMove { .. }
             | Self::ExecOutput { .. } => false,
         }
     }
@@ -3285,6 +3413,22 @@ pub enum Response {
         #[serde(flatten)]
         list: tasks::UnplannedList,
     },
+    /// One work queue: `queue.show` naming one, and every `queue.*` write.
+    Queue {
+        /// The queue as it reads now.
+        queue: Box<queue::QueueView>,
+    },
+    /// Every work queue: `queue.show` naming none.
+    Queues {
+        /// The global queue and each repo's.
+        #[serde(flatten)]
+        queues: Box<queue::Queues>,
+    },
+    /// A `queue.prompt`.
+    QueuePrompt {
+        /// The ranking prompt.
+        prompt: String,
+    },
     /// A `task.staging`.
     StagingTasks {
         /// The tasks.
@@ -3718,6 +3862,9 @@ impl Response {
             Self::GrepHits { answer } => answer.truncated,
             // Capped per repo, and each repo's count says how many there are in all.
             Self::Unplanned { .. }
+            | Self::Queue { .. }
+            | Self::Queues { .. }
+            | Self::QueuePrompt { .. }
             | Self::Created { .. }
             | Self::Sent { .. }
             | Self::Messages { .. }
@@ -3899,6 +4046,9 @@ impl Response {
             | Self::Task { .. }
             | Self::StagingTasks { .. }
             | Self::Unplanned { .. }
+            | Self::Queue { .. }
+            | Self::Queues { .. }
+            | Self::QueuePrompt { .. }
             | Self::Related { .. }
             | Self::Blobs { .. }
             | Self::Versions { .. }
@@ -6152,6 +6302,98 @@ impl LocalBackend {
             Request::TaskUnplanned { repo, limit, of } => Response::Unplanned {
                 list: db.read_with(move |c| tasks::unplanned(c, repo.as_deref(), limit, &of))?,
             },
+            Request::QueueShow { repo, global } => {
+                if repo.is_none() && !global {
+                    Response::Queues {
+                        queues: Box::new(
+                            db.read_with(|c| jkb_core::queue::show_all(c).map_err(ApiError::from))?,
+                        ),
+                    }
+                } else {
+                    let scope = queue::scope(repo.as_deref(), global)?;
+                    Response::Queue {
+                        queue: Box::new(db.read_with(move |c| {
+                            jkb_core::queue::show(c, &scope).map_err(ApiError::from)
+                        })?),
+                    }
+                }
+            }
+            Request::QueuePrompt { repo, global } => {
+                let scope = queue::scope(repo.as_deref(), global)?;
+                Response::QueuePrompt {
+                    prompt: db.read_with(move |c| {
+                        jkb_core::queue::prompt(c, &scope).map_err(ApiError::from)
+                    })?,
+                }
+            }
+            Request::QueuePropose {
+                repo,
+                global,
+                against,
+                entries,
+            } => {
+                let scope = queue::scope(repo.as_deref(), global)?;
+                let by = principal.actor().principal;
+                queue_written(db.write_txn_with(actor, move |c, m| {
+                    jkb_core::queue::propose(c, m, &scope, against, entries, &by)
+                        .map_err(ApiError::from)
+                })?)
+            }
+            Request::QueueAccept {
+                repo,
+                global,
+                proposal,
+            } => {
+                let scope = queue::scope(repo.as_deref(), global)?;
+                queue_written(db.write_txn_with(actor, move |c, m| {
+                    jkb_core::queue::accept(c, m, &scope, proposal).map_err(ApiError::from)
+                })?)
+            }
+            Request::QueueReject {
+                repo,
+                global,
+                proposal,
+            } => {
+                let scope = queue::scope(repo.as_deref(), global)?;
+                queue_written(db.write_txn_with(actor, move |c, m| {
+                    jkb_core::queue::reject(c, m, &scope, proposal).map_err(ApiError::from)
+                })?)
+            }
+            Request::QueuePin {
+                repo,
+                global,
+                uid,
+                expected,
+            } => {
+                let scope = queue::scope(repo.as_deref(), global)?;
+                queue_written(db.write_txn_with(actor, move |c, m| {
+                    jkb_core::queue::pin(c, m, &scope, &uid, expected).map_err(ApiError::from)
+                })?)
+            }
+            Request::QueueUnpin {
+                repo,
+                global,
+                uid,
+                expected,
+            } => {
+                let scope = queue::scope(repo.as_deref(), global)?;
+                queue_written(db.write_txn_with(actor, move |c, m| {
+                    jkb_core::queue::unpin(c, m, &scope, &uid, expected).map_err(ApiError::from)
+                })?)
+            }
+            Request::QueueMove {
+                repo,
+                global,
+                uid,
+                to,
+                expected,
+            } => {
+                let scope = queue::scope(repo.as_deref(), global)?;
+                queue_written(db.write_txn_with(actor, move |c, m| {
+                    jkb_core::queue::move_to(c, m, &scope, &uid, to, expected)
+                        .map_err(ApiError::from)
+                })?)
+            }
             Request::TaskStaging { repo, all } => {
                 let (tasks, truncated) = db.read_with(move |c| {
                     let tasks = staging::staging(c, &repo, all, &mut budget)?;
@@ -6370,6 +6612,13 @@ impl LocalBackend {
                 }
             }
         })
+    }
+}
+
+/// A `queue.*` write's answer: the queue as it reads after the write.
+fn queue_written(queue: queue::QueueView) -> Response {
+    Response::Queue {
+        queue: Box::new(queue),
     }
 }
 

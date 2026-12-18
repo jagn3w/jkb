@@ -41,11 +41,12 @@ const src = path.join(here, "..", "src", "renderer", "src");
 const { TABS, DEFAULT_TAB, SETUP_SECTIONS, DEFAULT_SETUP_SECTION, isTabId, isSetupSection, tabForKey, sectionForKey } = await load(path.join(src, "tabs.ts"));
 
 test("the tabs in order of use, opening on Sessions; Workflows and Container are Setup's sections", () => {
-  // Sessions · Design · Code · Shells · Setup (the shell design, "Five tabs, in order of use, and
-  // Setup"); Code is its own tab after Design (the Code tab design).
+  // Sessions · Queue · Design · Code · Shells · Setup (the shell design, "Five tabs, in order of use, and
+  // Setup"); the work queue right after Sessions (the work queue design); Code is its own tab after
+  // Design (the Code tab design).
   assert.deepEqual(
     TABS.map((t) => t.label),
-    ["Sessions", "Design", "Code", "Shells", "Setup"],
+    ["Sessions", "Queue", "Design", "Code", "Shells", "Setup"],
   );
   assert.equal(DEFAULT_TAB, "sessions", "the app opens on Sessions");
   assert.deepEqual(SETUP_SECTIONS.map((s) => [s.id, s.label]), [["workflows", "Workflows"], ["container", "Container"]]);
@@ -57,7 +58,8 @@ test("the tabs in order of use, opening on Sessions; Workflows and Container are
 });
 
 test("arrows wrap, Home/End jump, and other keys are not tab keys", () => {
-  assert.equal(tabForKey("sessions", "ArrowRight"), "design");
+  assert.equal(tabForKey("sessions", "ArrowRight"), "queue");
+  assert.equal(tabForKey("queue", "ArrowRight"), "design");
   assert.equal(tabForKey("design", "ArrowRight"), "code");
   assert.equal(tabForKey("code", "ArrowRight"), "shells");
   assert.equal(tabForKey("shells", "ArrowRight"), "setup");
@@ -78,9 +80,10 @@ test("arrows wrap, Home/End jump, and other keys are not tab keys", () => {
 
 test("Cmd/Ctrl+1…n picks a tab by position, Sessions first, and nothing past the last", () => {
   assert.equal(tabForKey("design", "1", { mod: true }), "sessions");
-  assert.equal(tabForKey("sessions", "2", { mod: true }), "design");
-  assert.equal(tabForKey("sessions", "3", { mod: true }), "code");
-  assert.equal(tabForKey("sessions", "5", { mod: true }), "setup");
+  assert.equal(tabForKey("sessions", "2", { mod: true }), "queue");
+  assert.equal(tabForKey("sessions", "3", { mod: true }), "design");
+  assert.equal(tabForKey("sessions", "4", { mod: true }), "code");
+  assert.equal(tabForKey("sessions", "6", { mod: true }), "setup");
   assert.equal(tabForKey("sessions", String(TABS.length + 1), { mod: true }), undefined);
   assert.equal(tabForKey("design", "0", { mod: true }), undefined);
   assert.equal(tabForKey("design", "ArrowRight", { mod: true }), undefined);
@@ -212,12 +215,12 @@ test("the shell renders every tab and pane, with only the active pane shown", as
   };
   try {
     const html = render();
-    for (const id of ["sessions", "design", "code", "shells", "setup"]) {
+    for (const id of ["sessions", "queue", "design", "code", "shells", "setup"]) {
       assert.match(html, new RegExp(`role="tab"[^>]*id="tab-${id}"`), `tab ${id}`);
       assert.match(html, new RegExp(`id="pane-${id}"`), `pane ${id}`);
     }
     for (const gone of ["workflows", "container"]) assert.doesNotMatch(html, new RegExp(`id="tab-${gone}"`), `no ${gone} tab: it is a section of Setup`);
-    assert.deepEqual([...html.matchAll(/role="tab" id="tab-(\w+)"/g)].map((m) => m[1]), ["sessions", "design", "code", "shells", "setup"], "in order of use");
+    assert.deepEqual([...html.matchAll(/role="tab" id="tab-(\w+)"/g)].map((m) => m[1]), ["sessions", "queue", "design", "code", "shells", "setup"], "in order of use");
     assert.match(html, /id="tab-sessions"[^>]*aria-selected="true"/, "the window opens on Sessions");
     // The app's one hover card: once, at the root after the shell, outside every pane and scroller.
     assert.equal((html.match(/class="explain-card"/g) ?? []).length, 1, "one card for the whole app");

@@ -127,7 +127,8 @@ impl OpPermission {
         match self {
             Self::Read => {
                 "Read the knowledge base: tasks, items, namespaces, views, history, designs, \
-                 workflows, roles, timelines, leases, removals and its own run requests; and bind \
+                 workflows, roles, timelines, work queues, leases, removals and its own run \
+                 requests; and bind \
                  an attested agent to its task."
             }
             Self::Hook => {
@@ -154,7 +155,8 @@ impl OpPermission {
             }
             Self::Design => {
                 "Write design documents: create, move, split, edit and stage them and their parts, \
-                 apply changes, reply to threads, and record plans, prompts, targets and sources."
+                 apply changes, reply to threads, and record plans, prompts, targets and sources; \
+                 propose a work queue's order."
             }
             Self::DesignApprove => "Approve a part of a design, when it names this reviewer.",
             Self::Grant => "Hand out and revoke role grants, of the roles it may grant.",
@@ -172,7 +174,8 @@ impl OpPermission {
                  leases, waive reviews, record what ran on the host, remove items, move \
                  namespaces, compact the \
                  queue and designs, start and resolve design threads, approve selections, retire \
-                 and restore designs, and approve, decline, refuse, run and finish run requests."
+                 and restore designs, accept, reject, pin and move work-queue entries, and \
+                 approve, decline, refuse, run and finish run requests."
             }
             Self::EditFiles => {
                 "Edit files with the harness's editing tools (Edit, MultiEdit, Write, NotebookEdit) outside \
@@ -287,6 +290,8 @@ impl Request {
             | Self::KbHealth {}
             | Self::TaskStaging { .. }
             | Self::TaskUnplanned { .. }
+            | Self::QueueShow { .. }
+            | Self::QueuePrompt { .. }
             | Self::ItemShow { .. }
             | Self::KbRelated { .. }
             | Self::KbBlobs { .. }
@@ -405,6 +410,7 @@ impl Request {
             | Self::DesignPlanStep { .. }
             | Self::DesignPromptRecord { .. }
             | Self::DesignTarget { .. }
+            | Self::QueuePropose { .. }
             | Self::DesignSources { .. } => OpPermission::Design,
             Self::DesignApprove { .. }
             | Self::DesignApproveChange { .. }
@@ -464,6 +470,11 @@ impl Request {
             | Self::ExecDecline { .. }
             | Self::ExecRefuse { .. }
             | Self::ExecFinish { .. }
+            | Self::QueueAccept { .. }
+            | Self::QueueReject { .. }
+            | Self::QueuePin { .. }
+            | Self::QueueUnpin { .. }
+            | Self::QueueMove { .. }
             | Self::ExecOutput { .. } => OpPermission::Admin,
         }
     }
@@ -658,6 +669,14 @@ impl Request {
             | Self::ExecDecline { .. }
             | Self::ExecRefuse { .. }
             | Self::ExecFinish { .. }
+            | Self::QueueShow { .. }
+            | Self::QueuePrompt { .. }
+            | Self::QueuePropose { .. }
+            | Self::QueueAccept { .. }
+            | Self::QueueReject { .. }
+            | Self::QueuePin { .. }
+            | Self::QueueUnpin { .. }
+            | Self::QueueMove { .. }
             | Self::ExecOutput { .. } => None,
         }
     }
@@ -783,6 +802,12 @@ impl Request {
             | Self::ExecDecline { .. }
             | Self::ExecRefuse { .. }
             | Self::ExecFinish { .. }
+            | Self::QueuePropose { .. }
+            | Self::QueueAccept { .. }
+            | Self::QueueReject { .. }
+            | Self::QueuePin { .. }
+            | Self::QueueUnpin { .. }
+            | Self::QueueMove { .. }
             | Self::ExecOutput { .. } => Target::Shared,
             // An approval is held to the reviewer the span names by the engine (`design::approve`),
             // and is how a mapped `reviewer` subagent — attested, so held to one task for shared
@@ -827,6 +852,8 @@ impl Request {
             | Self::KbHealth {}
             | Self::TaskStaging { .. }
             | Self::TaskUnplanned { .. }
+            | Self::QueueShow { .. }
+            | Self::QueuePrompt { .. }
             | Self::ItemShow { .. }
             | Self::KbRelated { .. }
             | Self::KbBlobs { .. }

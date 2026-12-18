@@ -211,6 +211,12 @@ const SAMPLES = {
   "full.command": [["git push origin task/parser"]],
   "full.dir": [["/workspaces/jkb"]],
   "full.where": [["task:a", "/workspaces/jkb"], [null, "/w"]],
+  "queue.moved": [["up", 2], ["down", 1], ["new", 0]],
+  "queue.kind": [["plan"], ["task"]],
+  "queue.progress": [[1, 3], [0, 1]],
+  "queue.facts": [[2, 1, 3, "on 2026-12-01"], [0, 0, 1, "at an unknown time"]],
+  "queue.proposal": [["claude"]],
+  "queue.diffMove": [["up", 2, 3], ["down", 1, 1], ["same", 0, 4]],
 };
 
 /** Every explanation the module can say, by key. */

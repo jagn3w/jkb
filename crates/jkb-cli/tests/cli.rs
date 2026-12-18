@@ -7711,3 +7711,106 @@ fn the_review_coordinators_filing_command_files_in_the_repos_triage_step() {
         "{shown}"
     );
 }
+
+/// `jkb queue`: show, propose (by `--entry`), accept and move round-trip through the ops, `--json`
+/// answering the queue's wire shape, and the prompt naming the command that submits an order.
+#[test]
+fn the_work_queue_round_trips_show_propose_accept_and_move() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = jkb(&db).arg("--json").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let design = json(&["design", "create", "Queued", "--repo", "t"])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let one = json(&["design", "plan", "create", &design, "First"])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let two = json(&["design", "plan", "create", &design, "Second"])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let shown = json(&["queue", "show", "--repo", "t"]);
+    assert_eq!(shown["repo"], "t", "{shown}");
+    assert_eq!(shown["seq"], 0);
+    assert_eq!(shown["stale"], true);
+    assert_eq!(shown["entries"].as_array().unwrap().len(), 2, "{shown}");
+    assert_eq!(shown["entries"][0]["unranked"], true);
+
+    let prompt = jkb(&db)
+        .args(["queue", "prompt", "--repo", "t"])
+        .output()
+        .unwrap();
+    let prompt = String::from_utf8(prompt.stdout).unwrap();
+    assert!(
+        prompt.contains("jkb queue propose --repo t --against 0"),
+        "{prompt}"
+    );
+
+    let proposed = json(&[
+        "queue",
+        "propose",
+        "--repo",
+        "t",
+        "--against",
+        "0",
+        "--entry",
+        &format!("{two}=unblocks the first"),
+        "--entry",
+        &format!("{one}=smaller"),
+    ]);
+    let seq = proposed["proposal"]["seq"].as_u64().unwrap();
+    assert_eq!(
+        proposed["entries"][0]["uid"],
+        one.as_str(),
+        "no order change yet"
+    );
+    let accepted = json(&[
+        "queue",
+        "accept",
+        "--repo",
+        "t",
+        "--proposal",
+        &seq.to_string(),
+    ]);
+    assert_eq!(accepted["entries"][0]["uid"], two.as_str(), "{accepted}");
+    assert_eq!(accepted["entries"][0]["reason"], "unblocks the first");
+    assert_eq!(accepted["stale"], false, "{accepted}");
+
+    let moved = json(&["queue", "move", &one, "--repo", "t", "--to", "1"]);
+    assert_eq!(moved["entries"][0]["uid"], one.as_str(), "{moved}");
+    assert_eq!(moved["entries"][0]["pinned"], true);
+
+    jkb(&db)
+        .args([
+            "queue",
+            "accept",
+            "--repo",
+            "t",
+            "--proposal",
+            &seq.to_string(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no pending proposal"));
+
+    let text = jkb(&db)
+        .args(["queue", "show", "--repo", "t"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains(&format!("jkb design prompt play {one}")),
+        "{text}"
+    );
+
+    let all = json(&["queue", "show", "--all-repos"]);
+    assert_eq!(all["global"]["global"], true, "{all}");
+    assert_eq!(all["queues"].as_array().unwrap().len(), 1, "{all}");
+}

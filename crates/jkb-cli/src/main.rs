@@ -29,6 +29,7 @@ mod owner;
 mod pr;
 mod pr_cli;
 mod presence;
+mod queue_cli;
 mod rbac_cli;
 mod remote;
 mod repo;
@@ -430,6 +431,14 @@ enum Command {
         #[command(subcommand)]
         cmd: TimelineCmd,
     },
+    /// The work queue: each repo's plans and Open work tasks in the order to work them, and a
+    /// global queue interleaving the repos. Claude proposes the order with a reason per entry
+    /// (`jkb queue prompt`, then `jkb queue propose`); the operator accepts it, pins and moves.
+    /// Start with `jkb queue show`.
+    Queue {
+        #[command(subcommand)]
+        cmd: QueueCmd,
+    },
     /// The content-addressed blob archive. File sync stores the bytes of every version it
     /// settles and blobs are never deleted, so this is a complete history of every synced
     /// file — the recovery path when a sync has written a wrong version over your work.
@@ -463,6 +472,100 @@ enum BlobCmd {
     Cat {
         /// The blake3 hash (a unique prefix is enough).
         hash: String,
+    },
+}
+
+/// Which work queue a `jkb queue` verb names: `--repo`, else `--global`, else the ambient repo.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct QueueWhich {
+    /// The repo's queue (default: the repo you are in).
+    #[arg(long, conflicts_with = "global")]
+    repo: Option<String>,
+    /// The global queue, which interleaves every repo's.
+    #[arg(long)]
+    global: bool,
+}
+
+#[derive(Subcommand)]
+enum QueueCmd {
+    /// A queue in order: position, pin and moved marks, kind, title and reason, then what made it
+    /// stale. With `--all-repos`, the global queue and every repo's.
+    Show {
+        #[command(flatten)]
+        which: QueueWhich,
+        /// Every queue: the global one and each repo's.
+        #[arg(long, conflicts_with_all = ["repo", "global"])]
+        all_repos: bool,
+    },
+    /// The ranking prompt: the entries with their facts, the pins, why it is stale, and the exact
+    /// `jkb queue propose` command to submit an order with.
+    Prompt {
+        #[command(flatten)]
+        which: QueueWhich,
+    },
+    /// Propose an order (Claude's): every entry once, best first, each with a one-line reason. It
+    /// changes no order until the operator accepts it.
+    Propose {
+        #[command(flatten)]
+        which: QueueWhich,
+        /// The queue's version the proposal was made against (`jkb queue show` prints it).
+        #[arg(long)]
+        against: u64,
+        /// One entry, in order: `<uid>=<reason>`. Repeat it once per entry.
+        #[arg(long = "entry", value_name = "UID=REASON")]
+        entries: Vec<String>,
+        /// Read the entries from stdin instead, as JSON: `[{"uid": …, "reason": …}, …]`.
+        #[arg(long, conflicts_with = "entries")]
+        stdin: bool,
+    },
+    /// Accept the pending proposal you read (the operator's): name its number.
+    Accept {
+        #[command(flatten)]
+        which: QueueWhich,
+        /// The proposal's number, as `jkb queue show` printed it.
+        #[arg(long)]
+        proposal: u64,
+    },
+    /// Reject the pending proposal (the operator's).
+    Reject {
+        #[command(flatten)]
+        which: QueueWhich,
+        /// The proposal's number.
+        #[arg(long)]
+        proposal: u64,
+    },
+    /// Pin an entry where it is (the operator's): no accepted proposal moves it until unpinned.
+    Pin {
+        /// The entry.
+        uid: String,
+        #[command(flatten)]
+        which: QueueWhich,
+        /// The queue's version you read (default: the version now).
+        #[arg(long)]
+        expected: Option<u64>,
+    },
+    /// Unpin an entry (the operator's): it stays where it is until the next accepted proposal.
+    Unpin {
+        /// The entry.
+        uid: String,
+        #[command(flatten)]
+        which: QueueWhich,
+        /// The queue's version you read (default: the version now).
+        #[arg(long)]
+        expected: Option<u64>,
+    },
+    /// Move an entry to a position, from 1, and pin it there (the operator's): a bump.
+    Move {
+        /// The entry.
+        uid: String,
+        #[command(flatten)]
+        which: QueueWhich,
+        /// Its new position, from 1.
+        #[arg(long)]
+        to: usize,
+        /// The queue's version you read (default: the version now).
+        #[arg(long)]
+        expected: Option<u64>,
     },
 }
 
@@ -2048,7 +2151,8 @@ fn run(cli: Cli) -> Result<()> {
         | Command::History { .. }
         | Command::Inv { .. }
         | Command::Design { .. }
-        | Command::Timeline { .. } => {
+        | Command::Timeline { .. }
+        | Command::Queue { .. } => {
             anyhow::bail!("internal: a command served as an op missed ops_cli's dispatch")
         }
         Command::Commands { cmd } => match cmd {
