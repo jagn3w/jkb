@@ -1,4 +1,5 @@
-//! The container's `PreToolUse` hook on `Edit`, `Write` and `NotebookEdit` (the strategy-held design
+//! The container's `PreToolUse` hook on `Edit`, `MultiEdit`, `Write` and `NotebookEdit` (the
+//! strategy-held design
 //! edits design, "The Edit/Write hook"): it makes "implementers build" a fact jkb enforces.
 //!
 //! - **Outside the container** — no container credential — it stays out, as `jkb attest hook` does
@@ -24,7 +25,9 @@ use jkb_api::{Backend, Request, Response};
 use serde_json::{json, Value};
 
 /// The tools this hook holds.
-pub const TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit"];
+/// Every harness tool that writes a file: one missing here edits any file unchecked, however the
+/// managed matcher routes it to this hook.
+pub const TOOLS: &[&str] = &["Edit", "MultiEdit", "Write", "NotebookEdit"];
 
 /// Where an edit is allowed without asking: the roots, resolved.
 #[derive(Debug, Clone)]
@@ -127,7 +130,8 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// The target of an `Edit`, `Write` or `NotebookEdit` call, joined to the call's `cwd` when relative.
+/// The target of an `Edit`, `MultiEdit`, `Write` or `NotebookEdit` call (`notebook_path` for the
+/// last, `file_path` for the rest), joined to the call's `cwd` when relative.
 fn target(p: &Value) -> Option<PathBuf> {
     let input = &p["tool_input"];
     let raw = input["file_path"]
@@ -265,6 +269,12 @@ mod tests {
         if tool == "NotebookEdit" {
             p["tool_input"] = json!({ "notebook_path": path });
         }
+        if tool == "MultiEdit" {
+            p["tool_input"] = json!({
+                "file_path": path,
+                "edits": [{ "old_string": "a", "new_string": "b" }],
+            });
+        }
         if let Some((id, ty)) = agent {
             p["agent_id"] = json!(id);
             p["agent_type"] = json!(ty);
@@ -330,7 +340,7 @@ mod tests {
             // A file not yet there, under an allowed root.
             f.home.join(".jkb/claude-memory/jkb/new/deeper.md"),
         ] {
-            for tool in ["Edit", "Write", "NotebookEdit"] {
+            for tool in ["Edit", "MultiEdit", "Write", "NotebookEdit"] {
                 let out = decide(
                     &d,
                     &payload(tool, allowed.to_str().unwrap(), None),
@@ -494,6 +504,42 @@ mod tests {
                 .as_ref()
             ));
         }
+    }
+
+    /// `MultiEdit` writes a file as `Edit` does: a coordinator's outside the allowed roots is denied,
+    /// an implementer's allowed, each on the daemon's answer for that agent.
+    #[test]
+    fn a_multiedit_is_held_to_the_implementer_like_an_edit() {
+        let f = fixture();
+        let repo = f.home.join("repos/jkb/src/lib.rs");
+        let mut failures = Vec::new();
+        let no = daemon(Some(false));
+        let out = decide(
+            &no,
+            &payload("MultiEdit", repo.to_str().unwrap(), None),
+            true,
+            &f.roots,
+            &mut failures,
+        );
+        assert!(denied(out.as_ref()), "a coordinator's MultiEdit: {out:?}");
+        assert_eq!(no.asked.borrow().len(), 1, "the daemon was asked");
+        let yes = daemon(Some(true));
+        let out = decide(
+            &yes,
+            &payload(
+                "MultiEdit",
+                repo.to_str().unwrap(),
+                Some(("a1", "jkb-implementer")),
+            ),
+            true,
+            &f.roots,
+            &mut failures,
+        );
+        assert_eq!(out, None, "an implementer's MultiEdit is allowed");
+        assert!(matches!(
+            &yes.asked.borrow()[0],
+            Request::AttestMayEdit { agent_type: Some(t), .. } if t == "jkb-implementer"
+        ));
     }
 
     #[test]

@@ -540,11 +540,11 @@ fi
 # and nothing says so. The matcher is compared whole: `Edit` is a substring of `NotebookEdit`.
 ed_m="$(jq -r --arg h "$rr_hook attest hook" '.hooks.PreToolUse[]? | select([.hooks[]?.command] | index($h)) | .matcher // ""' "$here/managed-settings.json" 2>/dev/null | grep -vx Bash | head -1)"
 ed_missing=""
-for ed_tool in Edit Write NotebookEdit; do
+for ed_tool in Edit MultiEdit Write NotebookEdit; do
     grep -qx "$ed_tool" <<<"${ed_m//|/$'\n'}" || ed_missing="$ed_missing $ed_tool"
 done
 if [ -n "$ed_m" ] && [ -z "$ed_missing" ]; then
-    ok "the attest hook holds Edit, Write and NotebookEdit to the implementer role outside the memory store and scratch space"
+    ok "the attest hook holds Edit, MultiEdit, Write and NotebookEdit to the implementer role outside the memory store and scratch space"
 else
     bad "a coordinator could edit code — managed-settings.json's PreToolUse attest hook does not cover the file-editing tools (matcher [$ed_m], missing:$ed_missing)"
 fi

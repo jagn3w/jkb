@@ -175,7 +175,7 @@ impl OpPermission {
                  and restore designs, and approve, decline, refuse, run and finish run requests."
             }
             Self::EditFiles => {
-                "Edit files with the harness's editing tools (Edit, Write, NotebookEdit) outside \
+                "Edit files with the harness's editing tools (Edit, MultiEdit, Write, NotebookEdit) outside \
                  the memory store and scratch space: building is an implementer's."
             }
         }

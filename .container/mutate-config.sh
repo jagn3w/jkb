@@ -1499,6 +1499,17 @@ json.dump(d, open(p, "w"), indent=2)
 PYX
 run "the attest hook's file-edit entry is narrowed off Edit" "file-editing tools (matcher [Write|MultiEdit|NotebookEdit], missing: Edit)"
 
+# MultiEdit writes a file as Edit does; dropped from the matcher, a coordinator edits any file with it.
+seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+for h in d["hooks"]["PreToolUse"]:
+    if h.get("matcher") == "Write|Edit|MultiEdit|NotebookEdit":
+        h["matcher"] = "Write|Edit|NotebookEdit"
+json.dump(d, open(p, "w"), indent=2)
+PYX
+run "the attest hook's file-edit entry is narrowed off MultiEdit" "file-editing tools (matcher [Write|Edit|NotebookEdit], missing: MultiEdit)"
+
 # The PermissionDenied registration that parks a denied line's ticket: dropped, and narrowed off Bash.
 seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
 import json, sys

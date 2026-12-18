@@ -102,7 +102,7 @@
             "name": "admin"
           },
           {
-            "describe": "Edit files with the harness's editing tools (Edit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
+            "describe": "Edit files with the harness's editing tools (Edit, MultiEdit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
             "name": "edit_files"
           }
         ],
@@ -306,7 +306,7 @@
             "name": "exec_request"
           },
           {
-            "describe": "Edit files with the harness's editing tools (Edit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
+            "describe": "Edit files with the harness's editing tools (Edit, MultiEdit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
             "name": "edit_files"
           }
         ],
@@ -566,7 +566,7 @@
             "name": "admin"
           },
           {
-            "describe": "Edit files with the harness's editing tools (Edit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
+            "describe": "Edit files with the harness's editing tools (Edit, MultiEdit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
             "name": "edit_files"
           }
         ],
@@ -768,7 +768,7 @@
             "name": "exec_request"
           },
           {
-            "describe": "Edit files with the harness's editing tools (Edit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
+            "describe": "Edit files with the harness's editing tools (Edit, MultiEdit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
             "name": "edit_files"
           }
         ],
@@ -1029,7 +1029,7 @@
             "name": "admin"
           },
           {
-            "describe": "Edit files with the harness's editing tools (Edit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
+            "describe": "Edit files with the harness's editing tools (Edit, MultiEdit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
             "name": "edit_files"
           }
         ],
@@ -1227,7 +1227,7 @@
             "name": "exec_request"
           },
           {
-            "describe": "Edit files with the harness's editing tools (Edit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
+            "describe": "Edit files with the harness's editing tools (Edit, MultiEdit, Write, NotebookEdit) outside the memory store and scratch space: building is an implementer's.",
             "name": "edit_files"
           }
         ],
