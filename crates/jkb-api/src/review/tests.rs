@@ -61,7 +61,7 @@ fn show(b: &LocalBackend, uid: &str) -> serde_json::Value {
 }
 
 /// Each finding is a task in its severity's section, at the priority the land gate reads, with the
-/// summary and location as its one-line title and the rest as its body.
+/// summary as its one-line title and the location, then the rest, as its body.
 #[test]
 fn findings_are_filed_by_severity_where_the_gate_reads_them() {
     let b = LocalBackend::new(Db::open_in_memory().unwrap());
@@ -82,12 +82,18 @@ fn findings_are_filed_by_severity_where_the_gate_reads_them() {
     let first = show(&b, &filed.uids[0]);
     assert_eq!(
         first["item"]["content"],
-        "breaks things — src/a.rs:7\n\nwhen x\n\nFix: do y"
+        "breaks things\n\nsrc/a.rs:7\n\nwhen x\n\nFix: do y"
     );
     assert_eq!(first["item"]["priority"], 1);
+    // A finding with only a summary is only a title; a file alone is the body.
+    assert_eq!(show(&b, &filed.uids[1])["item"]["content"], "odd");
+    assert_eq!(
+        show(&b, &filed.uids[2])["item"]["content"],
+        "typo\n\nREADME.md"
+    );
     let f = findings(&b, "repos/proj/codereviews/r1");
     assert_eq!((f.total, f.open_count), (3, 1));
-    assert_eq!(f.open_must_fix[0].title, "breaks things — src/a.rs:7");
+    assert_eq!(f.open_must_fix[0].title, "breaks things");
     // Each section holds its own, and each is mirrored into `tasks/` like any task homed outside it.
     for (section, n) in [("must-fix", 1), ("concern", 1), ("nit", 1)] {
         let got = findings(&b, &format!("repos/proj/codereviews/r1/{section}")).total;
@@ -95,6 +101,34 @@ fn findings_are_filed_by_severity_where_the_gate_reads_them() {
         let mirrored = findings(&b, &format!("tasks/proj/codereviews/r1/{section}")).total;
         assert_eq!(mirrored, n, "{section} mirror");
     }
+}
+
+/// A finding's summary is its task's title, so one over the limit refuses the whole round before any
+/// finding is filed, naming which: the reviewer workflow resubmits it whole, never half of it.
+#[test]
+fn a_summary_over_the_title_limit_refuses_the_whole_round() {
+    let b = LocalBackend::new(Db::open_in_memory().unwrap());
+    crate::test_repo::know(&b.db, &["proj"]);
+    let e = file(
+        &b,
+        "repos/proj/codereviews/r1",
+        &json!([
+            { "severity": "must-fix", "summary": "fine" },
+            { "severity": "concern", "summary": "y".repeat(73) },
+        ]),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, crate::ErrorCode::Invalid, "{e:?}");
+    assert!(e.message.contains("finding 2"), "{e:?}");
+    assert!(e.message.contains("at most 72 characters"), "{e:?}");
+    assert_eq!(findings(&b, "repos/proj/codereviews/r1").total, 0);
+    // 72 is a title.
+    file(
+        &b,
+        "repos/proj/codereviews/r1",
+        &json!([{ "severity": "nit", "summary": "y".repeat(72) }]),
+    )
+    .unwrap();
 }
 
 /// Every item a filing makes says it is a review finding (`finding=review`), so a frontier query
@@ -402,6 +436,16 @@ fn a_review_larger_than_one_filing_is_trimmed_to_fit() {
     assert!(super::fit(&mut one));
     assert!(one[0].summary.len() <= super::MAX_SUMMARY_BYTES);
     assert!(one[0].scenario.as_ref().unwrap().len() <= super::MAX_DETAIL_BYTES);
+    // A summary is a title, which no cut makes short enough: that is refused, and the reviewer
+    // shortens it. The cut file and scenario then file.
+    let e = file(
+        &b,
+        "repos/t/codereviews/one",
+        &serde_json::to_value(&one).unwrap(),
+    )
+    .unwrap_err();
+    assert!(e.message.contains("at most 72 characters"), "{e:?}");
+    "a short summary".clone_into(&mut one[0].summary);
     file(
         &b,
         "repos/t/codereviews/one",
@@ -559,7 +603,15 @@ use jkb_types::ItemId;
 fn a_step(db: &Db, title: &str) -> (String, ItemId) {
     let title = title.to_owned();
     db.write_txn("t", move |c, m| {
-        let d = jkb_core::design::create(c, m, "proj", &title, "Build it.")?.uid;
+        let d = jkb_core::design::create(
+            c,
+            m,
+            "proj",
+            &title,
+            "Build it.",
+            &jkb_core::design::Author::operator(),
+        )?
+        .uid;
         let p = plan::create(c, m, &d, &title, &["one".to_owned()])?;
         let uid = p.steps[0].uid.clone();
         let id = item::id_for_uid(c, &uid)?.unwrap();
@@ -836,7 +888,15 @@ fn the_gate_reads_the_round_not_where_its_findings_sit() {
 fn a_design(db: &Db, title: &str) -> (String, String) {
     let title = title.to_owned();
     db.write_txn("t", move |c, m| {
-        let d = jkb_core::design::create(c, m, "proj", &title, "Build it.")?.uid;
+        let d = jkb_core::design::create(
+            c,
+            m,
+            "proj",
+            &title,
+            "Build it.",
+            &jkb_core::design::Author::operator(),
+        )?
+        .uid;
         let p = plan::create(c, m, &d, &title, &["one".to_owned()])?;
         Ok((d, p.steps[0].uid.clone()))
     })

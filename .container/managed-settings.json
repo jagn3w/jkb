@@ -20,6 +20,7 @@
   "hooks": {
     "PreToolUse": [
       { "matcher": "Bash", "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb attest hook", "timeout": 10 }] },
+      { "matcher": "Write|Edit|MultiEdit|NotebookEdit", "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb attest hook", "timeout": 10 }] },
       { "matcher": ".*", "hooks": [{ "type": "command", "command": "/usr/local/bin/deny-transcripts.sh", "timeout": 10 }] }
     ],
     "PostToolUse": [

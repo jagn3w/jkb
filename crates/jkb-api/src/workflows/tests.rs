@@ -322,6 +322,8 @@ fn the_graph_says_what_its_strategy_changes_from_the_default() {
         vec![
             "graph: direct (default: design-gate)",
             "lands: operator, coordinator (default: operator)",
+            "edits designs: coordinator in implement (default: never)",
+            "self-approval of a design change: mark (default: refuse)",
         ]
     );
     let wire = serde_json::to_value(&autonomous).unwrap();

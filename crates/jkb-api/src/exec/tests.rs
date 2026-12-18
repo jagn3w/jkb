@@ -336,6 +336,49 @@ fn a_malformed_request_is_invalid_and_an_unknown_field_is_refused() {
     );
 }
 
+/// The op itself refuses a `git worktree prune` and a container directory the host cannot reach, so
+/// no client is trusted to check first — and a refused request files nothing.
+#[test]
+fn the_op_refuses_a_worktree_prune_and_an_unreachable_directory_and_files_nothing() {
+    let kb = Kb::new();
+    let s1 = kb.ticket("s1", None, "t1");
+    let rows = || {
+        kb.db
+            .read(|c| {
+                Ok(c.query_row("SELECT count(*) FROM exec_requests", [], |r| {
+                    r.get::<_, i64>(0)
+                })?)
+            })
+            .unwrap()
+    };
+    let e = call(
+        &s1,
+        &ask(&["/usr/bin/git", "-C", "/w/repo", "worktree", "prune"]),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid);
+    assert!(
+        e.message.contains("git worktree remove <path>"),
+        "{}",
+        e.message
+    );
+    let mut far = ask(&["ls"]);
+    far["dir"] = json!("/home/vscode/.cargo");
+    far["dir_side"] = json!("container");
+    let e = call(&s1, &far).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid);
+    assert!(e.message.contains("cannot reach this one"), "{}", e.message);
+    assert_eq!(rows(), 0, "a refused request files no row");
+    // The same directory run in the container, and a host run under the repos mount, are filed.
+    far["target"] = json!("container");
+    requested(ok(&s1, &far));
+    let mut near = ask(&["ls"]);
+    near["dir"] = json!(format!("{}/jkb", jkb_core::exec::CONTAINER_REPOS));
+    near["dir_side"] = json!("container");
+    requested(ok(&s1, &near));
+    assert_eq!(rows(), 2);
+}
+
 #[test]
 fn a_request_s_topic_is_followed_by_its_requester_alone() {
     let kb = Kb::new();
@@ -1153,7 +1196,14 @@ fn a_list_by_session_holds_to_whose_requests_the_reader_may_read() {
 fn design_with_an_edited_span(db: &Db) -> (String, String, String) {
     db.write_txn("t", |c, m| {
         use jkb_core::design;
-        let d = design::create(c, m, "jkb", "The parser", "Keep it strict. Never guess.")?;
+        let d = design::create(
+            c,
+            m,
+            "jkb",
+            "The parser",
+            "Keep it strict. Never guess.",
+            &jkb_core::design::Author::operator(),
+        )?;
         let base = design::read(c, &d.uid)?.version.token();
         let w = design::add_span(
             c,
@@ -1163,6 +1213,7 @@ fn design_with_an_edited_span(db: &Db) -> (String, String, String) {
             "Keep it strict.",
             None,
             design::Reviewer::Operator,
+            &jkb_core::design::Author::operator(),
         )?;
         let read_at = design::read(c, &d.uid)?.version.token();
         design::edit(
@@ -1175,6 +1226,7 @@ fn design_with_an_edited_span(db: &Db) -> (String, String, String) {
                 occurrence: None,
                 with: "very strict".into(),
             },
+            &jkb_core::design::Author::operator(),
         )?;
         Ok((d.uid, w.span.unwrap_or_default(), read_at))
     })
@@ -1297,9 +1349,25 @@ fn a_description_resolves_the_references_an_argv_names() {
 fn design_with_a_span(db: &Db, reviewer: jkb_core::design::Reviewer) -> (String, String) {
     db.write_txn("t", move |c, m| {
         use jkb_core::design;
-        let d = design::create(c, m, "jkb", "The parser", "Keep it strict. Never guess.")?;
+        let d = design::create(
+            c,
+            m,
+            "jkb",
+            "The parser",
+            "Keep it strict. Never guess.",
+            &jkb_core::design::Author::operator(),
+        )?;
         let base = design::read(c, &d.uid)?.version.token();
-        let w = design::add_span(c, m, &d.uid, &base, "Keep it strict.", None, reviewer)?;
+        let w = design::add_span(
+            c,
+            m,
+            &d.uid,
+            &base,
+            "Keep it strict.",
+            None,
+            reviewer,
+            &jkb_core::design::Author::operator(),
+        )?;
         Ok((d.uid, w.span.unwrap_or_default()))
     })
     .unwrap()

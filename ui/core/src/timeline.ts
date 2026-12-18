@@ -201,8 +201,10 @@ export const timelineOps = {
    * A session's events newest first, with its run requests and design prompt among them: the newest
    * page, or the page before `before` (the previous page's `next`).
    */
-  sessionNewest: (session: string, before?: string) =>
-    before === undefined ? { op: "timeline.session", session, newest: true } : { op: "timeline.session", session, before },
+  sessionNewest: (session: string, before?: string, limit?: number) => ({
+    ...(before === undefined ? { op: "timeline.session", session, newest: true } : { op: "timeline.session", session, before }),
+    ...(limit === undefined ? {} : { limit }),
+  }),
   task: (uid: string, after?: string) => (after === undefined ? { op: "timeline.task", uid } : { op: "timeline.task", uid, after }),
   plan: (uid: string) => ({ op: "timeline.plan", uid }),
 } as const;
@@ -506,6 +508,14 @@ export function refusesNewest(error: ApiError): boolean {
   return error.code === "bad_request" && /unknown field `(newest|before)`/.test(error.message);
 }
 
+/** Whether `error` is a `jkb serve` from before a newest-first page could be shortened (`limit`). */
+export function refusesLimit(error: ApiError): boolean {
+  return error.code === "bad_request" && /unknown field `limit`/.test(error.message);
+}
+
+/** How many events History's first read asks for: the newest, painted before the rest is read. */
+export const FIRST_PAGE = 100;
+
 /** How many oldest-first pages the fallback keeps (the newest ones): at 500 a page, 10 000 events. */
 export const FALLBACK_KEEP_PAGES = 20;
 /** How many oldest-first pages the fallback reads at most, walking to the newest. */
@@ -578,8 +588,11 @@ export interface SessionHistoryRead {
 export async function readSessionHistory(
   call: (request: { readonly op: string; readonly [field: string]: unknown }) => Promise<Outcome<OpResponse>>,
   session: string,
+  limit?: number,
 ): Promise<Outcome<SessionHistoryRead>> {
-  const a = decodeSessionTimeline(await call(timelineOps.sessionNewest(session)));
+  let a = decodeSessionTimeline(await call(timelineOps.sessionNewest(session, undefined, limit)));
+  // A `jkb serve` that predates `limit` reads a whole page instead.
+  if (!a.ok && limit !== undefined && refusesLimit(a.error)) a = decodeSessionTimeline(await call(timelineOps.sessionNewest(session)));
   if (a.ok) return { ok: true, value: { timeline: a.value, older: null } };
   if (!refusesNewest(a.error)) return a;
   const old = await readOldestFirst(async (after) => decodeSessionTimeline(await call(timelineOps.session(session, after))));

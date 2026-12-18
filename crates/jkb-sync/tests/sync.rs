@@ -829,6 +829,31 @@ fn caret_less_task_is_stamped_back_to_disk() {
     assert_eq!(sync(&db, "docs/plan").unwrap().count(Outcome::UpToDate), 1);
 }
 
+/// A tasks.md line is the user's own text, so the task title limit does not judge it: a line far
+/// over it imports as a task (the file is not quarantined over a style rule), keeps its title, and a
+/// later edit to it on disk syncs.
+#[test]
+fn a_long_task_line_imports_whole_and_its_edits_sync() {
+    let dir = real_tempdir();
+    let file = dir.path().join("tasks.md");
+    let long = "word ".repeat(40);
+    let long = long.trim_end();
+    fs::write(&file, format!("- [ ] {long} ^long\n")).unwrap();
+    let uri = uri_for(&file);
+
+    let db = Db::open_in_memory().unwrap();
+    mount_tasks(&db, dir.path(), ConflictPolicy::Manual);
+    assert_eq!(sync(&db, "docs/plan").unwrap().count(Outcome::Created), 1);
+    assert_eq!(journal(&db, &uri).unwrap().0, "ok", "not quarantined");
+    let task = format!("{uri}#long");
+    assert_eq!(content_for(&db, &task).as_deref(), Some(long));
+
+    let edited = format!("{long} again");
+    fs::write(&file, format!("- [ ] {edited} ^long\n")).unwrap();
+    assert_eq!(sync(&db, "docs/plan").unwrap().count(Outcome::Imported), 1);
+    assert_eq!(content_for(&db, &task).as_deref(), Some(edited.as_str()));
+}
+
 #[test]
 fn removing_a_task_line_cancels_the_item() {
     let dir = real_tempdir();
@@ -4592,7 +4617,15 @@ fn unplanned(db: &Db) -> Vec<String> {
 fn app_step(db: &Db, title: &str) -> String {
     let title = title.to_owned();
     db.write_txn("t", move |conn, meta| {
-        let d = jkb_core::design::create(conn, meta, "app", &title, "")?.uid;
+        let d = jkb_core::design::create(
+            conn,
+            meta,
+            "app",
+            &title,
+            "",
+            &jkb_core::design::Author::operator(),
+        )?
+        .uid;
         let p = plan::create(conn, meta, &d, &title, &["one".to_owned()])?;
         Ok(p.steps[0].uid.clone())
     })
@@ -4901,7 +4934,15 @@ fn a_file_mapped_into_a_retired_design_fails_rather_than_files() {
                 None,
                 ConflictPolicy::Manual,
             )?;
-            let d = jkb_core::design::create(conn, meta, "app", "Gone", "")?.uid;
+            let d = jkb_core::design::create(
+                conn,
+                meta,
+                "app",
+                "Gone",
+                "",
+                &jkb_core::design::Author::operator(),
+            )?
+            .uid;
             let p = plan::create(conn, meta, &d, "Gone", &["one".to_owned()])?;
             let step = p.steps[0].uid.clone();
             ns::ensure(conn, meta, "docs/x/one.md")?;

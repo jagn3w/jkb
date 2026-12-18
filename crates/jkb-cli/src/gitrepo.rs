@@ -3044,6 +3044,60 @@ impl std::fmt::Display for NotPinnable {
 
 impl std::error::Error for NotPinnable {}
 
+/// A [`NotPinnable`] of one cause worth naming: an entry the caller's sandbox masks. Bubblewrap
+/// masks a file it denies by binding `/dev/null` over it, so from inside the sandbox the pin's walk
+/// finds a character device where the host sees a file, and the request could never be pinned from
+/// here. Its source is the [`NotPinnable`], so every reader that asks for that one still finds it
+/// (`jkb exec diff` and `jkb code` report it as `unpinnable`); `jkb exec pin --json` names this one
+/// `sandbox_masked`, with the remedy.
+#[derive(Debug)]
+pub struct SandboxMasked {
+    /// The masked entry.
+    pub path: PathBuf,
+    inner: NotPinnable,
+}
+
+impl SandboxMasked {
+    pub(crate) fn at(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            inner: NotPinnable(format!(
+                "not pinnable: {} is masked by the sandbox",
+                path.display()
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for SandboxMasked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is masked by your sandbox (a /dev/null placeholder), so this directory cannot be \
+             pinned from here. File the request with --dir at the repository root and point the \
+             program at your worktree (e.g. --manifest-path <worktree>/Cargo.toml, git -C \
+             <worktree>)",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for SandboxMasked {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.inner)
+    }
+}
+
+/// Whether `meta` is how a sandbox masks a denied file: a character device with `/dev/null`'s
+/// device number (1:3 on Linux, where bubblewrap does it). Compared against `/dev/null` itself, so
+/// no platform's device encoding is written down here; any other device is not a mask.
+fn is_sandbox_mask(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    meta.file_type().is_char_device()
+        && fs::metadata("/dev/null")
+            .is_ok_and(|null| null.file_type().is_char_device() && null.rdev() == meta.rdev())
+}
+
 /// The tree pin of the repository containing `dir` (the Executions design), or `None` when `dir` is
 /// in no repository ([`pin_tree`]'s pin).
 ///
@@ -3275,9 +3329,13 @@ impl PinWalk<'_> {
                     };
                     self.pinned.push((path, kind, file_digest(&abs)?));
                 } else {
+                    let abs = self.abs(&path);
+                    if fs::symlink_metadata(&abs).is_ok_and(|m| is_sandbox_mask(&m)) {
+                        return Err(SandboxMasked::at(&abs).into());
+                    }
                     return Err(NotPinnable(format!(
                         "not pinnable: {} is neither a file, a directory nor a link",
-                        self.abs(&path).display()
+                        abs.display()
                     ))
                     .into());
                 }
@@ -4081,11 +4139,16 @@ struct PinnedNames {
 /// real directories only: it is outside the pin. It is listed as `I`, and a diff that would show it
 /// removed leaves that exact path out ([`PinnedNames::outside`]). Anything else — a file replaced by
 /// a directory, a path behind a parent that is now a link — stays `D`, and what replaced it is shown.
+///
+/// A path in `held_out` listed `A` is left out of [`PinnedNames::files`] and not counted toward
+/// its cap: the Code tab's sandbox mask placeholders ([`code::SANDBOX_MASKS`]). [`tree_diff`] holds
+/// nothing out, so a review lists every path its pin covers.
 fn pinned_names(
     repo: &DiffRepo,
     tree: &PinnedTree,
     base: &str,
     sha256: bool,
+    held_out: &std::collections::BTreeSet<String>,
 ) -> Result<PinnedNames> {
     let mut names_args = vec!["diff"];
     names_args.extend_from_slice(&DIFF_COMMON);
@@ -4108,6 +4171,9 @@ fn pinned_names(
     let mut outside = Vec::new();
     let mut outside_paths = std::collections::HashSet::new();
     for (status, path) in pairs {
+        if status == b"A" && std::str::from_utf8(path).is_ok_and(|p| held_out.contains(p)) {
+            continue;
+        }
         if files.len() == MAX_DIFF_FILES {
             files_truncated = true;
             break;
@@ -4179,7 +4245,13 @@ pub fn tree_diff(
         files_truncated,
         outside,
         ..
-    } = pinned_names(&repo, &tree, base, sha256)?;
+    } = pinned_names(
+        &repo,
+        &tree,
+        base,
+        sha256,
+        &std::collections::BTreeSet::new(),
+    )?;
     // `--text`: one NUL byte would otherwise turn a script's hunk into "Binary files differ" while
     // a shell still runs every line of it. Every renderer escapes control bytes.
     let mut patch_args = vec!["diff", "--text"];
@@ -4320,6 +4392,28 @@ mod tests {
     use jkb_fsm::Fact;
     use std::path::Path;
     use std::process::Command;
+
+    /// Bubblewrap masks a denied file with `/dev/null`, so the pin's walk tells a mask by that
+    /// device number: `/dev/null` itself is a real 1:3 character device to test against (no mknod
+    /// needed), and `/dev/zero` (1:5) is a device that masks nothing. A file and a directory are not
+    /// devices at all.
+    #[test]
+    fn a_sandbox_mask_is_dev_null_s_device_and_nothing_else() {
+        let meta = |p: &str| std::fs::symlink_metadata(p).unwrap();
+        assert!(super::is_sandbox_mask(&meta("/dev/null")));
+        assert!(!super::is_sandbox_mask(&meta("/dev/zero")));
+        assert!(!super::is_sandbox_mask(&meta("/")));
+        let f = tempfile::NamedTempFile::new().unwrap();
+        assert!(!super::is_sandbox_mask(
+            &std::fs::symlink_metadata(f.path()).unwrap()
+        ));
+        let masked = super::SandboxMasked::at(Path::new("/r/x"));
+        assert!(masked
+            .to_string()
+            .starts_with("/r/x is masked by your sandbox"));
+        let source = std::error::Error::source(&masked).unwrap();
+        assert!(source.is::<super::NotPinnable>(), "{source}");
+    }
 
     /// Configuration injection is deliberately NOT stripped: the dev container carries
     /// `safe.directory` grants in `GIT_CONFIG_PARAMETERS`, and removing those makes git refuse

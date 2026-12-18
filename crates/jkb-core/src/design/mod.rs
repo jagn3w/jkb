@@ -31,6 +31,7 @@ macro_rules! step_kind {
     };
 }
 
+pub mod authorship;
 mod by_change;
 pub mod crdt;
 mod discuss;
@@ -39,6 +40,7 @@ pub mod lookup;
 pub mod plan;
 pub mod prompts;
 pub mod pushback;
+pub mod self_approval;
 pub mod threads;
 pub mod tree;
 
@@ -56,6 +58,7 @@ use crate::changelog::{self, Entity, Op};
 use crate::mq::{self, Draft, QueueError, TopicSpec};
 use crate::store::WriteMeta;
 use crate::{containment, edge, item, ns, placement, Error, Result};
+pub use authorship::{authors, designs_of_task, Author};
 pub use by_change::{approve_design, handle as change_handle, parse_handle};
 use crdt::{Crdt, PieceKind, RawChange, SpanDiff};
 pub use discuss::{discussion, Discussion, Touched, MAX_DISCUSS_UNITS};
@@ -64,6 +67,7 @@ pub use plan::{
     Ancestry, Named, PlanTask, PlanView, Plans, StepPlace, StepView, TaskPlace, TaskRef, PLAN_KIND,
 };
 pub use prompts::{Launch, PromptRecord, RecordPrompt, Recorded, PROMPT_KIND};
+pub use self_approval::{SelfApproved, Settlement};
 pub use tree::Split;
 use yrs::{Map as _, Text as _};
 
@@ -146,6 +150,15 @@ impl Approver {
         match self {
             Self::Operator => "operator",
             Self::Claude(label) => label,
+        }
+    }
+
+    /// The approver as the author of the anchors its approval writes: never held to a passage —
+    /// an approval moves anchors, and writes no words.
+    fn author(&self) -> Author {
+        match self {
+            Self::Operator => Author::operator(),
+            Self::Claude(label) => Author::for_principal(label.clone(), None, false),
         }
     }
 }
@@ -374,6 +387,9 @@ pub struct DesignText {
     /// Its text no approval covers, in text order, each said to be new or edited since approved
     /// ([`Unapproved`]) — what every pending change that is not a change of approved words is.
     pub unapproved: Vec<Unapproved>,
+    /// Changes approved by their own author under a `mark` policy, not yet approved by anyone else
+    /// ([`self_approval::marks`]), oldest first.
+    pub self_approved: Vec<SelfApproved>,
 }
 
 /// A passage no approval covers (D53.5): **new** text — written and never approved, whether a span
@@ -586,13 +602,17 @@ pub fn create(
     repo: &str,
     title: &str,
     body: &str,
+    author: &Author,
 ) -> Result<DesignRow> {
     let uid = mint(KIND, title.trim())?;
-    create_as(conn, meta, &uid, repo, title, body)
+    create_as(conn, meta, &uid, repo, title, body, author)
 }
 
 /// [`create`] with the uid given rather than minted: the fixed uid of a repo's Open work design
 /// ([`plan::triage_step`]) goes through the same checks and writes as any other.
+///
+/// The creation is recorded as `author`'s (an authorship row at seq 0), so a design made for a task
+/// is that task's to write ([`designs_of_task`]).
 pub(crate) fn create_as(
     conn: &Connection,
     meta: &WriteMeta,
@@ -600,6 +620,7 @@ pub(crate) fn create_as(
     repo: &str,
     title: &str,
     body: &str,
+    author: &Author,
 ) -> Result<DesignRow> {
     let title = title.trim();
     if title.is_empty() {
@@ -626,6 +647,7 @@ pub(crate) fn create_as(
     let home = ns::ensure(conn, meta, &path)?;
     placement::place(conn, meta, id, home, PlacementRole::Primary, 0)?;
     ensure_topic(conn, meta, &uid)?;
+    authorship::record(conn, meta, id, 0, author, None)?;
     let mut seq = 0;
     if !body.is_empty() {
         let doc = Crdt::new();
@@ -634,7 +656,7 @@ pub(crate) fn create_as(
             Ok(())
         })?;
         if let Some(update) = update {
-            seq = append_row(conn, meta, id, &uid, &update)?;
+            seq = append_row(conn, meta, id, &uid, &update, author)?;
         }
     }
     Ok(DesignRow {
@@ -996,15 +1018,16 @@ fn load_base(conn: &Connection, design: ItemId, base: &Version, now: &Crdt) -> R
     Ok(doc)
 }
 
-/// Insert one update row and announce it on the design's topic. The one writer of
-/// `design_updates`: [`append_row`] logs it, [`revert_update`] does not (the `undo` marker is its
-/// record).
+/// Insert one update row, record who wrote it ([`authorship::record`]), and announce it on the
+/// design's topic. The one writer of `design_updates`: [`append_row`] logs it, [`revert_update`]
+/// does not (the `undo` marker is its record).
 fn store_row(
     conn: &Connection,
     meta: &WriteMeta,
     design: ItemId,
     uid: &str,
     update: &[u8],
+    wrote: Wrote<'_>,
 ) -> Result<(i64, i64)> {
     let seq = newest_seq(conn, design)? + 1;
     let rowid: i64 = conn
@@ -1016,8 +1039,47 @@ fn store_row(
             params![design.get(), seq, update, meta.actor, meta.txn_id],
             |r| r.get(0),
         )?;
+    match wrote {
+        Wrote::By(author) => authorship::record(conn, meta, design, seq, author, Some(update))?,
+        Wrote::Carried { from, pairs } => {
+            authorship::record_carried(conn, meta, design, seq, from, pairs)?;
+        }
+    }
     publish(conn, meta, uid, seq, update)?;
     Ok((rowid, seq))
+}
+
+/// Who a stored update's words are recorded as written by ([`store_row`]).
+#[derive(Clone, Copy)]
+enum Wrote<'a> {
+    /// The author of the write.
+    By(&'a Author),
+    /// Words moved from design `from` by a [`tree::split`]: each new id in `pairs` keeps the
+    /// authorship (principal and task) of the old id it carries, so a split re-attributes nothing.
+    Carried {
+        from: ItemId,
+        pairs: &'a [(yrs::ID, yrs::ID)],
+    },
+}
+
+/// Store `update` — words moved from design `from`, each new id carrying an old one's authorship
+/// (`pairs`, old then new) — as the design's next row, logged so `jkb undo` reverts it.
+fn append_row_carried(
+    conn: &Connection,
+    meta: &WriteMeta,
+    (design, uid): (ItemId, &str),
+    update: &[u8],
+    from: ItemId,
+    pairs: &[(yrs::ID, yrs::ID)],
+) -> Result<i64> {
+    append_row_wrote(
+        conn,
+        meta,
+        (design, uid),
+        update,
+        false,
+        Wrote::Carried { from, pairs },
+    )
 }
 
 /// Store `update` as the design's next row, logged so `jkb undo` reverts it. Answers its seq.
@@ -1027,8 +1089,9 @@ fn append_row(
     design: ItemId,
     uid: &str,
     update: &[u8],
+    author: &Author,
 ) -> Result<i64> {
-    append_row_as(conn, meta, design, uid, update, false)
+    append_row_as(conn, meta, design, uid, update, false, author)
 }
 
 /// [`append_row`], marking the row as a [`tree::split`]'s when `split`, which [`unrevertable`]
@@ -1040,8 +1103,21 @@ fn append_row_as(
     uid: &str,
     update: &[u8],
     split: bool,
+    author: &Author,
 ) -> Result<i64> {
-    let (rowid, seq) = store_row(conn, meta, design, uid, update)?;
+    append_row_wrote(conn, meta, (design, uid), update, split, Wrote::By(author))
+}
+
+/// [`append_row_as`], with who wrote it as [`store_row`] records it.
+fn append_row_wrote(
+    conn: &Connection,
+    meta: &WriteMeta,
+    (design, uid): (ItemId, &str),
+    update: &[u8],
+    split: bool,
+    wrote: Wrote<'_>,
+) -> Result<i64> {
+    let (rowid, seq) = store_row(conn, meta, design, uid, update, wrote)?;
     let mut after = json!({ "design": uid, "seq": seq, "bytes": update.len() });
     if split {
         after["split"] = json!(true);
@@ -1159,6 +1235,7 @@ pub fn read(conn: &Connection, uid: &str) -> Result<DesignText> {
         version,
         spans,
         unapproved,
+        self_approved: self_approval::marks(conn, id)?,
     })
 }
 
@@ -1232,13 +1309,35 @@ pub fn state(conn: &Connection, uid: &str, since: Option<&[u8]>) -> Result<(Vec<
 /// approved span's anchors off its words demotes it ([`Crdt::pieces`]). Text it writes inside
 /// approved text is a pending change ([`Change`]), settled as an edit's is ([`commit`]).
 ///
+/// **A held author is held to its task's passage** ([`authorship::hold_targeted`]): every word of
+/// the text the update deletes must be its task's; what it inserts may go anywhere in the task's
+/// design.
+///
 /// # Errors
-/// Bytes that are not a Yjs v1 update, one that builds on changes this design does not have, or one
-/// that makes two spans overlap.
-pub fn apply(conn: &Connection, meta: &WriteMeta, uid: &str, update: &[u8]) -> Result<Written> {
+/// Bytes that are not a Yjs v1 update, one that builds on changes this design does not have, one
+/// that makes two spans overlap, or — for a held author — another design than its task's, or a
+/// deletion of words that are not its task's.
+pub fn apply(
+    conn: &Connection,
+    meta: &WriteMeta,
+    uid: &str,
+    update: &[u8],
+    author: &Author,
+) -> Result<Written> {
     let id = design_id(conn, uid)?;
+    authorship::hold_design(conn, id, author)?;
     let (doc, version) = load(conn, id)?;
     let before = before_write(conn, id, &doc)?;
+    // The body's characters before the merge: what of the update's delete set is text, rather than
+    // a span anchor or a thread entry it overwrote.
+    let held_text = author
+        .held_to()
+        .map(|_| {
+            let text = doc.text();
+            let len = crdt::utf16_len(&text)?;
+            Ok::<_, Error>((text, doc.ids(0, len)))
+        })
+        .transpose()?;
     let delta = doc.merge(update)?;
     if doc.has_missing() {
         return Err(invalid(
@@ -1249,6 +1348,18 @@ pub fn apply(conn: &Connection, meta: &WriteMeta, uid: &str, update: &[u8]) -> R
     let Some(delta) = delta else {
         return Ok(Written::nothing(version));
     };
+    if let Some((text, body)) = held_text {
+        use yrs::updates::decoder::Decode as _;
+        let decoded = yrs::Update::decode_v1(&delta)
+            .map_err(|e| invalid(format!("not a Yjs v1 update: {e}")))?;
+        let removed: Vec<yrs::ID> = body
+            .iter()
+            .filter(|i| decoded.delete_set().contains(i))
+            .copied()
+            .collect();
+        let (read, _) = load(conn, id)?;
+        authorship::hold_targeted(conn, id, author, (&read, &text), &removed)?;
+    }
     commit(
         conn,
         meta,
@@ -1256,7 +1367,7 @@ pub fn apply(conn: &Connection, meta: &WriteMeta, uid: &str, update: &[u8]) -> R
         &doc,
         &before,
         delta,
-        Write::Edit(None),
+        (Write::Edit(None), author),
     )
 }
 
@@ -1386,7 +1497,7 @@ fn commit(
     doc: &Crdt,
     before: &Before,
     update: Vec<u8>,
-    how: Write,
+    (how, author): (Write, &Author),
 ) -> Result<Written> {
     let items = span_items(conn, id)?;
     let inserted = insertions(&update)?;
@@ -1396,8 +1507,11 @@ fn commit(
         None => update,
     };
     let (seq, span) = match how {
-        Write::Edit(span) => (append_row(conn, meta, id, uid, &stored)?, span),
-        Write::Split => (append_row_as(conn, meta, id, uid, &stored, true)?, None),
+        Write::Edit(span) => (append_row(conn, meta, id, uid, &stored, author)?, span),
+        Write::Split => (
+            append_row_as(conn, meta, id, uid, &stored, true, author)?,
+            None,
+        ),
     };
     for g in &gone {
         item::remove(conn, meta, g.id, true)?;
@@ -1905,17 +2019,24 @@ fn locate(text: &str, quote: &str, occurrence: Option<usize>) -> Result<(u32, u3
 
 /// Make an edit against the version `base` (a token from `jkb design cat`) and merge it.
 ///
+/// **A held author is held to its task's passage** ([`authorship::hold_targeted`]): the words a
+/// replacement or a span rewrite takes out must be its task's; an insertion may go anywhere in the
+/// task's design.
+///
 /// # Errors
 /// A malformed or foreign token, a base older than the last compaction, a quote missing or
-/// ambiguous in the base, text it targets that was deleted after the base, or a database error.
+/// ambiguous in the base, text it targets that was deleted after the base, a held author writing
+/// another design than its task's or replacing words that are not its task's, or a database error.
 pub fn edit(
     conn: &Connection,
     meta: &WriteMeta,
     uid: &str,
     base: &str,
     edit: &Edit,
+    author: &Author,
 ) -> Result<Written> {
     let id = design_id(conn, uid)?;
+    authorship::hold_design(conn, id, author)?;
     let base = Version::parse(base)?;
     let (now, _) = load(conn, id)?;
     let before = before_write(conn, id, &now)?;
@@ -1929,6 +2050,7 @@ pub fn edit(
         } => {
             let (s, e) = locate(&text, find, *occurrence)?;
             let ids = doc.ids(s, e);
+            authorship::hold_targeted(conn, id, author, (&doc, &text), &ids)?;
             let ((), update) = doc.change(|txn, body, _| {
                 body.remove_range(txn, s, e - s);
                 if !with.is_empty() {
@@ -1965,6 +2087,7 @@ pub fn edit(
                 .range(span)
                 .ok_or_else(|| invalid(format!("span {span} is not in the version you read")))?;
             let ids = doc.ids(s, e);
+            authorship::hold_targeted(conn, id, author, (&doc, &text), &ids)?;
             let len = crdt::utf16_len(with)?;
             let ((), update) = doc.change(|txn, body, spans| {
                 body.remove_range(txn, s, e - s);
@@ -1994,7 +2117,7 @@ pub fn edit(
         &now,
         &before,
         update,
-        Write::Edit(None),
+        (Write::Edit(None), author),
     )
 }
 
@@ -2011,12 +2134,13 @@ pub fn add_span(
     find: &str,
     occurrence: Option<usize>,
     reviewer: Reviewer,
+    author: &Author,
 ) -> Result<Written> {
     let words = threads::Words::Quote {
         find: find.to_owned(),
         occurrence,
     };
-    span_over(conn, meta, uid, base, &words, reviewer)
+    span_over(conn, meta, uid, base, &words, reviewer, author)
 }
 
 /// [`add_span`] over `words`, a quote or a selection's range.
@@ -2027,8 +2151,10 @@ fn span_over(
     base: &str,
     words: &threads::Words,
     reviewer: Reviewer,
+    author: &Author,
 ) -> Result<Written> {
     let id = design_id(conn, uid)?;
+    authorship::hold_design(conn, id, author)?;
     let base = Version::parse(base)?;
     let (now, _) = load(conn, id)?;
     let before = before_write(conn, id, &now)?;
@@ -2060,7 +2186,7 @@ fn span_over(
         &now,
         &before,
         update,
-        Write::Edit(Some(span)),
+        (Write::Edit(Some(span)), author),
     )
 }
 
@@ -2615,6 +2741,16 @@ pub fn approve(
              to words, so there is nothing to approve"
         )));
     }
+    // Approving a passage whole takes in all its words, as read, and lets go every word deleted
+    // inside it: the self-approval rule is asked of both before anything is written, so a
+    // principal who only deleted words in the passage is one of its authors.
+    let mut words = yrs::IdSet::new();
+    for id in read.ids(s, e) {
+        words.insert(id, 1);
+    }
+    let removed = read.removed_within(span_uid)?;
+    let settled =
+        self_approval::admit_approval(conn, design, Some(&span), approver, &words, &removed)?;
     let attested = STANDARD.encode(crdt::encode_snapshot(&read.attest(s, e)?));
     let at = now_stamp(conn)?;
     if let Some(obj) = span.metadata.as_object_mut() {
@@ -2635,7 +2771,15 @@ pub fn approve(
              the words you read — re-read with `jkb design cat` and approve the version you read"
         )));
     }
-    set_metadata(conn, meta, span.id, &span.metadata)?;
+    self_approval::set_approval(conn, meta, span.id, &span.metadata, &settled)?;
+    let read_text = slice(&read.text(), s, e);
+    settled.record(
+        conn,
+        meta,
+        design,
+        span_uid.strip_prefix("span:").unwrap_or(span_uid),
+        (&read_text, "", &read_text),
+    )?;
     let signed = span_now(conn, &span, design)?;
     announce_span(conn, meta, &design_uid, &signed)?;
     Ok(signed)
@@ -2661,6 +2805,9 @@ pub struct ChangesApproved {
     /// Spans made for moved text that no span covered, carrying the approval and the staging of the
     /// span the words were moved from.
     pub made: Vec<String>,
+    /// Self-approval marks this approval confirmed ([`self_approval::confirm`]): changes their own
+    /// authors approved, now approved by someone else too.
+    pub confirmed: usize,
 }
 
 /// The span `span_uid` and its design, or — for a span no longer there — whether it was once a span
@@ -2921,6 +3068,7 @@ fn past_attestations(conn: &Connection, span: ItemId) -> Result<Vec<yrs::Snapsho
 
 /// Approve the pending changes `picks` names, with the other half of each move among them, as read
 /// at `base` ([`approve_change`]).
+#[allow(clippy::too_many_lines)] // one approval, in order: admit every change, then write each
 fn approve_changes(
     conn: &Connection,
     meta: &WriteMeta,
@@ -2943,9 +3091,41 @@ fn approve_changes(
     let mut spans: Vec<usize> = chosen.iter().map(|(i, _)| *i).collect();
     spans.sort_unstable();
     spans.dedup();
-    for i in &spans {
-        refuse_reviewer(&analysed[*i].item, approver)?;
+    // Each change is admitted on its own words — the reviewer rule for its span, then the
+    // self-approval rule ([`self_approval::admit_approval`]) — before anything is written; and so is
+    // each half of a move no span covered.
+    let mut admitted: Vec<((usize, usize), Settlement)> = Vec::new();
+    for &(i, k) in &chosen {
+        let raw = &analysed[i].raw[k];
+        let s = self_approval::admit_approval(
+            conn,
+            design,
+            Some(&analysed[i].item),
+            approver,
+            &raw.added,
+            &raw.removed,
+        )?;
+        admitted.push(((i, k), s));
     }
+    let mut moved_admitted: Vec<Settlement> = Vec::new();
+    for (i, _, _, ids) in &uncovered {
+        moved_admitted.push(self_approval::admit_approval(
+            conn,
+            design,
+            Some(&analysed[*i].item),
+            approver,
+            ids,
+            &yrs::IdSet::new(),
+        )?);
+    }
+    // Any settlement of a span's changes stands for the span's own writes: each was admitted.
+    let of_span = |i: usize| -> Result<&Settlement> {
+        admitted
+            .iter()
+            .find(|((j, _), _)| *j == i)
+            .map(|(_, s)| s)
+            .ok_or_else(|| invalid("a span's changes were not admitted"))
+    };
     let at = now_stamp(conn)?;
     let approval = |words: &yrs::IdSet| {
         json!({
@@ -2955,7 +3135,7 @@ fn approve_changes(
             "at": at,
         })
     };
-    let mut gone: Vec<&SpanItem> = Vec::new();
+    let mut gone: Vec<(&SpanItem, usize)> = Vec::new();
     let mut touched: Vec<&SpanItem> = Vec::new();
     for i in spans {
         let a = &analysed[i];
@@ -2968,14 +3148,14 @@ fn approve_changes(
             words = words.diff(&a.raw[*k].removed).merge(&a.raw[*k].added);
         }
         if crdt::no_ids(&words) {
-            gone.push(&a.item);
+            gone.push((&a.item, i));
             continue;
         }
         let mut metadata = a.item.metadata.clone();
         if let Some(obj) = metadata.as_object_mut() {
             obj.insert("approval".to_owned(), approval(&words));
         }
-        set_metadata(conn, meta, a.item.id, &metadata)?;
+        self_approval::set_approval(conn, meta, a.item.id, &metadata, of_span(i)?)?;
         touched.push(&a.item);
     }
     // Moved text no span covered: a span of its own, approved, staged where its words were.
@@ -2984,7 +3164,7 @@ fn approve_changes(
         .map(|_| mint("span", ""))
         .collect::<Result<_>>()?;
     let ((), update) = now.change(|txn, body, anchors| {
-        for span in &gone {
+        for (span, _) in &gone {
             anchors.remove(txn, &span.uid);
         }
         for ((_, s, e, _), uid) in uncovered.iter().zip(&made) {
@@ -2993,20 +3173,33 @@ fn approve_changes(
         Ok(())
     })?;
     if let Some(update) = update {
-        append_row(conn, meta, design, &design_uid, &update)?;
+        append_row(conn, meta, design, &design_uid, &update, &approver.author())?;
     }
-    for ((i, _, _, ids), uid) in uncovered.iter().zip(&made) {
+    for (((i, _, _, ids), uid), settled) in uncovered.iter().zip(&made).zip(&moved_admitted) {
         moved_span_item(
             conn,
             meta,
             (design, &design_uid),
             &analysed[*i].item,
             uid,
-            approval(ids),
+            (approval(ids), settled),
         )?;
     }
-    for span in &gone {
-        item::remove(conn, meta, span.id, true)?;
+    for (span, i) in &gone {
+        self_approval::remove_approved(conn, meta, span.id, of_span(*i)?)?;
+    }
+    // A mark per self-approved change, with what it added and removed as approved: an approved
+    // removal leaves no piece to show it by.
+    for ((i, k), settled) in &admitted {
+        let a = &analysed[*i];
+        let c = &a.view.changes[*k];
+        settled.record(
+            conn,
+            meta,
+            design,
+            &by_change::handle(&c.span, &c.word),
+            (&c.added, &c.removed, &a.view.text),
+        )?;
     }
     refuse_new_overlaps(&now, &span_items(conn, design)?, &before)?;
     let mut views = Vec::new();
@@ -3023,8 +3216,9 @@ fn approve_changes(
     }
     Ok(Settled::Now(ChangesApproved {
         spans: views,
-        gone: gone.iter().map(|s| s.uid.clone()).collect(),
+        gone: gone.iter().map(|(s, _)| s.uid.clone()).collect(),
         made,
+        confirmed: 0,
     }))
 }
 
@@ -3037,7 +3231,7 @@ fn moved_span_item(
     (design, design_uid): (ItemId, &str),
     from: &SpanItem,
     uid: &str,
-    mut approval: Value,
+    (mut approval, _admitted): (Value, &Settlement),
 ) -> Result<()> {
     let reviewer = from
         .metadata
@@ -3074,8 +3268,9 @@ pub fn send_back(
     span_uid: &str,
     word: &str,
     base: &str,
+    author: &Author,
 ) -> Result<Settled<(String, Written)>> {
-    Ok(match sent_back(conn, meta, span_uid, word, base)? {
+    Ok(match sent_back(conn, meta, span_uid, word, base, author)? {
         Settled::Already => Settled::Already,
         Settled::Now(s) => Settled::Now((s.design_uid, s.written)),
     })
@@ -3095,17 +3290,20 @@ struct SentBack {
 }
 
 /// [`send_back`], answering what the write left as well.
+#[allow(clippy::too_many_lines)] // one write, in order: resolve, hold the author, build, commit
 fn sent_back(
     conn: &Connection,
     meta: &WriteMeta,
     span_uid: &str,
     word: &str,
     base: &str,
+    author: &Author,
 ) -> Result<Settled<SentBack>> {
     crdt::parse_word(word)?;
     let Some((_, design, design_uid)) = span_or_gone(conn, span_uid)? else {
         return Ok(Settled::Already);
     };
+    authorship::hold_design(conn, design, author)?;
     let base = Version::parse(base)?;
     let (now, _) = load(conn, design)?;
     let before = before_write(conn, design, &now)?;
@@ -3117,6 +3315,25 @@ fn sent_back(
         resolve_picks(conn, &picks, (&analysed, &now), (&read_analysed, &read))?;
     if chosen.is_empty() {
         return Ok(Settled::Already);
+    }
+    // A held author retracts only what was written for its task: every word the change (and its
+    // move's other half) added or removed.
+    if author.held_to().is_some() {
+        let mut ids = yrs::IdSet::new();
+        for (i, k) in &chosen {
+            ids.merge_with(analysed[*i].raw[*k].added.clone());
+            ids.merge_with(analysed[*i].raw[*k].removed.clone());
+        }
+        for (_, _, _, moved) in &uncovered {
+            ids.merge_with(moved.clone());
+        }
+        authorship::hold_retraction(
+            conn,
+            design,
+            author,
+            &ids,
+            &format!("the change {}", by_change::handle(span_uid, word)),
+        )?;
     }
     // Each as (position, units to delete, text to write there), in the version read.
     let mut ops: Vec<(u32, u32, String)> = Vec::new();
@@ -3191,7 +3408,7 @@ fn sent_back(
         &now,
         &before,
         update,
-        Write::Edit(None),
+        (Write::Edit(None), author),
     )?;
     Ok(Settled::Now(SentBack {
         design_uid,
@@ -3244,7 +3461,15 @@ pub fn approve_selection(
         }
     }
     let selected = read.ids(s, e);
-    let written = span_over(conn, meta, uid, base, words, Reviewer::Operator)?;
+    let written = span_over(
+        conn,
+        meta,
+        uid,
+        base,
+        words,
+        Reviewer::Operator,
+        &approver.author(),
+    )?;
     let span = written
         .span
         .ok_or_else(|| invalid("making the span over the selection wrote no span"))?;
@@ -3547,7 +3772,15 @@ pub(crate) fn revert_update(conn: &Connection, meta: &WriteMeta, rowid: i64) -> 
              ({e}) — move or remove that span first"
         ))
     })?;
-    store_row(conn, meta, design, &uid, &revert)?;
+    // `jkb undo` is the operator's (the host CLI's), so the revert is the operator's write.
+    store_row(
+        conn,
+        meta,
+        design,
+        &uid,
+        &revert,
+        Wrote::By(&Author::operator()),
+    )?;
     Ok(1)
 }
 
@@ -3561,6 +3794,7 @@ const DESIGN_OWNED: &[(&str, &str)] = &[
     ("design_updates", "design_id"),
     ("design_doc_targets", "design_id"),
     ("design_sources", "design_id"),
+    ("design_self_approvals", "design_id"),
 ];
 
 /// Why `jkb undo` of transaction `txn`'s insert of design `item` would lose later work, or `None`
@@ -3638,3 +3872,6 @@ mod approve_requests_tests;
 mod by_change_tests;
 #[cfg(test)]
 mod pushback_tests;
+
+#[cfg(test)]
+mod authorship_tests;

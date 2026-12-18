@@ -2,7 +2,9 @@
   "autonomous": {
     "changes_from_default": [
       "graph: direct (default: design-gate)",
-      "lands: operator, coordinator (default: operator)"
+      "lands: operator, coordinator (default: operator)",
+      "edits designs: coordinator in implement (default: never)",
+      "self-approval of a design change: mark (default: refuse)"
     ],
     "default": "design-reviewed",
     "describe": "A written design goes straight to implementation.",
@@ -540,7 +542,8 @@
         "task_write",
         "task_claim",
         "workflow",
-        "exec_request"
+        "exec_request",
+        "edit_files"
       ],
       "operator": [
         "read",
@@ -556,7 +559,8 @@
         "grant",
         "attest",
         "exec_request",
-        "admin"
+        "admin",
+        "edit_files"
       ],
       "reviewer": [
         "read",
@@ -579,12 +583,16 @@
         "repeated_area": {
           "rounds": 2,
           "scope": "file"
-        }
+        },
+        "self_approval": "mark"
       },
       "graph": "direct",
       "toggles": {
         "approves_design": [
           "operator"
+        ],
+        "edits_design": [
+          "implement"
         ],
         "lands": [
           "operator",
@@ -1196,7 +1204,8 @@
   },
   "coordinated": {
     "changes_from_default": [
-      "approves designs: operator, coordinator (default: operator)"
+      "approves designs: operator, coordinator (default: operator)",
+      "edits designs: coordinator in design_review (default: never)"
     ],
     "default": "design-reviewed",
     "describe": "A written design waits for approval before implementation starts.",
@@ -1730,7 +1739,8 @@
         "task_write",
         "task_claim",
         "workflow",
-        "exec_request"
+        "exec_request",
+        "edit_files"
       ],
       "operator": [
         "read",
@@ -1746,7 +1756,8 @@
         "grant",
         "attest",
         "exec_request",
-        "admin"
+        "admin",
+        "edit_files"
       ],
       "reviewer": [
         "read",
@@ -1769,13 +1780,17 @@
         "repeated_area": {
           "rounds": 2,
           "scope": "file"
-        }
+        },
+        "self_approval": "refuse"
       },
       "graph": "design-gate",
       "toggles": {
         "approves_design": [
           "operator",
           "coordinator"
+        ],
+        "edits_design": [
+          "design_review"
         ],
         "lands": [
           "operator"
@@ -2920,7 +2935,8 @@
         "task_write",
         "task_claim",
         "workflow",
-        "exec_request"
+        "exec_request",
+        "edit_files"
       ],
       "operator": [
         "read",
@@ -2936,7 +2952,8 @@
         "grant",
         "attest",
         "exec_request",
-        "admin"
+        "admin",
+        "edit_files"
       ],
       "reviewer": [
         "read",
@@ -2959,13 +2976,15 @@
         "repeated_area": {
           "rounds": 2,
           "scope": "file"
-        }
+        },
+        "self_approval": "refuse"
       },
       "graph": "design-gate",
       "toggles": {
         "approves_design": [
           "operator"
         ],
+        "edits_design": [],
         "lands": [
           "operator"
         ]

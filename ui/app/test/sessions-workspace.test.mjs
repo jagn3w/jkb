@@ -342,34 +342,34 @@ test("the header counts only the subagents running; Agents & rules folds the fin
     agents: [agent(), done("old", NOW - 60 * MIN), sub("busy", { ended_ms: null }), done("new", NOW - MIN), sub("legacy")],
     holds: [hold("a")],
   };
-  assert.equal(ws.roleSummary(card), "coordinator, 2 agents running, design-reviewed", "a field an older jkb leaves out reads as running");
+  assert.equal(ws.roleSummary(card, "design-reviewed"), "coordinator, 2 agents running, design-reviewed", "a field an older jkb leaves out reads as running");
   assert.deepEqual(ws.runningAgents(card.agents).map((a) => a.agent_id), ["busy", "legacy"], "the main agent is never one of them");
   assert.deepEqual(ws.finishedAgents(card.agents).map((a) => a.agent_id), ["new", "old"], "the newest end first");
-  assert.equal(ws.roleSummary({ agents: [agent(), done("x", NOW), done("y", NOW)], holds: [hold("a")] }), "coordinator, design-reviewed", "none running: no count at all");
-  assert.equal(ws.roleSummary({ agents: [agent(), sub("x")], holds: [] }), "coordinator, 1 agent running");
+  assert.equal(ws.roleSummary({ agents: [agent(), done("x", NOW), done("y", NOW)], holds: [hold("a")], strategy: null }, "design-reviewed"), "coordinator, design-reviewed", "none running: no count at all");
+  assert.equal(ws.roleWords({ agents: [agent(), sub("x")], holds: [] }), "coordinator, 1 agent running");
   // Operator report 2026-12-12: the header names what every running subagent shares -- the role its
   // real type (`jkb-implementer`) maps to, not the type itself.
   const impl = (id, over = {}) => sub(id, { agent_type: "jkb-implementer", role: "implementer", role_from: "agent_type", ...over });
   const rev = (id) => sub(id, { agent_type: "jkb-reviewer", role: "reviewer", role_from: "agent_type" });
   assert.equal(
-    ws.roleSummary({ agents: [agent(), impl("a"), impl("b"), impl("c"), impl("d"), done("r", NOW)], holds: [] }),
+    ws.roleWords({ agents: [agent(), impl("a"), impl("b"), impl("c"), impl("d"), done("r", NOW)], holds: [] }),
     "coordinator, 4 implementers running",
     "a finished, untyped subagent does not mix them",
   );
-  assert.equal(ws.roleSummary({ agents: [agent(), impl("a")], holds: [] }), "coordinator, 1 implementer running");
-  assert.equal(ws.roleSummary({ agents: [agent(), rev("a"), rev("b")], holds: [] }), "coordinator, 2 reviewers running");
-  assert.equal(ws.roleSummary({ agents: [agent(), impl("a"), rev("b")], holds: [] }), "coordinator, 2 agents running", "mixed roles");
+  assert.equal(ws.roleWords({ agents: [agent(), impl("a")], holds: [] }), "coordinator, 1 implementer running");
+  assert.equal(ws.roleWords({ agents: [agent(), rev("a"), rev("b")], holds: [] }), "coordinator, 2 reviewers running");
+  assert.equal(ws.roleWords({ agents: [agent(), impl("a"), rev("b")], holds: [] }), "coordinator, 2 agents running", "mixed roles");
   assert.equal(
-    ws.roleSummary({ agents: [agent(), impl("a"), impl("b", { agent_type: "general-purpose" })], holds: [] }),
+    ws.roleWords({ agents: [agent(), impl("a"), impl("b", { agent_type: "general-purpose" })], holds: [] }),
     "coordinator, 2 implementers running",
     "one role from two types is still that role",
   );
   assert.equal(
-    ws.roleSummary({ agents: [agent(), sub("a", { agent_type: "Explore" }), sub("b", { agent_type: "Explore" })], holds: [] }),
+    ws.roleWords({ agents: [agent(), sub("a", { agent_type: "Explore" }), sub("b", { agent_type: "Explore" })], holds: [] }),
     "coordinator, 2 Explores running",
     "unmapped, the shared type names them",
   );
-  assert.equal(ws.roleSummary({ agents: [agent(), impl("a"), sub("b")], holds: [] }), "coordinator, 2 agents running", "an untyped one mixes them");
+  assert.equal(ws.roleWords({ agents: [agent(), impl("a"), sub("b")], holds: [] }), "coordinator, 2 agents running", "an untyped one mixes them");
   const pane = fs.readFileSync(path.join(renderer, "sessions", "AgentsRules.tsx"), "utf8");
   assert.match(pane, /\{\[\.\.\.\(main === undefined \? \[\] : \[main\]\), \.\.\.running\]\.map/, "the grid lists the main agent and the running ones");
   assert.match(pane, /<details className="agents-finished">[\s\S]*?\{finished\.length\} finished/, "the finished ones fold under one line");
@@ -377,9 +377,9 @@ test("the header counts only the subagents running; Agents & rules folds the fin
 
 test("the header and Agents & rules word the facts session.summary carries, the operator as you", () => {
   const card = { agents: [agent(), agent({ agent_id: "x", agent_type: "implementer", role: "implementer", role_from: "agent_type" }), agent({ agent_id: "y" })], holds: [hold("a"), hold("b")] };
-  assert.equal(ws.roleSummary(card), "coordinator, 2 agents running, design-reviewed");
-  assert.equal(ws.roleSummary({ agents: [], holds: [] }), "no role");
-  assert.equal(ws.holdLine({ title: "T", phase: null, status: "open" }), "T — open");
+  assert.equal(ws.roleSummary(card, "design-reviewed"), "coordinator, 2 agents running, design-reviewed");
+  assert.equal(ws.roleWords({ agents: [], holds: [] }), "no role");
+  assert.equal(ws.holdLine, undefined, "the \"title — phase\" line is gone: tasks are drawn as rows");
   assert.deepEqual(ws.toggleWho({ roles: ["operator", "coordinator"] }), [{ name: "you", you: true }, { name: "coordinator", you: false }]);
   assert.equal(ws.roleFromWords(agent()), "the container credential, checked on each call");
   assert.equal(ws.roleFromWords(agent({ grant: 7 })), "role token (grant 7)");
@@ -484,11 +484,99 @@ test("an Ended or Live elsewhere session shows its actions before its task list,
   // Measured 2026-12-11: a coordinator session holding dozens of tasks showed "Ended." with no
   // Resume here — the task list came first and pushed the button below the area, which clips.
   const drawn = fs.readFileSync(path.join(renderer, "sessions", "TerminalArea.tsx"), "utf8");
-  const ended = drawn.slice(drawn.indexOf('className="area-ended"'));
-  assert.ok(ended.indexOf("Resume here") < ended.indexOf("<Holds"), "Resume here comes before the Ended session's tasks");
+  const ended = drawn.slice(drawn.indexOf('className="area-ended"'), drawn.indexOf("function EndedLine"));
+  const list = ended.indexOf("<OpenAndFinished");
+  assert.ok(list > 0, "the Ended session's tasks are the shared open-and-finished list");
+  assert.ok(ended.indexOf("Resume here") < list, "Resume here comes before the Ended session's tasks");
+  assert.ok(ended.indexOf("<EndedLine") < list, "and so does the summary beside it");
+  assert.ok(ended.indexOf('className="area-summary"') < ended.indexOf("Resume here"), "Resume and the summary share one line");
   const elsewhere = drawn.slice(drawn.indexOf('className="area-elsewhere"'), drawn.indexOf('className="area-ended"'));
-  assert.ok(elsewhere.indexOf("Check again") < elsewhere.indexOf("<Holds"), "Check again comes before the Live elsewhere session's tasks");
-  assert.ok(elsewhere.indexOf("Resume here anyway") < elsewhere.indexOf("<Holds"), "and so does Resume here anyway");
+  assert.ok(elsewhere.indexOf("<OpenAndFinished") > 0, "Live elsewhere draws the same list");
+  assert.ok(elsewhere.indexOf("Check again") < elsewhere.indexOf("<OpenAndFinished"), "Check again comes before the Live elsewhere session's tasks");
+  assert.ok(elsewhere.indexOf("Resume here anyway") < elsewhere.indexOf("<OpenAndFinished"), "and so does Resume here anyway");
+  assert.doesNotMatch(elsewhere, /<EndedLine/, "a live session has no summary: it has not ended");
+  // One rendering of a session's tasks: no list of its own, no claim note, no "title — phase" line.
+  assert.doesNotMatch(drawn, /<Holds|function Holds|\(not claimed\)|holdLine|taskDimmed/);
   const css = fs.readFileSync(path.join(renderer, "styles", "sessions.css"), "utf8");
   assert.match(css, /\.area-elsewhere,\s*\.area-ended \{\s*flex: 1;\s*min-height: 0;[^}]*overflow: auto;/, "the cover takes the column and scrolls what does not fit");
+  assert.doesNotMatch(css, /\.area-holds/, "the old list's rules are gone");
+});
+
+test("finished tasks fold closed, one line each, with no glyph, claim or phase bar; a title is one line", async () => {
+  const rows = fs.readFileSync(path.join(renderer, "sessions", "TaskRows.tsx"), "utf8");
+  const finished = rows.slice(rows.indexOf("export function FinishedRows"), rows.indexOf("export function OpenAndFinished"));
+  assert.match(finished, /<details className="finished-fold">/, "a disclosure, closed: it has no open attribute");
+  assert.doesNotMatch(finished, /\bopen\b=|task-glyph|PhaseBarView|claimed/, "a finished row has no glyph, claim or phase bar");
+  assert.doesNotMatch(finished, /EXPLAIN\.full/, "a cut title opens no card: the whole title is in the task it opens");
+  const page = fs.readFileSync(path.join(renderer, "sessions", "WorkPage.tsx"), "utf8");
+  assert.match(page, /<FinishedRows rows=\{l\.finished\}/, "the Work tab's landed fold is the same rows");
+  assert.doesNotMatch(page, /function TaskRowView|function PhaseBarView|landedLine/, "the rows are TaskRows.tsx's, not a copy");
+  const css = fs.readFileSync(path.join(renderer, "styles", "sessions.css"), "utf8");
+  for (const cls of ["task-title", "finished-title", "task-link"]) {
+    const r = new RegExp(`\\.${cls} \\{([^}]*)\\}`).exec(css);
+    assert.ok(r, `.${cls} has a rule`);
+    assert.match(r[1], /overflow: hidden;[\s\S]*text-overflow: ellipsis;[\s\S]*white-space: nowrap;/, `.${cls} is one line, cut with an ellipsis`);
+  }
+  // Rendered: a card of 23 landed and 2 open tasks draws two rows and one closed fold counting 23.
+  const outfile = path.join(work, "task-rows-render.cjs");
+  await esbuild.build({
+    stdin: {
+      contents: `import { renderToString } from "react-dom/server";
+        import { OpenAndFinished } from "./sessions/TaskRows";
+        import { sessionWork } from "./sessions/work";
+        export const render = (card) => renderToString(<OpenAndFinished work={sessionWork(card)} onOpen={() => {}} />);`,
+      resolveDir: renderer,
+      loader: "tsx",
+    },
+    bundle: true,
+    format: "cjs",
+    platform: "node",
+    jsx: "automatic",
+    outfile,
+    logLevel: "silent",
+  });
+  const { render } = require(outfile);
+  const hold = (uid, over = {}) => ({
+    uid,
+    title: `A task title long enough to need cutting, ${uid}, with the rest of it in its body`,
+    status: "in_progress",
+    phase: "implement",
+    claimed: true,
+    claimed_at_ms: 1,
+    bound_agents: [],
+    strategy: null,
+    unreadable: null,
+    branch: null,
+    onto: "fleet/x",
+    lead: null,
+    pr: null,
+    waits_on: [],
+    review_rounds: 0,
+    ...over,
+  });
+  const holds = [hold("o1"), ...Array.from({ length: 23 }, (_, i) => hold(`l${i}`, { phase: "landed", status: "done" })), hold("o2")];
+  const html = render({ holds, agents: [{ agent_id: null, ended_ms: 9, live: false, task: null }] });
+  assert.equal(html.match(/class="task-row"/g)?.length, 2, "the two open tasks are rows");
+  assert.equal(html.match(/<details/g)?.length, 1);
+  assert.doesNotMatch(html, /<details[^>]*\sopen/, "the fold is closed");
+  assert.match(html, /<summary>.*>23(?:<!-- -->)? finished</, "it counts the finished tasks");
+  assert.equal(html.match(/class="finished-row"/g)?.length, 23);
+  assert.equal(html.match(/a resume picks it up/g)?.length, 2, "the ended session's claimed open tasks are a resume's");
+});
+
+test("the header names the session's own strategy and how many of its open tasks differ, never a join", () => {
+  // Operator screenshot 2026-12-18: "agent-designs-agent-lands@1 + design-reviewed".
+  const strat = (name, from = "default") => ({ ...hold("x").strategy, name, from });
+  const holds = [
+    hold("a", { strategy: strat("autonomous", "session") }),
+    hold("b", { strategy: strat("design-reviewed") }),
+    hold("c", { strategy: strat("design-reviewed"), phase: "landed", status: "done" }),
+    hold("d", { strategy: null, unreadable: "a newer jkb's spec" }),
+  ];
+  const card = { agents: [agent()], holds, strategy: "autonomous" };
+  assert.equal(ws.strategyWords(card, "design-reviewed"), "autonomous, 2 tasks differ", "the picker's choice; an unreadable one counts; a landed one does not");
+  assert.deepEqual(ws.strategyDiffers(card, "design-reviewed").map((h) => h.uid), ["b", "d"]);
+  assert.equal(ws.strategyWords({ holds, strategy: null }, "design-reviewed"), "design-reviewed, 2 tasks differ", "no choice: the app default's name");
+  assert.equal(ws.strategyWords({ holds: [holds[1], holds[2]], strategy: null }, "design-reviewed"), "design-reviewed", "none differing: no count");
+  assert.equal(ws.roleSummary(card, "design-reviewed"), "coordinator, autonomous, 2 tasks differ");
 });

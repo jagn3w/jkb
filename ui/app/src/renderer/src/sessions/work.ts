@@ -5,7 +5,10 @@
 //!   the strategy's phases, the phase in plain words, and "waiting on you: <what>" only when the step
 //!   needs a decision no role but the operator's can make, else the agent on it (← in a tool call);
 //! - **the Work tree**: each landing branch the session works toward, then each group's branch with
-//!   its implementer or reviewer state, then the tasks; a landed group folds into one line;
+//!   its implementer or reviewer state, then the tasks; a landed group's tasks fold behind one
+//!   disclosure of one-line finished rows;
+//! - **a session's work** (`sessionWork`): the open rows a resume picks up and the finished rows, which
+//!   the terminal area's Live elsewhere and Ended states draw, and the Ended summary's counts;
 //! - **the needs-you rail**: pending run requests, tasks waiting on the operator, unseen failures —
 //!   nothing else;
 //! - **the sub-tab each session remembers**, and which sub-tab a jump opens;
@@ -16,10 +19,10 @@
 // Nothing here decides a phase, a role or a strategy: `session.summary` carries them (Rust's). What is
 // decided here is presentation: order, grouping, wording.
 
-import type { AgentFacts, ExecView, Hold, SessionCard, Strategy, StrategyChange, ToggleFacts } from "@jkb/core";
+import { groupOf, selfApprovalOf, type AgentFacts, type ExecView, type Hold, type SessionCard, type Strategy, type StrategyChange, type ToggleFacts } from "@jkb/core";
 
 import type { ReviewOverlay } from "../executions/review";
-import { requestsShown } from "../executions/shown";
+import { FINISHED_SHOWN, requestsShown } from "../executions/shown";
 import { runningAgents } from "./workspace";
 
 // ---- the sub-tabs ----------------------------------------------------------------------------------
@@ -436,6 +439,24 @@ export function phaseBar(phases: readonly string[] | undefined, phase: string | 
   return at < 0 ? { steps, done: 0, current: null } : { steps, done: at, current: at };
 }
 
+/**
+ * A row's phase in plain words, from the phase and who builds it: a task whose design is approved
+ * (`implement`) that no running subagent is bound to (to it, or to its group's lead) is "approved,
+ * not started", never "implementing" like one being built — whether or not the coordinator holds its
+ * claim: the coordinator's own claim is not an implementer (review round 1, 2026-12-17). One awaiting
+ * design approval says whose it waits on, from its strategy's `approves_design` toggle (you alone, or
+ * a role besides you). Any other phase is `phaseWords`'.
+ */
+export function rowPhaseWords(hold: Pick<Hold, "phase" | "status" | "strategy">, building: boolean): string {
+  if (hold.phase === "implement" && !building) return "approved, not started";
+  if (hold.phase === "design_review" && hold.strategy !== null) {
+    const roles = hold.strategy.toggles.find((t) => t.name === "approves_design")?.roles ?? [];
+    const others = roles.filter((r) => r !== "operator");
+    if (roles.length > 0) return others.length === 0 ? "awaiting your design approval" : `awaiting design approval: ${others.join(" or ")} or you`;
+  }
+  return phaseWords(hold.phase, hold.status);
+}
+
 /** Which decision a step asks of the operator. */
 const DECISIONS: readonly { readonly phase: string; readonly toggle: string; readonly what: string }[] = [
   { phase: "design_review", toggle: "approves_design", what: "approve its design" },
@@ -462,22 +483,46 @@ export function agentName(a: Pick<AgentFacts, "agent_id" | "agent_type" | "role"
   return a.agent_type ?? a.role ?? "subagent";
 }
 
+/** The session's main agent, whether it runs or has ended. */
+const mainAgent = (agents: readonly AgentFacts[]): AgentFacts | undefined => agents.find((a) => a.agent_id === null);
+
 /**
- * The agent working on `hold`: a running subagent bound to it (one in a tool call first), else the main
- * agent when the session claims it. A finished subagent's binding stays, but it works on nothing.
+ * The agent working on `hold`: a running subagent bound to it (one in a tool call first), else one
+ * bound to its group's lead (`group_agents`: a swarm's implementer binds to the lead alone and builds
+ * every task of the group), else the main agent when the session claims it and has not ended. A
+ * finished agent works on nothing: a finished subagent's binding stays, and an ended session's claim
+ * stays, but neither is anyone on the task.
  */
-export function agentOn(hold: Pick<Hold, "uid" | "claimed">, agents: readonly AgentFacts[]): AgentFacts | undefined {
-  const bound = runningAgents(agents).filter((a) => a.task === hold.uid);
-  const busy = bound.find((a) => a.live);
-  if (busy !== undefined) return busy;
-  if (bound[0] !== undefined) return bound[0];
-  return hold.claimed ? agents.find((a) => a.agent_id === null) : undefined;
+export function agentOn(hold: Pick<Hold, "uid" | "claimed"> & Partial<Pick<Hold, "group_agents">>, agents: readonly AgentFacts[]): AgentFacts | undefined {
+  const running = runningAgents(agents);
+  const group = new Set(hold.group_agents ?? []);
+  for (const on of [running.filter((a) => a.task === hold.uid), running.filter((a) => a.agent_id !== null && group.has(a.agent_id))]) {
+    const busy = on.find((a) => a.live);
+    if (busy !== undefined) return busy;
+    if (on[0] !== undefined) return on[0];
+  }
+  const main = mainAgent(agents);
+  return hold.claimed && main !== undefined && (main.ended_ms ?? null) === null ? main : undefined;
 }
 
-/** What a row says on its right. */
+/**
+ * The running subagent building `hold`: one bound to it, else one bound to its group's lead. Never
+ * the main agent: a coordinator's claim is not an implementer.
+ */
+export function builderOn(hold: Pick<Hold, "uid"> & Partial<Pick<Hold, "group_agents">>, agents: readonly AgentFacts[]): AgentFacts | undefined {
+  const running = runningAgents(agents);
+  const group = new Set(hold.group_agents ?? []);
+  return running.find((a) => a.task === hold.uid) ?? running.find((a) => a.agent_id !== null && group.has(a.agent_id));
+}
+
+/**
+ * What a row says on its right: waiting on you, the agent on it, or, for a task the session claims
+ * once the session has ended, that resuming the session picks it up.
+ */
 export type RowRight =
   | { readonly kind: "you"; readonly what: string }
   | { readonly kind: "agent"; readonly name: string; readonly live: boolean }
+  | { readonly kind: "resume" }
   | { readonly kind: "none" };
 
 /** One task as a row draws it. */
@@ -491,6 +536,8 @@ export interface TaskRow {
   readonly phase: string;
   /** The raw phase (or status), for the explanation. */
   readonly rawPhase: string;
+  /** Its design is approved and nobody has started it: no claim of the session, no agent on it. */
+  readonly notStarted: boolean;
   readonly strategy: string | null;
   readonly right: RowRight;
   /** The dependencies it waits on: "waits on <task>". */
@@ -498,25 +545,34 @@ export interface TaskRow {
   readonly hold: Hold;
 }
 
-/** A hold as a row. */
+/**
+ * A hold as a row. Its right slot, in order: waiting on you; else the agent on it; else, for a task the
+ * session claims whose main agent has ended, a resume of this session picks it up; else nothing.
+ */
 export function taskRow(hold: Hold, agents: readonly AgentFacts[]): TaskRow {
   const you = waitingOnYou(hold);
   const agent = you === undefined ? agentOn(hold, agents) : undefined;
+  const building = builderOn(hold, agents) !== undefined;
+  const ended = mainAgent(agents)?.ended_ms ?? null;
+  const resume = you === undefined && agent === undefined && hold.claimed && ended !== null;
   return {
     uid: hold.uid,
     title: hold.title,
     glyph: hold.claimed ? "●" : "○",
     claimed: hold.claimed,
     bar: phaseBar(hold.strategy?.phases, hold.phase),
-    phase: phaseWords(hold.phase, hold.status),
+    phase: rowPhaseWords(hold, building),
     rawPhase: hold.phase ?? hold.status ?? "none",
+    notStarted: hold.phase === "implement" && !building,
     strategy: hold.strategy?.name ?? null,
     right:
       you !== undefined
         ? { kind: "you", what: you }
         : agent !== undefined
           ? { kind: "agent", name: agentName(agent), live: agent.live }
-          : { kind: "none" },
+          : resume
+            ? { kind: "resume" }
+            : { kind: "none" },
     waitsOn: hold.waits_on,
     hold,
   };
@@ -568,11 +624,110 @@ export interface WorkLanding {
   readonly pr: number | null;
   /** The groups still in flight. */
   readonly groups: readonly WorkGroup[];
-  /** The landed groups, folded into one line. */
+  /** The landed groups. */
   readonly landed: readonly WorkGroup[];
+  /** The landed groups' tasks as one-line finished rows, folded behind one disclosure. */
+  readonly finished: readonly FinishedRow[];
 }
 
-const isLanded = (h: Hold): boolean => h.phase === "landed" || h.phase === "cancelled" || h.status === "done" || h.status === "cancelled";
+/** How a finished task ended. */
+export type FinishedEnd = "landed" | "cancelled";
+
+/**
+ * How `h` finished, or `undefined` while it is open: landed when its phase is landed or its status
+ * done; cancelled when its phase or status is cancelled.
+ */
+export function finishedAs(h: Pick<Hold, "phase" | "status">): FinishedEnd | undefined {
+  if (h.phase === "landed" || h.status === "done") return "landed";
+  if (h.phase === "cancelled" || h.status === "cancelled") return "cancelled";
+  return undefined;
+}
+
+const isLanded = (h: Hold): boolean => finishedAs(h) !== undefined;
+
+/** A finished task as its one-line row: the title (cut by the layout), and how it ended. */
+export interface FinishedRow {
+  readonly uid: string;
+  /** The whole title; the layout cuts it to one line. */
+  readonly title: string;
+  readonly end: FinishedEnd;
+  readonly onto: string | null;
+  readonly pr: number | null;
+}
+
+/** A finished hold as its row. */
+function finishedRow(h: Hold, end: FinishedEnd): FinishedRow {
+  return { uid: h.uid, title: h.title, end, onto: h.onto, pr: h.pr };
+}
+
+/** A landing branch's finished work: how many of its tasks landed and how many were cancelled. */
+export interface LandingCount {
+  /** The landing branch; `null` for finished work that records none. */
+  readonly onto: string | null;
+  /** The newest pull request among the holds landing there. */
+  readonly pr: number | null;
+  readonly landed: number;
+  readonly cancelled: number;
+}
+
+/** A session's tasks split for drawing: the open work a resume picks up, then the finished work. */
+export interface SessionWork {
+  /** The open tasks, as rows, in row order (waiting on you first). */
+  readonly open: readonly TaskRow[];
+  /** The finished tasks, in hold order: there is no landed time to order them by. */
+  readonly finished: readonly FinishedRow[];
+  /** The finished work per landing branch, branches in the order first held, `null` last. */
+  readonly landings: readonly LandingCount[];
+}
+
+/**
+ * The one split of a session's holds that the terminal area (Live elsewhere and Ended) and the Ended
+ * summary read: open rows (`taskRow`, in `orderRows` order) and finished rows (`finishedAs`), with
+ * the finished counts per landing branch. Nothing here decides a phase: `session.summary` carries it.
+ */
+export function sessionWork(card: Pick<SessionCard, "holds" | "agents">): SessionWork {
+  const open: TaskRow[] = [];
+  const finished: FinishedRow[] = [];
+  const counts = new Map<string | null, { pr: number | null; landed: number; cancelled: number }>();
+  for (const h of card.holds) {
+    const c = counts.get(h.onto) ?? { pr: null, landed: 0, cancelled: 0 };
+    if (h.pr !== null && (c.pr === null || h.pr > c.pr)) c.pr = h.pr;
+    counts.set(h.onto, c);
+    const end = finishedAs(h);
+    if (end === undefined) {
+      open.push(taskRow(h, card.agents));
+      continue;
+    }
+    finished.push(finishedRow(h, end));
+    c[end] += 1;
+  }
+  const landings = [...counts]
+    .filter(([, c]) => c.landed + c.cancelled > 0)
+    .map(([onto, c]) => ({ onto, pr: c.pr, landed: c.landed, cancelled: c.cancelled }));
+  return {
+    open: orderRows(open),
+    finished,
+    landings: [...landings.filter((l) => l.onto !== null), ...landings.filter((l) => l.onto === null)],
+  };
+}
+
+/** What the Ended state's one-line summary says, beside *Resume here*. */
+export interface EndedSummary {
+  /** When the session ended, as the registry recorded it. */
+  readonly endedAt: number | null;
+  /** The landing branches that something landed on. */
+  readonly landings: readonly LandingCount[];
+  readonly landed: number;
+  readonly cancelled: number;
+  readonly open: number;
+}
+
+/** The Ended summary of a session's work (`sessionWork`). */
+export function endedSummary(endedAt: number | null, w: SessionWork): EndedSummary {
+  const landed = w.landings.reduce((n, l) => n + l.landed, 0);
+  const cancelled = w.landings.reduce((n, l) => n + l.cancelled, 0);
+  return { endedAt, landings: w.landings.filter((l) => l.landed > 0), landed, cancelled, open: w.open.length };
+}
 
 /**
  * A group's implementer or reviewer state: each agent bound to one of its tasks, by role, with ←
@@ -582,8 +737,9 @@ const isLanded = (h: Hold): boolean => h.phase === "landed" || h.phase === "canc
 export function groupState(holds: readonly Hold[], agents: readonly AgentFacts[]): string {
   if (holds.length > 0 && holds.every(isLanded)) return "landed";
   const uids = new Set(holds.map((h) => h.uid));
+  const leads = new Set(holds.flatMap((h) => h.group_agents ?? []));
   // Only running subagents are on it: a finished reviewer's binding stays, and "no reviewer on it" is then true.
-  const on = runningAgents(agents).filter((a) => a.task !== null && uids.has(a.task));
+  const on = runningAgents(agents).filter((a) => (a.task !== null && uids.has(a.task)) || (a.agent_id !== null && leads.has(a.agent_id)));
   const parts: string[] = [];
   if (on.length > 0) {
     for (const a of on) parts.push(`${a.role ?? agentName(a)} ${a.live ? "working ←" : "on it"}`);
@@ -598,15 +754,48 @@ export function groupState(holds: readonly Hold[], agents: readonly AgentFacts[]
 }
 
 /**
- * The session's in-flight tree from its holds: landing branches in the order their first task was
- * held (work that records none last), each with its groups — a swarm's group by its lead, else the
- * tasks on one branch, else one task alone — and each group's rows in row order. A group whose every
- * task has landed folds into its landing's one line.
+ * Whether `hold` is work the session holds now: it claims it, or a running agent of its works on it
+ * (bound to it, or to its group's lead). A task only a finished agent is bound to — a designer of an
+ * earlier swarm run, a reviewer long done — keeps its binding (a binding never moves, and is not a
+ * claim, so nothing releases it), but nobody in the session is on it.
+ */
+export function holdsNow(hold: Pick<Hold, "claimed" | "bound_agents" | "group_agents">, agents: readonly AgentFacts[]): boolean {
+  if (hold.claimed) return true;
+  const running = new Set(runningAgents(agents).map((a) => a.agent_id));
+  return hold.bound_agents.some((a) => running.has(a)) || (hold.group_agents ?? []).some((a) => running.has(a));
+}
+
+/**
+ * Whether `hold` is earlier work, drawn apart from the tree: open, not held now (`holdsNow`), and
+ * judged earlier by `session.summary` (`Hold.earlier`: unclaimed, and nothing happened on it since
+ * the session's current process started — Rust's rule, told by time from the session's own
+ * records). So a design this process approved, or one its finished designer just submitted, stays
+ * in the tree; only what an earlier process left behind goes apart. Finished tasks stay in the
+ * tree's landed rows: they are what the session did.
+ */
+export function isEarlier(hold: Hold, agents: readonly AgentFacts[]): boolean {
+  return hold.earlier === true && !holdsNow(hold, agents) && finishedAs(hold) === undefined;
+}
+
+/** The session's earlier work (`isEarlier`), in hold order. */
+export function earlierHolds(card: Pick<SessionCard, "holds" | "agents">): readonly Hold[] {
+  return card.holds.filter((h) => isEarlier(h, card.agents));
+}
+
+/**
+ * The session's in-flight tree from the holds it holds now (`holdsNow`) and its finished ones; the
+ * open rest are `earlierHolds`, drawn apart:
+ * landing branches in the order their first task was held (work that records none last), each with
+ * its groups — by `Hold.group`, the key Rust decides: a swarm's group by its lead, else the tasks on
+ * one branch, else one task alone — and each group's rows in row order. A group whose every task has
+ * landed folds into its landing's finished rows.
  */
 export function workTree(card: Pick<SessionCard, "holds" | "agents">): readonly WorkLanding[] {
   const groups = new Map<string, Hold[]>();
   for (const h of card.holds) {
-    const key = h.lead !== null ? `lead:${h.lead}` : h.branch !== null ? `branch:${h.branch}` : `task:${h.uid}`;
+    if (isEarlier(h, card.agents)) continue;
+    // Rust's key; a hold built without one (an older daemon's is derived on decoding) by the same rule.
+    const key = h.group || groupOf(h);
     const g = groups.get(key);
     if (g === undefined) groups.set(key, [h]);
     else g.push(h);
@@ -628,14 +817,13 @@ export function workTree(card: Pick<SessionCard, "holds" | "agents">): readonly 
     (group.landed ? l.landed : l.groups).push(group);
     landings.set(onto, l);
   }
-  const out = [...landings].map(([onto, l]) => ({ onto, pr: l.pr, groups: l.groups, landed: l.landed }));
+  const out = [...landings].map(([onto, l]) => ({ onto, pr: l.pr, groups: l.groups, landed: l.landed, finished: finishedRowsOf(l.landed) }));
   return [...out.filter((l) => l.onto !== null), ...out.filter((l) => l.onto === null)];
 }
 
-/** A landed fold's one line: "2 landed: Parser, Lexer". */
-export function landedLine(groups: readonly WorkGroup[]): string {
-  const titles = groups.flatMap((g) => g.rows.map((r) => r.title));
-  return `${titles.length} landed: ${titles.join(", ")}`;
+/** Landed groups' tasks as finished rows, in group then row order. */
+function finishedRowsOf(groups: readonly WorkGroup[]): readonly FinishedRow[] {
+  return groups.flatMap((g) => g.rows.map((r) => finishedRow(r.hold, finishedAs(r.hold) ?? "landed")));
 }
 
 /**
@@ -651,7 +839,12 @@ export function branchWords(card: Pick<SessionCard, "branch" | "holds">): string
 
 // ---- the rail --------------------------------------------------------------------------------------
 
-/** What the needs-you rail holds: only what needs the operator now. */
+/**
+ * What the needs-you rail holds: first what needs the operator now (its pending requests, its tasks
+ * waiting on the operator, its unseen failures), then, below a quiet divider, its running requests
+ * and its recent finished ones, so every request of the session — of any target — can be reopened
+ * from here after its tab is closed.
+ */
 export interface Rail {
   /** The session's pending run requests, oldest first. */
   readonly requests: readonly ExecView[];
@@ -659,15 +852,22 @@ export interface Rail {
   readonly tasks: readonly TaskRow[];
   /** Its failed runs the operator has not opened, newest first. */
   readonly failures: readonly ExecView[];
-  /** How many things need the operator: the header's "N need you". */
+  /** How many things need the operator: the header's "N need you". Running and recent rows are not counted. */
   readonly count: number;
+  /** Its running requests, oldest first: never hidden. */
+  readonly running: readonly ExecView[];
+  /** Its most recent other finished requests, newest first, at most the limit asked. */
+  readonly recent: readonly ExecView[];
+  /** The N of *Show N more*, 0 when there are no more. */
+  readonly more: number;
 }
 
 /**
- * The rail for `session`: its pending requests (running ones need nothing of the operator), its
- * tasks waiting on the operator, and its unseen failures among the window's newest finished
- * requests (the same read the chips' dots come from), in `requestsShown`'s order with no other
- * finished request shown. Nothing else: the rest lives in a sub-tab.
+ * The rail for `session`, in `requestsShown`'s order: its pending requests, its tasks waiting on the
+ * operator, its unseen failures (among its own history read and the window's newest finished
+ * requests, the same read the chips' dots come from); then its running requests, never hidden, and
+ * its recent finished ones — `limit` of them (5 at first), from `finished`, the session's own
+ * newest-first history, with *Show N more* adding twenty. `count` is only what needs the operator.
  */
 export function railOf(input: {
   readonly session: string;
@@ -675,13 +875,34 @@ export function railOf(input: {
   readonly ended: readonly ExecView[];
   readonly unseen: (v: ExecView) => boolean;
   readonly card: Pick<SessionCard, "holds" | "agents"> | undefined;
+  /** The session's own requests, newest first, as far as its read went. */
+  readonly finished?: readonly ExecView[];
+  /** How many recent finished requests to show. */
+  readonly limit?: number;
+  /** The session's own read stopped before its oldest request. */
+  readonly unread?: boolean;
 }): Rail {
   const mine = (v: ExecView): boolean => v.session === input.session;
-  const shown = requestsShown({ open: input.open.filter(mine), finished: [], known: input.ended.filter(mine), unseen: input.unseen, limit: 0 });
+  const shown = requestsShown({
+    open: input.open.filter(mine),
+    finished: (input.finished ?? []).filter(mine),
+    known: input.ended.filter(mine),
+    unseen: input.unseen,
+    limit: input.limit ?? FINISHED_SHOWN,
+    ...(input.unread === undefined ? {} : { unread: input.unread }),
+  });
   const requests = shown.waiting;
   const failures = shown.unseen;
   const tasks = input.card === undefined ? [] : orderRows(input.card.holds.map((h) => taskRow(h, input.card?.agents ?? []))).filter((r) => r.right.kind === "you");
-  return { requests, tasks, failures, count: requests.length + tasks.length + failures.length };
+  return {
+    requests,
+    tasks,
+    failures,
+    count: requests.length + tasks.length + failures.length,
+    running: shown.running,
+    recent: shown.recent,
+    more: shown.more,
+  };
 }
 
 /** A sub-tab's count, or a dot, on the sub-tab row: what is new or waiting there. */
@@ -757,20 +978,53 @@ export function rulesLine(b: RulesBlock, session: string): string {
  * "Approves designs: you, coordinator. Lands: you." Empty when the listing carries no toggles (an
  * older jkb).
  */
-export function togglesWords(toggles: readonly ToggleFacts[] | undefined): string {
+export function togglesWords(
+  toggles: readonly (Pick<ToggleFacts, "label" | "roles"> & { readonly phases?: readonly string[] })[] | undefined,
+): string {
   if (toggles === undefined) return "";
   return toggles
     .map((t) => {
       const label = t.label.charAt(0).toUpperCase() + t.label.slice(1);
-      return `${label}: ${whoWords(t.roles)}.`;
+      return `${label}: ${toggleHolderWords(t)}.`;
     })
     .join(" ");
 }
 
-/** A picker entry's line: the strategy's name, its sentence, and who approves designs and lands. */
-export function strategyOptionWords(s: Pick<Strategy, "name" | "describe" | "toggles">): string {
+/**
+ * Who holds a toggle, and — for a phase-valued one (`edits_design`) — in which phases: `you,
+ * coordinator in awaiting design approval`. Its phases are its holder's; the operator holds it in
+ * every phase.
+ */
+export function toggleHolderWords(t: Pick<ToggleFacts, "roles"> & { readonly phases?: readonly string[] }): string {
+  const phases = t.phases ?? [];
+  if (phases.length === 0) return whoWords(t.roles);
+  return `${whoWords(t.roles)} in ${phases.map((p) => PHASE_WORDS[p] ?? p.replaceAll("_", " ")).join(", ")}`;
+}
+
+/** What a design change approved by its own author gets, in words. */
+export function selfApprovalWords(policy: string): string {
+  switch (policy) {
+    case "allow":
+      return "allowed";
+    case "mark":
+      return "allowed, and marked until someone else approves it";
+    case "refuse":
+      return "refused";
+    default:
+      return policy;
+  }
+}
+
+/**
+ * A picker entry's line: the strategy's name, its sentence, who approves designs and lands, and —
+ * when it is not the default refusal — what a self-approved design change gets.
+ */
+export function strategyOptionWords(s: Pick<Strategy, "name" | "describe" | "toggles" | "spec">): string {
   const who = togglesWords(s.toggles);
-  return who === "" ? `${s.name} — ${s.describe}` : `${s.name} — ${s.describe} ${who}`;
+  const policy = selfApprovalOf(s);
+  const self = policy === "refuse" ? "" : ` Self-approved design changes: ${selfApprovalWords(policy)}.`;
+  const tail = `${who}${self}`.trim();
+  return tail === "" ? `${s.name} — ${s.describe}` : `${s.name} — ${s.describe} ${tail}`;
 }
 
 /**

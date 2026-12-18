@@ -124,8 +124,11 @@ pub struct IngestArgs {
 /// `task_create` arguments.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TaskCreateArgs {
-    /// The task title.
+    /// The task title: one line of at most 72 characters. Detail goes in `body`.
     pub title: String,
+    /// The task's body, stored after the title: the detail that does not fit a title.
+    #[serde(default)]
+    pub body: Option<String>,
     /// Optional priority (lower is more important).
     #[serde(default)]
     pub priority: Option<i64>,
@@ -361,8 +364,9 @@ pub fn task_create(tools: &Tools, args: &TaskCreateArgs) -> Result<Answer> {
     let cwd = std::env::current_dir()
         .map(|d| d.to_string_lossy().into_owned())
         .unwrap_or_default();
-    match tools.call(Request::TaskAdd(jkb_api::tasks::AddAsk {
+    let added = tools.call(Request::TaskAdd(jkb_api::tasks::AddAsk {
         text: args.title.clone(),
+        body: args.body.clone(),
         literal: true,
         priority: args.priority,
         due: args.due.clone(),
@@ -372,7 +376,17 @@ pub fn task_create(tools: &Tools, args: &TaskCreateArgs) -> Result<Answer> {
         cwd,
         client_home: std::env::var("HOME").unwrap_or_default(),
         ..jkb_api::tasks::AddAsk::default()
-    }))? {
+    }));
+    let added = match added {
+        // The refusal says the rest goes in the body; this is how to give one here.
+        Err(Error::Api(mut e)) if e.message.contains(jkb_api::tasks::TITLE_REFUSAL) => {
+            e.message
+                .push_str(" (this tool's `body` argument takes it)");
+            return Err(Error::Api(e));
+        }
+        other => other?,
+    };
+    match added {
         Response::Added { added } => Ok(json!({ "id": added.id, "uid": added.uid }).into()),
         other => Err(unexpected("task.add", &other)),
     }
@@ -507,6 +521,7 @@ mod tests {
             &tools(db),
             &TaskCreateArgs {
                 title: title.to_owned(),
+                body: None,
                 priority: None,
                 due: None,
                 namespace: None,
@@ -547,7 +562,15 @@ mod tests {
 
         let step = db
             .write_txn("t", |c, m| {
-                let d = jkb_core::design::create(c, m, "t", "Factory", "")?.uid;
+                let d = jkb_core::design::create(
+                    c,
+                    m,
+                    "t",
+                    "Factory",
+                    "",
+                    &jkb_core::design::Author::operator(),
+                )?
+                .uid;
                 let p = jkb_core::design::plan::create(c, m, &d, "Ship", &["one".to_owned()])?;
                 Ok(p.steps[0].uid.clone())
             })
@@ -586,6 +609,7 @@ mod tests {
         let db = db();
         let args = TaskCreateArgs {
             title: "write the design doc".to_owned(),
+            body: None,
             priority: Some(1),
             due: None,
             namespace: Some("repos/app".to_owned()),
@@ -606,6 +630,7 @@ mod tests {
         let db = db();
         let args = TaskCreateArgs {
             title: "bad".to_owned(),
+            body: None,
             priority: None,
             due: None,
             namespace: Some("repos/../secret".to_owned()),
@@ -616,6 +641,37 @@ mod tests {
         assert_eq!(count_tasks(&db), 0); // no partial state
     }
 
+    /// The title is held to its limit, and the refusal names the limit and this tool's `body`
+    /// argument; a body given there is stored after the title.
+    #[test]
+    fn task_create_takes_a_body_and_refuses_a_long_title_naming_the_limit() {
+        let db = db();
+        let args = |title: String, body: Option<&str>| TaskCreateArgs {
+            title,
+            body: body.map(str::to_owned),
+            priority: None,
+            due: None,
+            namespace: None,
+            under: None,
+        };
+        let err = task_create(&tools(&db), &args("x".repeat(73), None)).unwrap_err();
+        assert!(err.is_user_error());
+        let msg = err.to_string();
+        assert!(msg.contains("at most 72 characters"), "{msg}");
+        assert!(msg.contains("`body` argument"), "{msg}");
+        assert_eq!(count_tasks(&db), 0);
+        let created =
+            task_create(&tools(&db), &args("short".to_owned(), Some("the detail"))).unwrap();
+        let uid = created.value["uid"].as_str().unwrap().to_owned();
+        let content = db
+            .read(move |c| {
+                let id = jkb_core::item::id_for_uid(c, &uid)?.unwrap();
+                jkb_core::item::get_content(c, id)
+            })
+            .unwrap();
+        assert_eq!(content.as_deref(), Some("short\n\nthe detail"));
+    }
+
     #[test]
     fn task_update_rejects_blocked_and_sets_done() {
         let db = db();
@@ -623,6 +679,7 @@ mod tests {
             &tools(&db),
             &TaskCreateArgs {
                 title: "ship it".to_owned(),
+                body: None,
                 priority: None,
                 due: None,
                 namespace: None,
@@ -683,6 +740,7 @@ mod tests {
                 &tools(&db),
                 &TaskCreateArgs {
                     title: title.to_owned(),
+                    body: None,
                     priority: None,
                     due: None,
                     namespace: None,
@@ -777,6 +835,7 @@ mod tests {
             &tools(&db),
             &TaskCreateArgs {
                 title: "one".to_owned(),
+                body: None,
                 priority: None,
                 due: None,
                 namespace: None,

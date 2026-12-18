@@ -878,7 +878,19 @@ fn review_findings_are_bounded() {
     let db = Db::open_in_memory().unwrap();
     let b = LocalBackend::new(db.clone());
     let long = "x".repeat(super::MAX_FINDING_TITLE_CHARS + 50);
-    add(&b, &format!("{long} !p1 +reviews/long"));
+    // A title from before the limit, or imported from a file: still shown cut.
+    db.write_txn("t", move |c, m| {
+        let mut t = jkb_core::task::NewTask::new(
+            "task:long",
+            long.as_str(),
+            jkb_core::task::Under::inbox_of("t"),
+        );
+        "reviews/long".clone_into(&mut t.home);
+        t.priority = Some(1);
+        t.title_source = jkb_core::task::TitleSource::Existing;
+        jkb_core::task::create(c, m, &t).map(|_| ())
+    })
+    .unwrap();
     let ask = |nss: serde_json::Value| {
         call(
             &b,

@@ -8,7 +8,9 @@ import { EXPLAIN } from "../explain";
 import { commandLine } from "../executions/command";
 import { useTerminals } from "../terminal/TerminalProvider";
 import { HOST_SESSION_NOTE, owningTerminals, sessionAction } from "./resume";
-import { areaOf, directoryGone, holdLine, paneToShow, shortSpan, type Area } from "./workspace";
+import { OpenAndFinished } from "./TaskRows";
+import { endedSummary, sessionWork, type SessionWork } from "./work";
+import { areaOf, directoryGone, paneToShow, shortSpan, type Area } from "./workspace";
 
 /** Whether the session's directory is gone, read from git's files by main (`window.jkb.sessions.place`). */
 function useDirectoryGone(cwd: string, ask: boolean): boolean | undefined {
@@ -36,12 +38,16 @@ function useDirectoryGone(cwd: string, ask: boolean): boolean | undefined {
  *
  * The other two states are drawn as a cover over the pane, never in its place: the pane is never
  * unmounted, so its size, and every session it holds, is never touched by what is shown here.
- * - **Live elsewhere**: the registry holds it live and the app has no terminal for it. Its tasks,
- *   requests and agents' last recorded steps; Resume is not offered while it has been seen in the last 30
- *   minutes, and after that *Resume here anyway* sits behind a confirm naming its directory. *Check
- *   again* runs the container's session sweep and re-reads: a session it proves ended becomes Ended.
- * - **Ended**: *Resume here*, through `sessionResumeSpec` (`sessionAction`). A session whose directory
- *   is gone is greyed: `claude --resume` finds a session by its directory.
+ * - **Live elsewhere**: the registry holds it live and the app has no terminal for it. Its tasks (open
+ *   rows, then the finished ones folded: `OpenAndFinished`), requests and agents' last recorded steps;
+ *   Resume is not offered while it has been seen in the last 30 minutes, and after that *Resume here
+ *   anyway* sits behind a confirm naming its directory. *Check again* runs the container's session
+ *   sweep and re-reads: a session it proves ended becomes Ended.
+ * - **Ended**: one line of *Resume here*, through `sessionResumeSpec` (`sessionAction`), and beside it
+ *   the summary: when it ended, what landed on which branch with its PR, what was cancelled, what is
+ *   open. Then the open tasks a resume picks up, then the finished ones folded — the same
+ *   `OpenAndFinished` as Live elsewhere. A session whose directory is gone is greyed, its gone note in
+ *   Resume's place: `claude --resume` finds a session by its directory.
  */
 export function TerminalArea({
   row,
@@ -83,6 +89,8 @@ export function TerminalArea({
   // relaunched this one with `focus: false`), the area covers it. This only draws: the Sessions tab
   // brings the owner forward (`paneStep`), in the one place that also follows the pane.
   const misplaced = paneToShow(area, terminals.state.pane);
+  // Drawn only once the card is read: no zero counts before then.
+  const work = card === undefined ? undefined : sessionWork(card);
   const gone = useDirectoryGone(row.cwd, area.kind === "ended");
   const [notice, setNotice] = useState<string | undefined>(undefined);
   const [checking, setChecking] = useState(false);
@@ -167,58 +175,94 @@ export function TerminalArea({
               : it may still be running, so Resume is not offered until it has been silent for 30 minutes.
             </p>
           )}
-          <Holds card={card} onTask={onTask} />
+          {work !== undefined && <OpenAndFinished work={work} onOpen={onTask} />}
           <Waiting requests={requests} />
           <LastSteps card={card} />
         </div>
       )}
       {area.kind === "ended" && (
         <div className="area-ended" data-gone={gone === true || undefined}>
-          <p>
-            <strong>Ended.</strong>
-            {row.endedAt !== null && <span className="muted"> {new Date(row.endedAt).toLocaleString()}</span>}
-          </p>
-          {gone === true ? (
-            <p className="muted">
-              Its directory <code>{row.cwd}</code> is gone, and <code>claude --resume</code> finds a session by its directory: it cannot be
-              resumed. Start a fresh session for anything new.
-            </p>
-          ) : (
-            <button
-              type="button"
-              className="bar-button primary"
-              disabled={!isSessionUuid(row.session)}
-              onClick={() => resume(false)}
-              aria-description={isSessionUuid(row.session) ? EXPLAIN.sessions.resume : EXPLAIN.sessions.resumeNotUuid}
-            >
-              Resume here
-            </button>
-          )}
-          <Holds card={card} onTask={onTask} />
+          <div className="area-summary">
+            {gone === true ? (
+              <p className="muted area-gone">
+                Its directory <code>{row.cwd}</code> is gone, and <code>claude --resume</code> finds a session by its directory: it cannot be
+                resumed. Start a fresh session for anything new.
+              </p>
+            ) : (
+              <button
+                type="button"
+                className="bar-button primary"
+                disabled={!isSessionUuid(row.session)}
+                onClick={() => resume(false)}
+                aria-description={isSessionUuid(row.session) ? EXPLAIN.sessions.resume : EXPLAIN.sessions.resumeNotUuid}
+              >
+                Resume here
+              </button>
+            )}
+            <EndedLine endedAt={row.endedAt} work={work} now={now} />
+          </div>
+          {work !== undefined && <OpenAndFinished work={work} onOpen={onTask} />}
         </div>
       )}
     </div>
   );
 }
 
-function Holds({ card, onTask }: { readonly card: SessionCard | undefined; readonly onTask: (uid: string) => void }): React.JSX.Element | null {
-  if (card === undefined || card.holds.length === 0) return null;
+/**
+ * The Ended summary, beside *Resume here*: when it ended, how many tasks landed on each landing branch
+ * with that branch's pull request (more than two branches: their number, each in the explanation),
+ * how many were cancelled when any were, and how many are open. Before the session's card is read,
+ * only when it ended: no count is drawn that is not known.
+ */
+function EndedLine({ endedAt, work, now }: { readonly endedAt: number | null; readonly work: SessionWork | undefined; readonly now: number }): React.JSX.Element {
+  const s = work === undefined ? undefined : endedSummary(endedAt, work);
   return (
-    <ul className="area-holds" aria-label="Its tasks">
-      {card.holds.map((h) => (
-        <li key={h.uid} data-claimed={h.claimed ? "true" : "false"}>
-          <button type="button" className="link" onClick={() => onTask(h.uid)}>
-            {holdLine(h)}
-          </button>
-          {!h.claimed && (
-            <>
-              {" "}
-              <Explained text={EXPLAIN.sessions.taskDimmed}>(not claimed)</Explained>
-            </>
-          )}
-        </li>
-      ))}
-    </ul>
+    <p className="area-summary-text">
+      <strong>Ended</strong>
+      {endedAt !== null && (
+        <>
+          {" "}
+          <Explained text={EXPLAIN.sessions.endedAt(shortSpan(Math.max(0, now - endedAt)))}>{new Date(endedAt).toLocaleString()}</Explained>
+        </>
+      )}
+      {s !== undefined && s.landings.length > 2 && (
+        <>
+          {" · "}
+          <Explained text={EXPLAIN.sessions.landedBranches(s.landings)}>
+            {s.landed} landed on {s.landings.length} branches
+          </Explained>
+        </>
+      )}
+      {s !== undefined &&
+        s.landings.length <= 2 &&
+        s.landings.map((l) => (
+          <span key={l.onto ?? ""}>
+            {" · "}
+            <Explained text={EXPLAIN.sessions.landedOn(l.landed, l.onto)}>
+              {l.landed} landed{l.onto !== null && <> on {l.onto}</>}
+            </Explained>
+            {l.pr !== null && (
+              <>
+                {" ("}
+                <Explained text={EXPLAIN.sessions.landedPr(l.pr)}>PR #{l.pr}</Explained>
+                {")"}
+              </>
+            )}
+          </span>
+        ))}
+      {s !== undefined && s.cancelled > 0 && (
+        <>
+          {" · "}
+          <Explained text={EXPLAIN.sessions.cancelledCount}>{s.cancelled} cancelled</Explained>
+        </>
+      )}
+      {s !== undefined && (
+        <>
+          {" · "}
+          <Explained text={EXPLAIN.sessions.openCount}>{s.open} open</Explained>
+        </>
+      )}
+    </p>
   );
 }
 

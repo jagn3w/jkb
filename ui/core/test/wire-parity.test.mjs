@@ -69,6 +69,7 @@ test("role.whoami's answer is jkb_api's `WhoAmI { whoami }`, and its fields are 
     ["roles", "Vec<String>"],
     ["task", "Option<String>"],
     ["owner", "Option<String>"],
+    ["agent_id", "Option<String>"],
   ]);
 });
 

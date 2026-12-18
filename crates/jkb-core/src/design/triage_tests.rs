@@ -27,7 +27,15 @@ fn db() -> Db {
 /// A design in repo `app` with a one-step plan: `(design uid, plan uid, step id)`.
 fn planned(db: &Db) -> (String, String, ItemId) {
     db.write_txn("t", |c, m| {
-        let d = super::create(c, m, "app", "Factory", "Build it.")?.uid;
+        let d = super::create(
+            c,
+            m,
+            "app",
+            "Factory",
+            "Build it.",
+            &crate::design::Author::operator(),
+        )?
+        .uid;
         let p = plan::create(c, m, &d, "Ship it", &["one".to_owned()])?;
         let step = item::id_for_uid(c, &p.steps[0].uid)?.unwrap();
         Ok((d, p.uid, step))
@@ -126,6 +134,7 @@ fn only_a_step_or_a_task_under_one_holds_tasks() {
                 "Build it.",
                 None,
                 super::Reviewer::Operator,
+                &crate::design::Author::operator(),
             )?
             .span
             .unwrap();
@@ -442,7 +451,15 @@ fn a_mismatched_triage_tree_is_refused() {
     let db = db();
     db.write_txn("t", |c, m| {
         let d = plan::triage_design_uid("app");
-        super::create_as(c, m, &d, "app", "Open work", "")?;
+        super::create_as(
+            c,
+            m,
+            &d,
+            "app",
+            "Open work",
+            "",
+            &crate::design::Author::operator(),
+        )?;
         let design = super::design_id(c, &d)?;
         let plan_uid = plan::triage_plan_uid("app");
         let p = item::upsert(
@@ -513,8 +530,22 @@ fn an_open_work_design_is_never_retired_alone_or_in_a_tree() {
     assert!(e.contains("never retired"), "{e}");
     let parent = db
         .write_txn("t", |c, m| {
-            let p = super::create(c, m, "web", "Parent", "")?.uid;
-            super::tree::nest(c, m, "design:open-work@web", &p)?;
+            let p = super::create(
+                c,
+                m,
+                "web",
+                "Parent",
+                "",
+                &crate::design::Author::operator(),
+            )?
+            .uid;
+            super::tree::nest(
+                c,
+                m,
+                "design:open-work@web",
+                &p,
+                &crate::design::Author::operator(),
+            )?;
             Ok(p)
         })
         .unwrap();
@@ -601,8 +632,16 @@ fn retire_is_refused_while_a_namespace_maps_into_a_nested_design() {
     let (parent, _, _) = planned(&db);
     let p = parent.clone();
     db.write_txn("t", move |c, m| {
-        let child = super::create(c, m, "app", "Child", "Part of it.")?.uid;
-        super::tree::nest(c, m, &child, &p)?;
+        let child = super::create(
+            c,
+            m,
+            "app",
+            "Child",
+            "Part of it.",
+            &crate::design::Author::operator(),
+        )?
+        .uid;
+        super::tree::nest(c, m, &child, &p, &crate::design::Author::operator())?;
         let plan = plan::create(c, m, &child, "Its plan", &["two".to_owned()])?;
         ns::ensure(c, m, "repos/app/nested")?;
         plan::map_namespace(c, m, "repos/app/nested", Some(&plan.steps[0].uid)).map(|_| ())
@@ -745,8 +784,16 @@ fn a_mapping_into_a_design_under_a_retired_parent_is_refused_when_read() {
     let p = parent.clone();
     let (child, step) = db
         .write_txn("t", move |c, m| {
-            let child = super::create(c, m, "app", "Child", "Part of it.")?.uid;
-            super::tree::nest(c, m, &child, &p)?;
+            let child = super::create(
+                c,
+                m,
+                "app",
+                "Child",
+                "Part of it.",
+                &crate::design::Author::operator(),
+            )?
+            .uid;
+            super::tree::nest(c, m, &child, &p, &crate::design::Author::operator())?;
             let plan = plan::create(c, m, &child, "Its plan", &["two".to_owned()])?;
             ns::ensure(c, m, "repos/app/notes")?;
             ns::ensure(c, m, "repos/app/notes/deep")?;

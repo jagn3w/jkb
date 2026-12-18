@@ -555,6 +555,18 @@ fn judge_existing_claim(held: Option<&str>, owner: &str, uid: &str, cwd: &Path) 
     if prev == owner || owner::is_alive(prev).is_no() {
         return Ok(false);
     }
+    // A claim of the caller's own Claude session is kept, never taken: a swarm's implementer
+    // (`claude-session:<s>:<agent>`) records its branch under its coordinator's claim
+    // (`claude-session:<s>`), which stays the coordinator session's. The server holds the keep to
+    // the same rule (`task.start`).
+    let session_of = |o: &str| {
+        jkb_types::AgentId::parse(o)
+            .claude_session_id()
+            .map(str::to_owned)
+    };
+    if session_of(prev).is_some() && session_of(prev) == session_of(owner) {
+        return Ok(true);
+    }
     // A live session for this task that we are standing **inside** keeps its claim: replacing a
     // `session:` owner with this one-second process's `host:pid` would make the task read as
     // dead to `doctor --fix` the moment it exits, freeing a session someone is working in
@@ -2358,9 +2370,29 @@ impl Drop for LandLease<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{batch_is_spent, open_worktree, task_on, Kb, Landed};
+    use super::{batch_is_spent, judge_existing_claim, open_worktree, task_on, Kb, Landed};
     use jkb_api::sessions::BranchTask;
     use std::collections::BTreeMap;
+
+    /// A claim held by the caller's own Claude session (its main agent, or another of its agents) is
+    /// kept, never taken; another live session's is still refused, and a free task or the caller's
+    /// own claim is taken as before.
+    #[test]
+    fn a_claim_of_the_callers_own_claude_session_is_kept_and_another_sessions_refused() {
+        let cwd = std::path::Path::new("/nowhere");
+        let me = "claude-session:s-1:impl-1";
+        assert!(judge_existing_claim(Some("claude-session:s-1"), me, "task:t", cwd).unwrap());
+        assert!(judge_existing_claim(Some("claude-session:s-1:other"), me, "task:t", cwd).unwrap());
+        let e = judge_existing_claim(Some("claude-session:s-2"), me, "task:t", cwd).unwrap_err();
+        assert!(e.to_string().contains("still alive"), "{e}");
+        assert!(
+            judge_existing_claim(Some("claude-session:s-2:impl-1"), me, "task:t", cwd).is_err()
+        );
+        assert!(!judge_existing_claim(None, me, "task:t", cwd).unwrap());
+        assert!(!judge_existing_claim(Some(me), me, "task:t", cwd).unwrap());
+        // An owner that is no Claude session's is never matched to one by this rule.
+        assert!(judge_existing_claim(Some("agent:x"), "agent:y", "task:t", cwd).is_err());
+    }
 
     /// `task work`'s checkout: a live one of the branch wherever it is, else the caller's own Claude
     /// Code worktree, else `.jkb/work/<name>`.
@@ -2858,6 +2890,7 @@ mod tests {
                     roles: vec![],
                     task: None,
                     owner: self.0.map(str::to_owned),
+                    agent_id: None,
                 },
             })
         }

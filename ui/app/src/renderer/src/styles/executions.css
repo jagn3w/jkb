@@ -769,3 +769,13 @@ button.lanes-label:disabled {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+/* A finished group folded into one lane: muted, and a click opens it. */
+.lanes-row[data-folded] button.lanes-label {
+  color: var(--ink-muted);
+}
+
+.lanes-hidden {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+}

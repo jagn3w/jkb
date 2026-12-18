@@ -100,9 +100,27 @@ export const EXPLAIN = {
     branches:
       "This session's checkout was not read, and its tasks are on these branches. One of them is not the session's branch: a coordinator's tasks land one after another.",
     branch: "The git branch checked out where this session runs.",
+    /** The branch, with when it was read: re-read on every refresh, and every 30 s for the session shown. */
+    branchRead: (at: number, failed: boolean) =>
+      failed
+        ? `The git branch last seen checked out where this session runs, read at ${clock(at)}. Reading it again failed: its directory may be gone, so it may have changed since.`
+        : `The git branch checked out where this session runs, read at ${clock(at)}. It is read again on every refresh, and every 30 seconds while this session is shown.`,
+    /** The branch's card: when it was read, and whether that read failed; plain when it was never timed. */
+    branchSeen: (seen: { readonly at: number; readonly current: boolean } | undefined) =>
+      seen === undefined ? EXPLAIN.sessions.branch : EXPLAIN.sessions.branchRead(seen.at, !seen.current),
+    /** The session's strategy, and its open tasks that run another. */
+    strategy: (own: string, differ: readonly { readonly title: string; readonly runs: string | null; readonly why: string }[]) =>
+      `This session's strategy is ${own}: what its unlanded tasks and the tasks it takes on from now get. ${
+        differ.length === 0
+          ? "Every open task of it runs that one."
+          : `${count(differ.length, "open task runs", "open tasks run")} another: ${differ
+              .map((d) => (d.runs === null ? `${d.title} (its strategy cannot be read: ${d.why})` : `${d.title} runs ${d.runs} (${d.why})`))
+              .join("; ")}.`
+      } Finished tasks ran what they ran and are not counted.`,
     role: "Opens Agents & rules: the role this session acts as, how many helper agents are running now (named by their kind when they are all one kind, like implementers), and the strategy its tasks follow. A helper runs from when it starts until it finishes, and runs again if it is sent more work after that. Helpers that have finished are listed there, folded.",
     /** Where a session's name came from (Rust picks the source; this only says which). */
-    name: (n: SessionName, shown: string) => `${shown}${/[.!?)]$/.test(shown) ? "" : "."} ${nameSource(n)}`,
+    name: (n: SessionName, shown: string, landings: readonly { readonly onto: string | null; readonly landed: number; readonly pr: number | null }[] = []) =>
+      `${shown}${/[.!?)]$/.test(shown) ? "" : "."} ${nameSource(n)}${n.rung === "work" && landings.length > 0 ? ` ${EXPLAIN.sessions.landedBranches(landings)}` : ""}`,
     needWords: "What Claude in this terminal is waiting for, as it reported it: your answer to a question, or your permission to use a tool.",
     lastStep:
       "The last time this session or its agents moved a task, recorded a review, or filed a run request. Typing and tool calls in the terminal don't count.",
@@ -126,7 +144,19 @@ export const EXPLAIN = {
       "Looks in the container for this session's process: if it is gone, the session is marked ended. Then reads the list again.",
     resume: "Starts claude --resume for this session in the container, in its own directory, here in this pane.",
     resumeNotUuid: "Only a session whose id is a lowercase uuid can be resumed.",
-    taskDimmed: "Dimmed: one of this session's agents works on the task, but the session has not claimed it.",
+    // The Ended state's summary line, beside Resume here.
+    endedAt: (ago: string) => `When this session ended, as jkb recorded it: ${ago} ago.`,
+    landedOn: (n: number, onto: string | null) =>
+      onto === null
+        ? `${count(n, "of its tasks has", "of its tasks have")} landed, with no landing branch recorded.`
+        : `${count(n, "of its tasks has", "of its tasks have")} landed on ${onto}, the branch the work joins before it reaches main.`,
+    landedPr: (pr: number) => `The pull request that branch reaches main through, as its tasks recorded it: #${pr}.`,
+    landedBranches: (landings: readonly { readonly onto: string | null; readonly landed: number; readonly pr: number | null }[]) =>
+      `Its finished work landed on these branches: ${landings
+        .map((l) => `${l.onto ?? "no branch recorded"}, ${l.landed} landed${l.pr === null ? "" : ` (pull request #${l.pr})`}`)
+        .join("; ")}.`,
+    cancelledCount: "Its tasks that were cancelled: they will not be done. They are listed with the finished work.",
+    openCount: "Its tasks not finished yet. They are listed first below: what resuming this session picks up.",
     ended:
       "How the session ended, as jkb recorded it: exited or cleared from inside Claude, closed, its process gone (found by a check, often after a rebuild), or you ended it here with End session.",
   },
@@ -140,7 +170,15 @@ export const EXPLAIN = {
     pr: "The pull request this branch lands through, as its tasks recorded it.",
     glyph: "● this session has claimed the task, so it is its work. ○ one of its agents works on it, and the session has not claimed it.",
     you: "Its current step is a decision only you can make under its strategy: approving its design, or landing it.",
-    landed: "Groups whose every task has landed, folded into one line.",
+    landed: "Tasks that have finished, landed or cancelled, folded away so the open work comes first. Open it to list them, one line each; a title opens that task.",
+    earlier:
+      "Open tasks this session does not hold now: it has no claim on them, no agent of it is on them, and nothing has happened on them since this session's current Claude process started. Left by an earlier run, they are listed apart so they are not read as its work; nothing here releases or changes them.",
+    notStarted: "Its design is approved and no helper agent is building it yet. The session holding its claim is not the same as someone building it.",
+    /** A row's phase words: not started, else the step it is at. */
+    rowPhase: (notStarted: boolean, phase: string, workflow: string | null) => (notStarted ? EXPLAIN.work.notStarted : EXPLAIN.work.phase(phase, workflow)),
+    end: (end: string) =>
+      end === "cancelled" ? "Cancelled: this task will not be done." : "Landed: this task's work is in its landing branch.",
+    resume: "No agent works on this task now: the session that claimed it has ended. Resume this session and it picks the task up.",
     groupState:
       'Who is on this group\'s work: each agent working on one of its tasks, by role, with ← while it is in a tool call. ' +
       '"no implementer on it" or "no reviewer on it": a task is being built or reviewed, and no agent of this session works on it. ' +
@@ -193,6 +231,15 @@ export const EXPLAIN = {
     views:
       "The same events three ways. Journal: every event, newest first. By task: one block per task. Lanes: one line per task over time, to see when things happened.",
     lanes: "Each mark is one event. Drag across the lanes to list the events of a time range below.",
+    range:
+      "How much of the session's time the lanes show, ending now for a running session or at its last event for an ended one. The axis covers only that range, so recent work fills the width.",
+    outside: (n: number) => `${count(n, "event lies", "events lie")} outside the range shown. All shows the whole session.`,
+    hiddenLanes: (n: number) =>
+      `${count(n, "finished task has", "finished tasks have")} no event in this range and nothing open in its group, so ${n === 1 ? "it gets" : "they get"} no lane. All brings them back.`,
+    folded: (landed: number, titles: readonly string[]) =>
+      `A finished group, folded into one lane with all its events: ${count(landed, "task", "tasks")} finished. ${titles.join("; ")}. Click to show a lane for each.`,
+    zoom: "Shows only the time range you selected, across the whole width.",
+    lane: (title: string) => `${title}${/[.!?)]$/.test(title) ? "" : "."} Click to show only this task's events.`,
     chips: {
       moves: "A task moving between steps or statuses, and the session claiming tasks.",
       reviews: "Review rounds recorded on a task, and reviews waived.",
@@ -222,6 +269,9 @@ export const EXPLAIN = {
     status: "How the run ended: its exit code, or the signal that stopped it. Exit 0 is success.",
     took: "How long the run took, from start to end.",
     elsewhere: "Run requests other sessions are waiting on. The link opens the oldest one's session.",
+    railRuns:
+      "This session's running requests and its most recent finished ones, wherever they run. They need nothing of you and are not counted; a row opens its output, even after you closed its tab.",
+    showMore: "Lists twenty more of this session's finished requests, going back through its whole history.",
     /** The preview's "checked 14:02": what that check covered. */
     checked: (c: { readonly confirmed: boolean; readonly checkedAt: number; readonly computedAt: number }) => {
       const checked = clock(c.checkedAt);
@@ -352,6 +402,9 @@ export const EXPLAIN = {
       moved: "These words were moved from one place to another. Approving or undoing settles both places together.",
       staged:
         "This change is in text a plan step is building. Until it is approved or undone, the step shows it as changed, and the step's open tasks are told. Approving it adds it to what the step builds.",
+      selfApproved:
+        "Changes approved by the agent that wrote them. The task's strategy allows that but flags it: the change counts as approved, and stays listed here until someone else approves it too.",
+      confirmSelfApproved: "Approves this change too, so it is no longer approved only by the agent that wrote it.",
     },
     previous: "The previous passage still to review.",
     next: (design: string | undefined) => (design === undefined ? "The next passage still to review." : `Opens ${design}, the next design with passages to review.`),
@@ -401,6 +454,19 @@ export const EXPLAIN = {
     /** A changed file's one-letter status in the tree, and where a rename or copy came from. */
     status: (status: string, from?: string) => `${statusWords(status)}${from === undefined ? "" : ` From ${from}.`}`,
     holdsChanges: "This folder holds changed files.",
+    mask: "An empty placeholder file the agents' sandbox creates and covers here, so nothing an agent runs can write a file of this name. It is not part of the change and is not counted.",
+    /** The note beside the changes when placeholder files were left out of them. */
+    masks: (n: number) =>
+      `${n === 1 ? "One empty placeholder file" : `${n} empty placeholder files`} the agents' sandbox leaves at fixed names (such as .bashrc) ${n === 1 ? "is" : "are"} on disk here, and not counted as changes.`,
+    /** The picker's sections. */
+    ownCheckout: "The repository's own folder: the copy it was cloned into.",
+    otherCheckouts: "Other copies of the repository checked out beside it, each on a branch or at a commit.",
+    agentCopies:
+      "Copies Claude Code made for its agents to work in. It keeps any whose agent changed or committed something, so they pile up; they are folded here so they do not bury the rest.",
+    agentsLanded: "How many of these copies hold nothing that is not already on the main branch.",
+    agentsHidden:
+      "How many of these copies this machine cannot find: made in a folder only the container sees, or deleted. They cannot be opened from here.",
+    landed: "Every commit in this copy is already on the repository's main branch, so it holds no work that is not there, apart from any files changed and not yet committed.",
     /** A link the tree does not follow: one that leads out of the folder, or to nothing. */
     link: (where: "outside" | "missing") =>
       where === "outside"
@@ -489,6 +555,14 @@ export function nameSource(n: SessionName): string {
   switch (n.rung) {
     case "operator":
       return "The name you gave this session. Rename it from the ⋯ menu; an empty name goes back to the name it would have had.";
+    case "work":
+      return `Named by the work it coordinates: its tasks fall in ${n.groups} groups${n.open > 0 ? `, ${n.open} still open` : ""}, ${
+        n.onto !== null
+          ? `landing on ${n.onto}${n.pr === null ? "" : `, which reaches main through pull request #${n.pr}`}${n.plan === null ? "" : `, in the plan ${n.plan.title}`}`
+          : n.plan !== null
+            ? `in the plan ${n.plan.title}`
+            : "with no landing branch recorded"
+      }. The name follows the work as it moves to another branch. Rename it from the ⋯ menu to call it something else.`;
     case "task":
       return n.more > 0
         ? `Named after the task it claims, with ${n.more} more it claims too. Rename it from the ⋯ menu to call it something else.`

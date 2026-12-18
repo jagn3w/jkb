@@ -42,28 +42,36 @@ pub enum SessionPage<'a> {
     /// Oldest first, after the cursor (the first page when `None`): the five logged sources.
     After(Option<&'a str>),
     /// Newest first, before the cursor (the newest page when `None`), with the session's run
-    /// requests and design prompt among them.
-    Before(Option<&'a str>),
+    /// requests and design prompt among them; at most the limit's events when one is asked
+    /// ([`core::session_newest_limited`]), else a whole page.
+    Before(Option<&'a str>, Option<usize>),
 }
 
 impl<'a> SessionPage<'a> {
-    /// The page a request's `after`, `before` and `newest` ask for: `before` or `newest` pages newest
-    /// first, and neither may be asked with `after`, which pages the other way.
+    /// The page a request's `after`, `before`, `newest` and `limit` ask for: `before` or `newest`
+    /// pages newest first, and neither may be asked with `after`, which pages the other way; `limit`
+    /// shortens only a newest-first page.
     ///
     /// # Errors
-    /// [`crate::ErrorCode::Invalid`] for `after` with `before` or `newest`.
+    /// [`crate::ErrorCode::Invalid`] for `after` with `before` or `newest`, or `limit` on an
+    /// oldest-first page.
     pub fn of(
         after: Option<&'a str>,
         before: Option<&'a str>,
         newest: bool,
+        limit: Option<usize>,
     ) -> Result<Self, ApiError> {
         match (after, before.is_some() || newest) {
             (Some(_), true) => Err(ApiError::with_code(
                 crate::ErrorCode::Invalid,
                 "`after` pages oldest first, and `before`/`newest` newest first: ask one",
             )),
+            (_, false) if limit.is_some() => Err(ApiError::with_code(
+                crate::ErrorCode::Invalid,
+                "`limit` shortens a newest-first page: ask it with `newest` or `before`",
+            )),
             (after, false) => Ok(Self::After(after)),
-            (None, true) => Ok(Self::Before(before)),
+            (None, true) => Ok(Self::Before(before, limit)),
         }
     }
 }
@@ -80,7 +88,13 @@ pub fn session(
 ) -> Result<SessionTimeline, ApiError> {
     Ok(match page {
         SessionPage::After(after) => core::session(conn, session, after, now_ms)?,
-        SessionPage::Before(before) => core::session_newest(conn, session, before, now_ms)?,
+        SessionPage::Before(before, limit) => core::session_newest_limited(
+            conn,
+            session,
+            before,
+            limit.unwrap_or(core::PAGE_CAP),
+            now_ms,
+        )?,
     })
 }
 

@@ -234,7 +234,15 @@ fn an_attested_agent_binds_to_nothing_but_a_task() {
     let (a, _) = tasks(&db);
     let containers = db
         .write_txn("test", |c, m| {
-            let d = crate::design::create(c, m, "app", "D", "Body.")?.uid;
+            let d = crate::design::create(
+                c,
+                m,
+                "app",
+                "D",
+                "Body.",
+                &crate::design::Author::operator(),
+            )?
+            .uid;
             let p = crate::design::plan::create(c, m, &d, "P", &["one".to_owned()])?;
             let mut out = Vec::new();
             for uid in [&d, &p.uid, &p.steps[0].uid] {

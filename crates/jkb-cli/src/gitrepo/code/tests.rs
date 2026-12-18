@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use super::super::tests::fixture_git;
 use super::{
-    code_changes, code_file, code_worktrees, parse_name_status_renames, parse_worktree_list,
-    CodeChange, Side,
+    code_changes, code_file, code_worktrees, landed_by_head, parse_name_status_renames,
+    parse_worktree_list, CodeChange, CodeWorktree, Side, MAX_DIFF_FILES,
 };
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -77,8 +77,8 @@ fn the_worktrees_are_listed_main_first_with_their_branches() {
     // Asked from a linked worktree, the answer is the whole repository's — held to a bound holding
     // the repository too; held to the worktree alone, its repository is outside, so there is none.
     let bound = std::fs::canonicalize(t.path()).unwrap();
-    assert_eq!(code_worktrees(&linked, &linked).unwrap(), None);
-    let list = code_worktrees(&linked, &bound).unwrap().unwrap();
+    assert_eq!(code_worktrees(&linked, &linked, None, &[]).unwrap(), None);
+    let list = code_worktrees(&linked, &bound, None, &[]).unwrap().unwrap();
     assert_eq!(list.len(), 3, "{list:?}");
     assert_eq!(list[0].path, dir);
     assert_eq!(list[0].branch.as_deref(), Some("main"));
@@ -95,11 +95,11 @@ fn the_worktrees_are_listed_main_first_with_their_branches() {
     assert_eq!(det.branch, None);
     // One whose directory is gone is listed as such, not dropped.
     std::fs::remove_dir_all(&detached).unwrap();
-    let list = code_worktrees(&dir, &dir).unwrap().unwrap();
+    let list = code_worktrees(&dir, &dir, None, &[]).unwrap().unwrap();
     assert!(list.iter().any(|w| w.detached && w.prunable), "{list:?}");
     // Outside any repository there is no list.
     let outside = tempfile::tempdir().unwrap();
-    assert!(code_worktrees(outside.path(), outside.path())
+    assert!(code_worktrees(outside.path(), outside.path(), None, &[])
         .unwrap()
         .is_none());
 }
@@ -472,7 +472,11 @@ fn a_plain_directory_under_the_bound_is_in_no_repository_whatever_lies_above() {
         assert_eq!(read.unwrap(), None, "{within:?}");
         let listed = code_changes(&plain, within, &base, false, &[]);
         assert_eq!(listed.unwrap(), None, "{within:?}");
-        assert_eq!(code_worktrees(&plain, within).unwrap(), None, "{within:?}");
+        assert_eq!(
+            code_worktrees(&plain, within, None, &[]).unwrap(),
+            None,
+            "{within:?}"
+        );
     }
 }
 
@@ -531,7 +535,7 @@ fn a_work_tree_named_outside_the_bound_is_no_repository() {
     );
     let read = code_file(&fake, &repos, "secret", None, None, &[], 1024);
     assert_eq!(read.unwrap(), None);
-    assert_eq!(code_worktrees(&fake, &repos).unwrap(), None);
+    assert_eq!(code_worktrees(&fake, &repos, None, &[]).unwrap(), None);
 }
 
 /// A `.git` file under the bound naming a repository outside it, with no `core.worktree`: git's top
@@ -578,11 +582,11 @@ fn a_git_directory_named_outside_the_bound_is_no_repository() {
         code_changes(&evil, &repos, &base, false, &[]).unwrap(),
         None
     );
-    assert_eq!(code_worktrees(&evil, &repos).unwrap(), None);
+    assert_eq!(code_worktrees(&evil, &repos, None, &[]).unwrap(), None);
     // Its config would be refused by the audit (a `core.pager`); it is never read, so the answer
     // is no repository, not that refusal.
     git(&home, &["config", "core.pager", "cat"]);
-    assert_eq!(code_worktrees(&evil, &repos).unwrap(), None);
+    assert_eq!(code_worktrees(&evil, &repos, None, &[]).unwrap(), None);
 }
 
 /// A linked worktree under the bound of a repository also under it — a `.claude/worktrees/*`
@@ -619,10 +623,10 @@ fn a_linked_worktree_of_a_repository_inside_the_bound_is_read() {
         .unwrap();
     assert_eq!(c.top, wt);
     assert_eq!(c.files, vec![change("M", "keep.txt", None)]);
-    let list = code_worktrees(&wt, &repos).unwrap().unwrap();
+    let list = code_worktrees(&wt, &repos, None, &[]).unwrap().unwrap();
     assert_eq!(list.len(), 2, "{list:?}");
     // Held to the worktree alone, its repository is outside the bound: the strict answer.
-    assert_eq!(code_worktrees(&wt, &wt).unwrap(), None);
+    assert_eq!(code_worktrees(&wt, &wt, None, &[]).unwrap(), None);
 }
 
 /// A directory under the bound that is a link out of it is refused: the bound is compared by real
@@ -638,7 +642,7 @@ fn a_linked_directory_leading_out_of_the_bound_is_refused() {
     let e = code_file(&link, &repos, "keep.txt", None, None, &[], 1024).unwrap_err();
     assert!(format!("{e:#}").contains("is not inside"), "{e:#}");
     assert!(code_changes(&link, &repos, &base, false, &[]).is_err());
-    assert!(code_worktrees(&link, &repos).is_err());
+    assert!(code_worktrees(&link, &repos, None, &[]).is_err());
 }
 
 /// A repository under the bound is read from its top level or from a directory below it, its top
@@ -660,8 +664,258 @@ fn a_repository_under_the_bound_is_read_from_any_directory_in_it() {
         .unwrap()
         .unwrap();
     assert_eq!(c.top, dir);
-    assert!(code_worktrees(&sub, &repos).unwrap().is_some());
+    assert!(code_worktrees(&sub, &repos, None, &[]).unwrap().is_some());
     // Held to `sub` alone, the top above it is outside the bound.
     let read = code_file(&sub, &sub, "keep.txt", None, None, &[], 1024);
     assert_eq!(read.unwrap(), None);
+}
+
+// ---- landed worktrees -----------------------------------------------------------------------------
+
+/// `repo()` with a second commit on `main` (the base), and a worktree named `name` beside it,
+/// detached at the first commit (`old`) or, with `own`, on a branch holding a commit of its own.
+fn base_and_worktree(name: &str, own: bool) -> (tempfile::TempDir, PathBuf, String, String) {
+    let (t, dir) = repo();
+    let old = git(&dir, &["rev-parse", "HEAD"]);
+    std::fs::write(dir.join("later.txt"), "main moved on\n").unwrap();
+    let base = commit_all(&dir, "later");
+    let wt = t.path().join(name);
+    let wt_s = wt.to_str().unwrap();
+    if own {
+        git(&dir, &["worktree", "add", "-q", "-b", name, wt_s, &old]);
+        std::fs::write(wt.join("own.txt"), "mine\n").unwrap();
+        commit_all(&wt, "own");
+    } else {
+        git(&dir, &["worktree", "add", "-q", "--detach", wt_s, &old]);
+    }
+    (t, dir, old, base)
+}
+
+fn named<'a>(list: &'a [CodeWorktree], name: &str) -> &'a CodeWorktree {
+    list.iter()
+        .find(|w| w.path.file_name().is_some_and(|n| n == name))
+        .unwrap_or_else(|| panic!("no worktree {name}: {list:?}"))
+}
+
+/// A worktree is landed when its HEAD is in the base's history, and not when it holds a commit of
+/// its own; with no base asked, or for one the host cannot find, nothing is said.
+#[test]
+fn a_worktree_is_landed_when_its_head_is_in_the_base_s_history() {
+    let (t, dir, old, base) = base_and_worktree("mine", true);
+    let at_old = t.path().join("at-old");
+    let shared = t.path().join("shared");
+    let gone = t.path().join("gone");
+    for wt in [&at_old, &shared, &gone] {
+        git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                wt.to_str().unwrap(),
+                &old,
+            ],
+        );
+    }
+    std::fs::remove_dir_all(&gone).unwrap();
+    let bound = std::fs::canonicalize(t.path()).unwrap();
+
+    let list = code_worktrees(&dir, &bound, Some(&base), &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(list[0].landed, Some(true), "the main checkout is the base");
+    assert_eq!(named(&list, "at-old").landed, Some(true));
+    assert_eq!(named(&list, "shared").landed, Some(true));
+    assert_eq!(
+        named(&list, "mine").landed,
+        Some(false),
+        "it has a commit of its own"
+    );
+    let g = named(&list, "gone");
+    assert!(g.prunable, "{g:?}");
+    assert_eq!(
+        g.landed, None,
+        "the host cannot find it, so nothing is said"
+    );
+
+    let unasked = code_worktrees(&dir, &bound, None, &[]).unwrap().unwrap();
+    assert!(unasked.iter().all(|w| w.landed.is_none()), "{unasked:?}");
+    // The base must be an object id, never a name.
+    assert!(code_worktrees(&dir, &bound, Some("main"), &[]).is_err());
+    // A base no source holds says nothing of any worktree.
+    let absent = "f".repeat(40);
+    let list = code_worktrees(&dir, &bound, Some(&absent), &[])
+        .unwrap()
+        .unwrap();
+    assert!(list.iter().all(|w| w.landed.is_none()), "{list:?}");
+}
+
+/// Worktrees sharing a head are one question: the answers are by distinct head.
+#[test]
+fn worktrees_sharing_a_head_are_answered_once() {
+    let (t, dir, old, base) = base_and_worktree("a", false);
+    git(
+        &dir,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            t.path().join("b").to_str().unwrap(),
+            &old,
+        ],
+    );
+    let bound = std::fs::canonicalize(t.path()).unwrap();
+    let list = code_worktrees(&dir, &bound, Some(&base), &[])
+        .unwrap()
+        .unwrap();
+    let heads: std::collections::BTreeSet<String> =
+        list.iter().filter_map(|w| w.head.clone()).collect();
+    assert_eq!(list.len(), 3);
+    assert_eq!(heads.len(), 2, "two worktrees share `old`");
+    let answers = landed_by_head(&dir, &heads, &base, &[]).unwrap();
+    let want: std::collections::BTreeMap<String, Option<bool>> =
+        [(base, Some(true)), (old, Some(true))]
+            .into_iter()
+            .collect();
+    assert_eq!(answers, want);
+}
+
+/// The reason ancestry is asked over copied commits: a replace ref or a graft in the request
+/// repository that makes the base a child of the worktree's own commit fools git's own `merge-base`
+/// there, and changes nothing here; nor does swapping the worktree's commit for an ancestor of the
+/// base.
+#[test]
+fn neither_a_replace_ref_nor_a_graft_makes_an_unlanded_worktree_landed() {
+    let (t, dir, old, base) = base_and_worktree("mine", true);
+    let bound = std::fs::canonicalize(t.path()).unwrap();
+    let mine = git(&t.path().join("mine"), &["rev-parse", "HEAD"]);
+    let fooled = |what: &str| {
+        let st = fixture_git(&dir, &["merge-base", "--is-ancestor", &mine, &base])
+            .status()
+            .unwrap();
+        assert!(st.success(), "{what} fools git's own ancestry");
+    };
+    let landed = || {
+        let list = code_worktrees(&dir, &bound, Some(&base), &[])
+            .unwrap()
+            .unwrap();
+        named(&list, "mine").landed
+    };
+    assert_eq!(landed(), Some(false));
+
+    // Its own commit replaced by an ancestor of the base.
+    git(&dir, &["replace", &mine, &old]);
+    assert_eq!(landed(), Some(false), "a replace ref made it landed");
+    git(&dir, &["replace", "-d", &mine]);
+
+    // The base replaced by a commit whose parent is the worktree's own.
+    let tree = git(&dir, &["rev-parse", &format!("{base}^{{tree}}")]);
+    let fake = git(&dir, &["commit-tree", &tree, "-p", &mine, "-m", "forged"]);
+    git(&dir, &["replace", &base, &fake]);
+    fooled("the replace ref");
+    assert_eq!(landed(), Some(false), "a replace ref made it landed");
+    git(&dir, &["replace", "-d", &base]);
+
+    let parent = git(&dir, &["rev-parse", &format!("{base}^")]);
+    std::fs::create_dir_all(dir.join(".git/info")).unwrap();
+    std::fs::write(
+        dir.join(".git/info/grafts"),
+        format!("{base} {parent} {mine}\n"),
+    )
+    .unwrap();
+    fooled("the graft");
+    assert_ne!(landed(), Some(true), "a graft made it landed");
+}
+
+// ---- the sandbox's mask placeholders ------------------------------------------------------------
+
+/// An empty file at `path` under `dir`, read-only as the sandbox leaves it.
+fn placeholder(dir: &Path, path: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let at = dir.join(path);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(&at, "").unwrap();
+    std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o444)).unwrap();
+}
+
+/// The empty, untracked, plain files the sandbox mounts over — at the top, `.idea` (a directory
+/// when real) and under `.claude/` — are not changes, in either mode; they are listed apart.
+#[test]
+fn the_sandbox_s_mask_placeholders_are_not_changes() {
+    for fork in [false, true] {
+        let (_t, dir) = repo();
+        let base = git(&dir, &["rev-parse", "HEAD"]);
+        for p in [".bashrc", ".idea", ".claude/settings.json"] {
+            placeholder(&dir, p);
+        }
+        std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+        let c = code_changes(&dir, &dir, &base, fork, &[]).unwrap().unwrap();
+        assert_eq!(c.files, vec![change("A", "new.txt", None)], "fork={fork}");
+        assert_eq!(
+            c.masks,
+            [".bashrc", ".claude/settings.json", ".idea"],
+            "fork={fork}"
+        );
+    }
+}
+
+/// A placeholder is told apart by all four at once: anything with a byte, committed, executable,
+/// a link, below the top, or at another path, is a change.
+#[test]
+fn anything_but_an_empty_untracked_plain_file_at_a_mask_path_is_a_change() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for fork in [false, true] {
+        let (_t, dir) = repo();
+        let base = git(&dir, &["rev-parse", "HEAD"]);
+        // Committed on HEAD, absent from the base: it would land on main.
+        placeholder(&dir, ".zshrc");
+        placeholder(&dir, ".claude/settings.json");
+        commit_all(&dir, "empty dotfiles");
+        std::fs::write(dir.join(".bashrc"), "x").unwrap();
+        std::fs::write(dir.join(".profile"), "").unwrap();
+        std::fs::set_permissions(dir.join(".profile"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::os::unix::fs::symlink("keep.txt", dir.join(".gitconfig")).unwrap();
+        placeholder(&dir, "sub/.bashrc");
+        placeholder(&dir, "notes.txt");
+        let c = code_changes(&dir, &dir, &base, fork, &[]).unwrap().unwrap();
+        let mut paths: Vec<&str> = c.files.iter().map(|f| f.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            [
+                ".bashrc",
+                ".claude/settings.json",
+                ".gitconfig",
+                ".profile",
+                ".zshrc",
+                "notes.txt",
+                "sub/.bashrc"
+            ],
+            "fork={fork}: {c:?}"
+        );
+        assert!(c.files.iter().all(|f| f.status == "A"), "{c:?}");
+        assert!(c.masks.is_empty(), "fork={fork}: {:?}", c.masks);
+    }
+}
+
+/// The cap on listed files counts real changes only: a placeholder does not push one out.
+#[test]
+fn the_file_cap_counts_no_placeholder() {
+    let (_t, dir) = repo();
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+    let many = dir.join("many");
+    std::fs::create_dir_all(&many).unwrap();
+    for i in 0..MAX_DIFF_FILES {
+        std::fs::write(many.join(format!("{i:05}")), "x").unwrap();
+    }
+    placeholder(&dir, ".bashrc");
+    let c = code_changes(&dir, &dir, &base, false, &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.files.len(), MAX_DIFF_FILES);
+    assert!(!c.files_truncated, "the placeholder was counted");
+    assert_eq!(c.masks, [".bashrc"]);
 }

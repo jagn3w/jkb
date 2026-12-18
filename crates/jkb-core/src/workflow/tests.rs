@@ -200,13 +200,18 @@ fn each_preset_says_what_it_changes_from_design_reviewed() {
     assert_eq!(base.changes_from(&base), Vec::<String>::new());
     assert_eq!(
         preset("coordinated").unwrap().changes_from(&base),
-        vec!["approves designs: operator, coordinator (default: operator)"]
+        vec![
+            "approves designs: operator, coordinator (default: operator)",
+            "edits designs: coordinator in design_review (default: never)",
+        ]
     );
     assert_eq!(
         preset("autonomous").unwrap().changes_from(&base),
         vec![
             "graph: direct (default: design-gate)",
             "lands: operator, coordinator (default: operator)",
+            "edits designs: coordinator in implement (default: never)",
+            "self-approval of a design change: mark (default: refuse)",
         ]
     );
     // Against another base, the lines name that base's values as the default.
@@ -215,6 +220,8 @@ fn each_preset_says_what_it_changes_from_design_reviewed() {
         vec![
             "graph: design-gate (default: direct)",
             "lands: operator (default: operator, coordinator)",
+            "edits designs: never (default: coordinator in implement)",
+            "self-approval of a design change: refuse (default: mark)",
         ]
     );
 }
@@ -251,12 +258,24 @@ fn every_toggle_has_a_label_and_flipping_it_alone_is_one_change() {
     for t in TOGGLES {
         assert!(!t.label.trim().is_empty(), "{} has no label", t.name);
         let mut spec = base.clone();
-        let flipped: Vec<Role> = if base.toggles.get(t.name).iter().eq(t.domain.iter()) {
-            vec![Role::Operator]
-        } else {
-            t.domain.to_vec()
-        };
-        spec.toggles.set(t.name, flipped).unwrap();
+        match t.value {
+            super::strategy::ToggleValue::Roles { domain } => {
+                let flipped: Vec<Role> = if base.toggles.get(t.name).iter().eq(domain.iter()) {
+                    vec![Role::Operator]
+                } else {
+                    domain.to_vec()
+                };
+                spec.toggles.set(t.name, flipped).unwrap();
+            }
+            super::strategy::ToggleValue::Phases { domain, .. } => {
+                let flipped = if base.toggles.phases(t.name).is_empty() {
+                    domain.to_vec()
+                } else {
+                    Vec::new()
+                };
+                spec.toggles.set_phases(t.name, flipped).unwrap();
+            }
+        }
         let lines = spec.changes_from(&base);
         assert_eq!(lines.len(), 1, "{}: {lines:?}", t.name);
         assert!(
@@ -622,4 +641,136 @@ fn a_graph_s_sentence_is_not_its_path() {
         assert!(g.path().contains('→'), "{}", g.as_str());
         assert!(!g.describe().contains('→'), "{}", g.as_str());
     }
+}
+
+/// The two new knobs of each preset: who besides the designer may write a task's design text, and
+/// what a self-approved design change gets.
+#[test]
+fn each_preset_sets_who_edits_designs_and_what_a_self_approval_gets() {
+    use super::strategy::SelfApproval;
+    let got: Vec<(&str, Vec<Phase>, SelfApproval)> = PRESETS
+        .iter()
+        .map(|p| {
+            let s = (p.spec)();
+            (p.name, s.toggles.edits_design, s.attributes.self_approval)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("design-reviewed", vec![], SelfApproval::Refuse),
+            (
+                "coordinated",
+                vec![Phase::DesignReview],
+                SelfApproval::Refuse
+            ),
+            ("autonomous", vec![Phase::Implement], SelfApproval::Mark),
+        ]
+    );
+    for p in PRESETS {
+        assert_eq!(
+            (p.spec)().validate().map_err(|e| e.to_string()),
+            Ok(()),
+            "{}",
+            p.name
+        );
+        assert_eq!((p.spec)().permissions().check(), vec![], "{}", p.name);
+    }
+}
+
+/// A spec stored before the two knobs existed reads the strictest values — a literal, so a change
+/// of default is caught here rather than by a coordinator that suddenly edits designs.
+#[test]
+fn a_spec_stored_before_the_knobs_reads_the_strictest_values() {
+    use super::strategy::SelfApproval;
+    let old = StrategySpec::from_json(
+        r#"{"graph":"design-gate","toggles":{"approves_design":["operator","coordinator"],"lands":["operator"]},"attributes":{"repeated_area":{"scope":"file","rounds":2}}}"#,
+    )
+    .unwrap();
+    assert_eq!(old.toggles.edits_design, Vec::<Phase>::new());
+    assert_eq!(old.attributes.self_approval, SelfApproval::Refuse);
+    assert!(!old
+        .may_edit_design(&[Role::Coordinator], Phase::DesignReview)
+        .is_allowed());
+}
+
+#[test]
+fn the_new_knobs_round_trip_and_name_their_values() {
+    use super::strategy::SelfApproval;
+    let mut spec = preset("coordinated").unwrap();
+    spec.toggles.edits_design = vec![Phase::DesignReview, Phase::Implement];
+    spec.attributes.self_approval = SelfApproval::Allow;
+    let json = spec.to_json().unwrap();
+    assert!(
+        json.contains(r#""edits_design":["design_review","implement"]"#),
+        "{json}"
+    );
+    assert!(json.contains(r#""self_approval":"allow""#), "{json}");
+    assert_eq!(StrategySpec::from_json(&json).unwrap(), spec);
+    assert!(StrategySpec::from_json(&json.replace("allow", "sometimes")).is_err());
+    assert!(StrategySpec::from_json(&json.replace("\"implement\"", "\"sideways\"")).is_err());
+}
+
+#[test]
+fn edits_design_refuses_a_phase_outside_its_domain_or_one_its_graph_never_reaches() {
+    for phase in [Phase::Design, Phase::Landed, Phase::Cancelled] {
+        let mut spec = preset("coordinated").unwrap();
+        spec.toggles.edits_design = vec![phase];
+        let e = spec.validate().unwrap_err().to_string();
+        assert!(
+            e.contains("may name only the phases"),
+            "{}: {e}",
+            phase.as_str()
+        );
+    }
+    let mut direct = preset("autonomous").unwrap();
+    direct.toggles.edits_design = vec![Phase::DesignReview];
+    let e = direct.validate().unwrap_err().to_string();
+    assert!(e.contains("would say nothing"), "{e}");
+    assert!(
+        Toggles::default()
+            .clone()
+            .set("edits_design", vec![Role::Coordinator])
+            .is_err(),
+        "a phase toggle is not set with roles"
+    );
+}
+
+/// `may_edit_design` over every role × phase × preset, against a table written out by hand.
+#[test]
+fn who_may_edit_design_text_is_a_table_over_role_phase_and_preset() {
+    use jkb_rbac::Role as _;
+    let expect = |preset: &str, role: Role, phase: Phase| -> bool {
+        match role {
+            Role::Operator => true,
+            Role::Designer => phase == Phase::Design,
+            Role::Coordinator => matches!(
+                (preset, phase),
+                ("coordinated", Phase::DesignReview) | ("autonomous", Phase::Implement)
+            ),
+            Role::Implementer | Role::Reviewer | Role::SystemicReviewer => false,
+        }
+    };
+    let mut swept = 0;
+    for p in PRESETS {
+        let spec = (p.spec)();
+        for &role in Role::ALL {
+            for &phase in Phase::ALL {
+                let d = spec.may_edit_design(&[role], phase);
+                assert_eq!(
+                    d.is_allowed(),
+                    expect(p.name, role, phase),
+                    "{} {} {}",
+                    p.name,
+                    role.as_str(),
+                    phase.as_str()
+                );
+                if let Decision::Deny(no) = d {
+                    assert_eq!(no.allowed_roles[0], "operator", "the refusal names who may");
+                }
+                swept += 1;
+            }
+        }
+    }
+    assert_eq!(swept, PRESETS.len() * Role::ALL.len() * Phase::ALL.len());
 }

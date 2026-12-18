@@ -14,7 +14,14 @@ fn db() -> Db {
 fn create(db: &Db, body: &str) -> String {
     let body = body.to_owned();
     db.write_txn("t", move |c, m| {
-        super::create(c, m, "jkb", "Code Factory", &body)
+        super::create(
+            c,
+            m,
+            "jkb",
+            "Code Factory",
+            &body,
+            &crate::design::Author::operator(),
+        )
     })
     .unwrap()
     .uid
@@ -35,7 +42,9 @@ fn text(db: &Db, uid: &str) -> String {
 
 fn edit_at(db: &Db, uid: &str, base: &str, e: Edit) -> Result<Written> {
     let (uid, base) = (uid.to_owned(), base.to_owned());
-    db.write_txn("t", move |c, m| super::edit(c, m, &uid, &base, &e))
+    db.write_txn("t", move |c, m| {
+        super::edit(c, m, &uid, &base, &e, &crate::design::Author::operator())
+    })
 }
 
 fn replace(find: &str, with: &str) -> Edit {
@@ -57,7 +66,16 @@ fn insert_after(find: &str, text: &str) -> Edit {
 fn span(db: &Db, uid: &str, quote: &str, reviewer: Reviewer) -> Result<String> {
     let (uid, base, quote) = (uid.to_owned(), token(db, uid), quote.to_owned());
     db.write_txn("t", move |c, m| {
-        add_span(c, m, &uid, &base, &quote, None, reviewer)
+        add_span(
+            c,
+            m,
+            &uid,
+            &base,
+            &quote,
+            None,
+            reviewer,
+            &crate::design::Author::operator(),
+        )
     })
     .map(|w| w.span.unwrap())
 }
@@ -91,7 +109,9 @@ fn peer_of(db: &Db, uid: &str) -> Crdt {
 
 fn apply_bytes(db: &Db, uid: &str, bytes: Vec<u8>) -> Result<Written> {
     let u = uid.to_owned();
-    db.write_txn("t", move |c, m| apply(c, m, &u, &bytes))
+    db.write_txn("t", move |c, m| {
+        apply(c, m, &u, &bytes, &crate::design::Author::operator())
+    })
 }
 
 fn view_of(db: &Db, design: &str, span: &str) -> SpanView {
@@ -383,7 +403,9 @@ fn an_editor_update_merges_once_and_one_with_missing_dependencies_is_refused() {
     let (first, second) = (first.unwrap(), second.unwrap());
     let apply_it = |bytes: Vec<u8>| {
         let u = uid.clone();
-        db.write_txn("t", move |c, m| apply(c, m, &u, &bytes))
+        db.write_txn("t", move |c, m| {
+            apply(c, m, &u, &bytes, &crate::design::Author::operator())
+        })
     };
     let e = apply_it(second.clone()).unwrap_err();
     assert!(e.to_string().contains("does not have"), "{e}");
@@ -498,7 +520,16 @@ fn approve_now(db: &Db, uid: &str, c: &Change) -> Result<Settled<ChangesApproved
 
 fn send_back_now(db: &Db, uid: &str, c: &Change) -> Result<Settled<(String, Written)>> {
     let (span, word, base) = (c.span.clone(), c.word.clone(), token(db, uid));
-    db.write_txn("t", move |cn, m| send_back(cn, m, &span, &word, &base))
+    db.write_txn("t", move |cn, m| {
+        send_back(
+            cn,
+            m,
+            &span,
+            &word,
+            &base,
+            &crate::design::Author::operator(),
+        )
+    })
 }
 
 /// The design's approved text, as its export writes it.
@@ -673,7 +704,9 @@ fn sending_a_change_back_restores_the_words_and_needs_no_approval() {
         // The handle is settled: asked again at the version it was read at, it answers so.
         let (sp, word, base) = (c.span.clone(), c.word.clone(), read.clone());
         let again = db
-            .write_txn("t", move |cn, m| send_back(cn, m, &sp, &word, &base))
+            .write_txn("t", move |cn, m| {
+                send_back(cn, m, &sp, &word, &base, &crate::design::Author::operator())
+            })
             .unwrap();
         assert_eq!(again, Settled::Already, "{find:?}");
         assert_eq!(
@@ -1468,7 +1501,9 @@ fn a_design_has_its_topic_from_creation_even_with_no_text() {
         .unwrap();
     let (u, bytes) = (uid.clone(), update.unwrap());
     let w = db
-        .write_txn("t", move |c, m| apply(c, m, &u, &bytes))
+        .write_txn("t", move |c, m| {
+            apply(c, m, &u, &bytes, &crate::design::Author::operator())
+        })
         .unwrap();
     assert_eq!(w.seq, Some(1));
     let msgs = db
@@ -2581,7 +2616,9 @@ fn a_doc_target_is_a_docs_file_one_design_owns() {
     assert!(e.contains(&a), "{e}");
     // A path is relative to the design's repo: another repo's design may use the same one.
     let web = db
-        .write_txn("t", |c, m| super::create(c, m, "web", "Web", "w"))
+        .write_txn("t", |c, m| {
+            super::create(c, m, "web", "Web", "w", &crate::design::Author::operator())
+        })
         .unwrap()
         .uid;
     set_target(&db, &web, "docs/a.md").unwrap();
@@ -2771,7 +2808,9 @@ fn a_move_into_a_repo_where_the_path_is_taken_fails_the_export() {
     let a = create(&db, "a");
     set_target(&db, &a, "docs/a.md").unwrap();
     let b = db
-        .write_txn("t", |c, m| super::create(c, m, "web", "B", "b"))
+        .write_txn("t", |c, m| {
+            super::create(c, m, "web", "B", "b", &crate::design::Author::operator())
+        })
         .unwrap()
         .uid;
     set_target(&db, &b, "docs/a.md").unwrap();
@@ -2801,7 +2840,9 @@ fn doc_target_uniqueness_follows_a_namespace_move() {
     .unwrap();
     assert_eq!(exported(&db, &a).repo.as_deref(), Some("web"));
     let b = db
-        .write_txn("t", |c, m| super::create(c, m, "web", "B", "b"))
+        .write_txn("t", |c, m| {
+            super::create(c, m, "web", "B", "b", &crate::design::Author::operator())
+        })
         .unwrap()
         .uid;
     let e = set_target(&db, &b, "docs/a.md").unwrap_err().to_string();
@@ -3600,19 +3641,32 @@ fn a_stages_edge_into_another_designs_plan_does_not_stage_the_span() {
 
 fn create_in(db: &Db, repo: &str, title: &str, body: &str) -> String {
     let (repo, title, body) = (repo.to_owned(), title.to_owned(), body.to_owned());
-    db.write_txn("t", move |c, m| super::create(c, m, &repo, &title, &body))
-        .unwrap()
-        .uid
+    db.write_txn("t", move |c, m| {
+        super::create(
+            c,
+            m,
+            &repo,
+            &title,
+            &body,
+            &crate::design::Author::operator(),
+        )
+    })
+    .unwrap()
+    .uid
 }
 
 fn nest_under(db: &Db, uid: &str, under: &str) -> Result<DesignRow> {
     let (uid, under) = (uid.to_owned(), under.to_owned());
-    db.write_txn("t", move |c, m| tree::nest(c, m, &uid, &under))
+    db.write_txn("t", move |c, m| {
+        tree::nest(c, m, &uid, &under, &crate::design::Author::operator())
+    })
 }
 
 fn split_at(db: &Db, uid: &str, base: &str, level: usize) -> Result<tree::Split> {
     let (uid, base) = (uid.to_owned(), base.to_owned());
-    db.write_txn("t", move |c, m| tree::split(c, m, &uid, &base, level))
+    db.write_txn("t", move |c, m| {
+        tree::split(c, m, &uid, &base, level, &crate::design::Author::operator())
+    })
 }
 
 fn listed(db: &Db) -> Vec<DesignRow> {
@@ -4978,7 +5032,9 @@ fn a_handle_is_settled_only_when_its_change_is() {
     assert!(e.to_string().contains("not the change"), "{e}");
     let (sp, word, base) = (s.clone(), c.word.clone(), read.clone());
     let e = db
-        .write_txn("t", move |cn, m| send_back(cn, m, &sp, &word, &base))
+        .write_txn("t", move |cn, m| {
+            send_back(cn, m, &sp, &word, &base, &crate::design::Author::operator())
+        })
         .unwrap_err();
     assert!(e.to_string().contains("not the change"), "{e}");
     // Other words under the same first word.
@@ -4992,7 +5048,9 @@ fn a_handle_is_settled_only_when_its_change_is() {
     assert!(e.to_string().contains("names no pending change"), "{e}");
     let (sp, base) = (s.clone(), token(&db, &uid));
     let e = db
-        .write_txn("t", move |cn, m| send_back(cn, m, &sp, "1.1", &base))
+        .write_txn("t", move |cn, m| {
+            send_back(cn, m, &sp, "1.1", &base, &crate::design::Author::operator())
+        })
         .unwrap_err();
     assert!(e.to_string().contains("names no pending change"), "{e}");
     // Settled — approved — is answered so, from the version it was read at.

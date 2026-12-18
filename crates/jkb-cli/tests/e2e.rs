@@ -437,6 +437,7 @@ fn mcp_smoke_flow() {
         &tools,
         &logic::TaskCreateArgs {
             title: "follow up on the note".to_owned(),
+            body: None,
             priority: Some(1),
             due: None,
             namespace: Some("repos/app".to_owned()),
@@ -544,7 +545,15 @@ fn every_creator_files_under_a_step() {
     mount_cwd(&db, "mcp");
     let step = db
         .write_txn("t", |conn, meta| {
-            let d = jkb_core::design::create(conn, meta, "app", "Factory", "")?.uid;
+            let d = jkb_core::design::create(
+                conn,
+                meta,
+                "app",
+                "Factory",
+                "",
+                &jkb_core::design::Author::operator(),
+            )?
+            .uid;
             let p = jkb_core::design::plan::create(conn, meta, &d, "Ship", &["one".to_owned()])?;
             Ok(p.steps[0].uid.clone())
         })
@@ -572,6 +581,7 @@ fn every_creator_files_under_a_step() {
         &tools,
         &jkb_mcp::logic::TaskCreateArgs {
             title: "from an agent".to_owned(),
+            body: None,
             priority: None,
             due: None,
             namespace: None,

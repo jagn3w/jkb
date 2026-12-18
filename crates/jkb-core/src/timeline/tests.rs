@@ -594,6 +594,7 @@ fn a_registry_events_id_does_not_move_when_another_process_is_seen() {
         instance: "h".to_owned(),
         cwd: "/w".to_owned(),
         started_at: Some(T0),
+        process_started_at: Some(T0),
         // Which process a start came from, so the ids can be checked against it.
         start_source: Some(format!("started by {pid}")),
         seen_at,
@@ -992,6 +993,32 @@ fn a_newest_first_history_pages_before_its_cursor_and_loses_nothing() {
     assert_eq!(seen.len(), 2 + 2 * n + n.div_ceil(2));
     // The first page heads with the newest events.
     assert_eq!(seen[0].0, T0 + i64::try_from((n - 1) / 3).unwrap());
+
+    // A first paint's short page: at most 100 events, and paging on from its cursor (short pages or
+    // full ones) reads exactly the full read's events, in order, with no gap and no repeat.
+    for later in [100, PAGE_CAP] {
+        let mut short = Vec::new();
+        let mut before: Option<String> = None;
+        let mut first = true;
+        loop {
+            let cursor = before.clone();
+            let limit = if first { 100 } else { later };
+            let p = db
+                .read(move |c| super::session_newest_limited(c, S1, cursor.as_deref(), limit, T0))
+                .unwrap();
+            assert!(p.events.len() <= limit, "{} > {limit}", p.events.len());
+            if first {
+                assert!(p.next.is_some(), "a short first page has more after it");
+            }
+            first = false;
+            short.extend(p.events.iter().map(|e| (e.at_ms, e.source, e.id)));
+            match p.next {
+                Some(next) => before = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(short, seen, "paged on by {later}");
+    }
 }
 
 #[test]

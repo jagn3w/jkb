@@ -154,7 +154,9 @@ fn a_span_is_approved_only_by_the_reviewer_it_names() {
     let kb = Kb::new();
     let designer = kb.as_role("designer");
     let implementer = kb.as_role("implementer");
-    let uid = create(&designer, "one. two.");
+    // The operator writes the words, so the designer's approval below is no self-approval (which
+    // the default strategy refuses: `a_designer_does_not_approve_words_it_wrote`).
+    let uid = create(&kb.op, "one. two.");
     let e = call(
         &implementer,
         json!({ "op": "design.create", "repo": "jkb", "title": "x" }),
@@ -1580,6 +1582,7 @@ fn a_refused_parent_creates_no_design() {
 #[test]
 fn a_create_with_no_parent_sends_no_under_field() {
     let plain = serde_json::to_value(crate::Request::DesignCreate {
+        task: None,
         repo: "jkb".into(),
         title: "t".into(),
         body: String::new(),
@@ -1757,4 +1760,32 @@ fn a_repos_prompts_are_every_live_designs_in_one_read() {
         let e = call(&kb.op, ask.clone()).unwrap_err();
         assert_eq!(e.code, ErrorCode::Invalid, "{ask}: {e:?}");
     }
+}
+
+/// The default strategy refuses a change approved by its own author: a designer that wrote a
+/// passage does not approve it, even when the span names Claude; another designer does.
+#[test]
+fn a_designer_does_not_approve_words_it_wrote() {
+    let kb = Kb::new();
+    let designer = kb.as_role("designer");
+    let uid = create(&designer, "mine.");
+    let version = cat(&designer, &uid).version;
+    let span = written(ok(
+        &designer,
+        json!({ "op": "design.span", "uid": uid, "base": version, "find": "mine.",
+                "reviewer": "claude" }),
+    ))
+    .span
+    .unwrap();
+    let e = call(
+        &designer,
+        json!({ "op": "design.approve", "span": span, "base": cat(&kb.op, &uid).version }),
+    )
+    .unwrap_err();
+    assert!(e.message.contains("own author"), "{e:?}");
+    let other = kb.as_role("designer");
+    ok(
+        &other,
+        json!({ "op": "design.approve", "span": span, "base": cat(&kb.op, &uid).version }),
+    );
 }

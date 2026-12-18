@@ -297,14 +297,14 @@ test("the session's read pages until it holds a step beyond the limit, then says
   assert.equal(all.value.unread, false, "read to the end");
 });
 
-test("the rail draws pending requests, then tasks waiting on you, then unseen failures, and nothing finished besides", () => {
+test("the rail draws what needs you first, then its running and recent runs, each opening its output", () => {
+  // Operator 2026-12-17: a running container request (exec-407) was nowhere in the panel, and a run
+  // whose tab was closed could not be reopened. The rail keeps what needs you first and uncounted
+  // below it every running request and the recent finished ones, with Show N more.
   const pane = read("executions", "RequestsPane.tsx");
-  assert.match(pane, /\{rail\.requests\.map[\s\S]*\{rail\.tasks\.map[\s\S]*\{rail\.failures\.map/);
-  assert.doesNotMatch(pane, /RequestsPanel|showMore|FINISHED_SHOWN/, "finished runs are read in the History sub-tab, not here");
+  assert.match(pane, /\{rail\.requests\.map[\s\S]*\{rail\.tasks\.map[\s\S]*\{rail\.failures\.map[\s\S]*\{rail\.running\.map[\s\S]*\{rail\.recent\.map/);
+  assert.match(pane, /rail\.running\.map\(\(v\) => \(\s*<RunRow key=\{v\.id\} request=\{v\} onOpen=\{\(\) => onOutput\(v\.id\)\} \/>/, "a running row opens its output");
+  assert.match(pane, /Show \{rail\.more\} more/);
   const work = read("sessions", "work.ts");
-  assert.match(
-    work,
-    /requestsShown\(\{ open: input\.open\.filter\(mine\), finished: \[\], known: input\.ended\.filter\(mine\), unseen: input\.unseen, limit: 0 \}\)/,
-    "the rail's requests are `requestsShown`'s, with no other finished request",
-  );
+  assert.match(work, /requestsShown\(\{\s*open: input\.open\.filter\(mine\),\s*finished: \(input\.finished \?\? \[\]\)\.filter\(mine\)/, "the rail's rows are `requestsShown`'s, from the session's own history");
 });

@@ -26,15 +26,12 @@ check_shell_syntax "$(cd "$(dirname "$0")/.." && pwd)"
 # is precisely the "a header followed by nothing reads exactly like a gate that ran" failure
 # this file's own comments were written to prevent — one step earlier than they were looking.
 #
-# Sourced only when present, because CI images install rust system-wide and this must not become
-# a hard dependency. Written as an `if` rather than `[ -f … ] && source …`: measured, the `&&`
-# form is safe under `set -e` here (a non-final command in an `&&` list is exempt), but it is
-# safe by a rule you have to know and stops being safe the moment it is the last line of a
-# block. The `if` needs no such argument.
-if [ -f ~/.cargo/env ]; then
-    # shellcheck disable=SC1090
-    source ~/.cargo/env
-fi
+# `~/.cargo/env` is sourced only when present, because CI images install rust system-wide and
+# this must not become a hard dependency. cargo-env.sh does that, and holds a dev-container build to
+# the shared build-directory pool, for every wrapper alike. This gate takes no arguments, so none
+# are passed.
+# shellcheck source=scripts/cargo-env.sh
+source "$(dirname "$0")/cargo-env.sh"
 
 # `macos/notifier/main.swift` is code no other gate reaches — `cargo` does not know it exists and
 # CI runs on Ubuntu, where swiftc does not. This is the same trap the `ui` gate exists for (esbuild

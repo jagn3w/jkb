@@ -19,6 +19,8 @@ interface Shown {
   readonly anchor: Element;
   /** What opened it: the pointer's card closes when the pointer leaves, the focus's when it moves on. */
   readonly by: "pointer" | "focus";
+  /** Where the pointer rested, for a multi-line anchor's line (`placeCard`); none on focus. */
+  readonly pointer?: { readonly x: number; readonly y: number };
 }
 
 export function ExplainCard(): React.JSX.Element {
@@ -29,6 +31,7 @@ export function ExplainCard(): React.JSX.Element {
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let over: Element | undefined;
+    let pointer: { x: number; y: number } | undefined;
     const cancel = (): void => {
       if (timer !== undefined) clearTimeout(timer);
       timer = undefined;
@@ -38,7 +41,11 @@ export function ExplainCard(): React.JSX.Element {
       over = undefined;
       setShown(undefined);
     };
+    const onMove = (e: PointerEvent): void => {
+      pointer = { x: e.clientX, y: e.clientY };
+    };
     const onOver = (e: PointerEvent): void => {
+      pointer = { x: e.clientX, y: e.clientY };
       const el = explainedAt(e.target instanceof Element ? e.target : null);
       if (el === over) return;
       over = el;
@@ -48,7 +55,7 @@ export function ExplainCard(): React.JSX.Element {
       timer = setTimeout(() => {
         timer = undefined;
         const text = textOf(el);
-        if (text !== "") setShown({ text, anchor: el, by: "pointer" });
+        if (text !== "") setShown({ text, anchor: el, by: "pointer", ...(pointer === undefined ? {} : { pointer }) });
       }, EXPLAIN_DELAY_MS);
     };
     const onFocusIn = (e: FocusEvent): void => {
@@ -66,6 +73,7 @@ export function ExplainCard(): React.JSX.Element {
       if (e.key === "Escape") close();
     };
     document.addEventListener("pointerover", onOver);
+    document.addEventListener("pointermove", onMove, { passive: true });
     document.addEventListener("pointerout", onOut);
     document.addEventListener("pointerdown", close, true);
     document.addEventListener("scroll", close, true);
@@ -76,6 +84,7 @@ export function ExplainCard(): React.JSX.Element {
     return () => {
       cancel();
       document.removeEventListener("pointerover", onOver);
+      document.removeEventListener("pointermove", onMove);
       document.removeEventListener("pointerout", onOut);
       document.removeEventListener("pointerdown", close, true);
       document.removeEventListener("scroll", close, true);
@@ -93,7 +102,14 @@ export function ExplainCard(): React.JSX.Element {
       return;
     }
     const size = card.current.getBoundingClientRect();
-    setAt(placeCard(shown.anchor.getBoundingClientRect(), size, { width: window.innerWidth, height: window.innerHeight }));
+    // The anchor's line boxes: a wrapped inline element is stood by the line under the pointer.
+    const lines = Array.from(shown.anchor.getClientRects());
+    setAt(
+      placeCard(shown.anchor.getBoundingClientRect(), size, { width: window.innerWidth, height: window.innerHeight }, {
+        lines,
+        ...(shown.pointer === undefined ? {} : { pointer: shown.pointer }),
+      }),
+    );
   }, [shown]);
 
   return (

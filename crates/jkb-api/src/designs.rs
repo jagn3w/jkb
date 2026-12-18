@@ -7,7 +7,7 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use jkb_core::design::{self, Approver, DesignRow, DesignText, Edit, SpanView};
+use jkb_core::design::{self, Approver, Author, DesignRow, DesignText, Edit, SpanView};
 use jkb_core::WriteMeta;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,10 @@ pub struct Design {
     /// How much of its text is in each state, when the listing was asked for it (`review`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewCounts>,
+    /// How many of its changes were approved by their own author and wait for someone else's
+    /// approval (`design.list`; 0 elsewhere, and from an older daemon).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub self_approved: usize,
 }
 
 /// Non-whitespace characters per span state (`jkb_core::design::StateCounts`).
@@ -85,6 +89,7 @@ impl From<DesignRow> for Design {
             parent: d.parent,
             retired: d.retired,
             review: None,
+            self_approved: 0,
         }
     }
 }
@@ -312,6 +317,43 @@ pub struct DesignDoc {
     /// ([`design::Unapproved`]). Absent from a daemon older than the field.
     #[serde(default)]
     pub unapproved: Vec<Unapproved>,
+    /// Changes approved by their own author, not yet approved by anyone else: shown in Review
+    /// changes and the Design sidebar until confirmed. Absent when none, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub self_approved: Vec<SelfApproved>,
+}
+
+/// A change approved by its own author ([`design::SelfApproved`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfApproved {
+    /// The change's handle, or the passage's span (without `span:`) when it was approved whole.
+    pub handle: String,
+    /// Who approved it.
+    pub approved_by: String,
+    /// Who wrote it.
+    pub authors: Vec<String>,
+    /// The words it added, as approved.
+    pub added: String,
+    /// The words it removed, as approved.
+    pub removed: String,
+    /// The passage around it, as approved.
+    pub context: String,
+    /// When it was approved.
+    pub at: String,
+}
+
+impl From<design::SelfApproved> for SelfApproved {
+    fn from(m: design::SelfApproved) -> Self {
+        Self {
+            handle: m.handle,
+            approved_by: m.approved_by,
+            authors: m.authors,
+            added: m.added,
+            removed: m.removed,
+            context: m.context,
+            at: m.at,
+        }
+    }
 }
 
 /// A passage no approval covers ([`design::Unapproved`]): new text, or a passage edited since its
@@ -355,6 +397,11 @@ impl From<DesignText> for DesignDoc {
             text: d.text,
             spans: d.spans.into_iter().map(Span::from).collect(),
             unapproved: d.unapproved.into_iter().map(Unapproved::from).collect(),
+            self_approved: d
+                .self_approved
+                .into_iter()
+                .map(SelfApproved::from)
+                .collect(),
         }
     }
 }
@@ -471,6 +518,8 @@ pub fn list(
     let mut out = Vec::new();
     for row in design::list(conn, repo, retired)? {
         let mut d = Design::from(row);
+        d.self_approved =
+            design::self_approval::mark_count(conn, design::design_id(conn, &d.uid)?)?;
         // Opt-in: it reads every design's document and derives every span's state.
         if review {
             let c = design::read(conn, &d.uid)?.state_counts();
@@ -500,13 +549,41 @@ pub fn create(
     title: &str,
     body: &str,
     under: Option<&str>,
+    who: &Author,
 ) -> Result<Design, ApiError> {
-    let made = design::create(conn, meta, repo, title, body)?;
+    let made = design::create(conn, meta, repo, title, body, who)?;
     match under {
         None => Ok(made.into()),
         // The design as the nesting leaves it, naming its parent.
-        Some(parent) => Ok(design::tree::nest(conn, meta, &made.uid, parent)?.into()),
+        Some(parent) => Ok(design::tree::nest(conn, meta, &made.uid, parent, who)?.into()),
     }
+}
+
+/// The author a design write by `principal` is recorded as and held to
+/// ([`design::authorship`]): its label, the task the write names (`task`, else the task the
+/// principal is scoped to), and held unless it is the operator.
+///
+/// # Errors
+/// A task reference that names no task, or a database error.
+pub fn writer(
+    conn: &Connection,
+    principal: &Principal,
+    task: Option<&str>,
+) -> Result<Author, ApiError> {
+    let task = match task {
+        Some(r) => Some(jkb_core::task::resolve_ref(conn, r)?.ok_or_else(|| {
+            ApiError::with_code(
+                ErrorCode::NotFound,
+                format!("no task `{r}` for this design write"),
+            )
+        })?),
+        None => principal.scope,
+    };
+    Ok(Author::for_principal(
+        principal.label.clone(),
+        task,
+        !principal.is_operator(),
+    ))
 }
 
 /// `design.retire`: retire a design and every design nested under it, in one write; the answer is
@@ -561,8 +638,9 @@ pub fn nest(
     meta: &WriteMeta,
     uid: &str,
     under: &str,
+    who: &Author,
 ) -> Result<Design, ApiError> {
-    Ok(design::tree::nest(conn, meta, uid, under)?.into())
+    Ok(design::tree::nest(conn, meta, uid, under, who)?.into())
 }
 
 /// `design.split`: one child design per heading of `level`, approvals carried.
@@ -575,8 +653,9 @@ pub fn split(
     uid: &str,
     base: &str,
     level: usize,
+    who: &Author,
 ) -> Result<Split, ApiError> {
-    let s = design::tree::split(conn, meta, uid, base, level)?;
+    let s = design::tree::split(conn, meta, uid, base, level, who)?;
     Ok(Split {
         parent: s.parent.into(),
         children: s.children.into_iter().map(Design::from).collect(),
@@ -665,11 +744,12 @@ pub fn apply(
     meta: &WriteMeta,
     uid: &str,
     update: &str,
+    who: &Author,
 ) -> Result<Written, ApiError> {
     let update = bytes("update", update)?;
     Ok(written(
         uid.to_owned(),
-        design::apply(conn, meta, uid, &update)?,
+        design::apply(conn, meta, uid, &update, who)?,
     ))
 }
 
@@ -683,10 +763,11 @@ pub fn edit(
     uid: &str,
     base: &str,
     ask: EditAsk,
+    who: &Author,
 ) -> Result<Written, ApiError> {
     Ok(written(
         uid.to_owned(),
-        design::edit(conn, meta, uid, base, &ask.into())?,
+        design::edit(conn, meta, uid, base, &ask.into(), who)?,
     ))
 }
 
@@ -694,7 +775,12 @@ pub fn edit(
 ///
 /// # Errors
 /// An unknown reviewer, or the engine's refusal.
-pub fn span(conn: &Connection, meta: &WriteMeta, ask: &SpanAsk) -> Result<Written, ApiError> {
+pub fn span(
+    conn: &Connection,
+    meta: &WriteMeta,
+    ask: &SpanAsk,
+    who: &Author,
+) -> Result<Written, ApiError> {
     let reviewer = design::Reviewer::parse(ask.reviewer.as_deref().unwrap_or("operator"))?;
     Ok(written(
         ask.uid.clone(),
@@ -706,6 +792,7 @@ pub fn span(conn: &Connection, meta: &WriteMeta, ask: &SpanAsk) -> Result<Writte
             &ask.find,
             ask.occurrence,
             reviewer,
+            who,
         )?,
     ))
 }
@@ -764,6 +851,10 @@ pub struct Settled {
     /// The text write a send-back made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written: Option<Written>,
+    /// Self-approval marks the approval confirmed: changes their own authors approved, now approved
+    /// by someone else too. Absent when none, and from an older daemon.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub confirmed: usize,
     /// What went wrong after the write without undoing it: an approval that stands, whose pending
     /// `jkb design approve` requests could not be declined.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -778,6 +869,7 @@ impl Settled {
             gone: Vec::new(),
             made: Vec::new(),
             written: None,
+            confirmed: 0,
             warnings: Vec::new(),
         }
     }
@@ -847,9 +939,15 @@ fn settled(s: design::Settled<design::ChangesApproved>) -> Settled {
             gone: done.gone,
             made: done.made,
             written: None,
+            confirmed: done.confirmed,
             warnings: Vec::new(),
         },
     }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference
+const fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// End the pending `jkb design approve` requests for each span an operator's approval left
@@ -893,18 +991,22 @@ pub fn send_back(
     span: &str,
     word: &str,
     base: &str,
+    who: &Author,
 ) -> Result<Settled, ApiError> {
-    Ok(match design::send_back(conn, meta, span, word, base)? {
-        design::Settled::Already => Settled::already(),
-        design::Settled::Now((uid, w)) => Settled {
-            already: false,
-            spans: Vec::new(),
-            gone: Vec::new(),
-            made: Vec::new(),
-            written: Some(written(uid, w)),
-            warnings: Vec::new(),
+    Ok(
+        match design::send_back(conn, meta, span, word, base, who)? {
+            design::Settled::Already => Settled::already(),
+            design::Settled::Now((uid, w)) => Settled {
+                already: false,
+                spans: Vec::new(),
+                gone: Vec::new(),
+                made: Vec::new(),
+                written: Some(written(uid, w)),
+                confirmed: 0,
+                warnings: Vec::new(),
+            },
         },
-    })
+    )
 }
 
 /// What pushing back on a change did (`design.request_changes`, `design.undo_change`).
@@ -995,18 +1097,10 @@ pub fn undo_change(
     base: &str,
     target: &design::pushback::Target,
     note: Option<&str>,
-    principal: &Principal,
+    who: &Author,
 ) -> Result<Pushed, ApiError> {
     Ok(
-        match design::pushback::undo_change(
-            conn,
-            meta,
-            uid,
-            base,
-            target,
-            note,
-            &author(principal),
-        )? {
+        match design::pushback::undo_change(conn, meta, uid, base, target, note, who)? {
             design::Settled::Already => Pushed {
                 already: true,
                 threads: Vec::new(),

@@ -919,7 +919,11 @@ fn a_late_runner_s_own_report_replaces_a_settled_interrupt() {
 #[test]
 fn a_re_ask_with_another_timeout_or_side_does_not_fold() {
     let db = Db::open_in_memory().unwrap();
-    let a = ask(&["cargo", "test"], None);
+    // Under the repos mount, so the same directory is one the host reaches from either side.
+    let a = Ask {
+        dir: format!("{}/repo", super::CONTAINER_REPOS),
+        ..ask(&["cargo", "test"], None)
+    };
     let first = req(&db, &who("s1"), &a, T0);
     let longer = Ask {
         timeout_ms: Some(MAX_TIMEOUT_MS),

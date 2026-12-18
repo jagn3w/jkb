@@ -71,6 +71,10 @@ pub enum OpPermission {
     /// The operator's: reclaim, break leases, remove items, move namespaces, compact the queue,
     /// choose strategies, map agent types, rotate the container credential.
     Admin,
+    /// Edit files with the harness's own editing tools (`Edit`, `Write`, `NotebookEdit`) outside the
+    /// memory store and scratch space. No op needs it: the container's `PreToolUse` hook asks for it
+    /// (`attest.may_edit`), which makes "implementers build" a fact jkb enforces.
+    EditFiles,
 }
 
 impl jkb_rbac::Permission for OpPermission {
@@ -89,6 +93,7 @@ impl jkb_rbac::Permission for OpPermission {
         Self::Attest,
         Self::ExecRequest,
         Self::Admin,
+        Self::EditFiles,
     ];
 
     fn name(self) -> &'static str {
@@ -107,6 +112,7 @@ impl jkb_rbac::Permission for OpPermission {
             Self::Attest => "attest",
             Self::ExecRequest => "exec_request",
             Self::Admin => "admin",
+            Self::EditFiles => "edit_files",
         }
     }
 }
@@ -153,19 +159,24 @@ impl OpPermission {
             Self::DesignApprove => "Approve a part of a design, when it names this reviewer.",
             Self::Grant => "Hand out and revoke role grants, of the roles it may grant.",
             Self::Attest => {
-                "Vouch for which agent made a tool call, and hand a session the results of the run \
-                 requests it filed, as hook context or posted to its inbox socket: the dev \
-                 container's credential alone."
+                "Vouch for which agent made a tool call, and whether an agent may edit files, and \
+                 hand a session the results of the run requests it filed, as hook context or posted \
+                 to its inbox socket: the dev container's credential alone."
             }
             Self::ExecRequest => "Ask the operator to run one command.",
             Self::Admin => {
                 "The operator's own: choose and define strategies, for a task or a session's work, \
+                 register the role a session acts as, \
                  edit agent templates, map agent \
                  types, rotate the container credential, rename sessions, reclaim work, break \
                  leases, waive reviews, record what ran on the host, remove items, move \
                  namespaces, compact the \
                  queue and designs, start and resolve design threads, approve selections, retire \
                  and restore designs, and approve, decline, refuse, run and finish run requests."
+            }
+            Self::EditFiles => {
+                "Edit files with the harness's editing tools (Edit, MultiEdit, Write, NotebookEdit) outside \
+                 the memory store and scratch space: building is an implementer's."
             }
         }
     }
@@ -222,6 +233,9 @@ pub static OP_GRANTS: RoleTable<Role, OpPermission> = RoleTable {
                 OpPermission::TaskWrite,
                 OpPermission::TaskClaim,
                 OpPermission::Workflow,
+                // Building is the implementer's alone (with the operator's): the container's hook
+                // refuses every other role the harness's file-editing tools.
+                OpPermission::EditFiles,
             ],
         },
         Grant {
@@ -402,6 +416,8 @@ impl Request {
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
             | Self::AttestActive { .. }
+            // Answering the hook's file-edit question resolves another call's principal.
+            | Self::AttestMayEdit { .. }
             | Self::ExecInboxTake { .. }
             | Self::ExecInboxAck { .. }
             // The forwarder's ops, likewise: a claim returns an inbox token, which only the harness
@@ -437,6 +453,8 @@ impl Request {
             | Self::SessionRename { .. }
             // A session's strategy is the operator's, as a task's is (`workflow.set`).
             | Self::SessionStrategy { .. }
+            // So is a session's role: a session registering its own would grant itself one.
+            | Self::SessionRole { .. }
             | Self::DesignCompact { .. }
             // Hiding a design from every role is the operator's call, as deleting an item is.
             | Self::DesignRetire { .. }
@@ -447,6 +465,219 @@ impl Request {
             | Self::ExecRefuse { .. }
             | Self::ExecFinish { .. }
             | Self::ExecOutput { .. } => OpPermission::Admin,
+        }
+    }
+
+    /// The task a **design text write** names (`Some(task)`, `Some(None)` for one naming none), or
+    /// `None` for every other op. The text writes are `design.edit`, `design.apply`,
+    /// `design.create`, `design.split`, `design.move`, `design.undo_change` without a note (a
+    /// retraction), and `design.send_back`, which rewrites a change's text as a retraction does; [`authorize`] admits each by the task's phase, the caller's role and the task's
+    /// strategy (`admit_design_write`). Staging, plan steps, prompt records, targets, sources, span
+    /// making and thread replies are not text writes, and keep the plain `design` class.
+    ///
+    /// **Exhaustive, with no wildcard**, like [`Request::permission`]: a new design op does not
+    /// compile until somebody classes it.
+    #[must_use]
+    #[allow(clippy::too_many_lines)] // one arm per op, like `permission`
+    pub fn design_text_task(&self) -> Option<Option<&str>> {
+        match self {
+            Self::DesignCreate { task, .. }
+            | Self::DesignApply { task, .. }
+            | Self::DesignEdit { task, .. }
+            | Self::DesignSplit { task, .. }
+            | Self::DesignMove { task, .. }
+            | Self::DesignSendBack { task, .. }
+            | Self::DesignUndoChange {
+                note: None, task, ..
+            } => Some(task.as_deref()),
+            Self::DesignUndoChange { note: Some(_), .. }
+            | Self::KbAmbient { .. }
+            | Self::KbQuery { .. }
+            | Self::KbLs { .. }
+            | Self::KbTree { .. }
+            | Self::KbCat { .. }
+            | Self::KbGrep { .. }
+            | Self::KbSearch { .. }
+            | Self::TaskReady { .. }
+            | Self::TaskShow { .. }
+            | Self::TaskSubtasks { .. }
+            | Self::TaskWhy { .. }
+            | Self::TaskFacts { .. }
+            | Self::TaskByBranch { .. }
+            | Self::RepoGate { .. }
+            | Self::TaskReviewFindings { .. }
+            | Self::TaskClaims { .. }
+            | Self::KbHealth { .. }
+            | Self::TaskStaging { .. }
+            | Self::TaskUnplanned { .. }
+            | Self::ItemShow { .. }
+            | Self::KbRelated { .. }
+            | Self::KbBlobs { .. }
+            | Self::KbBlob { .. }
+            | Self::InvRead(_)
+            | Self::TaskPrFacts { .. }
+            | Self::TaskOpenInRepo { .. }
+            | Self::NsList { .. }
+            | Self::KbContext { .. }
+            | Self::ViewList { .. }
+            | Self::ViewRun { .. }
+            | Self::KbHistory { .. }
+            | Self::RemovalList { .. }
+            | Self::LeaseGet { .. }
+            | Self::RoleList { .. }
+            | Self::RoleWhoami { .. }
+            | Self::RoleBind { .. }
+            | Self::WorkflowShow { .. }
+            | Self::WorkflowStrategies { .. }
+            | Self::WorkflowGraph { .. }
+            | Self::WorkflowRoles { .. }
+            | Self::WorkflowAgents { .. }
+            | Self::WorkflowAgent { .. }
+            | Self::DesignList { .. }
+            | Self::DesignCat { .. }
+            | Self::DesignExport { .. }
+            | Self::DesignState { .. }
+            | Self::DesignSpans { .. }
+            | Self::DesignThreads { .. }
+            | Self::DesignPlan { .. }
+            | Self::DesignPlans { .. }
+            | Self::DesignPrompt { .. }
+            | Self::DesignPrompts { .. }
+            | Self::DesignPromptOf { .. }
+            | Self::TimelineSessions { .. }
+            | Self::TimelineSession { .. }
+            | Self::TimelineTask { .. }
+            | Self::TimelinePlan { .. }
+            | Self::SessionSummary { .. }
+            | Self::ExecStatus { .. }
+            | Self::ExecList { .. }
+            | Self::ExecDescribe { .. }
+            | Self::ExecFollow { .. }
+            | Self::ExecRequest(_)
+            | Self::MqTopicCreate { .. }
+            | Self::MqSend { .. }
+            | Self::MqGroupCreate { .. }
+            | Self::MqPoll { .. }
+            | Self::MqAck { .. }
+            | Self::MqGroupDelete { .. }
+            | Self::MqInspect { .. }
+            | Self::MqTail { .. }
+            | Self::NotifyEvent { .. }
+            | Self::NotifyOpenSessions { .. }
+            | Self::NotifyGone { .. }
+            | Self::SessionStarted { .. }
+            | Self::SessionEnded { .. }
+            | Self::SessionGone { .. }
+            | Self::SessionGoneMany { .. }
+            | Self::SessionList { .. }
+            | Self::SessionState { .. }
+            | Self::SessionObserve { .. }
+            | Self::TaskSet { .. }
+            | Self::TaskAdd(_)
+            | Self::TaskEdit { .. }
+            | Self::TaskTag { .. }
+            | Self::TaskDepend { .. }
+            | Self::TaskUndepend { .. }
+            | Self::TaskPlace { .. }
+            | Self::TaskMove { .. }
+            | Self::TaskUnplace { .. }
+            | Self::TaskBind { .. }
+            | Self::IngestText(_)
+            | Self::InvWrite(_)
+            | Self::TaskLocate { .. }
+            | Self::TaskPrRecord { .. }
+            | Self::TaskPrAbsent { .. }
+            | Self::TaskClaim { .. }
+            | Self::TaskRelease { .. }
+            | Self::TaskStart(_)
+            | Self::TaskTake(_)
+            | Self::TaskAbandon { .. }
+            | Self::LeaseTake { .. }
+            | Self::LeaseRelease { .. }
+            | Self::RemovalAdd { .. }
+            | Self::RemovalArchived { .. }
+            | Self::RemovalCancel { .. }
+            | Self::RemovalCancelTask { .. }
+            | Self::RemovalDrop { .. }
+            | Self::TaskReviewFile(_)
+            | Self::TaskReviewRecord(_)
+            | Self::TaskLand { .. }
+            | Self::TaskLandCheck { .. }
+            | Self::TaskLanded { .. }
+            | Self::TaskCloseMerged { .. }
+            | Self::WorkflowFire { .. }
+            | Self::WorkflowObserve { .. }
+            | Self::RoleGrant { .. }
+            | Self::RoleRevoke { .. }
+            | Self::DesignThreadReply { .. }
+            | Self::DesignSpan { .. }
+            | Self::DesignStage { .. }
+            | Self::DesignPlanCreate { .. }
+            | Self::DesignPlanStep { .. }
+            | Self::DesignPromptRecord { .. }
+            | Self::DesignTarget { .. }
+            | Self::DesignSources { .. }
+            | Self::DesignApprove { .. }
+            | Self::DesignApproveChange { .. }
+            | Self::DesignApproveChanges { .. }
+            | Self::AttestMint { .. }
+            | Self::AttestPark { .. }
+            | Self::AttestRelease { .. }
+            | Self::AttestActive { .. }
+            | Self::AttestMayEdit { .. }
+            | Self::ExecInboxTake { .. }
+            | Self::ExecInboxAck { .. }
+            | Self::ExecInboxDue { .. }
+            | Self::ExecInboxClaim { .. }
+            | Self::ExecInboxReport { .. }
+            | Self::DesignThreadStart { .. }
+            | Self::DesignRequestChanges { .. }
+            | Self::DesignThreadResolve { .. }
+            | Self::DesignApproveSelection { .. }
+            | Self::TaskReviewWaive { .. }
+            | Self::TaskRanOnHost { .. }
+            | Self::TaskReclaim { .. }
+            | Self::LeaseBreak { .. }
+            | Self::ItemRm { .. }
+            | Self::NsMv { .. }
+            | Self::NsStep { .. }
+            | Self::MqCompact { .. }
+            | Self::RoleMap { .. }
+            | Self::RoleRotateContainer { .. }
+            | Self::WorkflowSet { .. }
+            | Self::WorkflowDefine { .. }
+            | Self::WorkflowAgentCopy { .. }
+            | Self::WorkflowAgentSet { .. }
+            | Self::SessionRename { .. }
+            | Self::SessionStrategy { .. }
+            | Self::SessionRole { .. }
+            | Self::DesignCompact { .. }
+            | Self::DesignRetire { .. }
+            | Self::DesignRestore { .. }
+            | Self::ExecBegin { .. }
+            | Self::ExecDecline { .. }
+            | Self::ExecRefuse { .. }
+            | Self::ExecFinish { .. }
+            | Self::ExecOutput { .. } => None,
+        }
+    }
+
+    /// The task field of a design write that may name one — the text writes
+    /// ([`Request::design_text_task`]) and span making — for [`crate::LocalBackend`] to default from
+    /// the caller's binding when it names none.
+    pub(crate) fn design_task_slot(&mut self) -> Option<&mut Option<String>> {
+        match self {
+            Self::DesignCreate { task, .. }
+            | Self::DesignApply { task, .. }
+            | Self::DesignEdit { task, .. }
+            | Self::DesignSplit { task, .. }
+            | Self::DesignMove { task, .. }
+            | Self::DesignSpan { task, .. }
+            | Self::DesignSendBack { task, .. }
+            | Self::DesignUndoChange {
+                note: None, task, ..
+            } => Some(task),
+            _ => None,
         }
     }
 
@@ -492,6 +723,19 @@ impl Request {
             // A new top-level task is where a scope would otherwise stop.
             Self::TaskAdd(ask) => ask.under.as_deref().map_or(Target::Shared, Target::Task),
             Self::RoleGrant { task, .. } => task.as_deref().map_or(Target::Shared, Target::Task),
+            // A design write that names its task is that task's: scope checks and a first write's
+            // binding hold for it as for any task write. One naming none writes what no one task
+            // owns.
+            Self::DesignCreate { task, .. }
+            | Self::DesignMove { task, .. }
+            | Self::DesignSplit { task, .. }
+            | Self::DesignApply { task, .. }
+            | Self::DesignEdit { task, .. }
+            | Self::DesignUndoChange { task, .. }
+            | Self::DesignSendBack { task, .. }
+            | Self::DesignSpan { task, .. } => {
+                task.as_deref().map_or(Target::Shared, Target::Task)
+            }
             // What no one task owns: a namespace, an item outside the task tree, a repo's land lease,
             // a worktree removal (its path and branch are its own fields, whatever uid it names), and
             // every operator-only op. A removal's `uid` is trusted by `removal.cancel_task` only
@@ -518,20 +762,13 @@ impl Request {
             | Self::WorkflowAgentSet { .. }
             | Self::SessionRename { .. }
             | Self::SessionStrategy { .. }
-            // A design is no one task's.
-            | Self::DesignCreate { .. }
-            | Self::DesignMove { .. }
-            | Self::DesignSplit { .. }
+            | Self::SessionRole { .. }
+            // A design is no one task's, save a write naming its task (above).
             | Self::DesignThreadStart { .. }
             | Self::DesignThreadReply { .. }
             | Self::DesignThreadResolve { .. }
             | Self::DesignApproveSelection { .. }
-            | Self::DesignApply { .. }
-            | Self::DesignEdit { .. }
-            | Self::DesignSendBack { .. }
             | Self::DesignRequestChanges { .. }
-            | Self::DesignUndoChange { .. }
-            | Self::DesignSpan { .. }
             | Self::DesignStage { .. }
             | Self::DesignPlanCreate { .. }
             | Self::DesignPlanStep { .. }
@@ -564,6 +801,7 @@ impl Request {
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
             | Self::AttestActive { .. }
+            | Self::AttestMayEdit { .. }
             | Self::ExecInboxTake { .. }
             | Self::ExecInboxAck { .. }
             | Self::ExecInboxDue { .. }
@@ -1199,6 +1437,34 @@ impl Principal {
         )))
     }
 
+    /// Hold the claim a `task.start` keeps (it records a location under it and takes nothing) to this
+    /// call's ticket: an owner [`Principal::check_claim_owner`] admits with `worktree`, or one of the
+    /// ticket's own Claude session — its main agent's or any of its agents' (`claude-session:<s>[:<a>]`),
+    /// as a swarm's implementer records its branch under its coordinator's claim. Without it a ticketed
+    /// call could record a location under any claim on a task it may write. A call no ticket vouches
+    /// for (the operator, a grant token) keeps whatever it read, as before.
+    ///
+    /// # Errors
+    /// [`ErrorCode::Forbidden`] for any other holder; [`Principal::claim_owner`]'s error.
+    pub fn check_kept_holder(&self, holder: &str) -> Result<(), ApiError> {
+        let Some(mine) = self.claim_owner()? else {
+            return Ok(());
+        };
+        if self.check_claim_owner(holder, true).is_ok() {
+            return Ok(());
+        }
+        let theirs = jkb_types::AgentId::parse(holder);
+        if theirs.claude_session_id().is_some()
+            && theirs.claude_session_id() == mine.claude_session_id()
+        {
+            return Ok(());
+        }
+        Err(forbidden(format!(
+            "`{holder}` holds this task, and it is not this call's Claude session (`{mine}`): a \
+             task.start through an attested call keeps only its own session's claim"
+        )))
+    }
+
     /// The attested subagent this is, if it is one: `(session, agent_id)`.
     fn attested_agent(&self) -> Option<(&str, &str)> {
         match &self.kind {
@@ -1247,33 +1513,7 @@ pub fn resolve(
         let minter = roles::get(conn, ticket.minted_by)?
             .filter(|g| g.revoked_at.is_none())
             .ok_or_else(|| unauthorized("the credential that minted this ticket was revoked"))?;
-        return Ok(match &ticket.agent_id {
-            None => Principal {
-                roles: vec![minter.role],
-                scope: minter.scope,
-                label: format!("session:{}", ticket.session),
-                kind: PrincipalKind::Ticket(ticket),
-            },
-            Some(agent) => {
-                let role = match ticket.agent_type.as_deref() {
-                    Some(t) => roles::role_for_agent_type(conn, t)?,
-                    None => None,
-                };
-                // A mapped role never exceeds the credential that minted the ticket: the operator's
-                // map cannot make a container subagent an operator. `roles::map_agent_type` refuses
-                // such a mapping; this filter covers a row written before it did.
-                let role = role.filter(|r| *r != Role::Operator);
-                Principal {
-                    roles: role.into_iter().collect(),
-                    scope: roles::agent_binding(conn, &ticket.session, agent)?,
-                    label: format!(
-                        "{}@{agent}",
-                        ticket.agent_type.as_deref().unwrap_or("untyped")
-                    ),
-                    kind: PrincipalKind::Ticket(ticket),
-                }
-            }
-        });
+        return ticket_principal(conn, &minter, ticket);
     }
     let grant = roles::resolve(conn, token)?
         .ok_or_else(|| unauthorized("an unknown or revoked jkb role token"))?;
@@ -1283,6 +1523,134 @@ pub fn resolve(
         label: format!("grant:{}", grant.id),
         kind: PrincipalKind::Grant(grant),
     })
+}
+
+/// The principal a harness ticket minted by `minter` resolves to — the one resolution
+/// [`resolve`] and [`may_edit`] share, so the hook's question is answered as the call would be.
+fn ticket_principal(
+    conn: &Connection,
+    minter: &GrantRow,
+    ticket: Ticket,
+) -> Result<Principal, ApiError> {
+    Ok(match &ticket.agent_id {
+        None => Principal {
+            roles: vec![session_role(conn, &ticket.session, minter.role)?],
+            scope: minter.scope,
+            label: format!("session:{}", ticket.session),
+            kind: PrincipalKind::Ticket(ticket),
+        },
+        Some(agent) => {
+            let role = match ticket.agent_type.as_deref() {
+                Some(t) => roles::role_for_agent_type(conn, t)?,
+                None => None,
+            };
+            // A mapped role never exceeds the credential that minted the ticket: the operator's
+            // map cannot make a container subagent an operator. `roles::map_agent_type` refuses
+            // such a mapping; this filter covers a row written before it did.
+            let role = role.filter(|r| *r != Role::Operator);
+            Principal {
+                roles: role.into_iter().collect(),
+                scope: roles::agent_binding(conn, &ticket.session, agent)?,
+                label: format!(
+                    "{}@{agent}",
+                    ticket.agent_type.as_deref().unwrap_or("untyped")
+                ),
+                kind: PrincipalKind::Ticket(ticket),
+            }
+        }
+    })
+}
+
+/// What `attest.may_edit` answers: whether the agent may use the harness's file-editing tools
+/// outside the memory store and scratch space, who it resolves as, and why not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MayEdit {
+    /// It may.
+    pub allowed: bool,
+    /// The principal the call resolves as (`session:<id>`, `<type>@<agent>`).
+    pub principal: String,
+    /// Why not, and what to do instead; absent when allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// `attest.may_edit`: resolve the principal a tool call in `session` (by `agent_id` of
+/// `agent_type`, for a subagent) would have — exactly as its ticket would, the session's registered
+/// role included — and answer whether it holds [`OpPermission::EditFiles`]. Asked by the container's
+/// `PreToolUse` hook on `Edit`, `Write` and `NotebookEdit`; the container credential's alone, like
+/// `attest.mint`.
+///
+/// # Errors
+/// A caller that is not a grant (the credential), a malformed field, or a database error.
+pub fn may_edit(
+    conn: &Connection,
+    principal: &Principal,
+    session: &str,
+    agent_id: Option<&str>,
+    agent_type: Option<&str>,
+) -> Result<MayEdit, ApiError> {
+    for v in [Some(session), agent_id, agent_type].into_iter().flatten() {
+        if !attestation_field(v) {
+            return Err(invalid(format!("a malformed attestation field `{v}`")));
+        }
+    }
+    let PrincipalKind::Grant(minter) = &principal.kind else {
+        return Err(forbidden(
+            "only the container credential asks whether an agent may edit files",
+        ));
+    };
+    let resolved = ticket_principal(
+        conn,
+        minter,
+        Ticket {
+            session: session.to_owned(),
+            agent_id: agent_id.map(str::to_owned),
+            agent_type: agent_type.map(str::to_owned),
+            tool_use_id: "may-edit".to_owned(),
+            minted_by: minter.id,
+            command_digest: None,
+            minted_at: Instant::now(),
+        },
+    )?;
+    Ok(
+        match grants_decision(&resolved.roles, OpPermission::EditFiles) {
+            Decision::Allow => MayEdit {
+                allowed: true,
+                principal: resolved.label,
+                reason: None,
+            },
+            Decision::Deny(no) => MayEdit {
+                allowed: false,
+                reason: Some(format!(
+                    "{} may not edit files ({no}): building is an implementer's — spawn an \
+                     implementer subagent for the change, or write to the memory store or scratch \
+                     space",
+                    resolved.label
+                )),
+                principal: resolved.label,
+            },
+        },
+    )
+}
+
+/// The role a main agent's ticket in `session` resolves to: the role the operator registered the
+/// session as (`session.role`), capped by what the minting credential's role `minter` may grant —
+/// so a registration never exceeds the container credential — or `minter` itself without one.
+///
+/// # Errors
+/// A database error.
+pub fn session_role(conn: &Connection, session: &str, minter: Role) -> Result<Role, ApiError> {
+    let Some(registered) = jkb_core::claude_session::roles::get(conn, session)? else {
+        return Ok(minter);
+    };
+    let r = registered.role;
+    Ok(
+        if r == minter || (r != Role::Operator && roles::GRANTABLE.permits(minter, r)) {
+            r
+        } else {
+            minter
+        },
+    )
 }
 
 /// What authorization asks the dispatcher to do before the op runs.
@@ -1406,6 +1774,9 @@ pub fn authorize(
         };
         return Err(forbidden(format!("`{op}` refused: {why}")));
     }
+    if let Some(registered) = session_designer(conn, principal)? {
+        hold_session_designer(conn, principal, request, &registered)?;
+    }
     match permission {
         OpPermission::Attest => {
             let container = matches!(
@@ -1435,6 +1806,11 @@ pub fn authorize(
             }
         }
     }
+    // A design text write naming no task is admitted here, before the scope check (which refuses
+    // it to a caller held to one task); one naming its task, once the task resolves (below).
+    if request.design_text_task() == Some(None) {
+        admit_design_write(conn, principal, request, None)?;
+    }
     let reference = match reference_of(principal, request, permission)? {
         Ok(r) => r,
         Err(admit) => return Ok(admit),
@@ -1460,6 +1836,9 @@ pub fn authorize(
     if permission == OpPermission::Land {
         admit_landing(conn, principal, request, target, reference)?;
     }
+    if request.design_text_task().is_some() {
+        admit_design_write(conn, principal, request, Some(target))?;
+    }
     match (principal.scope, principal.attested_agent()) {
         (Some(scope), _) => {
             if !roles::in_scope(conn, scope, target)? {
@@ -1481,6 +1860,215 @@ pub fn authorize(
             task: target,
         }),
         (None, None) => Ok(Admit::Run),
+    }
+}
+
+/// What a design text write ([`Request::design_text_task`]) by anyone but the operator must pass
+/// beyond the `design` class: the dispatch's half of the task-keyed rule. The engine holds the write
+/// to the task's own passage ([`jkb_core::design::authorship`]).
+///
+/// - **`design.create`, `design.split`, `design.move`**: a designer's alone, whatever the task — a
+///   coordinator never creates or restructures a design.
+/// - **With a task**: the task's strategy and phase decide ([`StrategySpec::may_edit_design`]): the
+///   designer at `design`, the coordinator in the phases its `edits_design` toggle lists.
+/// - **Without a task**: only a designer not held to one — an unscoped designer grant, or a session
+///   the operator registered as a designer for this design or one it is nested under. Everyone else
+///   is told to name the task.
+fn admit_design_write(
+    conn: &Connection,
+    principal: &Principal,
+    request: &Request,
+    task: Option<ItemId>,
+) -> Result<(), ApiError> {
+    if principal.is_operator() {
+        return Ok(());
+    }
+    let op = request.op();
+    let designer = principal.roles.contains(&Role::Designer);
+    let restructures = matches!(
+        request,
+        Request::DesignCreate { .. } | Request::DesignSplit { .. } | Request::DesignMove { .. }
+    );
+    if restructures && !designer {
+        return Err(forbidden(format!(
+            "`{op}` refused: {} may not create or restructure a design — that is a designer's, or \
+             the operator's",
+            principal.label
+        )));
+    }
+    if let Some(task) = task {
+        let current = wf::current(conn, task)?;
+        if let Decision::Deny(no) = current
+            .spec
+            .may_edit_design(&principal.roles, current.phase)
+        {
+            return Err(forbidden(format!(
+                "`{op}` refused: {no} (strategy `{}`)",
+                current.source
+            )));
+        }
+        return Ok(());
+    }
+    // An unscoped designer grant, or a session registered as a designer — which
+    // `hold_session_designer` has already held to its scope.
+    if designer && principal.scope.is_none() && principal.attested_agent().is_none() {
+        match &principal.kind {
+            PrincipalKind::Grant(_) | PrincipalKind::Operator => return Ok(()),
+            PrincipalKind::Ticket(_) => {
+                if session_designer(conn, principal)?.is_some() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(forbidden(format!(
+        "`{op}` refused: {} writes a design's text only for a task — name it with `--task <uid>` \
+         (its phase and strategy decide whether this role may)",
+        principal.label
+    )))
+}
+
+/// The registration a session's main agent acts under, when it acts as a designer because of one:
+/// a ticket with no subagent whose session the operator registered as `designer`, resolved to that
+/// role. `None` for everyone else — a registration capped back to the minting credential's role
+/// grants nothing, so holds nothing either.
+fn session_designer(
+    conn: &Connection,
+    principal: &Principal,
+) -> Result<Option<jkb_core::claude_session::roles::SessionRole>, ApiError> {
+    let PrincipalKind::Ticket(t) = &principal.kind else {
+        return Ok(None);
+    };
+    if t.agent_id.is_some() || principal.roles != [Role::Designer] {
+        return Ok(None);
+    }
+    Ok(
+        jkb_core::claude_session::roles::get(conn, &t.session)?
+            .filter(|r| r.role == Role::Designer),
+    )
+}
+
+/// The design a design-class op writes, for a session held to a scope: an existing design by uid, or
+/// a new one by its repo and the design it is made under. `None` for an op that names no design this
+/// can tell, which such a session is refused.
+enum DesignNamed<'r> {
+    Existing(Vec<&'r str>),
+    Item(&'r str),
+    New {
+        repo: &'r str,
+        under: Option<&'r str>,
+    },
+}
+
+fn design_named(request: &Request) -> Option<DesignNamed<'_>> {
+    Some(match request {
+        Request::DesignCreate { repo, under, .. } => DesignNamed::New {
+            repo,
+            under: under.as_deref(),
+        },
+        Request::DesignMove { uid, under, .. } => DesignNamed::Existing(vec![uid, under]),
+        Request::DesignSplit { uid, .. }
+        | Request::DesignApply { uid, .. }
+        | Request::DesignEdit { uid, .. }
+        | Request::DesignUndoChange { uid, .. }
+        | Request::DesignSpan { uid, .. }
+        | Request::DesignTarget { uid, .. }
+        | Request::DesignSources { uid, .. }
+        | Request::DesignPlanCreate { uid, .. }
+        | Request::DesignPromptRecord { uid, .. } => DesignNamed::Existing(vec![uid]),
+        Request::DesignSendBack { span, .. } | Request::DesignStage { span, .. } => {
+            DesignNamed::Item(span)
+        }
+        Request::DesignPlanStep { plan, .. } => DesignNamed::Item(plan),
+        Request::DesignThreadReply { thread, .. } => DesignNamed::Item(thread),
+        _ => return None,
+    })
+}
+
+/// The design an item of one (a span, a thread, a plan) belongs to: its nearest containing design.
+fn design_containing(conn: &Connection, uid: &str) -> Result<Option<ItemId>, ApiError> {
+    let Some(mut at) = jkb_core::item::id_for_uid(conn, uid)? else {
+        return Ok(None);
+    };
+    for _ in 0..64 {
+        match jkb_core::containment::parent(conn, at)? {
+            Some(up) => {
+                if jkb_core::item::get(conn, up)?.is_some_and(|m| m.kind == jkb_core::design::KIND)
+                {
+                    return Ok(Some(up));
+                }
+                at = up;
+            }
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// Hold a session the operator registered as a designer to what it was registered for: reading,
+/// its hooks, and writing designs **in its scope** — one design and those nested under it, or a
+/// repo's designs, made before or after. Nothing else: no approving, no task writes, no landing,
+/// no other design or repo.
+fn hold_session_designer(
+    conn: &Connection,
+    principal: &Principal,
+    request: &Request,
+    registered: &jkb_core::claude_session::roles::SessionRole,
+) -> Result<(), ApiError> {
+    use jkb_core::claude_session::roles::{covers, SessionScope};
+    let op = request.op();
+    let refuse = |why: &str| {
+        forbidden(format!(
+            "`{op}` refused: {} is a session the operator registered as a designer, which reads, \
+             and writes designs in its scope, and nothing else — {why}",
+            principal.label
+        ))
+    };
+    match request.permission() {
+        OpPermission::Read | OpPermission::Hook => return Ok(()),
+        OpPermission::Design => {}
+        _ => return Err(refuse("this op is not a design write")),
+    }
+    let Some(scope) = &registered.scope else {
+        return Err(refuse("the design it was registered for is gone"));
+    };
+    let in_scope = |design: ItemId| covers(conn, scope, design).map_err(ApiError::from);
+    let existing = |uid: &str| -> Result<bool, ApiError> {
+        match jkb_core::design::design_id(conn, uid) {
+            Ok(d) => in_scope(d),
+            // An unknown design: nothing is written, and the op itself answers `not_found`.
+            Err(_) => Ok(true),
+        }
+    };
+    let ok = match design_named(request) {
+        None => false,
+        Some(DesignNamed::Existing(uids)) => {
+            let mut all = true;
+            for uid in uids {
+                all &= existing(uid)?;
+            }
+            all
+        }
+        Some(DesignNamed::Item(uid)) => match design_containing(conn, uid)? {
+            Some(d) => in_scope(d)?,
+            None => true,
+        },
+        Some(DesignNamed::New { repo, under }) => {
+            let repo_ok = match scope {
+                SessionScope::Repo(r) => r == repo,
+                // A design's scope makes new designs only under one of its own.
+                SessionScope::Design(_) => under.is_some(),
+            };
+            repo_ok && under.map_or(Ok(true), existing)?
+        }
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(refuse(match scope {
+            SessionScope::Design(_) => "this is not its design, or one nested under it",
+            SessionScope::Repo(_) => "this is not one of its repo's designs",
+        }))
     }
 }
 
@@ -1734,6 +2322,11 @@ pub struct WhoAmI {
     /// the operator and a grant token, and from an older daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// The subagent that made the call, as its ticket names it: what its own scratch directory is
+    /// named by (`jkb role whoami` prints it). Absent for the main agent, the operator and a grant
+    /// token, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
 }
 
 /// `role.whoami`.
@@ -1754,6 +2347,10 @@ pub fn whoami(conn: &Connection, principal: &Principal) -> Result<WhoAmI, ApiErr
         },
         // An unrepresentable session is reported by the claim it refuses, not by `whoami`.
         owner: principal.claim_owner().ok().flatten().map(|o| o.as_str()),
+        agent_id: match &principal.kind {
+            PrincipalKind::Ticket(t) => t.agent_id.clone(),
+            _ => None,
+        },
     })
 }
 
@@ -2133,3 +2730,6 @@ pub type SharedTickets = Arc<Tickets>;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod design_write_tests;

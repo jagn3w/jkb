@@ -20,6 +20,93 @@
   max-width: 260px;
 }
 
+/* The checkout picker: a button like the bar's selects, and its list in a popover under it, in
+ * sections, the agent copies folded under one row. */
+.checkout-picker {
+  position: relative;
+  display: inline-flex;
+}
+
+.checkout-button {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  max-width: 360px;
+  font: inherit;
+  color: var(--ink);
+  background: var(--bg);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  padding: 2px var(--space-2);
+  cursor: default;
+}
+
+.checkout-button .checkout-name,
+.checkout-button .checkout-detail {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.checkout-popover {
+  position: absolute;
+  top: calc(100% + var(--space-1));
+  left: 0;
+  z-index: 30;
+  min-width: 320px;
+  max-width: 560px;
+  max-height: 60vh;
+  overflow-y: auto;
+  background: var(--bg);
+  color: var(--ink);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  padding: var(--space-1) 0;
+}
+
+.checkout-popover [role="listbox"]:focus {
+  outline: none;
+}
+
+.checkout-heading {
+  padding: var(--space-1) var(--space-3);
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+}
+
+.checkout-option {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: 2px var(--space-3);
+  white-space: nowrap;
+}
+
+.checkout-option:hover,
+.checkout-option[data-cursor="true"] {
+  background: var(--surface-hover);
+}
+
+.checkout-option[aria-selected="true"] .checkout-name {
+  font-weight: 600;
+}
+
+.checkout-option .checkout-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.checkout-fold {
+  margin-top: var(--space-1);
+  border-top: var(--hairline-width) solid var(--hairline);
+}
+
+.checkout-landed {
+  margin-left: auto;
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+}
+
 .code-note {
   flex: none;
   margin: 0;
@@ -129,6 +216,11 @@
   color: var(--ink-muted);
 }
 
+/* A sandbox mask placeholder: on disk, so listed, but not a change. */
+.code-tree-row[data-mask="true"] .code-tree-name {
+  color: var(--ink-faint);
+}
+
 .code-tree-twisty {
   flex: none;
   width: 10px;
@@ -219,11 +311,6 @@
   background: var(--surface);
   color: var(--ink-faint);
   border-right: var(--hairline-width) solid var(--hairline);
-}
-
-.code-editor .cm-selectionBackground,
-.code-editor .cm-editor.cm-focused .cm-selectionBackground {
-  background: var(--terminal-selection);
 }
 
 .code-editor .cm-cursor {

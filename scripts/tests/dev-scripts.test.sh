@@ -95,7 +95,7 @@ _first_cargo_line() {
 # `PATH` export naming `.cargo/bin` or `$CARGO_HOME`, or `rustup run`, is equally fine. An
 # earlier version accepted only the first and would have hard-failed the others.
 _first_toolchain_line() {
-    grep -nE '(\.|source)[[:space:]]+"?(~|\$HOME|\$\{HOME\})/\.cargo/env|PATH=[^#]*(\.cargo/bin|CARGO_HOME)|rustup[[:space:]]+run' "$1" \
+    grep -nE '(\.|source)[[:space:]]+"?(~|\$HOME|\$\{HOME\})/\.cargo/env|(\.|source)[[:space:]]+.*cargo-env\.sh|PATH=[^#]*(\.cargo/bin|CARGO_HOME)|rustup[[:space:]]+run' "$1" \
         | grep -vE '^[0-9]+:[[:space:]]*#' | head -1 | cut -d: -f1
 }
 
@@ -181,7 +181,10 @@ case2() {
     printf '%s\n' '#!/bin/sh' 'echo "STUB-CARGO $*" >&2' 'exit 1' >"$work/bin/cargo"
     chmod +x "$work/bin/cargo"
     printf 'export PATH="%s:$PATH"\n' "$work/bin" >"$h/.cargo/env"
-    out="$(env -i HOME="$h" PATH="/usr/bin:/bin" bash "$repo_root/scripts/check.sh" 2>&1)"
+    # Not the dev container, whatever this runs in: the build-directory pool (case13) is not this
+    # case's subject, and a bare environment names no pool directory.
+    out="$(env -i HOME="$h" PATH="/usr/bin:/bin" JKB_CONTAINER_MARKER="$work/not-a-container" \
+        bash "$repo_root/scripts/check.sh" 2>&1)"
     status=$?
     case "$out" in
         *"cargo: command not found"*|*"cargo: No such file"*)
@@ -1455,7 +1458,7 @@ does not classify them all:$bad. A code nobody has classified decides whether a 
     # `landed`, which is the exact harm this case's own failure message spells out. The expectation
     # is written down here and checked against the codes read from the header, so a code the header
     # grows arrives as a missing expectation rather than as silence.
-    local want_map="0=landed 1=eject 2=eject 3=stall 4=stall 5=stall 6=stall"
+    local want_map="0=landed 1=eject 2=eject 3=stall 4=stall 5=stall 6=stall 7=stall"
     local code want got routing_bad=""
     while IFS= read -r code; do
         [ -n "$code" ] || continue
@@ -1825,9 +1828,150 @@ case12() {
         || fail "runner: passing run" "rc=$rc: $out"
 }
 
+# --- 13. the dev container's build-directory pool ---------------------------------------------
+# A private target directory per agent filled ~500 GB overnight and crashed the container. The rule
+# lived in a prompt; cargo-env.sh, sourced by every cargo wrapper, now refuses a build outside the
+# pool. The guard is driven here in a subshell, with a fake HOME, a container marker standing in for
+# /.dockerenv, and a stub `df`, so the case means the same on any machine.
+#
+# _pool_guard <df-kb> [VAR=VAL…] -- [cargo args…] — the guard's exit status, its stderr in
+# $work/pool.err.
+_pool_guard() {
+    local kb="$1"; shift
+    local envs=() a
+    while [ "$#" -gt 0 ]; do
+        a="$1"; shift
+        [ "$a" = -- ] && break
+        envs+=("$a")
+    done
+    printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "fake 1 1 %s 1%% /"\n' \
+        "$kb" >"$work/pool-bin/df"
+    chmod +x "$work/pool-bin/df"
+    (
+        export HOME="$work/pool-home" JKB_CONTAINER_MARKER="$work/pool-marker" PATH="$work/pool-bin:$PATH"
+        unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR JKB_TARGET_POOL_SIZE JKB_ALLOW_PRIVATE_TARGET \
+              JKB_MIN_FREE_GB JKB_WARN_FREE_GB
+        [ "${#envs[@]}" -eq 0 ] || export "${envs[@]}"
+        # shellcheck source=scripts/cargo-env.sh
+        source "$repo_root/scripts/cargo-env.sh" "$@"
+    ) 2>"$work/pool.err"
+}
+
+case13() {
+    local h="$work/pool-home" big=209715200 bad="" rc
+    mkdir -p "$h/.cargo/target" "$h/.cargo/target-pool-1" "$h/.cargo/target-pool-2" \
+        "$h/.cargo/target-pool-3" "$h/.cargo/target-pool-4" "$h/.cargo/target-agent7" "$work/pool-bin"
+    ln -sfn "$h/.cargo/target-pool-2" "$h/pool-link"
+    : >"$work/pool-marker"
+    # expect <want-status> <label> <df-kb> [VAR=VAL…] -- [cargo args…]
+    expect() {
+        local want="$1" label="$2"; shift 2
+        _pool_guard "$@"; rc=$?
+        [ "$rc" = "$want" ] || bad="$bad [$label: exit $rc, wanted $want: $(head -c 300 "$work/pool.err")]"
+    }
+    expect 0 "the container default" "$big" CARGO_TARGET_DIR="$h/.cargo/target" --
+    expect 0 "a pool dir" "$big" CARGO_TARGET_DIR="$h/.cargo/target-pool-2" --
+    expect 0 "CARGO_BUILD_TARGET_DIR at a pool dir" "$big" CARGO_BUILD_TARGET_DIR="$h/.cargo/target-pool-1" --
+    expect 0 "a link into a pool dir" "$big" CARGO_TARGET_DIR="$h/pool-link" --
+    expect 2 "a private dir" "$big" CARGO_TARGET_DIR="$h/.cargo/target-agent7" --
+    grep -q "refusing to build into $h/.cargo/target-agent7: in the dev container every build shares one of the pool dirs" \
+        "$work/pool.err" || bad="$bad [the refusal does not name the dir and the pool: $(cat "$work/pool.err")]"
+    expect 2 "--target-dir=<private> beside a pool CARGO_TARGET_DIR" "$big" \
+        CARGO_TARGET_DIR="$h/.cargo/target-pool-1" -- -p x --target-dir=/x
+    expect 2 "--target-dir <private>" "$big" CARGO_TARGET_DIR="$h/.cargo/target-pool-1" -- --target-dir /x
+    expect 0 "--target-dir <pool> beside a private CARGO_TARGET_DIR" "$big" \
+        CARGO_TARGET_DIR=/x -- --target-dir "$h/.cargo/target-pool-3"
+    expect 2 "--config build.target-dir=<private> beside a pool CARGO_TARGET_DIR" "$big" \
+        CARGO_TARGET_DIR="$h/.cargo/target-pool-1" -- --config build.target-dir=/x
+    expect 2 "--config=build.target-dir=\"<private>\"" "$big" \
+        CARGO_TARGET_DIR="$h/.cargo/target-pool-1" -- '--config=build.target-dir="/x"'
+    expect 0 "--config build.target-dir=\"<pool>\" beside a private CARGO_TARGET_DIR" "$big" \
+        CARGO_TARGET_DIR=/x -- --config "build.target-dir=\"$h/.cargo/target-pool-2\""
+    expect 2 "--config build.target-dir=<private> beside a pool CARGO_BUILD_TARGET_DIR" "$big" \
+        CARGO_BUILD_TARGET_DIR="$h/.cargo/target-pool-1" -- --config build.target-dir=/x
+    expect 2 "CARGO_BUILD_TARGET_DIR at a private dir" "$big" CARGO_BUILD_TARGET_DIR=/x --
+    expect 0 "a --target-dir after -- is the test binary's, not cargo's" "$big" \
+        CARGO_TARGET_DIR="$h/.cargo/target-pool-1" -- -p x -- --target-dir=/x
+    expect 2 "target-pool-4 at the default size" "$big" CARGO_TARGET_DIR="$h/.cargo/target-pool-4" --
+    expect 0 "target-pool-4 with a pool of 4" "$big" CARGO_TARGET_DIR="$h/.cargo/target-pool-4" JKB_TARGET_POOL_SIZE=4 --
+    expect 2 "nothing set: cargo's <checkout>/target" "$big" --
+    expect 0 "the operator's escape" "$big" CARGO_TARGET_DIR="$h/.cargo/target-agent7" JKB_ALLOW_PRIVATE_TARGET=1 --
+    expect 0 "outside the container, anything" "$big" CARGO_TARGET_DIR=/x JKB_CONTAINER_MARKER="$work/no-marker" --
+    # Free space: refused below the floor (the escape does not lift it), warned below 150 GB.
+    expect 2 "10 GB free" 10485760 CARGO_TARGET_DIR="$h/.cargo/target-pool-1" --
+    grep -q "only 10 GB free" "$work/pool.err" || bad="$bad [the floor's refusal does not say how much is free: $(cat "$work/pool.err")]"
+    expect 2 "10 GB free with the escape" 10485760 CARGO_TARGET_DIR="$h/.cargo/target-agent7" JKB_ALLOW_PRIVATE_TARGET=1 --
+    expect 0 "100 GB free" 104857600 CARGO_TARGET_DIR="$h/.cargo/target-pool-1" --
+    grep -q "^warning: only 100 GB free" "$work/pool.err" || bad="$bad [100 GB free did not warn: $(cat "$work/pool.err")]"
+    expect 0 "200 GB free" "$big" CARGO_TARGET_DIR="$h/.cargo/target-pool-1" --
+    [ ! -s "$work/pool.err" ] || bad="$bad [200 GB free was not silent: $(cat "$work/pool.err")]"
+    expect 2 "df answers nothing" "" CARGO_TARGET_DIR="$h/.cargo/target-pool-1" --
+    if [ -z "$bad" ]; then
+        ok "in the container, a build outside the pool, or with too little disk, is refused (and nothing outside it)"
+    else
+        fail "build pool: guard" "$bad"
+    fi
+
+    # ...and every wrapper that builds sources it, before its first cargo call. setup.sh is exempt:
+    # its `cargo install` is the host installer, and it builds in cargo's own temporary directory.
+    local f first_call first_src seen=0 missing=""
+    for f in "$repo_root"/scripts/*.sh; do
+        case "$(basename "$f")" in setup.sh | cargo-env.sh) continue ;; esac
+        first_call="$(_first_cargo_line "$f")"
+        [ -n "$first_call" ] || continue
+        seen=$((seen + 1))
+        first_src="$(grep -nE '^[[:space:]]*(\.|source)[[:space:]]+"\$\(dirname "\$0"\)/cargo-env\.sh"' "$f" | head -1 | cut -d: -f1)"
+        if [ -z "$first_src" ] || [ "$first_src" -gt "$first_call" ]; then
+            missing="$missing $(basename "$f")"
+        fi
+    done
+    if [ "$seen" -lt 6 ]; then
+        fail "build pool: coverage" "only $seen cargo wrapper(s) were found; build, test, clippy, fix, check and test-count all run cargo"
+    elif [ -n "$missing" ]; then
+        fail "build pool: wrappers" "these run cargo without sourcing scripts/cargo-env.sh first, so the pool guard never runs for them:$missing"
+    else
+        ok "every cargo wrapper sources cargo-env.sh before its first cargo call ($seen)"
+    fi
+}
+
+# --- 14. no script writes a fixed name directly under /tmp or $TMPDIR ---------------------------
+# Every command of every agent in the dev container shares one TMPDIR, and /tmp is shared by every
+# run of every script on the machine: merge-queue.sh's fixed `/tmp/merge-queue-*.log` were written
+# by every queue run of every repository. A name there must be unique to its writer — `mktemp`, a
+# `$$`, or a directory keyed by what owns it — so a FIXED name directly under either is refused.
+#
+# _fixed_tmp_names <file> — each non-comment line naming `/tmp/<name>`, `$TMPDIR/<name>`,
+# `${TMPDIR}/<name>` or `${TMPDIR:-…}/<name>` where <name> carries no `$`, outside a `mktemp` line.
+_fixed_tmp_names() {
+    grep -nE '(/tmp|\$TMPDIR|\$\{TMPDIR(:-[^}]*)?\})/[A-Za-z0-9._-]+([^A-Za-z0-9._$-]|$)' "$1" \
+        | grep -vE '^[0-9]+:[[:space:]]*#' | grep -v 'mktemp' || true
+}
+
+case14() {
+    local f hits bad="" probe="$work/tmp-names.sh"
+    cat >"$probe" <<'PROBE'
+echo x >/tmp/merge-queue.log
+cp a "$TMPDIR/review.json"
+echo x >"${TMPDIR:-/tmp}/fixed.txt"
+echo x >"${TMPDIR:-/tmp}/run-$$"
+d="$(mktemp -d "${TMPDIR:-/tmp}/x.XXXXXX")"
+# echo x >/tmp/in-a-comment
+PROBE
+    if [ "$(_fixed_tmp_names "$probe" | cut -d: -f1 | tr '\n' ' ')" != "1 2 3 " ]; then
+        fail "tmp names: detector" "the detector read the probe as [$(_fixed_tmp_names "$probe" | tr '\n' '|')], wanted lines 1, 2 and 3 only"
+        return
+    fi
+    for f in "$repo_root"/scripts/*.sh; do
+        hits="$(_fixed_tmp_names "$f")"
+        [ -z "$hits" ] || bad="$bad $(basename "$f"): $(tr '\n' ' ' <<<"$hits");"
+    done
+    [ -z "$bad" ] && ok "no script writes a fixed name directly under /tmp or \$TMPDIR" \
+        || fail "tmp names: fixed" "use mktemp, a \$\$, or a directory keyed by its owner instead:$bad"
+}
+
 # ONE `run_cases`, because the harness requires the call to name every defined case — which is how
 # it catches a case written and never wired up.
 echo "==> scripts/*.sh: a reachable toolchain, and no pipe into a quiet grep"
-run_cases case0 case1 case2 case3 case4 case5 case6 case7 case8 case9 case10 case11 case12
+run_cases case0 case1 case2 case3 case4 case5 case6 case7 case8 case9 case10 case11 case12 case13 case14
 
 finish

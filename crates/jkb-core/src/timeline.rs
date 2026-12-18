@@ -295,12 +295,12 @@ fn fold_processes(events: Vec<Event>) -> Vec<Paged> {
 }
 
 /// The end of a session page: `merged` (in page order, already cut at `bound`) folded, cut to
-/// [`PAGE_CAP`] entries, and the cursor of the next page when there is one — the last entry's edge,
+/// `cap` entries (at most [`PAGE_CAP`]), and the cursor of the next page when there is one — the last entry's edge,
 /// or `bound` itself when nothing was left before it.
-fn finish_page(merged: Vec<Event>, bound: Option<Key>) -> (Vec<Event>, Option<String>) {
+fn finish_page(merged: Vec<Event>, bound: Option<Key>, cap: usize) -> (Vec<Event>, Option<String>) {
     let mut folded = fold_processes(merged);
-    let more = bound.is_some() || folded.len() > PAGE_CAP;
-    folded.truncate(PAGE_CAP);
+    let more = bound.is_some() || folded.len() > cap;
+    folded.truncate(cap);
     let next = if more {
         folded.last().map(|p| p.edge).or(bound).map(cursor_at)
     } else {
@@ -919,7 +919,7 @@ fn session_page(
     if let Some(b) = bound {
         merged.retain(|e| e.key() <= b);
     }
-    Ok(finish_page(merged, bound))
+    Ok(finish_page(merged, bound, PAGE_CAP))
 }
 
 /// A session's run requests as events, newest first ([`Rows::Newest`] only): each at the time it was
@@ -1008,8 +1008,9 @@ fn session_newest_page(
     held: &[Held],
     session: &str,
     before: Option<Key>,
+    limit: usize,
 ) -> Result<(Vec<Event>, Option<String>)> {
-    let cap = PAGE_CAP + 1;
+    let cap = limit + 1;
     let rows = Rows::Newest {
         session,
         before,
@@ -1055,7 +1056,7 @@ fn session_newest_page(
     if let Some(b) = bound {
         merged.retain(|e| e.key() >= b);
     }
-    Ok(finish_page(merged, bound))
+    Ok(finish_page(merged, bound, limit))
 }
 
 // -------------------------------------------------------------------------------------------
@@ -1376,6 +1377,23 @@ pub fn session_newest(
     before: Option<&str>,
     now_ms: i64,
 ) -> Result<SessionTimeline> {
+    session_newest_limited(conn, session, before, PAGE_CAP, now_ms)
+}
+
+/// [`session_newest`], a page of at most `limit` events (clamped to 1..=[`PAGE_CAP`]): a client's
+/// first paint asks for a short page, so the newest events show before a whole page is read and
+/// laid out, then pages back from its `next` as before.
+///
+/// # Errors
+/// As [`session_newest`].
+pub fn session_newest_limited(
+    conn: &Connection,
+    session: &str,
+    before: Option<&str>,
+    limit: usize,
+    now_ms: i64,
+) -> Result<SessionTimeline> {
+    let limit = limit.clamp(1, PAGE_CAP);
     if !is_session_id(session) {
         return Err(invalid(format!(
             "`{session}` is not a Claude Code session id"
@@ -1383,7 +1401,7 @@ pub fn session_newest(
     }
     let before = before.map(parse_cursor).transpose()?;
     session_timeline(conn, session, now_ms, |bindings, held| {
-        session_newest_page(conn, bindings, held, session, before)
+        session_newest_page(conn, bindings, held, session, before, limit)
     })
 }
 

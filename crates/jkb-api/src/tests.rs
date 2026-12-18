@@ -148,6 +148,12 @@ fn samples() -> Vec<Request> {
             session: "s".into(),
             name: "Mine".into(),
         },
+        Request::SessionRole {
+            session: "s".into(),
+            role: "designer".into(),
+            design: None,
+            repo: Some("jkb".into()),
+        },
         Request::SessionStrategy {
             session: "s".into(),
             strategy: Some("autonomous".into()),
@@ -480,16 +486,19 @@ fn samples() -> Vec<Request> {
             uid: "design:x".into(),
         },
         Request::DesignCreate {
+            task: None,
             repo: "jkb".into(),
             title: "t".into(),
             body: "b".into(),
             under: Some("design:y".into()),
         },
         Request::DesignMove {
+            task: None,
             uid: "design:x".into(),
             under: "design:y".into(),
         },
         Request::DesignSplit {
+            task: None,
             uid: "design:x".into(),
             base: "1.AA".into(),
             level: 2,
@@ -544,10 +553,12 @@ fn samples() -> Vec<Request> {
             uid: "design:x".into(),
         },
         Request::DesignApply {
+            task: None,
             uid: "design:x".into(),
             update: String::new(),
         },
         Request::DesignEdit {
+            task: None,
             uid: "design:x".into(),
             base: "0.".into(),
             edit: crate::designs::EditAsk::InsertAfter {
@@ -557,6 +568,7 @@ fn samples() -> Vec<Request> {
             },
         },
         Request::DesignSpan {
+            task: None,
             uid: "design:x".into(),
             base: "0.".into(),
             find: "a".into(),
@@ -581,6 +593,7 @@ fn samples() -> Vec<Request> {
             span: "span:x".into(),
             change: "1.0".into(),
             base: "0.".into(),
+            task: None,
         },
         Request::DesignRequestChanges {
             uid: "design:x".into(),
@@ -591,6 +604,7 @@ fn samples() -> Vec<Request> {
             note: None,
         },
         Request::DesignUndoChange {
+            task: None,
             uid: "design:x".into(),
             base: "0.".into(),
             change: None,
@@ -648,6 +662,7 @@ fn samples() -> Vec<Request> {
             after: None,
             before: None,
             newest: false,
+            limit: None,
         },
         Request::TimelineTask {
             uid: "task:x".into(),
@@ -677,6 +692,11 @@ fn samples() -> Vec<Request> {
             session: "s".into(),
             agent_id: None,
             tool_use_id: None,
+        },
+        Request::AttestMayEdit {
+            session: "s".into(),
+            agent_id: None,
+            agent_type: None,
         },
         Request::AttestActive {
             session: "s".into(),
@@ -2324,7 +2344,10 @@ fn a_task_larger_than_the_budget_is_shown_whole_and_not_called_cut() {
         task::create(
             c,
             m,
-            &task::NewTask::new("task:huge", "x".repeat(10_000), Under::inbox_of("t")),
+            &task::NewTask {
+                body: Some("x".repeat(10_000 - "huge\n\n".len())),
+                ..task::NewTask::new("task:huge", "huge", Under::inbox_of("t"))
+            },
         )?;
         Ok(())
     })
@@ -2818,7 +2841,9 @@ fn a_claim_owner_is_bounded() {
 /// A plan step in repo `x`, by uid.
 fn a_step(db: &Db) -> String {
     db.write_txn("t", |c, m| {
-        let d = jkb_core::design::create(c, m, "x", "Work", "")?.uid;
+        let d =
+            jkb_core::design::create(c, m, "x", "Work", "", &jkb_core::design::Author::operator())?
+                .uid;
         let p = jkb_core::design::plan::create(c, m, &d, "Plan", &["one".to_owned()])?;
         Ok(p.steps[0].uid.clone())
     })
@@ -3860,9 +3885,109 @@ fn the_mcp_ops_are_bounded_and_the_add_fields_optional() {
         ..super::tasks::AddAsk::default()
     }))
     .unwrap();
-    for field in ["literal", "priority", "due", "also"] {
+    for field in ["literal", "priority", "due", "also", "body"] {
         assert!(plain.get(field).is_none(), "{field} sent unset: {plain}");
     }
+}
+
+/// `task.add` holds the title to the limit after the quick-add modifiers are taken out, and stores a
+/// body after it: a blank line for a managed task, a single newline in a tasks.md, where the file's
+/// round trip still judges the result.
+#[test]
+fn an_added_title_is_held_to_the_limit_and_the_body_follows_it() {
+    let (db, ..) = mutate_fixture();
+    let host = LocalBackend::new(db);
+    let added = |r: Result<Response, ApiError>| match r.unwrap() {
+        Response::Added { added } => added.uid,
+        other => panic!("{other:?}"),
+    };
+    let content = |uid: &str| match call(&host, json!({ "op": "task.show", "uid": uid })).unwrap() {
+        Response::Task { task, .. } => task.item.content.unwrap_or_default(),
+        other => panic!("{other:?}"),
+    };
+    let dep = added(call(
+        &host,
+        json!({ "op": "task.add", "text": "dep", "managed": true }),
+    ));
+    // 70 characters of title, and modifiers that would take it well past 72.
+    let title = "t".repeat(70);
+    let uid = added(call(
+        &host,
+        json!({ "op": "task.add", "managed": true,
+                "text": format!("{title} !p1 #a=b +elsewhere ^{dep}") }),
+    ));
+    assert_eq!(content(&uid), title);
+    // Word for word, 73 characters is one too many, and nothing is written.
+    let e = call(
+        &host,
+        json!({ "op": "task.add", "text": "x".repeat(73), "literal": true, "managed": true }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    assert!(
+        e.message.contains("at most 72 characters (73 given)"),
+        "{e:?}"
+    );
+    assert!(e.message.contains(super::tasks::TITLE_REFUSAL), "{e:?}");
+    let uid = added(call(
+        &host,
+        json!({ "op": "task.add", "text": "short", "body": "the detail", "managed": true }),
+    ));
+    assert_eq!(content(&uid), "short\n\nthe detail");
+    // A title of two lines with a body: the second line would silently start the body.
+    let e = call(
+        &host,
+        json!({ "op": "task.add", "text": "one\ntwo", "literal": true, "body": "b", "managed": true }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    // In a tasks.md the body is the lines under the checkbox.
+    let uid = added(call(
+        &host,
+        json!({ "op": "task.add", "text": "filed +repos/in", "body": "a note" }),
+    ));
+    assert_eq!(content(&uid), "filed\na note");
+    // And one the file would not give back as written is refused, as an edit's would be.
+    let e = call(
+        &host,
+        json!({ "op": "task.add", "text": "filed +repos/in", "body": "a\n\nb" }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+}
+
+/// `task.edit` judges a task's title only when the edit changes it: a long title that is already
+/// there (from before the limit, or a file) can still be appended to and its body replaced.
+#[test]
+fn an_edit_is_held_to_the_title_limit_only_when_it_changes_the_title() {
+    let db = Db::open_in_memory().unwrap();
+    let long = "l".repeat(300);
+    let held = long.clone();
+    db.write_txn("t", move |c, m| {
+        let mut t = jkb_core::task::NewTask::new("task:long", long.as_str(), Under::inbox_of("t"));
+        t.title_source = jkb_core::task::TitleSource::Existing;
+        jkb_core::task::create(c, m, &t)?;
+        jkb_core::task::create(
+            c,
+            m,
+            &jkb_core::task::NewTask::new("task:short", "short", Under::inbox_of("t")),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let b = LocalBackend::new(db);
+    let edit = |uid: &str, text: &str, append: bool| {
+        call(
+            &b,
+            json!({ "op": "task.edit", "uid": uid, "text": text, "append": append }),
+        )
+    };
+    edit("task:long", "appended", true).unwrap();
+    edit("task:long", &format!("{held}\n\nnew body"), false).unwrap();
+    let e = edit("task:short", &"x".repeat(73), false).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    assert!(e.message.contains("at most 72 characters"), "{e:?}");
+    edit("task:short", &"x".repeat(72), false).unwrap();
 }
 
 /// A due date the task's tasks.md line cannot carry is refused from `task.add`'s own field too.
@@ -4169,10 +4294,19 @@ fn a_sessions_timeline_pages_newest_first_by_before_and_never_both_ways() {
         json!({"op": "timeline.session", "session": s, "before": "5.exec.1"})
     )
     .is_ok());
+    // A first paint's short page.
+    assert!(call(
+        &b,
+        json!({"op": "timeline.session", "session": s, "newest": true, "limit": 100})
+    )
+    .is_ok());
     for bad in [
         json!({"op": "timeline.session", "session": s, "after": "5.status.1", "newest": true}),
         json!({"op": "timeline.session", "session": s, "after": "5.status.1", "before": "5.exec.1"}),
         json!({"op": "timeline.session", "session": s, "before": "garbage"}),
+        // A limit shortens only a newest-first page.
+        json!({"op": "timeline.session", "session": s, "after": "5.status.1", "limit": 100}),
+        json!({"op": "timeline.session", "session": s, "limit": 100}),
     ] {
         assert_eq!(
             call(&b, bad.clone()).unwrap_err().code,
@@ -4185,6 +4319,7 @@ fn a_sessions_timeline_pages_newest_first_by_before_and_never_both_ways() {
         after: None,
         before: None,
         newest: false,
+        limit: None,
     })
     .unwrap();
     assert_eq!(
@@ -4518,6 +4653,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("session.observe", "session registry"),
     ("session.rename", "rename sessions"),
     ("session.strategy", "a session's work"),
+    ("session.role", "the role a session acts as"),
     ("kb.ambient", "knowledge base"),
     ("kb.query", "items"),
     ("kb.ls", "items"),
@@ -4644,6 +4780,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("attest.park", "vouch"),
     ("attest.release", "vouch"),
     ("attest.active", "vouch"),
+    ("attest.may_edit", "whether an agent may edit files"),
     ("exec.request", "ask the operator"),
     ("design.thread_start", "start and resolve design threads"),
     ("design.request_changes", "start and resolve design threads"),

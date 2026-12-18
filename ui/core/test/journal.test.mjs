@@ -16,6 +16,10 @@ import {
   journal,
   journalRows,
   lanesOf,
+  DEFAULT_LANE_RANGE,
+  FIRST_PAGE,
+  LANE_RANGES,
+  laneRange,
   MAX_TICKS,
   PROCESSES_EVENT,
   QUIET_AFTER_MS,
@@ -428,4 +432,83 @@ test("a session's history falls back to the old pages only when the daemon refus
   // Any other refusal is the history's failure, not a fallback.
   const denied = { ok: false, error: { code: "unauthorized", message: "no" } };
   assert.deepEqual(await readSessionHistory(async () => denied, "s"), denied);
+});
+
+test("lanes at a long session's scale: 24 hours by default, finished groups folded, idle finished tasks counted, open work first", () => {
+  const hold = (uid, group, phase = "implement", status = "in_progress") => ({ uid, title: uid, group, phase, status });
+  const at = (uid, ago) => ev({ task: uid, at_ms: NOW - ago, id: (id += 1) });
+  const events = [
+    at("t:open1", 2 * H),
+    at("t:open2", 30 * H), // outside the default 24 hours
+    at("t:done1", 5 * H),
+    at("t:done2", 6 * H),
+    at("t:old", 4 * D), // finished, nothing in the window, nothing open in its group
+    at("t:newer", H),
+  ];
+  const rows = journalRows(events, titles);
+  const tasks = ["t:open1", "t:open2", "t:done1", "t:done2", "t:old", "t:newer"].map((u) => task(u));
+  const groups = [
+    hold("t:open1", "lead:t:open1"),
+    hold("t:open2", "lead:t:open1", "landed", "done"),
+    hold("t:done1", "lead:t:done1", "landed", "done"),
+    hold("t:done2", "lead:t:done1", "cancelled", "cancelled"),
+    hold("t:old", "task:t:old", "landed", "done"),
+    hold("t:newer", "task:t:newer"),
+  ];
+  const live = lanesOf(rows, tasks, NOW, UTC, { range: DEFAULT_LANE_RANGE, live: true, groups });
+  assert.equal(DEFAULT_LANE_RANGE, "24h");
+  assert.deepEqual([live.start_ms, live.end_ms], [NOW - 24 * H, NOW], "the last 24 hours, ending now for a live session");
+  assert.ok(live.ticks.every((t) => t.at_ms >= live.start_ms && t.at_ms <= live.end_ms), "the axis spans the window only");
+  assert.equal(live.days[0].start_ms, live.start_ms);
+  assert.equal(live.outside, 2, "two rows lie outside the range");
+  assert.deepEqual(
+    live.lanes.map((l) => [l.key, l.marks.length, l.folded === null ? null : l.folded.landed]),
+    [
+      ["t:newer", 1, null],
+      ["t:open1", 1, null],
+      ["t:open2", 0, null],
+      ["group:lead:t:done1", 2, 1],
+    ],
+    "open groups first, newest mark first, open lanes before finished ones; a finished group is one lane with all its marks",
+  );
+  assert.deepEqual(live.lanes[3].folded.titles, ["t:done1", "t:done2"]);
+  assert.equal(live.hidden, 1, "the old finished task gets no lane, and is counted");
+
+  // Opened, the folded group is a lane per task; "all" brings the idle one back.
+  const opened = lanesOf(rows, tasks, NOW, UTC, { range: "24h", live: true, groups, opened: new Set(["lead:t:done1"]) });
+  assert.deepEqual(opened.lanes.slice(3).map((l) => l.key), ["t:done1", "t:done2"]);
+  const all = lanesOf(rows, tasks, NOW, UTC, { range: "all", live: true, groups });
+  assert.equal(all.start_ms, NOW - 4 * D);
+  assert.equal(all.outside, 0);
+  assert.ok(all.lanes.some((l) => l.key === "task:t:old" || l.key === "group:task:t:old"), "all: every finished task has a place");
+
+  // An ended session's window ends at its newest row, never before its oldest.
+  const ended = lanesOf(rows, tasks, NOW + 10 * D, UTC, { range: "6h", live: false, groups });
+  assert.deepEqual([ended.start_ms, ended.end_ms], [NOW - 7 * H, NOW - H]);
+  const short = lanesOf(rows.filter((r) => r.task === "t:open1"), tasks, NOW, UTC, { range: "3d", live: true, groups });
+  assert.equal(short.start_ms, NOW - 2 * H, "never longer than the session");
+  // A zoom is an explicit window.
+  const zoom = lanesOf(rows, tasks, NOW, UTC, { range: { from_ms: NOW - 3 * H, to_ms: NOW - 90 * MIN }, groups });
+  assert.deepEqual([zoom.start_ms, zoom.end_ms, zoom.outside], [NOW - 3 * H, NOW - 90 * MIN, 5]);
+  // Without options, as before: every lane over all of the time.
+  const plain = lanesOf(rows, tasks, NOW, UTC);
+  assert.equal(plain.start_ms, NOW - 4 * D);
+  assert.equal(plain.lanes.length, 6);
+  assert.equal(laneRange("3d"), "3d");
+  assert.equal(laneRange("bogus"), "24h");
+  assert.deepEqual(LANE_RANGES, ["6h", "24h", "3d", "all"]);
+});
+
+test("a short first page: the newest-first read asks for a limit, and an older jkb serve is read whole", async () => {
+  assert.deepEqual(timelineOps.sessionNewest("s", undefined, 100), { op: "timeline.session", session: "s", newest: true, limit: 100 });
+  assert.deepEqual(timelineOps.sessionNewest("s", "c", 100), { op: "timeline.session", session: "s", before: "c", limit: 100 });
+  assert.equal(FIRST_PAGE, 100);
+  const asked = [];
+  const call = async (r) => {
+    asked.push(r);
+    if (r.limit !== undefined) return { ok: false, error: { code: "bad_request", message: "unknown field `limit`, expected one of ..." } };
+    return { ok: false, error: { code: "internal", message: "stop" } };
+  };
+  await readSessionHistory(call, "s", 100);
+  assert.deepEqual(asked.map((r) => r.limit), [100, undefined], "refused for its limit: asked again without it");
 });

@@ -3,7 +3,9 @@
 //! [`super`] does, so a client draws a session's header and its *Agents & rules* view from one read.
 //!
 //! **The name is decided here, once** ([`name_of`]). The first of these that exists: the name the
-//! operator gave it, the title of the task it claims (with a count of the others), its *Discuss* or
+//! operator gave it, the work it coordinates when its claimed tasks fall in two or more groups
+//! ([`Hold::group`]: where that work lands, else the plan it shares — [`SessionName::Work`]), the
+//! title of the task it claims (with a count of the others), its *Discuss* or
 //! *Play* prompt, Claude Code's own title for it, the first line of the operator's first message, its
 //! branch, or its repo and start time. A *New prompt* launch's recorded title is never a name: it is
 //! the button's own word, and named a session "New: New" (operator feedback, 2026-12-10).
@@ -32,10 +34,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use jkb_types::{is_session_id, ItemId};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::{invalid, last_events, ms, split_claims, summarize, Bindings, Held, SessionSummary};
+use crate::changelog::{Entity, Op};
 use crate::claude_session;
 use crate::design::{self, prompts, TaskRef};
 use crate::location::{FACET_BRANCH, FACET_REPO};
@@ -89,6 +92,22 @@ pub enum SessionName {
     Operator {
         /// The name.
         name: String,
+    },
+    /// The work it coordinates: a session whose claimed tasks fall in two or more groups
+    /// ([`Hold::group`]) is named by where that work lands, else by the plan its tasks share.
+    Work {
+        /// The landing branch of its open claimed work (of its newest claimed work when none is
+        /// open); `None` when no claimed task records one, and the plan names it.
+        onto: Option<String>,
+        /// The newest pull request any of its tasks landing on `onto` records.
+        pr: Option<i64>,
+        /// The plan its claimed tasks share (the newest claimed task's when they differ), when one
+        /// is recorded; with `onto`, for the explanation only.
+        plan: Option<TaskRef>,
+        /// How many groups its claimed tasks fall in.
+        groups: usize,
+        /// How many of those still have an open task.
+        open: usize,
     },
     /// The task it claims.
     Task {
@@ -145,6 +164,25 @@ impl SessionName {
     #[must_use]
     pub fn label(&self, fmt_time: impl Fn(i64) -> String) -> String {
         match self {
+            Self::Work {
+                onto,
+                pr,
+                plan,
+                groups,
+                open,
+            } => {
+                let subject = match (onto, pr, plan) {
+                    (Some(o), Some(n), _) => format!("{o} (PR #{n})"),
+                    (Some(o), None, _) => o.clone(),
+                    (None, _, Some(p)) => format!("Plan: {}", p.title),
+                    (None, _, None) => "Work".to_owned(),
+                };
+                if *open > 0 {
+                    format!("{subject} · {open} of {groups} groups open")
+                } else {
+                    format!("{subject} · {groups} groups")
+                }
+            }
             Self::Task { title, more, .. } if *more > 0 => format!("{title} +{more}"),
             Self::Operator { name: line }
             | Self::ClaudeTitle { title: line }
@@ -188,8 +226,13 @@ pub struct ToggleFacts {
     pub name: String,
     /// What it grants, in a few words (`approves designs`).
     pub label: String,
-    /// The roles that hold it; `operator` always does.
+    /// The roles that hold it; `operator` always does. A phase-valued toggle is held by its holder
+    /// when it names any phase.
     pub roles: Vec<String>,
+    /// For a phase-valued toggle (`edits_design`): the phases its holder holds it in. Empty for a
+    /// role-valued one, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<String>,
 }
 
 /// The strategy a task runs.
@@ -212,6 +255,10 @@ pub struct StrategyFacts {
     pub repeated_rounds: u32,
     /// The area those rounds must share: `file` or `directory`.
     pub repeated_scope: String,
+    /// What a design change approved by its own author gets: `refuse`, `mark` or `allow`. `refuse`
+    /// from an older daemon, the value it enforced.
+    #[serde(default = "refuse")]
+    pub self_approval: String,
     /// Where it came from ([`wf::PinFrom`]): `default` (the app default), `session` (a session's
     /// strategy, pinned for [`Self::from_session`]) or `operator` (pinned by hand). `default` from an
     /// older daemon.
@@ -220,6 +267,13 @@ pub struct StrategyFacts {
     /// The session whose strategy it is, when [`Self::from`] is `session`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_session: Option<String>,
+}
+
+/// [`StrategyFacts::self_approval`] when an older daemon sent none.
+fn refuse() -> String {
+    crate::workflow::strategy::SelfApproval::Refuse
+        .as_str()
+        .to_owned()
 }
 
 /// [`StrategyFacts::from`] when an older daemon sent none.
@@ -271,6 +325,107 @@ pub struct Hold {
     /// How many review rounds are recorded for it. Absent when none, and from an older daemon.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub review_rounds: usize,
+    /// The group the Work view draws it in, decided here once ([`group_key`]): `lead:<uid>` from its
+    /// one `swarm-lead=` facet, else `branch:<branch>` from its one `branch=` facet, else
+    /// `task:<uid>`. Empty from an older daemon, whose client derives it the same way.
+    #[serde(default)]
+    pub group: String,
+    /// The session's subagents bound to its group's lead, when the lead is another task: a swarm's
+    /// implementer binds to the lead alone (a binding names one task), and works every task of the
+    /// group. [`Self::bound_agents`] still means exactly "bound to this task". Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_agents: Vec<String>,
+    /// The newest thing that happened on the task, by anyone (Unix ms): a workflow move, a status
+    /// move, a review round, a binding, its claim, or a claim taken, released or reclaimed (the
+    /// changelog's, which outlive the claim). Absent when none is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touched_ms: Option<i64>,
+    /// Earlier work, not held now ([`is_earlier`]): the session does not claim it, and nothing has
+    /// happened on it since the session's current process started. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub earlier: bool,
+}
+
+/// Whether a hold is earlier work: unclaimed, and untouched since `process_started_ms` (the
+/// session's current process's start, else its last process's). A hold of a session the registry
+/// knows no process of is never earlier: there is no "since" to judge by. The coordinator's ruling
+/// (review round 1, 2026-12-17): told apart by time, from the session's own records, so a design
+/// this process approved, or one a finished designer of it just submitted, stays the session's work,
+/// and only what an earlier process left behind goes apart.
+fn is_earlier(claimed: bool, touched_ms: Option<i64>, process_started_ms: Option<i64>) -> bool {
+    match process_started_ms {
+        Some(start) => !claimed && touched_ms.is_none_or(|t| t < start),
+        None => false,
+    }
+}
+
+/// The newest thing that happened on `task` (Unix ms): [`Hold::touched_ms`].
+fn touched(conn: &Connection, task: ItemId) -> Result<Option<i64>> {
+    let sql = format!(
+        "SELECT max(t) FROM (
+            SELECT {w} AS t FROM workflow_transitions WHERE item_id = ?1
+            UNION ALL SELECT {s} FROM task_transitions WHERE item_id = ?1
+            UNION ALL SELECT {r} FROM reviews WHERE item_id = ?1
+            UNION ALL SELECT {b} FROM agent_bindings WHERE item_id = ?1
+            UNION ALL SELECT {c} FROM items WHERE id = ?1
+            UNION ALL SELECT {l} FROM changelog
+                WHERE entity_type = ?2 AND entity_id = ?3 AND op IN (?4, ?5, ?6))",
+        w = ms("at"),
+        s = ms("at"),
+        r = ms("at"),
+        b = ms("bound_at"),
+        c = ms("claimed_at"),
+        l = ms("ts"),
+    );
+    // The claim column above is the live claim only: a release NULLs it, so a claim taken and let go
+    // (or reclaimed) leaves its trace in the changelog alone.
+    Ok(conn.prepare_cached(&sql)?.query_row(
+        rusqlite::params![
+            task.get(),
+            Entity::Items.as_str(),
+            task.get().to_string(),
+            Op::Claim.as_str(),
+            Op::Release.as_str(),
+            Op::Reclaim.as_str(),
+        ],
+        |r| r.get::<_, Option<i64>>(0),
+    )?)
+}
+
+/// When the session's current process started: the newest first start of a process that has not
+/// ended, else the first start of the process that ended last. A process's FIRST start
+/// ([`claude_session::HolderRow::process_started_at`]), never its last: a compaction or a `/clear`
+/// is a new `SessionStart` from the same process, and judged by it everything the process did before
+/// would be earlier work. `None` when the registry holds no start.
+fn process_start(conn: &Connection, session: &str) -> Result<Option<i64>> {
+    let rows = claude_session::holders(conn, session)?;
+    let live = rows
+        .iter()
+        .filter(|h| h.ended_at.is_none())
+        .filter_map(|h| h.process_started_at)
+        .max();
+    Ok(live.or_else(|| {
+        rows.iter()
+            .filter(|h| h.ended_at.is_some())
+            .max_by_key(|h| h.ended_at)
+            .and_then(|h| h.process_started_at)
+    }))
+}
+
+/// The key a hold's group is drawn under: its swarm lead, else its branch, else the task alone.
+fn group_key(uid: &str, lead: Option<&str>, branch: Option<&str>) -> String {
+    match (lead, branch) {
+        (Some(l), _) => format!("lead:{l}"),
+        (None, Some(b)) => format!("branch:{b}"),
+        (None, None) => format!("task:{uid}"),
+    }
+}
+
+/// Whether a hold's work is finished: landed or cancelled, by its phase or its status — the Work
+/// view's rule for a finished row.
+fn finished(h: &Hold) -> bool {
+    matches!(h.phase.as_deref(), Some("landed" | "cancelled"))
+        || matches!(h.status.as_deref(), Some("done" | "cancelled"))
 }
 
 /// `serde`'s skip for a count of nothing.
@@ -337,6 +492,10 @@ pub struct SessionCard {
     /// `None` for the app default (and from an older daemon).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy: Option<String>,
+    /// When its current process started (else its last process's start), the "since" a hold is
+    /// judged earlier by ([`Hold::earlier`]). Absent when the registry holds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_started_ms: Option<i64>,
 }
 
 /// `session.summary`: `hints`' sessions, in the order asked (when `hints` is empty, the live sessions
@@ -387,6 +546,7 @@ pub fn summaries(
     let last = last_events(conn, &bindings, &held)?;
     let (claims, _) = split_claims(&bindings, &held);
     let container = container_grant(conn)?;
+    let activity = Activity::read(conn)?;
     hints
         .iter()
         .map(|h| {
@@ -398,6 +558,7 @@ pub fn summaries(
                 h,
                 live,
                 container.as_ref(),
+                &activity,
                 last.get(&h.session).copied(),
                 now_ms,
             )
@@ -421,11 +582,13 @@ fn card(
     hint: &SessionHint,
     live: &[LiveAgent],
     container: Option<&roles::GrantRow>,
+    activity: &Activity,
     attributed_last: Option<i64>,
     now_ms: i64,
 ) -> Result<SessionCard> {
     let session = hint.session.as_str();
     let summary = summarize(conn, session, mine.len(), attributed_last, now_ms)?;
+    let process_started_ms = process_start(conn, session)?;
     let bound: Vec<(String, ItemId)> = bindings
         .by_session
         .get(session)
@@ -461,7 +624,27 @@ fn card(
             Err(crate::Error::Types(e)) => (None, None, Some(e.to_string())),
             Err(e) => return Err(e),
         };
+        let branch = only(tags.get(id), FACET_BRANCH);
+        let lead = only(tags.get(id), FACET_SWARM_LEAD);
+        // The lead's binding names the group: the session's subagents bound to the lead, when the
+        // lead is another task (on the lead itself they are its `bound_agents`).
+        let group_agents = match lead.as_deref().filter(|l| *l != meta.uid) {
+            Some(l) => match item::id_for_uid(conn, l)? {
+                Some(lead_id) => bound
+                    .iter()
+                    .filter(|(_, b)| *b == lead_id)
+                    .map(|(a, _)| a.clone())
+                    .collect(),
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        let touched_ms = touched(conn, *id)?;
         holds.push(Hold {
+            group: group_key(&meta.uid, lead.as_deref(), branch.as_deref()),
+            group_agents,
+            touched_ms,
+            earlier: is_earlier(claimed_at.contains_key(id), touched_ms, process_started_ms),
             uid: meta.uid.clone(),
             title: item::title_of(meta),
             status: meta.status.clone(),
@@ -475,9 +658,9 @@ fn card(
                 .collect(),
             strategy,
             unreadable,
-            branch: only(tags.get(id), FACET_BRANCH),
+            branch,
             onto: transition::land_target(conn, *id)?,
-            lead: only(tags.get(id), FACET_SWARM_LEAD),
+            lead,
             pr: transition::history(conn, *id)?
                 .into_iter()
                 .rev()
@@ -520,7 +703,7 @@ fn card(
         repo.as_deref(),
         summary.started_at_ms,
     )?;
-    let agents = agents(conn, session, &bound, live, container, &metas)?;
+    let agents = agents(conn, session, &bound, live, container, activity, &metas)?;
     Ok(SessionCard {
         summary,
         name,
@@ -530,6 +713,7 @@ fn card(
         holds,
         agents,
         strategy: claude_session::strategy::get(conn, session)?,
+        process_started_ms,
     })
 }
 
@@ -560,7 +744,8 @@ fn waits_on(conn: &Connection, task: ItemId) -> Result<Vec<TaskRef>> {
         .collect())
 }
 
-/// The ladder, first match wins: the operator's name, the first claimed task (and how many others),
+/// The ladder, first match wins: the operator's name, the work it coordinates ([`work_name`]), the
+/// first claimed task (and how many others),
 /// a *Discuss* or *Play* prompt, Claude's title, the first message's first line, the branch, the repo
 /// and start time. The one place a session's name is chosen.
 fn name_of(
@@ -575,6 +760,9 @@ fn name_of(
     let names = claude_session::names::get(conn, session)?;
     if let Some(name) = &names.operator {
         return Ok(SessionName::Operator { name: name.clone() });
+    }
+    if let Some(work) = work_name(conn, holds)? {
+        return Ok(work);
     }
     let mut claimed = holds.iter().filter(|h| h.claimed);
     if let Some(first) = claimed.next() {
@@ -617,6 +805,65 @@ fn name_of(
             started_at_ms,
         },
     })
+}
+
+/// The work rung ([`SessionName::Work`]): for a session whose claimed holds fall in two or more groups
+/// ([`Hold::group`], the rule the Work view draws by), where that work lands — the landing branch of
+/// its newest claimed open hold that records one (of its newest claimed hold that records one when
+/// none is open), with the newest pull request any hold landing there records — else the plan its
+/// claimed holds share (the newest claimed hold's, when they differ). `None` when it has one group,
+/// or neither a landing branch nor a plan: the ladder goes on to the task rung.
+fn work_name(conn: &Connection, holds: &[Hold]) -> Result<Option<SessionName>> {
+    let mut claimed: Vec<(usize, &Hold)> = holds.iter().filter(|h| h.claimed).enumerate().collect();
+    let groups: BTreeSet<&str> = claimed.iter().map(|(_, h)| h.group.as_str()).collect();
+    if groups.len() < 2 {
+        return Ok(None);
+    }
+    let open = claimed
+        .iter()
+        .filter(|(_, h)| !finished(h))
+        .map(|(_, h)| h.group.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
+    // Newest claim first; holds claimed at the same moment (or with no recorded time), the later held.
+    claimed.sort_by(|(i, a), (j, b)| b.claimed_at_ms.cmp(&a.claimed_at_ms).then(j.cmp(i)));
+    let newest = |want_open: bool| {
+        claimed
+            .iter()
+            .map(|(_, h)| *h)
+            .filter(|h| !want_open || !finished(h))
+            .find_map(|h| h.onto.clone())
+    };
+    let onto = newest(true).or_else(|| newest(false));
+    // Newest claim first, so the first plan found is the shared one, else the newest claimed hold's.
+    // A repo's Open work triage plan is where unplanned tasks wait, not work a session coordinates.
+    let mut plan: Option<TaskRef> = None;
+    for (_, h) in &claimed {
+        if let Some(id) = item::id_for_uid(conn, &h.uid)? {
+            plan = design::plan::plan_of(conn, id)?
+                .filter(|p| !design::plan::is_triage_plan_uid(&p.uid));
+            if plan.is_some() {
+                break;
+            }
+        }
+    }
+    if onto.is_none() && plan.is_none() {
+        return Ok(None);
+    }
+    let pr = onto.as_ref().and_then(|o| {
+        holds
+            .iter()
+            .filter(|h| h.onto.as_ref() == Some(o))
+            .filter_map(|h| h.pr)
+            .max()
+    });
+    Ok(Some(SessionName::Work {
+        onto,
+        pr,
+        plan,
+        groups: groups.len(),
+        open,
+    }))
 }
 
 /// The name a notification from `session` is subtitled with: the ladder's, as [`summaries`] chooses
@@ -675,6 +922,7 @@ fn strategy_facts(conn: &Connection, cur: &wf::Current) -> Result<StrategyFacts>
         toggles: toggle_facts(&cur.spec),
         repeated_rounds: area.rounds,
         repeated_scope: area.scope.unit().to_owned(),
+        self_approval: cur.spec.attributes.self_approval.as_str().to_owned(),
         from: from.as_str().to_owned(),
         from_session: match from {
             wf::PinFrom::Session(s) => Some(s),
@@ -693,6 +941,12 @@ pub fn toggle_facts(spec: &crate::workflow::strategy::StrategySpec) -> Vec<Toggl
             name: t.name.to_owned(),
             label: t.label.to_owned(),
             roles: with_operator(spec.toggles.get(t.name)),
+            phases: spec
+                .toggles
+                .phases(t.name)
+                .iter()
+                .map(|p| p.as_str().to_owned())
+                .collect(),
         })
         .collect()
 }
@@ -717,6 +971,7 @@ fn agents(
     bound: &[(String, ItemId)],
     live: &[LiveAgent],
     container: Option<&roles::GrantRow>,
+    activity: &Activity,
     metas: &HashMap<ItemId, item::ItemMeta>,
 ) -> Result<Vec<AgentFacts>> {
     let ends = Ends::of(conn, session)?;
@@ -741,7 +996,7 @@ fn agents(
         task: None,
         task_title: None,
         live: live.iter().any(|l| l.agent_id.is_none()),
-        last_event_ms: newest(conn, &format!("session:{session}"), None, session)?,
+        last_event_ms: activity.main_newest(session),
         ended_ms: ends.session,
     }];
 
@@ -772,10 +1027,7 @@ fn agents(
         }
     }
     for (agent, ty) in ids {
-        let ty = match ty {
-            Some(t) => Some(t),
-            None => principal_type(conn, &agent)?,
-        };
+        let ty = ty.or_else(|| activity.agent_type(&agent));
         let role = match &ty {
             Some(t) => roles::role_for_agent_type(conn, t)?.filter(|r| *r != Role::Operator),
             None => None,
@@ -785,7 +1037,7 @@ fn agents(
         let in_call = live
             .iter()
             .any(|l| l.agent_id.as_deref() == Some(agent.as_str()));
-        let last_event_ms = newest(conn, "", Some(&agent), session)?;
+        let last_event_ms = activity.agent_newest(session, &agent);
         out.push(AgentFacts {
             role_from: if role.is_some() { "agent_type" } else { "none" }.to_owned(),
             role: role.map(|r| r.as_str().to_owned()),
@@ -865,9 +1117,164 @@ fn filed_agents(conn: &Connection, session: &str) -> Result<Vec<(String, Option<
         .collect())
 }
 
+/// Every agent's newest event and recorded type, read once per [`summaries`] call: one grouped read of
+/// each source, which [`agents`] looks up per agent.
+///
+/// **Measured** (operator session 2026-12-17: 54 holds, 90 agents): reading these per agent
+/// ([`newest`] and [`principal_type`], kept as the tests' reference) was a union of four reads whose
+/// `WHERE` matches with `instr`/`substr`/`OR`, which no index serves, plus two more for an untyped
+/// agent's type — several hundred full scans a summary, 0.6 s warm and 8.2 s cold. Grouped, each
+/// table is scanned once whatever the number of agents; the answers are the same, pinned by a test
+/// and a proptest against the reference.
+pub(super) struct Activity {
+    /// `workflow_transitions` by actor: its newest event (Unix ms) and its newest row id.
+    workflow: HashMap<String, (Option<i64>, i64)>,
+    /// `review_rounds` by actor, the same.
+    reviews: HashMap<String, (Option<i64>, i64)>,
+    /// `task_transitions` by agent id, for the ids an agent of a session can write (`session:`,
+    /// `agent:`, `claude-session:`): its newest event.
+    status: HashMap<String, Option<i64>>,
+    /// `exec_requests` by session, the filing subagent, and whether the request names no type: the
+    /// newest one's creation.
+    runs: HashMap<(String, Option<String>, bool), Option<i64>>,
+}
+
+impl Activity {
+    /// The four grouped reads.
+    pub(super) fn read(conn: &Connection) -> Result<Self> {
+        let by_actor = |table: &str, at: &str| -> Result<HashMap<String, (Option<i64>, i64)>> {
+            let sql = format!(
+                "SELECT actor, max({m}), max(id) FROM {table} GROUP BY actor",
+                m = ms(at)
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?),
+                    ))
+                })?
+                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+            Ok(rows)
+        };
+        let workflow = by_actor("workflow_transitions", "at")?;
+        let reviews = by_actor("review_rounds", "recorded_at")?;
+        let status = conn
+            .prepare_cached(&format!(
+                "SELECT agent_id, max({m}) FROM task_transitions
+                  WHERE agent_id LIKE 'session:%' OR agent_id LIKE 'agent:%'
+                     OR agent_id LIKE 'claude-session:%'
+                  GROUP BY agent_id",
+                m = ms("at")
+            ))?
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        let runs = conn
+            .prepare_cached(
+                "SELECT r.session, d.agent_id, r.agent_type IS NULL, max(r.created_at)
+                   FROM exec_requests r LEFT JOIN exec_delivery d ON d.request_id = r.id
+                  GROUP BY r.session, d.agent_id, r.agent_type IS NULL",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    (
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ),
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        Ok(Self {
+            workflow,
+            reviews,
+            status,
+            runs,
+        })
+    }
+
+    /// The newest event of `session`'s main agent: [`newest`] for its principal `session:<id>`.
+    fn main_newest(&self, session: &str) -> Option<i64> {
+        let principal = format!("session:{session}");
+        let mut at = None;
+        for log in [&self.workflow, &self.reviews] {
+            at = at.max(log.get(&principal).and_then(|(m, _)| *m));
+        }
+        let opened = format!("@{session}:");
+        let own = format!("claude-session:{session}");
+        for (id, m) in &self.status {
+            // `LIKE 'session:%'`, which is ASCII case-insensitive, and `instr`, which is not.
+            let worktree = id
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("session:"))
+                && id.contains(&opened);
+            if worktree || *id == own {
+                at = at.max(*m);
+            }
+        }
+        at.max(
+            self.runs
+                .get(&(session.to_owned(), None, true))
+                .copied()
+                .flatten(),
+        )
+    }
+
+    /// The newest event of `session`'s subagent `agent`: [`newest`] for it.
+    fn agent_newest(&self, session: &str, agent: &str) -> Option<i64> {
+        let mut at = None;
+        for log in [&self.workflow, &self.reviews] {
+            for (actor, (m, _)) in log {
+                if actor.split_once('@').is_some_and(|(_, a)| a == agent) {
+                    at = at.max(*m);
+                }
+            }
+        }
+        for id in [
+            format!("agent:{agent}"),
+            format!("claude-session:{session}:{agent}"),
+        ] {
+            at = at.max(self.status.get(&id).copied().flatten());
+        }
+        for untyped in [true, false] {
+            at = at.max(
+                self.runs
+                    .get(&(session.to_owned(), Some(agent.to_owned()), untyped))
+                    .copied()
+                    .flatten(),
+            );
+        }
+        at
+    }
+
+    /// The type `agent`'s newest workflow move, else its newest review round, recorded as
+    /// `<type>@<agent>`: [`principal_type`].
+    fn agent_type(&self, agent: &str) -> Option<String> {
+        let newest_in = |log: &HashMap<String, (Option<i64>, i64)>| {
+            log.iter()
+                .filter_map(|(actor, (_, id))| {
+                    let (ty, a) = actor.split_once('@')?;
+                    (a == agent && !ty.is_empty()).then_some((*id, ty))
+                })
+                .max()
+                .map(|(_, ty)| ty.to_owned())
+        };
+        newest_in(&self.workflow)
+            .or_else(|| newest_in(&self.reviews))
+            .filter(|t| t != "untyped")
+    }
+}
+
 /// The type the newest workflow move or review round by `<type>@<agent>` recorded. `untyped` is the
-/// principal of a subagent whose harness reported no type: no type.
+/// principal of a subagent whose harness reported no type: no type. The per-agent reference
+/// [`Activity::agent_type`] is held to.
+#[cfg(test)]
 fn principal_type(conn: &Connection, agent: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension as _;
     let read = |sql: &str| -> Result<Option<String>> {
         Ok(conn
             .prepare_cached(sql)?
@@ -893,7 +1300,8 @@ fn principal_type(conn: &Connection, agent: &str) -> Result<Option<String>> {
 /// (`session:<id>`), the worktree claims it opened and the claims its attested calls made
 /// (`claude-session:<id>`), or a subagent's (`<type>@<agent>`, `agent:<agent>`,
 /// `claude-session:<id>:<agent>`) — across the workflow log, review rounds, the status log, and its
-/// run requests.
+/// run requests. The per-agent reference [`Activity`] is held to.
+#[cfg(test)]
 fn newest(
     conn: &Connection,
     principal: &str,

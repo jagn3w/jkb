@@ -1221,7 +1221,7 @@ test("a request that rejects is noticed with its verb; a refusal with its messag
 
 // ---- Review changes -----------------------------------------------------------------------------
 
-const { FAILED, REFUSED, approveAll, approveChange, requestChanges, requestChangesAll, undoChange } = await load(path.join(src, "renderer", "src", "design", "reviewActions.ts"));
+const { FAILED, REFUSED, approveAll, approveChange, confirmSelfApproved, requestChanges, requestChangesAll, undoChange } = await load(path.join(src, "renderer", "src", "design", "reviewActions.ts"));
 
 const CHANGE = { handle: "a1.7.3", span: "span:a1", word: "7.3", start: 3, end: 6, removed: "ops", added: "new" };
 const changeItem = { key: CHANGE.handle, kind: "change", change: CHANGE, from: 3, to: 6, before: "It ", removed: "ops", added: "new", after: ".", staged: false };
@@ -1402,4 +1402,13 @@ test("no review notice names a span, and no screen text offers to send a change 
   assert.doesNotMatch(screen, /send(?:s|ing)? (?:it |this change |the change )?back/i);
   assert.match(screen, />\s*Request changes on all\s*</);
   assert.doesNotMatch(screen, /Undo all/);
+});
+
+test("Approve too confirms a self-approved change by its handle, and nothing else", async () => {
+  const done = await reviewWith(confirmSelfApproved, { handle: "a1.7.3" }, async () => ok({ result: "design_settled", settled: { already: false, confirmed: 1 } }));
+  assert.equal(done.out, true);
+  assert.deepEqual(done.asked, [{ op: "design.approve_changes", uid: "design:d", base: "7.1", change: "a1.7.3" }]);
+  assert.deepEqual(done.notices, ["Approved the change too."]);
+  const whole = await reviewWith(confirmSelfApproved, { handle: "a1" });
+  assert.deepEqual(whole.asked, [{ op: "design.approve_changes", uid: "design:d", base: "7.1", change: "a1" }], "a passage approved whole is named by its span");
 });

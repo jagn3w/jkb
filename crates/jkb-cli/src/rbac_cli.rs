@@ -159,6 +159,13 @@ pub enum WorkflowCmd {
         /// When must-fixes repeat: `file:2`, `directory:3`.
         #[arg(long)]
         repeated_area: Option<String>,
+        /// The phases where the coordinator may write a task's design text, comma-separated
+        /// (`design_review`, `implement`, `review`, `systemic_review`, `landable`); empty for never.
+        #[arg(long)]
+        edits_design: Option<String>,
+        /// What a design change approved by its own author gets: refuse, mark or allow.
+        #[arg(long)]
+        self_approval: Option<String>,
     },
     /// List the presets and definitions, and the default.
     Strategies,
@@ -191,6 +198,61 @@ pub enum AttestCmd {
     /// putting it on the command), register the session's inbox at its start, record a subagent's
     /// start, and hand the session the results of run requests it filed as context. Always exits 0; failures go to `~/.jkb/logs/attest-hook.log`.
     Hook,
+}
+
+/// The caller's own scratch directory, created: a subagent's under `agents/` of the shared `TMPDIR`
+/// ([`crate::scratch::scratch_dir`]), the main agent's the shared one itself; `None` for a caller no
+/// harness ticket vouches for (the operator, a grant token), or where there is no shared `TMPDIR`.
+/// A directory that cannot be created is still named, with a warning: the agent can `mkdir -p` it.
+/// A caller whose answer cannot say which agent it is gets no scratch line, and is told why.
+fn scratch_of(whoami: &jkb_api::rbac::WhoAmI) -> Option<std::path::PathBuf> {
+    scratch_made(crate::scratch::tmp_root()?, whoami)
+}
+
+/// [`scratch_of`] under the shared directory `root`.
+fn scratch_made(
+    root: std::path::PathBuf,
+    whoami: &jkb_api::rbac::WhoAmI,
+) -> Option<std::path::PathBuf> {
+    match scratch_in(root, whoami)? {
+        Ok(dir) => {
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                eprintln!("jkb: could not create {}: {e}", dir.display());
+            }
+            Some(dir)
+        }
+        Err(why) => {
+            eprintln!("jkb: no scratch directory: {why}");
+            None
+        }
+    }
+}
+
+/// [`scratch_of`]'s answer under the shared directory `root`, without creating it: `None` for a
+/// caller no ticket vouches for, `Some(Err(why))` when the answer cannot say which agent made the
+/// call. The agent is the answer's `agent_id`, or the one its ticket's claim owner names
+/// (`claude-session:<session>:<agent>`), which an older daemon reports without `agent_id`. Only an
+/// owner that names a session and NO agent is the main agent, whose directory is the shared one: a
+/// subagent is never handed the shared `$TMPDIR` because its id was missing.
+fn scratch_in(
+    root: std::path::PathBuf,
+    whoami: &jkb_api::rbac::WhoAmI,
+) -> Option<Result<std::path::PathBuf, String>> {
+    let owner = whoami.owner.as_deref()?;
+    let jkb_types::AgentId::ClaudeSession { agent, .. } = jkb_types::AgentId::parse(owner) else {
+        return Some(Err(format!(
+            "the ticket's owner {owner:?} names no Claude session, so this cannot tell which agent \
+             made the call; keep your files in your own directory under {}/agents/",
+            root.display()
+        )));
+    };
+    Some(match (whoami.agent_id.as_deref(), agent.as_deref()) {
+        (Some(a), Some(b)) if a != b => Err(format!(
+            "the daemon names agent {a:?} but the ticket's owner names {b:?}"
+        )),
+        (Some(a), _) | (None, Some(a)) => Ok(crate::scratch::scratch_dir(&root, a)),
+        (None, None) => Ok(root),
+    })
 }
 
 fn unexpected<T>(op: &str, r: &Response) -> Result<T> {
@@ -290,7 +352,12 @@ pub fn role(b: &dyn Backend, cmd: RoleCmd, json_out: bool) -> Result<()> {
         },
         RoleCmd::Whoami => match call(b, Request::RoleWhoami {})? {
             Response::WhoAmI { whoami } => {
-                print(json_out, &json!(whoami), || {
+                let scratch = scratch_of(&whoami);
+                let mut v = json!(whoami);
+                if let Some(dir) = &scratch {
+                    v["scratch"] = json!(dir);
+                }
+                print(json_out, &v, || {
                     println!(
                         "{} — {}{}",
                         whoami.label,
@@ -305,6 +372,9 @@ pub fn role(b: &dyn Backend, cmd: RoleCmd, json_out: bool) -> Result<()> {
                             .map(|t| format!(", on {t}"))
                             .unwrap_or_default()
                     );
+                    if let Some(dir) = &scratch {
+                        println!("scratch: {}", dir.display());
+                    }
                 });
                 Ok(())
             }
@@ -480,6 +550,8 @@ pub fn workflow(b: &dyn Backend, cmd: WorkflowCmd, json_out: bool) -> Result<()>
             approves_design,
             lands,
             repeated_area,
+            edits_design,
+            self_approval,
         } => {
             // With no `--from`, start from the default preset as the daemon spells it. The client
             // never writes a graph name of its own: the daemon may be an older or newer jkb than
@@ -501,6 +573,12 @@ pub fn workflow(b: &dyn Backend, cmd: WorkflowCmd, json_out: bool) -> Result<()>
             }
             if let Some(r) = lands {
                 spec["toggles"]["lands"] = json!(roles_list(&r));
+            }
+            if let Some(p) = edits_design {
+                spec["toggles"]["edits_design"] = json!(roles_list(&p));
+            }
+            if let Some(v) = self_approval {
+                spec["attributes"]["self_approval"] = json!(v.trim());
             }
             if let Some(ra) = repeated_area {
                 let (scope, rounds) = ra
@@ -647,7 +725,22 @@ fn roles_text(v: &jkb_api::workflows::RolesView) -> String {
         let toggles: Vec<String> = r
             .toggled_by
             .iter()
-            .map(|t| format!("{} {}", t.toggle, if t.on { "on" } else { "off" }))
+            .map(|t| {
+                let state = if t.on { "on" } else { "off" };
+                // A phase-valued toggle says where its holder holds it; the operator holds it
+                // everywhere.
+                let phases = v
+                    .toggles
+                    .iter()
+                    .find(|tv| tv.name == t.toggle)
+                    .map(|tv| tv.phases.as_slice())
+                    .unwrap_or_default();
+                if t.on && !phases.is_empty() && r.name != "operator" {
+                    format!("{} {state} in {}", t.toggle, phases.join(", "))
+                } else {
+                    format!("{} {state}", t.toggle)
+                }
+            })
             .collect();
         // Writing to a `String` cannot fail.
         let _ = write!(
@@ -1192,13 +1285,43 @@ pub fn attest(cmd: &AttestCmd) {
             return;
         }
     };
+    let container = std::fs::metadata(remote::container_credential()).is_ok_and(|m| m.len() > 0);
     if p["session_id"].as_str().is_none() {
+        // The file-edit hook refuses an edit it cannot attribute; every other event needs a session.
+        if let Some(out) = crate::edit_hook::decide(
+            &DeadDaemon("no session".to_owned()),
+            &p,
+            container,
+            &crate::edit_hook::Roots::here(),
+            &mut Vec::new(),
+        ) {
+            println!("{out}");
+        }
         return;
     }
     let backend = match remote::client(&remote::daemon_url(), Purpose::Hook) {
         Ok(b) => b,
         Err(e) => {
             log_failure(&format!("building the daemon client: {}", e.message));
+            // The file-edit hook fails closed in the container: with no client, no one can say the
+            // caller may edit outside the allowlist.
+            let edit = p["hook_event_name"].as_str() == Some("PreToolUse")
+                && p["tool_name"]
+                    .as_str()
+                    .is_some_and(|t| crate::edit_hook::TOOLS.contains(&t));
+            if container && edit {
+                let failed = DeadDaemon(e.message);
+                let out = crate::edit_hook::decide(
+                    &failed,
+                    &p,
+                    container,
+                    &crate::edit_hook::Roots::here(),
+                    &mut Vec::new(),
+                );
+                if let Some(out) = out {
+                    println!("{out}");
+                }
+            }
             return;
         }
     };
@@ -1210,6 +1333,7 @@ pub fn attest(cmd: &AttestCmd) {
     };
     let env = HookEnv {
         forced_ask: std::env::var("JKB_ATTEST_DECISION").as_deref() == Ok("ask"),
+        container,
         inbox: if is_start {
             crate::notify::inbox_from_env()
         } else {
@@ -1221,10 +1345,23 @@ pub fn attest(cmd: &AttestCmd) {
             String::new()
         },
         instance,
+        tmp_root: crate::scratch::tmp_root(),
     };
     let said = attest_event(&backend, &p, &env);
     for f in emit(&backend, said, &mut std::io::stdout().lock()) {
         log_failure(&f);
+    }
+}
+
+/// A daemon that cannot be reached: every call fails with why the client could not be built.
+struct DeadDaemon(String);
+
+impl Backend for DeadDaemon {
+    fn call(&self, _request: Request) -> std::result::Result<Response, jkb_api::ApiError> {
+        Err(jkb_api::ApiError::with_code(
+            jkb_api::ErrorCode::Unavailable,
+            self.0.clone(),
+        ))
     }
 }
 
@@ -1267,12 +1404,18 @@ fn emit(backend: &dyn Backend, said: Said, w: &mut dyn std::io::Write) -> Vec<St
 struct HookEnv {
     /// `JKB_ATTEST_DECISION=ask`.
     forced_ask: bool,
+    /// This is the dev container: its credential exists. Outside it, the file-edit hook stays out
+    /// ([`crate::edit_hook`]).
+    container: bool,
     /// At `SessionStart`: the process's inbox, from the environment.
     inbox: Option<jkb_api::Inbox>,
     /// At `SessionStart`: the `claude` process, or empty when it could not be trusted.
     owner: String,
     /// At `SessionStart`: where `owner` means something.
     instance: String,
+    /// The shared `TMPDIR` every sandboxed command gets ([`crate::scratch::tmp_root`]), which a
+    /// subagent may write only inside its own directory; `None` where there is none to name.
+    tmp_root: Option<std::path::PathBuf>,
 }
 
 /// The line `SessionStart` adds after the open requests it lists.
@@ -1424,8 +1567,13 @@ fn park_denied(backend: &dyn Backend, p: &Value, session: String, failures: &mut
 
 /// One hook event: what to print, the failures to log, and what to acknowledge once printed.
 ///
-/// * `PreToolUse` (Bash): deny a subagent's call that asks to run in the background
-///   ([`refuse_background`]); otherwise mint the call's ticket and put it on the command.
+/// * `PreToolUse`: deny a subagent's call that asks to run in the background
+///   ([`refuse_background`]); then, for Bash and the file-writing tools alike, a subagent's call
+///   that names the shared `$TMPDIR` outside its own scratch directory
+///   ([`crate::scratch::refuse_shared_tmp`]); then any agent's Bash call that runs `git worktree
+///   prune` or adds a worktree under `/tmp` ([`crate::worktree_ops::refuse_worktree_ops`]); then an
+///   `Edit`, `Write` or `NotebookEdit` by a caller the daemon does not let edit code
+///   ([`crate::edit_hook::decide`]); otherwise mint a Bash call's ticket and put it on the command.
 /// * `PostToolUse`/`PostToolUseFailure`, for any tool: hand over the results due for the agent that
 ///   made the call (`exec.inbox.take`), as `additionalContext`; and release the call's ticket, for a
 ///   Bash call this hook ticketed.
@@ -1453,6 +1601,17 @@ fn attest_event(backend: &dyn Backend, p: &Value, env: &HookEnv) -> Said {
             // Refused before any daemon call, so the refusal holds with the daemon down; and
             // ahead of the rollback, which forces a prompt on ticketed calls, not this denial.
             said.out = refuse_background(p)
+                .or_else(|| crate::scratch::refuse_shared_tmp(p, env.tmp_root.as_deref()))
+                .or_else(|| crate::worktree_ops::refuse_worktree_ops(p))
+                .or_else(|| {
+                    crate::edit_hook::decide(
+                        backend,
+                        p,
+                        env.container,
+                        &crate::edit_hook::Roots::here(),
+                        &mut said.failures,
+                    )
+                })
                 .or_else(|| ticket_the_call(backend, p, session, env, &mut said.failures));
             return said;
         }
@@ -1602,6 +1761,8 @@ mod tests {
                 approves_design: Some("operator,coordinator".into()),
                 lands: None,
                 repeated_area: None,
+                edits_design: None,
+                self_approval: None,
             },
             true,
         )
@@ -1613,6 +1774,43 @@ mod tests {
             sent[0]["toggles"]["approves_design"],
             json!(["operator", "coordinator"])
         );
+    }
+
+    /// `--edits-design` sends the phases (empty for never) and `--self-approval` the attribute, for
+    /// the daemon to validate.
+    #[test]
+    fn define_sends_edits_design_phases_and_the_self_approval_attribute() {
+        let b = Daemon {
+            defined: RefCell::new(Vec::new()),
+        };
+        for (phases, want) in [
+            (
+                "design_review,implement",
+                json!(["design_review", "implement"]),
+            ),
+            ("", json!([])),
+        ] {
+            workflow(
+                &b,
+                WorkflowCmd::Define {
+                    name: "agent-designs-agent-lands".into(),
+                    describe: "Agents design and land.".into(),
+                    from: None,
+                    graph: None,
+                    approves_design: None,
+                    lands: None,
+                    repeated_area: None,
+                    edits_design: Some(phases.into()),
+                    self_approval: Some("refuse".into()),
+                },
+                true,
+            )
+            .unwrap();
+            let sent = b.defined.borrow();
+            let last = sent.last().unwrap();
+            assert_eq!(last["toggles"]["edits_design"], want, "{last}");
+            assert_eq!(last["attributes"]["self_approval"], "refuse", "{last}");
+        }
     }
 
     /// `jkb workflow show --graph` names what the strategy changes from the default, says when it
@@ -1627,7 +1825,9 @@ mod tests {
         assert_eq!(
             changes_block(&graph("autonomous")),
             "changes from default (design-reviewed):\n  graph: direct (default: design-gate)\n  \
-             lands: operator, coordinator (default: operator)\n"
+             lands: operator, coordinator (default: operator)\n  \
+             edits designs: coordinator in implement (default: never)\n  \
+             self-approval of a design change: mark (default: refuse)\n"
         );
         let mut reviewed = graph("design-reviewed");
         assert_eq!(
@@ -2908,6 +3108,159 @@ mod tests {
             let b = Minter::default();
             assert_eq!(b.event(&p), None, "{p}");
             assert!(b.sent.borrow().is_empty(), "{p}");
+        }
+    }
+
+    /// A subagent naming the shared `$TMPDIR` outside its own directory is denied at the hook, before
+    /// any daemon call, for Bash and the file-writing tools alike; its own directory, and the main
+    /// agent anywhere, go on as before (a jkb line is still ticketed).
+    #[test]
+    fn a_subagents_shared_tmp_write_is_denied_before_any_daemon_call() {
+        let env = super::HookEnv {
+            tmp_root: Some(std::path::PathBuf::from("/tmp/claude-1000")),
+            ..super::HookEnv::default()
+        };
+        let write = |agent: Option<&str>, path: &str| {
+            let mut p = json!({ "hook_event_name": "PreToolUse", "session_id": "s1",
+                                "tool_name": "Write", "tool_use_id": "tu1",
+                                "tool_input": { "file_path": path, "content": "x" } });
+            if let Some(a) = agent {
+                p["agent_id"] = json!(a);
+            }
+            p
+        };
+        for p in [
+            bash_pre(
+                Some("ag1"),
+                "jkb task review file --from \"$TMPDIR/f.json\"",
+                &json!(false),
+            ),
+            bash_pre(Some("ag1"), "cat > /tmp/claude-1000/x", &json!(false)),
+            write(Some("ag1"), "/tmp/claude-1000/review.json"),
+        ] {
+            let b = Minter::default();
+            let said = super::attest_event(&b, &p, &env);
+            let out = said.out.expect("refused");
+            let h = &out["hookSpecificOutput"];
+            assert_eq!(h["permissionDecision"], "deny", "{h}");
+            assert!(
+                h["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("/tmp/claude-1000/agents/ag1"),
+                "{h}"
+            );
+            assert!(b.sent.borrow().is_empty(), "no ticket for a refused call");
+        }
+        for (agent, command) in [
+            (
+                Some("ag1"),
+                "jkb task review file --from \"$TMPDIR/agents/ag1/f.json\"",
+            ),
+            (None, "jkb task review file --from \"$TMPDIR/f.json\""),
+        ] {
+            let b = Minter::default();
+            let out = super::attest_event(&b, &bash_pre(agent, command, &json!(false)), &env)
+                .out
+                .expect("a jkb line is ticketed");
+            assert_ne!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+            let ops: Vec<_> = b.sent.borrow().iter().map(Request::op).collect();
+            assert_eq!(ops, ["attest.mint"]);
+        }
+        for p in [
+            write(Some("ag1"), "/tmp/claude-1000/agents/ag1/review.json"),
+            write(None, "/tmp/claude-1000/review.json"),
+            write(Some("ag1"), "/w/repo/src/lib.rs"),
+        ] {
+            let b = Minter::default();
+            assert_eq!(super::attest_event(&b, &p, &env).out, None, "{p}");
+            assert!(b.sent.borrow().is_empty(), "a file tool is never ticketed");
+        }
+    }
+
+    /// The managed Bash hook refuses a worktree prune and a /tmp worktree for every agent, the main
+    /// one included, before any daemon call; a jkb line beside neither is ticketed as before.
+    #[test]
+    fn a_worktree_prune_is_denied_at_the_hook_for_every_agent() {
+        for agent in [None, Some("ag1")] {
+            for command in ["git worktree prune", "git worktree add /tmp/wt"] {
+                let b = Minter::default();
+                let said = super::attest_event(
+                    &b,
+                    &bash_pre(agent, command, &json!(false)),
+                    &super::HookEnv::default(),
+                );
+                let out = said.out.expect("refused");
+                assert_eq!(
+                    out["hookSpecificOutput"]["permissionDecision"], "deny",
+                    "{agent:?} {command}"
+                );
+                assert!(
+                    b.sent.borrow().is_empty(),
+                    "no daemon call for a refused line"
+                );
+            }
+        }
+        let b = Minter::default();
+        let out = b
+            .event(&bash_pre(None, "jkb task show x", &json!(false)))
+            .expect("a jkb line is ticketed");
+        assert_ne!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+
+    /// `jkb role whoami` names the caller's scratch directory: a subagent's own, the main agent's the
+    /// shared one; nothing for a caller no ticket vouches for. A subagent whose answer carries no
+    /// `agent_id` (an older daemon) is named by its ticket's owner, never handed the shared one, and
+    /// an answer that cannot say which agent it is gets no directory, with the reason.
+    #[test]
+    fn whoami_names_the_callers_own_scratch_directory_and_never_a_subagent_the_shared_one() {
+        let who = |owner: Option<&str>, agent: Option<&str>| jkb_api::rbac::WhoAmI {
+            label: "x".to_owned(),
+            roles: Vec::new(),
+            task: None,
+            owner: owner.map(str::to_owned),
+            agent_id: agent.map(str::to_owned),
+        };
+        let root = std::path::PathBuf::from("/tmp/claude-1000");
+        let at = |owner: Option<&str>, agent: Option<&str>| {
+            super::scratch_in(root.clone(), &who(owner, agent))
+        };
+        let own = Some(Ok(root.join("agents/ag1")));
+        assert_eq!(at(Some("claude-session:s1:ag1"), Some("ag1")), own);
+        assert_eq!(
+            at(Some("claude-session:s1:ag1"), None),
+            own,
+            "an older daemon"
+        );
+        assert_eq!(at(Some("claude-session:s1"), Some("ag1")), own);
+        assert_eq!(
+            at(Some("claude-session:s1"), None),
+            Some(Ok(root.clone())),
+            "the main agent"
+        );
+        assert_eq!(at(None, None), None, "the operator");
+        let t = tempfile::tempdir().unwrap();
+        let made = super::scratch_made(
+            t.path().to_owned(),
+            &who(Some("claude-session:s1:ag1"), None),
+        );
+        assert_eq!(made.as_deref(), Some(t.path().join("agents/ag1").as_path()));
+        assert!(t.path().join("agents/ag1").is_dir(), "created");
+        assert_eq!(
+            super::scratch_made(t.path().to_owned(), &who(Some("agent:x"), None)),
+            None,
+            "no line when the agent cannot be told"
+        );
+        for (owner, agent) in [
+            (Some("claude-session:s1:ag2"), Some("ag1")),
+            (Some("session:12@s1:/w"), None),
+            (Some("agent:x"), Some("ag1")),
+        ] {
+            assert!(
+                matches!(at(owner, agent), Some(Err(_))),
+                "{owner:?} {agent:?}: {:?}",
+                at(owner, agent)
+            );
         }
     }
 

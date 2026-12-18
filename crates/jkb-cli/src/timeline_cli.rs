@@ -159,6 +159,7 @@ fn session_of(ops: &Ops<'_>, session: String, after: Option<String>) -> Result<(
         after,
         before: None,
         newest: false,
+        limit: None,
     })? {
         Response::TimelineSession { timeline } => timeline,
         other => return unexpected("timeline.session", &other),

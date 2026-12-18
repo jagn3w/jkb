@@ -6082,7 +6082,7 @@ fn a_container_files_and_records_a_review_through_the_daemon() {
     let gated = remote(&["task", "land", &uid, "--gate", "true"], None);
     assert!(!gated.status.success(), "{gated:?}");
     assert!(
-        String::from_utf8_lossy(&gated.stderr).contains("a real problem — a.rs:3"),
+        String::from_utf8_lossy(&gated.stderr).contains("a real problem"),
         "{gated:?}"
     );
 }

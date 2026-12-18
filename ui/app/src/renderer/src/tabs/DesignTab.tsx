@@ -22,7 +22,7 @@ import { createAndOpen, createDesign, type CreateTarget } from "../design/create
 import { DesignSidebar, type UnplannedPick } from "../design/DesignSidebar";
 import { DocumentEditor } from "../design/DocumentEditor";
 import { discussSpec, exclusive } from "../design/discuss";
-import { repoDir } from "../design/launch";
+import { registerDesigner, repoDir } from "../design/launch";
 import { jumpTo } from "../design/jump";
 import { INITIAL_LISTING, listingFailed, listingLoaded, listingLoading, type Listing } from "../design/listing";
 import { PlansView } from "../design/PlansView";
@@ -32,7 +32,7 @@ import { SessionRegistry, type RegistryNotice } from "../design/registry";
 import { inFlight } from "../design/approve";
 import { ReviewBar } from "../design/ReviewBar";
 import { ReviewChanges } from "../design/ReviewChanges";
-import { approveAll, approveChange, requestChanges, requestChangesAll, undoChange, type ReviewAction } from "../design/reviewActions";
+import { approveAll, approveChange, confirmSelfApproved, requestChanges, requestChangesAll, undoChange, type ReviewAction } from "../design/reviewActions";
 import { TasksView } from "../design/TasksView";
 import { UnplannedView } from "../design/UnplannedView";
 import { useUnplanned } from "../design/useUnplanned";
@@ -446,6 +446,8 @@ function DesignView({
                 onUndo={(item, note) => review((a) => undoChange({ ...a, item, note }))}
                 onApproveAll={() => void review(approveAll)}
                 onRequestChangesAll={(note) => review((a) => requestChangesAll({ ...a, note }))}
+                marks={current?.self_approved}
+                onConfirm={(m) => void review((a) => confirmSelfApproved({ ...a, handle: m.handle }))}
                 onClose={() => setReviewing(false)}
               />
             )}
@@ -704,7 +706,13 @@ export function DesignTab(): React.JSX.Element {
       setNotice(answer.error.message);
       return;
     }
-    terminals.open(discussSpec(answer.value, repo, roots, crypto.randomUUID()), "pane");
+    const uuid = crypto.randomUUID();
+    const refused = await registerDesigner(window.jkb.op, uuid, design.uid);
+    if (refused !== undefined) {
+      setNotice(refused);
+      return;
+    }
+    terminals.open(discussSpec(answer.value, repo, roots, uuid), "pane");
   };
   // One *Discuss* at a time, across re-renders: the latest closure runs, the guard is the one made
   // on mount.

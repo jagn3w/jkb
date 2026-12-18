@@ -986,8 +986,9 @@ pub enum GatePlace {
 /// The container `jkb-dev`'s `run.sh` starts, overridable the same way (`JKB_CONTAINER_NAME`).
 pub const CONTAINER_NAME: &str = "jkb-dev";
 
-/// Where the dev container sees the host's `~/repos` — the bind `container.json` declares.
-pub const CONTAINER_REPOS: &str = "/home/vscode/repos";
+/// Where the dev container sees the host's `~/repos` — the bind `container.json` declares. Core's,
+/// because `exec.request` holds every client to it ([`jkb_core::exec::check_reachable`]).
+pub const CONTAINER_REPOS: &str = jkb_core::exec::CONTAINER_REPOS;
 
 /// Whether this process is inside the dev container: remote mode, or Docker's marker file.
 pub(crate) fn in_container() -> bool {

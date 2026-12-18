@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-import type { ReviewItem } from "@jkb/core";
+import type { ReviewItem, SelfApproved } from "@jkb/core";
 
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
@@ -28,9 +28,15 @@ export function ReviewChanges({
   onApproveAll,
   onRequestChangesAll,
   onClose,
+  marks = [],
+  onConfirm,
 }: {
   /** The changes, from the answer whose text is on screen; `undefined` while there is none. */
   readonly items: readonly ReviewItem[] | undefined;
+  /** Changes approved by their own author, waiting for someone else's approval. */
+  readonly marks?: readonly SelfApproved[];
+  /** Approve a self-approved change too, which confirms it. */
+  readonly onConfirm?: (mark: SelfApproved) => void;
   /** An action on this design is still being sent: every button waits. */
   readonly busy: boolean;
   /** Select the item's words in the document, and scroll to them. */
@@ -121,6 +127,40 @@ export function ReviewChanges({
       </header>
       {drafting !== undefined && drafting.key === undefined && count !== undefined && count > 0 && (
         <div className="review-change">{noteBox("request", () => send(onRequestChangesAll(note)))}</div>
+      )}
+      {marks.length > 0 && (
+        <section className="review-self-approved" aria-label="Approved by their own author">
+          <Explained text={EXPLAIN.design.review.selfApproved}>
+            <span className="review-change-label" data-self-approved="true">
+              {marks.length === 1 ? "1 change approved by its own author" : `${marks.length} changes approved by their own author`}
+            </span>
+          </Explained>
+          <ol className="review-change-list">
+            {marks.map((m) => (
+              <li key={`${m.handle}:${m.at}`} className="review-change" data-kind="self-approved">
+                <p className="review-change-diff">
+                  <Diff before="" removed={m.removed} added={m.added} after="" />
+                </p>
+                <p className="muted">
+                  approved by {m.approved_by}, who wrote it{m.authors.length > 1 ? ` with ${m.authors.filter((a) => a !== m.approved_by).join(", ")}` : ""}
+                </p>
+                {onConfirm !== undefined && (
+                  <div className="review-change-actions">
+                    <button
+                      type="button"
+                      className="bar-button"
+                      disabled={busy}
+                      onClick={() => onConfirm(m)}
+                      aria-description={EXPLAIN.design.review.confirmSelfApproved}
+                    >
+                      Approve too
+                    </button>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ol>
+        </section>
       )}
       {count !== undefined && count > 0 && (
         <ol className="review-change-list">

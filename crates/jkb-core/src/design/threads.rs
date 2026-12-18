@@ -253,7 +253,15 @@ pub(super) fn start_in(
     )?;
     let position = i64::try_from(containment::children(conn, design)?.len()).unwrap_or(i64::MAX);
     containment::contain(conn, meta, id, design, position)?;
-    append_row(conn, meta, design, uid, &update)?;
+    // A thread's anchors are the thread starter's write, and no words.
+    append_row(
+        conn,
+        meta,
+        design,
+        uid,
+        &update,
+        &super::Author::for_principal(by, None, false),
+    )?;
     add_comment(conn, meta, id, by, &text)?;
     announce(conn, meta, uid, &thread, "started")?;
     Ok(thread)

@@ -5,17 +5,21 @@ import type { CodeChange, WorktreesAnswer } from "@jkb/core";
 import { AskDialog, type Ask } from "../ask/AskDialog";
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
+import { CheckoutPicker } from "../code/CheckoutPicker";
+import { useCheckoutSessions } from "../code/CheckoutSessions";
 import { CodeTree, type ListingState } from "../code/CodeTree";
 import { CodeViewer, type ViewerContent } from "../code/CodeViewer";
 import type { CodeSelection } from "../code/editor";
 import {
   DIFF_LAYOUT_KEY,
   NO_CHANGES,
+  NO_CHECKOUTS,
   PIN_RECHECK_MS,
+  allChoices,
   ancestors,
   baseName,
   changeFor,
-  checkoutChoices,
+  checkoutGroups,
   indexChanges,
   opensAs,
   parseDiffLayout,
@@ -23,7 +27,8 @@ import {
   repoChoices,
   repoOf,
   statusLetter,
-  type CheckoutChoice,
+  type CheckoutGroups,
+  type CheckoutSession,
   type DiffLayout,
   type PinState,
   type TreeEntry,
@@ -31,11 +36,13 @@ import {
 import { useNavigation } from "../navigation";
 import { useTerminals } from "../terminal/TerminalProvider";
 import type { CodeChangesAnswer } from "../../../shared/bridge";
-import { containerPathOf, hostPathOf } from "../../../shared/terminal";
+import { containerPathOf, hostPathOf, type TerminalRoots } from "../../../shared/terminal";
 
 /** Where the last repository and checkout picked are kept, so the tab reopens on them. */
 const REPO_KEY = "jkb.app.code.repo";
 const CHECKOUT_KEY = "jkb.app.code.checkout";
+/** Where whether a repository's agent copies were left unfolded in the checkout picker is kept. */
+const agentsOpenKey = (repo: string): string => `jkb.app.code.agentsOpen.${repo}`;
 
 function stored(key: string): string | undefined {
   try {
@@ -57,7 +64,26 @@ function store(key: string, value: string): void {
 type Repos = { readonly kind: "loading" } | { readonly kind: "listed"; readonly names: readonly string[] } | { readonly kind: "failed"; readonly error: string };
 
 /** A repository's checkouts, or why they could not be listed. */
-type Checkouts = { readonly kind: "loading" } | { readonly kind: "listed"; readonly choices: readonly CheckoutChoice[] } | { readonly kind: "failed"; readonly error: string };
+type Checkouts =
+  | { readonly kind: "loading" }
+  | { readonly kind: "listed"; readonly answer: Exclude<WorktreesAnswer, { readonly state: "error" }>; readonly repoDir: string }
+  | { readonly kind: "failed"; readonly error: string };
+
+/**
+ * A repository's checkouts as the picker groups them, each detached one named by the task a session
+ * in it works on (`sessions`, published by the Sessions tab). A folder that is not a repository is
+ * still read: it is its own only checkout.
+ */
+function groupsOf(
+  answer: Exclude<WorktreesAnswer, { readonly state: "error" }>,
+  repoDir: string,
+  roots: TerminalRoots,
+  sessions: readonly CheckoutSession[],
+): CheckoutGroups {
+  return answer.state === "no_repo"
+    ? { ...NO_CHECKOUTS, own: { path: repoDir, name: baseName(repoDir), detail: "not a repository", landed: null, main: true } }
+    : checkoutGroups(answer, roots, sessions);
+}
 
 /**
  * The changed files of the checkout open, or why there are none to show; `epoch` is the reading the
@@ -156,9 +182,9 @@ export function CodeTab(): React.JSX.Element {
         if (!r.ok) return setCheckouts({ kind: "failed", error: r.error });
         const answer: WorktreesAnswer = r.value;
         if (answer.state === "error") return setCheckouts({ kind: "failed", error: answer.message });
-        // A folder that is not a repository is still read: it is its own only checkout.
-        const choices = answer.state === "no_repo" ? [{ path: repoDir, label: "not a repository", main: true }] : checkoutChoices(answer, roots);
-        setCheckouts({ kind: "listed", choices });
+        setCheckouts({ kind: "listed", answer, repoDir });
+        // Which checkouts there are does not depend on how sessions name them.
+        const choices = allChoices(groupsOf(answer, repoDir, roots, []));
         // The checkout open stays open (a Refresh); else the one last picked, else the first.
         const remembered = stored(CHECKOUT_KEY);
         const has = (path: string | undefined): boolean => choices.some((c) => c.path === path);
@@ -254,7 +280,7 @@ export function CodeTab(): React.JSX.Element {
 
   const listed = changes.kind === "answered" && changes.answer.state === "listed" ? changes.answer : undefined;
   const base = listed?.base;
-  const index = useMemo(() => (listed === undefined ? NO_CHANGES : indexChanges(listed.files)), [listed]);
+  const index = useMemo(() => (listed === undefined ? NO_CHANGES : indexChanges(listed.files, listed.masks)), [listed]);
 
   // The path a review asked for, once this reading's changes are in: its diff (through the rename when
   // it is a rename's old side), or the file when there is nothing to compare it with.
@@ -310,6 +336,23 @@ export function CodeTab(): React.JSX.Element {
     setReview(undefined);
     setPicked(path);
   }, []);
+
+  // The agent copies' fold, as the operator last left it for this repository: folded at first.
+  const sessions = useCheckoutSessions();
+  const groups = useMemo(
+    () => (checkouts.kind === "listed" && roots !== undefined ? groupsOf(checkouts.answer, checkouts.repoDir, roots, sessions) : NO_CHECKOUTS),
+    [checkouts, roots, sessions],
+  );
+  const [agentsOpenBy, setAgentsOpenBy] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const agentsOpen = repo === undefined ? false : (agentsOpenBy.get(repo) ?? stored(agentsOpenKey(repo)) === "open");
+  const pickAgentsOpen = useCallback(
+    (open: boolean) => {
+      if (repo === undefined) return;
+      store(agentsOpenKey(repo), open ? "open" : "folded");
+      setAgentsOpenBy((m) => new Map(m).set(repo, open));
+    },
+    [repo],
+  );
 
   // The banner over a review's directory: its pin checked now, and again while the tab is on screen.
   const [pin, setPin] = useState<PinState>({ kind: "checking" });
@@ -406,25 +449,19 @@ export function CodeTab(): React.JSX.Element {
             {repos.kind === "listed" && repos.names.map((n) => <option key={n} value={n}>{n}</option>)}
           </select>
         </label>
-        <label className="picker">
+        {/* Not a label: a press inside the picker's list would be passed on to its button. */}
+        <div className="picker">
           <Explained text={EXPLAIN.code.checkout}>Checkout</Explained>
-          <select
-            aria-label="Checkout"
-            value={dir ?? ""}
-            disabled={checkouts.kind !== "listed" || checkouts.choices.length === 0}
-            onChange={(e) => pickCheckout(e.target.value)}
-          >
-            {checkouts.kind === "listed" &&
-              checkouts.choices.map((c) => (
-                <option key={c.path} value={c.path}>
-                  {c.main ? `${c.label} (the repository's own)` : `${c.label} — ${baseName(c.path)}`}
-                </option>
-              ))}
-            {review !== undefined && !(checkouts.kind === "listed" && checkouts.choices.some((c) => c.path === review.dir)) && (
-              <option value={review.dir}>{`${review.id}'s directory — ${baseName(review.dir)}`}</option>
-            )}
-          </select>
-        </label>
+          <CheckoutPicker
+            groups={groups}
+            value={dir}
+            extra={review === undefined ? undefined : { path: review.dir, name: `${review.id}'s directory`, detail: baseName(review.dir) }}
+            disabled={checkouts.kind !== "listed" || (allChoices(groups).length === 0 && review === undefined)}
+            agentsOpen={agentsOpen}
+            onAgentsOpen={pickAgentsOpen}
+            onPick={pickCheckout}
+          />
+        </div>
         <button type="button" className="bar-button" disabled={dir === undefined} onClick={refresh} aria-description={EXPLAIN.code.refresh}>
           Refresh
         </button>
@@ -569,9 +606,16 @@ function ChangesNote({ changes, review }: { readonly changes: Changes; readonly 
   switch (a.state) {
     case "listed":
       return (
-        <Explained text={EXPLAIN.code.base(a.base, a.tip !== undefined, review)} className="muted">
-          against {a.base.slice(0, 10)}
-        </Explained>
+        <>
+          {a.masks.length > 0 && (
+            <Explained text={EXPLAIN.code.masks(a.masks.length)} className="muted">
+              {a.masks.length} placeholder{a.masks.length === 1 ? "" : "s"} not counted
+            </Explained>
+          )}
+          <Explained text={EXPLAIN.code.base(a.base, a.tip !== undefined, review)} className="muted">
+            against {a.base.slice(0, 10)}
+          </Explained>
+        </>
       );
     case "unverified":
       return (

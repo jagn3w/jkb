@@ -147,6 +147,7 @@ export function NeedsRail({
   onOutput,
   onTask,
   onSession,
+  onMore,
 }: {
   readonly session: string;
   readonly rail: Rail;
@@ -154,6 +155,8 @@ export function NeedsRail({
   readonly onOutput: (id: string) => void;
   readonly onTask: (uid: string) => void;
   readonly onSession: (session: string) => void;
+  /** *Show N more*: twenty more of the session's finished requests. */
+  readonly onMore?: () => void;
 }): React.JSX.Element {
   const requests = useRequests();
   const elsewhere = (requests.open ?? []).filter((v) => v.state === "pending" && v.session !== session);
@@ -191,6 +194,26 @@ export function NeedsRail({
             <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} unseen />
           ))}
         </ul>
+      )}
+      {(rail.running.length > 0 || rail.recent.length > 0) && (
+        <div className="rail-runs">
+          <p className="muted rail-divider">
+            <Explained text={EXPLAIN.requests.railRuns}>Running and recent</Explained>
+          </p>
+          <ul className="history-rows" aria-label="Running and recent runs">
+            {rail.running.map((v) => (
+              <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} />
+            ))}
+            {rail.recent.map((v) => (
+              <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} />
+            ))}
+          </ul>
+          {rail.more > 0 && onMore !== undefined && (
+            <button type="button" className="bar-button" aria-description={EXPLAIN.requests.showMore} onClick={onMore}>
+              Show {rail.more} more
+            </button>
+          )}
+        </div>
       )}
       {elsewhere.length > 0 && (
         <p className="requests-elsewhere">
@@ -272,6 +295,11 @@ function RunRow({ request, onOpen, unseen = false }: { readonly request: ExecVie
           </Explained>
         </code>
         <code className="history-command">{commandLine(request.argv, summary)}</code>
+        <Explained text={EXPLAIN.requests.target(request.target)} focusable={false}>
+          <span className="target-badge" data-target={request.target === "host" ? "host" : "container"}>
+            {request.target === "host" ? "HOST" : "container"}
+          </span>
+        </Explained>
         <span className="history-status" data-alert={status.alert || undefined}>
           <Explained text={EXPLAIN.requests.status} focusable={false}>
             {status.text}

@@ -8,8 +8,6 @@
 //! **Findings are filed as `managed:` tasks, never through a mount.** A mount has the host's sync read
 //! and write files at a path the client chose; filing through an op writes nothing but rows.
 
-use std::fmt::Write as _;
-
 use jkb_core::location::{valid_ref, FACET_BRANCH};
 use jkb_core::query::{Query, Scope};
 use jkb_core::{item, mount, ns, tag, task, transition, WriteMeta};
@@ -150,28 +148,24 @@ pub struct Finding {
 }
 
 impl Finding {
-    /// The task body: the summary and location on the first line, then the scenario and the fix.
-    fn body(&self) -> String {
-        let mut title = fold(&self.summary);
+    /// The task's title and body: the summary alone is the title ([`check_findings`] holds it to
+    /// [`task::MAX_TITLE_CHARS`]); the body is the location on its first line, then the scenario and
+    /// the fix. `None` for a finding with nothing but a summary.
+    fn title_and_body(&self) -> (String, Option<String>) {
+        let mut parts: Vec<String> = Vec::new();
         match (&self.file, self.line) {
-            (Some(file), Some(line)) => {
-                let _ = write!(title, " — {}:{line}", fold(file));
-            }
-            (Some(file), None) => {
-                let _ = write!(title, " — {}", fold(file));
-            }
+            (Some(file), Some(line)) => parts.push(format!("{}:{line}", fold(file))),
+            (Some(file), None) => parts.push(fold(file)),
             _ => {}
         }
-        let mut body = title;
         if let Some(s) = self.scenario.as_deref().filter(|s| !s.trim().is_empty()) {
-            body.push_str("\n\n");
-            body.push_str(s.trim());
+            parts.push(s.trim().to_owned());
         }
         if let Some(f) = self.fix.as_deref().filter(|s| !s.trim().is_empty()) {
-            body.push_str("\n\nFix: ");
-            body.push_str(f.trim());
+            parts.push(format!("Fix: {}", f.trim()));
         }
-        body
+        let body = (!parts.is_empty()).then(|| parts.join("\n\n"));
+        (fold(&self.summary), body)
     }
 }
 
@@ -338,8 +332,8 @@ pub fn file(
                 .filter(|f| !f.is_empty() && f.len() + FACET_AREA.len() <= tag::MAX_TAG_BYTES)
         })
         .collect();
-    let entries: Vec<(String, i64, String)> = if clean {
-        vec![("summary".to_owned(), 3, CLEAN_REVIEW.to_owned())]
+    let entries: Vec<(String, i64, (String, Option<String>))> = if clean {
+        vec![("summary".to_owned(), 3, (CLEAN_REVIEW.to_owned(), None))]
     } else {
         ask.findings
             .iter()
@@ -347,14 +341,14 @@ pub fn file(
                 (
                     f.severity.section().to_owned(),
                     f.severity.priority(),
-                    f.body(),
+                    f.title_and_body(),
                 )
             })
             .collect()
     };
     let mut uids = Vec::with_capacity(entries.len());
     let mut ids = Vec::with_capacity(entries.len());
-    for (i, (section, priority, body)) in entries.into_iter().enumerate() {
+    for (i, (section, priority, (title, body))) in entries.into_iter().enumerate() {
         let home = format!("{root}/{section}");
         if let Some(file) = mount::tasks_file_for(conn, &home)? {
             return Err(invalid(format!(
@@ -362,9 +356,9 @@ pub fn file(
                  no mount covers"
             )));
         }
-        let title = body.lines().next().unwrap_or_default().to_owned();
         let uid = format!("{}-{i}", task::mint_uid(&title));
-        let mut spec = task::NewTask::new(uid.clone(), body, under.clone());
+        let mut spec = task::NewTask::new(uid.clone(), title, under.clone());
+        spec.body = body;
         spec.priority = Some(priority);
         spec.home = home;
         let id = task::create(conn, meta, &spec)?;
@@ -522,9 +516,24 @@ fn check_findings(ask: &FileAsk) -> Result<(), ApiError> {
             ask.findings.len()
         )));
     }
-    for f in &ask.findings {
-        if fold(&f.summary).is_empty() {
+    for (i, f) in ask.findings.iter().enumerate() {
+        let summary = fold(&f.summary);
+        if summary.is_empty() {
             return Err(invalid("a finding with an empty summary"));
+        }
+        // Every one before anything is written, so a refused round files none of its findings and the
+        // reviewer workflow resubmits it whole. `task::create` would refuse the same title, but only
+        // after the findings before it were filed.
+        let n = summary.chars().count();
+        if n > task::MAX_TITLE_CHARS {
+            let head: String = summary.chars().take(40).collect();
+            return Err(invalid(format!(
+                "finding {} (\"{head}…\") has a summary of {n} characters; a finding's summary is its \
+                 task's title, of at most {} characters. Shorten it and put the detail in the \
+                 scenario — nothing from this review was filed",
+                i + 1,
+                task::MAX_TITLE_CHARS
+            )));
         }
         check_bytes("summary", &f.summary, MAX_SUMMARY_BYTES)?;
         check_bytes("file", f.file.as_deref().unwrap_or(""), MAX_SUMMARY_BYTES)?;

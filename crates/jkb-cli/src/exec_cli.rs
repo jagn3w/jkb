@@ -215,21 +215,17 @@ fn dir_side() -> TargetArg {
     }
 }
 
-/// Refuse a host run of a container directory the host cannot see: only `~/repos` is shared.
-fn check_visible(dir: &Path, side: TargetArg, target: TargetArg) -> Result<()> {
-    if side != TargetArg::Container || target != TargetArg::Host {
-        return Ok(());
-    }
-    let repos = Path::new(crate::session::CONTAINER_REPOS);
-    if !dir.starts_with(repos) {
-        bail!(
-            "{} is not under {}: the host sees only the container's ~/repos, so it cannot run a \
-             command in this directory — ask for --target container, or use a directory under ~/repos",
-            dir.display(),
-            repos.display()
-        );
-    }
-    Ok(())
+/// Refuse, before pinning, a host run of a container directory the host cannot see: only `~/repos`
+/// is shared. The rule is the op's ([`jkb_core::exec::check_reachable`]), asked here too so the
+/// refusal comes before the pin's walk: one copy of it, which every other client of `exec.request`
+/// meets as well.
+fn check_visible(dir: &str, side: TargetArg, target: TargetArg) -> Result<()> {
+    let exec = |t: TargetArg| match t {
+        TargetArg::Container => jkb_core::exec::ExecTarget::Container,
+        TargetArg::Host => jkb_core::exec::ExecTarget::Host,
+    };
+    jkb_core::exec::check_reachable(dir, exec(side), exec(target))
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 fn call(backend: &dyn Backend, request: Request) -> Result<Response> {
@@ -275,12 +271,12 @@ pub fn run(backend: &dyn Backend, cmd: ExecCmd, json: bool) -> Result<()> {
             let dir = std::fs::canonicalize(&dir)
                 .with_context(|| format!("resolving {}", dir.display()))?;
             let side = dir_side();
-            check_visible(&dir, side, target)?;
-            let pin = crate::gitrepo::tree_pin(&dir)?;
             let dir_text = dir
                 .to_str()
                 .with_context(|| format!("{} is not valid UTF-8", dir.display()))?
                 .to_owned();
+            check_visible(&dir_text, side, target)?;
+            let pin = crate::gitrepo::tree_pin(&dir)?;
             let ask = ExecAsk {
                 target: target.as_str().to_owned(),
                 dir: dir_text,
@@ -546,6 +542,10 @@ pub enum PinRefusal {
     /// [`crate::gitrepo::NotPinnable`]: a tree the pin refuses to cover, or a repository with no
     /// commit.
     Unpinnable,
+    /// [`crate::gitrepo::SandboxMasked`]: the caller's sandbox masks an entry of the tree with a
+    /// `/dev/null` placeholder, so it can never be pinned from there. Told apart from
+    /// [`Self::Unpinnable`] so the refusal comes with its remedy, at filing rather than at the pin.
+    SandboxMasked,
 }
 
 impl PinRefusal {
@@ -556,6 +556,7 @@ impl PinRefusal {
             Self::DirGone => "dir_gone",
             Self::AuditRefused => "audit_refused",
             Self::Unpinnable => "unpinnable",
+            Self::SandboxMasked => "sandbox_masked",
         }
     }
 }
@@ -593,11 +594,20 @@ fn pin_refusal(
     })?;
     crate::gitrepo::audit_repo_config(&dir)
         .map_err(|e| (is_audit_finding(&e).then_some(PinRefusal::AuditRefused), e))?;
-    let tree = crate::gitrepo::pin_tree(&dir).map_err(|e| {
-        let unpinnable = in_chain::<crate::gitrepo::NotPinnable>(&e);
-        (unpinnable.then_some(PinRefusal::Unpinnable), e)
-    })?;
+    let tree = crate::gitrepo::pin_tree(&dir).map_err(|e| (pin_tree_refusal(&e), e))?;
     Ok((dir, tree))
+}
+
+/// The [`PinRefusal`] a [`crate::gitrepo::pin_tree`] error is, if any: the masked entry first, since
+/// a [`crate::gitrepo::SandboxMasked`] carries a [`crate::gitrepo::NotPinnable`] beneath it.
+fn pin_tree_refusal(e: &anyhow::Error) -> Option<PinRefusal> {
+    if in_chain::<crate::gitrepo::SandboxMasked>(e) {
+        Some(PinRefusal::SandboxMasked)
+    } else if in_chain::<crate::gitrepo::NotPinnable>(e) {
+        Some(PinRefusal::Unpinnable)
+    } else {
+        None
+    }
 }
 
 /// The one object `jkb exec pin --json` prints when it could not pin `dir`: `{"dir", "refused":

@@ -4,6 +4,7 @@ import type { ExecView } from "@jkb/core";
 
 import { OPENED_KEY, parseOpened, unseenFailure, withOpened, type Opened } from "./opened";
 import { history, historyFull, listAll } from "./queue";
+import { enoughFinished } from "./shown";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
@@ -157,4 +158,34 @@ export function RequestsProvider({ children }: { readonly children: React.ReactN
   }, [open, ended, openCut, failed, feed, version, reload, opened, markOpened]);
 
   return <RequestsContext.Provider value={value}>{children}</RequestsContext.Provider>;
+}
+
+/** One session's own requests, newest first, as far as its read went, and whether it stopped early. */
+export interface SessionRuns {
+  readonly rows: readonly ExecView[];
+  readonly unread: boolean;
+}
+
+/**
+ * `session`'s own run requests, newest first — its history read with the session named, stopping once
+ * it holds enough for `limit` finished rows and a *Show N more* (`enoughFinished`) — read again
+ * whenever the window's requests move. What the rail's recent finished rows are drawn from: the
+ * window's 50 newest across every session would miss a quiet session's.
+ */
+export function useSessionRuns(session: string | undefined, limit: number): SessionRuns {
+  const { version, unseen } = useRequests();
+  const [runs, setRuns] = useState<SessionRuns>({ rows: [], unread: false });
+  const reads = useRef(0);
+  useEffect(() => {
+    const mine = ++reads.current;
+    if (session === undefined) {
+      setRuns({ rows: [], unread: false });
+      return;
+    }
+    void listAll(op, undefined, { newest: true, session, enough: (rows) => enoughFinished(rows, limit, unseen) }).then((r) => {
+      if (mine !== reads.current || !r.ok) return;
+      setRuns({ rows: r.value.requests, unread: r.value.unread });
+    });
+  }, [session, limit, version, unseen]);
+  return runs;
 }

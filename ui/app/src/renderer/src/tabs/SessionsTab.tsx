@@ -3,20 +3,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   decodeExecRequest,
   decodeSessionSummaries,
+  decodeStrategies,
   execOps,
   joinSessions,
+  planOps,
   sessionRenameOp,
   sessionSummaryOp,
   type ExecView,
-  type GitPlace,
   type RowLink,
   type SessionCard,
-  type SessionHint,
   type SessionRow,
 } from "@jkb/core";
 
 import { NeedsRail, OutputView, ReviewRun } from "../executions/RequestsPane";
-import { useRequests } from "../executions/RequestsProvider";
+import { useRequests, useSessionRuns } from "../executions/RequestsProvider";
+import { FINISHED_SHOWN, showMore } from "../executions/shown";
 import { afterDecline, afterRun, reviewKey, reviewTarget, type ReviewOverlay } from "../executions/review";
 import { SessionHistoryPanel, TimelinePane, useHistoryJump } from "../executions/TimelinePane";
 import { Explained } from "../Explained";
@@ -27,15 +28,19 @@ import { AgentsRules } from "../sessions/AgentsRules";
 import { activityWords, endConfirm, withAppEnded, type AppEnded } from "../sessions/end";
 import { MAX_PAGES, loadHolders, loadPrompts, promptName, type Holders, type Prompts } from "../sessions/data";
 import { useJump } from "../sessions/jump";
+import { usePublishCheckoutSessions } from "../code/CheckoutSessions";
+import { checkoutSessions, sessionTask } from "../code/model";
 import { useNeedsInput } from "../sessions/NeedsInputProvider";
 import { owningTerminals } from "../sessions/resume";
 import { containerPathOf } from "../../../shared/terminal";
 import { checkAgain, registryReread } from "../sessions/sweep";
+import { hintOf, PlaceReader, PLACE_REREAD_MS, placeOf, SUMMARY_REREAD_MS, summaryTargets, type PlaceRead, type SummaryTrigger } from "../sessions/places";
 import { TerminalArea } from "../sessions/TerminalArea";
 import { WorkPage } from "../sessions/WorkPage";
 import {
   branchWords,
   EMPTY_VIEW,
+  fromWords,
   afterSessionAsk,
   afterTimelineAsk,
   closeRequestTab,
@@ -44,6 +49,7 @@ import {
   pageOf,
   railOf,
   requestIdOf,
+  sessionWork,
   requestKey,
   requestTabsOf,
   sessionPlace,
@@ -68,7 +74,6 @@ import { TerminalFacts } from "../terminal/TerminalChrome";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { useTerminals } from "../terminal/TerminalProvider";
 import {
-  directoryGone,
   distinctNames,
   endedGroups,
   endedWhy,
@@ -77,8 +82,11 @@ import {
   nameOf,
   needOf,
   needWords,
+  ownStrategy,
   paneStep,
-  roleSummary,
+  roleWords,
+  strategyDiffers,
+  strategyWords,
   stripOf,
   whatItDid,
 } from "../sessions/workspace";
@@ -90,8 +98,16 @@ type Loaded<T> = { readonly kind: "loading" } | { readonly kind: "loaded"; reado
 /** The session last picked, a per-window convenience (D53.1). */
 const SELECTED_KEY = "jkb.app.sessions.selected";
 
-/** What a session's directory says, read from git's files by main: its checkout, or why not. */
-type PlaceRead = { readonly ok: true; readonly place: GitPlace } | { readonly ok: false; readonly gone: boolean };
+/** The app default strategy's name, read once for the window: what a session with no strategy of its own runs. */
+let defaultRead: Promise<string | undefined> | undefined;
+function readDefaultStrategy(): Promise<string | undefined> {
+  defaultRead ??= op(planOps.strategies()).then((r) => {
+    const d = decodeStrategies(r);
+    if (!d.ok) defaultRead = undefined;
+    return d.ok ? d.value.default.replace(/^default:/, "") : undefined;
+  });
+  return defaultRead;
+}
 
 const clock = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
@@ -297,48 +313,102 @@ export function SessionsTab(): React.JSX.Element {
     return out;
   }, [strip, liveMore, stale, ended, row]);
 
-  // Each named session's checkout, read once per directory: its branch and repo for `session.summary`.
+  // Each session's checkout, read again by directory (one read in flight per directory): its branch
+  // and repo for `session.summary`. A checkout that switches branches is followed (`places.ts`).
+  const reader = useRef<PlaceReader | undefined>(undefined);
+  reader.current ??= new PlaceReader((cwd) => window.jkb.sessions.place(cwd));
+  /** The newest summary asked for each session: an older answer never replaces a newer one. */
+  const askedFor = useRef(new Map<string, number>());
+  /** `rows` summarized, their checkouts read again first (`reread`) or only when never read. */
+  const summarizeRows = useCallback(async (rows: readonly SessionRow[], reread: boolean) => {
+    if (rows.length === 0) return;
+    const r = reader.current as PlaceReader;
+    const dirs = rows.map((x) => x.cwd).filter((c) => c !== "" && (reread || !r.places.has(c)));
+    const read = dirs.length === 0 ? r.places : await r.reread(dirs);
+    setPlaces(read);
+    const mine = ++summaryGeneration.current;
+    for (const x of rows) askedFor.current.set(x.session, mine);
+    const answer = decodeSessionSummaries(await op(sessionSummaryOp(rows.map((x) => hintOf(x, read.get(x.cwd))))));
+    if (!answer.ok) return;
+    setCards((was) => {
+      const next = new Map(was);
+      for (const c of answer.value) if ((askedFor.current.get(c.summary.session) ?? 0) <= mine) next.set(c.summary.session, c);
+      return next;
+    });
+  }, []);
+
+  // The sessions on screen: the strip's, the one shown, and More sessions' while it is open. Only
+  // these are summarized (`summaryTargets`), so History's read never queues behind every session's.
+  const screen = useMemo(() => {
+    const out: SessionRow[] = [...strip];
+    if (row !== undefined && !out.includes(row)) out.push(row);
+    if (more) for (const r of [...liveMore, ...stale, ...ended.groups.flatMap((g) => g.rows)]) if (!out.includes(r)) out.push(r);
+    return out;
+  }, [strip, row, more, liveMore, stale, ended]);
+  const screenRef = useRef(screen);
+  screenRef.current = screen;
+  const rowRef = useRef(row);
+  rowRef.current = row;
+  const summarize = useCallback(
+    (trigger: SummaryTrigger, reread: boolean) => {
+      const want = new Set(summaryTargets(trigger, screenRef.current.map((r) => r.session), rowRef.current?.session));
+      const rows = screenRef.current.filter((r) => want.has(r.session));
+      return summarizeRows(rows, reread);
+    },
+    [summarizeRows],
+  );
+  const screenKey = screen.map((r) => r.session).join(" ");
+  const shownKey = row?.session;
+  // A session joins the screen, More sessions opens, or another session is selected: read them again.
   useEffect(() => {
-    const dirs = [...new Set(named.map((r) => r.cwd).filter((c) => c !== "" && !places.has(c)))];
-    if (dirs.length === 0) return;
+    void summarize("screen", true);
+  }, [screenKey, shownKey, summarize]);
+  // A request moved: the shown session's card (its rail, its Work) and its checkout.
+  const firstVersion = useRef(true);
+  useEffect(() => {
+    if (firstVersion.current) {
+      firstVersion.current = false;
+      return;
+    }
+    void summarize("request", true);
+  }, [requests.version, summarize]);
+  // The shown live session's checkout every 30 s, and every session on screen every 60 s.
+  const shownLive = row?.live === true;
+  useEffect(() => {
+    if (!shownLive) return;
+    const t = window.setInterval(() => void summarize("request", true), PLACE_REREAD_MS);
+    return () => window.clearInterval(t);
+  }, [shownLive, shownKey, summarize]);
+  useEffect(() => {
+    const t = window.setInterval(() => void summarize("screen", false), SUMMARY_REREAD_MS);
+    return () => window.clearInterval(t);
+  }, [summarize]);
+  const [defaultStrategy, setDefaultStrategy] = useState<string | undefined>(undefined);
+  useEffect(() => {
     let live = true;
-    void Promise.all(dirs.map(async (cwd) => [cwd, await window.jkb.sessions.place(cwd)] as const)).then((read) => {
-      if (!live) return;
-      setPlaces((was) => {
-        const next = new Map(was);
-        for (const [cwd, p] of read) next.set(cwd, p.ok ? { ok: true, place: p.value } : { ok: false, gone: directoryGone(cwd, p.error) });
-        return next;
-      });
+    void readDefaultStrategy().then((d) => {
+      if (live) setDefaultStrategy(d);
     });
     return () => {
       live = false;
     };
-  }, [named, places]);
+  }, []);
 
-  // Their names, holds and agents, in one read.
-  const summarize = useCallback(async () => {
-    const mine = ++summaryGeneration.current;
-    const hints: SessionHint[] = named.map((r) => {
-      const p = places.get(r.cwd);
-      return p?.ok === true
-        ? { session: r.session, repo: p.place.repo, ...(p.place.branch === null ? {} : { branch: p.place.branch }) }
-        : { session: r.session };
-    });
-    if (hints.length === 0) return;
-    const answer = decodeSessionSummaries(await op(sessionSummaryOp(hints)));
-    if (mine !== summaryGeneration.current || !answer.ok) return;
-    setCards(new Map(answer.value.map((c) => [c.summary.session, c])));
-  }, [named, places]);
+  // The Code tab's checkout picker names a checkout by the task a session in it works on: published
+  // from what this tab already read, so Code reads nothing of its own for it.
+  const publishCheckouts = usePublishCheckoutSessions();
+  const checkoutRoots = terminals.roots;
   useEffect(() => {
-    void summarize();
-  }, [summarize, requests.version]);
+    if (checkoutRoots === undefined) return;
+    publishCheckouts(checkoutSessions(named.map((r) => ({ cwd: r.cwd, live: r.live, task: sessionTask(cards.get(r.session)) })), checkoutRoots));
+  }, [named, cards, checkoutRoots, publishCheckouts]);
 
   // *Rename…*: the operator's name for a session, then the names read again so every surface shows it.
   const rename = useCallback(
     async (session: string, name: string): Promise<string | undefined> => {
       const done = await op(sessionRenameOp(session, name));
       if (!done.ok) return done.error.message;
-      await summarize();
+      await summarize("screen", false);
       return undefined;
     },
     [summarize],
@@ -434,9 +504,9 @@ export function SessionsTab(): React.JSX.Element {
   const refresh = (): void => {
     needs.refresh();
     requests.reload();
-    setPlaces(new Map());
     void load();
     void loadDesignPrompts();
+    void summarize("screen", true);
   };
 
   const pendingOf = (session: string): number => requests.pendingSessions.get(session) ?? 0;
@@ -494,8 +564,15 @@ export function SessionsTab(): React.JSX.Element {
     setAppEnded((was) => new Map(was).set(session, Date.now()));
     void load();
   };
+  // The rail's recent finished rows: five, and twenty more for each *Show N more*, per session shown.
+  const [railLimit, setRailLimit] = useState(FINISHED_SHOWN);
+  const railSession = row?.session;
+  useEffect(() => setRailLimit(FINISHED_SHOWN), [railSession]);
+  const runs = useSessionRuns(railSession, railLimit);
   const rail: Rail | undefined =
-    row === undefined ? undefined : railOf({ session: row.session, open: requests.open ?? [], ended: requests.ended, unseen: requests.unseen, card });
+    row === undefined
+      ? undefined
+      : railOf({ session: row.session, open: requests.open ?? [], ended: requests.ended, unseen: requests.unseen, card, finished: runs.rows, limit: railLimit, unread: runs.unread });
   const badges = rail === undefined ? {} : subTabBadges(rail);
   // A jump to one of this session's tasks: the Work sub-tab with its detail open, recorded for *Back*.
   const openWorkTask = (uid: string): void => {
@@ -632,6 +709,8 @@ export function SessionsTab(): React.JSX.Element {
               {...(owner === undefined ? {} : { onEnd: () => askEnd(row, owner.key) })}
               onRename={(name) => rename(row.session, name)}
               {...(shownTerminal === undefined ? {} : { terminal: shownTerminal })}
+              {...(place === undefined ? {} : { place })}
+              {...(defaultStrategy === undefined ? {} : { defaultStrategy })}
             />
           )}
           {row === undefined && pickedTerminal !== undefined && (
@@ -702,6 +781,7 @@ export function SessionsTab(): React.JSX.Element {
                   pick(s);
                   setPinned((p) => (p.includes(s) ? p : [...p, s]));
                 }}
+                onMore={() => setRailLimit(showMore)}
               />
             )}
           </aside>
@@ -746,7 +826,7 @@ export function SessionsTab(): React.JSX.Element {
                 ))}
               {row !== undefined && page === "agents" && (
                 <div className="agents-page">
-                  <AgentsRules card={card} onTask={openWorkTask} onChanged={summarize} />
+                  <AgentsRules card={card} onTask={openWorkTask} onChanged={() => summarize("request", false)} />
                 </div>
               )}
             </div>
@@ -917,10 +997,16 @@ export function SessionHeader({
   onEnd,
   onRename,
   terminal,
+  place,
+  defaultStrategy,
 }: {
   readonly row: SessionRow;
   /** This session's terminal on screen in the pane, if any: its status, badge, Restart and ×. */
   readonly terminal?: TerminalEntry;
+  /** Its checkout's latest reading: when the branch was read, and whether that read failed. */
+  readonly place?: PlaceRead;
+  /** The app default strategy's name: the session's own when it chose none. */
+  readonly defaultStrategy?: string;
   readonly card: SessionCard | undefined;
   readonly name: string;
   /** A need the terminal itself shows (its input, a permission prompt), said in words. */
@@ -950,6 +1036,7 @@ export function SessionHeader({
     setRenameError(undefined);
   }, [row.session]);
   const branch = card === undefined ? undefined : branchWords(card);
+  const seen = placeOf(place);
   const save = (text: string): void => {
     if (onRename === undefined) return;
     void onRename(text.trim()).then((refused) => {
@@ -965,7 +1052,7 @@ export function SessionHeader({
             {card === undefined ? (
               <span className="session-name">{name}</span>
             ) : (
-              <Explained text={EXPLAIN.sessions.name(card.name, name)} className="session-name">
+              <Explained text={EXPLAIN.sessions.name(card.name, name, sessionWork(card).landings.filter((l) => l.landed > 0))} className="session-name">
                 {name}
               </Explained>
             )}
@@ -992,14 +1079,32 @@ export function SessionHeader({
         {renameError !== undefined && draft !== null && <span className="needs-text">{renameError}</span>}
         <span className="sep">·</span>
         <button type="button" className="link" aria-description={EXPLAIN.sessions.role} onClick={onRole}>
-          {card === undefined ? "…" : roleSummary(card)}
+          {card === undefined ? "…" : roleWords(card)}
         </button>
+        {card !== undefined && (
+          <>
+            <span className="sep">·</span>
+            <Explained
+              text={EXPLAIN.sessions.strategy(
+                ownStrategy(card, defaultStrategy),
+                strategyDiffers(card, defaultStrategy).map((h) => ({
+                  title: h.title,
+                  runs: h.strategy?.name ?? null,
+                  why: h.strategy === null ? (h.unreadable ?? "unknown") : h.strategy.from === "default" ? "the app default when it was claimed" : fromWords(h.strategy, row.session),
+                })),
+              )}
+            >
+              {strategyWords(card, defaultStrategy)}
+            </Explained>
+          </>
+        )}
         {branch !== undefined && card !== undefined && (
           <>
             <span className="sep">·</span>
             {card.branch !== null ? (
-              <Explained text={EXPLAIN.sessions.branch}>
+              <Explained text={EXPLAIN.sessions.branchSeen(seen)}>
                 <code className="session-branch">{branch}</code>
+                {seen !== undefined && !seen.current && <span className="muted"> (last seen)</span>}
               </Explained>
             ) : (
               <Explained text={EXPLAIN.sessions.branches}>{branch}</Explained>

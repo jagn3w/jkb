@@ -38,6 +38,11 @@
 #               file's reorder exists to prevent — so the distinction is in the text, not only
 #               here. Not the implementer's problem in any of the three, which is why it is not
 #               1: the swarm hands 1 back as "rebase and fix your branch".
+#   7  stall   — another merge-queue run holds this repository's queue: one landing at a time, held by
+#               a lock (`flock`, below) rather than by the caller remembering not to file two. Nothing
+#               was read or moved. Not an eject: the implementer has nothing to fix; the branch is
+#               filed again once the holder's result arrives. The run REFUSES rather than waits: a
+#               waiting run holds a run-request slot, and its timeout would race the holder's gate.
 #
 # THIS LIST IS THE CONTRACT, and `queue_outcome` below is its ONE classification: on every exit the
 # script prints `merge-queue: <landed|eject|stall> (exit <n>)` as its LAST line (or, killed or ended
@@ -113,7 +118,7 @@ _suite_floor() {
 #
 #   exit 0  stdout is the new tip (== <onto> when every commit dropped as empty)
 #   exit 1  a real conflict; stdout is `<short sha> <subject>: <first conflicted path>`, and
-#           merge-tree's own report of it is in /tmp/merge-queue.log
+#           merge-tree's own report of it is in $LOGS/graft.log
 #   exit 3  git could not do it; stdout is git's first line
 #
 # THE COMMIT LIST IS THE ONE `git rebase` REPLAYS: the commits on <head>'s side only, merges
@@ -160,7 +165,7 @@ _graft() {
                 0) tree="$(sed -n 1p <<<"$out")" ;;
                 1)
                     { printf 'conflict replaying %s\n' "$(git log -1 --format='%h %s' "$c")"
-                      printf '%s\n' "$out"; } >/tmp/merge-queue.log
+                      printf '%s\n' "$out"; } >"$LOGS/graft.log"
                     printf '%s: %s\n' "$(git log -1 --format='%h %s' "$c")" "$(sed -n 2p <<<"$out")"
                     return 1 ;;
                 *) sed -n 1p <<<"$out"; return 3 ;;
@@ -244,7 +249,7 @@ queue_outcome() {
   case "$1" in
     0) echo landed ;;
     1 | 2) echo eject ;;
-    3 | 4 | 5 | 6) echo stall ;;
+    3 | 4 | 5 | 6 | 7) echo stall ;;
     *) echo "stall: unknown exit $1" ;;
   esac
 }
@@ -285,14 +290,64 @@ fi' EXIT
 : "${JKB:=jkb}"
 
 cd "$WT" 2>/dev/null || { echo "error: cannot cd to worktree $WT"; finish 3; }
+
+# ONE LANDING AT A TIME, PER REPOSITORY, HELD BY THE KERNEL. Two runs in one repository gate a mixed
+# tree and move <base> under each other's gate — the defect the gate-before-advance order exists to
+# prevent. This was only a rule in the coordinator's prompt ("never file a merge-queue request while
+# another is pending or running"): a rule every caller must remember. The lock is the callee's.
+#
+# `flock -n` on a file keyed by the repository's COMMON git directory (its physical path, hashed), so
+# every worktree of one repository shares one lock and two repositories never do. It lives under
+# `${XDG_CACHE_HOME:-$HOME/.cache}` — local in the dev container — and not in the repository's own
+# directory on the virtiofs mount, where flock semantics were never measured. FLOCK, NOT A MKDIR
+# LOCK: the kernel releases it when the holder dies, `kill -9` included, so there is no stale-lock
+# arm to get wrong (the app install's PID lock cost three diverging review rounds in exactly that arm).
+#
+# FAILS CLOSED: no `flock` (macOS ships none) or no cache directory is a setup error, because a run
+# that cannot lock must not run. Busy is exit 7, naming the holder's pid, branch and start time.
+#
+# The fd is opened for APPEND, so a contender never truncates the holder's note; the holder rewrites
+# the note through the path once it holds the lock. The gate's children get the fd closed (`9>&-`), so
+# a gate orphaned by a killed run never keeps the lock after the run that took it is gone.
+command -v flock >/dev/null 2>&1 \
+  || { echo "error: flock not found: the merge queue will not run unlocked"; finish 3; }
+_common="$(git rev-parse --git-common-dir 2>/dev/null)" \
+  && _common="$(cd "$_common" 2>/dev/null && pwd -P)" \
+  || { echo "error: $WT is not a git worktree the queue can lock"; finish 3; }
+if command -v sha256sum >/dev/null 2>&1; then
+  _key="$(printf '%s' "$_common" | sha256sum | cut -c1-64)"
+else
+  _key="$(printf '%s' "$_common" | shasum -a 256 | cut -c1-64)"
+fi
+[ "${#_key}" -eq 64 ] || { echo "error: could not hash $_common to key the queue's lock"; finish 3; }
+QUEUE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/jkb/merge-queue"
+mkdir -p "$QUEUE_DIR" 2>/dev/null \
+  || { echo "error: cannot create $QUEUE_DIR for the queue's lock: the merge queue will not run unlocked"; finish 3; }
+LOCK="$QUEUE_DIR/$_key.lock"
+# This run's logs: one directory per repository, written only by the lock's holder, emptied when it
+# takes the lock, and kept after the run so the operator can read the last run's logs. They were
+# fixed names directly under /tmp, shared by every queue run of every repository on the machine.
+LOGS="$QUEUE_DIR/$_key"
+exec 9>>"$LOCK" \
+  || { echo "error: cannot open $LOCK: the merge queue will not run unlocked"; finish 3; }
+if ! flock -n 9; then
+  read -r _hpid _hbranch _hbase _hsince _ <"$LOCK" 2>/dev/null
+  _hwhen="$(date -d "@${_hsince:-0}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || printf '%s' "${_hsince:-?}")"
+  echo "stall: another merge-queue run holds this repository's queue (pid ${_hpid:-?}, landing ${_hbranch:-?} onto ${_hbase:-?} since $_hwhen); file this branch again after that request's result arrives"
+  finish 7
+fi
+printf '%s %s %s %s\n' "$$" "$BRANCH" "$BASE" "$(date +%s)" >"$LOCK"
+mkdir -p "$LOGS" 2>/dev/null \
+  || { echo "error: cannot create the queue's log directory $LOGS"; finish 3; }
+rm -f "$LOGS"/*.log
 # GIT'S REASON, NOT OURS, here as at every later switch. This line discarded git's output and said
 # only "cannot switch to base", so exec-97 (a container run request, 2026-11-25) stalled with its
 # cause swallowed: git had refused the repository as "dubious ownership", and the operator was left
 # to guess between that, a base held by another worktree and a tracked change the switch would
 # overwrite. Git's first line names each of them. ITS OWN LOG FILE, truncated by `>`, so line 1 is
 # this switch's and not a leftover of an earlier run's.
-if ! git switch "$BASE" >/tmp/merge-queue-switch.log 2>&1; then
-  echo "error: cannot switch to base $BASE — git said: $(sed -n 1p /tmp/merge-queue-switch.log)"
+if ! git switch "$BASE" >"$LOGS/switch.log" 2>&1; then
+  echo "error: cannot switch to base $BASE — git said: $(sed -n 1p "$LOGS/switch.log")"
   finish 3
 fi
 HEAD_SHA="$(git rev-parse --verify --quiet "$BRANCH_REF^{commit}" 2>/dev/null)" || HEAD_SHA=""
@@ -305,8 +360,8 @@ HEAD_SHA="$(git rev-parse --verify --quiet "$BRANCH_REF^{commit}" 2>/dev/null)" 
 # "ONE reviewer-approved branch" while nothing here asked: the swarm coordinator's prompt was the only
 # thing between an unreviewed head and the base, and `jkb task landed` below records what it is told.
 # jkb answers now, from the rounds the reviewer recorded against the branch's head.
-if ! "$JKB" task landed "$BRANCH" --onto "$BASE" --head "$HEAD_SHA" --check >/tmp/merge-queue-approval.log 2>&1; then
-  echo "stall: no reviewer approved $BRANCH's head, so nothing was grafted — run a review round of this head (or the operator waives it). jkb said: $(tr '\n' ' ' </tmp/merge-queue-approval.log)"
+if ! "$JKB" task landed "$BRANCH" --onto "$BASE" --head "$HEAD_SHA" --check >"$LOGS/approval.log" 2>&1; then
+  echo "stall: no reviewer approved $BRANCH's head, so nothing was grafted — run a review round of this head (or the operator waives it). jkb said: $(tr '\n' ' ' <"$LOGS/approval.log")"
   finish 6
 fi
 # AND IT MUST HAVE SOMETHING TO GRAFT. A branch sitting at the base tip rebases to a no-op, and
@@ -412,7 +467,7 @@ PRE=$(git rev-parse HEAD)   # the base tip before this graft: what the gated res
 GRAFT="$(_graft "$BASE_REF" "$HEAD_SHA")"
 case $? in
   0) ;;
-  1) echo "eject: rebase conflict onto $BASE — $GRAFT (see /tmp/merge-queue.log)"
+  1) echo "eject: rebase conflict onto $BASE — $GRAFT (see $LOGS/graft.log)"
      finish 1 ;;
   *) echo "error: could not build the graft of $BRANCH onto $BASE — git said: $GRAFT"
      finish 3 ;;
@@ -466,12 +521,12 @@ while IFS= read -r _path; do
 done <<<"$_added"
 # Detached at the current commit first (writes no files), so the reset moves HEAD and not $BASE.
 # HOOKS OFF on the reset: it runs none today, and the flag matches the fast-forward's below.
-if ! git switch --detach -q >/tmp/merge-queue-switch.log 2>&1; then
-  echo "error: could not detach the queue's worktree to graft $BRANCH — git said: $(sed -n 1p /tmp/merge-queue-switch.log)"
+if ! git switch --detach -q >"$LOGS/switch.log" 2>&1; then
+  echo "error: could not detach the queue's worktree to graft $BRANCH — git said: $(sed -n 1p "$LOGS/switch.log")"
   finish 3
 fi
-if ! git -c core.hooksPath=/dev/null reset --hard -q "$GRAFT" >/tmp/merge-queue-reset.log 2>&1; then
-  echo "error: could not move the queue's worktree onto the graft of $BRANCH ($BASE has not moved) — git said: $(sed -n 1p /tmp/merge-queue-reset.log)"
+if ! git -c core.hooksPath=/dev/null reset --hard -q "$GRAFT" >"$LOGS/reset.log" 2>&1; then
+  echo "error: could not move the queue's worktree onto the graft of $BRANCH ($BASE has not moved) — git said: $(sed -n 1p "$LOGS/reset.log")"
   finish 3
 fi
 
@@ -498,9 +553,9 @@ fi
 # swarm runs behind an egress firewall where they cannot complete, so it would eject every
 # candidate for a fact about the network. Those two stay CI's job.
 start=$(date +%s)
-if ! { ./scripts/build.sh >/tmp/merge-queue-build.log 2>&1 \
-       && ./scripts/test.sh >/tmp/merge-queue-test.log 2>&1 \
-       && _shell_suites_pass "$(_suite_floor "$BASE_REF")" >/tmp/merge-queue-shell.log 2>&1; }; then
+if ! { ./scripts/build.sh >"$LOGS/build.log" 2>&1 9>&- \
+       && ./scripts/test.sh >"$LOGS/test.log" 2>&1 9>&- \
+       && _shell_suites_pass "$(_suite_floor "$BASE_REF")" >"$LOGS/shell.log" 2>&1 9>&-; }; then
   # THE RECOVERY SWITCH IS CHECKED TOO, and this line used to end `|| true`. Step 2's own comment
   # names "its status was discarded" as one of the two ways the old shape went wrong, and then
   # discarded one. A refusal here is not exotic: the gate has just run for minutes in this tree —
@@ -511,16 +566,16 @@ if ! { ./scripts/build.sh >/tmp/merge-queue-build.log 2>&1 \
   # branch behind it then ejects for a wedged worktree, and each group burns its retry budget to
   # `open`. Before the reorder the gate ran with HEAD already on $BASE, so there was no switch
   # here to fail; the reorder is what made this reachable.
-  # ITS OWN LOG FILE. This appended to /tmp/merge-queue.log with `>>` while the message read line
+  # ITS OWN LOG FILE. This appended to the graft's shared log with `>>` while the message read line
   # 1 of it — and `git rebase` wrote there first, so the operator was told `git said: HEAD is up
   # to date.` while the switch's actual refusal sat on lines 2-4 unread. Deterministic: a
   # successful rebase always writes something. The wider rule is that `sed -n 1p` on a shared log
   # is a claim about who wrote it last, and this script has more than one writer.
-  if ! git switch "$BASE" >/tmp/merge-queue-switch.log 2>&1; then
-    echo "stall: THE GATE FAILED after $(( $(date +%s) - start ))s (these commits did NOT pass) and this worktree could not be returned to $BASE — it is left detached at $GRAFT and the next run will fail at startup. Do NOT fast-forward $BASE onto it: the commits are ungated. Clear it by hand. git said: $(sed -n 1p /tmp/merge-queue-switch.log)"
+  if ! git switch "$BASE" >"$LOGS/switch.log" 2>&1; then
+    echo "stall: THE GATE FAILED after $(( $(date +%s) - start ))s (these commits did NOT pass) and this worktree could not be returned to $BASE — it is left detached at $GRAFT and the next run will fail at startup. Do NOT fast-forward $BASE onto it: the commits are ungated. Clear it by hand. git said: $(sed -n 1p "$LOGS/switch.log")"
     finish 4
   fi
-  echo "eject: gate failed after $(( $(date +%s) - start ))s (see /tmp/merge-queue-*.log)"
+  echo "eject: gate failed after $(( $(date +%s) - start ))s (see the logs in $LOGS)"
   finish 2
 fi
 
@@ -541,8 +596,8 @@ fi
 # truncates it to 60 characters — whichever fragment happened to be last.
 # One of these arms ended on `git said: …`, with no label and no arm, so the sentence
 # `classifyMerge` was rewritten to defer to never reached a person at all.
-if ! git switch "$BASE" >/tmp/merge-queue-switch.log 2>&1; then
-  echo "stall: the graft PASSED the gate, but $BASE could not be checked out again — another worktree may hold it, this tree may have changes the switch would overwrite, or an index.lock is held. git said: $(sed -n 1p /tmp/merge-queue-switch.log)"
+if ! git switch "$BASE" >"$LOGS/switch.log" 2>&1; then
+  echo "stall: the graft PASSED the gate, but $BASE could not be checked out again — another worktree may hold it, this tree may have changes the switch would overwrite, or an index.lock is held. git said: $(sed -n 1p "$LOGS/switch.log")"
   finish 4
 fi
 # NOTHING TO ADD IS ASKED OF THE CONTENT, NOT OF THE COMMIT COUNT — and it is asked HERE, after
@@ -569,8 +624,8 @@ fi
 # Measured: the hook fires on `merge --ff-only`, and `-c core.hooksPath=/dev/null` suppresses it
 # while the merge still happens. Even now that the gate has already passed, the queue is not the
 # place to reinstall an operator's tooling mid-run.
-if ! git -c core.hooksPath=/dev/null merge --ff-only "$GRAFT" >/tmp/merge-queue-ff.log 2>&1; then
-  echo "stall: the graft PASSED the gate, but the fast-forward of $BASE onto it failed. git said: $(sed -n 1p /tmp/merge-queue-ff.log)"
+if ! git -c core.hooksPath=/dev/null merge --ff-only "$GRAFT" >"$LOGS/ff.log" 2>&1; then
+  echo "stall: the graft PASSED the gate, but the fast-forward of $BASE onto it failed. git said: $(sed -n 1p "$LOGS/ff.log")"
   finish 4
 fi
 # ...AND THE BASE MUST HAVE MOVED, which after the tree check above should be unreachable: a

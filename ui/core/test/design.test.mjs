@@ -187,3 +187,15 @@ test("ranges past the text are clipped and overlaps are drawn once", () => {
     { from: 7, to: 10, state: "STAGED", span: "b" },
   ]);
 });
+
+test("a design's self-approved changes are decoded, and an older daemon's read as none", () => {
+  const design = { uid: "design:x", title: "T", seq: 2, topic: "design/design.x" };
+  const doc = { ...design, text: "abc", marked: "abc", version: "1.AQ", spans: [] };
+  const mark = { handle: "abc.1.2", approved_by: "designer@a", authors: ["designer@a"], added: " new", removed: "", context: "abc new", at: "2026-12-17T00:00:00Z" };
+  assert.deepEqual(decodeDesignDoc(ok({ result: "design_text", design: { ...doc, self_approved: [mark] } })), ok({ ...doc, self_approved: [mark] }));
+  assert.equal(decodeDesignDoc(ok({ result: "design_text", design: doc })).value.self_approved, undefined);
+  assert.equal(decodeDesignDoc(ok({ result: "design_text", design: { ...doc, self_approved: [{ ...mark, authors: "x" }] } })).ok, false);
+  const listed = { ...design, namespace: "designs/jkb", self_approved: 2 };
+  assert.deepEqual(decodeDesigns(ok({ result: "designs", designs: [listed] })), ok([listed]));
+  assert.equal(decodeDesigns(ok({ result: "designs", designs: [{ ...listed, self_approved: "2" }] })).ok, false);
+});

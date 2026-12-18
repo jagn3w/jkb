@@ -21,13 +21,13 @@ import { shell } from "@codemirror/legacy-modes/mode/shell";
 import { toml } from "@codemirror/legacy-modes/mode/toml";
 import { MergeView, unifiedMergeView } from "@codemirror/merge";
 import { EditorState, StateField, type Extension } from "@codemirror/state";
-import { EditorView, drawSelection, highlightSpecialChars, keymap, lineNumbers, showTooltip, type Tooltip } from "@codemirror/view";
+import { EditorView, drawSelection, highlightSpecialChars, keymap, lineNumbers, showTooltip, tooltips, type Tooltip } from "@codemirror/view";
 import { defaultKeymap } from "@codemirror/commands";
 import { classHighlighter } from "@lezer/highlight";
 
 import { ASK_GLYPH, selectedLines } from "../ask/ask";
 import { EXPLAIN } from "../explain";
-import { selectionTheme } from "../selectionTheme";
+import { codeSelectionTheme, selectionTheme } from "../selectionTheme";
 import { languageKey, type DiffLayout, type LanguageKey } from "./model";
 
 const LANGUAGES: Readonly<Record<LanguageKey, () => Extension>> = {
@@ -69,16 +69,27 @@ export interface CodeSelection {
 export type OnAsk = ((selection: CodeSelection) => void) | undefined;
 
 /**
+ * Where *Ask a session…* is anchored: the selection's right edge on its first line. Within one line
+ * that is the selection's end; across lines, the end of its first line. Not the end of the first line
+ * alone, as the Design document anchors: in wrapped prose a line's end is the text's right edge, but
+ * code's lines are ragged and long, and that end is often far past a short selection.
+ */
+export function askAnchor(state: EditorState): number {
+  const sel = state.selection.main;
+  return Math.min(sel.to, state.doc.lineAt(sel.from).to);
+}
+
+/**
  * *Ask a session…* beside a selection (the Code tab design, "Ask a session about a selection"): one
- * button at the right end of the selection's first line, where the Design document offers its
- * actions. A press keeps the selection and hands it over, with its lines.
+ * button just under the selection's right edge on its first line (`askAnchor`). A press keeps the
+ * selection and hands it over, with its lines.
  */
 export function askOnSelection(side: CodeSelection["side"], onAsk: (selection: CodeSelection) => void): Extension {
   const tooltip = (state: EditorState): Tooltip | null => {
     const sel = state.selection.main;
     if (sel.empty) return null;
     return {
-      pos: state.doc.lineAt(sel.from).to,
+      pos: askAnchor(state),
       above: false,
       create: () => {
         const dom = document.createElement("div");
@@ -109,11 +120,15 @@ export function askOnSelection(side: CodeSelection["side"], onAsk: (selection: C
 
 /**
  * What every editor in the Code tab is: read-only (the operator reads; agents write), with line
- * numbers, a selection that can be made and copied, and the file type's colours.
+ * numbers, a selection that can be made and copied, drawn in the app's selection colour whether or
+ * not *Ask* is offered, and the file type's colours. Its tooltips are kept inside the editor's pane
+ * rather than the window, so the selection's button is never cut off at the pane's edge.
  */
-function readOnly(path: string, label: string, side: CodeSelection["side"], onAsk: OnAsk): Extension {
+export function readOnly(path: string, label: string, side: CodeSelection["side"], onAsk: OnAsk): Extension {
   return [
     onAsk === undefined ? [] : askOnSelection(side, onAsk),
+    codeSelectionTheme,
+    tooltips({ tooltipSpace: (view) => view.scrollDOM.getBoundingClientRect() }),
     lineNumbers(),
     highlightSpecialChars(),
     drawSelection(),

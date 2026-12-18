@@ -113,6 +113,7 @@ function Row({
         data-selected={selected ? "true" : undefined}
         data-gone={e.gone ? "true" : undefined}
         data-changed={e.change !== undefined || e.holdsChanges ? "true" : undefined}
+        data-mask={e.mask === true ? "true" : undefined}
         disabled={!folder && !openable}
         style={{ paddingLeft: indent(depth) }}
         onClick={() => (folder ? onToggle(e.path) : onPick(e))}
@@ -120,7 +121,13 @@ function Row({
         <span className="code-tree-twisty" aria-hidden="true">
           {folder ? (expanded ? "▾" : "▸") : ""}
         </span>
-        <span className="code-tree-name">{e.name}</span>
+        {e.mask === true ? (
+          <Explained text={EXPLAIN.code.mask} focusable={false} className="code-tree-name muted">
+            {e.name}
+          </Explained>
+        ) : (
+          <span className="code-tree-name">{e.name}</span>
+        )}
         {e.kind === "link" && !blocked && <span className="code-tree-link muted">→</span>}
         {blocked && (
           <Explained text={EXPLAIN.code.link(e.leadsTo === "outside" ? "outside" : "missing")} focusable={false} className="code-tree-link muted">

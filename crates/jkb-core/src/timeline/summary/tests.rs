@@ -61,8 +61,9 @@ fn bind(c: &Connection, session: &str, agent: &str, id: ItemId) {
 
 fn registry(c: &Connection, session: &str, started: i64) {
     c.execute(
-        "INSERT INTO claude_sessions (session, pid, instance, cwd, started_at, start_source, seen_at)
-         VALUES (?1, '7', 'h', '/w', ?2, 'startup', ?2)",
+        "INSERT INTO claude_sessions (session, pid, instance, cwd, started_at, start_source, seen_at,
+                                      process_started_at)
+         VALUES (?1, '7', 'h', '/w', ?2, 'startup', ?2, ?2)",
         params![session, started],
     )
     .unwrap();
@@ -123,7 +124,15 @@ fn a_session_is_named_by_the_first_rung_of_the_ladder_that_exists() {
         registry(c, S2, T0);
         claim(c, a, S1, T0);
         claim(c, b, S1, T0 + MIN);
-        let d = design::create(c, m, "jkb", "The parser", "Some text.").unwrap();
+        let d = design::create(
+            c,
+            m,
+            "jkb",
+            "The parser",
+            "Some text.",
+            &crate::design::Author::operator(),
+        )
+        .unwrap();
         prompts::record(
             c,
             m,
@@ -277,9 +286,15 @@ fn holds_carry_phase_and_the_strategy_with_its_toggles() {
         toggles,
         [
             ("approves_design", vec!["operator"]),
-            ("lands", vec!["operator"])
+            ("lands", vec!["operator"]),
+            ("edits_design", vec!["operator"])
         ]
     );
+    assert!(
+        s.toggles[2].phases.is_empty(),
+        "design-reviewed lets no coordinator edit designs"
+    );
+    assert_eq!(s.self_approval, "refuse");
     assert_eq!((s.repeated_rounds, s.repeated_scope.as_str()), (2, "file"));
 
     let b = &card.holds[1];
@@ -288,6 +303,8 @@ fn holds_carry_phase_and_the_strategy_with_its_toggles() {
     let s = b.strategy.as_ref().unwrap();
     assert_eq!((s.name.as_str(), s.pinned), ("coordinated", true));
     assert_eq!(s.toggles[0].roles, ["operator", "coordinator"]);
+    assert_eq!(s.toggles[2].roles, ["operator", "coordinator"]);
+    assert_eq!(s.toggles[2].phases, ["design_review"]);
 }
 
 /// A *Discuss* whose prompt recorded no quote (one recorded before quotes were) is named by its
@@ -599,7 +616,15 @@ fn every_live_session_when_none_is_named_and_bad_asks_are_refused() {
 }
 
 fn prompt(c: &Connection, m: &crate::WriteMeta, session: &str, launch: Launch, title: &str) {
-    let d = design::create(c, m, "jkb", "The parser", "Some text.").unwrap();
+    let d = design::create(
+        c,
+        m,
+        "jkb",
+        "The parser",
+        "Some text.",
+        &crate::design::Author::operator(),
+    )
+    .unwrap();
     prompts::record(
         c,
         m,
@@ -1332,3 +1357,5 @@ fn subagent_activity_is_checked_and_goes_with_its_session() {
     let left = db.read(|c| subagent_activity(c, S1)).unwrap();
     assert!(left.is_empty(), "{left:?}");
 }
+
+mod work;

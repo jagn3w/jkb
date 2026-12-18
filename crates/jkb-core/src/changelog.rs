@@ -177,6 +177,9 @@ entities! {
     /// A session's strategy for its new work (V040), keyed by the row's `id`: the operator's choice,
     /// undone like any other.
     ClaudeSessionStrategies => "claude_session_strategies",
+    /// A design change approved by its own author (V041), keyed by the row's `id`: its insert is
+    /// undone with the approval that wrote it, and its confirmation is an update undone like any.
+    DesignSelfApprovals => "design_self_approvals",
     /// `undo` markers, whose `entity_id` is the reverted transaction's id.
     Changelog => "changelog",
 }
@@ -257,7 +260,8 @@ impl Entity {
             | Self::Containment
             | Self::DesignDocTargets
             | Self::DesignSources
-            | Self::ClaudeSessionStrategies => InsertInverse::DeleteRow,
+            | Self::ClaudeSessionStrategies
+            | Self::DesignSelfApprovals => InsertInverse::DeleteRow,
             Self::DesignUpdates => InsertInverse::ForwardUpdate,
             Self::ExecRequests => InsertInverse::Irreversible,
             // Keyed by a uri, a transaction id and a content hash respectively, so a rowid

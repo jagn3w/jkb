@@ -1351,6 +1351,44 @@ json.dump(d, open(p, "w"), indent=2)
 PYX
 run "the attest hook's PostToolUse is narrowed back to Bash" "a run request's result would go unheard"
 
+# The attest hook's Bash entry is where a worktree prune (any agent's) is refused.
+seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+d["hooks"]["PreToolUse"] = [h for h in d["hooks"]["PreToolUse"]
+                            if not ("attest hook" in json.dumps(h) and h.get("matcher") == "Bash")]
+json.dump(d, open(p, "w"), indent=2)
+PYX
+run "the attest hook's PreToolUse Bash entry is dropped" "runs no PreToolUse attest hook on Bash"
+
+seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+for h in d["hooks"]["PreToolUse"]:
+    if "attest hook" in json.dumps(h) and h.get("matcher") == "Bash":
+        h["matcher"] = "Read"
+json.dump(d, open(p, "w"), indent=2)
+PYX
+run "the attest hook's PreToolUse Bash entry is narrowed off Bash" "runs no PreToolUse attest hook on Bash"
+
+# A subagent writes only its own scratch directory while the attest hook sees every file tool.
+seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+d["hooks"]["PreToolUse"] = [h for h in d["hooks"]["PreToolUse"]
+                            if not ("attest hook" in json.dumps(h) and h.get("matcher") != "Bash")]
+json.dump(d, open(p, "w"), indent=2)
+PYX
+run "the attest hook's file-tool entry is dropped" "could write the shared \$TMPDIR unchecked"
+
+# ...compared as a set: `Edit` is a substring of `NotebookEdit`, and of `MultiEdit`.
+seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
+import sys
+p = sys.argv[1]; s = open(p).read()
+open(p, 'w').write(s.replace('"matcher": "Write|Edit|MultiEdit|NotebookEdit"', '"matcher": "Write|MultiEdit|NotebookEdit"', 1))
+PYX
+run "the attest hook's file-tool matcher drops Edit" "missing: Edit"
+
 # A subagent counts as running from its start only while the attest hook hears SubagentStart.
 seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
 import json, sys
@@ -1440,6 +1478,37 @@ d["permissions"]["deny"].append("Read(~/.claude/projects)")
 json.dump(d, open(p, "w"), indent=2)
 PYX
 run "a bare directory rule covers auto-memory's subtree" "covers ~/.claude/projects/<slug>/memory"
+
+# The file-edit hook that makes implementers build: dropped, and narrowed so one tool escapes it
+# (NotebookEdit kept, Edit dropped: a substring check would still find `Edit` inside it).
+seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+d["hooks"]["PreToolUse"] = [h for h in d["hooks"]["PreToolUse"] if h.get("matcher") != "Write|Edit|MultiEdit|NotebookEdit"]
+json.dump(d, open(p, "w"), indent=2)
+PYX
+run "the attest hook's file-edit entry is dropped" "a coordinator could edit code"
+
+seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+for h in d["hooks"]["PreToolUse"]:
+    if h.get("matcher") == "Write|Edit|MultiEdit|NotebookEdit":
+        h["matcher"] = "Write|MultiEdit|NotebookEdit"
+json.dump(d, open(p, "w"), indent=2)
+PYX
+run "the attest hook's file-edit entry is narrowed off Edit" "file-editing tools (matcher [Write|MultiEdit|NotebookEdit], missing: Edit)"
+
+# MultiEdit writes a file as Edit does; dropped from the matcher, a coordinator edits any file with it.
+seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p))
+for h in d["hooks"]["PreToolUse"]:
+    if h.get("matcher") == "Write|Edit|MultiEdit|NotebookEdit":
+        h["matcher"] = "Write|Edit|NotebookEdit"
+json.dump(d, open(p, "w"), indent=2)
+PYX
+run "the attest hook's file-edit entry is narrowed off MultiEdit" "file-editing tools (matcher [Write|Edit|NotebookEdit], missing: MultiEdit)"
 
 # The PermissionDenied registration that parks a denied line's ticket: dropped, and narrowed off Bash.
 seed; python3 - "$work/t/.container/managed-settings.json" <<'PYX'
@@ -2678,7 +2747,7 @@ echo "==> coverage"
 settle
 bad_sites="$(sed 's/[[:space:]]#.*$//; s/^#.*$//' "$repo/.container/check-config.sh" \
     | grep -o 'bad "' | grep -c .)"
-PINNED_BAD_SITES=131
+PINNED_BAD_SITES=134
 if [ "$bad_sites" -ne "$PINNED_BAD_SITES" ]; then
     fails=$((fails+1))
     printf '  check-config.sh has %s failure paths, pinned at %s.\n' "$bad_sites" "$PINNED_BAD_SITES"

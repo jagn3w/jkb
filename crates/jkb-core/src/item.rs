@@ -274,7 +274,9 @@ pub enum ContentEdit<'a> {
 /// (`jkb_sync::task_content_problem`), handed in because core does not depend on it: a blank line
 /// ending the body, an indented checkbox becoming a child task, a trailing `^x` or `@x` becoming an
 /// identity or a due date. The *result* is judged, not the text sent. Any other item appends after a
-/// blank line. With `max_bytes`, a result longer than that is refused. A replace with an `expected`
+/// blank line. A task's edit that changes its title (the first non-blank line) to one over
+/// [`crate::task::MAX_TITLE_CHARS`] is refused; one that keeps its title, however long, is not judged.
+/// With `max_bytes`, a result longer than that is refused. A replace with an `expected`
 /// base is refused with [`Error::Stale`] unless the item's content is still exactly that base, so an
 /// editor whose draft started before someone else's write cannot erase it. Answers whether the item
 /// is in a tasks file.
@@ -291,18 +293,12 @@ pub fn edit_content(
     tasks_problem: &dyn Fn(&str) -> Option<String>,
 ) -> Result<bool> {
     let tasks_file = in_tasks_file(conn, item)?;
+    let before = get_content(conn, item)?.unwrap_or_default();
     let content = match *edit {
-        ContentEdit::Append(text) => {
-            let separator = if tasks_file { "\n" } else { "\n\n" };
-            match get_content(conn, item)? {
-                Some(existing) if !existing.is_empty() => format!("{existing}{separator}{text}"),
-                _ => text.to_owned(),
-            }
-        }
+        ContentEdit::Append(text) => join_body(&before, text, tasks_file),
         ContentEdit::Replace { text, expected } => {
             if let Some(expected) = expected {
-                let current = get_content(conn, item)?.unwrap_or_default();
-                if current != expected {
+                if before != expected {
                     return Err(Error::Stale(
                         "the item's text changed since this edit read it; nothing was written — \
                          re-read it and apply the edit again"
@@ -313,6 +309,13 @@ pub fn edit_content(
             text.to_owned()
         }
     };
+    // A task's title is held to the limit only when this edit changes it: an unchanged long title,
+    // written before the limit or imported from a file, is never judged.
+    if first_nonblank(&content) != first_nonblank(&before)
+        && get(conn, item)?.is_some_and(|m| m.kind == "task")
+    {
+        crate::task::check_title(&content)?;
+    }
     // The size first: the round-trip probe parses the whole text, inside the writer's transaction.
     if let Some(max) = max_bytes {
         if content.len() > max {
@@ -334,6 +337,28 @@ pub fn edit_content(
     }
     set_content(conn, meta, item, &content, None)?;
     Ok(tasks_file)
+}
+
+/// What separates an item's text from what is added after it: a single newline for an item in a
+/// tasks file (its body is contiguous indented lines), else a blank line. The one rule behind an
+/// append ([`edit_content`]) and a new task's body (`task::create`).
+#[must_use]
+pub const fn body_separator(tasks_file: bool) -> &'static str {
+    if tasks_file {
+        "\n"
+    } else {
+        "\n\n"
+    }
+}
+
+/// `text` after `existing`, joined by [`body_separator`], or `text` alone when `existing` is empty.
+#[must_use]
+pub fn join_body(existing: &str, text: &str, tasks_file: bool) -> String {
+    if existing.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{existing}{}{text}", body_separator(tasks_file))
+    }
 }
 
 /// The first non-blank line of `content`, trimmed and untruncated.

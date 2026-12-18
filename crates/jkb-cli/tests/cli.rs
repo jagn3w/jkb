@@ -167,15 +167,16 @@ fn task_show_prints_the_full_untruncated_body() {
     let dir = TempDir::new().unwrap();
     let db = db_path(&dir);
 
-    // A body deliberately longer than the 80-char listing snippet.
+    // A body deliberately longer than the 80-char listing snippet, given at filing time.
+    let title = "a task with a long body";
     let body = "this task body is deliberately much longer than the eighty character \
                 snippet that listings show so we can prove show returns the whole thing";
     let out = jkb(&db)
         .current_dir(repo_t(&db))
-        .args(["--json", "task", "add", body])
+        .args(["--json", "task", "add", title, "--body", body])
         .output()
         .unwrap();
-    assert!(out.status.success());
+    assert!(out.status.success(), "{out:?}");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let uid = v["uid"].as_str().unwrap().to_string();
 
@@ -195,7 +196,10 @@ fn task_show_prints_the_full_untruncated_body() {
         .unwrap();
     assert!(shown.status.success());
     let sj: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
-    assert_eq!(sj["content"].as_str().unwrap(), body);
+    assert_eq!(
+        sj["content"].as_str().unwrap(),
+        format!("{title}\n\n{body}")
+    );
 
     // The bare slug (without the `task:` prefix) also resolves.
     let slug = uid.strip_prefix("task:").unwrap();
@@ -1907,10 +1911,11 @@ fn ls_lists_children_and_hides_terminal_tasks() {
 fn item_show_bounds_the_preview() {
     let dir = TempDir::new().unwrap();
     let db = db_path(&dir);
-    let long = "x".repeat(500);
+    // 500 characters: a one-letter title, the blank line, and the body.
+    let long = "x".repeat(497);
     let out = jkb(&db)
         .current_dir(repo_t(&db))
-        .args(["task", "add", &long])
+        .args(["task", "add", "x", "--body", &long])
         .output()
         .unwrap();
     let uid = String::from_utf8(out.stdout)
@@ -7661,23 +7666,33 @@ fn the_review_coordinators_filing_command_files_in_the_repos_triage_step() {
     let command = line
         .strip_prefix(&format!("cd {repo_s} && jkb "))
         .unwrap_or_else(|| panic!("step 3 files from the repository: {line}"));
-    // The flags as printed, then the quoted task line with its placeholders filled.
-    let (flags, quoted) = command.split_once('"').unwrap();
-    assert!(
-        quoted.starts_with("<summary> — <file>:<line> !p<"),
-        "{quoted}"
-    );
+    // The flags as printed, then the quoted body and task line with their placeholders filled: the
+    // summary alone is the title, and the location is the body.
+    let parts: Vec<&str> = command.split('"').collect();
+    let [flags, body, _, title, ..] = parts[..] else {
+        panic!("a body and a task line, each quoted: {line}")
+    };
+    assert!(body.starts_with("<file>:<line>"), "{body}");
+    assert!(title.starts_with("<summary> !p<"), "{title}");
     let flags: Vec<&str> = flags.split_whitespace().collect();
     assert_eq!(
         flags,
-        ["task", "add", "--backlog", "--under", "step:inbox@t"],
+        [
+            "task",
+            "add",
+            "--backlog",
+            "--under",
+            "step:inbox@t",
+            "--body"
+        ],
         "{line}"
     );
     let filed = jkb(&db)
         .current_dir(&repo)
         .arg("--json")
         .args(&flags)
-        .arg("A stale comment — src/lib.rs:12 !p3")
+        .arg("src/lib.rs:12. It says what the code did before.")
+        .arg("A stale comment !p3")
         .output()
         .unwrap();
     assert!(filed.status.success(), "{filed:?}");
@@ -7691,4 +7706,8 @@ fn the_review_coordinators_filing_command_files_in_the_repos_triage_step() {
     assert!(shown.status.success(), "{shown:?}");
     let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
     assert_eq!(shown["place"]["step"]["uid"], "step:inbox@t", "{shown}");
+    assert_eq!(
+        shown["content"], "A stale comment\n\nsrc/lib.rs:12. It says what the code did before.",
+        "{shown}"
+    );
 }

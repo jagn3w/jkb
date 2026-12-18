@@ -24,7 +24,15 @@ fn db() -> Db {
 fn planned(db: &Db, title: &str) -> (String, ItemId) {
     let title = title.to_owned();
     db.write_txn("t", move |c, m| {
-        let d = super::create(c, m, "app", &title, "Build it.")?.uid;
+        let d = super::create(
+            c,
+            m,
+            "app",
+            &title,
+            "Build it.",
+            &crate::design::Author::operator(),
+        )?
+        .uid;
         let p = plan::create(c, m, &d, &title, &["one".to_owned()])?;
         let step = item::id_for_uid(c, &p.steps[0].uid)?.unwrap();
         Ok((p.uid, step))

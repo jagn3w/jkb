@@ -30,6 +30,18 @@ export interface SessionHint {
 export type SessionName =
   /** The name the operator gave it (`session.rename`). */
   | { readonly rung: "operator"; readonly name: string }
+  /**
+   * The work it coordinates: claimed tasks in two or more groups, named by where that work lands
+   * (`onto`, with the newest PR there), else by the plan they share.
+   */
+  | {
+      readonly rung: "work";
+      readonly onto: string | null;
+      readonly pr: number | null;
+      readonly plan: { readonly uid: string; readonly title: string } | null;
+      readonly groups: number;
+      readonly open: number;
+    }
   | { readonly rung: "task"; readonly uid: string; readonly title: string; readonly more: number }
   | {
       readonly rung: "prompt";
@@ -57,6 +69,11 @@ export interface ToggleFacts {
   readonly label: string;
   /** Who holds it; `operator` always does, first. */
   readonly roles: readonly string[];
+  /**
+   * For a phase-valued toggle (`edits_design`): the phases its holder holds it in. Empty for a
+   * role-valued one, and from an older daemon.
+   */
+  readonly phases: readonly string[];
 }
 
 /** `jkb_core::timeline::StrategyFacts`. */
@@ -72,6 +89,11 @@ export interface StrategyFacts {
   readonly repeated_rounds: number;
   /** `file` or `directory`. */
   readonly repeated_scope: string;
+  /**
+   * What a design change approved by its own author gets: `refuse`, `mark` or `allow`. `refuse` from
+   * an older daemon, the value it enforced.
+   */
+  readonly self_approval: string;
   /**
    * Where it came from (`jkb_core::workflow::store::PinFrom`): `default` (the app default), `session`
    * (a session's strategy, pinned for `from_session`) or `operator` (pinned by hand). `default` from
@@ -107,6 +129,25 @@ export interface Hold {
   readonly waits_on: readonly { readonly uid: string; readonly title: string }[];
   /** How many review rounds are recorded for it. */
   readonly review_rounds: number;
+  /**
+   * The group the Work view draws it in, as Rust decided it: `lead:<uid>`, `branch:<branch>` or
+   * `task:<uid>`. From an older daemon, derived by the same rule (`groupOf`).
+   */
+  readonly group: string;
+  /** The session's subagents bound to its group's lead when the lead is another task; else none. */
+  readonly group_agents: readonly string[];
+  /** The newest thing that happened on the task, by anyone; `null` when none is recorded. */
+  readonly touched_ms: number | null;
+  /**
+   * Earlier work, not held now, as Rust judged it: unclaimed, and untouched since the session's
+   * current process started. `false` from an older daemon.
+   */
+  readonly earlier: boolean;
+}
+
+/** A hold's group by Rust's rule (`summary.rs` `group_key`), for an answer from a daemon that sent none. */
+export function groupOf(h: Pick<Hold, "uid" | "lead" | "branch">): string {
+  return h.lead !== null ? `lead:${h.lead}` : h.branch !== null ? `branch:${h.branch}` : `task:${h.uid}`;
 }
 
 /** `jkb_core::timeline::AgentFacts`. */
@@ -150,6 +191,8 @@ export interface SessionCard {
   readonly agents: readonly AgentFacts[];
   /** The strategy the operator chose for its work, or `null` for the app default (and from an older daemon). */
   readonly strategy: string | null;
+  /** When its current process started (else its last one's): the "since" `Hold.earlier` is judged by. */
+  readonly process_started_ms: number | null;
 }
 
 /**
@@ -228,6 +271,13 @@ function name(v: unknown): SessionName | undefined {
       return isString(v["title"]) ? { rung: "claude_title", title: v["title"] } : undefined;
     case "first_message":
       return isString(v["text"]) ? { rung: "first_message", text: v["text"] } : undefined;
+    case "work": {
+      const plan = v["plan"];
+      const p = plan === null || plan === undefined ? null : isObject(plan) && isString(plan["uid"]) && isString(plan["title"]) ? { uid: plan["uid"], title: plan["title"] } : undefined;
+      return p !== undefined && optString(v["onto"]) && optNumber(v["pr"]) && isNumber(v["groups"]) && isNumber(v["open"])
+        ? { rung: "work", onto: nul(v["onto"]), pr: nul(v["pr"]), plan: p, groups: v["groups"], open: v["open"] }
+        : undefined;
+    }
     case "task":
       return isString(v["uid"]) && isString(v["title"]) && isNumber(v["more"])
         ? { rung: "task", uid: v["uid"], title: v["title"], more: v["more"] }
@@ -262,7 +312,9 @@ function name(v: unknown): SessionName | undefined {
 
 function toggle(v: unknown): ToggleFacts | undefined {
   if (!isObject(v) || !isString(v["name"]) || !isString(v["label"]) || !strings(v["roles"])) return undefined;
-  return { name: v["name"], label: v["label"], roles: v["roles"] };
+  const phases = v["phases"] === undefined ? [] : v["phases"];
+  if (!strings(phases)) return undefined;
+  return { name: v["name"], label: v["label"], roles: v["roles"], phases };
 }
 
 function strategy(v: unknown): StrategyFacts | null | undefined {
@@ -280,7 +332,9 @@ function strategy(v: unknown): StrategyFacts | null | undefined {
     return undefined;
   }
   const toggles = all(v["toggles"], toggle);
-  if (toggles === undefined || !optString(v["from"]) || !optString(v["from_session"])) return undefined;
+  if (toggles === undefined || !optString(v["from"]) || !optString(v["from_session"]) || !optString(v["self_approval"])) {
+    return undefined;
+  }
   return {
     name: v["name"],
     pinned: v["pinned"],
@@ -290,6 +344,7 @@ function strategy(v: unknown): StrategyFacts | null | undefined {
     toggles,
     repeated_rounds: v["repeated_rounds"],
     repeated_scope: v["repeated_scope"],
+    self_approval: v["self_approval"] ?? "refuse",
     from: v["from"] ?? "default",
     from_session: nul(v["from_session"]),
   };
@@ -323,10 +378,17 @@ function hold(v: unknown): Hold | undefined {
     !optString(v["onto"]) ||
     !optString(v["lead"]) ||
     !optNumber(v["pr"]) ||
-    !optNumber(v["review_rounds"])
+    !optNumber(v["review_rounds"]) ||
+    !optString(v["group"]) ||
+    !(v["group_agents"] === undefined || strings(v["group_agents"])) ||
+    !optNumber(v["touched_ms"]) ||
+    !(v["earlier"] === undefined || isBool(v["earlier"]))
   ) {
     return undefined;
   }
+  const lead = nul(v["lead"]);
+  const branch = nul(v["branch"]);
+  const group = isString(v["group"]) && v["group"] !== "" ? v["group"] : groupOf({ uid: v["uid"], lead, branch });
   return {
     uid: v["uid"],
     title: v["title"],
@@ -343,6 +405,10 @@ function hold(v: unknown): Hold | undefined {
     pr: nul(v["pr"]),
     waits_on: refs,
     review_rounds: v["review_rounds"] ?? 0,
+    group,
+    group_agents: (v["group_agents"] as string[] | undefined) ?? [],
+    touched_ms: nul(v["touched_ms"]),
+    earlier: (v["earlier"] as boolean | undefined) ?? false,
   };
 }
 
@@ -378,7 +444,7 @@ function agent(v: unknown): AgentFacts | undefined {
 }
 
 function card(v: unknown): SessionCard | undefined {
-  if (!isObject(v) || !optString(v["branch"]) || !optString(v["repo"]) || !optString(v["prompt"]) || !optString(v["strategy"])) return undefined;
+  if (!isObject(v) || !optString(v["branch"]) || !optString(v["repo"]) || !optString(v["prompt"]) || !optString(v["strategy"]) || !optNumber(v["process_started_ms"])) return undefined;
   const summary = decodeTimelineSummary(v["summary"]);
   const n = name(v["name"]);
   const holds = all(v["holds"], hold);
@@ -393,6 +459,7 @@ function card(v: unknown): SessionCard | undefined {
     holds,
     agents,
     strategy: nul(v["strategy"]),
+    process_started_ms: nul(v["process_started_ms"]),
   };
 }
 
@@ -438,6 +505,10 @@ export function sessionLabel(c: Pick<SessionCard, "name" | "summary">, time: (ms
       return n.title;
     case "first_message":
       return n.text;
+    case "work": {
+      const subject = n.onto !== null ? (n.pr !== null ? `${n.onto} (PR #${n.pr})` : n.onto) : n.plan !== null ? `Plan: ${n.plan.title}` : "Work";
+      return n.open > 0 ? `${subject} · ${n.open} of ${n.groups} groups open` : `${subject} · ${n.groups} groups`;
+    }
     case "task":
       return n.more > 0 ? `${n.title} +${n.more}` : n.title;
     case "prompt":

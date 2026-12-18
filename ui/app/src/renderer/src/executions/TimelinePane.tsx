@@ -18,6 +18,11 @@ import {
   journal,
   journalRows,
   lanesOf,
+  LANE_RANGES,
+  DEFAULT_LANE_RANGE,
+  FIRST_PAGE,
+  type LaneHold,
+  type LaneRange,
   machineDrawing,
   rawLines,
   rowShown,
@@ -349,26 +354,50 @@ export function SessionHistoryPanel({
   /** Why the last *Load older events* failed. */
   const [moreFailed, setMoreFailed] = useState<string | undefined>(undefined);
 
+  // The first paint is a short page of the newest events (`FIRST_PAGE`); *Load older events*, and
+  // Lanes when its range reaches past what is read, page back a whole page at a time. A refresh keeps
+  // the rows on screen until the new page arrives. Each open is timed with performance marks
+  // (`history:asked`, `history:answered`, `history:painted`), so its cost can be read in the app.
   const read = useCallback(async () => {
     const mine = ++asked.current;
     const now = Date.now();
-    setLoaded({ kind: "loading" });
+    setLoaded((was) => (was.kind === "loaded" ? was : { kind: "loading" }));
     setMoreFailed(undefined);
-    const a = await readSessionHistory(op, session);
+    performance.mark("history:asked");
+    const a = await readSessionHistory(op, session, FIRST_PAGE);
     if (mine !== asked.current) return;
+    performance.mark("history:answered");
+    painting.current = true;
     setOlder(a.ok ? a.value.older : null);
     setLoaded(a.ok ? { kind: "loaded", value: a.value.timeline, at: now } : { kind: "failed", message: a.error.message });
   }, [session]);
   useEffect(() => {
     void read();
   }, [read, reload]);
+  const painting = useRef(false);
+  useEffect(() => {
+    if (!painting.current || loaded.kind === "loading") return;
+    painting.current = false;
+    performance.mark("history:painted");
+    try {
+      performance.measure("history: open to first paint", "history:asked", "history:painted");
+      performance.measure("history: the read", "history:asked", "history:answered");
+    } catch {
+      // A mark was cleared: nothing to measure.
+    }
+  }, [loaded]);
 
-  const more = async (): Promise<void> => {
+  /** The cursor an older page is being read from: one read at a time. */
+  const reading = useRef<string | null>(null);
+  const more = useCallback(async (): Promise<void> => {
     if (loaded.kind !== "loaded" || loaded.value.next === null) return;
     const cursor = loaded.value.next;
+    if (reading.current === cursor) return;
+    reading.current = cursor;
     const mine = ++asked.current;
     setMoreFailed(undefined);
     const a = decodeSessionTimeline(await op(timelineOps.sessionNewest(session, cursor)));
+    if (reading.current === cursor) reading.current = null;
     if (mine !== asked.current) return;
     if (!a.ok) {
       setMoreFailed(a.error.message);
@@ -379,7 +408,7 @@ export function SessionHistoryPanel({
         ? { ...was, value: appendedSession(was.value, a.value) }
         : was,
     );
-  };
+  }, [loaded, session]);
 
   return (
     <Shown what={loaded} name="the session">
@@ -547,7 +576,19 @@ export function SessionHistory({
               </details>
             ))}
         {view === "lanes" && (
-          <LanesView rows={rows.filter((r) => rowShown(r, filter, task))} timeline={timeline} nowMs={nowMs} offsetMin={offsetMin} onTask={pickTask} onOpen={open} filter={filter} />
+          <LanesView
+            rows={rows.filter((r) => rowShown(r, filter, task))}
+            timeline={timeline}
+            nowMs={nowMs}
+            offsetMin={offsetMin}
+            onTask={pickTask}
+            onOpen={open}
+            filter={filter}
+            groups={card?.holds}
+            live={s.state === "live"}
+            session={s.session}
+            onOlder={onMore}
+          />
         )}
         {onMore !== undefined && (
           <button type="button" className="bar-button timeline-more" onClick={onMore}>
@@ -667,10 +708,19 @@ const LEGEND: readonly { readonly kind: string; readonly label: string; readonly
   { kind: "runs", label: "problem", alert: true },
 ];
 
+/** Each session's lane range, remembered for the window's life, as the view toggle is. */
+const LANE_RANGE_OF = new Map<string, LaneRange>();
+const RANGE_LABEL: Readonly<Record<LaneRange, string>> = { "6h": "6 hours", "24h": "24 hours", "3d": "3 days", all: "All" };
+
 /**
  * *Lanes*: a full-width axis with hour ticks and day bands, one lane per task, a legend, and a hover
  * card with each mark's sentence. Clicking a lane's name filters to its task; dragging over the
- * lanes selects a time range, whose events are shown as a journal below.
+ * lanes selects a time range, whose events are shown as a journal below, with *Zoom* to draw only it.
+ *
+ * A session's lanes (`groups` given) are drawn at a long session's scale: over the last 24 hours by
+ * default (6 hours, 3 days or all of it, remembered per session), grouped by the Work tree's groups,
+ * finished groups folded into one lane each (a click opens one), and finished tasks with nothing in
+ * the range left out and counted. `onOlder` is asked for while the range reaches past what is read.
  */
 function LanesView({
   rows,
@@ -680,6 +730,10 @@ function LanesView({
   onTask,
   onOpen,
   filter,
+  groups,
+  live = true,
+  session,
+  onOlder,
 }: {
   readonly rows: readonly JournalRow[];
   readonly timeline: SessionTimeline;
@@ -688,8 +742,24 @@ function LanesView({
   readonly onTask: (uid: string) => void;
   readonly onOpen: (link: RowLink) => void;
   readonly filter: JournalFilter;
+  /** The session's holds: group the lanes and draw a range. Absent: every lane, all of the time. */
+  readonly groups?: readonly LaneHold[] | undefined;
+  readonly live?: boolean;
+  /** Whose range is remembered. */
+  readonly session?: string;
+  /** Read the page before the oldest read; absent when there is none. */
+  readonly onOlder?: (() => void) | undefined;
 }): React.JSX.Element {
-  const l = lanesOf(rows, timeline.tasks, nowMs, offsetMin);
+  const ranged = groups !== undefined;
+  const [named, setNamedState] = useState<LaneRange>(() => (session === undefined ? DEFAULT_LANE_RANGE : (LANE_RANGE_OF.get(session) ?? DEFAULT_LANE_RANGE)));
+  const setNamed = (r: LaneRange): void => {
+    setNamedState(r);
+    setZoom(undefined);
+    if (session !== undefined) LANE_RANGE_OF.set(session, r);
+  };
+  const [zoom, setZoom] = useState<{ readonly from_ms: number; readonly to_ms: number } | undefined>(undefined);
+  const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
+  const l = lanesOf(rows, timeline.tasks, nowMs, offsetMin, ranged ? { range: zoom ?? named, live, groups, opened } : {});
   const span = l.end_ms - l.start_ms;
   const pct = (t: number): string => `${((t - l.start_ms) / span) * 100}%`;
   const [drag, setDrag] = useState<{ readonly from: number; readonly to: number } | undefined>(undefined);
@@ -699,8 +769,38 @@ function LanesView({
     return l.start_ms + Math.min(1, Math.max(0, (e.clientX - box.left) / Math.max(1, box.width))) * span;
   };
   const shownRange = drag ?? range;
+  // Older pages are read only while the range reaches past the oldest event read.
+  const oldestRead = timeline.events.reduce((m, e) => Math.min(m, e.at_ms), Number.POSITIVE_INFINITY);
+  const wantsOlder = ranged && onOlder !== undefined && (named === "all" || l.start_ms < oldestRead);
+  useEffect(() => {
+    if (wantsOlder) onOlder?.();
+  }, [wantsOlder, oldestRead, onOlder]);
   return (
     <div className="lanes">
+      {ranged && (
+        <div className="journal-controls lanes-range">
+          <Explained text={EXPLAIN.history.range}>
+            <span className="muted">Range</span>
+          </Explained>
+          <div className="segmented" role="radiogroup" aria-label="Range">
+            {LANE_RANGES.map((r) => (
+              <button key={r} type="button" role="radio" aria-checked={zoom === undefined && named === r} className="bar-button" data-active={zoom === undefined && named === r ? "true" : undefined} onClick={() => setNamed(r)}>
+                {RANGE_LABEL[r]}
+              </button>
+            ))}
+          </div>
+          {zoom !== undefined && (
+            <button type="button" className="bar-button" onClick={() => setZoom(undefined)}>
+              Zoomed: {hhmm(zoom.from_ms, offsetMin)}–{hhmm(zoom.to_ms, offsetMin)} ×
+            </button>
+          )}
+          {l.outside > 0 && (
+            <Explained text={EXPLAIN.history.outside(l.outside)}>
+              <span className="muted">{l.outside} outside</span>
+            </Explained>
+          )}
+        </div>
+      )}
       <ul className="lanes-legend" aria-label="Legend">
         {LEGEND.map((m) => (
           <li key={m.label}>
@@ -728,15 +828,31 @@ function LanesView({
           ))}
         </div>
         {l.lanes.map((lane) => (
-          <div key={lane.uid ?? "(session)"} className="lanes-row">
+          <div key={lane.key} className="lanes-row" data-folded={lane.folded !== null || undefined}>
             <button
               type="button"
               className="lanes-label"
               data-held={lane.held || undefined}
-              disabled={lane.uid === null}
-              onClick={() => lane.uid !== null && onTask(lane.uid)}
+              disabled={lane.uid === null && lane.folded === null}
+              aria-expanded={lane.folded === null ? undefined : false}
+              onClick={() => {
+                if (lane.folded !== null && lane.group !== null) {
+                  const g = lane.group;
+                  setOpened((was) => new Set(was).add(g));
+                } else if (lane.uid !== null) onTask(lane.uid);
+              }}
             >
-              {lane.title}
+              {lane.folded !== null ? (
+                <Explained text={EXPLAIN.history.folded(lane.folded.landed, lane.folded.titles)} focusable={false}>
+                  {lane.title}
+                </Explained>
+              ) : lane.uid !== null ? (
+                <Explained text={EXPLAIN.history.lane(lane.title)} focusable={false}>
+                  {lane.title}
+                </Explained>
+              ) : (
+                lane.title
+              )}
             </button>
             <div
               className="lanes-track"
@@ -772,12 +888,32 @@ function LanesView({
           </div>
         ))}
       </div>
+      {l.hidden > 0 && (
+        <p className="muted lanes-hidden">
+          <Explained text={EXPLAIN.history.hiddenLanes(l.hidden)}>
+            {l.hidden} finished task{l.hidden === 1 ? "" : "s"} with nothing in this range
+          </Explained>
+        </p>
+      )}
       {range !== undefined && (
         <div className="lanes-selection">
           <div className="journal-controls">
             <strong>
               {hhmm(Math.min(range.from, range.to), offsetMin)}–{hhmm(Math.max(range.from, range.to), offsetMin)}
             </strong>
+            {ranged && (
+              <button
+                type="button"
+                className="bar-button"
+                aria-description={EXPLAIN.history.zoom}
+                onClick={() => {
+                  setZoom({ from_ms: Math.min(range.from, range.to), to_ms: Math.max(range.from, range.to) });
+                  setRange(undefined);
+                }}
+              >
+                Zoom
+              </button>
+            )}
             <button type="button" className="bar-button" onClick={() => setRange(undefined)}>
               Clear
             </button>

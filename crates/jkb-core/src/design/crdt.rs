@@ -711,6 +711,31 @@ impl Crdt {
         Ok(out)
     }
 
+    /// The ids of the deleted characters between span `uid`'s anchors — every tombstone whose place
+    /// is inside its range, its edges included — whoever deleted them and whenever. What a passage
+    /// approved whole lets go besides the words it shows ([`super::self_approval`]): a principal who
+    /// only deleted words in it is one of its authors. A tombstone just outside an edge, at the
+    /// same offset, counts too, which errs toward counting an author, never toward missing one.
+    ///
+    /// # Errors
+    /// A document past what UTF-16 offsets address.
+    pub fn removed_within(&self, uid: &str) -> Result<IdSet> {
+        let mut out = IdSet::new();
+        let Some((start, end)) = self.range(uid) else {
+            return Ok(out);
+        };
+        let all = Snapshot::new(self.doc.transact().state_vector(), IdSet::new());
+        for chunk in self.chunks(&all)? {
+            if chunk.kind != PieceKind::Removed || chunk.at < start || chunk.at > end {
+                continue;
+            }
+            if let Some(first) = chunk.first {
+                out.insert(first, utf16_len(&chunk.text)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// The words an attestation names ([`Crdt::attest`]): every id its state vector covers that it
     /// does not count deleted.
     #[must_use]

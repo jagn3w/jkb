@@ -260,20 +260,33 @@ pub fn serializer_for(conn: &Connection, item: ItemId) -> Result<Option<String>>
     let Some(bound) = get(conn, item)? else {
         return Ok(None);
     };
-    let Some(path) = file_of(conn, &bound.uri)? else {
+    serializer_of_uri(conn, &bound.uri, bound.serializer)
+}
+
+/// [`serializer_for`] a binding `uri` carrying its own `serializer` override (or none), before any
+/// item is bound to it: what `task::create` asks of the binding a new task is about to get.
+///
+/// # Errors
+/// Returns an error if a read fails.
+pub fn serializer_of_uri(
+    conn: &Connection,
+    uri: &str,
+    serializer: Option<String>,
+) -> Result<Option<String>> {
+    let Some(path) = file_of(conn, uri)? else {
         return Ok(None);
     };
-    if let Some(own) = bound.serializer {
+    if let Some(own) = serializer {
         return Ok(Some(own));
     }
-    if bound.uri.strip_prefix("file://") == Some(path.as_str()) {
-        if let Some(journal) = crate::sync_state::get(conn, &bound.uri)? {
+    if uri.strip_prefix("file://") == Some(path.as_str()) {
+        if let Some(journal) = crate::sync_state::get(conn, uri)? {
             return Ok(Some(journal.serializer));
         }
     }
     // A `#<local id>` binding is a multi-item serializer's, so between two mounts over its directory the
     // `tasks` one owns it.
-    let prefer = (bound.uri.strip_prefix("file://") != Some(path.as_str())).then_some("tasks");
+    let prefer = (uri.strip_prefix("file://") != Some(path.as_str())).then_some("tasks");
     Ok(
         crate::mount::covering(conn, std::path::Path::new(&path), prefer)?
             .map(|(_, m)| m.serializer),

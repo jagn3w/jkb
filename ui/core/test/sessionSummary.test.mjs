@@ -9,6 +9,7 @@ import {
   decodeExecDescription,
   decodeSessionStrategy,
   decodeSessionSummaries,
+  groupOf,
   decodeStrategies,
   execOps,
   ROLE_FROM_CONTAINER_DEFAULT,
@@ -252,4 +253,64 @@ test("the operator's name, Claude's title and the first message are rungs of the
 test("session.rename names the session; an empty name clears it", () => {
   assert.deepEqual(sessionRenameOp(S1, "Parser work"), { op: "session.rename", session: S1, name: "Parser work" });
   assert.deepEqual(sessionRenameOp(S1, ""), { op: "session.rename", session: S1, name: "" });
+});
+
+test("a strategy's phase-valued toggle and its self-approval are decoded; an older daemon's read as none and refuse", () => {
+  const older = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [card] }));
+  assert.ok(older.ok, JSON.stringify(older));
+  const s = older.value[0].holds[0].strategy;
+  assert.deepEqual(s.toggles.map((t) => t.phases), [[], []], "an older daemon sends no phases");
+  assert.equal(s.self_approval, "refuse", "an older daemon enforced refuse");
+  const newer = {
+    ...strategy,
+    toggles: [...strategy.toggles, { name: "edits_design", label: "edits designs", roles: ["operator", "coordinator"], phases: ["design_review"] }],
+    self_approval: "mark",
+  };
+  const d = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ ...card.holds[0], strategy: newer }] }] }));
+  assert.ok(d.ok, JSON.stringify(d));
+  const t = d.value[0].holds[0].strategy;
+  assert.deepEqual(t.toggles[2].phases, ["design_review"]);
+  assert.equal(t.self_approval, "mark");
+  const bad = { ...newer, toggles: [{ ...newer.toggles[2], phases: "design_review" }] };
+  assert.equal(
+    decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ ...card.holds[0], strategy: bad }] }] })).value?.[0]?.holds?.[0]?.strategy ?? "refused",
+    "refused",
+  );
+});
+
+test("a hold's group and its lead's agents decode, derived by Rust's rule from an older daemon", () => {
+  const withGroup = decodeSessionSummaries(
+    ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ ...card.holds[0], lead: "task:lead", group: "lead:task:lead", group_agents: ["impl-1"] }] }] }),
+  );
+  assert.ok(withGroup.ok, JSON.stringify(withGroup));
+  assert.deepEqual([withGroup.value[0].holds[0].group, withGroup.value[0].holds[0].group_agents], ["lead:task:lead", ["impl-1"]]);
+  const older = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [card] }));
+  assert.ok(older.ok);
+  assert.deepEqual(older.value[0].holds.map((h) => [h.group, h.group_agents]), [["task:task:a", []], ["task:task:b", []]], "no group sent: the same rule, no agents");
+  const leadOnly = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ ...card.holds[0], lead: "task:l", branch: "b" }] }] }));
+  assert.equal(leadOnly.value[0].holds[0].group, "lead:task:l");
+  assert.equal(groupOf({ uid: "u", lead: null, branch: "b" }), "branch:b");
+  assert.equal(decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ ...card.holds[0], group_agents: "x" }] }] })).ok, false);
+  // Earlier work, as Rust judged it, and the process start it was judged by; false and null from an older daemon.
+  assert.deepEqual([older.value[0].holds[0].earlier, older.value[0].holds[0].touched_ms, older.value[0].process_started_ms], [false, null, null]);
+  const judged = decodeSessionSummaries(
+    ok({ result: "session_summaries", sessions: [{ ...card, process_started_ms: 7, holds: [{ ...card.holds[0], earlier: true, touched_ms: 3 }] }] }),
+  );
+  assert.ok(judged.ok);
+  assert.deepEqual([judged.value[0].holds[0].earlier, judged.value[0].holds[0].touched_ms, judged.value[0].process_started_ms], [true, 3, 7]);
+  assert.equal(decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, holds: [{ ...card.holds[0], earlier: "yes" }] }] })).ok, false);
+});
+
+test("the work rung decodes and is spelled as Rust spells it", () => {
+  const work = { rung: "work", onto: "fleet/batch", pr: 87, plan: { uid: "plan:p", title: "Sessions feedback" }, groups: 5, open: 2 };
+  const d = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, name: work }] }));
+  assert.ok(d.ok, JSON.stringify(d));
+  assert.deepEqual(d.value[0].name, work);
+  const label = (name) => sessionLabel({ name, summary }, () => "");
+  assert.equal(label(work), "fleet/batch (PR #87) · 2 of 5 groups open");
+  assert.equal(label({ ...work, pr: null, open: 0 }), "fleet/batch · 5 groups");
+  assert.equal(label({ ...work, onto: null, pr: null }), "Plan: Sessions feedback · 2 of 5 groups open");
+  const bare = decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, name: { rung: "work", onto: null, pr: null, plan: null, groups: 2, open: 2 } }] }));
+  assert.ok(bare.ok);
+  assert.equal(decodeSessionSummaries(ok({ result: "session_summaries", sessions: [{ ...card, name: { ...work, groups: "5" } }] })).ok, false);
 });
