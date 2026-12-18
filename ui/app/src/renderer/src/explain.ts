@@ -240,6 +240,8 @@ export const EXPLAIN = {
       `A finished group, folded into one lane with all its events: ${count(landed, "task", "tasks")} finished. ${titles.join("; ")}. Click to show a lane for each.`,
     zoom: "Shows only the time range you selected, across the whole width.",
     lane: (title: string) => `${title}${/[.!?)]$/.test(title) ? "" : "."} Click to show only this task's events.`,
+    /** The strip's chip for the task shown alone when this session does not hold it. */
+    filtered: (title: string) => `Showing only the events of ${title}${/[.!?)]$/.test(title) ? "" : "."} Click to show every task's events again.`,
     chips: {
       moves: "A task moving between steps or statuses, and the session claiming tasks.",
       reviews: "Review rounds recorded on a task, and reviews waived.",
