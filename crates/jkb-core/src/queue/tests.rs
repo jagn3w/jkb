@@ -7,7 +7,7 @@ use proptest::prelude::*;
 
 use jkb_types::{EdgeType, ItemId, TaskStatus};
 
-use super::order::{self, assign_keys, interleave, is_key, key_between, merge, spread};
+use super::order::{self, assign_keys, is_key, key_between, merge, spread};
 use super::{
     accept, move_to, pin, prompt, propose, reject, show, show_all, unpin, ProposedEntry, Scope,
     StaleWhy,
@@ -641,31 +641,71 @@ fn key_strategy() -> impl Strategy<Value = String> {
     "[0-9A-Za-z]{0,5}[1-9A-Za-z]"
 }
 
-/// Repo orders over disjoint uids, and slots drawn from them (some stale, some repeated, some of
-/// entries no repo holds).
-/// Repo orders, and stored global slots `(uid, repo)`.
-type World = (BTreeMap<String, Vec<String>>, Vec<(String, String)>);
+/// Repo orders (each a shuffle of its own uids), and the stored global entries: some of the listed
+/// uids, and one no repo lists, each with a distinct key and a random pin.
+type World = (BTreeMap<String, Vec<String>>, Vec<order::GlobalEntry>);
 
 fn world_strategy() -> impl Strategy<Value = World> {
-    prop::collection::vec(0usize..6, 1..4).prop_flat_map(|sizes| {
-        let repos: BTreeMap<String, Vec<String>> = sizes
-            .iter()
-            .enumerate()
-            .map(|(r, n)| {
-                (
-                    format!("r{r}"),
-                    (0..*n).map(|i| format!("r{r}-{i}")).collect(),
-                )
-            })
-            .collect();
-        let pool: Vec<(String, String)> = repos
-            .iter()
-            .flat_map(|(r, o)| o.iter().map(move |u| (u.clone(), r.clone())))
-            .chain(std::iter::once(("gone".to_owned(), "r0".to_owned())))
-            .collect();
-        let slots = prop::collection::vec(prop::sample::select(pool), 0..12);
-        (Just(repos), slots)
-    })
+    prop::collection::vec(0usize..6, 1..4)
+        .prop_flat_map(|sizes| {
+            sizes
+                .iter()
+                .enumerate()
+                .map(|(r, n)| {
+                    Just((0..*n).map(|i| format!("r{r}-{i}")).collect::<Vec<_>>()).prop_shuffle()
+                })
+                .collect::<Vec<_>>()
+        })
+        .prop_flat_map(|orders| {
+            let repos: BTreeMap<String, Vec<String>> = orders
+                .into_iter()
+                .enumerate()
+                .map(|(r, o)| (format!("r{r}"), o))
+                .collect();
+            let n = repos.values().map(Vec::len).sum::<usize>() + 1;
+            (
+                Just(repos),
+                prop::collection::vec((any::<bool>(), any::<bool>(), 0u32..1000), n),
+            )
+        })
+        .prop_map(|(repos, picks)| {
+            let pool: Vec<String> = repos
+                .values()
+                .flatten()
+                .cloned()
+                .chain(std::iter::once("gone".to_owned()))
+                .collect();
+            let mut chosen: Vec<(u32, usize, bool)> = picks
+                .iter()
+                .enumerate()
+                .filter(|(_, (stored, _, _))| *stored)
+                .map(|(i, (_, pinned, rank))| (*rank, i, *pinned))
+                .collect();
+            chosen.sort_unstable();
+            let keys = spread(chosen.len());
+            let stored = chosen
+                .into_iter()
+                .zip(keys)
+                .map(|((_, i, pinned), key)| order::GlobalEntry {
+                    uid: pool[i].clone(),
+                    key,
+                    pinned,
+                })
+                .collect();
+            (repos, stored)
+        })
+}
+
+/// Whether every pin of repo `repo` has a key above the pins its repo ranks before it: no pin of
+/// that repo can be moved by another.
+fn pins_in_key_order(world: &World, repo: &str) -> bool {
+    let (repos, stored) = world;
+    let keys: Vec<&str> = repos[repo]
+        .iter()
+        .filter_map(|u| stored.iter().find(|e| &e.uid == u && e.pinned))
+        .map(|e| e.key.as_str())
+        .collect();
+    keys.windows(2).all(|w| w[0] < w[1])
 }
 
 proptest! {
@@ -702,30 +742,66 @@ proptest! {
         }
     }
 
-    /// The global order, restricted to any one repo, is that repo's order, and it holds every
-    /// entry of every repo once — whatever the stored slots say.
+    /// The global order lists every entry of every repo exactly once; restricted to any repo it is
+    /// that repo's order; two pinned entries of different repos, neither moved by a pin of its own
+    /// repo, keep their key order; and deriving it again from the keys a write stores
+    /// (`materialize`) gives the same order.
     #[test]
-    fn the_interleaving_keeps_every_repos_order((repos, slots) in world_strategy()) {
-        let placed = interleave(&slots, &repos);
-        let all: Vec<&String> = placed.iter().map(|p| &p.uid).collect();
+    fn the_global_order_keeps_repo_orders_and_pins_and_is_a_fixpoint(world in world_strategy()) {
+        let (repos, stored) = &world;
+        let out = order::global_order(stored, repos);
+        let all: Vec<&String> = out.iter().map(|(u, _)| u).collect();
         let unique: HashSet<&String> = all.iter().copied().collect();
         prop_assert_eq!(unique.len(), all.len());
         prop_assert_eq!(all.len(), repos.values().map(Vec::len).sum::<usize>());
-        for (r, o) in &repos {
-            let mine: Vec<String> = placed.iter().filter(|p| &p.repo == r).map(|p| p.uid.clone()).collect();
+        for (r, o) in repos {
+            let mine: Vec<String> = out.iter().filter(|(_, rr)| rr == r).map(|(u, _)| u.clone()).collect();
             prop_assert_eq!(&mine, o);
         }
-        let named: Vec<(String, String)> = placed.iter().map(|p| (p.uid.clone(), p.repo.clone())).collect();
-        prop_assert!(order::breaks_repo_order(&named, &repos).is_none());
+        prop_assert!(order::breaks_repo_order(&out, repos).is_none());
+
+        let at = |uid: &str| out.iter().position(|(u, _)| u == uid).unwrap();
+        let repo_of = |uid: &str| out.iter().find(|(u, _)| u == uid).map(|(_, r)| r.clone()).unwrap();
+        let pins: Vec<&order::GlobalEntry> = stored
+            .iter()
+            .filter(|e| e.pinned && repos.values().any(|o| o.contains(&e.uid)))
+            .collect();
+        for p in &pins {
+            for q in &pins {
+                let (rp, rq) = (repo_of(&p.uid), repo_of(&q.uid));
+                if rp != rq && p.key < q.key && pins_in_key_order(&world, &rp) && pins_in_key_order(&world, &rq) {
+                    prop_assert!(at(&p.uid) < at(&q.uid), "{} before {}: {out:?}", p.uid, q.uid);
+                }
+            }
+        }
+
+        let existing: Vec<Option<String>> = out
+            .iter()
+            .map(|(u, _)| stored.iter().find(|e| &e.uid == u).map(|e| e.key.clone()))
+            .collect();
+        let keys = order::materialize(&existing);
+        prop_assert!(keys.windows(2).all(|w| w[0] < w[1]), "{keys:?}");
+        let again: Vec<order::GlobalEntry> = out
+            .iter()
+            .zip(keys)
+            .map(|((u, _), key)| order::GlobalEntry {
+                uid: u.clone(),
+                key,
+                pinned: stored.iter().any(|e| &e.uid == u && e.pinned),
+            })
+            .collect();
+        prop_assert_eq!(order::global_order(&again, repos), out);
     }
 
-    /// A global merge, refilled, keeps the invariant too: what accept stores.
+    /// The order accept stores: a merge with the pins in place, given spread keys and passed through
+    /// the global order, keeps every repo's order.
     #[test]
-    fn a_refilled_global_merge_keeps_every_repos_order(
-        (repos, _) in world_strategy(),
+    fn a_merged_global_order_keeps_every_repos_order(
+        world in world_strategy(),
         pins in prop::collection::vec(any::<bool>(), 0..20),
         shuffle in Just(()).prop_perturb(|(), mut rng| rng.next_u64()),
     ) {
+        let (repos, _) = &world;
         let flat: Vec<(String, String)> = repos.iter().flat_map(|(r, o)| o.iter().map(move |u| (u.clone(), r.clone()))).collect();
         let cur: Vec<(String, bool)> = flat.iter().enumerate().map(|(i, (u, _))| (u.clone(), pins.get(i).copied().unwrap_or(false))).collect();
         let mut proposal: Vec<String> = flat.iter().map(|(u, _)| u.clone()).collect();
@@ -738,14 +814,17 @@ proptest! {
             }
         }
         let perm = merge(&cur, &proposal);
-        let slots: Vec<(String, String)> = perm.iter().map(|&i| flat[i].clone()).collect();
-        let placed = interleave(&slots, &repos);
-        for (r, o) in &repos {
-            let mine: Vec<String> = placed.iter().filter(|p| &p.repo == r).map(|p| p.uid.clone()).collect();
+        let stored: Vec<order::GlobalEntry> = perm
+            .iter()
+            .zip(spread(perm.len()))
+            .map(|(&i, key)| order::GlobalEntry { uid: cur[i].0.clone(), key, pinned: cur[i].1 })
+            .collect();
+        let out = order::global_order(&stored, repos);
+        for (r, o) in repos {
+            let mine: Vec<String> = out.iter().filter(|(_, rr)| rr == r).map(|(u, _)| u.clone()).collect();
             prop_assert_eq!(&mine, o);
         }
-        prop_assert_eq!(placed.len(), flat.len());
-        prop_assert!(placed.iter().all(|p| p.slot.is_some()), "every merged entry is placed");
+        prop_assert_eq!(out.len(), flat.len());
     }
 }
 
@@ -990,4 +1069,192 @@ fn a_global_write_that_positions_a_new_entry_leaves_it_new() {
     assert_eq!(entry_of(&g, &a2).moved_from, None, "new: it had no place");
     assert!(entry_of(&g, &a1).moved_from.is_some());
     assert!(!g.stale, "{:?}", g.stale_because);
+}
+
+/// The stored keys of `scope`'s queue, by uid.
+fn stored_keys(db: &Db, scope: &Scope) -> BTreeMap<String, String> {
+    let s: super::Stored = serde_json::from_str(&metadata(db, scope).unwrap()).unwrap();
+    s.entries.into_iter().map(|(u, e)| (u, e.key)).collect()
+}
+
+fn pin_now(db: &Db, scope: Scope, uid: &str) -> super::QueueView {
+    let v = view(db, scope.clone());
+    let uid = uid.to_owned();
+    db.write_txn("t", move |c, m| pin(c, m, &scope, &uid, v.seq))
+        .unwrap()
+}
+
+fn move_now(db: &Db, scope: Scope, uid: &str, to: usize) -> super::QueueView {
+    let v = view(db, scope.clone());
+    let uid = uid.to_owned();
+    db.write_txn("t", move |c, m| move_to(c, m, &scope, &uid, to, v.seq))
+        .unwrap()
+}
+
+/// Round 1's twin in a repo's queue: a move past entries never stored reads back moved.
+#[test]
+fn a_repo_move_past_unpositioned_entries_reads_back_moved() {
+    let db = db();
+    let (_, p1, _) = plan_in(&db, "app", "One", 0);
+    let (_, p2, _) = plan_in(&db, "app", "Two", 0);
+    let (_, p3, _) = plan_in(&db, "app", "Three", 0);
+    let moved = move_now(&db, repo("app"), &p3, 1);
+    assert_eq!(uids(&moved), vec![p1.clone(), p3.clone(), p2.clone()]);
+    assert_eq!(uids(&view(&db, repo("app"))), vec![p1, p3, p2]);
+}
+
+/// Round 3: new work a repo ranks ahead of a globally pinned entry goes just before it, takes no
+/// pin, reads new, and the pin stays on the entry the operator pinned.
+#[test]
+fn a_new_entry_ranked_ahead_of_a_global_pin_goes_just_before_it() {
+    let db = db();
+    let (_, a1, _) = plan_in(&db, "app", "A1", 0);
+    let (_, w1, _) = plan_in(&db, "web", "W1", 0);
+    accept_now(&db, repo("app"), &[&a1]);
+    accept_now(&db, Scope::Global, &[&a1, &w1]);
+    let g = pin_now(&db, Scope::Global, &a1);
+    let a1_moved = entry_of(&g, &a1).moved_from;
+    let (_, a0, _) = plan_in(&db, "app", "A0", 0);
+    accept_now(&db, repo("app"), &[&a0, &a1]);
+
+    let g = view(&db, Scope::Global);
+    assert_eq!(uids(&g), vec![a0.clone(), a1.clone(), w1.clone()]);
+    let e0 = entry_of(&g, &a0);
+    assert!(!e0.pinned, "the pin is a1's, not its place's");
+    assert!(e0.unranked);
+    assert_eq!(e0.moved_from, None);
+    assert!(g.stale);
+    assert!(g
+        .stale_because
+        .iter()
+        .any(|r| r.uid == a0 && r.why == StaleWhy::Added));
+    let e1 = entry_of(&g, &a1);
+    assert!(e1.pinned);
+    assert_eq!(e1.moved_from, a1_moved, "a1 keeps its own moved_from");
+
+    let g = accept_now(&db, Scope::Global, &[&a0, &a1, &w1]);
+    assert_eq!(entry_of(&g, &a0).moved_from, None, "a0 was new");
+    assert!(entry_of(&g, &a1).pinned);
+}
+
+/// From global [a1, w1, a2] with `pins`, app reorders to [a2, a1]: the global order it reads, and
+/// which entries are pinned.
+fn reorder_under_pins(pins: &[&str]) -> (Vec<String>, Vec<String>, BTreeMap<&'static str, String>) {
+    let db = db();
+    let (_, a1, _) = plan_in(&db, "app", "A1", 0);
+    let (_, a2, _) = plan_in(&db, "app", "A2", 0);
+    let (_, w1, _) = plan_in(&db, "web", "W1", 0);
+    let names: BTreeMap<&'static str, String> =
+        [("a1", a1.clone()), ("a2", a2.clone()), ("w1", w1.clone())].into();
+    accept_now(&db, repo("app"), &[&a1, &a2]);
+    let g = accept_now(&db, Scope::Global, &[&a1, &w1, &a2]);
+    assert_eq!(uids(&g), vec![a1.clone(), w1.clone(), a2.clone()]);
+    for p in pins {
+        pin_now(&db, Scope::Global, &names[p]);
+    }
+    move_now(&db, repo("app"), &a2, 0);
+    let g = view(&db, Scope::Global);
+    for uid in [&a1, &a2] {
+        assert!(
+            g.stale_because
+                .iter()
+                .any(|r| &r.uid == uid && r.why == StaleWhy::Reordered),
+            "{uid} is reordered: {:?}",
+            g.stale_because
+        );
+    }
+    let pinned = g
+        .entries
+        .iter()
+        .filter(|e| e.pinned)
+        .map(|e| e.uid.clone())
+        .collect();
+    (uids(&g), pinned, names)
+}
+
+/// A repo reorder moves a globally pinned entry only as far as its repo's order forces, and the
+/// unpinned entries keep the repo's turns.
+#[test]
+fn a_repo_reorder_moves_a_pin_only_as_far_as_forced() {
+    let name = |n: &BTreeMap<&'static str, String>, xs: &[&str]| -> Vec<String> {
+        xs.iter().map(|x| n[x].clone()).collect()
+    };
+    let (order, pinned, n) = reorder_under_pins(&["a1"]);
+    assert_eq!(
+        order,
+        name(&n, &["a2", "a1", "w1"]),
+        "a2 goes just before the pinned a1"
+    );
+    assert_eq!(pinned, name(&n, &["a1"]));
+    let (order, pinned, n) = reorder_under_pins(&[]);
+    assert_eq!(
+        order,
+        name(&n, &["a2", "w1", "a1"]),
+        "unpinned: the repo's turns are kept"
+    );
+    assert!(pinned.is_empty());
+    let (order, pinned, n) = reorder_under_pins(&["a2"]);
+    assert_eq!(
+        order,
+        name(&n, &["w1", "a2", "a1"]),
+        "a1 goes just after the pinned a2"
+    );
+    assert_eq!(pinned, name(&n, &["a2"]));
+    let (order, pinned, n) = reorder_under_pins(&["a1", "a2"]);
+    assert_eq!(
+        order,
+        name(&n, &["a2", "a1", "w1"]),
+        "a2 goes just before a1"
+    );
+    assert_eq!(pinned, name(&n, &["a2", "a1"]), "both stay pinned");
+}
+
+/// A global entry's reason, `moved_from` and pin stay with its uid when its repo reorders.
+#[test]
+fn attributes_follow_the_uid_through_a_repo_reorder() {
+    let db = db();
+    let (_, a1, _) = plan_in(&db, "app", "A1", 0);
+    let (_, a2, _) = plan_in(&db, "app", "A2", 0);
+    let (_, w1, _) = plan_in(&db, "web", "W1", 0);
+    accept_now(&db, repo("app"), &[&a1, &a2]);
+    accept_now(&db, Scope::Global, &[&a1, &w1, &a2]);
+    move_now(&db, Scope::Global, &w1, 0);
+    pin_now(&db, Scope::Global, &a2);
+    let attrs = |g: &super::QueueView| -> BTreeMap<String, (String, Option<usize>, bool)> {
+        g.entries
+            .iter()
+            .map(|e| (e.uid.clone(), (e.reason.clone(), e.moved_from, e.pinned)))
+            .collect()
+    };
+    let before = attrs(&view(&db, Scope::Global));
+    assert!(before[&w1].2 && before[&w1].1 == Some(1), "{before:?}");
+    assert!(before[&a2].2);
+    move_now(&db, repo("app"), &a2, 0);
+    let g = view(&db, Scope::Global);
+    assert_eq!(uids(&g)[..2], [w1.clone(), a2.clone()], "{:?}", uids(&g));
+    let after = attrs(&g);
+    for uid in [&a1, &w1] {
+        assert_eq!(after[uid], before[uid], "{uid}'s attributes are its own");
+    }
+    // a2's reason is the global one it was given; the repo move did not touch the global queue.
+    assert_eq!(after[&a2], before[&a2]);
+}
+
+/// A global move in a consistent queue rewrites the moved entry's key alone.
+#[test]
+fn a_global_move_rewrites_one_key() {
+    let db = db();
+    let (_, a1, _) = plan_in(&db, "app", "A1", 0);
+    let (_, a2, _) = plan_in(&db, "app", "A2", 0);
+    let (_, w1, _) = plan_in(&db, "web", "W1", 0);
+    accept_now(&db, repo("app"), &[&a1, &a2]);
+    accept_now(&db, Scope::Global, &[&a1, &w1, &a2]);
+    let before = stored_keys(&db, &Scope::Global);
+    let g = move_now(&db, Scope::Global, &w1, 2);
+    assert_eq!(uids(&g), vec![a1.clone(), a2.clone(), w1.clone()]);
+    let after = stored_keys(&db, &Scope::Global);
+    assert_eq!(before[&a1], after[&a1]);
+    assert_eq!(before[&a2], after[&a2]);
+    assert_ne!(before[&w1], after[&w1]);
+    assert_eq!(uids(&view(&db, Scope::Global)), vec![a1, a2, w1]);
 }

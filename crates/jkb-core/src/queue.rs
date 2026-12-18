@@ -22,9 +22,13 @@
 //!   machine is shown as a **stub**, never dropped. One whose item is here but no longer rankable
 //!   (landed, archived, retired) is dropped from the answer, and from the stored order at the next
 //!   write.
-//! - The global queue stores only the **interleaving**: which repo's next entry comes next
-//!   ([`order::interleave`]). Restricted to any one repo, the global order is that repo's order; a
-//!   global move that would reorder two entries of one repo is refused, naming the repo's queue.
+//! - The global queue stores its own **entries**; their keys give the interleaving, and each repo's
+//!   order is imposed on them when the queue is read ([`order::global_order`]). Restricted to any
+//!   one repo, the global order is that repo's order; a global move that would reorder two entries
+//!   of one repo is refused, naming the repo's queue. A global pin or move belongs to the entry: a
+//!   repo reorder moves a pinned entry only as far as the repo's order forces.
+//! - Every attribute of an entry (its pin, what moved, its reason) is read by its uid, never by its
+//!   position, and a position key says only where it sits.
 //!
 //! **Re-rank trigger.** Staleness is derived on every read — an entry added or gone, or an entry's
 //! unfinished-task count changed since the last accept — so no writer elsewhere has to tell the queue.
@@ -527,7 +531,7 @@ fn repo_view(world: &World, repo: &str) -> QueueView {
     }
     let ranking = Ranking::of(stored);
     for e in &mut entries {
-        e.unranked = !ranking.placed(&e.uid, e.pinned);
+        e.unranked = !ranking.placed(&e.uid);
     }
     let because = staleness(stored, &entries, None);
     for (i, e) in entries.iter_mut().enumerate() {
@@ -635,23 +639,29 @@ fn repo_views(world: &World) -> BTreeMap<String, QueueView> {
 /// `unranked`, accept's `moved_from` (through `unranked`), and [`staleness`]'s added and gone.
 struct Ranking<'a> {
     accepted: HashSet<&'a str>,
+    entries: &'a BTreeMap<String, StoredEntry>,
 }
 
 impl<'a> Ranking<'a> {
     fn of(stored: &'a Stored) -> Self {
         let accepted = stored.accepted.as_ref().map_or_else(HashSet::new, |a| {
-            if a.order.is_empty() {
-                // Written before the accepted order was kept: the counts it saw name its entries.
-                a.seen.keys().map(String::as_str).collect()
-            } else {
-                a.order.iter().map(String::as_str).collect()
-            }
+            a.order.iter().map(String::as_str).collect()
         });
-        Self { accepted }
+        Self {
+            accepted,
+            entries: &stored.entries,
+        }
     }
 
-    fn placed(&self, uid: &str, pinned: bool) -> bool {
-        pinned || self.accepted.contains(uid)
+    /// Whether `uid` is placed: in the last accept's order, or pinned in the stored entries. Both
+    /// read by uid; nothing about the view's positions enters it.
+    fn placed(&self, uid: &str) -> bool {
+        self.accepted.contains(uid) || self.pinned(uid)
+    }
+
+    /// Whether the operator pinned `uid`.
+    fn pinned(&self, uid: &str) -> bool {
+        self.entries.get(uid).is_some_and(|s| s.pinned)
     }
 }
 
@@ -726,16 +736,24 @@ fn staleness(
     because
 }
 
-/// The global queue as it reads now: the stored interleaving over every repo's order now.
+/// The global queue's stored entries, as [`order::global_order`] reads them.
+fn global_entries(stored: &Stored) -> Vec<order::GlobalEntry> {
+    stored
+        .entries
+        .iter()
+        .map(|(uid, s)| order::GlobalEntry {
+            uid: uid.clone(),
+            key: s.key.clone(),
+            pinned: s.pinned,
+        })
+        .collect()
+}
+
+/// The global queue as it reads now: its stored entries, with every repo's order now imposed.
 fn global_view(world: &World, views: &BTreeMap<String, QueueView>) -> QueueView {
     let stored = &world.global;
     let orders = repo_orders(views);
-    let slots_sorted = sorted(&stored.entries);
-    let slots: Vec<(String, String)> = slots_sorted
-        .iter()
-        .map(|(uid, s)| ((*uid).clone(), s.repo.clone()))
-        .collect();
-    let placed = order::interleave(&slots, &orders);
+    let placed = order::global_order(&global_entries(stored), &orders);
     let ranking = Ranking::of(stored);
     let by_uid: HashMap<&str, &ViewEntry> = views
         .values()
@@ -743,21 +761,17 @@ fn global_view(world: &World, views: &BTreeMap<String, QueueView>) -> QueueView 
         .map(|e| (e.uid.as_str(), e))
         .collect();
     let mut entries = Vec::new();
-    for p in &placed {
-        let Some(base) = by_uid.get(p.uid.as_str()) else {
+    for (uid, _) in &placed {
+        let Some(base) = by_uid.get(uid.as_str()) else {
             continue;
         };
+        // Every attribute by uid, from this queue's own stored entry: never from a position.
         let mut e = (*base).clone();
-        if let Some(i) = p.slot {
-            let (_, s) = slots_sorted[i];
-            e.pinned = s.pinned;
-            e.moved_from = s.moved_from;
-        } else {
-            e.pinned = false;
-            e.moved_from = None;
-        }
-        e.unranked = !ranking.placed(&e.uid, e.pinned);
-        if let Some(own) = stored.entries.get(&p.uid).filter(|s| !s.reason.is_empty()) {
+        let own = stored.entries.get(uid);
+        e.pinned = ranking.pinned(uid);
+        e.moved_from = own.and_then(|s| s.moved_from);
+        e.unranked = !ranking.placed(uid);
+        if let Some(own) = own.filter(|s| !s.reason.is_empty()) {
             e.reason.clone_from(&own.reason);
         }
         entries.push(e);
@@ -784,7 +798,8 @@ fn global_view(world: &World, views: &BTreeMap<String, QueueView>) -> QueueView 
 }
 
 /// The order accepting `proposal` would give `entries`: by index into `entries`. For the global
-/// queue (`orders`), the merge is then refilled so each repo keeps its own order.
+/// queue (`orders`), the merged order is given spread keys and passed through
+/// [`order::global_order`] with each entry's own pin, so each repo keeps its own order.
 fn merged(
     proposal: &[ProposedEntry],
     entries: &[ViewEntry],
@@ -796,18 +811,23 @@ fn merged(
     let Some(orders) = orders else {
         return perm;
     };
-    let slots: Vec<(String, String)> = perm
+    let stored: Vec<order::GlobalEntry> = perm
         .iter()
-        .map(|&i| (entries[i].uid.clone(), entries[i].repo.clone()))
+        .zip(order::spread(perm.len()))
+        .map(|(&i, key)| order::GlobalEntry {
+            uid: entries[i].uid.clone(),
+            key,
+            pinned: entries[i].pinned,
+        })
         .collect();
     let index: HashMap<&str, usize> = entries
         .iter()
         .enumerate()
         .map(|(i, e)| (e.uid.as_str(), i))
         .collect();
-    order::interleave(&slots, orders)
+    order::global_order(&stored, orders)
         .iter()
-        .filter_map(|p| index.get(p.uid.as_str()).copied())
+        .filter_map(|(uid, _)| index.get(uid.as_str()).copied())
         .collect()
 }
 
@@ -956,39 +976,21 @@ fn rebuild(
         .collect()
 }
 
-/// The position keys a view's entries hold now (a global slot's, for the global queue), `None` for
-/// one with no stored position. A key is position only; whether an entry is ranked is [`Ranking`]'s.
+/// The position keys a view's entries hold in this queue's stored entries, by uid, `None` for one
+/// never stored. A key is position only; whether an entry is ranked is [`Ranking`]'s.
 fn keys_of(world: &World, scope: &Scope, view: &QueueView) -> Vec<Option<String>> {
-    match scope {
-        Scope::Repo(r) => {
-            let stored = world.stored.get(r);
-            view.entries
-                .iter()
-                .map(|e| {
-                    stored
-                        .and_then(|s| s.entries.get(&e.uid))
-                        .map(|s| s.key.clone())
-                })
-                .collect()
-        }
-        Scope::Global => {
-            // The same interleaving the view was drawn from: each placed entry has its slot's key.
-            let slots_sorted = sorted(&world.global.entries);
-            let slots: Vec<(String, String)> = slots_sorted
-                .iter()
-                .map(|(uid, s)| ((*uid).clone(), s.repo.clone()))
-                .collect();
-            let orders = repo_orders(&repo_views(world));
-            let keys: HashMap<String, Option<String>> = order::interleave(&slots, &orders)
-                .into_iter()
-                .map(|p| (p.uid, p.slot.map(|i| slots_sorted[i].1.key.clone())))
-                .collect();
-            view.entries
-                .iter()
-                .map(|e| keys.get(&e.uid).cloned().flatten())
-                .collect()
-        }
-    }
+    let stored = match scope {
+        Scope::Repo(r) => world.stored.get(r),
+        Scope::Global => Some(&world.global),
+    };
+    view.entries
+        .iter()
+        .map(|e| {
+            stored
+                .and_then(|s| s.entries.get(&e.uid))
+                .map(|s| s.key.clone())
+        })
+        .collect()
 }
 
 /// Write `scope`'s queue: `f` changes the stored state, given the view now and its keys; the seq is
@@ -1002,15 +1004,14 @@ fn write(
     let id = ensure(conn, meta, scope)?;
     let world = load_world(conn)?;
     let view = view_in(&world, scope);
-    let mut keys = keys_of(&world, scope, &view);
-    // A global write stores the whole interleaving it read: an entry with no global position is
-    // placed only by its repo's last positioned entry, so keying part of the order let a later read
-    // put a passed-over entry back where it was, undoing a move it reported done. Staleness does not
-    // depend on this: it is judged against the last accept (`staleness`, by `Ranking`).
-    if matches!(scope, Scope::Global) && !keys.is_empty() {
-        let last = keys.len() - 1;
-        order::assign_keys(&mut keys, last);
-    }
+    // Every write, in both scopes, stores the whole view it read: the keys already ascending in view
+    // order are kept and the rest given keys between their neighbours (`order::materialize`), so a
+    // read after the write shows what the write showed. Storing a key changes no attribute: whether
+    // an entry is ranked, pinned or moved is read by uid (`Ranking`, `StoredEntry`).
+    let mut keys: Vec<Option<String>> = order::materialize(&keys_of(&world, scope, &view))
+        .into_iter()
+        .map(Some)
+        .collect();
     let mut stored = match scope {
         Scope::Repo(r) => world.stored.get(r).cloned().unwrap_or_default(),
         Scope::Global => world.global.clone(),
@@ -1201,11 +1202,9 @@ pub fn accept(
             .collect();
         let prev_reason = stored_reason(scope, stored);
         let mut ordered: Vec<ViewEntry> = Vec::new();
-        for (to, &i) in perm.iter().enumerate() {
+        for &i in &perm {
+            // The entry keeps its own pin; what moved is its own position before the accept.
             let mut e = view.entries[i].clone();
-            // The pin is the position's: a pinned position keeps its pin whichever entry the repo
-            // order refills it with (the global queue); in a repo's queue it is the same entry.
-            e.pinned = view.entries[to].pinned;
             e.moved_from = (!view.entries[i].unranked).then_some(i);
             e.reason = reasons
                 .get(e.uid.as_str())
@@ -1264,7 +1263,6 @@ pub fn pin(
     write(conn, meta, scope, |_, view, keys, stored, _| {
         check_seq(scope, expected, stored)?;
         let at = position_of(view, scope, uid)?;
-        order::assign_keys(keys, at);
         let mut entries = view.entries.clone();
         entries[at].pinned = true;
         let rebuilt = rebuild(&entries, keys, stored_reason(scope, stored));
@@ -1471,7 +1469,7 @@ fn prompt_text(scope: &Scope, view: &QueueView) -> String {
     } else {
         let _ = writeln!(
             s,
-            "Pinned (these positions cannot move; list them anyway): {}.",
+            "Pinned (these entries keep their place; list them anyway): {}.",
             pins.join(", ")
         );
     }
@@ -1489,8 +1487,8 @@ fn prompt_text(scope: &Scope, view: &QueueView) -> String {
         let _ = writeln!(
             s,
             "\nThe global order is an interleaving: entries of one repo must stay in that repo's \
-             order as listed above. Decide only which repo's next entry comes next, weighing what \
-             unblocks what across repos and urgency."
+             order as listed above, and pinned entries keep their place. Decide only which repo's \
+             next entry comes next, weighing what unblocks what across repos and urgency."
         );
     }
     let flag = match scope {

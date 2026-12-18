@@ -1,5 +1,5 @@
 //! The work queue's ordering rules, pure: position keys, the accept merge, and the global
-//! interleaving. No database, so every rule is tested on its own and the invariants by proptest.
+//! order. No database, so every rule is tested on its own and the invariants by proptest.
 //!
 //! **Position keys (fractional indexing).** Each stored entry carries a sortable key, a string of
 //! base-62 digits read as a fraction (`"V"` is 31/62). The order is the entries sorted by key, so a
@@ -196,78 +196,221 @@ pub fn merge(current: &[(String, bool)], proposal: &[String]) -> Vec<usize> {
     out.into_iter().flatten().collect()
 }
 
-/// One entry of the interleaved global order.
+/// One stored global entry, as [`global_order`] reads it: the entry, its position key, and whether
+/// the operator pinned it. Its repo is not taken from what was recorded: the repo order that lists
+/// the uid now says it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Placed {
+pub struct GlobalEntry {
     /// The entry.
     pub uid: String,
-    /// Its repo.
-    pub repo: String,
-    /// The stored global slot it fills (an index into the `slots` given), or `None` for an entry
-    /// the interleaving has not placed yet.
-    pub slot: Option<usize>,
+    /// Its position key.
+    pub key: String,
+    /// Pinned by the operator.
+    pub pinned: bool,
 }
 
-/// The global order: an interleaving of the repos' orders, never an order of its own.
-///
-/// `slots` is the stored global order, `(uid, repo)` in key order; it says only **which repo comes
-/// next**. A slot whose entry is no longer in its repo's order is dropped, and a repo's remaining
-/// slots are filled with that repo's entries **in that repo's order** — so the answer, restricted to
-/// any one repo, is that repo's order, whatever was stored. A repo's entries past its slots follow
-/// its last slot, in its order (a repo with no slot at all goes at the end, repos by name).
+/// Where an entry sorts: an anchor key, a side (0 just before the entry anchored at that key, 1 at
+/// it), then repo and index in that repo's order, which break every remaining tie.
+type SortKey = (String, u8, String, usize);
+
+/// The global order: the stored global entries, with each repo's current order imposed on them.
+/// Pins belong to entries, never to positions. `repos` is each repo's view order now (stubs
+/// included); the answer is `(uid, repo)`, every listed entry exactly once, and restricted to any
+/// repo it is that repo's order.
+/// 1. A stored uid no repo order lists is dropped; one listed twice keeps its first stored record.
+/// 2. A repo's unpinned stored entries take back that repo's unpinned keys, ascending, in the repo's
+///    order: the turns a global ranking gave the repo survive a repo reorder.
+/// 3. A pinned entry keeps its key. Walking a repo's pins from its last to its first, one whose key
+///    is not below the next pin's anchor is anchored just before that pin: two pins the repo orders
+///    against their keys are the only case in which a pin moves, and only as far as forced.
+/// 4. An unpinned entry the repo ranks ahead of a pin but whose key is after it goes just before the
+///    pin; one ranked after a pin but keyed before it goes just after the pin. It takes no other
+///    repo's turn.
+/// 5. Sort by (anchor key, side, repo, index).
+/// 6. An entry never stored goes right after its nearest placed predecessor in its repo's order, or,
+///    with none, just before its nearest placed successor; a repo with nothing placed is appended at
+///    the end, repos by name, in its order.
 #[must_use]
-pub fn interleave(
-    slots: &[(String, String)],
+pub fn global_order(
+    stored: &[GlobalEntry],
     repos: &BTreeMap<String, Vec<String>>,
-) -> Vec<Placed> {
-    let mut used: HashSet<&str> = HashSet::new();
-    let valid: Vec<usize> = (0..slots.len())
-        .filter(|&i| {
-            let (uid, repo) = &slots[i];
-            repos.get(repo).is_some_and(|o| o.contains(uid)) && used.insert(uid.as_str())
-        })
-        .collect();
-    let mut taken: HashMap<&str, usize> = HashMap::new();
-    let mut last_slot: HashMap<&str, usize> = HashMap::new();
-    for (at, &i) in valid.iter().enumerate() {
-        last_slot.insert(slots[i].1.as_str(), at);
-    }
-    let rest = |repo: &str, from: usize| -> Vec<Placed> {
-        repos
-            .get(repo)
-            .map(|o| {
-                o.iter()
-                    .skip(from)
-                    .map(|uid| Placed {
-                        uid: uid.clone(),
-                        repo: repo.to_owned(),
-                        slot: None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let mut out = Vec::new();
-    for (at, &i) in valid.iter().enumerate() {
-        let repo = slots[i].1.as_str();
-        let k = taken.entry(repo).or_insert(0);
-        let uid = repos[repo][*k].clone();
-        *k += 1;
-        out.push(Placed {
-            uid,
-            repo: repo.to_owned(),
-            slot: Some(i),
-        });
-        if last_slot.get(repo) == Some(&at) {
-            out.extend(rest(repo, *k));
+) -> Vec<(String, String)> {
+    let mut where_listed: HashMap<&str, (&str, usize)> = HashMap::new();
+    for (repo, order) in repos {
+        for (i, uid) in order.iter().enumerate() {
+            where_listed
+                .entry(uid.as_str())
+                .or_insert((repo.as_str(), i));
         }
     }
-    for repo in repos.keys() {
-        if !last_slot.contains_key(repo.as_str()) {
-            out.extend(rest(repo, 0));
+    let mut record: HashMap<&str, &GlobalEntry> = HashMap::new();
+    for e in stored {
+        if where_listed.contains_key(e.uid.as_str()) {
+            record.entry(e.uid.as_str()).or_insert(e);
+        }
+    }
+    let mut sort_keys: Vec<(SortKey, &str, &str)> = Vec::new();
+    for (repo, order) in repos {
+        let live: Vec<(usize, &GlobalEntry)> = order
+            .iter()
+            .enumerate()
+            .filter(|(i, uid)| where_listed.get(uid.as_str()) == Some(&(repo.as_str(), *i)))
+            .filter_map(|(i, uid)| record.get(uid.as_str()).map(|e| (i, *e)))
+            .collect();
+        // 2. The repo's unpinned turns, re-handed in the repo's order.
+        let mut turns: Vec<&str> = live
+            .iter()
+            .filter(|(_, e)| !e.pinned)
+            .map(|(_, e)| e.key.as_str())
+            .collect();
+        turns.sort_unstable();
+        let mut turns = turns.into_iter();
+        let mut key_of: HashMap<usize, &str> = HashMap::new();
+        for (i, e) in &live {
+            if e.pinned {
+                key_of.insert(*i, e.key.as_str());
+            } else if let Some(k) = turns.next() {
+                key_of.insert(*i, k);
+            }
+        }
+        // 3. Pins anchor, from the repo's last to its first.
+        let pins: Vec<usize> = live
+            .iter()
+            .filter(|(_, e)| e.pinned)
+            .map(|(i, _)| *i)
+            .collect();
+        let mut anchor: HashMap<usize, (String, u8)> = HashMap::new();
+        let mut next: Option<(String, u8)> = None;
+        for &i in pins.iter().rev() {
+            let own = (key_of[&i].to_owned(), 1u8);
+            let a = match &next {
+                Some(n) if own >= *n => (n.0.clone(), 0),
+                _ => own,
+            };
+            anchor.insert(i, a.clone());
+            next = Some(a);
+        }
+        // 4 and 5. Every live entry's sort key; unpinned ones clamped between their nearest pins.
+        for (i, e) in &live {
+            let at = if e.pinned {
+                anchor[i].clone()
+            } else {
+                let own = (key_of[i].to_owned(), 1u8);
+                let after = pins.iter().find(|&&p| p > *i).map(|p| &anchor[p]);
+                let before = pins.iter().rev().find(|&&p| p < *i).map(|p| &anchor[p]);
+                match (before, after) {
+                    (_, Some(a)) if own >= *a => a.clone(),
+                    (Some(b), _) if own <= *b => b.clone(),
+                    _ => own,
+                }
+            };
+            sort_keys.push((
+                (at.0, at.1, repo.clone(), *i),
+                e.uid.as_str(),
+                repo.as_str(),
+            ));
+        }
+    }
+    sort_keys.sort();
+    let placed: Vec<(&str, &str)> = sort_keys.iter().map(|(_, u, r)| (*u, *r)).collect();
+    place_unstored(&placed, repos, &where_listed)
+}
+
+/// Step 6 of [`global_order`]: entries never stored, around their placed neighbours in their repo's
+/// order. `placed` is the sorted stored entries; `where_listed` names each uid's repo and index.
+fn place_unstored(
+    placed: &[(&str, &str)],
+    repos: &BTreeMap<String, Vec<String>>,
+    where_listed: &HashMap<&str, (&str, usize)>,
+) -> Vec<(String, String)> {
+    let placed_set: HashSet<&str> = placed.iter().map(|(u, _)| *u).collect();
+    let mut before: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut after: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut unplaced_repos: Vec<&str> = Vec::new();
+    for (repo, order) in repos {
+        let mine: Vec<&str> = order
+            .iter()
+            .enumerate()
+            .filter(|(i, uid)| where_listed.get(uid.as_str()) == Some(&(repo.as_str(), *i)))
+            .map(|(_, u)| u.as_str())
+            .collect();
+        if !mine.iter().any(|u| placed_set.contains(u)) {
+            unplaced_repos.push(repo.as_str());
+            continue;
+        }
+        let mut last: Option<&str> = None;
+        let mut leading: Vec<&str> = Vec::new();
+        for uid in mine {
+            if placed_set.contains(uid) {
+                if last.is_none() && !leading.is_empty() {
+                    before.insert(uid, std::mem::take(&mut leading));
+                }
+                last = Some(uid);
+            } else if let Some(l) = last {
+                after.entry(l).or_default().push(uid);
+            } else {
+                leading.push(uid);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for &(uid, repo) in placed {
+        for b in before.get(uid).into_iter().flatten() {
+            out.push(((*b).to_owned(), repo.to_owned()));
+        }
+        out.push((uid.to_owned(), repo.to_owned()));
+        for a in after.get(uid).into_iter().flatten() {
+            out.push(((*a).to_owned(), repo.to_owned()));
+        }
+    }
+    for repo in unplaced_repos {
+        for (i, uid) in repos[repo].iter().enumerate() {
+            if where_listed.get(uid.as_str()) == Some(&(repo, i)) {
+                out.push((uid.clone(), repo.to_owned()));
+            }
         }
     }
     out
+}
+
+/// The keys a write stores for a view, in view order, given the keys its entries hold now: the
+/// longest run of well-formed keys already ascending in view order is kept, and every other entry
+/// gets a key between its neighbours. So a write rewrites as few keys as the order allows (one, for
+/// a move in a consistent queue), and the stored keys ascend in view order: deriving the view again
+/// from them gives the same order.
+#[must_use]
+pub fn materialize(existing: &[Option<String>]) -> Vec<String> {
+    // Longest strictly ascending subsequence of the valid keys (patience sorting).
+    let candidates: Vec<(usize, &str)> = existing
+        .iter()
+        .enumerate()
+        .filter_map(|(i, k)| k.as_deref().filter(|k| is_key(k)).map(|k| (i, k)))
+        .collect();
+    let mut tails: Vec<usize> = Vec::new(); // index into `candidates` ending each run length
+    let mut prev: Vec<Option<usize>> = vec![None; candidates.len()];
+    for (c, (_, key)) in candidates.iter().enumerate() {
+        let at = tails.partition_point(|&t| candidates[t].1 < *key);
+        if at > 0 {
+            prev[c] = Some(tails[at - 1]);
+        }
+        if at == tails.len() {
+            tails.push(c);
+        } else {
+            tails[at] = c;
+        }
+    }
+    let mut keys: Vec<Option<String>> = vec![None; existing.len()];
+    let mut at = tails.last().copied();
+    while let Some(c) = at {
+        let (i, key) = candidates[c];
+        keys[i] = Some(key.to_owned());
+        at = prev[c];
+    }
+    if !keys.is_empty() {
+        let last = keys.len() - 1;
+        assign_keys(&mut keys, last);
+    }
+    keys.into_iter().map(Option::unwrap_or_default).collect()
 }
 
 /// The first repo whose relative order `order` breaks, as `(repo, uid placed too early)`: what a
