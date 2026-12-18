@@ -20,7 +20,9 @@
 use std::collections::{HashMap, HashSet};
 
 use jkb_core::blob;
-use jkb_core::dsl::{slug, tokenize, unquote};
+use jkb_core::dsl::{
+    is_local_id, slug, task_modifier, tokenize, unquote, TaskModifier as Modifier,
+};
 use jkb_types::{EdgeType, Error as TypeError};
 
 use super::{SyncBlock, SyncDoc, SyncEdge, SyncItem, SyncSection, SyncSerializer};
@@ -499,42 +501,10 @@ struct TaskTokens {
     own_id: Option<String>,
 }
 
-/// A well-formed trailing modifier on a task line.
-enum Modifier {
-    Priority(i64),
-    Due(String),
-    Tag(String, String),
-    Mirror(String),
-    Dep(String),
-    Own(String),
-}
-
-/// Classify one token as a [`Modifier`], or `None` if it is ordinary title text. Only
-/// *fully* well-formed tokens count — a bare `+`, a `#tag` without `=`, a non-integer
-/// `!p`, or a non-uri-safe `^id` are all just words. This keeps prose that happens to
-/// contain `+`/`#`/`@`/`^` (common in real task descriptions) from being misparsed.
+/// Classify one token as a [`Modifier`], or `None` if it is ordinary title text: the one rule,
+/// [`jkb_core::dsl::task_modifier`], which repo onboarding keys task-list items by too.
 fn classify(token: &str) -> Option<Modifier> {
-    if let Some(v) = token.strip_prefix("!p") {
-        return v.parse::<i64>().ok().map(Modifier::Priority);
-    }
-    if let Some(v) = token.strip_prefix("needs:^") {
-        return (!v.is_empty()).then(|| Modifier::Dep(v.to_owned()));
-    }
-    if let Some(v) = token.strip_prefix('@') {
-        return (!v.is_empty()).then(|| Modifier::Due(v.to_owned()));
-    }
-    if let Some(v) = token.strip_prefix('#') {
-        return v.split_once('=').and_then(|(f, val)| {
-            (!f.is_empty() && !val.is_empty()).then(|| Modifier::Tag(f.to_owned(), val.to_owned()))
-        });
-    }
-    if let Some(v) = token.strip_prefix('+') {
-        return (!v.is_empty()).then(|| Modifier::Mirror(v.to_owned()));
-    }
-    if let Some(v) = token.strip_prefix('^') {
-        return is_uri_safe(v).then(|| Modifier::Own(v.to_owned()));
-    }
-    None
+    task_modifier(token)
 }
 
 /// Why a task whose content is `content` would not come back from its `tasks.md` as that content —
@@ -826,16 +796,13 @@ fn split_trailing_anchor(rest: &str) -> (&str, Option<String>) {
     }
 }
 
-/// Whether `s` is a local id: non-empty, every character a dash or one [`slug`] emits
-/// ([`jkb_core::dsl::is_slug_char`]), since [`mint_id`] builds an id from a slug. ASCII-only, this
-/// rejected the ids it had just minted for `Café`, `修复` or `İstanbul`: each sync read the stamped
-/// `^id` back as title words, minted another and stamped that too, so the task changed identity on
-/// every pass. Emoji, punctuation, uppercase and format characters still end an id, so a title's
-/// trailing `^🎉` stays text as it always was.
+/// Whether `s` is a local id: the one rule, [`jkb_core::dsl::is_local_id`]. ASCII-only, this rejected
+/// the ids it had just minted for `Café`, `修复` or `İstanbul`: each sync read the stamped `^id` back as
+/// title words, minted another and stamped that too, so the task changed identity on every pass.
+/// Emoji, punctuation, uppercase and format characters still end an id, so a title's trailing `^🎉`
+/// stays text as it always was.
 fn is_uri_safe(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .all(|c| c == '-' || jkb_core::dsl::is_slug_char(c))
+    is_local_id(s)
 }
 
 /// Parse a header line `#{1,6} text`, returning `(level, text)`. Only lines starting

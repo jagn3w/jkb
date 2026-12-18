@@ -2021,6 +2021,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "getrandom 0.2.17",
+ "globset",
  "jkb-fsm",
  "jkb-rbac",
  "jkb-types",

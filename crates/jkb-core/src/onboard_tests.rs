@@ -125,8 +125,15 @@ fn apply(db: &Db, actions: &[SetupAction]) {
 }
 
 fn setup_plan(db: &Db) -> Vec<SetupAction> {
-    db.read(|c| Ok(plan_setup(&status(c, "x")?, &inventory(), "/r/x")))
-        .unwrap()
+    db.read(|c| {
+        Ok(plan_setup(
+            &status(c, "x")?,
+            &inventory(),
+            "/r/x",
+            &super::file_mounts(c)?,
+        ))
+    })
+    .unwrap()
 }
 
 /// The root mount the plan proposes.
@@ -307,6 +314,85 @@ fn the_task_files_check_reads_each_list_against_the_design_sources() {
     assert_eq!(check(&Inventory::default()), CheckState::Done, "no list");
 }
 
+/// A mount under the checkout in another namespace (`references/x` over `docs/vendor`) is excluded
+/// too, and one on the root in another namespace covers it.
+#[test]
+fn the_root_mount_excludes_a_mount_under_the_checkout_whatever_its_namespace() {
+    let db = Db::open_in_memory().unwrap();
+    mount_at(&db, "references/x", "/r/x/docs/vendor", "document", None);
+    mount_at(&db, "references/elsewhere", "/r/other", "document", None);
+    match root_mount(&setup_plan(&db)) {
+        SetupAction::RootMount { exclude, done, .. } => {
+            assert!(!done);
+            assert_eq!(exclude.as_deref(), Some("{docs/vendor/**}"));
+        }
+        _ => unreachable!(),
+    }
+    mount_at(&db, "notes/x", "/r/x", "document", None);
+    assert!(
+        root_mount(&setup_plan(&db)).done(),
+        "a mount on the root covers it"
+    );
+}
+
+/// Every character `glob_literal` escapes compiles as the literal it stands for, with the matcher
+/// sync uses: an escape globset cannot read breaks every sync of the repo.
+#[test]
+fn every_escaped_glob_character_compiles_and_matches_only_itself() {
+    for c in ['*', '?', '[', ']', '{', '}', ',', '\\', '!', '-', '^'] {
+        let name = format!("a{c}b");
+        let one = super::glob_literal(&name);
+        for glob in [
+            one.clone(),
+            format!("{{{one}/**}}"),
+            root_include(&[name.as_str()]),
+        ] {
+            let m = globset::Glob::new(&glob)
+                .unwrap_or_else(|e| panic!("{glob:?} does not compile: {e}"))
+                .compile_matcher();
+            if glob == one {
+                assert!(m.is_match(&name), "{glob:?} does not match {name:?}");
+                assert!(!m.is_match("axb"), "{glob:?} matches more than {name:?}");
+            }
+        }
+        let excluded = super::root_exclude(
+            "/r",
+            &[super::MountFact {
+                namespace: "n".into(),
+                dir: format!("/r/{name}"),
+                serializer: "document".into(),
+                sync_mode: "import".into(),
+                include: None,
+            }],
+        )
+        .unwrap();
+        let m = globset::Glob::new(&excluded).unwrap().compile_matcher();
+        assert!(m.is_match(format!("{name}/x.md")), "{excluded:?}");
+        assert!(!m.is_match("axb/x.md"), "{excluded:?}");
+    }
+}
+
+/// Prose that only looks like a modifier stays in the title, by the `tasks` serializer's own rule:
+/// `#12` and `#13` are two different items, never one key.
+#[test]
+fn prose_that_looks_like_a_modifier_keeps_two_items_apart() {
+    assert_ne!(
+        tasklist_key("t.md", "- [ ] Fix crash #12"),
+        tasklist_key("t.md", "- [ ] Fix crash #13")
+    );
+    assert_eq!(
+        super::tasklist_title("- [ ] Fix crash #12"),
+        "Fix crash #12"
+    );
+    assert_eq!(super::tasklist_title("- [ ] Fix !pnow"), "Fix !pnow");
+    assert_eq!(super::tasklist_title("- [ ] Fix it ^🎉"), "Fix it ^🎉");
+    // Well-formed ones are modifiers, as the serializer reads them.
+    assert_eq!(
+        super::tasklist_title("- [x] Fix crash #area=ui !p1 ^fix-crash"),
+        "Fix crash"
+    );
+}
+
 #[test]
 fn the_root_include_names_each_top_level_file_and_the_docs_tree() {
     assert_eq!(
@@ -475,6 +561,7 @@ proptest! {
         modifiers in prop::collection::vec("(!p[0-3]|@2026-0[1-9]-1[0-9]|#area=[a-z]{1,5}|\\+ns/[a-z]{1,4}|\\^[a-z]{1,6}|needs:\\^[a-z]{1,4})", 0..3),
         indent in " {0,4}",
         other in "[a-zA-Z0-9]{1,8}",
+        n in 0u32..10_000,
     ) {
         let title = words.join(" ");
         let plain = format!("- [ ] {title}");
@@ -486,6 +573,17 @@ proptest! {
         prop_assert_eq!(tasklist_key("t.md", &plain), tasklist_key("t.md", &dressed));
         let retitled = format!("- [ ] {title} {other}");
         prop_assert_ne!(tasklist_key("t.md", &plain), tasklist_key("t.md", &retitled));
+        // Prose endings the serializer keeps in the title (`#n`, `!px`, `^` with no id) are title.
+        for (a, b) in [
+            (format!("#{n}"), format!("#{}", n + 1)),
+            (format!("!p{other}x"), format!("!p{other}y")),
+            (format!("{other}#"), format!("{other}#x")),
+        ] {
+            prop_assert_ne!(
+                tasklist_key("t.md", &format!("- [ ] {title} {a}")),
+                tasklist_key("t.md", &format!("- [ ] {title} {b}"))
+            );
+        }
         prop_assert!(tasklist_key("t.md", &plain).starts_with("tasklist:t.md#"));
     }
 }

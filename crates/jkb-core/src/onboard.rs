@@ -240,6 +240,18 @@ fn mounts_under(conn: &Connection, namespace: &str) -> Result<Vec<MountFact>> {
         .collect())
 }
 
+/// Every `file://` mount, whatever its namespace: what [`plan_setup`] judges the checkout root
+/// against, as `jkb mount ls` shows them.
+///
+/// # Errors
+/// A database error.
+pub fn file_mounts(conn: &Connection) -> Result<Vec<MountFact>> {
+    Ok(mount::all(conn)?
+        .into_iter()
+        .filter_map(|(p, m)| fact(p, &m))
+        .collect())
+}
+
 /// Tasks homed (by primary placement) in `tasks/<repo>/…`: the partition from before the repo key
 /// was the full mount namespace, which [`mount::repo_of_namespace`] does not see.
 fn legacy_partitions(conn: &Connection, repo: &str) -> Result<Vec<LegacyPartition>> {
@@ -339,9 +351,9 @@ pub fn source_key(path: &str, line_text: &str) -> String {
 }
 
 /// The dedup key of a task-list item: `tasklist:<relpath>#<first 12 hex of the blake3 of its title>`,
-/// the title being the line with its list marker and checkbox stripped, its trailing modifiers
-/// (`!p1`, `@date`, `#facet=value`, `+ns`, `^id`, `needs:…`) stripped, trimmed and whitespace runs
-/// collapsed. Ticking the box or moving the line keeps the key; retitling the item changes it.
+/// the title being the line with its list marker and checkbox stripped, its trailing well-formed
+/// modifiers ([`crate::dsl::task_modifier`]: `!p1`, `@date`, `#facet=value`, `+ns`, `^id`,
+/// `needs:^id`) stripped, trimmed and whitespace runs collapsed. Ticking the box or moving the line keeps the key; retitling the item changes it.
 #[must_use]
 pub fn tasklist_key(path: &str, line_text: &str) -> String {
     let hash = blake3::hash(tasklist_title(line_text).as_bytes()).to_hex();
@@ -367,22 +379,16 @@ pub fn tasklist_title(line_text: &str) -> String {
         }
         None => t,
     };
+    // Trailing modifiers end the title by the `tasks` serializer's own rule
+    // ([`crate::dsl::task_modifier`]): only well-formed ones count, so prose such as `#12` stays in.
     let mut words: Vec<&str> = t.split_whitespace().collect();
-    while words.last().is_some_and(|w| is_modifier(w)) {
+    while words
+        .last()
+        .is_some_and(|w| crate::dsl::task_modifier(w).is_some())
+    {
         words.pop();
     }
     words.join(" ")
-}
-
-/// Whether `word` is a trailing quick-add modifier, which is not part of a task's title.
-fn is_modifier(word: &str) -> bool {
-    let after = |p: &str| word.strip_prefix(p).is_some_and(|r| !r.is_empty());
-    after("!p")
-        || after("@")
-        || after("#")
-        || after("+")
-        || after("^")
-        || word.starts_with("needs:")
 }
 
 /// The checkbox mark of a task-list line (`' '`, `'x'`, `'~'`, `'-'`, …), or `None` for a line that
@@ -947,7 +953,7 @@ impl SetupAction {
 pub fn glob_literal(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
-        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | ',' | '\\' | '!') {
+        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | ',' | '\\') {
             out.push('[');
             out.push(c);
             out.push(']');
@@ -969,8 +975,8 @@ pub fn root_include(top_level: &[&str]) -> String {
     format!("{{{}}}", parts.join(","))
 }
 
-/// The root mount's exclude glob: `<rel>/**` for each mount whose directory is strictly under the
-/// checkout `root`, or `None` when there is none. Excluding each nested mount's whole directory keeps
+/// The root mount's exclude glob: `<rel>/**` for each mount, of any namespace, whose directory is
+/// strictly under the checkout `root`, or `None` when there is none. Excluding each nested mount's whole directory keeps
 /// the two selections disjoint for every file, files created later included.
 #[must_use]
 pub fn root_exclude(root: &str, mounts: &[MountFact]) -> Option<String> {
@@ -993,9 +999,16 @@ pub fn root_exclude(root: &str, mounts: &[MountFact]) -> Option<String> {
 
 /// The setup actions for repo `status.repo` at checkout `root`, each with whether it already holds:
 /// the namespace, the root import mount (excluding every mount already under the root), and the
-/// triage step. A task list is never mounted: it is inventory, which the drafting session migrates.
+/// triage step. `mounts` is every `file://` mount ([`file_mounts`]), whatever its namespace: one
+/// under the root is excluded, and one on the root covers it. A task list is never mounted: it is
+/// inventory, which the drafting session migrates.
 #[must_use]
-pub fn plan_setup(status: &OnboardStatus, inventory: &Inventory, root: &str) -> Vec<SetupAction> {
+pub fn plan_setup(
+    status: &OnboardStatus,
+    inventory: &Inventory,
+    root: &str,
+    mounts: &[MountFact],
+) -> Vec<SetupAction> {
     let root = root.trim_end_matches('/');
     let ns_path = status.namespace.clone();
     let mut actions = vec![SetupAction::NsMk {
@@ -1008,15 +1021,19 @@ pub fn plan_setup(status: &OnboardStatus, inventory: &Inventory, root: &str) -> 
         },
     }];
     // A mount at a sub-path does not cover the root; one on the repo's own namespace does, and so
-    // does any mount of the repo directly over the checkout root.
-    let root_covered = status.root_mount.is_some() || status.mounts.iter().any(|m| m.dir == root);
+    // does any mount directly over the checkout root, whatever its namespace.
+    let root_covered = status.root_mount.is_some()
+        || mounts
+            .iter()
+            .chain(&status.mounts)
+            .any(|m| m.dir.trim_end_matches('/') == root);
     actions.push(SetupAction::RootMount {
         ns: ns_path.clone(),
         dir: root.to_owned(),
         serializer: "document".to_owned(),
         mode: "import".to_owned(),
         include: root_include(&inventory.top_level_markdown()),
-        exclude: root_exclude(root, &status.mounts),
+        exclude: root_exclude(root, mounts),
         done: root_covered,
         reason: if root_covered {
             "a mount already covers the checkout root".to_owned()

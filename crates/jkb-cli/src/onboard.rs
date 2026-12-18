@@ -835,7 +835,8 @@ fn setup(
     let (root, status) = resolve(backend, Some(host), dir, name)?;
     let root_s = utf8(&root)?.to_owned();
     let inv = inventory(&root, &status.filed)?;
-    let actions = onboard::plan_setup(&status, &inv, &root_s);
+    let mounts = host.db.read(onboard::file_mounts)?;
+    let actions = onboard::plan_setup(&status, &inv, &root_s, &mounts);
     let mut synced = Vec::new();
     if apply_it {
         for ns in apply(host.db, &status.repo, &actions)? {

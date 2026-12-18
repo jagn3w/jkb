@@ -176,6 +176,61 @@ pub fn is_slug_char(c: char) -> bool {
     (c.is_alphanumeric() && c.to_lowercase().eq(std::iter::once(c))) || c == '\u{307}'
 }
 
+/// Whether `s` is a task's local id (`^<id>` on a `tasks.md` line): non-empty, every character a dash
+/// or one [`slug`] emits ([`is_slug_char`]), since a minted id is built from a slug.
+#[must_use]
+pub fn is_local_id(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c == '-' || is_slug_char(c))
+}
+
+/// A well-formed trailing modifier on a `tasks.md` task line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskModifier {
+    /// `!p<n>`.
+    Priority(i64),
+    /// `@<date>`.
+    Due(String),
+    /// `#<facet>=<value>`.
+    Tag(String, String),
+    /// `+<namespace>`.
+    Mirror(String),
+    /// `needs:^<id>`.
+    Dep(String),
+    /// `^<id>`, the line's own identity.
+    Own(String),
+}
+
+/// **The one classification** of a task line's trailing token as a [`TaskModifier`], or `None` when it
+/// is ordinary title text. Only *fully* well-formed tokens count: a bare `+`, a `#tag` without `=` (so
+/// `#12` is prose), a non-integer `!p`, or a `^id` that is no [`is_local_id`] are all just words. The
+/// `tasks` serializer parses lines by it, and repo onboarding keys a task list's items by the titles
+/// it leaves, so the two can never disagree about where a title ends.
+#[must_use]
+pub fn task_modifier(token: &str) -> Option<TaskModifier> {
+    if let Some(v) = token.strip_prefix("!p") {
+        return v.parse::<i64>().ok().map(TaskModifier::Priority);
+    }
+    if let Some(v) = token.strip_prefix("needs:^") {
+        return (!v.is_empty()).then(|| TaskModifier::Dep(v.to_owned()));
+    }
+    if let Some(v) = token.strip_prefix('@') {
+        return (!v.is_empty()).then(|| TaskModifier::Due(v.to_owned()));
+    }
+    if let Some(v) = token.strip_prefix('#') {
+        return v.split_once('=').and_then(|(f, val)| {
+            (!f.is_empty() && !val.is_empty())
+                .then(|| TaskModifier::Tag(f.to_owned(), val.to_owned()))
+        });
+    }
+    if let Some(v) = token.strip_prefix('+') {
+        return (!v.is_empty()).then(|| TaskModifier::Mirror(v.to_owned()));
+    }
+    if let Some(v) = token.strip_prefix('^') {
+        return is_local_id(v).then(|| TaskModifier::Own(v.to_owned()));
+    }
+    None
+}
+
 /// Resolve `\"`→`"` and `\\`→`\`; any other `\x` is kept verbatim (a literal backslash
 /// followed by `x`).
 fn unescape(s: &str) -> String {
