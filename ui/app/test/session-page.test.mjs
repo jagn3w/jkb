@@ -408,14 +408,17 @@ test("the strategy picker says who approves designs and who lands, and the confi
 
 test("the strategy picker asks jkb what a choice changes, confirms it, and only then records it", () => {
   const view = read("sessions", "AgentsRules.tsx");
-  const preview = view.indexOf("sessionStrategyOp(session, next, true)");
+  const preview = view.indexOf("sessionStrategyOp(session, next, true, from)");
   const confirm = view.indexOf("window.confirm(strategyConfirmWords(");
-  const apply = view.indexOf("sessionStrategyOp(session, next, false)");
+  const apply = view.indexOf("sessionStrategyOp(session, next, false, from)");
   assert.ok(preview > 0 && confirm > preview && apply > confirm, "preview, then confirm, then apply");
   assert.match(view, /<StrategyChooser card=\{card\} listing=\{listing\}/, "the last section is the chooser");
   assert.doesNotMatch(view, /<strong>App default<\/strong>/, "the default is listed once, with a tag, not as a second entry");
   assert.match(view, /app default<\/Explained>/, "the default's entry carries the tag");
   assert.doesNotMatch(view, /next === chosen\) return/, "re-choosing the same strategy moves tasks on an older version onto the newest");
+  // A group's move names the strategy its tasks run now, so jkb moves that group only.
+  assert.match(view, /choose\(card\.strategy, b\.strategy\.name\.replace\(\/\^default:\/, ""\)\)/);
+  assert.match(view, /data-follow-default="true" onClick=\{\(\) => void choose\(null\)\}/, "following the app default again records null");
 });
 
 // ---- the page, as drawn -------------------------------------------------------------------------

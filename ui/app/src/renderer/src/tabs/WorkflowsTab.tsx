@@ -30,7 +30,7 @@ import { LifecyclePane } from "../workflows/LifecyclePane";
 import { MachinePanel } from "../workflows/MachinePanel";
 import { PickerSentences } from "../workflows/PickerSentences";
 import { RolePanel, RolePending, RolesTable, type KnownAgents } from "../workflows/RolesView";
-import { AGENT, machinePart, roleSide, sideForView, type AgentsView, type Loaded, type Side } from "../workflows/side";
+import { AGENT, machinePart, pickerUnlisted, pickerValue, roleSide, sideForView, type AgentsView, type Loaded, type Side } from "../workflows/side";
 import { WorkflowLegend } from "../workflows/WorkflowLegend";
 
 /** The last agent set and agent, per-window conveniences (D53.1): the only state the tab keeps itself. */
@@ -164,9 +164,9 @@ export function WorkflowsTab(): React.JSX.Element {
   const agentSetLine = agentSetSentence(agents.kind === "loaded" ? agents.value.agent_sets : [], activeAgentSet);
   // The picker shows what is drawn: the loaded graph's own identity, so the two cannot disagree on a
   // version (they did, when the listing was read before a newer version was defined).
-  const strategyValue = graph.kind === "loaded" ? graph.value.strategy : (strategy ?? strategies?.default ?? "");
+  const strategyValue = pickerValue(graph, strategy, strategies?.default);
   const pickedStrategy = strategies?.strategies.find((s) => s.name === strategyValue);
-  const unlisted = strategies !== undefined && strategyValue !== "" && pickedStrategy === undefined;
+  const unlisted = pickerUnlisted(strategyValue, strategies?.strategies);
   const agent = list.find((a) => a.name === selected && a.workflow === activeAgentSet);
   const fragments = list.filter((a) => a.workflow === activeAgentSet && a.fragment);
 

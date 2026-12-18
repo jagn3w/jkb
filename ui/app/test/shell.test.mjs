@@ -752,6 +752,8 @@ test("Agents & rules on the 2026-12-18 card: decisions from the session's own st
      import { SessionHeader } from "./tabs/SessionsTab";
      export const render = (f) => ({
        rules: renderToString(<AgentsRules card={f.card} onTask={() => {}} onChanged={async () => {}} strategies={f.listing} />),
+       pinnedDefault: renderToString(<AgentsRules card={{ ...f.card, strategy: "design-reviewed" }} onTask={() => {}} onChanged={async () => {}} strategies={f.listing} />),
+       followsDefault: renderToString(<AgentsRules card={{ ...f.card, strategy: null }} onTask={() => {}} onChanged={async () => {}} strategies={f.listing} />),
        header: renderToString(<SessionHeader row={f.row} card={f.card} name="Sessions feedback" need={undefined} count={0} onRole={() => {}} defaultStrategy="design-reviewed" listed={f.listing.strategies} />),
      });`,
   );
@@ -853,6 +855,11 @@ test("Agents & rules on the 2026-12-18 card: decisions from the session's own st
     assert.match(choose, /data-strategy="agent-designs-agent-lands@2" data-checked="true"/, "the session's choice is checked");
     assert.match(choose, /Like design-reviewed, except the coordinator may land\./);
     assert.doesNotMatch(choose, /No description recorded/);
+    assert.doesNotMatch(choose, /data-follow-default/, "a session on another strategy has nothing to switch back from");
+    // Pinned to the default by name: the checked radio cannot fire, so following the default is an action of its own.
+    assert.match(out.pinnedDefault, /data-strategy="design-reviewed" data-checked="true"[\s\S]*?pinned by name[\s\S]*?<button type="button" class="bar-button" data-follow-default="true">Follow the app default<\/button>/);
+    assert.doesNotMatch(out.followsDefault, /data-follow-default/, "already following the default: no action");
+    assert.doesNotMatch(out.followsDefault, /pinned by name/);
     // The header: the session's strategy by its label, then how many open tasks follow other rules.
     assert.match(out.header, />agent-designs-agent-lands · v2<span/);
     assert.match(out.header, /data-other-rules="3"[^>]*>3 open tasks follow other rules<\/button>/);

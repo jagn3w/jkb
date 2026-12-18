@@ -479,3 +479,19 @@ test("the packaged swarm's Agents graph draws the designer and the systemic revi
   assert.ok(at("swarm-systemic-reviewer").layer > 0);
   assert.deepEqual(g.dangling, []);
 });
+
+test("the strategy picker shows the drawn graph's identity, never a stale listing's version", () => {
+  const loaded = (strategy) => ({ kind: "loaded", value: { strategy } });
+  // The operator's case: the listing held X@1, the graph answered X@2 — the picker says v2.
+  assert.equal(side.pickerValue(loaded("X@2"), "X@1", "design-reviewed"), "X@2");
+  assert.equal(side.pickerValue(loaded("design-reviewed"), undefined, "design-reviewed"), "design-reviewed");
+  // While it loads: the pick, else the default, else nothing.
+  assert.equal(side.pickerValue({ kind: "loading" }, "X@1", "design-reviewed"), "X@1");
+  assert.equal(side.pickerValue({ kind: "loading" }, undefined, "design-reviewed"), "design-reviewed");
+  assert.equal(side.pickerValue({ kind: "failed", message: "no" }, undefined, undefined), "");
+  // A value the listing lacks gets an option of its own; one it holds does not.
+  assert.equal(side.pickerUnlisted("X@1", [{ name: "X@2" }]), true);
+  assert.equal(side.pickerUnlisted("X@2", [{ name: "X@2" }]), false);
+  assert.equal(side.pickerUnlisted("", [{ name: "X@2" }]), false);
+  assert.equal(side.pickerUnlisted("X@1", undefined), false, "no listing yet: nothing to add");
+});

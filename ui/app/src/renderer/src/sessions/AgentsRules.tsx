@@ -156,6 +156,17 @@ function StrategyChooser({
                     </span>
                   )}
                 </label>
+                {isDefault && chosen === name && (
+                  // The radio is already checked, so it cannot fire: following the default is its own action.
+                  <p className="strategy-follow">
+                    <button type="button" className="bar-button" data-follow-default="true" onClick={() => void choose(null)}>
+                      Follow the app default
+                    </button>{" "}
+                    <Explained text={EXPLAIN.agents.followDefault} mark>
+                      ⓘ
+                    </Explained>
+                  </p>
+                )}
                 <p className="muted strategy-describe">{describeStrategy(s, defaultEntry)}</p>
                 <DecisionGrid decisions={decisionsFor(s.toggles, null)} />
               </li>
@@ -294,18 +305,19 @@ export function AgentsRules({
   }, []);
   if (card === undefined) return <p className="muted plan-hint">Reading who this session is…</p>;
   const session = card.summary.session;
-  const choose = async (next: string | null): Promise<void> => {
+  // `from`: move only the tasks that run that strategy now (one *Tasks on other rules* group).
+  const choose = async (next: string | null, from?: string): Promise<void> => {
     if (listing === undefined) return;
     setBusy(true);
     setError(undefined);
     try {
-      const preview = decodeSessionStrategy(await op(sessionStrategyOp(session, next, true)));
+      const preview = decodeSessionStrategy(await op(sessionStrategyOp(session, next, true, from)));
       if (!preview.ok) {
         setError(preview.error.message);
         return;
       }
       if (!window.confirm(strategyConfirmWords(next, strategyName(listing.default), preview.value.changes, session))) return;
-      const done = decodeSessionStrategy(await op(sessionStrategyOp(session, next, false)));
+      const done = decodeSessionStrategy(await op(sessionStrategyOp(session, next, false, from)));
       if (!done.ok) {
         setError(done.error.message);
         return;
@@ -454,7 +466,7 @@ export function AgentsRules({
               newest={listing?.strategies.find((s) => strategyName(s.name) === strategyName(b.strategy.name))?.name}
               onTask={onTask}
               busy={busy}
-              onUpdate={b.strategy.from === "operator" || listing === undefined ? undefined : () => void choose(card.strategy)}
+              onUpdate={b.strategy.from === "operator" || listing === undefined ? undefined : () => void choose(card.strategy, b.strategy.name.replace(/^default:/, ""))}
             />
           ))}
           {unreadable.map((h) => (

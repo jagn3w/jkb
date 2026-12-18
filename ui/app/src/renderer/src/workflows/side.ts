@@ -50,3 +50,19 @@ export function roleSide(side: Side, roles: Loaded<RolesView>): RoleSide {
     }
   }
 }
+
+/**
+ * What the Workflows tab's strategy picker shows: the loaded graph's own identity once it is drawn,
+ * so the picker and the picture never name two versions (they did, when the listing was read before
+ * a newer version was defined and the graph was asked for by bare name). While the graph loads, the
+ * pick made, else the default's identity, else nothing.
+ */
+export function pickerValue(graph: Loaded<{ readonly strategy: string }>, picked: string | undefined, defaultIdentity: string | undefined): string {
+  if (graph.kind === "loaded") return graph.value.strategy;
+  return picked ?? defaultIdentity ?? "";
+}
+
+/** Whether the picker's value is missing from the listing (an older version a task runs): it then gets an option of its own. */
+export function pickerUnlisted(value: string, listed: readonly { readonly name: string }[] | undefined): boolean {
+  return listed !== undefined && value !== "" && !listed.some((s) => s.name === value);
+}

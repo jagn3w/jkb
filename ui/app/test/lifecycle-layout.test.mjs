@@ -36,7 +36,7 @@ await esbuild.build({
 const { machineGeometry, machineDrawing, estimate, spineGeometry, fitScale, MIN_SCALE, wrap, isSpineRow } = require(outfile);
 const paneOut = path.join(work, "pane.cjs");
 await esbuild.build({ entryPoints: [path.join(dir, "LifecyclePane.tsx")], bundle: true, format: "cjs", platform: "node", jsx: "automatic", outfile: paneOut, logLevel: "silent" });
-const { pathThrough, pathAlong, spineText } = require(paneOut);
+const { pathThrough, pathAlong, spineText, changedStep } = require(paneOut);
 
 const presets = JSON.parse(fs.readFileSync(path.join(here, "fixtures", "workflow-graphs.json"), "utf8"));
 const machines = Object.entries(presets).flatMap(([name, g]) => [
@@ -421,15 +421,28 @@ for (const [name, m, which] of spines) {
   });
 }
 
-test("the design-gate picture fits the main column of a 1280px window at or above the least scale", () => {
+test("both machines of every preset fit the main column of a 1280px window at or above the least scale", () => {
   // The Workflows tab's side panel takes at most 420px of 1280; the main column has the rest, less a
   // scrollbar's width.
   for (const name of ["design-reviewed", "coordinated", "autonomous"]) {
-    const g = spineLay(presets[name].workflow, "workflow");
-    const fit = fitScale(g.width, 1280 - 420 - 16);
-    assert.equal(fit.scrolls, false, `${name}: ${g.width} wide needs scale ${(844 / g.width).toFixed(2)}`);
-    assert.ok(fit.scale >= MIN_SCALE);
+    for (const which of ["workflow", "lifecycle"]) {
+      const g = spineLay(presets[name][which], which);
+      const fit = fitScale(g.width, 1280 - 420 - 16);
+      assert.equal(fit.scrolls, false, `${name} ${which}: ${g.width} wide needs scale ${(844 / g.width).toFixed(2)}`);
+      assert.ok(fit.scale >= MIN_SCALE);
+    }
   }
+});
+
+test("a step is marked changed only where this strategy and the default both name who acts", () => {
+  const steps = new Map(presets.autonomous.workflow.states.map((s) => [s.name, s]));
+  // Unreachable under autonomous (its graph skips design review): no main-path move, no mark.
+  assert.deepEqual(steps.get("design_review").actors, []);
+  assert.equal(changedStep(steps.get("design_review")), false);
+  // Landing is the coordinator's under autonomous, yours under the default: marked.
+  assert.equal(changedStep(steps.get("landable")), true);
+  assert.equal(changedStep(steps.get("implement")), false);
+  assert.equal(changedStep({ actors: ["coordinator"], default_actors: [] }), false, "an unknown default marks nothing");
 });
 
 test("fitScale keeps the picture in its pane down to the least scale, never above 1:1, and says when it scrolls", () => {

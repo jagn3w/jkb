@@ -334,6 +334,10 @@ pub enum Request {
         /// Only say what choosing it would change.
         #[serde(default)]
         preview: bool,
+        /// Pin only the session's tasks that run this strategy now (a preset's name, or
+        /// `name@version`): moving one *Tasks on other rules* group, and nothing else of the session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// The namespace of the mount holding a working directory — what an unscoped read defaults to.
     #[serde(rename = "kb.ambient")]
@@ -4804,6 +4808,7 @@ impl LocalBackend {
                 session,
                 strategy,
                 preview,
+                from,
             } => {
                 let strategy = strategy
                     .map(|s| s.trim().to_owned())
@@ -4811,13 +4816,25 @@ impl LocalBackend {
                 let changes = if preview {
                     let (session, strategy) = (session.clone(), strategy.clone());
                     db.read(move |c| {
-                        claude_session::strategy::changes(c, &session, strategy.as_deref())
+                        claude_session::strategy::changes_from(
+                            c,
+                            &session,
+                            strategy.as_deref(),
+                            from.as_deref(),
+                        )
                     })?
                 } else {
                     let (session, strategy) = (session.clone(), strategy.clone());
                     let a = principal.actor();
                     db.write_txn(actor, move |c, m| {
-                        claude_session::strategy::set(c, m, &session, strategy.as_deref(), &a)
+                        claude_session::strategy::set_from(
+                            c,
+                            m,
+                            &session,
+                            strategy.as_deref(),
+                            from.as_deref(),
+                            &a,
+                        )
                     })?
                 };
                 Response::SessionStrategy {

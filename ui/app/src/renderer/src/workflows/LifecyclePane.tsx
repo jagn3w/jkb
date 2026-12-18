@@ -163,8 +163,10 @@ export function spineText(which: MachineName, label: (row: GraphEdge) => string)
 export function changedStep(s: Partial<Pick<GraphState, "actors" | "default_actors">>): boolean {
   const now = s.actors ?? [];
   const was = s.default_actors ?? [];
-  // An unknown default (an older jkb, or none answered) marks nothing.
-  if (was.length === 0) return false;
+  // An unknown default (an older jkb, or none answered) marks nothing; nor does a step with no
+  // main-path move under this strategy (off its path, such as an unreachable step), which says
+  // nothing about who acts there.
+  if (was.length === 0 || now.length === 0) return false;
   return now.length !== was.length || now.some((r) => !was.includes(r));
 }
 

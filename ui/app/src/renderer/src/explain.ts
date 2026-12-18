@@ -222,10 +222,11 @@ export const EXPLAIN = {
     waitsForYou: "Decisions that wait for you under this session's strategy. Run requests and granting reviewers always do.",
     appDefault:
       "The strategy every task follows unless something else is chosen. Choosing it here means this session follows the app default, and follows it again if the default changes later.",
-    pinnedDefault: "This session chose the default strategy by name, so it keeps it even if the app default changes later. Choose app default again to follow the default instead.",
+    pinnedDefault: "This session chose the default strategy by name, so it keeps it even if the app default changes later. Follow the app default switches it back to following whatever the default is.",
+    followDefault: "Makes this session follow the app default again: its new work then runs whatever the default strategy is, now and after it changes.",
     followsDefault: "This session chose nothing, so its new work follows the app default strategy, set in Setup › Workflows.",
     sameDecisions: "Its decisions are the same as this session's: the difference is elsewhere, such as its review rules or an older version.",
-    moveOnto: "Asks jkb what would change, shows you how many tasks move, and moves them onto this session's strategy if you confirm. Tasks you pinned by hand are never moved.",
+    moveOnto: "Asks jkb what would change, shows you how many tasks move, and moves only these tasks onto this session's strategy if you confirm. Tasks you pinned by hand are never moved.",
     pinnedByYou: "You pinned these tasks to this strategy by hand, so they keep it. Change one from its own task page.",
     /** Where the main agent's role comes from, and what it may grant. */
     actsAs: (from: string, grants: readonly string[] | undefined) =>
@@ -234,7 +235,7 @@ export const EXPLAIN = {
     rules:
       "A task's strategy is its workflow: it decides who approves its design, who lands it, and what its reviews must show first. Each strategy is shown once, with how many of this session's tasks follow it.",
     sessionStrategy:
-      "The strategy this session's work runs. Choosing one pins it now to every task this session holds that has not landed, and later to each task it or its helper agents file or claim that has no strategy of its own. It never changes a task another session holds, a landed one, or one you pinned by hand since. App default clears the choice; the app-wide default is changed in Setup › Workflows.",
+      "The strategy this session's work runs. Choosing one pins it now to every task this session holds that has not landed, and later to each task it or its helper agents file or claim that has no strategy of its own. It never changes a task another session holds, a landed one, or one you pinned by hand. App default clears the choice; the app-wide default is changed in Setup › Workflows.",
     reviewGate: "What the reviews must show before the task can land: the last review round found nothing, and an area flagged again and again goes to you.",
   },
 

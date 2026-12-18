@@ -219,8 +219,11 @@ export function sessionStrategyOp(
   session: string,
   strategy: string | null,
   preview: boolean,
-): { readonly op: "session.strategy"; readonly session: string; readonly strategy?: string; readonly preview: boolean } {
-  return strategy === null ? { op: "session.strategy", session, preview } : { op: "session.strategy", session, strategy, preview };
+  from?: string,
+): { readonly op: "session.strategy"; readonly session: string; readonly strategy?: string; readonly preview: boolean; readonly from?: string } {
+  // `from`: move only the tasks that run that strategy now (one *Tasks on other rules* group).
+  const scoped = from === undefined ? {} : { from };
+  return strategy === null ? { op: "session.strategy", session, preview, ...scoped } : { op: "session.strategy", session, strategy, preview, ...scoped };
 }
 
 /** A task a `session.strategy` pins (or would), and what it ran (`jkb_api::timeline::StrategyChange`). */

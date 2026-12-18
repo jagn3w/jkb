@@ -158,6 +158,7 @@ fn samples() -> Vec<Request> {
             session: "s".into(),
             strategy: Some("autonomous".into()),
             preview: true,
+            from: Some("coordinated".into()),
         },
         Request::KbAmbient {
             cwd: "/".into(),
