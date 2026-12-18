@@ -885,3 +885,109 @@ fn a_deleted_item_is_dropped_not_kept_as_a_stub() {
         .iter()
         .any(|r| r.uid == p2 && r.why == StaleWhy::Gone));
 }
+
+/// The entry `uid` of `v`.
+fn entry_of<'a>(v: &'a super::QueueView, uid: &str) -> &'a super::ViewEntry {
+    v.entries
+        .iter()
+        .find(|e| e.uid == uid)
+        .unwrap_or_else(|| panic!("{uid} is not listed: {:?}", uids(v)))
+}
+
+/// `uid` reads as nobody has placed it: marked new, and named as added.
+fn assert_new(v: &super::QueueView, uid: &str, after: &str) {
+    assert!(
+        entry_of(v, uid).unranked,
+        "after {after}, {uid} is still new"
+    );
+    assert!(
+        v.stale_because
+            .iter()
+            .any(|r| r.uid == uid && r.why == StaleWhy::Added),
+        "after {after}, {uid} is still listed as added: {:?}",
+        v.stale_because
+    );
+}
+
+/// In a repo's queue, a proposal, a rejection, and a pin that gives a new entry a position all leave
+/// it new; the next accept gives it no previous position. Holding a position key is not being ranked.
+#[test]
+fn a_repo_write_that_positions_a_new_entry_leaves_it_new() {
+    let db = db();
+    let (_, p1, _) = plan_in(&db, "app", "One", 0);
+    accept_now(&db, repo("app"), &[&p1]);
+    let (_, p2, _) = plan_in(&db, "app", "Two", 0);
+    let (_, p3, _) = plan_in(&db, "app", "Three", 0);
+    let v = view(&db, repo("app"));
+    assert_new(&v, &p2, "nothing");
+
+    let v = do_propose(&db, repo("app"), v.seq, &[&p3, &p2, &p1]).unwrap();
+    assert_new(&v, &p2, "a proposal");
+    let seq = v.proposal.as_ref().unwrap().seq;
+    let v = db
+        .write_txn("t", move |c, m| reject(c, m, &repo("app"), seq))
+        .unwrap();
+    assert_new(&v, &p2, "a rejection");
+    // Pinning p3 positions every entry up to it, p2 among them.
+    let v = db
+        .write_txn("t", {
+            let p3 = p3.clone();
+            move |c, m| pin(c, m, &repo("app"), &p3, v.seq)
+        })
+        .unwrap();
+    assert_new(&v, &p2, "a pin past it");
+    assert!(!entry_of(&v, &p3).unranked, "the pinned entry is placed");
+    // A move past it, likewise.
+    let v = db
+        .write_txn("t", {
+            let p3 = p3.clone();
+            move |c, m| move_to(c, m, &repo("app"), &p3, 0, v.seq)
+        })
+        .unwrap();
+    assert_new(&v, &p2, "a move past it");
+
+    let v = accept_now(&db, repo("app"), &[&p3, &p2, &p1]);
+    assert_eq!(entry_of(&v, &p2).moved_from, None, "new: it had no place");
+    assert!(entry_of(&v, &p1).moved_from.is_some());
+    assert!(!v.stale, "{:?}", v.stale_because);
+}
+
+/// In the global queue, where every write positions the whole interleaving, a proposal, a rejection
+/// and a move past a new entry all leave it new; the next accept gives it no previous position.
+#[test]
+fn a_global_write_that_positions_a_new_entry_leaves_it_new() {
+    let db = db();
+    let (_, a1, _) = plan_in(&db, "app", "A1", 0);
+    let (_, w1, _) = plan_in(&db, "web", "W1", 0);
+    accept_now(&db, Scope::Global, &[&w1, &a1]);
+    let (_, a2, _) = plan_in(&db, "app", "A2", 0);
+    let (_, w2, _) = plan_in(&db, "web", "W2", 0);
+    let g = view(&db, Scope::Global);
+    assert_new(&g, &a2, "nothing");
+
+    let g = do_propose(&db, Scope::Global, g.seq, &[&w1, &w2, &a1, &a2]).unwrap();
+    assert_new(&g, &a2, "a proposal");
+    let seq = g.proposal.as_ref().unwrap().seq;
+    let g = db
+        .write_txn("t", move |c, m| reject(c, m, &Scope::Global, seq))
+        .unwrap();
+    assert_new(&g, &a2, "a rejection");
+    assert_new(&g, &w2, "a rejection");
+    let g = db
+        .write_txn("t", {
+            let w2 = w2.clone();
+            move |c, m| move_to(c, m, &Scope::Global, &w2, 3, g.seq)
+        })
+        .unwrap();
+    assert_new(&g, &a2, "a move past it");
+    assert!(!entry_of(&g, &w2).unranked, "the moved entry is placed");
+    // Read back: the move held (round 1) and a2 is still new.
+    let g = view(&db, Scope::Global);
+    assert_eq!(uids(&g)[3], w2);
+    assert_new(&g, &a2, "a re-read");
+
+    let g = accept_now(&db, Scope::Global, &[&w1, &a1, &a2, &w2]);
+    assert_eq!(entry_of(&g, &a2).moved_from, None, "new: it had no place");
+    assert!(entry_of(&g, &a1).moved_from.is_some());
+    assert!(!g.stale, "{:?}", g.stale_because);
+}

@@ -401,19 +401,28 @@ fn remote_of(conn: &Connection, repo: &str) -> Result<Option<String>> {
         .filter(|r| !r.is_empty()))
 }
 
-/// Whether item `uid` is on this machine, or was and has been deleted here: its creation is in the
-/// changelog. Either way an entry naming it is not a stub of another machine's work. Only an item
-/// this knowledge base never held is one (read for stored entries alone, which are few).
-fn known_here(conn: &Connection, uid: &str) -> Result<bool> {
-    if item::id_for_uid(conn, uid)?.is_some() {
-        return Ok(true);
+/// Which of `uids` are on this machine, or were and have been deleted here (their creation is in
+/// the changelog): an entry naming one is not a stub of another machine's work. Only an item this
+/// knowledge base never held is one. One query for every stored uid, so the changelog is read once
+/// per load, not once per missing item.
+fn known_here(conn: &Connection, uids: &[&String]) -> Result<HashSet<String>> {
+    if uids.is_empty() {
+        return Ok(HashSet::new());
     }
-    Ok(conn
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM changelog WHERE entity_type = 'items' AND op = 'insert'
-                AND json_extract(after, '$.uid') = ?1)",
-        )?
-        .query_row([uid], |r| r.get(0))?)
+    let want = serde_json::to_string(uids)
+        .map_err(|e| invalid(format!("stored uids do not serialize: {e}")))?;
+    let mut stmt = conn.prepare_cached(
+        "WITH want(uid) AS (SELECT value FROM json_each(?1))
+         SELECT uid FROM items WHERE uid IN (SELECT uid FROM want)
+         UNION
+         SELECT json_extract(after, '$.uid') FROM changelog
+          WHERE entity_type = 'items' AND op = 'insert'
+            AND json_extract(after, '$.uid') IN (SELECT uid FROM want)",
+    )?;
+    let rows = stmt
+        .query_map([want], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(rows)
 }
 
 fn load_world(conn: &Connection) -> Result<World> {
@@ -437,16 +446,14 @@ fn load_world(conn: &Connection) -> Result<World> {
             _ => {}
         }
     }
-    let mut present = HashSet::new();
-    for uid in stored
+    let mut uids: Vec<&String> = stored
         .values()
         .chain(std::iter::once(&global))
         .flat_map(|s| s.entries.keys())
-    {
-        if !present.contains(uid) && known_here(conn, uid)? {
-            present.insert(uid.clone());
-        }
-    }
+        .collect();
+    uids.sort();
+    uids.dedup();
+    let present = known_here(conn, &uids)?;
     let mut remotes = BTreeMap::new();
     for repo in rankable.keys().chain(stored.keys()) {
         if !remotes.contains_key(repo) {
@@ -496,19 +503,14 @@ fn repo_view(world: &World, repo: &str) -> QueueView {
     let by_uid: HashMap<&str, &Rankable> = rankable.iter().map(|r| (r.uid.as_str(), r)).collect();
     let remote = world.remotes.get(repo).cloned().flatten();
     let mut entries = Vec::new();
-    let mut because = Vec::new();
     for (uid, s) in sorted(&stored.entries) {
         if let Some(r) = by_uid.get(uid.as_str()) {
             entries.push(live_entry(r, s, remote.as_deref()));
-        } else if world.present.contains(uid) {
-            because.push(StaleReason {
-                uid: uid.clone(),
-                title: s.title.clone(),
-                why: StaleWhy::Gone,
-            });
-        } else {
+        } else if !world.present.contains(uid) {
             entries.push(stub_entry(uid, s));
         }
+        // An item here that this repo no longer ranks is dropped: `staleness` names it gone when
+        // an accept or the operator had placed it.
     }
     let mut new: Vec<&Rankable> = rankable
         .iter()
@@ -521,16 +523,13 @@ fn repo_view(world: &World, repo: &str) -> QueueView {
             .then_with(|| a.uid.cmp(&b.uid))
     });
     for r in new {
-        because.push(StaleReason {
-            uid: r.uid.clone(),
-            title: r.title.clone(),
-            why: StaleWhy::Added,
-        });
-        let mut e = live_entry(r, &StoredEntry::default(), remote.as_deref());
-        e.unranked = true;
-        entries.push(e);
+        entries.push(live_entry(r, &StoredEntry::default(), remote.as_deref()));
     }
-    changed_counts(stored, &entries, &mut because);
+    let ranking = Ranking::of(stored);
+    for e in &mut entries {
+        e.unranked = !ranking.placed(&e.uid, e.pinned);
+    }
+    let because = staleness(stored, &entries, None);
     for (i, e) in entries.iter_mut().enumerate() {
         e.position = i;
     }
@@ -629,49 +628,79 @@ fn repo_views(world: &World) -> BTreeMap<String, QueueView> {
         .collect()
 }
 
-/// Why the global queue is stale, judged against the order its last accept wrote — never against
-/// the stored slots, which any global write may relabel or extend, so only an accept clears it:
-/// - an entry the accepted order does not hold is new (every entry, when nothing was accepted);
-/// - one it holds that is no longer listed is gone;
-/// - one whose place within its repo differs from the accepted order's was reordered by that repo's
-///   queue (a global move never reorders a repo, so only the repo's own queue does this);
+/// **The one rule** for whether an entry is placed: ranked by an accepted proposal, or put where it
+/// is by the operator. Its uid is in the order the last accept wrote, or it is pinned (a move pins).
+/// A position key says only where an entry sits: pins, moves and every global write key entries
+/// nobody ranked, so nothing infers "ranked" from holding one. Every reader asks this: each view's
+/// `unranked`, accept's `moved_from` (through `unranked`), and [`staleness`]'s added and gone.
+struct Ranking<'a> {
+    accepted: HashSet<&'a str>,
+}
+
+impl<'a> Ranking<'a> {
+    fn of(stored: &'a Stored) -> Self {
+        let accepted = stored.accepted.as_ref().map_or_else(HashSet::new, |a| {
+            if a.order.is_empty() {
+                // Written before the accepted order was kept: the counts it saw name its entries.
+                a.seen.keys().map(String::as_str).collect()
+            } else {
+                a.order.iter().map(String::as_str).collect()
+            }
+        });
+        Self { accepted }
+    }
+
+    fn placed(&self, uid: &str, pinned: bool) -> bool {
+        pinned || self.accepted.contains(uid)
+    }
+}
+
+/// Why a queue is stale, judged against its last accept and never against the stored keys, which a
+/// pin, a move or any global write hands out, so only an accept clears it. One function for both
+/// scopes:
+/// - an entry not placed ([`Ranking`]) is new;
+/// - one the last accept ranked, or the operator pinned, that is no longer listed is gone;
+/// - in the global queue (`orders`), one whose place within its repo differs from the accepted
+///   order's was reordered by that repo's queue (a global move never reorders a repo);
 /// - one whose unfinished-task count changed since the accept.
-fn global_stale(
+fn staleness(
     stored: &Stored,
     entries: &[ViewEntry],
-    orders: &BTreeMap<String, Vec<String>>,
+    orders: Option<&BTreeMap<String, Vec<String>>>,
 ) -> Vec<StaleReason> {
     let reason = |e: &ViewEntry, why| StaleReason {
         uid: e.uid.clone(),
         title: e.title.clone(),
         why,
     };
-    let Some(accepted) = &stored.accepted else {
-        return entries.iter().map(|e| reason(e, StaleWhy::Added)).collect();
-    };
-    let held: Vec<&String> = if accepted.order.is_empty() {
-        accepted.seen.keys().collect()
-    } else {
-        accepted.order.iter().collect()
-    };
-    let held_set: HashSet<&str> = held.iter().map(|u| u.as_str()).collect();
     let mut because: Vec<StaleReason> = entries
         .iter()
-        .filter(|e| !held_set.contains(e.uid.as_str()))
+        .filter(|e| e.unranked)
         .map(|e| reason(e, StaleWhy::Added))
         .collect();
+    let ranking = Ranking::of(stored);
     let listed: HashSet<&str> = entries.iter().map(|e| e.uid.as_str()).collect();
-    for uid in held.iter().filter(|u| !listed.contains(u.as_str())) {
+    let mut held: Vec<&str> = ranking.accepted.iter().copied().collect();
+    held.extend(
+        stored
+            .entries
+            .iter()
+            .filter(|(_, s)| s.pinned)
+            .map(|(u, _)| u.as_str()),
+    );
+    held.sort_unstable();
+    held.dedup();
+    for uid in held.into_iter().filter(|u| !listed.contains(u)) {
         because.push(StaleReason {
-            uid: (*uid).clone(),
+            uid: uid.to_owned(),
             title: stored
                 .entries
-                .get(*uid)
-                .map_or_else(|| (*uid).clone(), |s| s.title.clone()),
+                .get(uid)
+                .map_or_else(|| uid.to_owned(), |s| s.title.clone()),
             why: StaleWhy::Gone,
         });
     }
-    if !accepted.order.is_empty() {
+    if let (Some(orders), Some(accepted)) = (orders, &stored.accepted) {
         let by_uid: HashMap<&str, &ViewEntry> =
             entries.iter().map(|e| (e.uid.as_str(), e)).collect();
         for order in orders.values() {
@@ -682,7 +711,7 @@ fn global_stale(
                 .collect();
             let now: Vec<&String> = order
                 .iter()
-                .filter(|u| held_set.contains(u.as_str()))
+                .filter(|u| accepted.order.contains(u))
                 .collect();
             for (a, b) in now.iter().zip(&then) {
                 if a != b {
@@ -707,6 +736,7 @@ fn global_view(world: &World, views: &BTreeMap<String, QueueView>) -> QueueView 
         .map(|(uid, s)| ((*uid).clone(), s.repo.clone()))
         .collect();
     let placed = order::interleave(&slots, &orders);
+    let ranking = Ranking::of(stored);
     let by_uid: HashMap<&str, &ViewEntry> = views
         .values()
         .flat_map(|v| v.entries.iter())
@@ -721,19 +751,18 @@ fn global_view(world: &World, views: &BTreeMap<String, QueueView>) -> QueueView 
         if let Some(i) = p.slot {
             let (_, s) = slots_sorted[i];
             e.pinned = s.pinned;
-            e.unranked = false;
             e.moved_from = s.moved_from;
         } else {
             e.pinned = false;
-            e.unranked = true;
             e.moved_from = None;
         }
+        e.unranked = !ranking.placed(&e.uid, e.pinned);
         if let Some(own) = stored.entries.get(&p.uid).filter(|s| !s.reason.is_empty()) {
             e.reason.clone_from(&own.reason);
         }
         entries.push(e);
     }
-    let because = global_stale(stored, &entries, &orders);
+    let because = staleness(stored, &entries, Some(&orders));
     for (i, e) in entries.iter_mut().enumerate() {
         e.position = i;
     }
@@ -927,8 +956,8 @@ fn rebuild(
         .collect()
 }
 
-/// The keys a view's entries hold now: a ranked entry's stored key (a global slot's, for the global
-/// queue), `None` for an unranked one.
+/// The position keys a view's entries hold now (a global slot's, for the global queue), `None` for
+/// one with no stored position. A key is position only; whether an entry is ranked is [`Ranking`]'s.
 fn keys_of(world: &World, scope: &Scope, view: &QueueView) -> Vec<Option<String>> {
     match scope {
         Scope::Repo(r) => {
@@ -977,7 +1006,7 @@ fn write(
     // A global write stores the whole interleaving it read: an entry with no global position is
     // placed only by its repo's last positioned entry, so keying part of the order let a later read
     // put a passed-over entry back where it was, undoing a move it reported done. Staleness does not
-    // depend on this: it is judged against the last accept (`global_stale`).
+    // depend on this: it is judged against the last accept (`staleness`, by `Ranking`).
     if matches!(scope, Scope::Global) && !keys.is_empty() {
         let last = keys.len() - 1;
         order::assign_keys(&mut keys, last);
@@ -1221,7 +1250,7 @@ pub fn reject(
 }
 
 /// Pin `uid` where it is, against version `expected`: no accepted proposal moves it until it is
-/// unpinned. An unranked entry is ranked where it stands (with those listed before it).
+/// unpinned. Entries listed before it are given positions where they stand, and stay unranked.
 ///
 /// # Errors
 /// [`Error::Stale`] when the queue is not at `expected`; not found for an entry not in the queue.
@@ -1276,7 +1305,7 @@ pub fn unpin(
 
 /// Move `uid` to position `to` (from 0, clamped to the end), against version `expected`, and pin it
 /// there: a bump survives every later re-rank until it is unpinned. Only the moved entry's key is
-/// rewritten (and unranked entries it passes are ranked where they stand).
+/// rewritten (unranked entries it passes are given positions where they stand, and stay unranked).
 ///
 /// # Errors
 /// [`Error::Stale`] when the queue is not at `expected`; not found for an entry not in the queue; in
