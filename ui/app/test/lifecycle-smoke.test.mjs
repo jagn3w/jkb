@@ -255,6 +255,32 @@ const side = () => page.locator("#setup-workflows .workflows-side");
 const wf = presets[DEFAULT].workflow;
 const row = (from, event) => wf.transitions.find((t) => t.from === from && t.event === event);
 
+/**
+ * Click `target` where a person would: on a point it takes the click itself. Playwright clicks the
+ * centre of an element's box, which for a sparse part of the picture is not on it: a bundle's box
+ * spans lines converging from several steps with empty background between them, and a label wrapped
+ * onto two lines can have a gap, or another move's hit stroke, at its centre. This tries the centre
+ * of the target's box and of each part inside it, then a grid over its box, and clicks the first
+ * point whose topmost element is the target or inside it.
+ */
+async function clickPart(target) {
+  await target.scrollIntoViewIfNeeded();
+  const at = await target.evaluate((el) => {
+    const boxes = [el, ...el.querySelectorAll("*")].map((n) => n.getBoundingClientRect()).filter((r) => r.width > 0 && r.height > 0);
+    const points = boxes.map((r) => ({ x: r.left + r.width / 2, y: r.top + r.height / 2 }));
+    const r = el.getBoundingClientRect();
+    for (let i = 1; i < 10; i++) for (let j = 1; j < 10; j++) points.push({ x: r.left + (r.width * i) / 10, y: r.top + (r.height * j) / 10 });
+    return (
+      points.find((p) => {
+        const hit = document.elementFromPoint(p.x, p.y);
+        return hit !== null && el.contains(hit);
+      }) ?? null
+    );
+  });
+  assert.ok(at !== null, `no point of ${target} takes a click`);
+  await page.mouse.click(at.x, at.y);
+}
+
 /** The default strategy's steps, drawn. */
 async function phases() {
   await show(DEFAULT);
@@ -435,9 +461,7 @@ test("clicking a move's label says who makes it and what must hold first", { ski
   await phases();
   const approve = row("design_review", "approve_design");
   const label = "design approved: awaiting design approval to implementing";
-  const edge = lifecycle().locator(`.machine-edge[aria-label="${label}"] .graph-edge-label`);
-  await edge.scrollIntoViewIfNeeded();
-  await edge.click();
+  await clickPart(lifecycle().locator(`.machine-edge[aria-label="${label}"] .graph-edge-label`));
   const panel = side().locator(".machine-panel");
   await panel.waitFor();
   assert.equal(await panel.getAttribute("aria-label"), label);
@@ -449,9 +473,7 @@ test("clicking a move's label says who makes it and what must hold first", { ski
   // A guarded observation says, in jkb's words, what must hold; jkb makes it on its own.
   const repeated = row("review", "review_repeated");
   const rlabel = "same problems again: in review to in systemic review";
-  const r = lifecycle().locator(`.machine-edge[aria-label="${rlabel}"] .graph-edge-label`);
-  await r.scrollIntoViewIfNeeded();
-  await r.click();
+  await clickPart(lifecycle().locator(`.machine-edge[aria-label="${rlabel}"] .graph-edge-label`));
   await page.waitForFunction((l) => document.querySelector("#setup-workflows .machine-panel")?.getAttribute("aria-label") === l, rlabel);
   const guarded = await side().locator(".machine-facts").first().innerText();
   assert.ok(guarded.includes(repeated.guard), guarded);
@@ -488,9 +510,8 @@ test("clicking the bundle into landed lists the steps it leaves from", { skip },
   await phases();
   const into = wf.transitions.filter((t) => t.event === "observed_landed" && t.to === "landed" && !(t.from === "landable"));
   assert.ok(into.length >= 2, "the fixture bundles observed_landed");
-  const bundle = lifecycle().locator('.machine-bus[data-bus="landed"]');
-  await bundle.scrollIntoViewIfNeeded();
-  await bundle.click();
+  // On its label, as a person would: the centre of the bundle's box is background between its lines.
+  await clickPart(lifecycle().locator('.machine-bus[data-bus="landed"] .machine-bus-label'));
   const panel = side().locator(".machine-panel");
   await panel.waitFor();
   const rows = panel.getByRole("region", { name: "landed", exact: true }).locator(".machine-move");
@@ -588,9 +609,13 @@ test("an agent's panel opens its role in the Roles view, which lists every role 
   assert.equal(await table.locator('tr[data-role="implementer"]').getAttribute("data-selected"), "true");
   assert.ok(rolesServed.includes(DEFAULT));
 
-  // A role no agent acts as: done by hand, and the Lifecycle pane marks its phase.
+  // A role no agent acts as is done by hand: no template the stand-in serves names the operator.
+  assert.equal(await table.locator('tr[data-role="operator"] .role-no-agent').innerText(), "no agent: done by hand");
+  // A role an agent acts as lists it instead (the stand-in's swarm-designer), and the Lifecycle pane
+  // marks its phase.
   const designer = table.locator('tr[data-role="designer"]');
-  assert.equal(await designer.locator(".role-no-agent").innerText(), "no agent: done by hand");
+  assert.equal(await designer.getByRole("button", { name: "swarm-designer", exact: true }).count(), 1);
+  assert.equal(await designer.locator(".role-no-agent").count(), 0);
   await designer.getByRole("button", { name: "designer", exact: true }).click();
   await side().locator('.role-panel[aria-label="Role designer"]').waitFor();
   assert.equal(await lifecycle().locator('.machine-state[data-state="design"]').getAttribute("data-acts"), "true");
