@@ -122,10 +122,10 @@ implementation checklist and the **source of truth for what's done**.
   (also `--features fastembed`). Dev scripts all self-source `~/.cargo/env`, so run them
   directly — no `source ~/.cargo/env &&` prefix — and all but `check.sh` pass their arguments
   through: `./scripts/fix.sh` (fmt+check), `build.sh`, `test.sh`, `clippy.sh`, `test-count.sh`,
-  `inspect-dep.sh` (read a dep's extracted registry source). **`check.sh` takes no arguments**
-  and always runs the whole gate; `./scripts/check.sh -p jkb-core` silently ignores the `-p` and
-  runs everything, including the `--all-features` clippy the paragraph below says cannot finish
-  in a sandbox. `check.sh` was missing from the pass-through list AND from the self-sourcing
+  `inspect-dep.sh` (read a dep's extracted registry source). **`check.sh` passes nothing to
+  cargo**: it takes `--fast [--base <ref>]` or nothing (see Build / verify) and **refuses any other
+  argument** with exit 2 — it used to ignore them, so `./scripts/check.sh -p jkb-core` silently ran
+  the whole gate. `check.sh` was missing from the pass-through list AND from the self-sourcing
   behaviour — it called `cargo` without sourcing the toolchain, so in any non-interactive shell
   the gate this file tells you to run before every commit exited 127 at its first cargo line and
   nothing after the shell-syntax step ran. Pinned by `scripts/tests/dev-scripts.test.sh`.
@@ -186,7 +186,7 @@ and the MCP server. See `openspec/changes/jkb-v1-foundation/design.md`.
 - **Self-review before the reviewer, and reach high confidence first.** `/review` costs one to
   four agents per round. Run its step 0 — did every edit land, does each comment match its code, can each guard fire, who else implements this
   rule, does any test cover this mode, does every call site pass the new argument, did you
-  actually run it — then `./scripts/check.sh`, and only then start the review. **A doubt you can name is a test to
+  actually run it — then the fast tier, `./scripts/check.sh --fast --base <integration branch>`, and only then start the review. **A doubt you can name is a test to
   write, not a line in the reviewer's focus argument** — the focus is for perspectives you lack,
   and a finding that merely confirms a doubt you already held is a review spent on work you owed
   it. **Anything short of high confidence is a blocker, not a disclosure**: what you are unsure of is exactly what to
@@ -258,17 +258,36 @@ Raw `cargo build|test|clippy|fmt|check` is denied by a PreToolUse hook
 
 ```sh
 ./scripts/build.sh
-./scripts/test.sh       # e.g. ./scripts/test.sh -p jkb-core
-./scripts/check.sh      # fmt --check + clippy -D warnings + shell tests + test + cargo-deny + ui
+./scripts/test.sh                                # e.g. ./scripts/test.sh -p jkb-core
+./scripts/check.sh --fast --base <integration>   # the fast pre-review check
+./scripts/check.sh                               # the full gate
 ```
 
-`check.sh` skips `cargo-deny` gracefully when it is not installed
-(`cargo install cargo-deny`). Everything else in it is mandatory and fails loudly — but note
-that it stops at the FIRST failing gate, so a step that cannot run in your environment hides
-every step after it. `--all-features` pulls `ort-sys`, which downloads a prebuilt binary, so in
-a network-restricted sandbox clippy cannot complete and neither can anything below it; lint the
-reachable part with `./scripts/clippy.sh -p <crate>` per crate and say which crate you could not
-cover, rather than reporting a gate that stopped early as green. Update `tasks.md` checkboxes (`[x]` done, `[~]` partial +
+`check.sh` has two tiers, and who runs which is settled:
+
+- **The fast tier, `./scripts/check.sh --fast --base <integration branch>`**, is this repository's
+  fast pre-review check. An implementer runs it before reporting ready and after each fix round;
+  a reviewer runs the same command on the branch. Run it in the foreground (600000 ms timeout).
+  It checks what the change since the merge-base with `--base` (default `$JKB_CHECK_BASE`, else
+  `main`) can reach: shell syntax, rustfmt, default-features clippy and the tests (no doctests) of
+  the affected crates, every crate depending on them and jkb-core (whose tests scan every crate),
+  the jkb build and the generated-docs check, the shell suites whose `# fast-tier-paths:` header
+  matches, and the ui and container steps only when what they read changed. Crate tests read files
+  outside `crates/` (`.claude/commands`, `scripts/setup.sh`, `AGENTS.md`, `ui/` fixtures), so any
+  change outside `crates/` except under `docs/`, `.github/` or `macos/` tests every crate. It
+  prints the crates it covered and why.
+- **The full gate, `./scripts/check.sh`**, is `jkb task land`'s, the operator's before a PR, and
+  CI's (in its own jobs): everything, including `clippy --all-features`, doctests (their own
+  step), `cargo deny` and the ui. The merge queue runs its own gate (build, every test including
+  doctests, every shell suite). Implementers and reviewers do not run the full gate.
+
+Both tiers run **every** step and end with a summary of each (PASS, FAIL or SKIP, with its time),
+exiting 1 if any step failed: a failing step no longer hides the ones after it. A skip names its
+reason (`cargo-deny` not installed, pnpm not found, no crate affected). Any argument other than
+`--fast`, `--base <ref>` and `--help` is refused with exit 2. `--all-features` pulls `ort-sys`,
+which downloads a prebuilt binary, so in a network-restricted sandbox the full gate's clippy step
+fails; the steps after it still run and report, and you say which step you could not cover rather
+than reporting the gate as green. Update `tasks.md` checkboxes (`[x]` done, `[~]` partial +
 inline note, `[ ]` todo) as each item lands.
 
 ## Where the rest lives

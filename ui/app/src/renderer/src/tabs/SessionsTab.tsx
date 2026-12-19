@@ -9,10 +9,13 @@ import {
   planOps,
   sessionRenameOp,
   sessionSummaryOp,
+  strategyLabel,
   type ExecView,
   type RowLink,
   type SessionCard,
   type SessionRow,
+  type Strategies,
+  type Strategy,
 } from "@jkb/core";
 
 import { NeedsRail, OutputView, ReviewRun } from "../executions/RequestsPane";
@@ -24,7 +27,7 @@ import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { useNavigation } from "../navigation";
 import { ConfirmEnd } from "../ConfirmEnd";
-import { AgentsRules } from "../sessions/AgentsRules";
+import { AgentsRules, SECTION_OTHER_RULES } from "../sessions/AgentsRules";
 import { activityWords, endConfirm, withAppEnded, type AppEnded } from "../sessions/end";
 import { MAX_PAGES, loadHolders, loadPrompts, promptName, type Holders, type Prompts } from "../sessions/data";
 import { useJump } from "../sessions/jump";
@@ -82,11 +85,12 @@ import {
   nameOf,
   needOf,
   needWords,
+  otherRulesWords,
   ownStrategy,
   paneStep,
   roleWords,
+  sessionIdentity,
   strategyDiffers,
-  strategyWords,
   stripOf,
   whatItDid,
 } from "../sessions/workspace";
@@ -98,15 +102,19 @@ type Loaded<T> = { readonly kind: "loading" } | { readonly kind: "loaded"; reado
 /** The session last picked, a per-window convenience (D53.1). */
 const SELECTED_KEY = "jkb.app.sessions.selected";
 
-/** The app default strategy's name, read once for the window: what a session with no strategy of its own runs. */
-let defaultRead: Promise<string | undefined> | undefined;
-function readDefaultStrategy(): Promise<string | undefined> {
-  defaultRead ??= op(planOps.strategies()).then((r) => {
+/**
+ * The strategies listing, read once for the window: the app default's name (what a session with no
+ * strategy of its own runs) and each strategy's newest version, which the header compares a task's
+ * version against.
+ */
+let strategiesRead: Promise<Strategies | undefined> | undefined;
+function readStrategies(): Promise<Strategies | undefined> {
+  strategiesRead ??= op(planOps.strategies()).then((r) => {
     const d = decodeStrategies(r);
-    if (!d.ok) defaultRead = undefined;
-    return d.ok ? d.value.default.replace(/^default:/, "") : undefined;
+    if (!d.ok) strategiesRead = undefined;
+    return d.ok ? d.value : undefined;
   });
-  return defaultRead;
+  return strategiesRead;
 }
 
 const clock = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -383,11 +391,12 @@ export function SessionsTab(): React.JSX.Element {
     const t = window.setInterval(() => void summarize("screen", false), SUMMARY_REREAD_MS);
     return () => window.clearInterval(t);
   }, [summarize]);
-  const [defaultStrategy, setDefaultStrategy] = useState<string | undefined>(undefined);
+  const [strategies, setStrategies] = useState<Strategies | undefined>(undefined);
+  const defaultStrategy = strategies?.default.replace(/^default:/, "");
   useEffect(() => {
     let live = true;
-    void readDefaultStrategy().then((d) => {
-      if (live) setDefaultStrategy(d);
+    void readStrategies().then((d) => {
+      if (live) setStrategies(d);
     });
     return () => {
       live = false;
@@ -705,6 +714,12 @@ export function SessionsTab(): React.JSX.Element {
               need={needOf(row.notify, 0)}
               count={rail?.count ?? 0}
               onRole={() => nav.openSession(row.session, { sub: "agents" })}
+              onOtherRules={() => {
+                nav.openSession(row.session, { sub: "agents" });
+                // Once the page is drawn, at its *Tasks on other rules* section.
+                window.requestAnimationFrame(() => window.requestAnimationFrame(() => document.getElementById(SECTION_OTHER_RULES)?.scrollIntoView({ block: "start" })));
+              }}
+              {...(strategies === undefined ? {} : { listed: strategies.strategies })}
               {...(shellRoot === undefined ? {} : { onShell: () => shellAt(shellRoot) })}
               {...(owner === undefined ? {} : { onEnd: () => askEnd(row, owner.key) })}
               onRename={(name) => rename(row.session, name)}
@@ -826,7 +841,7 @@ export function SessionsTab(): React.JSX.Element {
                 ))}
               {row !== undefined && page === "agents" && (
                 <div className="agents-page">
-                  <AgentsRules card={card} onTask={openWorkTask} onChanged={() => summarize("request", false)} />
+                  <AgentsRules card={card} onTask={openWorkTask} onChanged={() => summarize("request", false)} {...(strategies === undefined ? {} : { strategies })} />
                 </div>
               )}
             </div>
@@ -993,12 +1008,14 @@ export function SessionHeader({
   need,
   count,
   onRole,
+  onOtherRules,
   onShell,
   onEnd,
   onRename,
   terminal,
   place,
   defaultStrategy,
+  listed,
 }: {
   readonly row: SessionRow;
   /** This session's terminal on screen in the pane, if any: its status, badge, Restart and ×. */
@@ -1007,6 +1024,10 @@ export function SessionHeader({
   readonly place?: PlaceRead;
   /** The app default strategy's name: the session's own when it chose none. */
   readonly defaultStrategy?: string;
+  /** The strategies listing: each one's newest version, which a task's version is compared with. */
+  readonly listed?: readonly Strategy[];
+  /** Open *Agents & rules* at *Tasks on other rules*. */
+  readonly onOtherRules?: () => void;
   readonly card: SessionCard | undefined;
   readonly name: string;
   /** A need the terminal itself shows (its input, a permission prompt), said in words. */
@@ -1036,6 +1057,14 @@ export function SessionHeader({
     setRenameError(undefined);
   }, [row.session]);
   const branch = card === undefined ? undefined : branchWords(card);
+  const differ = card === undefined ? [] : strategyDiffers(card, defaultStrategy, listed);
+  const ownLabel = card === undefined ? "" : strategyLabel(sessionIdentity(card, defaultStrategy, listed) ?? ownStrategy(card, defaultStrategy));
+  // Each differing task, what it runs and why, for the count's description.
+  const differRuns = differ.map((h) => ({
+    title: h.title,
+    runs: h.strategy === null ? null : strategyLabel(h.strategy.name),
+    why: h.strategy === null ? (h.unreadable ?? "unknown") : h.strategy.from === "default" ? "the app default when it was claimed" : fromWords(h.strategy, row.session),
+  }));
   const seen = placeOf(place);
   const save = (text: string): void => {
     if (onRename === undefined) return;
@@ -1084,18 +1113,21 @@ export function SessionHeader({
         {card !== undefined && (
           <>
             <span className="sep">·</span>
-            <Explained
-              text={EXPLAIN.sessions.strategy(
-                ownStrategy(card, defaultStrategy),
-                strategyDiffers(card, defaultStrategy).map((h) => ({
-                  title: h.title,
-                  runs: h.strategy?.name ?? null,
-                  why: h.strategy === null ? (h.unreadable ?? "unknown") : h.strategy.from === "default" ? "the app default when it was claimed" : fromWords(h.strategy, row.session),
-                })),
-              )}
-            >
-              {strategyWords(card, defaultStrategy)}
-            </Explained>
+            <Explained text={EXPLAIN.sessions.ownStrategy}>{ownLabel}</Explained>
+            {differ.length > 0 && (
+              <>
+                <span className="sep">·</span>
+                <button
+                  type="button"
+                  className="link"
+                  data-other-rules={differ.length}
+                  aria-description={EXPLAIN.sessions.strategy(ownLabel, differRuns)}
+                  onClick={onOtherRules ?? onRole}
+                >
+                  {otherRulesWords(differ.length)}
+                </button>
+              </>
+            )}
           </>
         )}
         {branch !== undefined && card !== undefined && (

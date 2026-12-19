@@ -1,0 +1,228 @@
+/* The work manager's Board and List views: the view switch in the Queue tab's bar, the filter bar,
+ * the board's columns of cards (each column marked while a card is dragged: where it may go, and where
+ * it may not), the folded finished strip, and the List's groups of task rows. */
+
+.view-switch {
+  display: inline-flex;
+  gap: var(--space-1);
+}
+
+.view-switch [data-active] {
+  background: var(--surface-active);
+}
+
+.board-pane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-height: 0;
+}
+
+.board-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.board-settled input {
+  margin: 0 var(--space-1) 0 0;
+}
+
+.board {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  overflow-x: auto;
+  padding-bottom: var(--space-2);
+}
+
+.board-column,
+.board-settled,
+.board-unreadable {
+  flex: 0 0 15rem;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-height: 6rem;
+  padding: var(--space-2);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.board-column[data-narrow] {
+  flex-basis: auto;
+  writing-mode: vertical-rl;
+}
+
+.board-column[data-drop="ok"] {
+  border-color: var(--accent-approved);
+  background: var(--accent-approved-soft);
+}
+
+.board-column[data-drop="refused"] {
+  border-style: dashed;
+  opacity: 0.7;
+}
+
+.board-column-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.board-count {
+  font-weight: normal;
+}
+
+.board-drop-hint {
+  font-size: var(--text-xs);
+}
+
+.board-cards,
+.board-cards-one {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.task-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-size: var(--text-sm);
+  cursor: grab;
+}
+
+.task-card-top,
+.task-card-foot {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.task-card-foot {
+  flex-wrap: wrap;
+  font-size: var(--text-xs);
+}
+
+.task-card-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.task-card-priority {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.task-card-place {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+}
+
+.task-card-strategy {
+  color: var(--accent-proposed);
+}
+
+.board-card-notice {
+  display: block;
+  margin-top: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius);
+  background: var(--alert-soft);
+  color: var(--alert);
+  font-size: var(--text-xs);
+}
+
+.board-settled > summary {
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.board-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.board-list-head {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+}
+
+.list-row-extra {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+}
+
+.list-row-place {
+  max-width: 20rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.move-menu {
+  min-width: 18rem;
+  max-width: 28rem;
+  padding: var(--space-3);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+.move-menu-items {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  list-style: none;
+  margin: var(--space-2) 0;
+  padding: 0;
+}
+
+.move-menu-items li {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+.move-refused {
+  font-size: var(--text-xs);
+}
+
+.move-choices {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  border: none;
+  padding: 0;
+}
+
+.move-reason {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--text-sm);
+}

@@ -15,10 +15,12 @@
 //! takes the caller's [`Vouch`]: a harness ticket's session inherits only a claim the owner
 //! attributes to that same session; only the operator's own call may let the owner decide.
 //!
-//! It never pins a task another session holds, a landed (or cancelled) one, or one the operator
-//! pinned by hand since a session's strategy pinned it ([`wf::hand_pinned_since_session`]). A pin is
-//! a `workflow_transitions` row (event [`wf::SESSION_STRATEGY_EVENT`]), so [`wf::PinFrom`] can say
-//! where each task's strategy came from.
+//! It never pins a task another session holds, a landed (or cancelled) one, or one whose strategy
+//! the operator pinned by hand ([`PinFrom::Operator`]) — whenever that pin was made, before or after
+//! any session's: the Sessions tab promises "tasks you pinned by hand are never moved", and a hand pin
+//! made before any session pin was once moved by the next choice. A pin is a `workflow_transitions`
+//! row (event [`wf::SESSION_STRATEGY_EVENT`]), so [`wf::PinFrom`] can say where each task's strategy
+//! came from.
 //!
 //! **Permission is checked here, in the callee**, as [`wf::set_strategy`] checks it: no op or verb
 //! can choose a session's strategy without the operator's role.
@@ -78,13 +80,28 @@ fn shown(source: &str) -> &str {
 
 /// The tasks choosing `strategy` (`None`: the app default) for `session` would pin now, each with
 /// what it runs: every task the session holds that no other session holds, that has not landed or
-/// been cancelled, that the operator has not pinned by hand since a session's strategy pinned it,
-/// and that does not already run exactly that. A task whose stored strategy cannot be read is left
-/// alone (the Rules view shows it apart, with the reason).
+/// been cancelled, whose strategy the operator did not pin by hand, and that does not already run
+/// exactly that. A task whose stored strategy cannot be read is left alone (the Rules view shows it
+/// apart, with the reason).
 ///
 /// # Errors
 /// [`Error::Types`] for a malformed session id or an unknown strategy; a database error.
 pub fn changes(conn: &Connection, session: &str, strategy: Option<&str>) -> Result<Vec<Change>> {
+    changes_from(conn, session, strategy, None)
+}
+
+/// [`changes`], limited to the tasks that run `only` now (a preset's name, or `name@version`) when
+/// it is given: what moving one *Tasks on other rules* group onto the session's strategy changes,
+/// and nothing of the session's other tasks.
+///
+/// # Errors
+/// As [`changes`].
+pub fn changes_from(
+    conn: &Connection,
+    session: &str,
+    strategy: Option<&str>,
+    only: Option<&str>,
+) -> Result<Vec<Change>> {
     check_session(session)?;
     let (source, spec) = target(conn, strategy)?;
     let spec_json = spec.to_json()?;
@@ -108,10 +125,13 @@ pub fn changes(conn: &Connection, session: &str, strategy: Option<&str>) -> Resu
             Err(Error::Types(_)) => continue,
             Err(e) => return Err(e),
         };
-        if cur.phase.is_settled() || wf::hand_pinned_since_session(&cur.history) {
+        let from_source = cur.from();
+        if cur.phase.is_settled() || from_source == PinFrom::Operator {
             continue;
         }
-        let from_source = cur.from();
+        if only.is_some_and(|o| o != shown(&cur.source)) {
+            continue;
+        }
         if from_source == to && cur.source == source && cur.spec.to_json()? == spec_json {
             continue;
         }
@@ -139,6 +159,22 @@ pub fn set(
     strategy: Option<&str>,
     actor: &Actor,
 ) -> Result<Vec<Change>> {
+    set_from(conn, meta, session, strategy, None, actor)
+}
+
+/// [`set`], pinning only the tasks that run `only` now when it is given ([`changes_from`]). The
+/// session's choice is recorded as [`set`] records it.
+///
+/// # Errors
+/// As [`set`].
+pub fn set_from(
+    conn: &Connection,
+    meta: &WriteMeta,
+    session: &str,
+    strategy: Option<&str>,
+    only: Option<&str>,
+    actor: &Actor,
+) -> Result<Vec<Change>> {
     if !actor.roles.contains(&Role::Operator) {
         return Err(Error::Types(TypeError::Validation(
             "only the operator chooses a session's workflow strategy — a session choosing a laxer \
@@ -147,7 +183,8 @@ pub fn set(
         )));
     }
     let strategy = strategy.map(str::trim).filter(|s| !s.is_empty());
-    let changed = changes(conn, session, strategy)?;
+    let only = only.map(str::trim).filter(|s| !s.is_empty());
+    let changed = changes_from(conn, session, strategy, only)?;
     record(conn, meta, session, strategy)?;
     let (source, spec) = target(conn, strategy)?;
     for c in &changed {

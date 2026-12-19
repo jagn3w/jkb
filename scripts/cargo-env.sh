@@ -3,7 +3,7 @@
 #
 #   source "$(dirname "$0")/cargo-env.sh" "$@"
 #
-# It does two things, so no wrapper has to remember either:
+# It does three things, so no wrapper has to remember any of them:
 #
 # 1. THE TOOLCHAIN. rustup writes `~/.cargo/env` into the interactive shell rc files only, so in a
 #    non-interactive shell (an agent's, a hook's, `sh -c`) cargo is not on PATH until it is sourced.
@@ -25,9 +25,49 @@
 #    <file>`) is not read; this repository's `.cargo/config.toml` sets none. Paths are compared
 #    physically, so a link into a pool directory passes and a link out of one does not.
 #
-#    And free space, on the filesystem that directory is on: below `${JKB_MIN_FREE_GB:-20}` GB the
-#    build is refused, and below `${JKB_WARN_FREE_GB:-150}` GB it warns. The refusal floor is low
-#    on purpose: it is there to prevent the crash, not to fail one build early.
+#    And free space, on TWO filesystems, acting on the smaller: the target directory's (Docker's VM
+#    disk) and this checkout's (the repository mount, which reports the host's disk). The VM disk is
+#    a sparse file on the host's disk and reports more free space than the host has, so asking it
+#    alone read "849 GB free" while the Mac filled (2026-12-19). Below `${JKB_MIN_FREE_GB:-20}` GB
+#    the build is refused, naming the disk, and below `${JKB_WARN_FREE_GB:-150}` GB it warns with
+#    both numbers. The refusal floor is low on purpose: it is there to prevent the crash, not to fail
+#    one build early. The host disk is measured at a FIXED path on the repos mount,
+#    `${JKB_HOST_DISK_PATH:-$HOME/repos}`, never at this checkout: a worktree under `~/.cache/jkb-wt`
+#    is on the overlay, and measuring it read the VM disk twice. No such directory refuses the build.
+#
+# 3. A SIZE BUDGET PER POOL, in the container only. cargo never garbage-collects a target directory,
+#    and one pool reached 303 GB in about 24 days. Before each build into a pool, its size (`du -sk`,
+#    cached 600 s under `${XDG_CACHE_HOME:-$HOME/.cache}/jkb-pools`) is compared with
+#    `${JKB_POOL_BUDGET_GB:-40}` GB (a whole number; 0 turns it off, anything else refuses). Over
+#    it, and with no other build using the pool, the pool's CONTENTS are removed (never the
+#    directory: `~/.cargo/target` is a volume's mount point) and this build starts cold; with
+#    another build using it, it warns and builds. A size that cannot be measured warns: the budget
+#    is housekeeping, the free-space floor is the guard. A private dir under
+#    JKB_ALLOW_PRIVATE_TARGET=1 is never measured or cleaned.
+#
+#    "Using it" is a reader/writer lock, `flock` on `jkb-pools/<pool>.lock` (outside the pool, so a
+#    clean never deletes it), held on fd 8: every wrapper takes it SHARED for its whole run, and its
+#    children inherit it, so check.sh and the merge queue hold it across all their cargo calls; a
+#    clean takes it EXCLUSIVE and never waits for it. cargo's own lock is not enough: it is held only
+#    while cargo runs, so the gaps between one script's cargo calls are open. No `flock` in the
+#    container refuses the build. A leftover process that inherited fd 8 keeps the pool from being
+#    cleaned; it fails safe, warning each build and naming the lock file (`fuser` finds the holder).
+#    The container's `setup.sh` takes the same lock before its `cargo install`.
+#
+#    NOT PROTECTED: a cargo that does not come through a wrapper takes no pool lock. That is chiefly
+#    rust-analyzer's flycheck (`cargo check` into the container's default pool, `~/.cargo/target`),
+#    and any bare `cargo`. A clean therefore first takes each of cargo's OWN locks in the pool
+#    (`<profile>/.cargo-lock`, `.cargo-build-lock`, `.cargo-artifact-lock`) without waiting, and skips
+#    the clean, warning, when one is held. flock is the kernel's, so this sees a cargo in another PID
+#    namespace. It covers only a cargo running at that moment: one that starts during the clean can
+#    fail on missing files, and a re-run rebuilds them.
+#
+#    Incremental compilation stays ON. Measured 2026-12-19 in the container (10 cores), into an
+#    empty pool: a cold `test.sh --all --no-run` took 141 s and left 9.5 GB with incremental (3.1 GB
+#    of it `debug/incremental`), 103 s and 6.2 GB without; but a one-line change in
+#    `jkb-core/src/item.rs` rebuilt by `test.sh -p jkb-core --no-run` took a median 3.9 s with it and
+#    23.0 s without, 5.9x slower — past the 2x the design allowed. The budget bounds the size either
+#    way; incremental only makes a busy pool reach it sooner.
 #
 #    FAILS CLOSED in the container (a guard that cannot decide refuses, saying why), because the
 #    mistake costs a crashed container. A NO-OP outside it: a laptop's or CI's disk is not this
@@ -41,105 +81,12 @@ if [ -f "$HOME/.cargo/env" ]; then
     . "$HOME/.cargo/env"
 fi
 
-# _jkb_physical <path> — <path> resolved physically. A path that does not exist yet (cargo creates
-# its target directory) is resolved through its nearest existing ancestor.
-_jkb_physical() {
-    local p="$1" rest=""
-    case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
-    while [ ! -d "$p" ]; do
-        rest="/${p##*/}$rest"
-        p="${p%/*}"
-        [ -n "$p" ] || p=/
-    done
-    p="$(cd "$p" 2>/dev/null && pwd -P)" || return 1
-    [ "$p" = / ] && p=""
-    printf '%s%s\n' "$p" "$rest"
-}
-
-# _jkb_existing <path> — <path>, or its nearest existing ancestor: what `df` can be asked about.
-_jkb_existing() {
-    local p="$1"
-    while [ ! -e "$p" ]; do p="${p%/*}"; [ -n "$p" ] || p=/; done
-    printf '%s\n' "$p"
-}
-
-# jkb_target_guard [cargo args…] — refuse (return 2, saying why on stderr) a build the rule above
-# refuses; return 0 otherwise.
-jkb_target_guard() {
-    local marker="${JKB_CONTAINER_MARKER:-/.dockerenv}"
-    [ -e "$marker" ] || return 0
-    local dir="" config="" a next=""
-    for a in "$@"; do
-        case "$next" in
-            dir) dir="$a"; next=""; continue ;;
-            config) a="--config=$a"; next="" ;;
-        esac
-        case "$a" in
-            --) break ;;
-            --target-dir) next=dir ;;
-            --target-dir=*) dir="${a#--target-dir=}" ;;
-            --config) next=config ;;
-            --config=build.target-dir=*)
-                # A TOML value: the quotes are the value's syntax, not part of the path.
-                config="${a#--config=build.target-dir=}"
-                config="${config#[\"\']}"; config="${config%[\"\']}" ;;
-        esac
-    done
-    if [ -n "$next" ]; then
-        echo "refusing to build: --$([ "$next" = dir ] && echo target-dir || echo config) is given no value" >&2
-        return 2
-    fi
-    if [ -z "$dir" ]; then dir="${config:-${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-}}}"; fi
-    if [ -z "$dir" ]; then
-        local top
-        top="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd -P)" || {
-            echo "refusing to build: cannot resolve this checkout to find cargo's default target directory" >&2
-            return 2
-        }
-        dir="$top/target"
-    fi
-    local real
-    real="$(_jkb_physical "$dir")" || {
-        echo "refusing to build: cannot resolve the target directory $dir" >&2
-        return 2
-    }
-    if [ -z "$HOME" ]; then
-        echo "refusing to build: HOME is not set, so the build-directory pool cannot be found" >&2
-        return 2
-    fi
-    if [ "${JKB_ALLOW_PRIVATE_TARGET:-}" != 1 ]; then
-        local size="${JKB_TARGET_POOL_SIZE:-3}" n ok="" pool
-        case "$size" in '' | *[!0-9]*)
-            echo "refusing to build: JKB_TARGET_POOL_SIZE is '$size', not a number" >&2
-            return 2 ;;
-        esac
-        pool="$(_jkb_physical "$HOME/.cargo/target")" && [ "$real" = "$pool" ] && ok=1
-        n=1
-        while [ -z "$ok" ] && [ "$n" -le "$size" ]; do
-            pool="$(_jkb_physical "$HOME/.cargo/target-pool-$n")" && [ "$real" = "$pool" ] && ok=1
-            n=$((n + 1))
-        done
-        if [ -z "$ok" ]; then
-            echo "refusing to build into $dir: in the dev container every build shares one of the pool dirs ($HOME/.cargo/target, $HOME/.cargo/target-pool-1..$size); a private target dir per agent filled ~500 GB and crashed the container. Set CARGO_TARGET_DIR to one of them." >&2
-            return 2
-        fi
-    fi
-    local at kb free_gb min="${JKB_MIN_FREE_GB:-20}" warn="${JKB_WARN_FREE_GB:-150}"
-    at="$(_jkb_existing "$real")"
-    kb="$(df -Pk "$at" 2>/dev/null | awk 'NR == 2 { print $4 }')"
-    case "$kb" in '' | *[!0-9]*)
-        echo "refusing to build: could not read the free space under $at (df -Pk said '${kb}')" >&2
-        return 2 ;;
-    esac
-    free_gb=$((kb / 1024 / 1024))
-    if [ "$free_gb" -lt "$min" ]; then
-        echo "refusing to build: only ${free_gb} GB free under $at, below the ${min} GB floor that keeps the container from filling its disk. See what the build dirs hold: du -sh ~/.cargo/target*" >&2
-        return 2
-    fi
-    if [ "$free_gb" -lt "$warn" ]; then
-        echo "warning: only ${free_gb} GB free under $at (below ${warn} GB): start no more builders until space is freed (du -sh ~/.cargo/target*)" >&2
-    fi
-    return 0
+# The pool's functions live in cargo-pool.sh, definitions only, so merge-queue.sh can call the same
+# guard without this file's `exit`.
+# shellcheck source=scripts/cargo-pool.sh
+. "$(dirname "${BASH_SOURCE[0]}")/cargo-pool.sh" || {
+    echo "refusing to build: cannot read $(dirname "${BASH_SOURCE[0]}")/cargo-pool.sh, which holds the build pool's guard" >&2
+    exit 2
 }
 
 jkb_target_guard "$@" || exit 2

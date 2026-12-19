@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: scripts/build-app.sh scripts/install-extension.sh scripts/check.sh
 # scripts/lib.sh::pnpm_onto_path — the one place build-app.sh, check.sh and install-extension.sh
 # find pnpm when their caller's PATH lacks it.
 #

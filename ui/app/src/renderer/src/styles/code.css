@@ -415,3 +415,34 @@
 .code-editor .tok-invalid {
   color: var(--terminal-ansi-red);
 }
+
+/* *Onboard* on a repository: its checklist, one line per check (`onboard.status`). */
+.onboard-checks {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  gap: var(--space-1) var(--space-3);
+  margin: var(--space-3) 0;
+  padding: 0;
+  list-style: none;
+}
+
+.onboard-check {
+  display: contents;
+}
+
+.onboard-state {
+  font-variant: small-caps;
+}
+
+.onboard-check[data-state="done"] .onboard-state {
+  color: var(--accent-implemented);
+}
+
+.onboard-check[data-state="missing"] .onboard-state,
+.onboard-check[data-state="attention"] .onboard-state {
+  color: var(--accent-proposed);
+}
+
+.onboard-detail {
+  overflow-wrap: anywhere;
+}

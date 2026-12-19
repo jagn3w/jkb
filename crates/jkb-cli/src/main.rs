@@ -7,8 +7,10 @@
 //! current directory (design D19), overridable with `--global`.
 
 mod agent_cli;
+mod agent_worktrees;
 mod archive;
 mod atomic;
+mod board_cli;
 mod closed_stdout;
 mod code_cli;
 mod commands;
@@ -23,12 +25,14 @@ mod inv_cli;
 mod item_cli;
 mod mq_cli;
 mod notify;
+mod onboard;
 mod ops_cli;
 mod output;
 mod owner;
 mod pr;
 mod pr_cli;
 mod presence;
+mod queue_cli;
 mod rbac_cli;
 mod remote;
 mod repo;
@@ -167,6 +171,10 @@ enum Command {
         #[command(subcommand)]
         cmd: MountCmd,
     },
+    /// Set a repo up to be developed with jkb, and say what is missing: `jkb onboard <dir>`
+    /// previews the setup (`--apply` runs it, on the host), then `jkb onboard prompt <dir>` prints
+    /// what the drafting session starts from. Also `status`, `inventory` and `new`.
+    Onboard(onboard::OnboardArgs),
     /// Reconcile a mount (one-shot, or `--watch`). With no namespace, all mounts.
     Sync {
         /// The mounted namespace (omit to reconcile every mount).
@@ -430,6 +438,14 @@ enum Command {
         #[command(subcommand)]
         cmd: TimelineCmd,
     },
+    /// The work queue: each repo's plans and Open work tasks in the order to work them, and a
+    /// global queue interleaving the repos. Claude proposes the order with a reason per entry
+    /// (`jkb queue prompt`, then `jkb queue propose`); the operator accepts it, pins and moves.
+    /// Start with `jkb queue show`.
+    Queue {
+        #[command(subcommand)]
+        cmd: QueueCmd,
+    },
     /// The content-addressed blob archive. File sync stores the bytes of every version it
     /// settles and blobs are never deleted, so this is a complete history of every synced
     /// file — the recovery path when a sync has written a wrong version over your work.
@@ -463,6 +479,100 @@ enum BlobCmd {
     Cat {
         /// The blake3 hash (a unique prefix is enough).
         hash: String,
+    },
+}
+
+/// Which work queue a `jkb queue` verb names: `--repo`, else `--global`, else the ambient repo.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct QueueWhich {
+    /// The repo's queue (default: the repo you are in).
+    #[arg(long, conflicts_with = "global")]
+    repo: Option<String>,
+    /// The global queue, which interleaves every repo's.
+    #[arg(long)]
+    global: bool,
+}
+
+#[derive(Subcommand)]
+enum QueueCmd {
+    /// A queue in order: position, pin and moved marks, kind, title and reason, then what made it
+    /// stale. With `--all-repos`, the global queue and every repo's.
+    Show {
+        #[command(flatten)]
+        which: QueueWhich,
+        /// Every queue: the global one and each repo's.
+        #[arg(long, conflicts_with_all = ["repo", "global"])]
+        all_repos: bool,
+    },
+    /// The ranking prompt: the entries with their facts, the pins, why it is stale, and the exact
+    /// `jkb queue propose` command to submit an order with.
+    Prompt {
+        #[command(flatten)]
+        which: QueueWhich,
+    },
+    /// Propose an order (Claude's): every entry once, best first, each with a one-line reason. It
+    /// changes no order until the operator accepts it.
+    Propose {
+        #[command(flatten)]
+        which: QueueWhich,
+        /// The queue's version the proposal was made against (`jkb queue show` prints it).
+        #[arg(long)]
+        against: u64,
+        /// One entry, in order: `<uid>=<reason>`. Repeat it once per entry.
+        #[arg(long = "entry", value_name = "UID=REASON")]
+        entries: Vec<String>,
+        /// Read the entries from stdin instead, as JSON: `[{"uid": …, "reason": …}, …]`.
+        #[arg(long, conflicts_with = "entries")]
+        stdin: bool,
+    },
+    /// Accept the pending proposal you read (the operator's): name its number.
+    Accept {
+        #[command(flatten)]
+        which: QueueWhich,
+        /// The proposal's number, as `jkb queue show` printed it.
+        #[arg(long)]
+        proposal: u64,
+    },
+    /// Reject the pending proposal (the operator's).
+    Reject {
+        #[command(flatten)]
+        which: QueueWhich,
+        /// The proposal's number.
+        #[arg(long)]
+        proposal: u64,
+    },
+    /// Pin an entry where it is (the operator's): no accepted proposal moves it until unpinned.
+    Pin {
+        /// The entry.
+        uid: String,
+        #[command(flatten)]
+        which: QueueWhich,
+        /// The queue's version you read (default: the version now).
+        #[arg(long)]
+        expected: Option<u64>,
+    },
+    /// Unpin an entry (the operator's): it stays where it is until the next accepted proposal.
+    Unpin {
+        /// The entry.
+        uid: String,
+        #[command(flatten)]
+        which: QueueWhich,
+        /// The queue's version you read (default: the version now).
+        #[arg(long)]
+        expected: Option<u64>,
+    },
+    /// Move an entry to a position, from 1, and pin it there (the operator's): a bump.
+    Move {
+        /// The entry.
+        uid: String,
+        #[command(flatten)]
+        which: QueueWhich,
+        /// Its new position, from 1.
+        #[arg(long)]
+        to: usize,
+        /// The queue's version you read (default: the version now).
+        #[arg(long)]
+        expected: Option<u64>,
     },
 }
 
@@ -1610,6 +1720,21 @@ enum TaskCmd {
         /// commit is already in trunk. Run from inside the repo; with `--dry-run`, lists them.
         #[arg(long, conflicts_with = "watch")]
         agent_branches: bool,
+        /// Also remove this repo's spent Claude Code agent worktrees (`.claude/worktrees/agent-*`):
+        /// clean, unlocked, ordinarily linked, inactive for `--min-age-hours`, and not in flight —
+        /// held by a claim, a running subagent or a jkb session, or named by `--keep`. Never
+        /// forced, never a `git worktree prune`, and the branches are kept. Run from inside the repo,
+        /// on the host (the sandbox cannot write `.git/worktrees`); with `--dry-run`, lists them.
+        #[arg(long, conflicts_with = "watch")]
+        agent_worktrees: bool,
+        /// An agent worktree in flight, by directory name (`agent-<id>`) or agent id: never removed
+        /// by `--agent-worktrees` (repeatable).
+        #[arg(long, requires = "agent_worktrees")]
+        keep: Vec<String>,
+        /// Keep an agent worktree whose git state (HEAD, index, reflog) changed within this many
+        /// hours.
+        #[arg(long, default_value_t = 24, requires = "agent_worktrees")]
+        min_age_hours: u64,
         /// Keep sweeping, for the installed service. Ctrl-C stops it.
         #[arg(long)]
         watch: bool,
@@ -1647,6 +1772,38 @@ enum TaskCmd {
         /// Only this repo's (`repo=` key, the segment after `repos/`).
         #[arg(long)]
         repo: Option<String>,
+    },
+    /// The work board: a repo's tasks by workflow phase, one block per phase, each task with its
+    /// claim holder and what it waits on. Moving one is `jkb workflow fire <uid> <event> --from
+    /// <phase>`.
+    Board {
+        /// Only this repo's tasks (default: the repo you are in; every repo's outside one).
+        #[arg(long, conflicts_with = "all_repos")]
+        repo: Option<String>,
+        /// Every repo's tasks.
+        #[arg(long)]
+        all_repos: bool,
+        /// Only the tasks under this plan's steps.
+        #[arg(long, conflicts_with = "no_plan")]
+        plan: Option<String>,
+        /// Only the tasks under no plan.
+        #[arg(long)]
+        no_plan: bool,
+        /// Only the tasks under this plan step.
+        #[arg(long)]
+        step: Option<String>,
+        /// Only the tasks running this strategy (`name@2` matches `name`).
+        #[arg(long)]
+        strategy: Option<String>,
+        /// Only the claimed tasks.
+        #[arg(long, conflicts_with = "unclaimed")]
+        claimed: bool,
+        /// Only the unclaimed tasks.
+        #[arg(long)]
+        unclaimed: bool,
+        /// Also list the most recently landed and cancelled tasks.
+        #[arg(long)]
+        settled: bool,
     },
     /// Show or record the pull request that will prove this task's work landed.
     ///
@@ -1936,6 +2093,9 @@ fn run(cli: Cli) -> Result<()> {
             dry_run,
             break_lock,
             agent_branches,
+            agent_worktrees,
+            keep,
+            min_age_hours,
             watch,
             interval_secs,
         } = cmd
@@ -1951,7 +2111,10 @@ fn run(cli: Cli) -> Result<()> {
                 watch,
                 interval_secs,
             },
-            agent_branches,
+            RepoAsks {
+                agent_branches,
+                agent_worktrees: agent_worktrees.then_some((keep, min_age_hours)),
+            },
             cli.json,
         );
     }
@@ -2030,6 +2193,12 @@ fn run(cli: Cli) -> Result<()> {
         Command::Ns { cmd } => cmd_ns(&db, cmd, json),
         Command::Tag { cmd } => cmd_tag(&db, cmd, json),
         Command::Mount { cmd } => cmd_mount(&db, cmd, json),
+        Command::Onboard(args) => onboard::run(
+            &jkb_api::LocalBackend::new(db.clone()).with_actor("cli"),
+            Some(&onboard::Host { db: &db }),
+            args,
+            json,
+        ),
         Command::Sync {
             ns,
             watch,
@@ -2048,7 +2217,8 @@ fn run(cli: Cli) -> Result<()> {
         | Command::History { .. }
         | Command::Inv { .. }
         | Command::Design { .. }
-        | Command::Timeline { .. } => {
+        | Command::Timeline { .. }
+        | Command::Queue { .. } => {
             anyhow::bail!("internal: a command served as an op missed ops_cli's dispatch")
         }
         Command::Commands { cmd } => match cmd {
@@ -2277,6 +2447,13 @@ RECOVERY (the archive nothing else exposes)
   jkb blob cat <hash>         write those bytes to stdout (pipe to a file or `diff`).
       File sync stores the bytes of every version it settles and blobs are never deleted,
       so a bad write that already landed on disk is recoverable.
+
+REPO ONBOARDING
+  jkb onboard <dir> [--apply]
+                              what a repo still needs to be developed with jkb, and (on the host,
+                              with --apply) the missing setup; then `jkb onboard prompt <dir>`
+                              starts the drafting session. `status`, `inventory`, `new` too.
+                              It writes nothing into the repo; task lists are migrated, not synced.
 
 GRAPH
   jkb related <uid> [--edge T] [--depth N] [--direction out|in|both]
@@ -2859,6 +3036,7 @@ fn cmd_task(db: &Db, db_path: &Path, cmd: TaskCmd, json: bool) -> Result<()> {
         | TaskCmd::Subtasks { .. }
         | TaskCmd::Why { .. }
         | TaskCmd::Unplanned { .. }
+        | TaskCmd::Board { .. }
         | TaskCmd::Add { .. }
         | TaskCmd::Set { .. }
         | TaskCmd::Edit { .. }
@@ -2897,6 +3075,9 @@ fn cmd_task(db: &Db, db_path: &Path, cmd: TaskCmd, json: bool) -> Result<()> {
             dry_run,
             break_lock,
             agent_branches,
+            agent_worktrees,
+            keep,
+            min_age_hours,
             watch,
             interval_secs,
         } => cmd_task_reap(
@@ -2908,7 +3089,10 @@ fn cmd_task(db: &Db, db_path: &Path, cmd: TaskCmd, json: bool) -> Result<()> {
                 watch,
                 interval_secs,
             },
-            agent_branches,
+            RepoAsks {
+                agent_branches,
+                agent_worktrees: agent_worktrees.then_some((keep, min_age_hours)),
+            },
             json,
         )?,
     }
@@ -4063,6 +4247,69 @@ fn sweep_agent_branches(cwd: &Path, dry_run: bool) -> Result<AgentSweep> {
     Ok(out)
 }
 
+/// The halves of `task reap` that work on the repository it runs in, as asked.
+struct RepoAsks {
+    /// `--agent-branches`.
+    agent_branches: bool,
+    /// `--agent-worktrees`, with its `--keep` list and `--min-age-hours`.
+    agent_worktrees: Option<(Vec<String>, u64)>,
+}
+
+/// What the repository halves of `task reap` did, carried into its one report.
+#[derive(Default)]
+struct RepoSweeps {
+    branches: Option<AgentSweep>,
+    worktrees: Option<agent_worktrees::Sweep>,
+}
+
+impl RepoSweeps {
+    /// The human lines of both halves, worktrees first (the order they ran in).
+    fn lines(&self, dry_run: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(w) = &self.worktrees {
+            out.extend(agent_worktrees::lines(w, dry_run));
+        }
+        if let Some(b) = &self.branches {
+            out.extend(agent_sweep_lines(b, dry_run));
+        }
+        out
+    }
+
+    /// The error a removal git refused makes of the whole run, once everything is reported.
+    fn failure(&self) -> Option<anyhow::Error> {
+        let failed = self.worktrees.as_ref().map_or(0, |w| w.failed.len());
+        (failed > 0).then(|| {
+            anyhow::anyhow!(
+                "{failed} agent worktree removal(s) did not complete; each is reported above with why"
+            )
+        })
+    }
+}
+
+/// Remove the spent agent worktrees of the repo `cwd` is in ([`agent_worktrees::sweep`]).
+fn sweep_agent_worktrees(
+    cwd: &Path,
+    db_path: &Path,
+    dry_run: bool,
+    keep: Vec<String>,
+    min_age_hours: u64,
+) -> Result<agent_worktrees::Sweep> {
+    let root = gitrepo::main_root(cwd)?.context(
+        "--agent-worktrees sweeps the git repository you run it in, and this is not one",
+    )?;
+    let in_flight = agent_worktrees::InFlight::read(db_path, open_db);
+    agent_worktrees::sweep(
+        &root,
+        &agent_worktrees::Options {
+            dry_run,
+            keep,
+            min_age: std::time::Duration::from_secs(min_age_hours.saturating_mul(3600)),
+            here: cwd.to_path_buf(),
+        },
+        &in_flight,
+    )
+}
+
 /// An [`AgentSweep`] as the report's `agent_branches` object.
 fn agent_sweep_json(a: &AgentSweep) -> serde_json::Value {
     serde_json::json!({
@@ -4097,50 +4344,57 @@ fn agent_sweep_lines(a: &AgentSweep, dry_run: bool) -> Vec<String> {
 ///
 /// Takes the database **path** rather than a handle, and opens it per pass (`reap_once`), so a
 /// database this binary cannot open fails a pass rather than the service. The records need no repo
-/// context, so one service sweeps every repo on the machine. `agent_branches` is the one half that
-/// does need a repo — the one this runs in ([`sweep_agent_branches`]) — and is never the service's.
-fn cmd_task_reap(db_path: &Path, flags: ReapFlags, agent_branches: bool, json: bool) -> Result<()> {
-    // First, because it is the half that needs a repository: run outside one, it refuses before
-    // the sweep below has done anything.
-    let agents = if agent_branches {
-        Some(sweep_agent_branches(
-            &std::env::current_dir()?,
+/// context, so one service sweeps every repo on the machine. `--agent-branches` and
+/// `--agent-worktrees` are the halves that do need a repo — the one this runs in
+/// ([`sweep_agent_branches`], [`sweep_agent_worktrees`]) — and are never the service's.
+fn cmd_task_reap(db_path: &Path, flags: ReapFlags, asks: RepoAsks, json: bool) -> Result<()> {
+    // First, because they are the halves that need a repository: run outside one, they refuse
+    // before the sweep below has done anything. Worktrees before branches: a worktree removed here
+    // leaves its branch checked out nowhere, which is what the branch sweep asks.
+    let cwd = std::env::current_dir()?;
+    let mut sweeps = RepoSweeps::default();
+    if let Some((keep, min_age_hours)) = asks.agent_worktrees {
+        sweeps.worktrees = Some(sweep_agent_worktrees(
+            &cwd,
+            db_path,
             flags.dry_run,
-        )?)
-    } else {
-        None
-    };
-    let swept = reap_records(db_path, flags, json, agents.as_ref());
+            keep,
+            min_age_hours,
+        )?);
+    }
+    if asks.agent_branches {
+        sweeps.branches = Some(sweep_agent_branches(&cwd, flags.dry_run)?);
+    }
+    let swept = reap_records(db_path, flags, json, &sweeps);
     // THE DELETIONS ALREADY MADE ARE REPORTED WHATEVER BECAME OF THE REST. They happened before the
-    // record sweep, so an error there must not be the only thing printed: the branches are gone,
-    // and saying nothing about them leaves the operator looking for refs that no longer exist.
-    if let (Err(e), Some(a)) = (&swept, &agents) {
-        if json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "dry_run": flags.dry_run,
-                    "agent_branches": agent_sweep_json(a),
-                    "error": format!("{e:#}"),
-                })
-            );
-        } else {
-            for line in agent_sweep_lines(a, flags.dry_run) {
-                println!("{line}");
+    // record sweep, so an error there must not be the only thing printed: the branches and
+    // worktrees are gone, and saying nothing about them leaves the operator looking for them.
+    if let Err(e) = &swept {
+        if sweeps.branches.is_some() || sweeps.worktrees.is_some() {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "dry_run": flags.dry_run,
+                        "agent_branches": sweeps.branches.as_ref().map(agent_sweep_json),
+                        "agent_worktrees": sweeps.worktrees.as_ref().map(agent_worktrees::to_json),
+                        "error": format!("{e:#}"),
+                    })
+                );
+            } else {
+                for line in sweeps.lines(flags.dry_run) {
+                    println!("{line}");
+                }
             }
         }
     }
-    swept
+    swept?;
+    sweeps.failure().map_or(Ok(()), Err)
 }
 
 /// Everything `task reap` does after the agent-branch sweep: the records, the archives and the
-/// queue's compaction — `agents` rides along into the one report.
-fn reap_records(
-    db_path: &Path,
-    flags: ReapFlags,
-    json: bool,
-    agents: Option<&AgentSweep>,
-) -> Result<()> {
+/// queue's compaction — `repo` rides along into the one report.
+fn reap_records(db_path: &Path, flags: ReapFlags, json: bool, repo: &RepoSweeps) -> Result<()> {
     let ReapFlags {
         retain_days,
         dry_run,
@@ -4177,7 +4431,7 @@ fn reap_records(
     if !watch {
         let report = reap_once(db_path, retain_days, dry_run)?;
         let compaction = (!dry_run).then(|| compact_queue(db_path));
-        report_reap(&report, dry_run, json, compaction.as_ref(), agents);
+        report_reap(&report, dry_run, json, compaction.as_ref(), repo);
         return Ok(());
     }
     // The service form. SIGINT or SIGTERM stops it, the same shared-flag shape `sync --watch` uses.
@@ -4238,7 +4492,7 @@ fn reap_records(
             Ok(r) => {
                 last_sweep_failure.clear();
                 last_observed = r.observed();
-                report_reap(&r, dry_run, json, None, None);
+                report_reap(&r, dry_run, json, None, &RepoSweeps::default());
             }
             // A sweep that failed must not stop the service — the next one may well succeed, and
             // this is the process that finishes every deferred landing on the machine. Said once
@@ -4624,10 +4878,11 @@ fn report_reap(
     dry_run: bool,
     json: bool,
     compaction: Option<&Compaction>,
-    agents: Option<&AgentSweep>,
+    repo: &RepoSweeps,
 ) {
     if json {
-        let agent_branches = agents.map(agent_sweep_json);
+        let agent_branches = repo.branches.as_ref().map(agent_sweep_json);
+        let agent_worktrees = repo.worktrees.as_ref().map(agent_worktrees::to_json);
         // The queue's compaction rides in the same object: a second JSON document after this one
         // made `jkb --json task reap`'s stdout neither JSON nor NDJSON.
         let mq_compact = match compaction {
@@ -4659,14 +4914,13 @@ fn report_reap(
                 "retained": r.retained.len(),
                 "retained_bytes": r.retained.iter().map(|p| archive::dir_size(p)).sum::<u64>(),
                 "agent_branches": agent_branches,
+                "agent_worktrees": agent_worktrees,
             })
         );
         return;
     }
-    if let Some(a) = agents {
-        for line in agent_sweep_lines(a, dry_run) {
-            println!("{line}");
-        }
+    for line in repo.lines(dry_run) {
+        println!("{line}");
     }
     // Two verb forms rather than one prefix: a `{would}` prefix produces "would archived", and
     // this is the line an operator reads to decide whether to run it for real.
@@ -5224,7 +5478,7 @@ fn fix_worktree_removals(stores: &archive::Stores<'_>) {
             false,
             false,
             None,
-            None,
+            &RepoSweeps::default(),
         ),
         Err(e) => println!("  sweep failed: {e}"),
     }

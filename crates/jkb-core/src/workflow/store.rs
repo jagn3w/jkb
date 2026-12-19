@@ -150,6 +150,31 @@ pub fn resolve_strategy(conn: &Connection, name: &str) -> Result<(String, Strate
     )))
 }
 
+/// The spec `name` resolves to, where `name` may also be one exact definition version
+/// (`name@version`, as [`resolve_strategy`] and [`current`] name a definition): that version's spec,
+/// even after a newer one is defined. A bare name is [`resolve_strategy`]'s answer (the newest).
+///
+/// # Errors
+/// [`Error::Types`] for an unknown name or version, or an unreadable stored spec.
+pub fn resolve_version(conn: &Connection, name: &str) -> Result<(String, StrategySpec)> {
+    let Some((base, version)) = name
+        .rsplit_once('@')
+        .and_then(|(b, v)| v.parse::<i64>().ok().map(|v| (b, v)))
+    else {
+        return resolve_strategy(conn, name);
+    };
+    let json: Option<String> = conn
+        .prepare_cached("SELECT spec FROM workflow_strategies WHERE name = ?1 AND version = ?2")?
+        .query_row(params![base, version], |r| r.get(0))
+        .optional()?;
+    match json {
+        Some(json) => Ok((format!("{base}@{version}"), StrategySpec::from_json(&json)?)),
+        None => Err(invalid(format!(
+            "no strategy `{name}` (`jkb workflow strategies` lists definitions and their versions)"
+        ))),
+    }
+}
+
 /// One operator definition's newest version, as [`definitions`] lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Definition {
@@ -365,6 +390,22 @@ pub fn current(conn: &Connection, task: ItemId) -> Result<Current> {
 }
 
 impl Current {
+    /// Who acts next on the task and what they do: the strategy's answer for its phase
+    /// ([`StrategySpec::next_actor`]), except that a settled workflow whose task is back to work
+    /// (`task_status` not terminal) waits on the operator's `reopen`, not on nothing. The one rule
+    /// `workflow.show` and the work board ([`crate::board`]) both read.
+    #[must_use]
+    pub fn next_actor(&self, task_status: Option<&str>) -> (Role, &'static str) {
+        if self.phase.is_settled() && !TaskStatus::is_terminal_str(task_status) {
+            return (
+                Role::Operator,
+                "the task is back to work but its workflow is parked: `jkb workflow fire <uid> \
+                 reopen`",
+            );
+        }
+        self.spec.next_actor(self.phase)
+    }
+
     /// Whether a row of the task's history pinned its strategy.
     #[must_use]
     pub fn pinned(&self) -> bool {

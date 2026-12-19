@@ -48,6 +48,7 @@ pub const fn handles(command: &Command) -> bool {
         | Command::Inv { .. }
         | Command::Design { .. }
         | Command::Timeline { .. }
+        | Command::Queue { .. }
         | Command::Ns {
             cmd: NsCmd::Ls { .. } | NsCmd::Mv { .. } | NsCmd::Step { .. },
         }
@@ -63,6 +64,7 @@ pub const fn handles(command: &Command) -> bool {
                 | TaskCmd::Subtasks { .. }
                 | TaskCmd::Why { .. }
                 | TaskCmd::Unplanned { .. }
+                | TaskCmd::Board { .. }
                 | TaskCmd::Add { .. }
                 | TaskCmd::Set { .. }
                 | TaskCmd::Edit { .. }
@@ -221,6 +223,7 @@ impl<'a> Ops<'a> {
             Command::Inv { cmd } => crate::inv_cli::run(self, cmd, self.global),
             Command::Design { cmd } => crate::design_cli::run(self, cmd, self.global),
             Command::Timeline { cmd } => crate::timeline_cli::run(self, cmd),
+            Command::Queue { cmd } => crate::queue_cli::run(self, cmd),
             Command::Ns { cmd } => self.ns(cmd),
             Command::Staging {
                 cmd: super::StagingCmd::Ls { all },

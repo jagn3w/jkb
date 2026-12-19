@@ -10,9 +10,17 @@
     "describe": "A written design goes straight to implementation.",
     "graph": "direct",
     "lifecycle": {
+      "spine": [
+        "open",
+        "in_progress",
+        "needs_review",
+        "done"
+      ],
       "states": [
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": true,
           "name": "open",
           "next_role": null,
@@ -20,7 +28,9 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "in_progress",
           "next_role": null,
@@ -28,7 +38,9 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "needs_review",
           "next_role": null,
@@ -36,7 +48,9 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "done",
           "next_role": null,
@@ -44,7 +58,9 @@
           "settled": true
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "cancelled",
           "next_role": null,
@@ -604,9 +620,24 @@
     "strategy": "autonomous",
     "task": null,
     "workflow": {
+      "spine": [
+        "design",
+        "implement",
+        "review",
+        "landable",
+        "landed"
+      ],
       "states": [
         {
+          "actors": [
+            "operator",
+            "designer"
+          ],
           "awaits_input": false,
+          "default_actors": [
+            "operator",
+            "designer"
+          ],
           "initial": true,
           "name": "design",
           "next_role": "designer",
@@ -614,7 +645,11 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [
+            "operator"
+          ],
           "initial": false,
           "name": "design_review",
           "next_role": "operator",
@@ -622,7 +657,17 @@
           "settled": false
         },
         {
+          "actors": [
+            "operator",
+            "coordinator",
+            "implementer"
+          ],
           "awaits_input": false,
+          "default_actors": [
+            "operator",
+            "coordinator",
+            "implementer"
+          ],
           "initial": false,
           "name": "implement",
           "next_role": "implementer",
@@ -630,7 +675,13 @@
           "settled": false
         },
         {
+          "actors": [
+            "reviewer"
+          ],
           "awaits_input": false,
+          "default_actors": [
+            "reviewer"
+          ],
           "initial": false,
           "name": "review",
           "next_role": "reviewer",
@@ -638,7 +689,9 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "systemic_review",
           "next_role": "systemic_reviewer",
@@ -646,7 +699,13 @@
           "settled": false
         },
         {
+          "actors": [
+            "coordinator"
+          ],
           "awaits_input": false,
+          "default_actors": [
+            "operator"
+          ],
           "initial": false,
           "name": "landable",
           "next_role": "coordinator",
@@ -654,7 +713,9 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "landed",
           "next_role": "operator",
@@ -662,7 +723,9 @@
           "settled": true
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "cancelled",
           "next_role": "operator",
@@ -1211,9 +1274,17 @@
     "describe": "A written design waits for approval before implementation starts.",
     "graph": "design-gate",
     "lifecycle": {
+      "spine": [
+        "open",
+        "in_progress",
+        "needs_review",
+        "done"
+      ],
       "states": [
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": true,
           "name": "open",
           "next_role": null,
@@ -1221,7 +1292,9 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "in_progress",
           "next_role": null,
@@ -1229,7 +1302,9 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "needs_review",
           "next_role": null,
@@ -1237,7 +1312,9 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "done",
           "next_role": null,
@@ -1245,7 +1322,9 @@
           "settled": true
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "cancelled",
           "next_role": null,
@@ -1801,9 +1880,25 @@
     "strategy": "coordinated",
     "task": null,
     "workflow": {
+      "spine": [
+        "design",
+        "design_review",
+        "implement",
+        "review",
+        "landable",
+        "landed"
+      ],
       "states": [
         {
+          "actors": [
+            "operator",
+            "designer"
+          ],
           "awaits_input": false,
+          "default_actors": [
+            "operator",
+            "designer"
+          ],
           "initial": true,
           "name": "design",
           "next_role": "designer",
@@ -1811,7 +1906,14 @@
           "settled": false
         },
         {
+          "actors": [
+            "operator",
+            "coordinator"
+          ],
           "awaits_input": false,
+          "default_actors": [
+            "operator"
+          ],
           "initial": false,
           "name": "design_review",
           "next_role": "coordinator",
@@ -1819,7 +1921,17 @@
           "settled": false
         },
         {
+          "actors": [
+            "operator",
+            "coordinator",
+            "implementer"
+          ],
           "awaits_input": false,
+          "default_actors": [
+            "operator",
+            "coordinator",
+            "implementer"
+          ],
           "initial": false,
           "name": "implement",
           "next_role": "implementer",
@@ -1827,7 +1939,13 @@
           "settled": false
         },
         {
+          "actors": [
+            "reviewer"
+          ],
           "awaits_input": false,
+          "default_actors": [
+            "reviewer"
+          ],
           "initial": false,
           "name": "review",
           "next_role": "reviewer",
@@ -1835,7 +1953,9 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "systemic_review",
           "next_role": "systemic_reviewer",
@@ -1843,7 +1963,13 @@
           "settled": false
         },
         {
+          "actors": [
+            "operator"
+          ],
           "awaits_input": false,
+          "default_actors": [
+            "operator"
+          ],
           "initial": false,
           "name": "landable",
           "next_role": "operator",
@@ -1851,7 +1977,9 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "landed",
           "next_role": "operator",
@@ -1859,7 +1987,9 @@
           "settled": true
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "cancelled",
           "next_role": "operator",
@@ -2407,9 +2537,17 @@
     "describe": "A written design waits for approval before implementation starts.",
     "graph": "design-gate",
     "lifecycle": {
+      "spine": [
+        "open",
+        "in_progress",
+        "needs_review",
+        "done"
+      ],
       "states": [
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": true,
           "name": "open",
           "next_role": null,
@@ -2417,7 +2555,9 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "in_progress",
           "next_role": null,
@@ -2425,7 +2565,9 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "needs_review",
           "next_role": null,
@@ -2433,7 +2575,9 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "done",
           "next_role": null,
@@ -2441,7 +2585,9 @@
           "settled": true
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "cancelled",
           "next_role": null,
@@ -2994,9 +3140,25 @@
     "strategy": "design-reviewed",
     "task": null,
     "workflow": {
+      "spine": [
+        "design",
+        "design_review",
+        "implement",
+        "review",
+        "landable",
+        "landed"
+      ],
       "states": [
         {
+          "actors": [
+            "operator",
+            "designer"
+          ],
           "awaits_input": false,
+          "default_actors": [
+            "operator",
+            "designer"
+          ],
           "initial": true,
           "name": "design",
           "next_role": "designer",
@@ -3004,7 +3166,13 @@
           "settled": false
         },
         {
+          "actors": [
+            "operator"
+          ],
           "awaits_input": false,
+          "default_actors": [
+            "operator"
+          ],
           "initial": false,
           "name": "design_review",
           "next_role": "operator",
@@ -3012,7 +3180,17 @@
           "settled": false
         },
         {
+          "actors": [
+            "operator",
+            "coordinator",
+            "implementer"
+          ],
           "awaits_input": false,
+          "default_actors": [
+            "operator",
+            "coordinator",
+            "implementer"
+          ],
           "initial": false,
           "name": "implement",
           "next_role": "implementer",
@@ -3020,7 +3198,13 @@
           "settled": false
         },
         {
+          "actors": [
+            "reviewer"
+          ],
           "awaits_input": false,
+          "default_actors": [
+            "reviewer"
+          ],
           "initial": false,
           "name": "review",
           "next_role": "reviewer",
@@ -3028,7 +3212,9 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "systemic_review",
           "next_role": "systemic_reviewer",
@@ -3036,7 +3222,13 @@
           "settled": false
         },
         {
+          "actors": [
+            "operator"
+          ],
           "awaits_input": false,
+          "default_actors": [
+            "operator"
+          ],
           "initial": false,
           "name": "landable",
           "next_role": "operator",
@@ -3044,7 +3236,9 @@
           "settled": false
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "landed",
           "next_role": "operator",
@@ -3052,7 +3246,9 @@
           "settled": true
         },
         {
+          "actors": [],
           "awaits_input": false,
+          "default_actors": [],
           "initial": false,
           "name": "cancelled",
           "next_role": "operator",

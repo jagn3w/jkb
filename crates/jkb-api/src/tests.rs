@@ -158,6 +158,7 @@ fn samples() -> Vec<Request> {
             session: "s".into(),
             strategy: Some("autonomous".into()),
             preview: true,
+            from: Some("coordinated".into()),
         },
         Request::KbAmbient {
             cwd: "/".into(),
@@ -433,6 +434,7 @@ fn samples() -> Vec<Request> {
             event: "submit_work".into(),
             reason: None,
             to: None,
+            from: None,
         },
         Request::WorkflowObserve {
             uid: "task:x".into(),
@@ -717,6 +719,63 @@ fn samples() -> Vec<Request> {
             limit: None,
             of: vec!["u".into()],
         },
+        Request::TaskBoard {
+            repo: Some("r".into()),
+            plan: None,
+            no_plan: true,
+            step: None,
+            strategy: Some("team".into()),
+            claimed: Some(crate::tasks::BoardClaimed::Unclaimed),
+            settled: true,
+            limit: Some(5),
+        },
+        Request::QueueShow {
+            repo: Some("r".into()),
+            global: false,
+        },
+        Request::QueuePrompt {
+            repo: None,
+            global: true,
+        },
+        Request::QueuePropose {
+            repo: Some("r".into()),
+            global: false,
+            against: 3,
+            entries: vec![crate::queue::ProposedEntry {
+                uid: "plan:p".into(),
+                reason: "unblocks two plans".into(),
+            }],
+        },
+        Request::QueueAccept {
+            repo: Some("r".into()),
+            global: false,
+            proposal: 4,
+        },
+        Request::QueueReject {
+            repo: None,
+            global: true,
+            proposal: 4,
+        },
+        Request::QueuePin {
+            repo: Some("r".into()),
+            global: false,
+            uid: "plan:p".into(),
+            expected: 4,
+        },
+        Request::QueueUnpin {
+            repo: Some("r".into()),
+            global: false,
+            uid: "plan:p".into(),
+            expected: 5,
+        },
+        Request::QueueMove {
+            repo: None,
+            global: true,
+            uid: "plan:p".into(),
+            to: 0,
+            expected: 6,
+        },
+        Request::OnboardStatus { repo: "r".into() },
         Request::ItemShow {
             uid: "u".into(),
             preview: None,
@@ -2145,6 +2204,10 @@ const READS: &[&str] = &[
     "task.claims",
     "task.staging",
     "task.unplanned",
+    "task.board",
+    "queue.show",
+    "queue.prompt",
+    "onboard.status",
     "item.show",
     "kb.related",
     "kb.blobs",
@@ -2637,8 +2700,11 @@ fn every_task_write_a_client_can_send_is_refused_for_a_task_filed_outside_the_ro
         // A design write names a design (`uid`) but writes only its update log and its spans' items,
         // none of which is placed anywhere a sync exports from — and it refuses any other item kind.
         let design_write = request.op().starts_with("design.");
+        // A queue write names an entry (`uid`) but writes only its queue's item, in `_sys/queues`.
+        let queue_write = request.op().starts_with("queue.");
         if !names_an_item
             || design_write
+            || queue_write
             || request.is_agent_read()
             || MANY_TASK_WRITES.contains(&request.op())
         {
@@ -4682,6 +4748,16 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("task.claims", "tasks"),
     ("task.staging", "tasks"),
     ("task.unplanned", "tasks"),
+    ("task.board", "tasks"),
+    ("queue.show", "work queues"),
+    ("queue.prompt", "work queues"),
+    ("queue.propose", "propose a work queue"),
+    ("queue.accept", "accept"),
+    ("queue.reject", "reject"),
+    ("queue.pin", "pin"),
+    ("queue.unpin", "unpin"),
+    ("queue.move", "move work-queue"),
+    ("onboard.status", "tasks"),
     ("task.pr_facts", "tasks"),
     ("task.open_in_repo", "tasks"),
     ("repo.gate", "tasks"),

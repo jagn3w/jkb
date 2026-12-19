@@ -122,6 +122,10 @@ pub enum WorkflowCmd {
         /// The phase an override names.
         #[arg(long)]
         to: Option<String>,
+        /// The phase you read the task in: nothing fires unless it is still there, so an event is
+        /// never fired from a phase you did not see.
+        #[arg(long)]
+        from: Option<String>,
     },
     /// Observe the task and take the one step the facts call for (after a review round: landable,
     /// back to implementation, or on to a systemic review).
@@ -523,6 +527,7 @@ pub fn workflow(b: &dyn Backend, cmd: WorkflowCmd, json_out: bool) -> Result<()>
             event,
             reason,
             to,
+            from,
         } => moved(
             call(
                 b,
@@ -531,6 +536,7 @@ pub fn workflow(b: &dyn Backend, cmd: WorkflowCmd, json_out: bool) -> Result<()>
                     event,
                     reason,
                     to,
+                    from,
                 },
             )?,
             json_out,

@@ -674,6 +674,25 @@ pub fn subagent_activity(
     .map_err(Into::into)
 }
 
+/// The agent ids of every subagent, of any session, that is running as [`subagent_active`] defines it:
+/// active later than its latest end, or with no end at all. A subagent whose session's last process
+/// ended was given an end then, so this is not every subagent ever seen.
+///
+/// # Errors
+/// A database error.
+pub fn running_subagents(conn: &Connection) -> Result<Vec<String>> {
+    conn.prepare_cached(
+        "SELECT DISTINCT a.agent_id FROM claude_subagent_activity a \
+         WHERE NOT EXISTS (SELECT 1 FROM claude_subagent_ends e \
+               WHERE e.session = a.session AND e.agent_id = a.agent_id \
+                 AND e.ended_at >= a.last_active) \
+         ORDER BY a.agent_id",
+    )?
+    .query_map([], |r| r.get(0))?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(Into::into)
+}
+
 /// A subagent's session and id are well formed.
 fn check_subagent(session: &str, agent_id: &str) -> Result<()> {
     check_session(session)?;

@@ -2774,3 +2774,295 @@ fn only_the_operator_chooses_a_sessions_strategy_and_the_sessions_filings_run_it
     }
     assert_eq!(chosen(&kb), None);
 }
+
+/// The work queue: Claude proposes (the design permission, never a caller held to one task); only
+/// the operator accepts, rejects, pins, unpins and moves; anyone may read it and its prompt.
+#[test]
+fn queue_proposals_are_claudes_and_decisions_the_operators() {
+    let kb = Kb::new();
+    crate::test_repo::know(&kb.db, &["app"]);
+    let plan = kb
+        .db
+        .write_txn("t", |c, m| {
+            let d = jkb_core::design::create(
+                c,
+                m,
+                "app",
+                "Queue",
+                "Body.",
+                &jkb_core::design::Author::operator(),
+            )?
+            .uid;
+            Ok(jkb_core::design::plan::create(c, m, &d, "Ship", &[])?.uid)
+        })
+        .unwrap();
+    let a = add(&kb.op, "task a");
+    let (_, designer) = grant(&kb.op, "designer", None, "d");
+    let (_, scoped) = grant(&kb.op, "coordinator", Some(&a), "c");
+    let (_, worker) = grant(&kb.op, "implementer", Some(&a), "i");
+    let d = kb.as_token(&designer);
+
+    for reader in [&d, &kb.as_token(&worker)] {
+        ok(reader, json!({ "op": "queue.show", "repo": "app" }));
+        ok(reader, json!({ "op": "queue.show" }));
+        match ok(reader, json!({ "op": "queue.prompt", "repo": "app" })) {
+            Response::QueuePrompt { prompt } => assert!(prompt.contains(&plan), "{prompt}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    let propose = json!({ "op": "queue.propose", "repo": "app", "against": 0,
+                          "entries": [{ "uid": plan, "reason": "the only plan" }] });
+    let e = refused(&kb.as_token(&scoped), propose.clone());
+    assert!(e.message.contains("no one task owns"), "{e:?}");
+    let seq = match ok(&d, propose) {
+        Response::Queue { queue } => {
+            assert!(!queue.proposal.as_ref().unwrap().by.is_empty());
+            queue.proposal.unwrap().seq
+        }
+        other => panic!("{other:?}"),
+    };
+    for decision in [
+        json!({ "op": "queue.accept", "repo": "app", "proposal": seq }),
+        json!({ "op": "queue.reject", "repo": "app", "proposal": seq }),
+        json!({ "op": "queue.pin", "repo": "app", "uid": plan, "expected": seq }),
+        json!({ "op": "queue.unpin", "repo": "app", "uid": plan, "expected": seq }),
+        json!({ "op": "queue.move", "repo": "app", "uid": plan, "to": 0, "expected": seq }),
+        json!({ "op": "queue.move", "global": true, "uid": plan, "to": 0, "expected": 0 }),
+    ] {
+        for who in [&d, &kb.as_token(&scoped), &kb.as_token(&worker)] {
+            let e = refused(who, decision.clone());
+            assert!(e.message.contains("operator"), "{decision}: {e:?}");
+        }
+    }
+    match ok(
+        &kb.op,
+        json!({ "op": "queue.accept", "repo": "app", "proposal": seq }),
+    ) {
+        Response::Queue { queue } => {
+            assert_eq!(queue.entries[0].uid, plan);
+            assert_eq!(queue.entries[0].reason, "the only plan");
+            assert!(queue.proposal.is_none());
+        }
+        other => panic!("{other:?}"),
+    }
+    let e = call(
+        &kb.op,
+        json!({ "op": "queue.accept", "repo": "app", "proposal": seq }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Stale, "{e:?}");
+    let e = call(
+        &kb.op,
+        json!({ "op": "queue.show", "repo": "app", "global": true }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+}
+
+// -------------------------------------------------------------------------------------------------
+// The work board, and `workflow.fire` with `from`
+// -------------------------------------------------------------------------------------------------
+
+fn board(b: &LocalBackend, r: serde_json::Value) -> crate::tasks::Board {
+    match ok(b, r) {
+        Response::Board { board } => *board,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn fired(b: &LocalBackend, r: serde_json::Value) -> super::WorkflowMove {
+    match ok(b, r) {
+        Response::WorkflowMoved { outcome } => outcome,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The one-rule pin: for a task in every phase under every preset, as each role, the board's
+/// allowed moves are exactly `workflow.show`'s `may_fire`.
+#[test]
+fn the_board_s_moves_and_workflow_show_agree_for_every_phase_preset_and_role() {
+    let kb = Kb::new();
+    let mut tasks = Vec::new();
+    for p in PRESETS {
+        for phase in [
+            "design",
+            "design_review",
+            "implement",
+            "review",
+            "systemic_review",
+            "landable",
+            "landed",
+            "cancelled",
+        ] {
+            let uid = add(&kb.op, &format!("{} at {phase}", p.name));
+            ok(
+                &kb.op,
+                json!({ "op": "workflow.set", "uid": uid, "strategy": p.name }),
+            );
+            if phase != "design" {
+                let m = fired(
+                    &kb.op,
+                    json!({ "op": "workflow.fire", "uid": uid, "event": "override",
+                            "to": phase, "reason": "fixture" }),
+                );
+                assert!(m.moved, "{m:?}");
+            }
+            tasks.push(uid);
+        }
+    }
+    let mut callers = vec![kb.op.clone()];
+    for role in [
+        "coordinator",
+        "designer",
+        "implementer",
+        "reviewer",
+        "systemic_reviewer",
+    ] {
+        let (_, token) = grant(&kb.op, role, None, role);
+        callers.push(kb.as_token(&token));
+    }
+    for caller in &callers {
+        let b = board(caller, json!({ "op": "task.board" }));
+        let mut seen = 0;
+        for card in &b.cards {
+            if !tasks.contains(&card.hold.uid) {
+                continue;
+            }
+            seen += 1;
+            let show = match ok(
+                caller,
+                json!({ "op": "workflow.show", "uid": card.hold.uid }),
+            ) {
+                Response::Workflow { workflow } => workflow,
+                other => panic!("{other:?}"),
+            };
+            let allowed: Vec<String> = card
+                .moves
+                .iter()
+                .filter(|m| m.allowed)
+                .map(|m| m.event.as_str().to_owned())
+                .collect();
+            assert_eq!(allowed, show.may_fire, "{}", card.hold.title);
+            assert_eq!(card.next_role, show.next_role, "{}", card.hold.title);
+        }
+        // The open ones are on the board; the settled ones are asked for apart.
+        assert_eq!(seen, PRESETS.len() * 6);
+        let settled = board(caller, json!({ "op": "task.board", "settled": true }));
+        assert_eq!(
+            settled
+                .cards
+                .iter()
+                .filter(|c| tasks.contains(&c.hold.uid))
+                .count(),
+            tasks.len()
+        );
+    }
+}
+
+fn counts(kb: &Kb) -> (i64, i64) {
+    kb.db
+        .read(|c| {
+            Ok((
+                c.query_row("SELECT COUNT(*) FROM changelog", [], |r| r.get(0))?,
+                c.query_row("SELECT COUNT(*) FROM workflow_transitions", [], |r| {
+                    r.get(0)
+                })?,
+            ))
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_fire_round_trips_with_and_without_from_and_leaves_it_out_when_absent() {
+    for from in [None, Some("implement".to_owned())] {
+        let request = crate::Request::WorkflowFire {
+            uid: "task:x".into(),
+            event: "cancel".into(),
+            reason: None,
+            to: None,
+            from: from.clone(),
+        };
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire.get("from").is_some(), from.is_some(), "{wire}");
+        let back: crate::Request = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, request);
+    }
+}
+
+#[test]
+fn a_fire_from_a_phase_the_task_has_left_is_refused_and_writes_nothing() {
+    let kb = Kb::new();
+    let a = add(&kb.op, "task a");
+    let before = counts(&kb);
+    let stale = fired(
+        &kb.op,
+        json!({ "op": "workflow.fire", "uid": a, "event": "cancel", "from": "implement" }),
+    );
+    assert!(!stale.moved);
+    assert_eq!(stale.phase, "design");
+    let why = stale.refusal.unwrap();
+    assert!(
+        why.contains("`implement`") && why.contains("`design`"),
+        "{why}"
+    );
+    assert_eq!(counts(&kb), before, "nothing written");
+    // From the phase it is in, it fires.
+    let m = fired(
+        &kb.op,
+        json!({ "op": "workflow.fire", "uid": a, "event": "submit_design", "from": "design" }),
+    );
+    assert!(m.moved, "{m:?}");
+    assert_eq!(m.phase, "design_review");
+    // Without `from`, as before.
+    let m = fired(
+        &kb.op,
+        json!({ "op": "workflow.fire", "uid": a, "event": "approve_design" }),
+    );
+    assert!(m.moved, "{m:?}");
+    // A phase that does not exist is invalid, not a refusal.
+    let e = call(
+        &kb.op,
+        json!({ "op": "workflow.fire", "uid": a, "event": "cancel", "from": "nowhere" }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+}
+
+#[test]
+fn every_principal_reads_the_board_and_sees_its_own_refusals() {
+    let kb = Kb::new();
+    let a = add(&kb.op, "task a");
+    let request = crate::Request::TaskBoard {
+        repo: None,
+        plan: None,
+        no_plan: false,
+        step: None,
+        strategy: None,
+        claimed: None,
+        settled: false,
+        limit: None,
+    };
+    assert_eq!(request.permission(), OpPermission::Read);
+    assert!(matches!(request.target(), super::Target::Free));
+    let (_, scoped) = grant(&kb.op, "implementer", Some(&a), "i");
+    let b = board(&kb.as_token(&scoped), json!({ "op": "task.board" }));
+    let card = b.cards.iter().find(|c| c.hold.uid == a).unwrap();
+    let submit = card
+        .moves
+        .iter()
+        .find(|m| m.event.as_str() == "submit_design")
+        .unwrap();
+    assert!(!submit.allowed, "an implementer may not submit a design");
+    assert!(submit.refusal.as_deref().unwrap().contains("designer"));
+    let e = call(
+        &kb.op,
+        json!({ "op": "task.board", "plan": "plan:x", "no_plan": true }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    assert!(
+        serde_json::from_value::<crate::Request>(json!({ "op": "task.board", "colour": "red" }))
+            .is_err(),
+        "an unknown field is refused"
+    );
+}

@@ -141,7 +141,7 @@ test("every key the renderer asks explain.ts for exists", () => {
   }
   // The side panel's facts are looked up by label: every label it draws has an explanation.
   const panel = sources.find((s) => s.file === path.join("workflows", "MachinePanel.tsx")).text;
-  const labels = [...panel.matchAll(/<Fact name="([^"]+)"/g)].map((m) => m[1]).concat(["phase of", "status of"]);
+  const labels = [...panel.matchAll(/<Fact name="([^"]+)"/g)].map((m) => m[1]).concat(["step of", "status of"]);
   assert.ok(labels.length > 10);
   for (const l of labels) assert.equal(typeof explainFact(l), "string", `the fact "${l}" has no explanation`);
   assert.equal(explainFact("toString"), undefined, "only its own labels");
@@ -173,7 +173,11 @@ const SAMPLES = {
   "design.next": [[undefined], ["Another design"]],
   "design.restore": [[true], [false]],
   "workflows.contribute": [["dirty"], ["same"], ["ready"]],
-  "workflows.rows": [["Leaves"], ["Arrives"], ["Not drawn"]],
+  "workflows.stays": [[["reopened"]], [["reopened", "its owner went away"]]],
+  "workflows.actsHere": [["you or coordinator"]],
+  "workflows.changedFrom": [["you"]],
+  "workflows.bundle": [[6]],
+  "agents.lastActive": [[undefined], ["3m ago"]],
   "work.phase": [["implement", "design-reviewed"], ["review", null]],
   "work.end": [["landed"], ["cancelled"]],
   "sessions.endedAt": [["3h"]],
@@ -207,6 +211,26 @@ const SAMPLES = {
   "full.command": [["git push origin task/parser"]],
   "full.dir": [["/workspaces/jkb"]],
   "full.where": [["task:a", "/workspaces/jkb"], [null, "/w"]],
+  "queue.moved": [["up", 2], ["down", 1], ["new", 0]],
+  "queue.kind": [["plan"], ["task"]],
+  "queue.progress": [[1, 3], [0, 1]],
+  "queue.facts": [[2, 1, 3, "on 2026-12-01"], [0, 0, 1, "at an unknown time"]],
+  "queue.proposal": [["claude"]],
+  "queue.diffMove": [["up", 2, 3], ["down", 1, 1], ["same", 0, 4]],
+  "board.view": [["queue"], ["board"], ["list"]],
+  "board.column": [["design", true], ["systemic_review", true], ["landable", false], ["something_new", false]],
+  "board.settled": [[3, 1], [1, 0]],
+  "board.priority": [[1]],
+  "board.claim": [["claude-session:abc"]],
+  "board.next": [["systemic_reviewer"], ["implementer"]],
+  "board.strategy": [["team"]],
+  "board.refusedRole": [["this task's strategy does not let this caller (allowed: operator, coordinator)"], ["only the operator."]],
+  "board.noEdge": [["designing", "ready to land", ["submit design", "cancel"]], ["landed", "designing", []]],
+  "board.event": [["submit_design"], ["cancel"], ["something_new"]],
+  "board.truncated": [[1], [30]],
+  "board.stage": [["implement"], ["something_new"]],
+  "board.holder": [[null], ["claude-session:abc"]],
+  "board.queueUnreadable": [["queue queue:jkb has unreadable metadata: expected value"], ["it broke."]],
 };
 
 /** Every explanation the module can say, by key. */

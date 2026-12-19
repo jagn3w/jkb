@@ -1,0 +1,338 @@
+{
+  "prompt": {
+    "prompt": "Rank the work queue.",
+    "result": "queue_prompt"
+  },
+  "queue": {
+    "queue": {
+      "accepted_at": "2026-12-01T12:00:00.000Z",
+      "entries": [
+        {
+          "design": "design:cf-1",
+          "facts": {
+            "best_priority": 1,
+            "changed_since_staged": true,
+            "created_at": "2026-12-01T10:00:00.000Z",
+            "in_progress": 1,
+            "must_fix": 1,
+            "needs_review": 0,
+            "open": 2,
+            "steps_done": 1,
+            "steps_total": 3,
+            "unblocks": 2,
+            "unblocks_entries": [
+              "plan:b-2"
+            ]
+          },
+          "here": true,
+          "kind": "plan",
+          "moved_from": 2,
+          "pinned": true,
+          "position": 0,
+          "reason": "unblocks two plans",
+          "remote": "https://example.com/org/jkb.git",
+          "repo": "jkb",
+          "state": "1 of 3 steps done",
+          "title": "Ship the queue",
+          "uid": "plan:a-1",
+          "unranked": false
+        },
+        {
+          "design": null,
+          "facts": null,
+          "here": false,
+          "kind": "plan",
+          "moved_from": null,
+          "pinned": false,
+          "position": 1,
+          "reason": "",
+          "remote": null,
+          "repo": "jkb",
+          "state": "2 of 3 steps done",
+          "title": "Their plan",
+          "uid": "plan:z-9",
+          "unranked": false
+        },
+        {
+          "design": "design:open-work@jkb",
+          "facts": {
+            "best_priority": null,
+            "changed_since_staged": false,
+            "created_at": "",
+            "in_progress": 0,
+            "must_fix": 0,
+            "needs_review": 0,
+            "open": 0,
+            "steps_done": 0,
+            "steps_total": 0,
+            "unblocks": 0,
+            "unblocks_entries": []
+          },
+          "here": true,
+          "kind": "task",
+          "moved_from": null,
+          "pinned": false,
+          "position": 2,
+          "reason": "",
+          "remote": null,
+          "repo": "jkb",
+          "state": "open",
+          "title": "Fix the thing",
+          "uid": "task:c-3",
+          "unranked": true
+        }
+      ],
+      "global": false,
+      "proposal": {
+        "against": 3,
+        "at": "2026-12-02T10:00:00.000Z",
+        "by": "claude",
+        "entries": [
+          {
+            "pinned": true,
+            "position_now": 0,
+            "position_proposed": 0,
+            "proposed": true,
+            "reason": "unblocks two plans",
+            "title": "Ship the queue",
+            "uid": "plan:a-1"
+          }
+        ],
+        "seq": 4
+      },
+      "remote": "https://example.com/org/jkb.git",
+      "repo": "jkb",
+      "seq": 4,
+      "stale": true,
+      "stale_because": [
+        {
+          "title": "Fix the thing",
+          "uid": "task:c-3",
+          "why": "added"
+        }
+      ]
+    },
+    "result": "queue"
+  },
+  "queues": {
+    "global": {
+      "accepted_at": "2026-12-01T12:00:00.000Z",
+      "entries": [
+        {
+          "design": "design:cf-1",
+          "facts": {
+            "best_priority": 1,
+            "changed_since_staged": true,
+            "created_at": "2026-12-01T10:00:00.000Z",
+            "in_progress": 1,
+            "must_fix": 1,
+            "needs_review": 0,
+            "open": 2,
+            "steps_done": 1,
+            "steps_total": 3,
+            "unblocks": 2,
+            "unblocks_entries": [
+              "plan:b-2"
+            ]
+          },
+          "here": true,
+          "kind": "plan",
+          "moved_from": 2,
+          "pinned": true,
+          "position": 0,
+          "reason": "unblocks two plans",
+          "remote": "https://example.com/org/jkb.git",
+          "repo": "jkb",
+          "state": "1 of 3 steps done",
+          "title": "Ship the queue",
+          "uid": "plan:a-1",
+          "unranked": false
+        },
+        {
+          "design": null,
+          "facts": null,
+          "here": false,
+          "kind": "plan",
+          "moved_from": null,
+          "pinned": false,
+          "position": 1,
+          "reason": "",
+          "remote": null,
+          "repo": "jkb",
+          "state": "2 of 3 steps done",
+          "title": "Their plan",
+          "uid": "plan:z-9",
+          "unranked": false
+        },
+        {
+          "design": "design:open-work@jkb",
+          "facts": {
+            "best_priority": null,
+            "changed_since_staged": false,
+            "created_at": "",
+            "in_progress": 0,
+            "must_fix": 0,
+            "needs_review": 0,
+            "open": 0,
+            "steps_done": 0,
+            "steps_total": 0,
+            "unblocks": 0,
+            "unblocks_entries": []
+          },
+          "here": true,
+          "kind": "task",
+          "moved_from": null,
+          "pinned": false,
+          "position": 2,
+          "reason": "",
+          "remote": null,
+          "repo": "jkb",
+          "state": "open",
+          "title": "Fix the thing",
+          "uid": "task:c-3",
+          "unranked": true
+        }
+      ],
+      "global": true,
+      "proposal": {
+        "against": 3,
+        "at": "2026-12-02T10:00:00.000Z",
+        "by": "claude",
+        "entries": [
+          {
+            "pinned": true,
+            "position_now": 0,
+            "position_proposed": 0,
+            "proposed": true,
+            "reason": "unblocks two plans",
+            "title": "Ship the queue",
+            "uid": "plan:a-1"
+          }
+        ],
+        "seq": 4
+      },
+      "remote": null,
+      "repo": null,
+      "seq": 4,
+      "stale": true,
+      "stale_because": [
+        {
+          "title": "Fix the thing",
+          "uid": "task:c-3",
+          "why": "added"
+        }
+      ]
+    },
+    "queues": [
+      {
+        "accepted_at": "2026-12-01T12:00:00.000Z",
+        "entries": [
+          {
+            "design": "design:cf-1",
+            "facts": {
+              "best_priority": 1,
+              "changed_since_staged": true,
+              "created_at": "2026-12-01T10:00:00.000Z",
+              "in_progress": 1,
+              "must_fix": 1,
+              "needs_review": 0,
+              "open": 2,
+              "steps_done": 1,
+              "steps_total": 3,
+              "unblocks": 2,
+              "unblocks_entries": [
+                "plan:b-2"
+              ]
+            },
+            "here": true,
+            "kind": "plan",
+            "moved_from": 2,
+            "pinned": true,
+            "position": 0,
+            "reason": "unblocks two plans",
+            "remote": "https://example.com/org/jkb.git",
+            "repo": "jkb",
+            "state": "1 of 3 steps done",
+            "title": "Ship the queue",
+            "uid": "plan:a-1",
+            "unranked": false
+          },
+          {
+            "design": null,
+            "facts": null,
+            "here": false,
+            "kind": "plan",
+            "moved_from": null,
+            "pinned": false,
+            "position": 1,
+            "reason": "",
+            "remote": null,
+            "repo": "jkb",
+            "state": "2 of 3 steps done",
+            "title": "Their plan",
+            "uid": "plan:z-9",
+            "unranked": false
+          },
+          {
+            "design": "design:open-work@jkb",
+            "facts": {
+              "best_priority": null,
+              "changed_since_staged": false,
+              "created_at": "",
+              "in_progress": 0,
+              "must_fix": 0,
+              "needs_review": 0,
+              "open": 0,
+              "steps_done": 0,
+              "steps_total": 0,
+              "unblocks": 0,
+              "unblocks_entries": []
+            },
+            "here": true,
+            "kind": "task",
+            "moved_from": null,
+            "pinned": false,
+            "position": 2,
+            "reason": "",
+            "remote": null,
+            "repo": "jkb",
+            "state": "open",
+            "title": "Fix the thing",
+            "uid": "task:c-3",
+            "unranked": true
+          }
+        ],
+        "global": false,
+        "proposal": {
+          "against": 3,
+          "at": "2026-12-02T10:00:00.000Z",
+          "by": "claude",
+          "entries": [
+            {
+              "pinned": true,
+              "position_now": 0,
+              "position_proposed": 0,
+              "proposed": true,
+              "reason": "unblocks two plans",
+              "title": "Ship the queue",
+              "uid": "plan:a-1"
+            }
+          ],
+          "seq": 4
+        },
+        "remote": "https://example.com/org/jkb.git",
+        "repo": "jkb",
+        "seq": 4,
+        "stale": true,
+        "stale_because": [
+          {
+            "title": "Fix the thing",
+            "uid": "task:c-3",
+            "why": "added"
+          }
+        ]
+      }
+    ],
+    "result": "queues"
+  }
+}

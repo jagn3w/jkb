@@ -7,6 +7,7 @@ import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { CheckoutPicker } from "../code/CheckoutPicker";
 import { useCheckoutSessions } from "../code/CheckoutSessions";
+import { OnboardDialog } from "../code/OnboardDialog";
 import { CodeTree, type ListingState } from "../code/CodeTree";
 import { CodeViewer, type ViewerContent } from "../code/CodeViewer";
 import type { CodeSelection } from "../code/editor";
@@ -147,6 +148,9 @@ export function CodeTab(): React.JSX.Element {
   const [layout, setLayout] = useState<DiffLayout>(() => parseDiffLayout(stored(DIFF_LAYOUT_KEY) ?? null));
   /** Bumped by Refresh: every read of the open checkout is made again. */
   const [generation, setGeneration] = useState(0);
+  /** *Onboard* open on the picked repository. */
+  const [onboarding, setOnboarding] = useState(false);
+  const closeOnboard = useCallback(() => setOnboarding(false), []);
 
   const reposDir = roots?.hostRepos;
 
@@ -433,6 +437,7 @@ export function CodeTab(): React.JSX.Element {
   return (
     <div className="code-tab">
       {asking !== undefined && <AskDialog ask={asking} onClose={closeAsk} />}
+      {onboarding && repo !== undefined && reposDir !== undefined && <OnboardDialog repo={repo} hostRepos={reposDir} onClose={closeOnboard} />}
       <header className="design-bar code-bar">
         <h1>Code</h1>
         <Explained text={EXPLAIN.code.readOnly} className="muted">
@@ -449,6 +454,15 @@ export function CodeTab(): React.JSX.Element {
             {repos.kind === "listed" && repos.names.map((n) => <option key={n} value={n}>{n}</option>)}
           </select>
         </label>
+        <button
+          type="button"
+          className="bar-button"
+          disabled={repo === undefined || reposDir === undefined}
+          onClick={() => setOnboarding(true)}
+          aria-description={EXPLAIN.onboard.action}
+        >
+          Onboard…
+        </button>
         {/* Not a label: a press inside the picker's list would be passed on to its button. */}
         <div className="picker">
           <Explained text={EXPLAIN.code.checkout}>Checkout</Explained>

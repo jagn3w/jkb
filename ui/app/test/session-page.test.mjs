@@ -359,10 +359,7 @@ test("Agents & rules: each strategy once with its task count, the unreadable apa
   assert.equal(w.credentialWords(agent({ grant: 7 })), "role token (grant 7)");
   assert.equal(w.credentialWords(agent({ role_from: "container_default", grant: 3 })), "container credential (assumed)");
   assert.equal(w.credentialWords(agent({ role_from: "agent_type", agent_type: "reviewer" })), "agent type reviewer");
-  assert.equal(
-    w.mustAskLine(["run anything outside its sandbox (run requests)", "approve designs", "land", "grant reviewers"]),
-    "run requests · approve designs · land · grant reviewers",
-  );
+  assert.equal(w.mustAskLine, undefined, "Must ask you is gone: Decisions reads the session's own strategy");
 });
 
 test("Agents & rules: each Rules block names where its strategy came from, one origin a block", () => {
@@ -411,12 +408,17 @@ test("the strategy picker says who approves designs and who lands, and the confi
 
 test("the strategy picker asks jkb what a choice changes, confirms it, and only then records it", () => {
   const view = read("sessions", "AgentsRules.tsx");
-  const preview = view.indexOf("sessionStrategyOp(session, next, true)");
+  const preview = view.indexOf("sessionStrategyOp(session, next, true, from)");
   const confirm = view.indexOf("window.confirm(strategyConfirmWords(");
-  const apply = view.indexOf("sessionStrategyOp(session, next, false)");
+  const apply = view.indexOf("sessionStrategyOp(session, next, false, from)");
   assert.ok(preview > 0 && confirm > preview && apply > confirm, "preview, then confirm, then apply");
-  assert.match(view, /<StrategyPicker card=\{card\} onChanged=\{onChanged\} \/>/, "Rules opens with the picker");
-  assert.match(view, /<strong>App default<\/strong>/, "App default stays an entry");
+  assert.match(view, /<StrategyChooser card=\{card\} listing=\{listing\}/, "the last section is the chooser");
+  assert.doesNotMatch(view, /<strong>App default<\/strong>/, "the default is listed once, with a tag, not as a second entry");
+  assert.match(view, /app default<\/Explained>/, "the default's entry carries the tag");
+  assert.doesNotMatch(view, /next === chosen\) return/, "re-choosing the same strategy moves tasks on an older version onto the newest");
+  // A group's move names the strategy its tasks run now, so jkb moves that group only.
+  assert.match(view, /choose\(card\.strategy, b\.strategy\.name\.replace\(\/\^default:\/, ""\)\)/);
+  assert.match(view, /data-follow-default="true" onClick=\{\(\) => void choose\(null\)\}/, "following the app default again records null");
 });
 
 // ---- the page, as drawn -------------------------------------------------------------------------
@@ -873,7 +875,8 @@ test("every derived count and state word on the page explains itself, and link-l
   const tabSrc = read("tabs", "SessionsTab.tsx");
   assert.match(tabSrc, /<Explained text=\{EXPLAIN\.sessions\.badge\(t, b\)\} focusable=\{false\} mark=\{b\.kind === "dot"\}>/);
   const rules = read("sessions", "AgentsRules.tsx");
-  assert.match(rules, /Last recorded step/);
+  assert.match(rules, /Last active<\/Explained>/);
+  assert.match(rules, /EXPLAIN\.agents\.lastActive\(/, "the last recorded step is the row's hover");
   assert.doesNotMatch(rules, /Last event|title=\{/, "no native tooltip on a row: the explanations are the only hover cards");
   const page = read("sessions", "WorkPage.tsx");
   assert.match(page, /<Explained text=\{EXPLAIN\.work\.groupState\}>\{group\.state\}<\/Explained>/);

@@ -59,12 +59,63 @@ function statusWords(status: string): string {
   }
 }
 
+/** What each line of a repository's onboarding checklist is about (`onboard.status`'s check names). */
+const ONBOARD_CHECKS: Readonly<Record<string, string>> = {
+  repo: "Whether jkb knows this repository and reads its README and docs, so commands run anywhere in it know which repository they are in.",
+  task_files:
+    "Checklists in the repository, and whether each is migrated into plans: done once a design records the file it was drafted from, needs a look when the file changed since, missing until then.",
+  triage_step: "The inbox where this repository's new work waits until it is placed in a plan.",
+  overview: "The top design that describes the whole repository, with the designs for its parts nested under it.",
+  proposed: "How much design text is waiting for your approval. Nothing a session writes counts until you approve it.",
+  sources: "The repository's documents, and whether each design records the ones it was drafted from and still matches them.",
+  inbox: "How many open tasks are still in the inbox, waiting to be placed in a plan.",
+  legacy_partition: "Tasks filed in an older place that this repository's views no longer reach. The drafting session proposes where they move.",
+  unplanned: "Open tasks of this repository that no plan reaches, so no queue shows them.",
+  gate: "The check a task's work must pass before it lands. Only you set it, on this machine.",
+  repo_changes: "Whether the repository itself points at jkb and holds its generated docs. That change is filed as one task, never written by the setup.",
+  strategy: "How new tasks in this repository move from design to landing: the default way, for now.",
+};
+
+/** How a line of the onboarding checklist reads. */
+const ONBOARD_STATES: Readonly<Record<string, string>> = {
+  done: "Done: this holds.",
+  missing: "Missing: the setup or the drafting session adds it.",
+  attention: "Needs a look: it holds in a way you may want to change.",
+  info: "For your information: never a problem in itself.",
+  unknown: "Not known from here: it is read from the repository's files.",
+};
+
 /** *Ask a session…* beside a selection, in Code and in a design's document alike. */
 const ASK_SELECTION =
   "Asks a Claude session about the selected text: one this app is running, or a new one. Your question is typed in as you, after a note of where the text is and the text itself.";
 
 /** "1 thing" / "2 things". */
 const count = (n: number, one: string, many: string): string => (n === 1 ? `1 ${one}` : `${n} ${many}`);
+
+/** What each board column holds: the stage of the work its tasks are at. */
+const BOARD_STAGE: Readonly<Record<string, string>> = {
+  design: "Being designed: the design is gathered and written.",
+  design_review: "Its design waits for approval before any code is written.",
+  implement: "Being built: the code is written, first or again after a review found problems.",
+  review: "Waiting for, or in, a review round.",
+  systemic_review: "Review kept finding problems in the same place, so the cause is being looked for.",
+  landable: "The last review was clean: it waits to be landed.",
+  landed: "Finished: it landed, or was marked done.",
+  cancelled: "It will not be done.",
+};
+
+/** What each move does, as the board's confirm says it. */
+const BOARD_EVENT: Readonly<Record<string, string>> = {
+  submit_design: "Hands the written design on: to approval, or straight to building where the rules skip approval.",
+  approve_design: "Approves the design, so building can start.",
+  reject_design: "Sends the design back to be written again.",
+  submit_work: "Hands the built work to review.",
+  submit_systemic: "Records the cause a systemic review found as a fix to the code, and sends the work back to building.",
+  systemic_redesign: "Records that the cause found changes the design itself, and sends the work back to design.",
+  rework: "Sends work that was ready to land back to building.",
+  cancel: "Cancels the work: it will not be done. Any agents working on it lose their access.",
+  reopen: "Picks finished or cancelled work back up, in building. The task itself must be reopened first.",
+};
 
 export const EXPLAIN = {
   // ---- a value shown cut short ---------------------------------------------------------------------
@@ -113,10 +164,12 @@ export const EXPLAIN = {
       `This session's strategy is ${own}: what its unlanded tasks and the tasks it takes on from now get. ${
         differ.length === 0
           ? "Every open task of it runs that one."
-          : `${count(differ.length, "open task runs", "open tasks run")} another: ${differ
+          : `${count(differ.length, "open task follows", "open tasks follow")} other rules: ${differ
               .map((d) => (d.runs === null ? `${d.title} (its strategy cannot be read: ${d.why})` : `${d.title} runs ${d.runs} (${d.why})`))
-              .join("; ")}.`
+              .join("; ")}. Click to see how their rules differ, in Agents & rules.`
       } Finished tasks ran what they ran and are not counted.`,
+    ownStrategy:
+      "The strategy this session's work follows: who approves designs, who lands, and what the reviews must show. Its version is the newest one. Agents & rules says what it lets this session decide alone.",
     role: "Opens Agents & rules: the role this session acts as, how many helper agents are running now (named by their kind when they are all one kind, like implementers), and the strategy its tasks follow. A helper runs from when it starts until it finishes, and runs again if it is sent more work after that. Helpers that have finished are listed there, folded.",
     /** Where a session's name came from (Rust picks the source; this only says which). */
     name: (n: SessionName, shown: string, landings: readonly { readonly onto: string | null; readonly landed: number; readonly pr: number | null }[] = []) =>
@@ -198,6 +251,34 @@ export const EXPLAIN = {
       "Helper agents this session started that have finished: Claude Code reported each one's stop, or the session itself ended. They keep their task and their review records.",
     lastStep:
       "When this agent last recorded a step in jkb: a task move, a claim, a review round, a run request. Typing and tool calls in its terminal don't count.",
+    started: "When jkb first saw this helper agent: when it started.",
+    lastActiveColumn:
+      "The latest time jkb saw this agent at work: when it started or was sent more work, or the last step it recorded, whichever is later. A running agent that has recorded nothing yet still shows when it started.",
+    /** A row's last-active time, with its last recorded step. */
+    lastActive: (step: string | undefined) =>
+      step === undefined
+        ? "It has recorded no step in jkb yet: no task move, review round or run request. That is normal for a reviewer, which reads and reports, and for an agent that has just started."
+        : `Its last recorded step in jkb, a task move, a review round or a run request, was ${step}.`,
+    noTask:
+      "Not on a task: an agent is tied to a task when it first changes one in jkb. A code reviewer reviews a change, not a task, so it never is. The main agent works for the whole session.",
+    /** The decisions a strategy hands out, each said once. */
+    decision: {
+      approve_design: "Approving a task's design, so building it can start.",
+      land: "Landing a task: merging its reviewed work onto its target branch.",
+      edit_design: "Changing the text of a task's design after it was written.",
+      run_outside: "Running a command outside the sandbox, such as a push: the session files a run request and you run it. No strategy changes this.",
+      grant_reviewer: "Starting a reviewer with its own credential. Only you may, so no session reviews its own work. No strategy changes this.",
+    },
+    mayAlone: "Decisions this session's strategy lets its main agent make without asking you.",
+    waitsForYou: "Decisions that wait for you under this session's strategy. Run requests and granting reviewers always do.",
+    appDefault:
+      "The strategy every task follows unless something else is chosen. Choosing it here means this session follows the app default, and follows it again if the default changes later.",
+    pinnedDefault: "This session chose the default strategy by name, so it keeps it even if the app default changes later. Follow the app default switches it back to following whatever the default is.",
+    followDefault: "Makes this session follow the app default again: its new work then runs whatever the default strategy is, now and after it changes.",
+    followsDefault: "This session chose nothing, so its new work follows the app default strategy, set in Setup › Workflows.",
+    sameDecisions: "Its decisions are the same as this session's: the difference is elsewhere, such as its review rules or an older version.",
+    moveOnto: "Asks jkb what would change, shows you how many tasks move, and moves only these tasks onto this session's strategy if you confirm. Tasks you pinned by hand are never moved.",
+    pinnedByYou: "You pinned these tasks to this strategy by hand, so they keep it. Change one from its own task page.",
     /** Where the main agent's role comes from, and what it may grant. */
     actsAs: (from: string, grants: readonly string[] | undefined) =>
       `${from}.${grants === undefined ? "" : grants.length === 0 ? " It may start no other agents." : ` It may start ${grants.join(" and ")} agents for its own work${grants.includes("reviewer") ? "" : ", never a reviewer"}.`}`,
@@ -205,8 +286,7 @@ export const EXPLAIN = {
     rules:
       "A task's strategy is its workflow: it decides who approves its design, who lands it, and what its reviews must show first. Each strategy is shown once, with how many of this session's tasks follow it.",
     sessionStrategy:
-      "The strategy this session's work runs. Choosing one pins it now to every task this session holds that has not landed, and later to each task it or its helper agents file or claim that has no strategy of its own. It never changes a task another session holds, a landed one, or one you pinned by hand since. App default clears the choice; the app-wide default is changed in Setup › Workflows.",
-    mustAsk: "What this session cannot do itself and has to ask you for: a run request outside its sandbox, and each decision its strategies leave to you alone.",
+      "The strategy this session's work runs. Choosing one pins it now to every task this session holds that has not landed, and later to each task it or its helper agents file or claim that has no strategy of its own. It never changes a task another session holds, a landed one, or one you pinned by hand. App default clears the choice; the app-wide default is changed in Setup › Workflows.",
     reviewGate: "What the reviews must show before the task can land: the last review round found nothing, and an area flagged again and again goes to you.",
   },
 
@@ -240,6 +320,8 @@ export const EXPLAIN = {
       `A finished group, folded into one lane with all its events: ${count(landed, "task", "tasks")} finished. ${titles.join("; ")}. Click to show a lane for each.`,
     zoom: "Shows only the time range you selected, across the whole width.",
     lane: (title: string) => `${title}${/[.!?)]$/.test(title) ? "" : "."} Click to show only this task's events.`,
+    /** The strip's chip for the task shown alone when this session does not hold it. */
+    filtered: (title: string) => `Showing only the events of ${title}${/[.!?)]$/.test(title) ? "" : "."} Click to show every task's events again.`,
     chips: {
       moves: "A task moving between steps or statuses, and the session claiming tasks.",
       reviews: "Review rounds recorded on a task, and reviews waived.",
@@ -431,6 +513,101 @@ export const EXPLAIN = {
       "Passages still proposed: written, and not yet approved. Previous and Next step through them, and so do the keys p and n.",
   },
 
+  // ---- Queue ----------------------------------------------------------------------------------------------
+  queue: {
+    what: "The order to work in: each repository's plans and its Open work tasks, best first. Claude proposes the order and a reason for each place; you accept it, pin and move. Nothing starts until you press Execute.",
+    picker:
+      "Which queue to show: one repository's, or every repository's together. Together keeps each repository's own order, and only decides whose work comes next.",
+    position: "Its place in the queue, counted from the top.",
+    pinned: "Pinned by you: a new ranking from Claude does not move it. Unpin it to let the next ranking you accept place it.",
+    moved: (dir: "up" | "down" | "new", by: number) =>
+      dir === "new"
+        ? "New since the last ranking you accepted: listed at the bottom, oldest first, until a ranking places it."
+        : `Moved ${dir} ${count(by, "place", "places")} at the last ranking you accepted, or when you moved it.`,
+    kind: (kind: "plan" | "task") =>
+      kind === "plan"
+        ? "A plan: a design's stages of work, each with its tasks. A roadmap plan is one too."
+        : "A task waiting in its repository's Open work list, planned under no design of its own.",
+    stub: "Not on this machine: shown as it was last seen. It keeps its place until it is here again or you move it.",
+    progress: (done: number, total: number) =>
+      `${done} of ${count(total, "step is", "steps are")} finished: every task under a finished step is done or cancelled.`,
+    facts: (unblocks: number, mustFix: number, open: number, created: string) =>
+      `It unblocks ${count(unblocks, "task", "tasks")} elsewhere, has ${count(mustFix, "must-fix review finding", "must-fix review findings")} open and ${count(open, "unfinished task", "unfinished tasks")}, and was created ${created}. Claude's reasons cite these; they do not set the order.`,
+    reason: "Claude's reason for this place, from the ranking you accepted. You decide the order; the reason only explains it.",
+    stale:
+      "Work was added, finished or reordered since you last accepted an order, so the order may be out of date. Re-rank asks Claude for a new one; nothing changes until you accept it.",
+    rerank:
+      "Opens a Claude session that reads this queue and proposes a new order with a reason for each place. The order changes only when you accept it.",
+    proposal: (by: string) =>
+      `A new order proposed by ${by}. Accept takes it and keeps what you pinned where it is; Reject drops it.`,
+    accept: "Takes the proposed order, as shown here. Pinned entries keep their places.",
+    reject: "Drops the proposed order. The queue stays as it is.",
+    diffMove: (change: "up" | "down" | "same", by: number, now: number) =>
+      change === "same" ? `Stays at ${now}.` : `Moves ${change} ${count(by, "place", "places")} from ${now}.`,
+    pin: "Pins it where it is, so no ranking moves it.",
+    unpin: "Unpins it: it stays here until the next ranking you accept places it.",
+    up: "Moves it up one place and pins it there.",
+    down: "Moves it down one place and pins it there.",
+    execute:
+      "Starts its work: a Claude session on the plan, or on the task in its own checkout, as Play does in the Design tab. The strategy picker chooses what its tasks follow.",
+    expand: "Shows its steps and their tasks.",
+    refresh: "Reads the queues again.",
+    changed: "The queue changed since it was read, so nothing was done. It has been read again: look, then try once more.",
+  },
+
+  // ---- Board and List: the work manager's other views ------------------------------------------------
+  board: {
+    view: (kind: "queue" | "board" | "list") =>
+      kind === "queue"
+        ? "The order to work in: plans and Open work tasks, ranked."
+        : kind === "board"
+          ? "Every task as a card, one column per stage of its work. Drag a card, or use its menu, to move it on; jkb checks each move before it happens."
+          : "The same tasks and stages as the board, as rows under each stage: easier to read when a column is long. Each row's menu moves it the same way.",
+    column: (stage: string, queueRead: boolean) =>
+      `${BOARD_STAGE[stage] ?? "A stage of the work."} ${queueRead ? "The cards here are in the queue's order." : "The queue could not be read, so the cards here are by priority, then age."}`,
+    systemicEmpty:
+      "No task is in a systemic review. One goes there when review keeps finding problems in the same place, so the cause is looked for before more fixes.",
+    settled: (landed: number, cancelled: number) =>
+      `Finished work: ${count(landed, "task", "tasks")} landed (or marked done) and ${count(cancelled, "task", "tasks")} cancelled. Show it to list the most recent ones; a finished task can only be reopened.`,
+    unreadable:
+      "Tasks whose rules were written by a newer jkb than this one, so their stage cannot be read. They are shown, never guessed at, and cannot be moved until jkb is updated.",
+    priority: (p: number) => `Priority ${p}: lower is more urgent.`,
+    claim: (who: string) => `${who} has taken this task and is working on it. Only the one holding a task starts or gives it up.`,
+    holder: (who: string | null) =>
+      who === null
+        ? "No one has taken this task yet. An agent takes it when it starts the work."
+        : `${who} has taken this task and is working on it. Only the one holding a task starts or gives it up.`,
+    stage: (stage: string) => `${BOARD_STAGE[stage] ?? "The stage of the work this task is at."}`,
+    queueUnreadable: (why: string) =>
+      `The work queue could not be read, so these tasks are not in its order: they are listed by priority, then age. jkb said: ${why}${/[.!?)]$/.test(why) ? "" : "."}`,
+    place: "The plan and step this task belongs to.",
+    you: "Waiting on a decision only you can make. The menu or a drag makes it.",
+    deps: "Waiting on these tasks to finish first.",
+    next: (role: string) => `Waiting on the ${role.replaceAll("_", " ")} to act next, by the task's rules.`,
+    strategy: (name: string) => `Follows the "${name}" rules, not the app default: they decide who may make each move.`,
+    menu: "The moves this task can make from where it stands. A move you may not make says why.",
+    droppable: "A move you may make lands here. Drop to choose and confirm it.",
+    refusedRole: (why: string) => `Your role may not make this move: ${why}${/[.!?)]$/.test(why) ? "" : "."}`,
+    noEdge: (from: string, to: string, moves: readonly string[]) =>
+      `Nothing goes straight from "${from}" to "${to}" under this task's rules.${moves.length === 0 ? "" : ` From here it can: ${moves.join(", ")}.`}`,
+    refused: "jkb refused the move, so nothing changed. This is why; the board has been read again.",
+    stale: "The task moved since the board was read, so nothing was done. The board has been read again: look, then try once more.",
+    event: (name: string) => BOARD_EVENT[name] ?? `The move "${name}".`,
+    reason: "This move needs a written reason: it decides who sees the work next. It is kept with the task's history.",
+    choose: "More than one move lands in that column. Choose which one you mean.",
+    confirm: "Makes the move. jkb checks it again as it happens and refuses it if it may not be made.",
+    keep: "Leaves the task where it is.",
+    filter: {
+      plan: "Show only the tasks of one plan, or those under no plan. Each choice says how many tasks it shows.",
+      step: "Show only the tasks of one step of the chosen plan.",
+      strategy: "Show only the tasks following one set of rules.",
+      claimed: "Show every task, only those someone has taken, or only those no one has.",
+      settled: "Also show the most recently finished tasks.",
+    },
+    truncated: (n: number) => `${count(n, "more task", "more tasks")} not shown. Choose a plan, step or rule set to see fewer at once.`,
+    refresh: "Reads the board again.",
+  },
+
   // ---- Code -----------------------------------------------------------------------------------------------
   code: {
     readOnly: "Code is for reading and reviewing: nothing here changes a file. Agents write the code; you read it here.",
@@ -483,6 +660,22 @@ export const EXPLAIN = {
       `Code shows this directory as it is now, not a copy. When ${id} was asked for, its files were fingerprinted (its pin). This says whether they still match, checked again every few seconds while you look. If they changed, Run refuses the request. Run is only in the review, which checks again itself.`,
     backToReview: (id: string) => `Opens ${id}'s review again, in its session, where Run is.`,
     ask: ASK_SELECTION,
+  },
+
+  // ---- Onboard a repository ------------------------------------------------------------------------------
+  onboard: {
+    action:
+      "Shows what this repository still needs to be developed with jkb, asks for its setup, and starts the session that drafts its designs with you.",
+    /** One line of the checklist, by the check's name. */
+    check: (name: string) => ONBOARD_CHECKS[name] ?? "A fact about how far this repository is set up with jkb.",
+    /** How a line of the checklist reads. */
+    state: (state: string) => ONBOARD_STATES[state] ?? "How this line reads.",
+    setup:
+      "Asks for the setup as a run request, which you run in Requests: it gives the repository its place in jkb, a read-only copy of its README and docs for search, and an inbox for unplanned work. Nothing in the repository is changed.",
+    draft:
+      "Starts a Claude session in this repository that proposes its designs, plans and task placements with you. It may write this repository's designs and nothing else, and approves nothing: you approve each design.",
+    draftWaits: "The drafting session starts once the setup has run, because it records itself under the repository's designs.",
+    refresh: "Reads the checklist again, after a setup or a drafting session has changed it.",
   },
 
   // ---- Container ------------------------------------------------------------------------------------------
@@ -538,15 +731,41 @@ export const EXPLAIN = {
       actsNext: "The steps of the workflow where this role makes the next move.",
       agents: "The agent templates that act as this role, and the agent types you have set to act as it.",
     },
-    /** The headings of a step's moves in the side panel. */
-    rows: (title: string) =>
-      title === "Leaves"
-        ? "The moves that take a task out of this step."
-        : title === "Arrives"
-          ? "The moves that bring a task into this step."
-          : title === "Not drawn"
-            ? "Moves jkb allows here that the picture leaves out to stay readable, such as an override you can always make."
-            : "The moves of this step.",
+    /** The Lifecycle pane's two pictures. */
+    machine: {
+      workflow: "The steps a task goes through under this strategy, and who acts at each one.",
+      lifecycle:
+        "The status jkb keeps for every task: whether someone has claimed it, whether its work waits for review, and whether it landed. It is what claiming and landing read.",
+    },
+    sideMoves:
+      "Shows the moves off the main path: loops back for more work, and the ways out (cancelled, reopened). Turn it off to see only where a task starts, the main path, and where it ends.",
+    /** The key under the picture. */
+    key: {
+      spine: "The main path: the steps a task takes when nothing sends it back.",
+      loop: "A loop back: a move that sends the task to an earlier step for more work.",
+      side: "A side exit: one move a task can make from any of several steps, drawn once under the main path.",
+      jkb: "A dashed line is a move jkb makes on its own when it sees what it waits for, such as a review round recorded or work landed. Nobody presses a button for it.",
+      changed: "A dot on a step: this strategy changes who acts there from the default strategy. Hover the step to see who would act under the default.",
+    },
+    start: "Where a task enters: a task starts here when it is filed.",
+    startStatus: "Where a task enters: a new task is not started until someone claims it.",
+    startsHere: "A task starts here when it is filed.",
+    endsHere: "The success ending: the task is finished and its work has landed.",
+    sideEnding: "A side ending: the task stops here without landing.",
+    stepPlain: "A step on the way. Click it to see who acts here and where it can go next.",
+    stepUnknown: "A step this app has no record of. Click it to see what jkb says about it.",
+    actsHere: (who: string) => `Who acts here under this strategy: ${who}.`,
+    changedFrom: (who: string) => `This strategy changes that: under the default strategy, ${who} would act here.`,
+    fold: "jkb's own names for what this panel says in words: the table's rows, the move names, and the commands an agent runs. You need them only to work from the command line.",
+    /** The panel's lists of moves. */
+    moves: {
+      main: "Moves along the main path, towards landing.",
+      back: "Moves that send the task back to an earlier step, for more work.",
+      out: "Moves off the main path: to a step that ends the task, or to a step aside from it.",
+    },
+    stays: (moves: readonly string[]) => `Some moves leave the task at this step: ${moves.join(", ")}.`,
+    byHand: "You can always move a task to any step by hand.",
+    bundle: (n: number) => `The same move from any of ${n} steps, drawn once under the main path.`,
   },
 } as const;
 
@@ -601,23 +820,27 @@ export function badgeWords(tab: SubTab, b: Badge): string {
  * plainly. A label with no entry is shown as it is.
  */
 export const FACTS: Readonly<Record<string, string>> = {
+  "who acts here": "Who makes the move that takes a task on from this step, under this strategy. You may always act too.",
+  "under the default": "Who would act here under the default strategy: this strategy changes it.",
+  "what they do": "What whoever acts here does, in a sentence.",
   "agent template": "The agent templates that act as this role.",
-  "may run": "The kinds of jkb commands this role may run.",
-  "may fire": "The moves this role may make on a task under this strategy.",
-  kind: "What sort of step this is: where a task starts, or a step with no way out.",
-  "who acts": "The role whose move comes next at this step.",
-  "next step": "What that role does next at this step.",
-  "phase of": "The task whose step this is.",
+  "step of": "The task that is at this step now.",
   "status of": "The task whose status this is.",
   from: "The step the move leaves.",
-  event: "The move's name, and whether a person or jkb itself makes it.",
   to: "The step the move arrives at.",
-  "fired by": "Who makes this move.",
-  roles: "The roles that may make this move.",
-  guard: "A check that must pass before jkb lets the move happen.",
-  effects: "What else happens when the move is made.",
-  command: "The jkb command that makes this move.",
+  "who makes it": "Who makes this move: a person, an agent, or jkb on its own when it sees what it waits for.",
+  "only when": "What must be true before jkb lets the move happen.",
+  also: "What else happens when the move is made.",
   taken: "How many times this task has made this move.",
+  state: "jkb's own name for this step.",
+  "next step": "What an agent at this step is told to do, as the command line says it.",
+  role: "jkb's own name for the role that acts here.",
+  "may run": "The kinds of jkb commands this role may run.",
+  "may fire": "The moves this role may make on a task under this strategy, by jkb's own names.",
+  event: "jkb's own name for this move.",
+  "fired by": "Who makes this move, as jkb's own listing says it.",
+  guard: "The check jkb makes before the move, as jkb words it.",
+  command: "The jkb command that makes this move.",
 };
 
 /** A fact label's explanation, or `undefined` when it has none. */

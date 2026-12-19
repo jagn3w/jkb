@@ -459,8 +459,21 @@ pub struct AgentFacts {
     pub task_title: Option<String>,
     /// A ticket of its is live now: it is making a tool call.
     pub live: bool,
-    /// Its newest event (Unix ms).
+    /// Its newest recorded step (Unix ms): a workflow move, review round, status transition or run
+    /// request it wrote. A subagent that reads and reports (a code reviewer) or has not yet made its
+    /// first write has none; [`Self::last_active_ms`] still says it is at work.
     pub last_event_ms: Option<i64>,
+    /// When a subagent was first seen (Unix ms): its start, else the first of its tool calls jkb
+    /// heard (`claude_session::SubagentActivity::started_at`). `None` for the main agent and for a
+    /// subagent jkb knows only from a binding or a run request.
+    #[serde(default)]
+    pub started_ms: Option<i64>,
+    /// The newest moment jkb recorded it at work (Unix ms): the later of its recorded activity
+    /// (`claude_session::SubagentActivity::last_active`, its start or its latest resume — jkb does not
+    /// record each tool call) and [`Self::last_event_ms`]; the main agent's is its newest step. Set
+    /// for every subagent jkb heard start, so a running one never reads as never active.
+    #[serde(default)]
+    pub last_active_ms: Option<i64>,
     /// When it finished (Unix ms), or `None` while it runs: a subagent's recorded end (its
     /// `SubagentStop`, or its session's last process end, `claude_session::end_open_subagents`)
     /// unless it was active again after it (`claude_session::subagent_active`), else its session's
@@ -615,59 +628,16 @@ fn card(
     let mut holds = Vec::new();
     for id in &order {
         let Some(meta) = metas.get(id) else { continue };
-        let (phase, strategy, unreadable) = match wf::current(conn, *id) {
-            Ok(cur) => (
-                Some(cur.phase.as_str().to_owned()),
-                Some(strategy_facts(conn, &cur)?),
-                None,
-            ),
-            Err(crate::Error::Types(e)) => (None, None, Some(e.to_string())),
-            Err(e) => return Err(e),
-        };
-        let branch = only(tags.get(id), FACET_BRANCH);
-        let lead = only(tags.get(id), FACET_SWARM_LEAD);
-        // The lead's binding names the group: the session's subagents bound to the lead, when the
-        // lead is another task (on the lead itself they are its `bound_agents`).
-        let group_agents = match lead.as_deref().filter(|l| *l != meta.uid) {
-            Some(l) => match item::id_for_uid(conn, l)? {
-                Some(lead_id) => bound
-                    .iter()
-                    .filter(|(_, b)| *b == lead_id)
-                    .map(|(a, _)| a.clone())
-                    .collect(),
-                None => Vec::new(),
-            },
-            None => Vec::new(),
-        };
-        let touched_ms = touched(conn, *id)?;
-        holds.push(Hold {
-            group: group_key(&meta.uid, lead.as_deref(), branch.as_deref()),
-            group_agents,
-            touched_ms,
-            earlier: is_earlier(claimed_at.contains_key(id), touched_ms, process_started_ms),
-            uid: meta.uid.clone(),
-            title: item::title_of(meta),
-            status: meta.status.clone(),
-            phase,
-            claimed: claimed_at.contains_key(id),
-            claimed_at_ms: claimed_at.get(id).copied().flatten(),
-            bound_agents: bound
-                .iter()
-                .filter(|(_, b)| b == id)
-                .map(|(a, _)| a.clone())
-                .collect(),
-            strategy,
-            unreadable,
-            branch,
-            onto: transition::land_target(conn, *id)?,
-            lead,
-            pr: transition::history(conn, *id)?
-                .into_iter()
-                .rev()
-                .find_map(|r| r.labels.pr_number),
-            waits_on: waits_on(conn, *id)?,
-            review_rounds: reviews.get(id).map_or(0, |r| r.namespaces.len()),
-        });
+        holds.push(hold(
+            conn,
+            *id,
+            meta,
+            claimed_at.get(id).copied(),
+            &bound,
+            tags.get(id),
+            reviews.get(id).map_or(0, |r| r.namespaces.len()),
+            process_started_ms,
+        )?);
     }
 
     // The repo the tasks record, for a caller that read nothing: the one value the claimed tier
@@ -714,6 +684,87 @@ fn card(
         agents,
         strategy: claude_session::strategy::get(conn, session)?,
         process_started_ms,
+    })
+}
+
+/// One task as a [`Hold`]: **the one builder**, which a session's card and the work board's card
+/// ([`crate::board`]) both call, so a card and a session's hold cannot drift.
+///
+/// - `claim`: `Some(claimed_at_ms)` when the claim is held (by the session, for a session's card; by
+///   anyone, for the board's), `None` when it is not.
+/// - `bound`: the session's subagent bindings (agent, task); empty outside a session.
+/// - `tags`: the task's tag applications ([`tag::applications_for`]).
+/// - `review_rounds`: how many review rounds are recorded for it.
+/// - `process_started_ms`: the "since" [`Hold::earlier`] is judged by; `None` outside a session,
+///   which makes no hold earlier.
+///
+/// A strategy that cannot be read is reported in [`Hold::unreadable`], never guessed.
+///
+/// # Errors
+/// A database error.
+#[allow(clippy::too_many_arguments)] // one hold's inputs, each read once for a batch by its caller
+pub fn hold(
+    conn: &Connection,
+    id: ItemId,
+    meta: &item::ItemMeta,
+    claim: Option<Option<i64>>,
+    bound: &[(String, ItemId)],
+    tags: Option<&Vec<(String, String)>>,
+    review_rounds: usize,
+    process_started_ms: Option<i64>,
+) -> Result<Hold> {
+    let (phase, strategy, unreadable) = match wf::current(conn, id) {
+        Ok(cur) => (
+            Some(cur.phase.as_str().to_owned()),
+            Some(strategy_facts(conn, &cur)?),
+            None,
+        ),
+        Err(crate::Error::Types(e)) => (None, None, Some(e.to_string())),
+        Err(e) => return Err(e),
+    };
+    let branch = only(tags, FACET_BRANCH);
+    let lead = only(tags, FACET_SWARM_LEAD);
+    // The lead's binding names the group: the session's subagents bound to the lead, when the
+    // lead is another task (on the lead itself they are its `bound_agents`).
+    let group_agents = match lead.as_deref().filter(|l| *l != meta.uid) {
+        Some(l) => match item::id_for_uid(conn, l)? {
+            Some(lead_id) => bound
+                .iter()
+                .filter(|(_, b)| *b == lead_id)
+                .map(|(a, _)| a.clone())
+                .collect(),
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    let touched_ms = touched(conn, id)?;
+    Ok(Hold {
+        group: group_key(&meta.uid, lead.as_deref(), branch.as_deref()),
+        group_agents,
+        touched_ms,
+        earlier: is_earlier(claim.is_some(), touched_ms, process_started_ms),
+        uid: meta.uid.clone(),
+        title: item::title_of(meta),
+        status: meta.status.clone(),
+        phase,
+        claimed: claim.is_some(),
+        claimed_at_ms: claim.flatten(),
+        bound_agents: bound
+            .iter()
+            .filter(|(_, b)| *b == id)
+            .map(|(a, _)| a.clone())
+            .collect(),
+        strategy,
+        unreadable,
+        branch,
+        onto: transition::land_target(conn, id)?,
+        lead,
+        pr: transition::history(conn, id)?
+            .into_iter()
+            .rev()
+            .find_map(|r| r.labels.pr_number),
+        waits_on: waits_on(conn, id)?,
+        review_rounds,
     })
 }
 
@@ -997,6 +1048,8 @@ fn agents(
         task_title: None,
         live: live.iter().any(|l| l.agent_id.is_none()),
         last_event_ms: activity.main_newest(session),
+        started_ms: None,
+        last_active_ms: activity.main_newest(session),
         ended_ms: ends.session,
     }];
 
@@ -1038,7 +1091,11 @@ fn agents(
             .iter()
             .any(|l| l.agent_id.as_deref() == Some(agent.as_str()));
         let last_event_ms = activity.agent_newest(session, &agent);
+        let seen = ends.activity.get(&agent);
+        let last_active_ms = seen.map(|a| a.last_active).max(last_event_ms);
         out.push(AgentFacts {
+            started_ms: seen.map(|a| a.started_at),
+            last_active_ms,
             role_from: if role.is_some() { "agent_type" } else { "none" }.to_owned(),
             role: role.map(|r| r.as_str().to_owned()),
             grant: None,

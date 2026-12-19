@@ -130,6 +130,11 @@ test("a session's strategy and each strategy's origin are decoded; an older daem
 test("session.strategy is asked with or without a strategy, and its answer names each change", () => {
   assert.deepEqual(sessionStrategyOp(S1, "autonomous", true), { op: "session.strategy", session: S1, strategy: "autonomous", preview: true });
   assert.deepEqual(sessionStrategyOp(S1, null, false), { op: "session.strategy", session: S1, preview: false });
+  assert.deepEqual(
+    sessionStrategyOp(S1, "autonomous", false, "coordinated@2"),
+    { op: "session.strategy", session: S1, strategy: "autonomous", preview: false, from: "coordinated@2" },
+    "a group's move names the strategy its tasks run now",
+  );
   const change = { uid: "task:a", title: "A", from: "design-reviewed", from_source: "default" };
   const d = decodeSessionStrategy(ok({ result: "session_strategy", strategy: "autonomous", applied: true, changes: [change] }));
   assert.ok(d.ok, JSON.stringify(d));

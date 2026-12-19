@@ -522,12 +522,16 @@ export function SessionHistory({
         {held.length === 0 && <span className="muted">none claimed</span>}
         {held.map((h) => (
           <button key={h.uid} type="button" className="journal-chip" aria-pressed={task === h.uid} onClick={() => pickTask(h.uid)}>
-            {heldLine(h, offsetMin)}
+            <Explained text={EXPLAIN.history.lane(heldLine(h, offsetMin))} focusable={false}>
+              {heldLine(h, offsetMin)}
+            </Explained>
           </button>
         ))}
         {task !== undefined && !held.some((h) => h.uid === task) && (
           <button type="button" className="journal-chip" aria-pressed onClick={() => setTask(undefined)}>
-            {titles.get(task) ?? task} ×
+            <Explained text={EXPLAIN.history.filtered(titles.get(task) ?? task)} focusable={false}>
+              {titles.get(task) ?? task} ×
+            </Explained>
           </button>
         )}
       </div>
@@ -778,7 +782,7 @@ function LanesView({
   return (
     <div className="lanes">
       {ranged && (
-        <div className="journal-controls lanes-range">
+        <div className="journal-controls lanes-range-picker">
           <Explained text={EXPLAIN.history.range}>
             <span className="muted">Range</span>
           </Explained>
@@ -869,7 +873,7 @@ function LanesView({
               {l.days.map((d, i) => (i % 2 === 1 ? <span key={d.start_ms} className="lanes-band" style={{ left: pct(d.start_ms), width: `${((d.end_ms - d.start_ms) / span) * 100}%` }} /> : null))}
               {shownRange !== undefined && (
                 <span
-                  className="lanes-range"
+                  className="lanes-selected"
                   style={{ left: pct(Math.min(shownRange.from, shownRange.to)), width: `${(Math.abs(shownRange.to - shownRange.from) / span) * 100}%` }}
                 />
               )}

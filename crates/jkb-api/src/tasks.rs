@@ -1118,6 +1118,68 @@ pub fn why(
         .collect())
 }
 
+pub use jkb_core::board::{
+    Board, BoardFilter, Card, Claimed as BoardClaimed, Facets, PlanFacet, PlanFilter, QueuePlace,
+    SettledCounts, StepFacet, StepRef, StrategyFacet,
+};
+
+/// A `task.board` request's fields as a [`BoardFilter`].
+///
+/// # Errors
+/// [`ErrorCode::Invalid`] for both a plan and `no_plan`, or a limit of 0.
+#[allow(clippy::too_many_arguments)] // the op's fields, one by one
+#[allow(clippy::fn_params_excessive_bools)] // the op's two flags
+pub fn board_filter(
+    repo: Option<String>,
+    plan: Option<String>,
+    no_plan: bool,
+    step: Option<String>,
+    strategy: Option<String>,
+    claimed: Option<BoardClaimed>,
+    settled: bool,
+    limit: Option<usize>,
+) -> Result<BoardFilter, ApiError> {
+    let plan = match (plan, no_plan) {
+        (Some(_), true) => {
+            return Err(ApiError::with_code(
+                ErrorCode::Invalid,
+                "name a plan or ask for the tasks under no plan, not both",
+            ))
+        }
+        (Some(p), false) => PlanFilter::Plan(p),
+        (None, true) => PlanFilter::NoPlan,
+        (None, false) => PlanFilter::Any,
+    };
+    if limit == Some(0) {
+        return Err(ApiError::with_code(
+            ErrorCode::Invalid,
+            "a limit of at least 1",
+        ));
+    }
+    Ok(BoardFilter {
+        repo,
+        plan,
+        step,
+        strategy,
+        claimed: claimed.unwrap_or_default(),
+        settled,
+        limit,
+    })
+}
+
+/// `task.board`: the work board under `filter`, each card's moves previewed for `roles`
+/// ([`jkb_core::board::board`]).
+///
+/// # Errors
+/// A failed read.
+pub fn board(
+    conn: &Connection,
+    roles: &[jkb_core::roles::Role],
+    filter: &BoardFilter,
+) -> Result<Board, ApiError> {
+    Ok(jkb_core::board::board(conn, roles, filter)?)
+}
+
 /// The most unplanned tasks `task.unplanned` lists per repo; each repo's `count` is its full count.
 pub const MAX_UNPLANNED: usize = crate::health::MAX_UNPLANNED;
 
@@ -1267,6 +1329,186 @@ pub fn unplanned(
         out.repos.push(group);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod board_wire {
+    use jkb_core::timeline::{Hold, StrategyFacts, ToggleFacts};
+    use jkb_core::workflow::{MoveOption, Phase, WorkflowEvent};
+
+    use super::{
+        Board, Card, Facets, PlanFacet, QueuePlace, SettledCounts, StepFacet, StepRef,
+        StrategyFacet,
+    };
+    use crate::Response;
+
+    /// Rewrite the fixture instead of comparing with it.
+    const WRITE_FIXTURE: &str = "JKB_WRITE_BOARD_FIXTURE";
+
+    fn hold(uid: &str, phase: Option<&str>) -> Hold {
+        Hold {
+            uid: uid.into(),
+            title: format!("Title of {uid}"),
+            status: Some("open".into()),
+            phase: phase.map(Into::into),
+            claimed: true,
+            claimed_at_ms: Some(1_765_000_000_000),
+            bound_agents: Vec::new(),
+            strategy: phase.map(|_| StrategyFacts {
+                name: "design-reviewed".into(),
+                pinned: false,
+                describe: "The operator approves each design and lands each task.".into(),
+                graph: "design-gate".into(),
+                phases: vec!["design".into(), "design_review".into(), "implement".into()],
+                toggles: vec![ToggleFacts {
+                    name: "approves_design".into(),
+                    label: "approves designs".into(),
+                    roles: vec!["operator".into()],
+                    phases: Vec::new(),
+                }],
+                repeated_rounds: 2,
+                repeated_scope: "file".into(),
+                self_approval: "refuse".into(),
+                from: "default".into(),
+                from_session: None,
+            }),
+            unreadable: phase.is_none().then(|| "an unknown field `x`".into()),
+            branch: None,
+            onto: None,
+            lead: None,
+            pr: None,
+            waits_on: vec![jkb_core::design::TaskRef {
+                uid: "task:dep".into(),
+                title: "The dependency".into(),
+            }],
+            review_rounds: 0,
+            group: format!("task:{uid}"),
+            group_agents: Vec::new(),
+            touched_ms: None,
+            earlier: false,
+        }
+    }
+
+    fn board() -> Board {
+        Board {
+            repo: Some("jkb".into()),
+            columns: vec!["design".into(), "design_review".into()],
+            cards: vec![Card {
+                hold: hold("task:a-1", Some("design_review")),
+                column: "design_review".into(),
+                priority: Some(1),
+                claimed_by: Some("claude-session:x".into()),
+                repo: Some("jkb".into()),
+                design: Some(jkb_core::design::TaskRef {
+                    uid: "design:d-1".into(),
+                    title: "The design".into(),
+                }),
+                plan: Some(jkb_core::design::TaskRef {
+                    uid: "plan:p-1".into(),
+                    title: "The plan".into(),
+                }),
+                step: Some(StepRef {
+                    uid: "step:s-1".into(),
+                    text: "The step".into(),
+                    number: 2,
+                }),
+                next_role: "operator".into(),
+                moves: vec![
+                    MoveOption {
+                        event: WorkflowEvent::ApproveDesign,
+                        to: Phase::Implement,
+                        needs_reason: false,
+                        allowed: true,
+                        refusal: None,
+                    },
+                    MoveOption {
+                        event: WorkflowEvent::Cancel,
+                        to: Phase::Cancelled,
+                        needs_reason: false,
+                        allowed: false,
+                        refusal: Some("not yours (allowed: operator, coordinator)".into()),
+                    },
+                ],
+                queue: Some(QueuePlace {
+                    repo_position: 0,
+                    global_position: 3,
+                }),
+            }],
+            unreadable: vec![Card {
+                hold: hold("task:b-2", None),
+                column: "unreadable".into(),
+                priority: None,
+                claimed_by: None,
+                repo: None,
+                design: None,
+                plan: None,
+                step: None,
+                next_role: String::new(),
+                moves: Vec::new(),
+                queue: None,
+            }],
+            settled_counts: SettledCounts {
+                landed: 4,
+                cancelled: 1,
+            },
+            total: 2,
+            truncated: 0,
+            facets: Facets {
+                plans: vec![PlanFacet {
+                    uid: "plan:p-1".into(),
+                    title: "The plan".into(),
+                    count: 1,
+                }],
+                no_plan: 0,
+                steps: vec![StepFacet {
+                    uid: "step:s-1".into(),
+                    text: "The step".into(),
+                    plan: "plan:p-1".into(),
+                    count: 1,
+                }],
+                strategies: vec![StrategyFacet {
+                    name: "design-reviewed".into(),
+                    count: 1,
+                }],
+                claimed: 1,
+                unclaimed: 0,
+            },
+            queue_unreadable: Some("queue queue:jkb has unreadable metadata".into()),
+        }
+    }
+
+    /// The `task.board` and `workflow.fire` answers, held to `ui/core/test/fixtures/board-wire.json`
+    /// — what `@jkb/core`'s decoders are tested against (`board.test.mjs`), so neither side renames
+    /// a field alone.
+    #[test]
+    fn the_answers_are_the_wire_the_app_decodes() {
+        let answers = serde_json::json!({
+            "board": Response::Board { board: Box::new(board()) },
+            "moved": Response::WorkflowMoved { outcome: crate::rbac::WorkflowMove {
+                moved: false,
+                phase: "implement".into(),
+                event: None,
+                refusal: Some(crate::rbac::stale_from(Phase::Design, Phase::Implement)),
+                revoked: 0,
+            } },
+        });
+        let file = crate::manifest_dir().join("../../ui/core/test/fixtures/board-wire.json");
+        if std::env::var_os(WRITE_FIXTURE).is_some() {
+            let text = serde_json::to_string_pretty(&answers).unwrap() + "\n";
+            std::fs::write(&file, text).unwrap();
+            return;
+        }
+        let held: serde_json::Value = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        assert!(
+            held == answers,
+            "{} is not what the board ops answer; rewrite it with\n  \
+             {WRITE_FIXTURE}=1 ./scripts/test.sh -p jkb-api board_wire",
+            file.display()
+        );
+    }
 }
 
 #[cfg(test)]

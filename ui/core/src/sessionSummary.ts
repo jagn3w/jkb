@@ -172,7 +172,15 @@ export interface AgentFacts {
   readonly task_title: string | null;
   /** A ticket of its is live: it is making a tool call. */
   readonly live: boolean;
+  /** Its newest recorded step (a move, a review round, a run request); `null` for one that wrote none. */
   readonly last_event_ms: number | null;
+  /** When a subagent was first seen (its start); `null` for the main agent, and from an older jkb. */
+  readonly started_ms: number | null;
+  /**
+   * The newest moment jkb recorded it at work: its start or latest resume, or its newest step, the
+   * later. From an older jkb, its newest step.
+   */
+  readonly last_active_ms: number | null;
   /**
    * When it finished, or `null` while it runs: a subagent's recorded end (its stop, or its session's
    * last process end), else its session's end. An older jkb sends none, read as `null`.
@@ -211,8 +219,11 @@ export function sessionStrategyOp(
   session: string,
   strategy: string | null,
   preview: boolean,
-): { readonly op: "session.strategy"; readonly session: string; readonly strategy?: string; readonly preview: boolean } {
-  return strategy === null ? { op: "session.strategy", session, preview } : { op: "session.strategy", session, strategy, preview };
+  from?: string,
+): { readonly op: "session.strategy"; readonly session: string; readonly strategy?: string; readonly preview: boolean; readonly from?: string } {
+  // `from`: move only the tasks that run that strategy now (one *Tasks on other rules* group).
+  const scoped = from === undefined ? {} : { from };
+  return strategy === null ? { op: "session.strategy", session, preview, ...scoped } : { op: "session.strategy", session, strategy, preview, ...scoped };
 }
 
 /** A task a `session.strategy` pins (or would), and what it ran (`jkb_api::timeline::StrategyChange`). */
@@ -350,7 +361,8 @@ function strategy(v: unknown): StrategyFacts | null | undefined {
   };
 }
 
-function hold(v: unknown): Hold | undefined {
+/** One hold, checked; `undefined` when malformed: what a session card and a board card carry. */
+export function decodeHold(v: unknown): Hold | undefined {
   if (
     !isObject(v) ||
     !isString(v["uid"]) ||
@@ -424,7 +436,9 @@ function agent(v: unknown): AgentFacts | undefined {
     !optString(v["task_title"]) ||
     !isBool(v["live"]) ||
     !optNumber(v["last_event_ms"]) ||
-    !optNumber(v["ended_ms"])
+    !optNumber(v["ended_ms"]) ||
+    !optNumber(v["started_ms"]) ||
+    !optNumber(v["last_active_ms"])
   ) {
     return undefined;
   }
@@ -440,6 +454,9 @@ function agent(v: unknown): AgentFacts | undefined {
     live: v["live"],
     last_event_ms: nul(v["last_event_ms"]),
     ended_ms: nul(v["ended_ms"]),
+    started_ms: nul(v["started_ms"]),
+    // An older jkb sends no activity time: its newest recorded step stands in.
+    last_active_ms: nul(v["last_active_ms"]) ?? nul(v["last_event_ms"]),
   };
 }
 
@@ -447,7 +464,7 @@ function card(v: unknown): SessionCard | undefined {
   if (!isObject(v) || !optString(v["branch"]) || !optString(v["repo"]) || !optString(v["prompt"]) || !optString(v["strategy"]) || !optNumber(v["process_started_ms"])) return undefined;
   const summary = decodeTimelineSummary(v["summary"]);
   const n = name(v["name"]);
-  const holds = all(v["holds"], hold);
+  const holds = all(v["holds"], decodeHold);
   const agents = all(v["agents"], agent);
   if (summary === undefined || n === undefined || holds === undefined || agents === undefined) return undefined;
   return {

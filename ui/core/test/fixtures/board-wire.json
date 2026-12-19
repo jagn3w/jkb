@@ -1,0 +1,170 @@
+{
+  "board": {
+    "board": {
+      "cards": [
+        {
+          "claimed_by": "claude-session:x",
+          "column": "design_review",
+          "design": {
+            "title": "The design",
+            "uid": "design:d-1"
+          },
+          "hold": {
+            "bound_agents": [],
+            "claimed": true,
+            "claimed_at_ms": 1765000000000,
+            "group": "task:task:a-1",
+            "phase": "design_review",
+            "status": "open",
+            "strategy": {
+              "describe": "The operator approves each design and lands each task.",
+              "from": "default",
+              "graph": "design-gate",
+              "name": "design-reviewed",
+              "phases": [
+                "design",
+                "design_review",
+                "implement"
+              ],
+              "pinned": false,
+              "repeated_rounds": 2,
+              "repeated_scope": "file",
+              "self_approval": "refuse",
+              "toggles": [
+                {
+                  "label": "approves designs",
+                  "name": "approves_design",
+                  "roles": [
+                    "operator"
+                  ]
+                }
+              ]
+            },
+            "title": "Title of task:a-1",
+            "uid": "task:a-1",
+            "unreadable": null,
+            "waits_on": [
+              {
+                "title": "The dependency",
+                "uid": "task:dep"
+              }
+            ]
+          },
+          "moves": [
+            {
+              "allowed": true,
+              "event": "approve_design",
+              "needs_reason": false,
+              "refusal": null,
+              "to": "implement"
+            },
+            {
+              "allowed": false,
+              "event": "cancel",
+              "needs_reason": false,
+              "refusal": "not yours (allowed: operator, coordinator)",
+              "to": "cancelled"
+            }
+          ],
+          "next_role": "operator",
+          "plan": {
+            "title": "The plan",
+            "uid": "plan:p-1"
+          },
+          "priority": 1,
+          "queue": {
+            "global_position": 3,
+            "repo_position": 0
+          },
+          "repo": "jkb",
+          "step": {
+            "number": 2,
+            "text": "The step",
+            "uid": "step:s-1"
+          }
+        }
+      ],
+      "columns": [
+        "design",
+        "design_review"
+      ],
+      "facets": {
+        "claimed": 1,
+        "no_plan": 0,
+        "plans": [
+          {
+            "count": 1,
+            "title": "The plan",
+            "uid": "plan:p-1"
+          }
+        ],
+        "steps": [
+          {
+            "count": 1,
+            "plan": "plan:p-1",
+            "text": "The step",
+            "uid": "step:s-1"
+          }
+        ],
+        "strategies": [
+          {
+            "count": 1,
+            "name": "design-reviewed"
+          }
+        ],
+        "unclaimed": 0
+      },
+      "queue_unreadable": "queue queue:jkb has unreadable metadata",
+      "repo": "jkb",
+      "settled_counts": {
+        "cancelled": 1,
+        "landed": 4
+      },
+      "total": 2,
+      "truncated": 0,
+      "unreadable": [
+        {
+          "claimed_by": null,
+          "column": "unreadable",
+          "design": null,
+          "hold": {
+            "bound_agents": [],
+            "claimed": true,
+            "claimed_at_ms": 1765000000000,
+            "group": "task:task:b-2",
+            "phase": null,
+            "status": "open",
+            "strategy": null,
+            "title": "Title of task:b-2",
+            "uid": "task:b-2",
+            "unreadable": "an unknown field `x`",
+            "waits_on": [
+              {
+                "title": "The dependency",
+                "uid": "task:dep"
+              }
+            ]
+          },
+          "moves": [],
+          "next_role": "",
+          "plan": null,
+          "priority": null,
+          "queue": null,
+          "repo": null,
+          "step": null
+        }
+      ]
+    },
+    "result": "board"
+  },
+  "moved": {
+    "outcome": {
+      "event": null,
+      "moved": false,
+      "phase": "implement",
+      "refusal": "the task is no longer in `design`: it moved to `implement` since it was read, so nothing was fired — read it again and choose from where it stands",
+      "revoked": 0
+    },
+    "result": "workflow_moved"
+  }
+}

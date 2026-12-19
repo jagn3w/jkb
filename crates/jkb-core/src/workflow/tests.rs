@@ -774,3 +774,104 @@ fn who_may_edit_design_text_is_a_table_over_role_phase_and_preset() {
     }
     assert_eq!(swept, PRESETS.len() * Role::ALL.len() * Phase::ALL.len());
 }
+
+// -------------------------------------------------------------------------------------------
+// `moves`: what a caller may do from where a task stands
+// -------------------------------------------------------------------------------------------
+
+fn at(phase: Phase, preset_name: &str) -> super::store::Current {
+    super::store::Current {
+        phase,
+        spec: preset(preset_name).unwrap(),
+        source: preset_name.to_owned(),
+        history: Vec::new(),
+    }
+}
+
+fn find(moves: &[super::MoveOption], event: WorkflowEvent) -> &super::MoveOption {
+    moves
+        .iter()
+        .find(|m| m.event == event)
+        .unwrap_or_else(|| panic!("no {event:?} in {moves:?}"))
+}
+
+#[test]
+fn a_designer_may_submit_a_design_and_not_cancel_it() {
+    let moves = super::moves(&at(Phase::Design, "design-reviewed"), &[Role::Designer]);
+    let submit = find(&moves, WorkflowEvent::SubmitDesign);
+    assert!(submit.allowed, "{submit:?}");
+    assert_eq!(submit.to, Phase::DesignReview);
+    assert_eq!(submit.refusal, None);
+    let cancel = find(&moves, WorkflowEvent::Cancel);
+    assert!(!cancel.allowed);
+    assert_eq!(cancel.to, Phase::Cancelled);
+    let why = cancel.refusal.as_deref().unwrap();
+    assert!(
+        why.contains("operator") && why.contains("coordinator"),
+        "the refusal names who may: {why}"
+    );
+
+    // Under the direct graph (the `autonomous` preset) a design goes straight to implementation.
+    let moves = super::moves(&at(Phase::Design, "autonomous"), &[Role::Designer]);
+    assert_eq!(
+        find(&moves, WorkflowEvent::SubmitDesign).to,
+        Phase::Implement
+    );
+}
+
+#[test]
+fn a_coordinator_may_approve_a_design_under_coordinated_only() {
+    let moves = super::moves(
+        &at(Phase::DesignReview, "coordinated"),
+        &[Role::Coordinator],
+    );
+    let approve = find(&moves, WorkflowEvent::ApproveDesign);
+    assert!(approve.allowed, "{approve:?}");
+    assert_eq!(approve.to, Phase::Implement);
+    let moves = super::moves(
+        &at(Phase::DesignReview, "design-reviewed"),
+        &[Role::Coordinator],
+    );
+    assert!(!find(&moves, WorkflowEvent::ApproveDesign).allowed);
+}
+
+/// Swept over every phase, preset and role: no observation and no override is ever offered, every
+/// move is one the graph declares to exactly that phase, nothing the graph moves by an applied
+/// event is left out, and the verdict is the strategy's.
+#[test]
+fn moves_are_the_graphs_applied_rows_with_the_strategys_verdict() {
+    for p in PRESETS {
+        for &phase in Phase::ALL {
+            let cur = at(phase, p.name);
+            let machine = cur.spec.graph.machine();
+            for role in <Role as jkb_rbac::Role>::ALL {
+                let held = [*role];
+                let moves = super::moves(&cur, &held);
+                for m in &moves {
+                    let at = format!("{} {phase:?} {role:?}: {m:?}", p.name);
+                    assert_eq!(m.event.kind(), jkb_fsm::EventKind::Applied, "{at}");
+                    assert_ne!(m.event, WorkflowEvent::Override, "{at}");
+                    assert_eq!(
+                        machine.accepts(phase, m.event),
+                        jkb_fsm::Acceptance::Moves(m.to),
+                        "{at}"
+                    );
+                    assert_eq!(
+                        m.allowed,
+                        cur.spec.authorize(&held, m.event).is_allowed(),
+                        "{at}"
+                    );
+                    assert_eq!(m.allowed, m.refusal.is_none(), "{at}");
+                    assert_eq!(m.needs_reason, m.event.needs_reason(), "{at}");
+                }
+                for &e in WorkflowEvent::ALL {
+                    if e.kind() == jkb_fsm::EventKind::Applied
+                        && matches!(machine.accepts(phase, e), jkb_fsm::Acceptance::Moves(_))
+                    {
+                        assert!(moves.iter().any(|m| m.event == e), "{e:?} left out");
+                    }
+                }
+            }
+        }
+    }
+}

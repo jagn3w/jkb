@@ -185,6 +185,15 @@
   cursor: pointer;
 }
 
+/* A task in the strip is one line, cut; its full line is on hover. */
+.journal-held .journal-chip {
+  max-width: min(60ch, 100%);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
 .journal-chip[aria-pressed="true"] {
   color: var(--ink);
   background: var(--surface-active);
@@ -406,7 +415,8 @@ button.lanes-label:disabled {
   background: var(--surface);
 }
 
-.lanes-range {
+/* The band a drag over the lanes selects. Scoped to a track, so the class can never cover the pane. */
+.lanes-track > .lanes-selected {
   position: absolute;
   top: 0;
   bottom: 0;

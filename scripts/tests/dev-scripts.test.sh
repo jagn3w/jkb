@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: scripts/* .claude/hooks/* .container/* crates/jkb-cli/src/gitrepo.rs crates/jkb-core/src/shared_fs.rs
 # Every script here that invokes `cargo` must make the toolchain reachable first.
 #
 # The bug it exists for: scripts/check.sh — the gate CLAUDE.md tells you to run before every
@@ -173,28 +174,405 @@ almost nothing — the glob or the detector has regressed"
 # The symptom, not the spelling. `env -i` with a PATH that has no cargo, and a HOME whose
 # `.cargo/env` puts a STUB cargo on PATH: if check.sh sources it, the stub runs and check.sh
 # dies on the stub's own exit status; if it does not, bash says `command not found` (127).
-# The stub exits 1 at the first call, so nothing expensive runs and the shell-test loop below
-# clippy is never reached — this suite does not re-enter itself.
+# Every cargo call fails on the stub, and the gate now reports every step rather than stopping at its
+# first failure, so it is run from a PLANTED repository holding only check.sh and the two files it
+# sources: the steps after the cargo ones find nothing to run and fail at once, nothing expensive
+# runs, and this suite does not re-enter itself. Both tiers, the fast one against a real merge-base.
+#
+# _plant_gate_repo <dir> — a repository holding scripts/{check,lib,cargo-env,cargo-pool}.sh, committed on
+# `main`, then a branch `work` whose commit changes docs/x.md.
+_plant_gate_repo() {
+    local r="$1" f
+    rm -rf "$r"
+    mkdir -p "$r/scripts" "$r/docs"
+    for f in check.sh lib.sh cargo-env.sh cargo-pool.sh; do cp "$repo_root/scripts/$f" "$r/scripts/$f"; done
+    printf 'one\n' >"$r/docs/x.md"
+    git_q -C "$r" init -q -b main && git_q -C "$r" add -A && git_q -C "$r" commit -qm base \
+        && git_q -C "$r" checkout -qb work && printf 'two\n' >"$r/docs/x.md" \
+        && git_q -C "$r" commit -qam change
+}
+
 case2() {
-    local h="$work/home" out status
+    local h="$work/home2" r="$work/gate2" out status args
     mkdir -p "$h/.cargo" "$work/bin"
     printf '%s\n' '#!/bin/sh' 'echo "STUB-CARGO $*" >&2' 'exit 1' >"$work/bin/cargo"
     chmod +x "$work/bin/cargo"
     printf 'export PATH="%s:$PATH"\n' "$work/bin" >"$h/.cargo/env"
-    # Not the dev container, whatever this runs in: the build-directory pool (case13) is not this
-    # case's subject, and a bare environment names no pool directory.
-    out="$(env -i HOME="$h" PATH="/usr/bin:/bin" JKB_CONTAINER_MARKER="$work/not-a-container" \
-        bash "$repo_root/scripts/check.sh" 2>&1)"
-    status=$?
-    case "$out" in
-        *"cargo: command not found"*|*"cargo: No such file"*)
-            fail "toolchain: check.sh" "check.sh cannot find cargo in a non-interactive shell (127)" ;;
-        *"STUB-CARGO"*)
-            ok "and check.sh reaches cargo itself when only ~/.cargo/env provides it" ;;
-        *)
-            fail "toolchain: premise" \
-                 "check.sh neither found nor missed the stub (status=$status): $(printf '%s' "$out" | tr '\n' '|' | tail -c 200)" ;;
+    if ! _plant_gate_repo "$r" >/dev/null 2>&1; then
+        fail "toolchain: plant" "could not plant a repository under $r"
+        return
+    fi
+    for args in "" "--fast --base main"; do
+        # Not the dev container, whatever this runs in: the build-directory pool (case13) is not
+        # this case's subject, and a bare environment names no pool directory.
+        # shellcheck disable=SC2086
+        out="$(cd "$r" && env -i HOME="$h" PATH="/usr/bin:/bin" JKB_CONTAINER_MARKER="$work/not-a-container" \
+            bash "$r/scripts/check.sh" $args 2>&1)"
+        status=$?
+        case "$out" in
+            *"cargo: command not found"*|*"cargo: No such file"*)
+                fail "toolchain: check.sh $args" "check.sh cannot find cargo in a non-interactive shell (127)" ;;
+            *"STUB-CARGO"*)
+                ok "and check.sh ${args:-(full)} reaches cargo itself when only ~/.cargo/env provides it" ;;
+            *)
+                fail "toolchain: premise ${args:-(full)}" \
+                     "check.sh neither found nor missed the stub (status=$status): $(printf '%s' "$out" | tr '\n' '|' | tail -c 300)" ;;
+        esac
+        # ...and a failing cargo no longer hides what follows: the last step still ran and was
+        # reported, and the run failed.
+        case "$status:$out" in
+            1:*"==> link-claude-memory self-test"*"steps failed:"*)
+                ok "check.sh ${args:-(full)} reports every step after a failing one, and fails" ;;
+            *)
+                fail "gate: report-all ${args:-(full)}" \
+                     "status=$status, wanted 1 and every step reported: $(printf '%s' "$out" | tr '\n' '|' | tail -c 300)" ;;
+        esac
+    done
+}
+
+# --- 15. check.sh's arguments are strict --------------------------------------------------------
+# It once took none and ignored any it was given, so `check.sh -p jkb-core` ran the whole gate while
+# reading like a one-crate check. An argument it does not know is refused with usage (2) BEFORE any
+# cargo runs: a stub cargo records every call it gets.
+case15() {
+    local h="$work/home15" out rc a bad=""
+    mkdir -p "$h/.cargo" "$work/bin15"
+    printf '%s\n' '#!/bin/sh' "echo \"\$*\" >>\"$work/cargo15.log\"" 'exit 1' >"$work/bin15/cargo"
+    chmod +x "$work/bin15/cargo"
+    printf 'export PATH="%s:$PATH"\n' "$work/bin15" >"$h/.cargo/env"
+    for a in "-p jkb-core" "--base main" "--bogus" "--fast --base" "--fast extra"; do
+        # shellcheck disable=SC2086
+        out="$(env -i HOME="$h" PATH="/usr/bin:/bin" JKB_CONTAINER_MARKER="$work/not-a-container" \
+            bash "$repo_root/scripts/check.sh" $a 2>&1)"
+        rc=$?
+        case "$rc:$out" in
+            2:*"usage: scripts/check.sh"*) ;;
+            *) bad="$bad [$a: exit $rc: $(printf '%s' "$out" | head -c 200)]" ;;
+        esac
+    done
+    [ ! -e "$work/cargo15.log" ] || bad="$bad [cargo was called: $(tr '\n' '|' <"$work/cargo15.log")]"
+    out="$(env -i HOME="$h" PATH="/usr/bin:/bin" bash "$repo_root/scripts/check.sh" --help 2>&1)"
+    rc=$?
+    case "$rc:$out" in
+        0:*"usage: scripts/check.sh"*) ;;
+        *) bad="$bad [--help: exit $rc: $(printf '%s' "$out" | head -c 200)]" ;;
     esac
+    if [ -z "$bad" ]; then
+        ok "check.sh refuses an unknown argument (and --base without --fast) with usage, before any cargo; --help is 0"
+    else
+        fail "gate: arguments" "$bad"
+    fi
+}
+
+# --- 16. gate_base: a base that cannot be measured from is a refusal ---------------------------
+case16() {
+    local r="$work/base16" out rc bad=""
+    rm -rf "$r"
+    mkdir -p "$r"
+    if ! { git_q -C "$r" init -q -b main && printf 'a\n' >"$r/a" && git_q -C "$r" add a \
+        && git_q -C "$r" commit -qm a && git_q -C "$r" checkout -q --orphan lone \
+        && git_q -C "$r" commit -qm lone; } >/dev/null 2>&1; then
+        fail "gate base: plant" "could not plant $r"
+        return
+    fi
+    out="$(gate_base "$r" no-such-ref 2>&1)"; rc=$?
+    case "$rc:$out" in 2:*"'no-such-ref'"*) ;; *) bad="$bad [unresolvable: $rc: $out]" ;; esac
+    out="$(gate_base "$r" main 2>&1)"; rc=$?
+    case "$rc:$out" in 2:*"'main'"*"no merge-base"*) ;; *) bad="$bad [no merge-base: $rc: $out]" ;; esac
+    out="$(gate_base "$r" --all 2>&1)"; rc=$?
+    case "$rc" in 2) ;; *) bad="$bad [an option as the ref: $rc: $out]" ;; esac
+    git_q -C "$r" checkout -q main >/dev/null 2>&1
+    out="$(gate_base "$r" main 2>/dev/null)"; rc=$?
+    [ "$rc:$out" = "0:$(git -C "$r" rev-parse main)" ] || bad="$bad [a real base: $rc: $out]"
+    if [ -z "$bad" ]; then
+        ok "gate_base refuses (2, naming the ref) a ref that resolves to nothing or shares no history"
+    else
+        fail "gate base" "$bad"
+    fi
+}
+
+# --- 17. gate_changed_paths: everything the change touches, and nothing else --------------------
+case17() {
+    local r="$work/changed17" other="$work/other17" got want rc
+    rm -rf "$r" "$other"
+    mkdir -p "$r" "$other"
+    if ! { git_q -C "$r" init -q -b main && printf 'ignored.log\n' >"$r/.gitignore" \
+        && for f in a.txt old.txt keep.txt; do printf '%s\n' "$f" >"$r/$f"; done \
+        && git_q -C "$r" add -A && git_q -C "$r" commit -qm base \
+        && git_q -C "$r" checkout -qb work && printf 'changed\n' >>"$r/a.txt" \
+        && git_q -C "$r" mv old.txt new.txt && git_q -C "$r" commit -qam committed \
+        && printf 'uncommitted\n' >>"$r/keep.txt" && printf 'u\n' >"$r/u.txt" \
+        && printf 'i\n' >"$r/ignored.log" \
+        && git_q -C "$other" init -q && printf 'z\n' >"$other/zzz" && git_q -C "$other" add zzz; } \
+        >/dev/null 2>&1; then
+        fail "gate changed: plant" "could not plant $r"
+        return
+    fi
+    want="a.txt keep.txt new.txt old.txt u.txt "
+    got="$(gate_changed_paths "$r" main | tr '\n' ' ')"; rc=$?
+    if [ "$rc" = 0 ] && [ "$got" = "$want" ]; then
+        ok "gate_changed_paths: committed, uncommitted, untracked and both sides of a rename; not an ignored file"
+    else
+        fail "gate changed: paths" "rc=$rc got [$got] wanted [$want]"
+    fi
+    got="$(GIT_DIR="$other/.git" GIT_WORK_TREE="$other" GIT_INDEX_FILE="$other/.git/index" \
+        gate_changed_paths "$r" main | tr '\n' ' ')"
+    if [ "$got" = "$want" ]; then
+        ok "gate_changed_paths ignores an inherited GIT_DIR naming another repository"
+    else
+        fail "gate changed: selection" "with GIT_DIR at $other: got [$got] wanted [$want]"
+    fi
+}
+
+# --- 18. gate_affected_crates: a change, and every crate depending on it -----------------------
+# A fixture shaped like this workspace: types; core on types; index on types with a DEV edge to core;
+# cli on index; and core-extra, whose directory shares core's prefix. jkb-core's tests scan every
+# crate, so it joins every non-empty selection; any path outside crates/ that a crate might read
+# makes the selection ALL.
+case18() {
+    local m="$work/meta18.json" bad="" got
+    cat >"$m" <<'META'
+{"workspace_root":"/ws","packages":[
+ {"name":"jkb-types","manifest_path":"/ws/crates/jkb-types/Cargo.toml","dependencies":[{"name":"serde","kind":null}]},
+ {"name":"jkb-core","manifest_path":"/ws/crates/jkb-core/Cargo.toml","dependencies":[{"name":"jkb-types","path":"/ws/crates/jkb-types","kind":null}]},
+ {"name":"jkb-index","manifest_path":"/ws/crates/jkb-index/Cargo.toml","dependencies":[{"name":"jkb-types","path":"/ws/crates/jkb-types","kind":null},{"name":"jkb-core","path":"/ws/crates/jkb-core","kind":"dev"}]},
+ {"name":"jkb-cli","manifest_path":"/ws/crates/jkb-cli/Cargo.toml","dependencies":[{"name":"jkb-index","path":"/ws/crates/jkb-index","kind":null}]},
+ {"name":"jkb-core-extra","manifest_path":"/ws/crates/jkb-core-extra/Cargo.toml","dependencies":[]}
+]}
+META
+    # expect <wanted, space-separated> <changed path>…
+    expect() {
+        local want="$1"
+        shift
+        got="$(gate_affected_crates "$@" <"$m" 2>/dev/null | tr '\n' ' ')"
+        [ "$got" = "$want" ] || bad="$bad [$*: got '$got', wanted '$want']"
+    }
+    expect "jkb-cli jkb-core " crates/jkb-cli/src/main.rs
+    expect "jkb-cli jkb-core jkb-index jkb-types " crates/jkb-types/src/lib.rs
+    expect "jkb-cli jkb-core jkb-index " crates/jkb-core/src/item.rs
+    expect "jkb-core jkb-core-extra " crates/jkb-core-extra/src/lib.rs
+    expect "jkb-cli jkb-core jkb-core-extra " crates/jkb-cli/src/main.rs crates/jkb-core-extra/x.rs docs/y.md
+    expect "ALL " Cargo.lock
+    expect "ALL " crates/jkb-cli/src/main.rs .cargo/config.toml
+    expect "ALL " crates/jkb-gone/x.rs
+    # Paths crate tests read, through include_str! or the manifest directory: never "nothing".
+    expect "ALL " .claude/commands/review.md
+    expect "ALL " scripts/setup.sh
+    expect "ALL " AGENTS.md
+    expect "ALL " ui/core/test/fixtures/board-wire.json
+    expect "ALL " .container/sweep-transcripts.sh
+    expect "ALL " docs/x.md scripts/check.sh
+    # Only the prefixes no crate reads select nothing.
+    expect "" docs/x.md .github/workflows/ci.yml macos/notifier/main.swift
+    got="$(gate_affected_crates crates/jkb-cli/src/main.rs <"$m" 2>&1 >/dev/null)"
+    case "$got" in
+        *"jkb-cli (changed)"*"jkb-core (scans every crate's sources)"*) ;;
+        *) bad="$bad [the scanner's reason: '$got']" ;;
+    esac
+    got="$(gate_affected_crates crates/jkb-core/src/item.rs <"$m" 2>&1 >/dev/null)"
+    case "$got" in
+        *"jkb-core (changed)"*"jkb-index (depends on jkb-core)"*) ;;
+        *) bad="$bad [the reasons: '$got']" ;;
+    esac
+    mkdir -p "$work/nojq"
+    got="$(PATH="$work/nojq" gate_affected_crates crates/jkb-cli/src/main.rs <"$m" 2>"$work/nojq.err" | tr '\n' ' ')"
+    [ "$got" = "ALL " ] || bad="$bad [without jq: got '$got', wanted 'ALL']"
+    grep -q 'jq not found: every crate treated as affected' "$work/nojq.err" \
+        || bad="$bad [without jq it did not say so: $(cat "$work/nojq.err")]"
+    if [ -z "$bad" ]; then
+        ok "gate_affected_crates: a change, its reverse dependencies and the every-crate scanner; any read path outside crates/, unknown crates and no jq mean ALL"
+    else
+        fail "gate affected" "$bad"
+    fi
+}
+
+# --- 19. gate_select_suites: which shell suites the fast tier runs -----------------------------
+case19() {
+    local d="$work/suites19/scripts/tests" bad="" got
+    mkdir -p "$d"
+    printf '#!/bin/sh\n# no header here\n' >"$d/none.test.sh"
+    printf '#!/bin/sh\n# fast-tier-paths: docs/* crates/jkb-cli/*\n' >"$d/hit.test.sh"
+    printf '#!/bin/sh\n# fast-tier-paths: ui/x.ts\n' >"$d/ui.test.sh"
+    # expect <wanted basenames, space-separated> <changed path>…
+    expect() {
+        local want="$1" t
+        shift
+        got=""
+        while IFS= read -r t; do
+            [ -n "$t" ] && got="$got${t##*/} "
+        done <<<"$(gate_select_suites "$d" "$@")"
+        [ "$got" = "$want" ] || bad="$bad [$*: got '$got', wanted '$want']"
+    }
+    expect "hit.test.sh none.test.sh " docs/a.md
+    expect "hit.test.sh none.test.sh " crates/jkb-cli/src/deep/x.rs
+    expect "none.test.sh ui.test.sh " ui/x.ts
+    expect "none.test.sh " ui/y.ts crates/jkb-core/src/x.rs
+    expect "none.test.sh " docs
+    expect "hit.test.sh none.test.sh " scripts/tests/hit.test.sh
+    expect "hit.test.sh none.test.sh ui.test.sh " scripts/lib.sh
+    expect "hit.test.sh none.test.sh ui.test.sh " scripts/tests/harness.sh
+    if [ -z "$bad" ]; then
+        ok "gate_select_suites: no header always runs; a header glob (crossing /) selects; the suite itself, lib.sh and harness.sh select"
+    else
+        fail "gate suites" "$bad"
+    fi
+}
+
+# --- 20. the runner reports every step ----------------------------------------------------------
+# The gate stopped at its first failure under `set -e`, so a failing doctest hid every step after
+# it. gate_step is driven here under `set -e`, as check.sh runs it: a failing step first, then a
+# passing one, one needing the failed one, and a skipping one. Remove the continue-on-failure from
+# gate_step (return the step's status) and the steps after the first are never reached.
+#
+# _gate_run <dir> <script> — run <script> in a fresh shell with lib.sh sourced and a ledger opened
+# in <dir>, its stdout and status the case's to judge.
+_gate_run() {
+    local d="$1"
+    rm -rf "$d"
+    mkdir -p "$d"
+    bash -c '. "$1/scripts/lib.sh"; gate_init "$2"; eval "$3"' _ "$repo_root" "$d" "$2" 2>/dev/null
+}
+
+case20() {
+    local out rc bad="" form
+    out="$(_gate_run "$work/g20a" '
+        set -e
+        s_fail() { false; echo "after-false"; }
+        s_pass() { echo "passing"; }
+        s_skip() { gate_skip "a reason"; echo "after-skip"; }
+        gate_step "build" s_fail
+        gate_step "one" s_pass
+        gate_step --needs build "needs build" s_pass
+        gate_step "two" s_skip
+        gate_summary')"
+    rc=$?
+    [ "$rc" = 1 ] || bad="$bad [exit $rc, wanted 1]"
+    case "$out" in *"after-false"*) bad="$bad [a step ran on past its own failing command]" ;; esac
+    case "$out" in *"after-skip"*) bad="$bad [gate_skip did not end its step]" ;; esac
+    case "$out" in *"All checks passed."*) bad="$bad [a failing run said All checks passed]" ;; esac
+    for want in "FAIL  build" "PASS  one" "FAIL  needs build" "SKIP  two" "(exit 1)" \
+        "(not run: needs build, which failed)" "(a reason)" "2 of 4 steps failed: build, needs build"; do
+        case "$out" in *"$want"*) ;; *) bad="$bad [no '$want']" ;; esac
+    done
+    if [ -z "$bad" ]; then
+        ok "gate_step runs every step under set -e and gate_summary lists each verdict and fails"
+    else
+        fail "gate runner: report-all" "$bad: $(printf '%s' "$out" | tr '\n' '|' | tail -c 600)"
+    fi
+
+    out="$(_gate_run "$work/g20b" '
+        set -e
+        s_pass() { :; }
+        gate_step "a" s_pass
+        gate_step --needs a "b" s_pass
+        gate_summary')"
+    rc=$?
+    case "$rc:$out" in
+        0:*"PASS  b"*"All checks passed.") ok "an all-passing run exits 0 and says All checks passed." ;;
+        *) fail "gate runner: all pass" "rc=$rc: $out" ;;
+    esac
+
+    # A step's FAIL survives whatever process it ran in: the records are a file, not variables
+    # that die with a pipe's, a subshell's, a `$(…)`'s or a background job's copy of the shell.
+    bad=""
+    for form in 'gate_step "b" s_fail | cat' '( gate_step "b" s_fail )' \
+        'x="$(gate_step "b" s_fail)"' 'gate_step "b" s_fail & wait'; do
+        out="$(_gate_run "$work/g20c" "
+            set -e
+            s_fail() { false; }
+            s_pass() { :; }
+            gate_step \"a\" s_pass
+            $form
+            gate_summary")"
+        rc=$?
+        case "$rc:$out" in
+            1:*"FAIL  b"*"1 of 2 steps failed: b"*) ;;
+            *) bad="$bad [$form: rc=$rc: $(printf '%s' "$out" | tr '\n' '|' | tail -c 200)]" ;;
+        esac
+    done
+    if [ -z "$bad" ]; then
+        ok "a step failing in a pipe, a subshell, a \$(…) or a background job still fails the run"
+    else
+        fail "gate runner: lost result" "$bad"
+    fi
+
+    out="$(_gate_run "$work/g20d" '
+        s_pass() { :; }
+        gate_step "a" s_pass
+        _gate_line start killed-id "killed"
+        gate_summary')"
+    rc=$?
+    case "$rc:$out" in
+        1:*"FAIL  killed"*"started but never recorded a result"*)
+            ok "a step that started and never recorded a result is a failure" ;;
+        *) fail "gate runner: unfinished" "rc=$rc: $out" ;;
+    esac
+
+    out="$(_gate_run "$work/g20e" '
+        s_pass() { :; }
+        if gate_step "in a condition" s_pass; then :; fi
+        gate_summary')"
+    rc=$?
+    case "$rc:$out" in
+        1:*"FAIL  in a condition"*"called inside a condition"*)
+            ok "a step started inside a condition, where set -e is ignored, is refused as a failure" ;;
+        *) fail "gate runner: condition" "rc=$rc: $out" ;;
+    esac
+
+    out="$(_gate_run "$work/g20f" 'gate_summary')"
+    rc=$?
+    [ "$rc" = 1 ] && ok "a run of no steps is a failure" || fail "gate runner: empty" "rc=$rc: $out"
+    out="$(bash -c '. "$1/scripts/lib.sh"; s() { :; }; gate_step a s; echo "rc=$?"; gate_summary; echo "rc=$?"' \
+        _ "$repo_root" 2>/dev/null)"
+    case "$out" in
+        rc=1*rc=1) ok "with no ledger, gate_step refuses and gate_summary fails" ;;
+        *) fail "gate runner: no ledger" "$out" ;;
+    esac
+    if (gate_skip "outside" >/dev/null 2>&1); then
+        fail "gate runner: stray skip" "gate_skip outside a step returned 0"
+    else
+        ok "gate_skip outside a step is refused"
+    fi
+}
+# --- 21. every suite names its fast-tier paths, spelled right -----------------------------------
+# A suite without the header always runs in the fast tier, and a misspelt header is no header: a
+# suite would silently become always-run, or never be selected for the paths it meant. So every
+# suite carries exactly one `# fast-tier-paths:` line, and a near-miss spelling is named.
+#
+# _tier_header_faults <file> — `missing`, `near-miss:<line>` or `duplicate`, or nothing.
+_tier_header_faults() {
+    local n
+    n="$(grep -c '^# fast-tier-paths:' "$1")"
+    grep -niE '^#[[:space:]]*fast[-_ ]?tier' "$1" | grep -vE '^[0-9]+:# fast-tier-paths:( |$)' \
+        | sed 's/^/near-miss:/' || true
+    case "$n" in
+        0) echo missing ;;
+        1) ;;
+        *) echo duplicate ;;
+    esac
+}
+
+case21() {
+    local f faults bad="" seen=0 probe="$work/probe21.test.sh"
+    printf '#!/bin/sh\n# fast-tier-path: docs/*\n' >"$probe"
+    faults="$(_tier_header_faults "$probe" | tr '\n' ' ')"
+    case "$faults" in
+        *near-miss:2*missing*) ;;
+        *) fail "tier header: detector" "a misspelt header read as [$faults], wanted a near-miss and missing"
+           return ;;
+    esac
+    for f in "$repo_root"/scripts/tests/*.test.sh; do
+        seen=$((seen + 1))
+        faults="$(_tier_header_faults "$f" | tr '\n' ' ')"
+        [ -z "$faults" ] || bad="$bad ${f##*/}: $faults;"
+    done
+    if [ "$seen" -lt 10 ]; then
+        fail "tier header: coverage" "only $seen suite(s) found under scripts/tests"
+    elif [ -n "$bad" ]; then
+        fail "tier header: suites" "each suite needs exactly one '# fast-tier-paths: <glob>…' line:$bad"
+    else
+        ok "every shell suite carries one correctly spelt fast-tier-paths header ($seen)"
+    fi
 }
 
 # --- a pipe into a quiet grep, under pipefail ----------------------------------------------
@@ -1835,7 +2213,10 @@ case12() {
 # /.dockerenv, and a stub `df`, so the case means the same on any machine.
 #
 # _pool_guard <df-kb> [VAR=VAL…] -- [cargo args…] — the guard's exit status, its stderr in
-# $work/pool.err.
+# $work/pool.err. The stub `df` answers <df-kb> for every path, except that this checkout (what the
+# guard measures as the host disk) gets `$pool_host_kb` when that is set. The stub `du` records each
+# call in $work/pool-du.calls and answers the KB in $work/pool-du.kb, or nothing when that file is
+# absent.
 _pool_guard() {
     local kb="$1"; shift
     local envs=() a
@@ -1844,17 +2225,50 @@ _pool_guard() {
         [ "$a" = -- ] && break
         envs+=("$a")
     done
-    printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "fake 1 1 %s 1%% /"\n' \
-        "$kb" >"$work/pool-bin/df"
-    chmod +x "$work/pool-bin/df"
+    _pool_stubs "$kb"
     (
-        export HOME="$work/pool-home" JKB_CONTAINER_MARKER="$work/pool-marker" PATH="$work/pool-bin:$PATH"
-        unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR JKB_TARGET_POOL_SIZE JKB_ALLOW_PRIVATE_TARGET \
-              JKB_MIN_FREE_GB JKB_WARN_FREE_GB
+        _pool_env
         [ "${#envs[@]}" -eq 0 ] || export "${envs[@]}"
         # shellcheck source=scripts/cargo-env.sh
         source "$repo_root/scripts/cargo-env.sh" "$@"
     ) 2>"$work/pool.err"
+}
+
+# _pool_stubs <df-kb> — write the stub `df` and `du` _pool_guard describes.
+# The repos mount the guard measures as the host disk is $work/pool-repos (JKB_HOST_DISK_PATH). This
+# checkout is deliberately NOT on it, and its own filesystem answers 1 GB: a guard that measured the
+# checkout instead of the repos mount (a worktree under ~/.cache/jkb-wt is on the overlay) would
+# refuse every build here.
+_pool_stubs() {
+    local host="${pool_host_kb:-$1}" top
+    top="$(cd "$repo_root" && pwd -P)"
+    mkdir -p "$work/pool-repos"
+    cat >"$work/pool-bin/df" <<STUB
+#!/bin/sh
+echo "Filesystem 1024-blocks Used Available Capacity Mounted"
+for p; do :; done
+case "\$p" in
+    "$work/pool-repos"|"$work/pool-repos"/*) echo "fake 1 1 $host 1% /" ;;
+    "$top"|"$top"/*) echo "fake 1 1 1048576 1% /" ;;
+    *) echo "fake 1 1 $1 1% /" ;;
+esac
+STUB
+    cat >"$work/pool-bin/du" <<STUB
+#!/bin/sh
+echo "\$*" >>"$work/pool-du.calls"
+[ -f "$work/pool-du.kb" ] && printf '%s\t%s\n' "\$(cat "$work/pool-du.kb")" "\$2"
+exit 0
+STUB
+    chmod +x "$work/pool-bin/df" "$work/pool-bin/du"
+}
+
+# _pool_env — the environment every pool case runs the guard in (in its own subshell): a fake HOME,
+# the container marker, the stubs first on PATH, and nothing the caller exported about pools.
+_pool_env() {
+    export HOME="$work/pool-home" JKB_CONTAINER_MARKER="$work/pool-marker" PATH="$work/pool-bin:$PATH" \
+           JKB_HOST_DISK_PATH="$work/pool-repos"
+    unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR JKB_TARGET_POOL_SIZE JKB_ALLOW_PRIVATE_TARGET \
+          JKB_MIN_FREE_GB JKB_WARN_FREE_GB JKB_POOL_BUDGET_GB XDG_CACHE_HOME
 }
 
 case13() {
@@ -1863,6 +2277,8 @@ case13() {
         "$h/.cargo/target-pool-3" "$h/.cargo/target-pool-4" "$h/.cargo/target-agent7" "$work/pool-bin"
     ln -sfn "$h/.cargo/target-pool-2" "$h/pool-link"
     : >"$work/pool-marker"
+    # Every pool holds 1 GB, well under its budget: the budget is case13_budget's subject.
+    echo 1048576 >"$work/pool-du.kb"
     # expect <want-status> <label> <df-kb> [VAR=VAL…] -- [cargo args…]
     expect() {
         local want="$1" label="$2"; shift 2
@@ -1934,6 +2350,232 @@ case13() {
     fi
 }
 
+# --- 13b. the pool's size budget and its lock ----------------------------------------------------
+# One pool reached 303 GB in about 24 days: cargo never cleans a target directory. Over
+# JKB_POOL_BUDGET_GB, a build that finds the pool idle empties it; one that finds it in use (the
+# pool's lock held shared) builds without cleaning. The stub `du` stands in for the pool's size.
+#
+# _pool_sentinels <pool> — plant what a build leaves, so a clean can be seen to have removed it.
+_pool_sentinels() {
+    mkdir -p "$1/debug/deps" "$1/release"
+    : >"$1/debug/deps/sentinel"; : >"$1/release/sentinel"; : >"$1/.rustc_info.json"
+}
+
+# _pool_reset — no size cache, no du calls recorded.
+_pool_reset() {
+    rm -rf "$work/pool-home/.cache/jkb-pools"
+    rm -f "$work/pool-du.calls"
+}
+
+# _du_calls — how many times the stub du ran since the last _pool_reset.
+_du_calls() {
+    if [ -f "$work/pool-du.calls" ]; then wc -l <"$work/pool-du.calls" | tr -d ' '; else echo 0; fi
+}
+
+# _pool_wait <file> — wait (up to 5 s) for a background step to create <file>.
+_pool_wait() {
+    local i=0
+    while [ ! -f "$1" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+}
+
+case13_budget() {
+    local h="$work/pool-home" big=209715200 p1 p2 lock bad="" rc holder
+    p1="$h/.cargo/target-pool-1"; p2="$h/.cargo/target-pool-2"
+    lock="$h/.cache/jkb-pools/target-pool-1.lock"
+    mkdir -p "$p1" "$p2" "$h/.cargo/target-agent7" "$work/pool-bin"
+    : >"$work/pool-marker"
+
+    # Under budget: silent, and nothing removed.
+    _pool_reset; _pool_sentinels "$p1"; echo 1048576 >"$work/pool-du.kb"
+    _pool_guard "$big" CARGO_TARGET_DIR="$p1" --; rc=$?
+    { [ "$rc" = 0 ] && [ ! -s "$work/pool.err" ] && [ -f "$p1/debug/deps/sentinel" ]; } \
+        || bad="$bad [under budget: exit $rc: $(head -c 300 "$work/pool.err")]"
+
+    # Over budget and idle: the pool's contents go, the pool and its lock stay, and both lines say so.
+    _pool_reset; _pool_sentinels "$p1"; _pool_sentinels "$p2"; echo $((41 * 1048576)) >"$work/pool-du.kb"
+    _pool_guard "$big" CARGO_TARGET_DIR="$p1" --; rc=$?
+    [ "$rc" = 0 ] || bad="$bad [over budget, idle: exit $rc: $(head -c 300 "$work/pool.err")]"
+    [ -z "$(ls -A "$p1")" ] || bad="$bad [over budget, idle: the pool still holds $(ls -A "$p1" | tr '\n' ' ')]"
+    [ -d "$p1" ] || bad="$bad [over budget, idle: the pool directory itself was removed]"
+    [ -f "$lock" ] || bad="$bad [over budget, idle: the lock file outside the pool is gone]"
+    [ -f "$p2/debug/deps/sentinel" ] || bad="$bad [over budget: a sibling pool was cleaned too]"
+    [ ! -f "$h/.cache/jkb-pools/target-pool-1.size" ] || bad="$bad [over budget, idle: the size cache was not reset]"
+    grep -qF "cargo-env: build pool $p1 holds 41 GB, over its 40 GB budget (JKB_POOL_BUDGET_GB), and no other build is using it: cleaning it now" "$work/pool.err" \
+        && grep -qF "cargo-env: cleaned $p1 (41 GB freed)." "$work/pool.err" \
+        || bad="$bad [over budget, idle: not both messages: $(cat "$work/pool.err")]"
+
+    # Over budget while another build holds the lock shared: nothing removed, a warning, exit 0.
+    _pool_reset; _pool_sentinels "$p1"; mkdir -p "$(dirname "$lock")"
+    rm -f "$work/pool-holder.ready"
+    ( exec 7>>"$lock"; flock -s 7; : >"$work/pool-holder.ready"; sleep 5 ) &
+    holder=$!
+    _pool_wait "$work/pool-holder.ready"
+    _pool_guard "$big" CARGO_TARGET_DIR="$p1" --; rc=$?
+    kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+    { [ "$rc" = 0 ] && [ -f "$p1/debug/deps/sentinel" ] \
+        && grep -qF "warning: build pool $p1 holds 41 GB, over its 40 GB budget, but another build is using it (lock $lock): building without cleaning" "$work/pool.err"; } \
+        || bad="$bad [over budget, in use: exit $rc, sentinel $([ -f "$p1/debug/deps/sentinel" ] && echo kept || echo gone): $(head -c 300 "$work/pool.err")]"
+
+    # Over budget while a cargo outside the wrappers holds cargo's own lock in the pool (rust-analyzer's
+    # flycheck takes no pool lock): nothing removed, a warning, exit 0.
+    _pool_reset; _pool_sentinels "$p1"; : >"$p1/debug/.cargo-lock"; rm -f "$work/pool-holder.ready"
+    ( exec 7>>"$p1/debug/.cargo-lock"; flock -x 7; : >"$work/pool-holder.ready"; sleep 5 ) &
+    holder=$!
+    _pool_wait "$work/pool-holder.ready"
+    _pool_guard "$big" CARGO_TARGET_DIR="$p1" --; rc=$?
+    kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+    { [ "$rc" = 0 ] && [ -f "$p1/debug/deps/sentinel" ] \
+        && grep -qF "but a cargo outside the wrappers (rust-analyzer's check, a bare cargo) holds its lock: building without cleaning" "$work/pool.err"; } \
+        || bad="$bad [over budget, cargo's lock held: exit $rc, sentinel $([ -f "$p1/debug/deps/sentinel" ] && echo kept || echo gone): $(head -c 300 "$work/pool.err")]"
+
+    # A pool that is a link to somewhere outside ~/.cargo, over budget, is never cleaned and never
+    # refuses the build: it warns and builds.
+    local p3="$h/.cargo/target-pool-3" away="$work/pool-away"
+    rm -rf "$p3" "$away"; mkdir -p "$away"; ln -s "$away" "$p3"; _pool_sentinels "$away"; _pool_reset
+    _pool_guard "$big" CARGO_TARGET_DIR="$p3" --; rc=$?
+    { [ "$rc" = 0 ] && [ -f "$away/debug/deps/sentinel" ] \
+        && grep -qF "and was not cleaned (above): building without cleaning" "$work/pool.err"; } \
+        || bad="$bad [a linked pool outside ~/.cargo over budget: exit $rc: $(head -c 300 "$work/pool.err")]"
+    rm -f "$p3"; mkdir -p "$p3"
+
+    # A private dir under the escape, over budget, is never measured.
+    _pool_reset
+    _pool_guard "$big" CARGO_TARGET_DIR="$h/.cargo/target-agent7" JKB_ALLOW_PRIVATE_TARGET=1 --; rc=$?
+    { [ "$rc" = 0 ] && [ "$(_du_calls)" = 0 ]; } || bad="$bad [a private dir: exit $rc, du ran $(_du_calls) time(s)]"
+
+    # The budget must be a whole number; 0 turns it off without measuring anything.
+    _pool_reset
+    _pool_guard "$big" CARGO_TARGET_DIR="$p1" JKB_POOL_BUDGET_GB=abc --; rc=$?
+    { [ "$rc" = 2 ] && grep -qF "JKB_POOL_BUDGET_GB is 'abc'" "$work/pool.err"; } \
+        || bad="$bad [JKB_POOL_BUDGET_GB=abc: exit $rc: $(head -c 300 "$work/pool.err")]"
+    _pool_reset; _pool_sentinels "$p1"
+    _pool_guard "$big" CARGO_TARGET_DIR="$p1" JKB_POOL_BUDGET_GB=0 --; rc=$?
+    { [ "$rc" = 0 ] && [ "$(_du_calls)" = 0 ] && [ -f "$p1/debug/deps/sentinel" ]; } \
+        || bad="$bad [JKB_POOL_BUDGET_GB=0: exit $rc, du ran $(_du_calls) time(s)]"
+
+    # A size du does not give warns, and the free-space floor still holds.
+    _pool_reset; rm -f "$work/pool-du.kb"
+    _pool_guard "$big" CARGO_TARGET_DIR="$p1" --; rc=$?
+    { [ "$rc" = 0 ] && grep -qF "warning: could not measure the build pool $p1; its budget is not enforced this build" "$work/pool.err"; } \
+        || bad="$bad [du says nothing: exit $rc: $(head -c 300 "$work/pool.err")]"
+    _pool_guard 10485760 CARGO_TARGET_DIR="$p1" --; rc=$?
+    [ "$rc" = 2 ] || bad="$bad [du says nothing, 10 GB free: exit $rc, wanted the floor's 2]"
+
+    # Two builds within 600 s measure once.
+    _pool_reset; echo 1048576 >"$work/pool-du.kb"
+    _pool_guard "$big" CARGO_TARGET_DIR="$p1" --
+    _pool_guard "$big" CARGO_TARGET_DIR="$p1" --
+    [ "$(_du_calls)" = 1 ] || bad="$bad [two builds ran du $(_du_calls) time(s), wanted 1]"
+
+    # The shared lock is held for as long as the sourcing shell lives, and no longer.
+    _pool_reset; rm -f "$work/pool-sourcer.ready"
+    (
+        _pool_env
+        export CARGO_TARGET_DIR="$p1"
+        # shellcheck source=scripts/cargo-env.sh
+        source "$repo_root/scripts/cargo-env.sh"
+        : >"$work/pool-sourcer.ready"
+        sleep 2
+    ) 2>/dev/null &
+    holder=$!
+    _pool_wait "$work/pool-sourcer.ready"
+    if flock -n -x "$lock" true; then
+        bad="$bad [a live wrapper's shell does not hold the pool's lock]"
+    fi
+    wait "$holder"
+    flock -n -x "$lock" true || bad="$bad [the pool's lock outlived the wrapper that took it]"
+
+    # Outside the container: no du, and no lock file made.
+    _pool_reset; rm -rf "$h/.cache"
+    _pool_guard "$big" CARGO_TARGET_DIR="$p1" JKB_CONTAINER_MARKER="$work/no-marker" --; rc=$?
+    { [ "$rc" = 0 ] && [ "$(_du_calls)" = 0 ] && [ ! -e "$lock" ]; } \
+        || bad="$bad [outside the container: exit $rc, du ran $(_du_calls) time(s), lock $([ -e "$lock" ] && echo made || echo absent)]"
+
+    # The clean is never handed a path the pool rule did not derive.
+    mkdir -p "$work/not-a-pool"; : >"$work/not-a-pool/keep"
+    ( _pool_env; . "$repo_root/scripts/cargo-pool.sh"; _jkb_pool_clean "$work/not-a-pool" ) 2>"$work/pool.err"; rc=$?
+    { [ "$rc" = 2 ] && [ -f "$work/not-a-pool/keep" ]; } || bad="$bad [cleaning a non-pool dir: exit $rc]"
+    ( _pool_env; . "$repo_root/scripts/cargo-pool.sh"; _jkb_pool_clean "" ) 2>"$work/pool.err"; rc=$?
+    [ "$rc" = 2 ] || bad="$bad [cleaning an empty path: exit $rc]"
+    mkdir -p "$h/.cargo/target-pool-4"; : >"$h/.cargo/target-pool-4/keep"
+    ( _pool_env; . "$repo_root/scripts/cargo-pool.sh"; _jkb_pool_clean "$h/.cargo/target-pool-4" ) 2>"$work/pool.err"; rc=$?
+    { [ "$rc" = 2 ] && [ -f "$h/.cargo/target-pool-4/keep" ]; } \
+        || bad="$bad [cleaning a pool beyond JKB_TARGET_POOL_SIZE: exit $rc]"
+
+    if [ -z "$bad" ]; then
+        ok "a pool over its budget is emptied when idle and only warned about when in use, under a lock every wrapper holds"
+    else
+        fail "build pool: budget" "$bad"
+    fi
+}
+
+# --- 13d. check.sh says how full the pool is -----------------------------------------------------
+# After the steps and before the summary, in the container only, as an information line.
+case13_report() {
+    local h="$work/report-home" r="$work/gate13" out marker line_pool line_sum
+    mkdir -p "$h/.cargo/target-pool-1" "$work/report-bin" "$work/pool-bin"
+    printf '%s\n' '#!/bin/sh' 'exit 1' >"$work/report-bin/cargo"
+    chmod +x "$work/report-bin/cargo"
+    _pool_stubs 209715200
+    echo 1048576 >"$work/pool-du.kb"
+    : >"$work/pool-marker"
+    if ! _plant_gate_repo "$r" >/dev/null 2>&1; then
+        fail "build pool: report plant" "could not plant a repository under $r"
+        return
+    fi
+    for marker in "$work/pool-marker" "$work/no-marker"; do
+        out="$(cd "$r" && env -i HOME="$h" PATH="$work/pool-bin:$work/report-bin:/usr/bin:/bin" \
+            JKB_CONTAINER_MARKER="$marker" CARGO_TARGET_DIR="$h/.cargo/target-pool-1" \
+            JKB_HOST_DISK_PATH="$work/pool-repos" \
+            bash "$r/scripts/check.sh" --fast --base main 2>&1)"
+        line_pool="$(printf '%s\n' "$out" | grep -n '^build pool: ' | head -1 | cut -d: -f1)"
+        line_sum="$(printf '%s\n' "$out" | grep -n '^==> summary' | head -1 | cut -d: -f1)"
+        if [ "$marker" = "$work/no-marker" ]; then
+            [ -z "$line_pool" ] && ok "outside the container check.sh prints no build-pool line" \
+                || fail "build pool: report outside" "a build-pool line outside the container: $(printf '%s' "$out" | grep '^build pool: ')"
+        elif [ -n "$line_pool" ] && [ -n "$line_sum" ] && [ "$line_pool" -lt "$line_sum" ] \
+            && [ "$(sed -n "${line_pool}p" <<<"$out")" = "build pool: $h/.cargo/target-pool-1 holds 1 GB of its 40 GB budget; free: 200 GB on the host disk, 200 GB in Docker's VM disk" ] \
+            && [ -z "$(sed -n "$((line_pool + 1)),\$p" <<<"$out" | grep '^==> ' | grep -v '^==> summary')" ]; then
+            ok "check.sh prints the pool's size and both disks' free space after its steps, before its summary"
+        else
+            fail "build pool: report" "line $line_pool vs summary $line_sum: $(printf '%s' "$out" | tail -40 | tr '\n' '|' | tail -c 600)"
+        fi
+    done
+}
+
+# --- 13c. free space on both disks ------------------------------------------------------------
+# Docker's VM disk is a sparse file on the host's disk and reported 849 GB free while the Mac had
+# 519 GB and was filling: the guard measures the checkout's filesystem (the host disk) too, and acts
+# on the smaller.
+case13_disks() {
+    local h="$work/pool-home" p1 bad="" rc top
+    top="$(cd "$repo_root" && pwd -P)"
+    p1="$h/.cargo/target-pool-1"
+    mkdir -p "$p1" "$work/pool-bin"
+    : >"$work/pool-marker"
+    echo 1048576 >"$work/pool-du.kb"
+    pool_host_kb=10485760 _pool_guard 838860800 CARGO_TARGET_DIR="$p1" --; rc=$?
+    { [ "$rc" = 2 ] && grep -qF "only 10 GB free on the host disk (seen through $work/pool-repos)" "$work/pool.err"; } \
+        || bad="$bad [host 10, VM 800: exit $rc: $(head -c 300 "$work/pool.err")]"
+    pool_host_kb=838860800 _pool_guard 10485760 CARGO_TARGET_DIR="$p1" --; rc=$?
+    { [ "$rc" = 2 ] && grep -qF "only 10 GB free in Docker's VM disk" "$work/pool.err"; } \
+        || bad="$bad [host 800, VM 10: exit $rc: $(head -c 300 "$work/pool.err")]"
+    pool_host_kb=209715200 _pool_guard 209715200 CARGO_TARGET_DIR="$p1" --; rc=$?
+    { [ "$rc" = 0 ] && [ ! -s "$work/pool.err" ]; } || bad="$bad [both 200: exit $rc: $(head -c 300 "$work/pool.err")]"
+    pool_host_kb=104857600 _pool_guard 838860800 CARGO_TARGET_DIR="$p1" --; rc=$?
+    { [ "$rc" = 0 ] && grep -qF "only 100 GB free on the host disk (seen through $work/pool-repos) (below 150 GB; 100 GB on the host disk, 800 GB in Docker's VM disk)" "$work/pool.err"; } \
+        || bad="$bad [host 100: exit $rc: $(head -c 300 "$work/pool.err")]"
+    # With no repos mount to measure, the floor cannot be read for the host: refused, saying so.
+    pool_host_kb=209715200 _pool_guard 209715200 CARGO_TARGET_DIR="$p1" JKB_HOST_DISK_PATH="$work/no-such-mount" --; rc=$?
+    { [ "$rc" = 2 ] && grep -qF "$work/no-such-mount is not a directory, so the host disk's free space cannot be measured" "$work/pool.err"; } \
+        || bad="$bad [no repos mount: exit $rc: $(head -c 300 "$work/pool.err")]"
+    if [ -z "$bad" ]; then
+        ok "the free-space floor reads the host disk as well as Docker's VM disk, and names the one that is short"
+    else
+        fail "build pool: two disks" "$bad"
+    fi
+}
+
 # --- 14. no script writes a fixed name directly under /tmp or $TMPDIR ---------------------------
 # Every command of every agent in the dev container shares one TMPDIR, and /tmp is shared by every
 # run of every script on the machine: merge-queue.sh's fixed `/tmp/merge-queue-*.log` were written
@@ -1969,9 +2611,143 @@ PROBE
         || fail "tmp names: fixed" "use mktemp, a \$\$, or a directory keyed by its owner instead:$bad"
 }
 
+
+# --- 22. what the fast tier's selection rests on ------------------------------------------------
+# gate_affected_crates makes every path outside crates/ select ALL, except the prefixes in
+# _GATE_UNREAD_BY_CRATES, which no crate may read. That exception is only safe while it is true, so
+# this case finds every read of a path outside crates/ in crates/' Rust and fails if one lands under
+# an exempt prefix: a test starting to read docs/ must take docs/ out of the list in the same change.
+#
+# A read is a string literal beginning `../`: an include_str!/include_bytes! literal resolves
+# against its file's directory, any other against the crate's manifest directory (every
+# `manifest_dir().join("../…")` in the tree). One that resolves to the repository root itself reads
+# paths it builds at run time, so every literal in that file whose first component names a
+# top-level entry of the repository counts as read too (that is how `CLAUDE.md` is found).
+#
+# _norm_path <path> — <path> with `.` and `..` components resolved, no leading or trailing `/`.
+_norm_path() {
+    local IFS=/ part out=()
+    for part in $1; do
+        case "$part" in
+            '' | .) ;;
+            ..) [ "${#out[@]}" -eq 0 ] || unset 'out[${#out[@]}-1]' ;;
+            *) out+=("$part") ;;
+        esac
+    done
+    printf '%s\n' "${out[*]}"
+}
+
+# _crate_outside_reads <repo root> — every path outside crates/ that crates/' Rust reads, one per
+# line, relative to <repo root>; the root itself never appears (its file's literals stand in).
+_crate_outside_reads() {
+    local root="$1" f crate_dir line lit base resolved top entries
+    entries=" $(cd "$root" && ls -A | tr '\n' ' ')"
+    while IFS= read -r f; do
+        crate_dir="${f#"$root"/}"
+        crate_dir="crates/$(cut -d/ -f2 <<<"${crate_dir#crates/}")"
+        while IFS= read -r line; do
+            while IFS= read -r lit; do
+                [ -n "$lit" ] || continue
+                lit="${lit#\"}"
+                lit="${lit%\"}"
+                case "$line" in
+                    *include_str!\(*|*include_bytes!\(*) base="$(dirname "${f#"$root"/}")" ;;
+                    *) base="$crate_dir" ;;
+                esac
+                resolved="$(_norm_path "$base/$lit")"
+                case "$resolved" in crates | crates/*) continue ;; esac
+                if [ -z "$resolved" ]; then
+                    grep -oE '"[^"]+"' "$f" | tr -d '"' | while IFS= read -r top; do
+                        case "$entries" in *" ${top%%/*} "*) _norm_path "$top" ;; esac
+                    done
+                else
+                    printf '%s\n' "$resolved"
+                fi
+            done <<<"$(grep -oE '"(\.\./)+[^"]*"|"\.\."' <<<"$line" || true)"
+        done <<<"$(grep -E '"(\.\./)+[^"]*"|"\.\."' "$f" | grep -vE '^[[:space:]]*//' || true)"
+    done <<<"$(find "$root/crates" -name '*.rs' -not -path '*/target/*')"
+}
+
+# _unread_violations <reads file> — each read under (or containing) an exempt prefix.
+_unread_violations() {
+    local r prefix
+    while IFS= read -r r; do
+        [ -n "$r" ] || continue
+        for prefix in $_GATE_UNREAD_BY_CRATES; do
+            prefix="${prefix%/}"
+            case "$r" in "$prefix" | "$prefix"/*) printf '%s (under %s/)\n' "$r" "$prefix" ;; esac
+            case "$prefix" in "$r"/*) printf '%s (contains %s/)\n' "$r" "$prefix" ;; esac
+        done
+    done <"$1"
+}
+
+case22() {
+    local reads="$work/reads22" probe="$work/probe22" bad="" want got scanners
+    # The detector, against a planted crate: an include_str! of docs/ from src/, a manifest-relative
+    # ui/ fixture, a path inside crates/ (not a read outside it), and a repository-root reader.
+    rm -rf "$probe"
+    mkdir -p "$probe/crates/x/src" "$probe/docs" "$probe/ui"
+    : >"$probe/CLAUDE.md"
+    cat >"$probe/crates/x/src/lib.rs" <<'RS'
+const A: &str = include_str!("../../../docs/x.md");
+fn f() { let p = manifest_dir().join("../../ui/fixture.json"); }
+fn g() { let p = manifest_dir().join("../other/src/lib.rs"); }
+// let commented = manifest_dir().join("../../commented.md");
+RS
+    cat >"$probe/crates/x/src/root.rs" <<'RS'
+fn h() { let root = manifest_dir().join("../.."); read(root.join("CLAUDE.md")); let s = "not a path"; }
+RS
+    got="$(_crate_outside_reads "$probe" | LC_ALL=C sort -u | tr '\n' ' ')"
+    want="CLAUDE.md docs/x.md ui/fixture.json "
+    [ "$got" = "$want" ] || {
+        fail "crate reads: detector" "the planted crate's reads came out as [$got], wanted [$want]"
+        return
+    }
+
+    _crate_outside_reads "$repo_root" | LC_ALL=C sort -u >"$reads"
+    for want in AGENTS.md CLAUDE.md scripts/setup.sh .claude/commands/review.md .container/sweep-transcripts.sh \
+        ui/core/test/fixtures/board-wire.json; do
+        grep -qxF "$want" "$reads" || bad="$bad [$want not found]"
+    done
+    if [ -n "$bad" ]; then
+        fail "crate reads: coverage" "reads every crate test is known to make were not found, so this \
+case asserts less than it says:$bad (found: $(tr '\n' ' ' <"$reads"))"
+    elif got="$(_unread_violations "$reads")" && [ -n "$got" ]; then
+        fail "crate reads: exempt prefix read" "these paths are read by crates/' Rust but sit under a \
+prefix _GATE_UNREAD_BY_CRATES (scripts/lib.sh) exempts, so a change to them would select no crate: \
+$(tr '\n' ' ' <<<"$got")— take the prefix out of the list"
+    else
+        ok "no crate reads a path under _GATE_UNREAD_BY_CRATES ($(grep -c . "$reads") outside reads checked)"
+    fi
+
+    # The crates whose tests walk every crate (`manifest_dir().join("..")`) are exactly
+    # _GATE_SCANS_EVERY_CRATE, which gate_affected_crates adds to every selection.
+    scanners="$(grep -rlE 'manifest_dir\(\)\.join\("\.\."\)' "$repo_root"/crates --include='*.rs' \
+        | sed "s#^$repo_root/crates/##; s#/.*##" | LC_ALL=C sort -u | tr '\n' ' ')"
+    if [ "$scanners" = "$_GATE_SCANS_EVERY_CRATE " ]; then
+        ok "the crates that scan every crate's sources are exactly _GATE_SCANS_EVERY_CRATE ($scanners)"
+    else
+        fail "crate reads: scanners" "crates walking manifest_dir().join(\"..\") are [$scanners] but \
+_GATE_SCANS_EVERY_CRATE in scripts/lib.sh is [$_GATE_SCANS_EVERY_CRATE]"
+    fi
+
+    # The container group's trigger paths include every input check-config.sh reads outside .container/.
+    got="$(gate_container_inputs "$repo_root" | tr '\n' ' ')"
+    bad=""
+    for want in .container/ .github/workflows/ci.yml crates/jkb-cli/src/transcripts.rs ui/vscode/package.json; do
+        case " $got" in *" $want "*) ;; *) bad="$bad $want" ;; esac
+    done
+    if [ -z "$bad" ]; then
+        ok "the container group triggers on every file its checks read outside .container/"
+    else
+        fail "container inputs" "gate_container_inputs is missing:$bad (it said: $got)"
+    fi
+}
 # ONE `run_cases`, because the harness requires the call to name every defined case — which is how
 # it catches a case written and never wired up.
 echo "==> scripts/*.sh: a reachable toolchain, and no pipe into a quiet grep"
-run_cases case0 case1 case2 case3 case4 case5 case6 case7 case8 case9 case10 case11 case12 case13 case14
+run_cases case0 case1 case2 case3 case4 case5 case6 case7 case8 case9 case10 case11 case12 case13 case13_budget \
+    case13_disks case13_report case14 \
+    case15 case16 case17 case18 case19 case20 case21 case22
 
 finish

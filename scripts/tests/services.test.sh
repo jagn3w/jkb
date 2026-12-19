@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: scripts/setup.sh
 # `activate_services` (scripts/lib.sh), the half of setup.sh that turns written units into running
 # ones, against stub service managers.
 #

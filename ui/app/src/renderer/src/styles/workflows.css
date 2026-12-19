@@ -98,9 +98,35 @@
   border-bottom: var(--hairline-width) solid var(--hairline);
 }
 
-.agent-graph,
+/* The agents pane is drawn at its natural height, the main column scrolling as a whole: an inner
+ * scroll box shrunk by the Lifecycle picture hid agents below its fold. Only a graph wider than the
+ * column scrolls, sideways. */
+.agents-pane,
+.lifecycle-pane {
+  flex: none;
+}
+
+.agent-graph {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+/* The Lifecycle picture is scaled to the pane's width (`fitScale`); only below its least scale does
+ * it scroll sideways, and then a fade at the right edge says there is more. */
 .machine-graph {
-  overflow: auto;
+  position: relative;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.machine-graph-fade {
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: 32px;
+  pointer-events: none;
+  background: linear-gradient(to right, transparent, var(--bg));
 }
 
 .agent-graph svg,
@@ -464,4 +490,205 @@
 .role-describe {
   margin: 0 0 var(--space-2);
   font-size: var(--text-sm);
+}
+
+/* ---- the spine layout ------------------------------------------------------------------------ */
+
+/* The main path is the heaviest line in the picture; loops and links are thinner and lighter. */
+.machine-edge[data-kind="spine"] .graph-edge {
+  stroke: var(--ink-muted);
+  stroke-width: 2;
+}
+
+.machine-edge[data-kind="loop"] .graph-edge,
+.machine-edge[data-kind="link"] .graph-edge {
+  stroke: var(--hairline-strong);
+  stroke-width: 1;
+}
+
+.machine-edge[data-kind][data-back="true"] .graph-edge {
+  stroke-dasharray: none;
+}
+
+/* Made by jkb on its own: dashed, whatever its kind. */
+.machine-edge[data-kind][data-reconciled="true"] .graph-edge,
+.machine-bus[data-reconciled="true"] .machine-bus-line {
+  stroke-dasharray: 5 4;
+}
+
+.machine-bus .machine-bus-line {
+  fill: none;
+  stroke: var(--hairline-strong);
+  stroke-width: 1;
+  opacity: 0.8;
+}
+
+.machine-bus-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 10;
+  pointer-events: stroke;
+}
+
+.machine-bus {
+  cursor: pointer;
+}
+
+.machine-bus:focus {
+  outline: none;
+}
+
+.machine-bus:focus-visible .machine-bus-line,
+.machine-bus[data-selected="true"] .machine-bus-line {
+  stroke: var(--focus);
+  opacity: 1;
+}
+
+.machine-bus-label {
+  fill: var(--ink-faint);
+}
+
+.machine-bus:focus-visible .machine-bus-label,
+.machine-bus[data-selected="true"] .machine-bus-label {
+  fill: var(--ink);
+}
+
+.machine-edge[data-visited="true"] .graph-edge,
+.machine-bus[data-visited="true"] .machine-bus-line {
+  stroke: var(--ink);
+}
+
+/* Where a task enters: a filled dot and its arrow. */
+.machine-start-dot {
+  fill: var(--ink);
+}
+
+.machine-start-arrow {
+  stroke: var(--ink-muted);
+  stroke-width: 2;
+}
+
+/* An ending is drawn twice-bordered, square-cornered: the task stops here. */
+.machine-state[data-ending] rect {
+  fill: var(--bg);
+  stroke-width: 1.5;
+}
+
+.machine-state[data-ending] .machine-ending-inner {
+  fill: none;
+  stroke: var(--hairline-strong);
+  stroke-width: 1;
+}
+
+.machine-state[data-ending="side"] .graph-node-name {
+  fill: var(--ink-muted);
+}
+
+/* A step this strategy changes from the default: a small mark in its corner. */
+.machine-changed {
+  fill: var(--ink);
+}
+
+/* The key under the picture, one line. */
+.machine-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+  margin: var(--space-1) var(--space-3) var(--space-2);
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+}
+
+.machine-key li {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.machine-key line {
+  stroke: var(--hairline-strong);
+  stroke-width: 1;
+}
+
+.machine-key .key-spine {
+  stroke: var(--ink-muted);
+  stroke-width: 2;
+}
+
+.machine-key .key-jkb {
+  stroke-dasharray: 5 4;
+}
+
+.machine-key .key-side {
+  opacity: 0.8;
+}
+
+.machine-key .key-changed {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink);
+}
+
+.side-moves {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+/* ---- the side panel, in plain words ---------------------------------------------------------- */
+
+.machine-id {
+  font-size: var(--text-xs);
+}
+
+.machine-where {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.machine-moves h3 {
+  margin: var(--space-2) 0 2px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.machine-rows h4 {
+  margin: var(--space-1) 0 2px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.machine-move {
+  font-size: var(--text-sm);
+  padding: 1px 0;
+}
+
+.machine-move .link {
+  padding: 0;
+}
+
+.machine-fold {
+  margin-top: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: var(--hairline-width) solid var(--hairline);
+}
+
+.machine-fold > summary {
+  cursor: pointer;
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  margin-bottom: var(--space-1);
+}
+
+.machine-raw {
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  list-style: none;
 }

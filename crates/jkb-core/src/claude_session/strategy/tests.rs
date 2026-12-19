@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection};
 
-use super::{changes, get, inherit, inherit_on_claim, set, Change, Vouch};
+use super::{changes, changes_from, get, inherit, inherit_on_claim, set, set_from, Change, Vouch};
 use crate::roles::Role;
 use crate::task::{create, NewTask, Under};
 use crate::timeline::{summaries, SessionHint};
@@ -93,7 +93,8 @@ fn with(db: &Db, f: impl FnOnce(&Connection, &WriteMeta) + Send + 'static) {
 }
 
 /// Choosing pins at once every task the session holds that has not landed, and names what each ran;
-/// a task another session holds, a landed one and a cancelled one are left alone.
+/// a task another session holds, a landed one, a cancelled one and one the operator pinned by hand are
+/// left alone.
 #[test]
 fn choosing_pins_the_sessions_unlanded_tasks_and_says_what_they_ran() {
     let db = db();
@@ -123,15 +124,21 @@ fn choosing_pins_the_sessions_unlanded_tasks_and_says_what_they_ran() {
     bind(&db, S1, "ag2", bound);
 
     let preview = db.read(|c| changes(c, S1, Some("autonomous"))).unwrap();
-    assert_eq!(uids(&preview), ["task:fresh", "task:by-hand", "task:bound"]);
+    assert_eq!(
+        uids(&preview),
+        ["task:fresh", "task:bound"],
+        "a task you pinned by hand is never moved, even one no session ever pinned"
+    );
     assert_eq!(preview[0].from, "design-reviewed");
     assert_eq!(preview[0].from_source, PinFrom::Default);
-    assert_eq!(preview[1].from, "coordinated");
-    assert_eq!(preview[1].from_source, PinFrom::Operator);
 
     let done = choose(&db, S1, Some("autonomous"));
     assert_eq!(done, preview, "what is pinned is what the preview named");
-    for id in [fresh, by_hand, bound] {
+    assert_eq!(
+        runs(&db, by_hand),
+        ("coordinated".to_owned(), PinFrom::Operator)
+    );
+    for id in [fresh, bound] {
         assert_eq!(
             runs(&db, id),
             ("autonomous".to_owned(), PinFrom::Session(S1.to_owned()))
@@ -353,5 +360,115 @@ fn undo_takes_back_the_choice() {
     assert_eq!(
         db.read(|c| get(c, S1)).unwrap().as_deref(),
         Some("autonomous")
+    );
+}
+
+/// A hand pin made before any session pinned the task is a hand pin all the same: neither choosing a
+/// strategy for the session nor choosing the app default moves it.
+#[test]
+fn a_hand_pin_made_before_any_session_pin_is_never_moved() {
+    let db = db();
+    let pinned = task(&db, "task:pinned-first");
+    pin_by_hand(&db, pinned, "coordinated");
+    claim_as(&db, pinned, S1);
+    assert_eq!(
+        runs(&db, pinned),
+        ("coordinated".to_owned(), PinFrom::Operator)
+    );
+    for strategy in [Some("autonomous"), None, Some("design-reviewed")] {
+        assert!(db
+            .read(move |c| changes(c, S1, strategy))
+            .unwrap()
+            .is_empty());
+        assert!(choose(&db, S1, strategy).is_empty(), "{strategy:?}");
+        assert_eq!(
+            runs(&db, pinned),
+            ("coordinated".to_owned(), PinFrom::Operator)
+        );
+    }
+}
+
+/// `session` holds `id` without inheriting its strategy (a grant token's claim): it stays on the app
+/// default, beside the tasks that run the session's choice.
+fn hold_on_default(db: &Db, id: ItemId, session: &str) {
+    claim_by(db, id, &owner(session), Vouch::Nobody);
+}
+
+/// Moving one group onto the session's strategy moves that group only: the tasks that run that
+/// strategy now, never the session's other tasks (the app default's among them).
+#[test]
+fn moving_one_group_moves_only_the_tasks_that_run_it() {
+    let db = db();
+    choose(&db, S1, Some("coordinated"));
+    let on_coordinated = task(&db, "task:on-coordinated");
+    claim_as(&db, on_coordinated, S1);
+    let on_default = task(&db, "task:on-default");
+    hold_on_default(&db, on_default, S1);
+    assert_eq!(runs(&db, on_default).1, PinFrom::Default);
+
+    // Unscoped, both would move; scoped to coordinated, only its task.
+    let all = db.read(|c| changes(c, S1, Some("autonomous"))).unwrap();
+    assert_eq!(uids(&all), ["task:on-coordinated", "task:on-default"]);
+    let scoped = db
+        .read(|c| changes_from(c, S1, Some("autonomous"), Some("coordinated")))
+        .unwrap();
+    assert_eq!(uids(&scoped), ["task:on-coordinated"]);
+    let moved = db
+        .write_txn("operator", move |c, m| {
+            set_from(
+                c,
+                m,
+                S1,
+                Some("autonomous"),
+                Some("coordinated"),
+                &Actor::operator(),
+            )
+        })
+        .unwrap();
+    assert_eq!(moved, scoped, "what moves is what the scoped preview named");
+    assert_eq!(runs(&db, on_coordinated).0, "autonomous");
+    assert_eq!(
+        runs(&db, on_default).1,
+        PinFrom::Default,
+        "the app default's group is not moved"
+    );
+    let none = db
+        .read(|c| changes_from(c, S1, Some("autonomous"), Some("factory@1")))
+        .unwrap();
+    assert!(none.is_empty(), "a group no task runs moves nothing");
+}
+
+/// Scoped to one version of a definition, a move takes that version's tasks to the newest and leaves
+/// the session's tasks on the app default alone.
+#[test]
+fn moving_an_older_version_moves_only_that_version() {
+    let db = db();
+    let define = |rounds: u32| {
+        db.write_txn("operator", move |c, m| {
+            let mut spec = preset("coordinated").unwrap();
+            spec.attributes.repeated_area.rounds = rounds;
+            wf::define(c, m, "mine", "Mine.", &spec)
+        })
+        .unwrap();
+    };
+    define(2);
+    choose(&db, S1, Some("mine"));
+    let on_v1 = task(&db, "task:v1");
+    claim_as(&db, on_v1, S1);
+    let on_default = task(&db, "task:default");
+    hold_on_default(&db, on_default, S1);
+    define(3);
+    assert_eq!(runs(&db, on_v1).0, "mine@1");
+    let moved = db
+        .write_txn("operator", move |c, m| {
+            set_from(c, m, S1, Some("mine"), Some("mine@1"), &Actor::operator())
+        })
+        .unwrap();
+    assert_eq!(uids(&moved), ["task:v1"]);
+    assert_eq!(runs(&db, on_v1).0, "mine@2");
+    assert_eq!(
+        runs(&db, on_default).1,
+        PinFrom::Default,
+        "the app default's group is not moved"
     );
 }

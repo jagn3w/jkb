@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: .container/* scripts/setup.sh scripts/cargo-pool.sh scripts/auto-mode.sh scripts/link-claude-memory.sh scripts/hooks/*
 # The host's global git hooks reaching the dev container (.container/lib.sh's dc_container_hooks_dir,
 # dc_mirror_hooks, dc_mirror_host_hooks), and setup.sh's remote-mode profile.
 #
@@ -230,7 +231,7 @@ remote_setup() { # remote_setup <0|1> [setup.sh flags...]
     local t changes="$1"; shift
     d="$work/setup-$RANDOM"
     mkdir -p "$d/home" "$d/cargo/bin" "$d/repo/scripts/hooks"
-    cp "$repo_root/scripts/setup.sh" "$repo_root/scripts/lib.sh" "$d/repo/scripts/"
+    cp "$repo_root/scripts/setup.sh" "$repo_root/scripts/lib.sh" "$repo_root/scripts/cargo-pool.sh" "$d/repo/scripts/"
     cp "$repo_root/scripts/hooks/post-merge" "$d/repo/scripts/hooks/"
     git init -q "$d/repo"
     # REMOTE_HOOK_INSTALLED=1: the shared .git already holds this checkout's post-merge, as it does
@@ -254,7 +255,10 @@ remote_setup() { # remote_setup <0|1> [setup.sh flags...]
     chmod +x "$d/cargo/bin/"*
     : > "$d/calls"
     rc=0
+    # Not the dev container unless the case says so (RS_MARKER): the build pool's guard, which
+    # setup.sh asks before its container `cargo install`, is case6c's subject.
     out="$(HOME="$d/home" CARGO_HOME="$d/cargo" PATH="$d/cargo/bin:$PATH" JKB_REMOTE=host.docker.internal:7117 \
+           JKB_CONTAINER_MARKER="${RS_MARKER:-$d/not-a-container}" \
            bash "$d/repo/scripts/setup.sh" --no-extension --no-service "$@" 2>&1)" || rc=$?
     calls="$(tr '\n' ';' < "$d/calls")"
 }
@@ -273,6 +277,18 @@ case6b_setup_sh_in_remote_mode_falls_back_online_when_offline_fails() {
         ok "setup.sh with JKB_REMOTE builds offline first, and online only when that fails"
     else
         fail "setup.sh with JKB_REMOTE builds offline first, and online only when that fails" "rc=$rc calls=$calls"
+    fi
+}
+
+# THE CONTAINER'S `cargo install` BUILDS INTO A SHARED POOL, so setup.sh asks the pool's guard first,
+# as every cargo wrapper does: a target dir outside the pool is refused before cargo runs.
+case6c_setup_sh_in_the_container_asks_the_build_pool_guard() {
+    : >"$work/rs-marker"
+    RS_MARKER="$work/rs-marker" CARGO_TARGET_DIR="$work/private-target" remote_setup 1
+    if [ "$rc" -ne 0 ] && [[ "$calls" != *"cargo install"* ]] && [[ "$out" == *"refusing to build into $work/private-target"* ]]; then
+        ok "setup.sh in the container asks the build-pool guard before cargo install"
+    else
+        fail "setup.sh in the container asks the build-pool guard before cargo install" "rc=$rc calls=$calls out=$(tail -4 <<<"$out")"
     fi
 }
 
@@ -949,6 +965,7 @@ run_cases case1_the_container_path_is_what_git_in_there_resolves \
           case4_a_directory_it_did_not_make_is_left_alone \
           case5_the_host_step_reads_the_global_value \
           case6_setup_sh_in_remote_mode_rebuilds_the_binary_and_stops case6b_setup_sh_in_remote_mode_falls_back_online_when_offline_fails \
+          case6c_setup_sh_in_the_container_asks_the_build_pool_guard \
           case7_a_trailing_slash_mirrors_and_re_mirrors \
           case8_a_hooks_path_inside_a_bind_is_left_to_the_bind \
           case9_a_forged_marker_is_refused \

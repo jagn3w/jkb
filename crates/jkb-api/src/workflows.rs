@@ -310,6 +310,16 @@ pub struct GraphState {
     pub next_role: Option<String>,
     /// What they do (`<uid>` stands for the task).
     pub next_step: Option<String>,
+    /// The roles that may make this state's main-path move under the strategy: the roles of the
+    /// [`MachineView::spine`] edge leaving it, or [`Self::next_role`] where that edge is jkb's own
+    /// observation. Empty off the spine, at its end, and on the lifecycle machine.
+    #[serde(default)]
+    pub actors: Vec<String>,
+    /// The same under the default strategy ([`GraphView::default`]), so a client marks a step this
+    /// strategy changes without mapping toggles to phases itself. Empty where the default's graph
+    /// has no main-path move from this state, or the default is unreadable.
+    #[serde(default)]
+    pub default_actors: Vec<String>,
 }
 
 /// A transition of a drawn machine.
@@ -352,6 +362,12 @@ pub struct MachineView {
     pub states: Vec<GraphState>,
     /// Its transitions, in declaration order.
     pub transitions: Vec<GraphEdge>,
+    /// The states an object passes when nothing goes back, in order: the workflow machine's
+    /// [`jkb_core::workflow::GraphId::phases`], the lifecycle's [`jkb_core::lifecycle::SPINE`]. Its
+    /// last state is the success ending; every other settled state is a side ending. Empty from a
+    /// daemon that predates it.
+    #[serde(default)]
+    pub spine: Vec<String>,
 }
 
 /// `workflow.graph`'s answer: a strategy's workflow machine and the task lifecycle machine.
@@ -409,6 +425,7 @@ struct Rows<R, G, C> {
 /// row has one, here rather than in each machine's closure.
 fn machine_view<R, G, C>(
     table: &Table,
+    spine: Vec<String>,
     next: impl Fn(&str) -> Option<(String, String)>,
     rows: &Rows<R, G, C>,
 ) -> MachineView
@@ -430,6 +447,8 @@ where
                     awaits_input: s.awaits_input,
                     next_role,
                     next_step,
+                    actors: Vec::new(),
+                    default_actors: Vec::new(),
                 }
             })
             .collect(),
@@ -466,7 +485,50 @@ where
                 }
             })
             .collect(),
+        spine,
     }
+}
+
+/// Who makes each main-path move of `view`, by the state it leaves: the roles of the acts from it to
+/// the next spine state, or its `next_role` where only jkb's own observation makes that move.
+fn spine_actors(view: &MachineView) -> BTreeMap<String, Vec<String>> {
+    view.spine
+        .windows(2)
+        .map(|pair| {
+            let (from, to) = (&pair[0], &pair[1]);
+            let mut roles: Vec<String> = Vec::new();
+            for t in &view.transitions {
+                if t.from == *from && t.to.as_deref() == Some(to.as_str()) && !t.reconciled {
+                    for r in &t.roles {
+                        if !roles.contains(r) {
+                            roles.push(r.clone());
+                        }
+                    }
+                }
+            }
+            if roles.is_empty() {
+                roles.extend(
+                    view.states
+                        .iter()
+                        .find(|s| s.name == *from)
+                        .and_then(|s| s.next_role.clone()),
+                );
+            }
+            (from.clone(), roles)
+        })
+        .collect()
+}
+
+/// Fill each state's [`GraphState::actors`] from `view`'s own spine, and its
+/// [`GraphState::default_actors`] from `default`'s (the default strategy's workflow machine).
+fn with_actors(mut view: MachineView, default: Option<&MachineView>) -> MachineView {
+    let own = spine_actors(&view);
+    let theirs = default.map(spine_actors).unwrap_or_default();
+    for s in &mut view.states {
+        s.actors = own.get(&s.name).cloned().unwrap_or_default();
+        s.default_actors = theirs.get(&s.name).cloned().unwrap_or_default();
+    }
+    view
 }
 
 /// The strategy's workflow machine: who acts in each phase, who may fire each act, what each guard
@@ -474,6 +536,11 @@ where
 fn workflow_view(spec: &StrategySpec) -> MachineView {
     machine_view(
         &spec.graph.machine().table(),
+        spec.graph
+            .phases()
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
         |state| {
             Phase::parse(state).map(|p| {
                 let (role, step) = spec.next_actor(p);
@@ -506,6 +573,10 @@ fn workflow_view(spec: &StrategySpec) -> MachineView {
 fn lifecycle_view(spec: &StrategySpec) -> MachineView {
     machine_view(
         &jkb_core::lifecycle::machine().table(),
+        jkb_core::lifecycle::SPINE
+            .iter()
+            .map(|s| s.as_str().to_owned())
+            .collect(),
         |_| None,
         &Rows {
             roles: |event: &str| match event {
@@ -593,12 +664,16 @@ pub fn graph(
     // `default` this jkb cannot read (a newer jkb's) leaves it unknown — what an older daemon
     // answers — rather than refusing a named or pinned strategy's machines. Where the graph itself
     // is the default's, its resolution above has already refused. Any other error is still one.
-    let (default, changes_from_default) = match wf::default_strategy(conn) {
-        Ok((default, default_spec)) => (default, spec.changes_from(&default_spec)),
-        Err(jkb_core::Error::Types(_)) => (String::new(), Vec::new()),
+    let (default, changes_from_default, default_workflow) = match wf::default_strategy(conn) {
+        Ok((default, default_spec)) => (
+            default,
+            spec.changes_from(&default_spec),
+            Some(workflow_view(&default_spec)),
+        ),
+        Err(jkb_core::Error::Types(_)) => (String::new(), Vec::new(), None),
         Err(e) => return Err(e.into()),
     };
-    let workflow = workflow_view(&spec);
+    let workflow = with_actors(workflow_view(&spec), default_workflow.as_ref());
     let lifecycle = lifecycle_view(&spec);
     Ok(GraphView {
         strategy: source,
@@ -714,13 +789,13 @@ pub struct RolesView {
     pub roles: Vec<RoleView>,
 }
 
-/// A named strategy, or the default.
+/// A named strategy (its newest version, or `name@version` for that exact one), or the default.
 fn named_or_default(
     conn: &Connection,
     strategy: Option<&str>,
 ) -> Result<(String, StrategySpec), ApiError> {
     Ok(match strategy {
-        Some(name) => wf::resolve_strategy(conn, name)?,
+        Some(name) => wf::resolve_version(conn, name)?,
         None => wf::default_strategy(conn)?,
     })
 }

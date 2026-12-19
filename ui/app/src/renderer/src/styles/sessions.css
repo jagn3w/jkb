@@ -689,10 +689,93 @@
   margin: 0 0 var(--space-1);
 }
 
-/* An aligned grid: agent, role, task, age. */
+/* Each section a block of its own: its heading, the one question it answers, then its content. */
+.rules-section {
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  margin-bottom: var(--space-3);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius);
+}
+
+.agents-rules .rules-section > h3 {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--ink);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.agents-rules .rules-answers {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+}
+
+/* Decisions: two groups side by side, what the main agent may and what waits for you. */
+.decision-groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--space-3);
+}
+
+.decision-group h4 {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.decision-group ul,
+.rules-differs,
+.rules-tasks {
+  margin: 0;
+  padding-left: var(--space-4);
+}
+
+.decisions-other {
+  margin-top: var(--space-2);
+}
+
+/* A strategy's decisions as a small grid: approves designs, lands, edits designs. */
+.decision-grid {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 0 var(--space-3);
+  margin: 2px 0 0 var(--space-4);
+  font-size: var(--text-sm);
+}
+
+.decision-grid > div {
+  display: contents;
+}
+
+.decision-grid dt {
+  color: var(--ink-muted);
+}
+
+.decision-grid dd {
+  margin: 0;
+}
+
+.strategy-describe {
+  margin: 0 0 0 var(--space-4);
+}
+
+.strategy-tag {
+  margin-left: var(--space-1);
+  padding: 0 var(--space-1);
+  font-size: var(--text-xs);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+}
+
+.session-follows {
+  margin-top: var(--space-1);
+}
+
+/* An aligned grid: agent, role, task, started, last active. */
 .agents-grid {
   display: grid;
-  grid-template-columns: minmax(10ch, max-content) minmax(10ch, max-content) minmax(0, 1fr) max-content;
+  grid-template-columns: minmax(10ch, max-content) minmax(10ch, max-content) minmax(0, 1fr) max-content max-content;
   column-gap: var(--space-4);
   font-size: var(--text-sm);
 }
@@ -757,7 +840,7 @@
 }
 
 .session-strategy-list > li + li {
-  margin-top: var(--space-1);
+  margin-top: var(--space-2);
 }
 
 .session-strategy-list input {

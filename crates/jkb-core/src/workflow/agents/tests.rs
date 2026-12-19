@@ -160,7 +160,7 @@ fn the_implementer_records_its_branch_and_binds_before_it_builds() {
         .iter()
         .find(|a| a.name == "swarm-implementer")
         .unwrap();
-    assert_eq!(imp.version, 5);
+    assert_eq!(imp.version, 6);
     let t = &imp.def.template;
     let step = |n: usize| {
         t.find(&format!("\n{n}. "))
@@ -189,6 +189,37 @@ fn the_implementer_records_its_branch_and_binds_before_it_builds() {
     }
     // Only one jkb call is the start: nothing else in the template claims, releases or sets status.
     assert_eq!(t.matches("jkb task start").count(), 1);
+}
+
+/// Before review, the implementer and the reviewer each run the repository's FAST pre-review check
+/// against the integration branch, in the foreground; the full gate is the merge queue's, CI's and
+/// `jkb task land`'s. The templates serve any repository, so they name the check by where its
+/// CLAUDE.md says it is, not by a jkb path.
+#[test]
+fn the_implementer_and_reviewer_run_the_fast_pre_review_check() {
+    let agents = packaged().unwrap();
+    let get = |n: &str| agents.iter().find(|a| a.name == n).unwrap();
+    let imp = get("swarm-implementer");
+    let rev = get("swarm-reviewer");
+    assert_eq!((imp.version, rev.version), (6, 5));
+    let t = &imp.def.template;
+    let verify = &t[t.find("\n5. ").unwrap()..t.find("\n6. ").unwrap()];
+    let checks = &rev.def.template[rev.def.template.find("\n3. ").unwrap()..];
+    for (who, text) in [("implementer step 5", verify), ("reviewer check 3", checks)] {
+        for want in [
+            "fast pre-review check, as its CLAUDE.md names it",
+            "{{integration}}",
+            "FOREGROUND",
+            "600000 ms",
+            "merge queue, CI and `jkb task land`",
+        ] {
+            assert!(text.contains(want), "{who}: {want} in {text}");
+        }
+        assert!(
+            !text.contains("scripts/check.sh"),
+            "{who} names no jkb path"
+        );
+    }
 }
 
 #[test]

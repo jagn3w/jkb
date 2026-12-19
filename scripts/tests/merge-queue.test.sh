@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: scripts/merge-queue.sh scripts/build.sh scripts/test.sh scripts/cargo-env.sh scripts/cargo-pool.sh
 # Behavioural regression test for scripts/merge-queue.sh — the swarm's landing step.
 #
 # WHY THIS FILE EXISTS. Every behaviour below was verified by hand, in scratch repositories, at
@@ -27,6 +28,9 @@ new_workdir
 isolate_git "$work"
 # The queue's lock and logs live under the cache directory: the suite's own, never the machine's.
 export XDG_CACHE_HOME="$work/cache"
+# NOT THE DEV CONTAINER, whatever this runs in: the queue asks the build-pool guard before it moves
+# anything, and that guard is case_disk's subject. Elsewhere it would read the machine's real disks.
+export JKB_CONTAINER_MARKER="$work/not-a-container"
 
 # A repository with the queue in it, a stubbed gate, and a stubbed jkb on PATH.
 mkrepo() {
@@ -34,7 +38,7 @@ mkrepo() {
     rm -rf "$r"; mkdir -p "$r/scripts/tests"
     git init -q "$r"
     git -C "$r" config user.email t@t; git -C "$r" config user.name t
-    cp "$repo_root/scripts/merge-queue.sh" "$r/scripts/"
+    cp "$repo_root/scripts/merge-queue.sh" "$repo_root/scripts/cargo-pool.sh" "$r/scripts/"
     printf '#!/bin/sh\nexit ${BUILD_RC:-0}\n' >"$r/scripts/build.sh"
     printf '#!/bin/sh\nexit ${TEST_RC:-0}\n'  >"$r/scripts/test.sh"
     chmod +x "$r/scripts/build.sh" "$r/scripts/test.sh"
@@ -558,18 +562,21 @@ mkdir -p "$work/bin"
 # A MACHINE WITH NO flock (macOS ships none) gets a stand-in, so the queue's cases still run there:
 # the queue refuses to run unlocked, which case_no_flock pins. Perl's `flock` takes the same lock
 # util-linux's does — on the open file description the shell's fd 9 names, which outlives the
-# helper — for `flock [-n] <fd>`, the one form the queue and this suite use.
+# helper — for `flock [-n] [-s|-x] <fd>`, the forms the queue, the build-pool guard and this suite use.
 # MQ_TEST_FLOCK_SHIM=1 installs it where a real flock exists too, so the stand-in can be exercised.
 if ! command -v flock >/dev/null 2>&1 || [ -n "${MQ_TEST_FLOCK_SHIM:-}" ]; then
     cat >"$work/bin/flock" <<'SHIM'
 #!/usr/bin/env perl
 use Fcntl qw(:flock);
-my $nb = 0;
-if (@ARGV && $ARGV[0] eq '-n') { $nb = 1; shift @ARGV; }
+my $nb = 0; my $mode = LOCK_EX;
+while (@ARGV && $ARGV[0] =~ /^-[nsx]$/) {
+    my $o = shift @ARGV;
+    $nb = 1 if $o eq '-n'; $mode = LOCK_SH if $o eq '-s'; $mode = LOCK_EX if $o eq '-x';
+}
 my $fd = $ARGV[0];
 exit 64 unless defined $fd && $fd =~ /^\d+$/;
 open(my $fh, '>&=', $fd) or exit 1;
-flock($fh, LOCK_EX | ($nb ? LOCK_NB : 0)) or exit 1;
+flock($fh, $mode | ($nb ? LOCK_NB : 0)) or exit 1;
 exit 0;
 SHIM
     chmod +x "$work/bin/flock"
@@ -731,7 +738,41 @@ case_no_tmp_paths() {
         || fail "queue: tmp paths" "merge-queue.sh still names /tmp paths: $hits"
 }
 
-run_cases case_lock_busy case_lock_released_on_kill case_no_flock case_no_tmp_paths \
+# NOT ENOUGH DISK IS A STALL, NOT AN EJECT. build.sh refuses a full disk too, but only after the
+# graft, where its exit reads as a red gate and blames the implementer. The queue asks the same guard
+# before it moves anything. Run as the dev container, with a stub `df` and `du`.
+case_disk() {
+    local r pre_head d out bad="" h="$work/disk-home" bin="$work/disk-bin"
+    mkdir -p "$h/.cargo/target-pool-1" "$h/repos" "$bin"
+    : >"$work/disk-marker"
+    printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "fake 1 1 ${DF_KB:-10485760} 1%% /"\n' >"$bin/df"
+    printf '#!/bin/sh\nprintf "1048576\\t%%s\\n" "$2"\n' >"$bin/du"
+    chmod +x "$bin/df" "$bin/du"
+    r="$(mkrepo disk)"
+    git -C "$r" checkout -qb feat; echo x >>"$r/f"; git -C "$r" commit -qam work
+    git -C "$r" checkout -q trunk
+    pre_head="$(git -C "$r" rev-parse HEAD)"
+    check "too little disk stalls before anything moves" "$r" 3 still 0 \
+        PATH="$bin:$work/bin:$PATH" JKB_CONTAINER_MARKER="$work/disk-marker" \
+        HOME="$h" CARGO_TARGET_DIR="$h/.cargo/target-pool-1" DF_KB=10485760
+    d="$(queue_detail "$r")"
+    case "$d" in "stall: not enough disk to gate feat: refusing to build: only 10 GB free"*) ;;
+        *) bad="$bad [the detail is: $d]" ;; esac
+    [ "$(git -C "$r" rev-parse HEAD)" = "$pre_head" ] || bad="$bad [the queue's worktree moved]"
+    grep -q 'task landed feat --onto trunk' "$r/.jkb-calls" && bad="$bad [jkb was asked about the branch: $(cat "$r/.jkb-calls")]"
+    check "with enough disk the queue lands, and says how full the pool is" "$r" 0 moved 1 \
+        PATH="$bin:$work/bin:$PATH" JKB_CONTAINER_MARKER="$work/disk-marker" \
+        HOME="$h" CARGO_TARGET_DIR="$h/.cargo/target-pool-1" DF_KB=209715200
+    grep -qxF "build pool: $h/.cargo/target-pool-1 holds 1 GB of its 40 GB budget; free: 200 GB on the host disk, 200 GB in Docker's VM disk" "$r.out" \
+        || bad="$bad [no build-pool line: $(tr '\n' '|' <"$r.out")]"
+    # ...never between the detail and the outcome line: the coordinator reads the line before the
+    # outcome as the run's detail.
+    case "$(queue_detail "$r")" in "build pool:"*) bad="$bad [the pool line took the detail's place]" ;; esac
+    [ -z "$bad" ] && ok "the queue's disk refusal is a stall that names the disk, and its pool line never displaces the detail" \
+        || fail "queue: disk" "$bad"
+}
+
+run_cases case_lock_busy case_lock_released_on_kill case_no_flock case_no_tmp_paths case_disk \
           case_signalled case_land case_claude_code_worktree case_unapproved case_moved_after_approval case_red_gate case_red_suite case_nothing_ahead case_empty_work \
           case_conflict case_phantom case_parity case_parity_ff case_dirty_tracked case_untracked_collision \
           case_untracked_rename_collision case_untracked_prefix_collision \

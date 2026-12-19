@@ -2,9 +2,109 @@
 //! import rows from (the Sessions tab design): an open task as a Work-tab row, and finished tasks as
 //! one-line rows folded behind one disclosure. So a task is drawn the same way in both places.
 
+import type { Card } from "@jkb/core";
+
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
+import { boardRow, cardWaits, depsWords, placeWords, roleWords, strategyMark } from "../queue/board";
 import { waitsOnWords, type FinishedRow, type PhaseBar, type SessionWork, type TaskRow } from "./work";
+
+/** What a board card or List row waits on: you, else its dependencies, else who acts next. */
+function CardWaitsView({ card }: { readonly card: Card }): React.JSX.Element | null {
+  const waits = cardWaits(card);
+  switch (waits.kind) {
+    case "you":
+      return (
+        <span className="needs-text">
+          <Explained text={EXPLAIN.work.you}>waiting on you</Explained>: {waits.what}
+        </span>
+      );
+    case "deps":
+      return (
+        <Explained text={EXPLAIN.board.deps} className="muted">
+          {depsWords(waits)}
+        </Explained>
+      );
+    case "next":
+      return (
+        <Explained text={EXPLAIN.board.next(waits.role)} className="muted">
+          next: {roleWords(waits.role)}
+        </Explained>
+      );
+    case "none":
+      return null;
+  }
+}
+
+/**
+ * One task as a board card (the work manager's Board view): its priority, its title (a link: it opens
+ * the task, one line, cut with an ellipsis), the plan and step it sits under unless the filter names
+ * the plan already, who holds it, what it waits on (you, else its dependencies, else who acts next),
+ * and its rules when they are not the app default. The ⋯ button, or a right-click, opens its moves.
+ */
+export function TaskCard({
+  card,
+  filteredPlan,
+  onOpen,
+  onMenu,
+  onDragStart,
+  onDragEnd,
+}: {
+  readonly card: Card;
+  readonly filteredPlan: string | null | undefined;
+  readonly onOpen: (card: Card) => void;
+  readonly onMenu: (card: Card) => void;
+  readonly onDragStart?: (card: Card, e: React.DragEvent) => void;
+  readonly onDragEnd?: () => void;
+}): React.JSX.Element {
+  const place = placeWords(card, filteredPlan);
+  const mark = strategyMark(card);
+  return (
+    <li
+      className="task-card"
+      data-claimed={card.claimed_by !== null || undefined}
+      draggable={onDragStart !== undefined && card.moves.length > 0}
+      onDragStart={onDragStart === undefined ? undefined : (e) => onDragStart(card, e)}
+      onDragEnd={onDragEnd}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onMenu(card);
+      }}
+    >
+      <div className="task-card-top">
+        {card.priority !== null && (
+          <Explained text={EXPLAIN.board.priority(card.priority)} className="task-card-priority">
+            p{card.priority}
+          </Explained>
+        )}
+        <button type="button" className="link task-card-title" onClick={() => onOpen(card)}>
+          {card.hold.title}
+        </button>
+        <button type="button" className="bar-button task-card-menu" aria-haspopup="menu" aria-label={`Moves for ${card.hold.title}`} aria-description={EXPLAIN.board.menu} onClick={() => onMenu(card)}>
+          ⋯
+        </button>
+      </div>
+      {place !== undefined && (
+        <Explained text={EXPLAIN.board.place} className="task-card-place muted">
+          {place}
+        </Explained>
+      )}
+      <div className="task-card-foot">
+        {card.claimed_by !== null && (
+          <Explained text={EXPLAIN.board.claim(card.claimed_by)} className="task-card-claim">
+            ● {card.claimed_by}
+          </Explained>
+        )}
+        <CardWaitsView card={card} />
+        {mark !== undefined && (
+          <Explained text={EXPLAIN.board.strategy(mark)} className="task-card-strategy">
+            {mark}
+          </Explained>
+        )}
+      </div>
+    </li>
+  );
+}
 
 /** The five-step progress bar, from the strategy's phases. */
 export function PhaseBarView({ bar }: { readonly bar: PhaseBar }): React.JSX.Element {
@@ -14,6 +114,75 @@ export function PhaseBarView({ bar }: { readonly bar: PhaseBar }): React.JSX.Ele
         <span key={s} className="phase-step" data-done={i < bar.done || undefined} data-current={i === bar.current || undefined} />
       ))}
     </span>
+  );
+}
+
+/**
+ * One task as a List row (the work manager's List view): the Work tab's row anatomy, in board terms.
+ * The glyph says whether anyone holds the task (● claimed by its owner, ○ unclaimed), never whether
+ * this session does; the stage is said plainly (`phaseWords`), with no guess at whether anyone has
+ * started it; then what it waits on, who holds it, the plan › step it sits under and its moves.
+ */
+export function BoardRowView({
+  card,
+  filteredPlan,
+  onOpen,
+  onMenu,
+  notice,
+}: {
+  readonly card: Card;
+  readonly filteredPlan: string | null | undefined;
+  readonly onOpen: (card: Card) => void;
+  readonly onMenu: (card: Card) => void;
+  readonly notice: string | undefined;
+}): React.JSX.Element {
+  const row = boardRow(card);
+  const place = placeWords(card, filteredPlan);
+  return (
+    <li
+      className="task-row board-row"
+      data-claimed={card.claimed_by === null ? "false" : "true"}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onMenu(card);
+      }}
+    >
+      <span className="task-glyph" aria-label={row.claimLabel}>
+        <Explained text={EXPLAIN.board.holder(card.claimed_by)} mark>
+          {row.glyph}
+        </Explained>
+      </span>
+      <button type="button" className="link task-title" onClick={() => onOpen(card)}>
+        {card.hold.title}
+      </button>
+      <PhaseBarView bar={row.bar} />
+      <span className="task-phase">
+        <Explained text={EXPLAIN.board.stage(row.rawPhase)}>{row.phase}</Explained>
+      </span>
+      <span className="task-right">
+        <CardWaitsView card={card} />
+      </span>
+      <span className="list-row-extra">
+        {card.claimed_by !== null && (
+          <Explained text={EXPLAIN.board.claim(card.claimed_by)} className="muted">
+            {card.claimed_by}
+          </Explained>
+        )}
+        {place !== undefined && (
+          <Explained text={EXPLAIN.board.place} className="muted list-row-place">
+            {place}
+          </Explained>
+        )}
+        <button type="button" className="bar-button" aria-haspopup="menu" aria-label={`Moves for ${card.hold.title}`} aria-description={EXPLAIN.board.menu} onClick={() => onMenu(card)}>
+          ⋯
+        </button>
+        {notice !== undefined && (
+          <Explained text={EXPLAIN.board.refused} className="board-card-notice">
+            {notice}
+          </Explained>
+        )}
+      </span>
+    </li>
   );
 }
 

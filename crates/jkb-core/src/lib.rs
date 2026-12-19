@@ -14,6 +14,7 @@ mod store;
 
 pub mod binding;
 pub mod blob;
+pub mod board;
 pub mod claim;
 pub mod claude_session;
 pub mod containment;
@@ -35,8 +36,10 @@ pub mod nofollow;
 pub mod notify;
 pub mod ns;
 pub mod nstype;
+pub mod onboard;
 pub mod placement;
 pub mod query;
+pub mod queue;
 pub mod removal;
 pub mod reviews;
 pub mod roles;

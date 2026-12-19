@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: scripts/setup.sh scripts/hooks/*
 # Regression test for scripts/lib.sh's two answers to "where do this repo's hooks go":
 # `git_hooks_dir` (the directory git runs hooks from) and `git_hooks_override` (the
 # `core.hooksPath` that replaces it). They share a subject and an oracle, so they share a file.

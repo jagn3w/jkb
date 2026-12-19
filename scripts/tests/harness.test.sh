@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# fast-tier-paths: crates/jkb-cli/tests/common/mod.rs
 # Regression test for scripts/tests/harness.sh itself.
 #
 # Why a test file tests the test harness: `new_workdir` used to register its EXIT trap inside
