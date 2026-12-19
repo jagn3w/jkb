@@ -31,7 +31,9 @@
 #    alone read "849 GB free" while the Mac filled (2026-12-19). Below `${JKB_MIN_FREE_GB:-20}` GB
 #    the build is refused, naming the disk, and below `${JKB_WARN_FREE_GB:-150}` GB it warns with
 #    both numbers. The refusal floor is low on purpose: it is there to prevent the crash, not to fail
-#    one build early.
+#    one build early. The host disk is measured at a FIXED path on the repos mount,
+#    `${JKB_HOST_DISK_PATH:-$HOME/repos}`, never at this checkout: a worktree under `~/.cache/jkb-wt`
+#    is on the overlay, and measuring it read the VM disk twice. No such directory refuses the build.
 #
 # 3. A SIZE BUDGET PER POOL, in the container only. cargo never garbage-collects a target directory,
 #    and one pool reached 303 GB in about 24 days. Before each build into a pool, its size (`du -sk`,
@@ -50,6 +52,15 @@
 #    while cargo runs, so the gaps between one script's cargo calls are open. No `flock` in the
 #    container refuses the build. A leftover process that inherited fd 8 keeps the pool from being
 #    cleaned; it fails safe, warning each build and naming the lock file (`fuser` finds the holder).
+#    The container's `setup.sh` takes the same lock before its `cargo install`.
+#
+#    NOT PROTECTED: a cargo that does not come through a wrapper takes no pool lock. That is chiefly
+#    rust-analyzer's flycheck (`cargo check` into the container's default pool, `~/.cargo/target`),
+#    and any bare `cargo`. A clean therefore first takes each of cargo's OWN locks in the pool
+#    (`<profile>/.cargo-lock`, `.cargo-build-lock`, `.cargo-artifact-lock`) without waiting, and skips
+#    the clean, warning, when one is held. flock is the kernel's, so this sees a cargo in another PID
+#    namespace. It covers only a cargo running at that moment: one that starts during the clean can
+#    fail on missing files, and a re-run rebuilds them.
 #
 #    Incremental compilation stays ON. Measured 2026-12-19 in the container (10 cores), into an
 #    empty pool: a cold `test.sh --all --no-run` took 141 s and left 9.5 GB with incremental (3.1 GB

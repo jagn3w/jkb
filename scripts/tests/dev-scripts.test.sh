@@ -2235,15 +2235,21 @@ _pool_guard() {
 }
 
 # _pool_stubs <df-kb> — write the stub `df` and `du` _pool_guard describes.
+# The repos mount the guard measures as the host disk is $work/pool-repos (JKB_HOST_DISK_PATH). This
+# checkout is deliberately NOT on it, and its own filesystem answers 1 GB: a guard that measured the
+# checkout instead of the repos mount (a worktree under ~/.cache/jkb-wt is on the overlay) would
+# refuse every build here.
 _pool_stubs() {
     local host="${pool_host_kb:-$1}" top
     top="$(cd "$repo_root" && pwd -P)"
+    mkdir -p "$work/pool-repos"
     cat >"$work/pool-bin/df" <<STUB
 #!/bin/sh
 echo "Filesystem 1024-blocks Used Available Capacity Mounted"
 for p; do :; done
 case "\$p" in
-    "$top"|"$top"/*) echo "fake 1 1 $host 1% /" ;;
+    "$work/pool-repos"|"$work/pool-repos"/*) echo "fake 1 1 $host 1% /" ;;
+    "$top"|"$top"/*) echo "fake 1 1 1048576 1% /" ;;
     *) echo "fake 1 1 $1 1% /" ;;
 esac
 STUB
@@ -2259,7 +2265,8 @@ STUB
 # _pool_env — the environment every pool case runs the guard in (in its own subshell): a fake HOME,
 # the container marker, the stubs first on PATH, and nothing the caller exported about pools.
 _pool_env() {
-    export HOME="$work/pool-home" JKB_CONTAINER_MARKER="$work/pool-marker" PATH="$work/pool-bin:$PATH"
+    export HOME="$work/pool-home" JKB_CONTAINER_MARKER="$work/pool-marker" PATH="$work/pool-bin:$PATH" \
+           JKB_HOST_DISK_PATH="$work/pool-repos"
     unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR JKB_TARGET_POOL_SIZE JKB_ALLOW_PRIVATE_TARGET \
           JKB_MIN_FREE_GB JKB_WARN_FREE_GB JKB_POOL_BUDGET_GB XDG_CACHE_HOME
 }
@@ -2409,6 +2416,28 @@ case13_budget() {
         && grep -qF "warning: build pool $p1 holds 41 GB, over its 40 GB budget, but another build is using it (lock $lock): building without cleaning" "$work/pool.err"; } \
         || bad="$bad [over budget, in use: exit $rc, sentinel $([ -f "$p1/debug/deps/sentinel" ] && echo kept || echo gone): $(head -c 300 "$work/pool.err")]"
 
+    # Over budget while a cargo outside the wrappers holds cargo's own lock in the pool (rust-analyzer's
+    # flycheck takes no pool lock): nothing removed, a warning, exit 0.
+    _pool_reset; _pool_sentinels "$p1"; : >"$p1/debug/.cargo-lock"; rm -f "$work/pool-holder.ready"
+    ( exec 7>>"$p1/debug/.cargo-lock"; flock -x 7; : >"$work/pool-holder.ready"; sleep 5 ) &
+    holder=$!
+    _pool_wait "$work/pool-holder.ready"
+    _pool_guard "$big" CARGO_TARGET_DIR="$p1" --; rc=$?
+    kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+    { [ "$rc" = 0 ] && [ -f "$p1/debug/deps/sentinel" ] \
+        && grep -qF "but a cargo outside the wrappers (rust-analyzer's check, a bare cargo) holds its lock: building without cleaning" "$work/pool.err"; } \
+        || bad="$bad [over budget, cargo's lock held: exit $rc, sentinel $([ -f "$p1/debug/deps/sentinel" ] && echo kept || echo gone): $(head -c 300 "$work/pool.err")]"
+
+    # A pool that is a link to somewhere outside ~/.cargo, over budget, is never cleaned and never
+    # refuses the build: it warns and builds.
+    local p3="$h/.cargo/target-pool-3" away="$work/pool-away"
+    rm -rf "$p3" "$away"; mkdir -p "$away"; ln -s "$away" "$p3"; _pool_sentinels "$away"; _pool_reset
+    _pool_guard "$big" CARGO_TARGET_DIR="$p3" --; rc=$?
+    { [ "$rc" = 0 ] && [ -f "$away/debug/deps/sentinel" ] \
+        && grep -qF "and was not cleaned (above): building without cleaning" "$work/pool.err"; } \
+        || bad="$bad [a linked pool outside ~/.cargo over budget: exit $rc: $(head -c 300 "$work/pool.err")]"
+    rm -f "$p3"; mkdir -p "$p3"
+
     # A private dir under the escape, over budget, is never measured.
     _pool_reset
     _pool_guard "$big" CARGO_TARGET_DIR="$h/.cargo/target-agent7" JKB_ALLOW_PRIVATE_TARGET=1 --; rc=$?
@@ -2497,6 +2526,7 @@ case13_report() {
     for marker in "$work/pool-marker" "$work/no-marker"; do
         out="$(cd "$r" && env -i HOME="$h" PATH="$work/pool-bin:$work/report-bin:/usr/bin:/bin" \
             JKB_CONTAINER_MARKER="$marker" CARGO_TARGET_DIR="$h/.cargo/target-pool-1" \
+            JKB_HOST_DISK_PATH="$work/pool-repos" \
             bash "$r/scripts/check.sh" --fast --base main 2>&1)"
         line_pool="$(printf '%s\n' "$out" | grep -n '^build pool: ' | head -1 | cut -d: -f1)"
         line_sum="$(printf '%s\n' "$out" | grep -n '^==> summary' | head -1 | cut -d: -f1)"
@@ -2525,7 +2555,7 @@ case13_disks() {
     : >"$work/pool-marker"
     echo 1048576 >"$work/pool-du.kb"
     pool_host_kb=10485760 _pool_guard 838860800 CARGO_TARGET_DIR="$p1" --; rc=$?
-    { [ "$rc" = 2 ] && grep -qF "only 10 GB free on the host disk (seen through $top)" "$work/pool.err"; } \
+    { [ "$rc" = 2 ] && grep -qF "only 10 GB free on the host disk (seen through $work/pool-repos)" "$work/pool.err"; } \
         || bad="$bad [host 10, VM 800: exit $rc: $(head -c 300 "$work/pool.err")]"
     pool_host_kb=838860800 _pool_guard 10485760 CARGO_TARGET_DIR="$p1" --; rc=$?
     { [ "$rc" = 2 ] && grep -qF "only 10 GB free in Docker's VM disk" "$work/pool.err"; } \
@@ -2533,8 +2563,12 @@ case13_disks() {
     pool_host_kb=209715200 _pool_guard 209715200 CARGO_TARGET_DIR="$p1" --; rc=$?
     { [ "$rc" = 0 ] && [ ! -s "$work/pool.err" ]; } || bad="$bad [both 200: exit $rc: $(head -c 300 "$work/pool.err")]"
     pool_host_kb=104857600 _pool_guard 838860800 CARGO_TARGET_DIR="$p1" --; rc=$?
-    { [ "$rc" = 0 ] && grep -qF "only 100 GB free on the host disk (seen through $top) (below 150 GB; 100 GB on the host disk, 800 GB in Docker's VM disk)" "$work/pool.err"; } \
+    { [ "$rc" = 0 ] && grep -qF "only 100 GB free on the host disk (seen through $work/pool-repos) (below 150 GB; 100 GB on the host disk, 800 GB in Docker's VM disk)" "$work/pool.err"; } \
         || bad="$bad [host 100: exit $rc: $(head -c 300 "$work/pool.err")]"
+    # With no repos mount to measure, the floor cannot be read for the host: refused, saying so.
+    pool_host_kb=209715200 _pool_guard 209715200 CARGO_TARGET_DIR="$p1" JKB_HOST_DISK_PATH="$work/no-such-mount" --; rc=$?
+    { [ "$rc" = 2 ] && grep -qF "$work/no-such-mount is not a directory, so the host disk's free space cannot be measured" "$work/pool.err"; } \
+        || bad="$bad [no repos mount: exit $rc: $(head -c 300 "$work/pool.err")]"
     if [ -z "$bad" ]; then
         ok "the free-space floor reads the host disk as well as Docker's VM disk, and names the one that is short"
     else

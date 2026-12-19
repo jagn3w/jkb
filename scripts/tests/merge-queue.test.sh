@@ -743,7 +743,7 @@ case_no_tmp_paths() {
 # before it moves anything. Run as the dev container, with a stub `df` and `du`.
 case_disk() {
     local r pre_head d out bad="" h="$work/disk-home" bin="$work/disk-bin"
-    mkdir -p "$h/.cargo/target-pool-1" "$bin"
+    mkdir -p "$h/.cargo/target-pool-1" "$h/repos" "$bin"
     : >"$work/disk-marker"
     printf '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "fake 1 1 ${DF_KB:-10485760} 1%% /"\n' >"$bin/df"
     printf '#!/bin/sh\nprintf "1048576\\t%%s\\n" "$2"\n' >"$bin/du"

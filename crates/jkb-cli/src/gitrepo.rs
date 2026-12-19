@@ -1666,6 +1666,19 @@ pub fn has_uncommitted_work(dir: &Path, anchor: &Path) -> Result<Fact> {
     }
 }
 
+/// Whether the index of the worktree at `dir` records a submodule (a gitlink, mode `160000`).
+/// `git worktree remove` refuses a worktree holding one without `--force`, so a sweep that removes
+/// only what git removes unforced must keep it. `Unknown` when git did not answer.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed, or the audit refuses `dir`.
+pub fn has_gitlinks(dir: &Path) -> Result<Fact> {
+    Ok(Fact::maybe(
+        git(dir, &["ls-files", "--stage"])?
+            .map(|out| out.lines().any(|l| l.starts_with("160000 "))),
+    ))
+}
+
 /// Remove the CLEAN linked worktree at `path` of the repository at `dir`: `git worktree remove`
 /// **without `--force`**, so git itself re-checks, at the moment it removes, that the tree is clean
 /// and unlocked — an agent writing there since it was judged is refused, never overridden. The branch

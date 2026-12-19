@@ -102,6 +102,13 @@ jkb_before="$({ cksum < "${CARGO_HOME:-$HOME/.cargo}/bin/jkb"; } 2>/dev/null || 
 # cache (2026-10-03, reported by another session). Online only if offline fails -- a cold cache at
 # first create, before the firewall is up.
 if [ -n "${JKB_REMOTE:-}" ]; then
+  # THE BUILD POOL'S GUARD, as every cargo wrapper takes it (scripts/cargo-pool.sh): in the dev
+  # container `cargo install` builds into CARGO_TARGET_DIR, a shared pool, so it must hold the pool's
+  # lock shared like any build, or an over-budget pool could be cleaned under it. Also the free-space
+  # floor. A no-op outside the container.
+  # shellcheck source=scripts/cargo-pool.sh
+  . "$repo_root/scripts/cargo-pool.sh" || { echo "error: cannot read scripts/cargo-pool.sh" >&2; exit 1; }
+  jkb_target_guard || exit 1
   (cd "$repo_root" && { cargo install --offline --path crates/jkb-cli --locked --force \
       || cargo install --path crates/jkb-cli --locked --force; })
 else

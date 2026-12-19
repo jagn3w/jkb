@@ -1671,8 +1671,10 @@ target directory, and Claude Code keeps every agent worktree whose agent changed
 - **Two disks, and the smaller decides.** Docker's VM disk is a sparse file on the Mac's disk, and
   `df` inside the container reported 849 GB free on it while the repos mount (the Mac's disk
   through virtiofs) reported 519 GB. When the Mac fills, the VM disk cannot grow and goes
-  read-only. `scripts/cargo-pool.sh` (sourced by every cargo wrapper through `cargo-env.sh`, and by
-  the merge queue before it moves anything) measures both, refuses a build below 20 GB on either
+  read-only. `scripts/cargo-pool.sh` (sourced by every cargo wrapper through `cargo-env.sh`, by
+  `setup.sh` before its `cargo install`, and by the merge queue before it moves anything) measures
+  both, the host disk at `~/repos` (`JKB_HOST_DISK_PATH`), never at the checkout, which may be on the
+  overlay (`~/.cache/jkb-wt`). It refuses a build below 20 GB on either
   (`JKB_MIN_FREE_GB`) and warns below 150 GB (`JKB_WARN_FREE_GB`), naming the disk. In the merge
   queue the refusal is a stall (exit 3), not an eject.
 - **A budget per pool**, 40 GB (`JKB_POOL_BUDGET_GB`; 0 turns it off). Over it, a build that finds
@@ -1680,7 +1682,10 @@ target directory, and Claude Code keeps every agent worktree whose agent changed
   a `flock` on `~/.cache/jkb-pools/<pool>.lock`, outside the pool, held shared on fd 8 by every
   cargo wrapper, `check.sh` and the merge queue for their whole run, and exclusively (never
   waiting) by a clean. `check.sh` prints the pool's size and both disks' free space before its
-  summary; the merge queue prints it after its build-guard check.
+  summary; the merge queue prints it after its build-guard check. **rust-analyzer's flycheck is not
+  protected**: it runs `cargo check` into `~/.cargo/target` without a wrapper, so it never takes the
+  pool's lock. A clean skips, warning, while any cargo holds cargo's own lock in the pool, but a
+  flycheck that starts during a clean can fail once on missing files.
 - **Incremental compilation stays on.** Measured 2026-12-19 into an empty pool (10 cores): a cold
   `test.sh --all --no-run` took 141 s and left 9.5 GB with incremental, 103 s and 6.2 GB without;
   a one-line change in `jkb-core/src/item.rs` rebuilt by `test.sh -p jkb-core --no-run` took a

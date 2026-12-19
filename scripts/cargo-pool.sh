@@ -36,6 +36,16 @@ _jkb_in_container() {
     [ -e "${JKB_CONTAINER_MARKER:-/.dockerenv}" ]
 }
 
+# _jkb_host_disk — the directory whose filesystem is the HOST's disk: the repos mount,
+# `${JKB_HOST_DISK_PATH:-$HOME/repos}`. A FIXED path, never this checkout's: a worktree under
+# `~/.cache/jkb-wt` lives on the container's overlay, so measuring the checkout measured Docker's VM
+# disk twice and called one of the answers the host's. Returns 1 when it is not a directory.
+_jkb_host_disk() {
+    local d="${JKB_HOST_DISK_PATH:-$HOME/repos}"
+    [ -d "$d" ] || return 1
+    printf '%s\n' "$d"
+}
+
 # _jkb_checkout — this checkout's root, physical: on the repository mount, so its filesystem is the
 # host's disk. `BASH_SOURCE[0]` inside a function names the file that defined it, this one.
 _jkb_checkout() {
@@ -173,6 +183,20 @@ EOF
     return 0
 }
 
+# _jkb_cargo_idle <pool> — whether no cargo holds one of cargo's own locks in <pool>
+# (`<profile>/.cargo-lock`, `.cargo-build-lock`, `.cargo-artifact-lock`): asked by taking each
+# exclusively without waiting. flock is the kernel's, so this sees a cargo in another PID namespace
+# too — rust-analyzer's flycheck, or any cargo not started through a wrapper, which never takes the
+# pool's own lock. Only while it runs: one that starts after this check is not protected.
+_jkb_cargo_idle() {
+    local f
+    for f in "$1"/.cargo*lock "$1"/*/.cargo*lock; do
+        [ -f "$f" ] || continue
+        flock -n -x "$f" true 2>/dev/null || return 1
+    done
+    return 0
+}
+
 # _jkb_pool_budget <pool> — hold <pool>'s lock shared on fd 8 for the rest of this shell (and every
 # process it starts), cleaning the pool first when it is over JKB_POOL_BUDGET_GB and nobody else holds
 # the lock. Returns 2, saying why, when the lock cannot be taken.
@@ -200,8 +224,13 @@ _jkb_pool_budget() {
             gb=$((kb / 1024 / 1024))
             if flock -n -x 8; then
                 echo "cargo-env: build pool $pool holds $gb GB, over its $budget GB budget (JKB_POOL_BUDGET_GB), and no other build is using it: cleaning it now, so this build starts cold." >&2
-                _jkb_pool_clean "$pool" || return 2
-                echo "cargo-env: cleaned $pool ($gb GB freed)." >&2
+                if ! _jkb_cargo_idle "$pool"; then
+                    echo "warning: build pool $pool holds $gb GB, over its $budget GB budget, but a cargo outside the wrappers (rust-analyzer's check, a bare cargo) holds its lock: building without cleaning; the first build to find it idle cleans it." >&2
+                elif _jkb_pool_clean "$pool"; then
+                    echo "cargo-env: cleaned $pool ($gb GB freed)." >&2
+                else
+                    echo "warning: build pool $pool holds $gb GB, over its $budget GB budget, and was not cleaned (above): building without cleaning." >&2
+                fi
             else
                 echo "warning: build pool $pool holds $gb GB, over its $budget GB budget, but another build is using it (lock $lock): building without cleaning; the first build to find it idle cleans it." >&2
             fi
@@ -251,8 +280,8 @@ EOF
     # the repository mount, which reports the host's disk. Asking only the first read "849 GB free"
     # while the Mac filled.
     local top vm host min="${JKB_MIN_FREE_GB:-20}" warn="${JKB_WARN_FREE_GB:-150}" low low_where
-    top="$(_jkb_checkout)" || {
-        echo "refusing to build: cannot resolve this checkout to measure the host disk's free space" >&2
+    top="$(_jkb_host_disk)" || {
+        echo "refusing to build: ${JKB_HOST_DISK_PATH:-$HOME/repos} is not a directory, so the host disk's free space cannot be measured (the repos mount is the host's disk; set JKB_HOST_DISK_PATH to a directory on it)" >&2
         return 2
     }
     vm="$(_jkb_free_gb "$real")" || {
@@ -291,7 +320,7 @@ jkb_pool_report() {
     dir="$(_jkb_target_dir 2>/dev/null)" || return 0
     real="$(_jkb_physical "$dir" 2>/dev/null)" || real="$dir"
     kb="$(_jkb_pool_size "$real" fresh)" && gb=$((kb / 1024 / 1024))
-    top="$(_jkb_checkout)" && { host="$(_jkb_free_gb "$top")" || host="?"; }
+    top="$(_jkb_host_disk)" && { host="$(_jkb_free_gb "$top")" || host="?"; }
     vm="$(_jkb_free_gb "$real")" || vm="?"
     echo "build pool: $real holds $gb GB of its $budget GB budget; free: $host GB on the host disk, $vm GB in Docker's VM disk"
     return 0

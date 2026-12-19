@@ -188,6 +188,21 @@ impl Fixture {
         git(&sub, &["add", ".gitmodules"]);
         git(&sub, &["commit", "-qm", "submodules"]);
 
+        // A submodule recorded only as a gitlink in its index, with no `.gitmodules`: git refuses to
+        // remove the worktree unforced, so the sweep keeps it rather than failing the run.
+        let gl = self.add("agent-gitlink");
+        let head = git(&self.repo, &["rev-parse", "HEAD"]);
+        git(
+            &gl,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},sub"),
+            ],
+        );
+        git(&gl, &["commit", "-qm", "gitlink"]);
+
         // Its entry's `commondir` names another git directory, which git would then take its config
         // and hooks from.
         self.add("agent-redirected");
@@ -226,6 +241,7 @@ impl Fixture {
             "agent-inflight",
             "agent-wtconfig",
             "agent-submodule",
+            "agent-gitlink",
             "agent-redirected",
             "agent-gone",
             "integration-x",
@@ -244,6 +260,30 @@ fn make_executable(p: &Path) {
 
 #[cfg(not(unix))]
 fn make_executable(_: &Path) {}
+
+/// Every kept worktree of [`Fixture::plant`] is listed with the reason that keeps it.
+fn assert_kept_reasons(text: &str) {
+    for (name, why) in [
+        ("agent-dirty", "uncommitted work"),
+        ("agent-untracked", "uncommitted work"),
+        ("agent-locked", "locked by git"),
+        ("agent-inflight", "in flight (--keep)"),
+        ("agent-recent", "active in the last 24 hour(s)"),
+        ("agent-wtconfig", "config.worktree"),
+        ("agent-submodule", ".gitmodules"),
+        (
+            "agent-gitlink",
+            "it holds a submodule (a gitlink in its index)",
+        ),
+        ("agent-redirected", "not an ordinary linked worktree"),
+    ] {
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(&format!("kept {name} (")))
+            .unwrap_or_else(|| panic!("no kept line for {name}: {text}"));
+        assert!(line.contains(why), "{name}: {line}");
+    }
+}
 
 /// Under `--dry-run` the plan is printed — the one spent worktree, and a reason for each kept one —
 /// and nothing changes; for real, only that worktree goes, its branch stays, and nothing planted
@@ -271,22 +311,7 @@ fn reap_removes_only_spent_agent_worktrees() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{out:?}");
     assert!(text.contains("would remove agent-clean\n"), "{text}");
-    for (name, why) in [
-        ("agent-dirty", "uncommitted work"),
-        ("agent-untracked", "uncommitted work"),
-        ("agent-locked", "locked by git"),
-        ("agent-inflight", "in flight (--keep)"),
-        ("agent-recent", "active in the last 24 hour(s)"),
-        ("agent-wtconfig", "config.worktree"),
-        ("agent-submodule", ".gitmodules"),
-        ("agent-redirected", "not an ordinary linked worktree"),
-    ] {
-        let line = text
-            .lines()
-            .find(|l| l.starts_with(&format!("kept {name} (")))
-            .unwrap_or_else(|| panic!("no kept line for {name}: {text}"));
-        assert!(line.contains(why), "{name}: {line}");
-    }
+    assert_kept_reasons(&text);
     assert!(
         !text.contains("agent-gone"),
         "a vanished worktree is not judged: {text}"
@@ -296,7 +321,7 @@ fn reap_removes_only_spent_agent_worktrees() {
         "not an agent worktree: {text}"
     );
     assert!(
-        text.contains("1 agent worktree(s) would be removed, 8 kept"),
+        text.contains("1 agent worktree(s) would be removed, 9 kept"),
         "{text}"
     );
     assert_eq!(f.list(), list, "a dry run changes no registration");
@@ -339,6 +364,7 @@ fn reap_removes_only_spent_agent_worktrees() {
         "agent-recent",
         "agent-wtconfig",
         "agent-submodule",
+        "agent-gitlink",
         "agent-redirected",
         "integration-x",
     ] {

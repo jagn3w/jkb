@@ -233,6 +233,21 @@ fn judge(
     if let Err(err) = gitrepo::check_repo_config(path) {
         return Ok(Some(format!("jkb's git audit refuses it: {err:#}")));
     }
+    // git refuses to remove a worktree holding a submodule unless forced, and this never forces.
+    match gitrepo::has_gitlinks(path)? {
+        Fact::No => {}
+        Fact::Yes => {
+            return Ok(Some(
+                "it holds a submodule (a gitlink in its index), which git removes only by force"
+                    .to_owned(),
+            ))
+        }
+        Fact::Unknown => {
+            return Ok(Some(
+                "whether it holds a submodule could not be established".to_owned(),
+            ))
+        }
+    }
     if let Some(at) = recent_activity(&entry, opts.min_age) {
         return Ok(Some(format!(
             "active in the last {} hour(s): its {at} changed",
