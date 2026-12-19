@@ -2563,6 +2563,27 @@ else
     rm -rf "$lld_probe"
 fi
 
+# 10. pnpm's store is on the repos mount (the Dockerfile's pnpm_config_store_dir; measurement and
+#     reasons there). Asserted on pnpm's OWN ANSWER rather than on the environment: a spelling pnpm
+#     ignores leaves the variable set and every worktree copying its packages again, silently. Asked
+#     in the checkout's ui/, whose package.json pins the pnpm version corepack runs; a container that
+#     cannot run that pnpm yet (corepack has not fetched it) skips rather than failing.
+pnpm_want="/home/vscode/repos/.pnpm-store"
+pnpm_ui="$(cd "$here_dc/.." && pwd)/ui"
+if [ "${pnpm_config_store_dir:-}" != "$pnpm_want" ]; then
+    bad "pnpm_config_store_dir is [${pnpm_config_store_dir:-}], not $pnpm_want — every worktree's node_modules is a full copy
+       (rebuild: ~/.local/share/jkb-container-kit/kit/.container/run.sh --rm && ~/.local/share/jkb-container-kit/kit/.container/run.sh --build)"
+elif ! command -v pnpm >/dev/null 2>&1 || [ ! -f "$pnpm_ui/package.json" ]; then
+    echo "  skip no pnpm or no ui/ checkout here — pnpm's store was not checked"
+elif ! pnpm_store="$(cd "$pnpm_ui" && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 pnpm store path 2>/dev/null)"; then
+    echo "  skip pnpm did not run here (corepack may not have fetched the pinned version) — its store was not checked"
+else
+    case "$pnpm_store" in
+        "$pnpm_want" | "$pnpm_want"/*) ok "pnpm's store is on the repos mount ($pnpm_store), so worktrees hard-link their packages" ;;
+        *) bad "pnpm store path is $pnpm_store, not under $pnpm_want — pnpm ignored pnpm_config_store_dir, so every worktree copies its packages" ;;
+    esac
+fi
+
 # THE DENY LIST STILL FITS IN ONE ARGV. This is the container's health report, and it said nothing
 # about the one state in which NO Bash tool call works: Claude Code's sandbox profile enumerates
 # every session transcript into a single argv, Linux caps one argument at MAX_ARG_STRLEN, and a

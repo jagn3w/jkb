@@ -447,6 +447,10 @@ gate_step "generate-apparmor self-test" step_apparmor
 gate_step "sweep-transcripts self-test" step_sweep
 gate_step "link-claude-memory self-test" step_memory_link
 
+# HOW FULL THE BUILD POOL IS, so its growth is visible in every gate's output (cargo-env.sh, item 3).
+# An information line, not a step: it can never fail the gate. Nothing outside the dev container.
+jkb_pool_report || true
+
 if [ "$mode" = full ]; then
     gate_summary "All checks passed."
 else

@@ -1659,6 +1659,47 @@ quietly falls back to GNU `ld`, and that check is how you find out. The first bu
 rebuilding the image recompiles everything in the target volume, because changing the flags
 invalidates every cached unit.
 
+## Build disk is bounded, on two disks
+
+On 2026-12-19 the Mac's disk filled. Measured then: the `jkb-cargo-target` volume
+(`~/.cargo/target`) held 303 GB after about 24 days, never cleaned (180 GB `debug/deps`, 95 GB
+`debug/incremental`); the pools `~/.cargo/target-pool-1..3` held about 300 GB more in the
+container's writable layer; and 190 agent worktrees under `.claude/worktrees` held 56 GB of the
+Mac's disk, 146 of them with their own 331 MB `ui/node_modules`. cargo never garbage-collects a
+target directory, and Claude Code keeps every agent worktree whose agent changed anything.
+
+- **Two disks, and the smaller decides.** Docker's VM disk is a sparse file on the Mac's disk, and
+  `df` inside the container reported 849 GB free on it while the repos mount (the Mac's disk
+  through virtiofs) reported 519 GB. When the Mac fills, the VM disk cannot grow and goes
+  read-only. `scripts/cargo-pool.sh` (sourced by every cargo wrapper through `cargo-env.sh`, and by
+  the merge queue before it moves anything) measures both, refuses a build below 20 GB on either
+  (`JKB_MIN_FREE_GB`) and warns below 150 GB (`JKB_WARN_FREE_GB`), naming the disk. In the merge
+  queue the refusal is a stall (exit 3), not an eject.
+- **A budget per pool**, 40 GB (`JKB_POOL_BUDGET_GB`; 0 turns it off). Over it, a build that finds
+  the pool idle removes its contents and starts cold; one that finds it in use warns. "In use" is
+  a `flock` on `~/.cache/jkb-pools/<pool>.lock`, outside the pool, held shared on fd 8 by every
+  cargo wrapper, `check.sh` and the merge queue for their whole run, and exclusively (never
+  waiting) by a clean. `check.sh` prints the pool's size and both disks' free space before its
+  summary; the merge queue prints it after its build-guard check.
+- **Incremental compilation stays on.** Measured 2026-12-19 into an empty pool (10 cores): a cold
+  `test.sh --all --no-run` took 141 s and left 9.5 GB with incremental, 103 s and 6.2 GB without;
+  a one-line change in `jkb-core/src/item.rs` rebuilt by `test.sh -p jkb-core --no-run` took a
+  median 3.9 s with it and 23.0 s without (5.9x). The budget bounds the size either way.
+- **One pnpm store on the repos mount**, `pnpm_config_store_dir=/home/vscode/repos/.pnpm-store`
+  (Dockerfile). Measured: with the store in the writable layer, a file in a worktree's
+  `node_modules/.pnpm` had link count 1, because pnpm falls back from clone to hard link to copy
+  across filesystems. On the virtiofs mount `ln` makes a real hard link (link count 2, same inode)
+  and `cp --reflink=always` fails with `Invalid cross-device link`, so a store on that mount is one
+  pnpm hard-links from. pnpm 11.17 reads this spelling from the environment (`npm_config_store_dir`
+  it ignores). `verify.sh` asserts `pnpm store path` lands under it. The host's pnpm keeps its own
+  store.
+- **Spent agent worktrees are removed on the host** by `jkb task reap --agent-worktrees`
+  (`--dry-run` first, `--keep <agent>` for anything in flight), run as a run request with
+  `--dir ~/repos/jkb`. It removes only clean, unlocked, ordinarily linked worktrees inactive for
+  24 hours and not held by a claim, a running subagent or a jkb session; never forced, never a
+  `git worktree prune`, and never a branch. Inside the container `.git/worktrees` is read-only, so
+  it refuses each removal there before git runs.
+
 ## The container never opens the knowledge base — measured, not assumed
 
 Only `~/.jkb/{logs,claude-memory}` and, read-only, `~/.jkb/drops` are bind-mounted, and no process in here opens `jkb.db`. (*Superseded

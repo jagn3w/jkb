@@ -17,8 +17,9 @@
 #   2  eject   — gate failed on the integrated result; <base> never moved.
 #   3  error   — setup problem: a worktree or branch the queue cannot use (including a worktree
 #               with tracked changes, or an untracked file the graft would overwrite), a graft git
-#               could not build, or a branch with no common ancestor with <base> at all. Nothing
-#               changed.
+#               could not build, a branch with no common ancestor with <base> at all, or (in the dev
+#               container) too little free disk to build, or a build pool the guard refuses
+#               (`stall: not enough disk to gate …`). Nothing changed.
 #   5  stall   — <branch> is already an ancestor of <base>, and the graph cannot say whether an
 #               earlier entry landed its work or it was never committed to. A person decides.
 #   6  stall   — no reviewer approved <branch>'s head: `jkb task landed --check` found no clean
@@ -90,6 +91,9 @@ set -uo pipefail
 # wrapper, not what the wrapper strips.)
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR \
       GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+
+# This script's own directory, resolved before the `cd` below: cargo-pool.sh is its sibling.
+_here="$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)" || _here=""
 
 # Every `scripts/tests/*.test.sh`, derived rather than listed: a suite added to that directory and
 # not to a hand-written list here would be a guard the queue silently does not run.
@@ -340,6 +344,31 @@ printf '%s %s %s %s\n' "$$" "$BRANCH" "$BASE" "$(date +%s)" >"$LOCK"
 mkdir -p "$LOGS" 2>/dev/null \
   || { echo "error: cannot create the queue's log directory $LOGS"; finish 3; }
 rm -f "$LOGS"/*.log
+# ENOUGH DISK, AND THE BUILD POOL, BEFORE ANYTHING MOVES. build.sh would refuse a full disk too, but
+# only after the graft, where its exit 2 reads as a red gate: an eject blaming the implementer for a
+# full disk. So the same guard (cargo-pool.sh, cargo-env.sh's rules) is asked here, in this shell:
+# a refusal is a stall with nothing changed, and a pass leaves this run holding the pool's lock
+# shared on fd 8, inherited by build.sh and test.sh, so no build cleans the pool between them.
+# Outside the dev container it is a no-op.
+# shellcheck source=scripts/cargo-pool.sh
+if [ -z "$_here" ] || ! . "$_here/cargo-pool.sh"; then
+  echo "error: cannot read ${_here:-.}/cargo-pool.sh, which holds the build guard"
+  finish 3
+fi
+if ! jkb_target_guard 2>"$LOGS/guard.log"; then
+  _why="$(tr '\n' ' ' <"$LOGS/guard.log")"
+  case "$_why" in
+    *"GB free"*) echo "stall: not enough disk to gate $BRANCH: $_why" ;;
+    *) echo "stall: the build-pool guard refused to gate $BRANCH: $_why" ;;
+  esac
+  finish 3
+fi
+[ -s "$LOGS/guard.log" ] && cat "$LOGS/guard.log"
+# HOW FULL THE BUILD POOL IS (dev container only), so its growth shows in every queue run's output.
+# Here, at the start, and not beside the outcome line: the coordinator reads the line BEFORE the
+# outcome line as the run's detail (workflow/agents.json), so nothing may come between them. In a
+# subshell and `|| true`, so it cannot change the outcome.
+(jkb_pool_report) 2>/dev/null || true
 # GIT'S REASON, NOT OURS, here as at every later switch. This line discarded git's output and said
 # only "cannot switch to base", so exec-97 (a container run request, 2026-11-25) stalled with its
 # cause swallowed: git had refused the repository as "dubious ownership", and the operator was left

@@ -797,3 +797,23 @@ fn a_process_keeps_its_first_start_across_a_compaction_and_a_clear() {
     start(&db, &blind, "resume", T0 + 2);
     assert_eq!(starts(&db, "s3"), (Some(T0 + 2), Some(T0 + 2)));
 }
+
+/// A subagent is running from its first activity until an end at or after its latest activity; one
+/// active again after its end runs again.
+#[test]
+fn running_subagents_are_those_active_since_their_latest_end() {
+    use super::{running_subagents, subagent_active, subagent_ended};
+    let db = Db::open_in_memory().unwrap();
+    let s = "sess-run";
+    db.write_txn("t", move |c, m| {
+        subagent_active(c, m, s, "a-live", Some("implementer"), T0)?;
+        subagent_active(c, m, s, "a-done", None, T0)?;
+        subagent_ended(c, m, s, "a-done", T0 + 10)?;
+        subagent_active(c, m, s, "a-back", None, T0)?;
+        subagent_ended(c, m, s, "a-back", T0 + 10)?;
+        subagent_active(c, m, s, "a-back", None, T0 + 20)
+    })
+    .unwrap();
+    let running = db.read(running_subagents).unwrap();
+    assert_eq!(running, vec!["a-back".to_owned(), "a-live".to_owned()]);
+}

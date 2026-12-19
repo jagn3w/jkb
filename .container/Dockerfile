@@ -131,6 +131,18 @@ RUN if [ "$JKB_WITH_RUBY" != 1 ]; then echo "JKB_WITH_RUBY=$JKB_WITH_RUBY: no Ru
 ENV BUNDLE_PATH=/home/vscode/.cache/bundle \
     BUNDLE_USER_HOME=/home/vscode/.cache/bundle-home
 
+# ONE pnpm STORE, ON THE SAME MOUNT AS EVERY WORKTREE, so pnpm hard-links packages into each
+# worktree's node_modules instead of copying them. Measured 2026-12-19: with the store in the
+# container's writable layer (pnpm's default, ~/.local/share/pnpm/store), a file in an agent
+# worktree's ui/node_modules/.pnpm had link count 1 -- 146 worktrees each held their own 331 MB copy
+# -- because pnpm's import falls back from clone to hard link to copy across filesystems. On the
+# virtiofs repos mount `ln` makes a real hard link and `cp --reflink` fails (EXDEV), so a store on
+# that mount is the one that links. Container-only: the host's pnpm keeps its own store, and the
+# Code Factory app's clean-clone build is unaffected. pnpm 11.17 reads this spelling from the
+# environment (measured: `pnpm store path` answered /home/vscode/repos/.pnpm-store/v11; the
+# `npm_config_store_dir` spelling was ignored). verify.sh asserts `pnpm store path` lands under it.
+ENV pnpm_config_store_dir=/home/vscode/repos/.pnpm-store
+
 # The firewall script is installed INTO THE IMAGE, root-owned, and sudoers grants exactly that one
 # path. It must never be run from the mounted workspace: a script the agent can edit, that the
 # agent can also sudo, is a root shell with extra steps.

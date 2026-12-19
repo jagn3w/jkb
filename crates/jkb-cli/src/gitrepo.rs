@@ -1576,6 +1576,34 @@ pub struct Worktree {
 /// # Errors
 /// Returns an error if `git` cannot be executed.
 pub fn worktrees(dir: &Path) -> Result<Option<Vec<Worktree>>> {
+    Ok(worktree_entries(dir)?.map(|list| {
+        list.into_iter()
+            .map(|e| Worktree {
+                path: e.path,
+                branch: e.branch,
+            })
+            .collect()
+    }))
+}
+
+/// One entry of `git worktree list --porcelain`, with the two flags git reports beside the branch.
+#[derive(Debug, Clone)]
+pub struct WorktreeEntry {
+    /// The worktree's absolute path.
+    pub path: PathBuf,
+    /// The branch checked out there, or `None` when detached.
+    pub branch: Option<String>,
+    /// git marks it `locked` (`git worktree lock`).
+    pub locked: bool,
+    /// git marks it `prunable`: its directory is gone, as seen from this side.
+    pub prunable: bool,
+}
+
+/// Every worktree of the repository containing `dir`, main copy included, as [`WorktreeEntry`]s.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed.
+pub fn worktree_entries(dir: &Path) -> Result<Option<Vec<WorktreeEntry>>> {
     let Some(text) = git(dir, &["worktree", "list", "--porcelain"])? else {
         // `None`, NOT an empty list. A repo always has at least its own main worktree, so "none"
         // is never a truthful reading of a non-zero exit — and the empty vec was read as *this
@@ -1584,27 +1612,107 @@ pub fn worktrees(dir: &Path) -> Result<Option<Vec<Worktree>>> {
         return Ok(None);
     };
     let mut out = Vec::new();
-    let mut path: Option<PathBuf> = None;
-    let mut branch: Option<String> = None;
+    let mut cur: Option<WorktreeEntry> = None;
     for line in text.lines() {
         if let Some(p) = line.strip_prefix("worktree ") {
             // A blank line separates records, but the last one may have none — flush on the
             // next header instead of relying on the trailing separator.
-            if let Some(prev) = path.take() {
-                out.push(Worktree {
-                    path: prev,
-                    branch: branch.take(),
-                });
+            out.extend(cur.take());
+            cur = Some(WorktreeEntry {
+                path: PathBuf::from(p),
+                branch: None,
+                locked: false,
+                prunable: false,
+            });
+        } else if let Some(e) = cur.as_mut() {
+            if let Some(b) = line.strip_prefix("branch ") {
+                e.branch = Some(b.trim_start_matches("refs/heads/").to_owned());
+            } else if line == "locked" || line.starts_with("locked ") {
+                e.locked = true;
+            } else if line == "prunable" || line.starts_with("prunable ") {
+                e.prunable = true;
             }
-            path = Some(PathBuf::from(p));
-        } else if let Some(b) = line.strip_prefix("branch ") {
-            branch = Some(b.trim_start_matches("refs/heads/").to_owned());
         }
     }
-    if let Some(p) = path {
-        out.push(Worktree { path: p, branch });
-    }
+    out.extend(cur);
     Ok(Some(out))
+}
+
+/// Whether the worktree at `dir` holds uncommitted work — tracked changes or untracked files that
+/// are not ignored — asked as [`is_dirty`] asks it, but **without taking git's optional locks**
+/// (`GIT_OPTIONAL_LOCKS=0`), so the asking never rewrites the worktree's index. The agent-worktree
+/// sweep judges a worktree's recent activity by its index's mtime, and a `git status` that refreshed
+/// the index made a worktree it had just looked at read as active.
+///
+/// # Errors
+/// Returns an error if `git` cannot be executed, or the audit refuses `dir` ([`checked`]).
+pub fn has_uncommitted_work(dir: &Path, anchor: &Path) -> Result<Fact> {
+    match worktree_identity(dir, anchor)? {
+        WorktreeIdentity::Absent => Ok(Fact::No),
+        WorktreeIdentity::Foreign | WorktreeIdentity::Unestablished => Ok(Fact::Unknown),
+        WorktreeIdentity::Own => {
+            let args = ["status", "--porcelain", "--untracked-files=normal"];
+            checked(dir, &args)?;
+            let out = git_cmd(dir, &args)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .output()
+                .with_context(|| format!("running `git status` in {}", dir.display()))?;
+            Ok(if out.status.success() {
+                Fact::from(!out.stdout.is_empty())
+            } else {
+                Fact::Unknown
+            })
+        }
+    }
+}
+
+/// Remove the CLEAN linked worktree at `path` of the repository at `dir`: `git worktree remove`
+/// **without `--force`**, so git itself re-checks, at the moment it removes, that the tree is clean
+/// and unlocked — an agent writing there since it was judged is refused, never overridden. The branch
+/// is left alone, and nothing is pruned.
+///
+/// REFUSED BEFORE GIT RUNS when the registration cannot be written from here, as
+/// [`forget_worktree`] refuses: inside the agent sandbox `.git/worktrees` is read-only, and git
+/// deletes the work tree's files before it reaches the registration, so it would leave a checkout
+/// emptied and still registered. [`forget_remedy`] is not the remedy here; running this on the host is.
+///
+/// # Errors
+/// Returns an error if the registration cannot be found or written from here, or git refuses.
+pub fn remove_clean_worktree(dir: &Path, path: &Path) -> Result<()> {
+    let entry = registration_dir(dir, path).with_context(|| {
+        format!(
+            "no entry under the repository's `.git/worktrees` names {}, so it is not removed",
+            path.display()
+        )
+    })?;
+    let registry = entry.parent().map(Path::to_path_buf);
+    if let Some(read_only) = [Some(entry), registry]
+        .into_iter()
+        .flatten()
+        .find(|d| crate::session::may_write_in(d).is_no())
+    {
+        anyhow::bail!(
+            "{} is read-only to this process, so {} is not removed from here; run this on the host",
+            read_only.display(),
+            path.display()
+        );
+    }
+    let path_s = path.to_string_lossy().into_owned();
+    git_must(dir, &["worktree", "remove", "--", &path_s])?;
+    Ok(())
+}
+
+/// The git directory of the registration of the worktree at `path` (`<common>/worktrees/<name>`), as
+/// [`registration_dir`] finds it: by the `gitdir` back-link git keeps in each entry.
+#[must_use]
+pub fn registration_of(dir: &Path, path: &Path) -> Option<PathBuf> {
+    registration_dir(dir, path)
+}
+
+/// `path` resolved physically ([`physical`]), with `.`/`..` folded by name when it does not exist.
+#[must_use]
+pub fn physical_path(path: &Path) -> PathBuf {
+    physical(&lexical(path))
 }
 
 /// Drop git's registration of the worktree at `path`, whose directory is gone.
@@ -4477,6 +4585,8 @@ mod tests {
         ("tests/cli.rs", "jkb_bare"),     // the_cli_fixture_does_not_inherit_a_repository
         ("tests/onboard.rs", "jkb_bare"), // the_onboard_fixtures_do_not_inherit_a_repository
         ("tests/onboard.rs", "git_cmd"),  // the_onboard_fixtures_do_not_inherit_a_repository
+        ("tests/agent_worktrees.rs", "jkb"), // the_agent_worktree_fixtures_do_not_inherit_a_repository
+        ("tests/agent_worktrees.rs", "git_cmd"), // the_agent_worktree_fixtures_do_not_inherit_a_repository
     ];
     /// `(file, fn)` — spawns that do NOT resolve a repository, listed so that adding one
     /// is a decision rather than an omission.
