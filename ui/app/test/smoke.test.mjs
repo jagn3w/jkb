@@ -163,9 +163,12 @@ for (const [id, label] of [
 // stays put. With no daemon the tabs are near empty, so each region is given a tall block to scroll
 // first. `root` is the tab's own element, `region` what scrolls, `headers` what must stay in view.
 // A pane bar is sticky within its own section (Workflows stacks two), so that one is checked with
-// the block inside its section (`tallIn`), scrolled part way rather than to the end. A `section` of
-// Setup fills what its pane leaves under Setup's row of sections, down to the pane's bottom.
-for (const { id, label, section, root, region, headers, tallIn = region, by } of [
+// the block inside its section (`tallIn`), scrolled part way rather than to the end. The agents pane
+// is drawn at its natural height below the Lifecycle picture, so the column scrolls as a whole: the
+// region is first scrolled to where that section (`from`) meets its top, the bar's resting place,
+// and then on by `by` within it. A `section` of Setup fills what its pane leaves under Setup's row
+// of sections, down to the pane's bottom.
+for (const { id, label, section, root, region, headers, tallIn = region, from, by } of [
   { id: "design", label: "Design", root: ".design-tab", region: ".design-sidebar", headers: [".design-sidebar .sidebar-bar"] },
   { id: "setup", label: "Workflows", section: "workflows", root: ".workflows-tab", region: ".workflows-main", headers: [".workflows-tab > .design-bar"] },
   {
@@ -176,6 +179,7 @@ for (const { id, label, section, root, region, headers, tallIn = region, by } of
     region: ".workflows-main",
     headers: [".workflows-tab > .design-bar", ".agents-pane .pane-bar"],
     tallIn: ".agents-pane .pane-body",
+    from: ".agents-pane",
     by: 1000,
   },
   { id: "setup", label: "Container", section: "container", root: ".container-tab", region: ".container-body", headers: [".container-tab > .design-bar"] },
@@ -183,14 +187,14 @@ for (const { id, label, section, root, region, headers, tallIn = region, by } of
   { id: "code", label: "Code", root: ".code-tab", region: ".code-files", headers: [".code-tab > .design-bar", ".code-files > .pane-bar"] },
   { id: "queue", label: "Queue", root: ".queue-tab", region: ".queue-body", headers: [".queue-tab > .design-bar"] },
 ]) {
-  const how = by === undefined ? "to the end" : `${by}px within ${tallIn}`;
+  const how = by === undefined ? "to the end" : `${by}px within ${tallIn}${from === undefined ? "" : ` from the top of ${from}`}`;
   const what = section === undefined ? `the ${label} tab` : `Setup's ${label} section`;
   test(`${what} fills the frame, which never scrolls, and ${headers.join(", ")} stay in view scrolled ${how}`, { skip }, async () => {
     if (section === undefined) await page.getByRole("tab", { name: label, exact: true }).click();
     else await openSection(label);
     await page.locator(section === undefined ? `#pane-${id}` : `#setup-${section}`).waitFor({ state: "visible" });
     const got = await page.evaluate(
-      ({ id, section, root, region, headers, tallIn, by }) => {
+      ({ id, section, root, region, headers, tallIn, from, by }) => {
         const pane = document.getElementById(`pane-${id}`);
         // What the tab's root fills: its pane, or its section of Setup.
         const home = section === null ? pane : document.getElementById(`setup-${section}`);
@@ -202,8 +206,12 @@ for (const { id, label, section, root, region, headers, tallIn = region, by } of
         // item's automatic minimum is 0, so it would shrink to fit and leave nothing to scroll.
         tall.style.flex = "none";
         pane.querySelector(tallIn).append(tall);
+        // Rounded up, so a sticky bar is already at rest when `before` is read.
+        const offset = (el) => el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+        const start = from === null ? 0 : Math.ceil(offset(pane.querySelector(from)));
+        scroller.scrollTop = start;
         const before = headers.map((h) => pane.querySelector(h).getBoundingClientRect().top);
-        scroller.scrollTop = by === null ? scroller.scrollHeight : by;
+        scroller.scrollTop = by === null ? scroller.scrollHeight : start + by;
         const box = pane.getBoundingClientRect();
         const after = headers.map((h) => {
           const r = pane.querySelector(h).getBoundingClientRect();
@@ -225,7 +233,7 @@ for (const { id, label, section, root, region, headers, tallIn = region, by } of
         tall.remove();
         return out;
       },
-      { id, section: section ?? null, root, region, headers, tallIn, by: by ?? null },
+      { id, section: section ?? null, root, region, headers, tallIn, from: from ?? null, by: by ?? null },
     );
     assert.ok(got.scrolled > 0, `${region} scrolls its own content: ${JSON.stringify(got)}`);
     assert.equal(got.framesScroll, 0, `.panes has nothing to scroll: ${JSON.stringify(got)}`);

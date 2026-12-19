@@ -28,6 +28,11 @@ import { overlaps } from "./lifecycle-boxes.mjs";
 
 const skip = smokeSkip();
 
+// The state-machine picture itself. The pane holds other SVGs too (the key's line swatches), so a
+// bare `.lifecycle-pane svg` names several elements, which a Playwright locator refuses (strict
+// mode) and `querySelector` silently resolves to the first.
+const PICTURE = '#setup-workflows .lifecycle-pane svg[role="group"]';
+
 const fixture = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "fixtures", "workflow-graphs.json"), "utf8"));
 /**
  * The operator's own strategy, agent-designs-agent-lands, in two versions: v1 (the coordinator lands)
@@ -173,7 +178,7 @@ before(async () => {
   await step("tab list", () => page.waitForSelector('[role="tablist"]'));
   await step("Setup tab", () => page.getByRole("tab", { name: "Setup", exact: true }).click());
   await step("Workflows section", () => page.locator("#setup-tab-workflows").click());
-  await step("lifecycle picture", () => page.locator("#setup-workflows .lifecycle-pane svg").waitFor());
+  await step("lifecycle picture", () => page.locator(PICTURE).waitFor());
   await step("fonts", () => page.evaluate(() => document.fonts.ready));
 });
 
@@ -187,16 +192,19 @@ after(async () => {
 async function drawn(which, states) {
   const pane = page.locator("#setup-workflows .lifecycle-pane");
   await pane.getByRole("radio", { name: which === "workflow" ? "Steps" : "Task status" }).click();
+  // The picture by its name, so the boxes read are the machine just waited for. The selector is
+  // built here: a function `page` runs is serialized into the renderer and sees none of this module.
+  const picture = `${PICTURE}[aria-label="The ${which} state machine"]`;
   await page.waitForFunction(
-    ({ which, states }) => {
-      const svg = document.querySelector(`#setup-workflows .lifecycle-pane svg[aria-label="The ${which} state machine"]`);
+    ({ picture, states }) => {
+      const svg = document.querySelector(picture);
       const names = [...(svg?.querySelectorAll(".machine-state") ?? [])].map((g) => g.getAttribute("data-state"));
       return names.length === states.length && names.every((n, i) => n === states[i]);
     },
-    { which, states },
+    { picture, states },
   );
-  return page.evaluate(() => {
-    const svg = document.querySelector("#setup-workflows .lifecycle-pane svg");
+  return page.evaluate((picture) => {
+    const svg = document.querySelector(picture);
     const box = (el, id) => {
       const b = el.getBBox();
       return { id, x: b.x, y: b.y, w: b.width, h: b.height };
@@ -205,7 +213,7 @@ async function drawn(which, states) {
       nodes: [...svg.querySelectorAll(".machine-state")].map((g) => box(g.querySelector("rect"), g.getAttribute("data-state"))),
       labels: [...svg.querySelectorAll(".graph-edge-label")].map((t, i) => box(t, `${i}:${t.textContent}`)),
     };
-  });
+  }, picture);
 }
 
 /**
@@ -223,7 +231,7 @@ async function show(strategy) {
     assert.ok(Date.now() < deadline, `the app never asked for ${strategy}'s machines: ${JSON.stringify(graphsServed)}`);
     await new Promise((r) => setTimeout(r, 50));
   }
-  await page.locator("#setup-workflows .lifecycle-pane svg").waitFor();
+  await page.locator(PICTURE).waitFor();
 }
 
 for (const [strategy, graph] of Object.entries(presets)) {
@@ -377,8 +385,8 @@ test("there is no transitions table under the graph; a key says what each line m
   assert.equal(await lifecycle().locator("table").count(), 0, "no table in the Lifecycle pane");
   assert.equal(await page.locator("#setup-workflows .machine-table").count(), 0);
   // Every step, move and bundle is a button instead.
-  const buttons = lifecycle().locator("svg [role=button]");
-  const parts = (await lifecycle().locator("svg .machine-bus").count()) + (await lifecycle().locator("svg .machine-edge:not(.machine-bus)").count());
+  const buttons = page.locator(PICTURE).locator("[role=button]");
+  const parts = (await page.locator(PICTURE).locator(".machine-bus").count()) + (await page.locator(PICTURE).locator(".machine-edge:not(.machine-bus)").count());
   assert.equal(await buttons.count(), wf.states.length + parts);
   assert.deepEqual(
     await lifecycle().locator(".machine-key li").evaluateAll((li) => li.map((l) => l.getAttribute("data-key"))),
@@ -391,8 +399,8 @@ test("there is no transitions table under the graph; a key says what each line m
   // Side moves off: only the start, the main path and the endings.
   const toggle = lifecycle().getByRole("checkbox");
   await toggle.uncheck();
-  assert.equal(await lifecycle().locator("svg .machine-bus").count(), 0);
-  assert.equal(await lifecycle().locator('svg .machine-edge:not([data-kind="spine"])').count(), 0);
+  assert.equal(await page.locator(PICTURE).locator(".machine-bus").count(), 0);
+  assert.equal(await page.locator(PICTURE).locator('.machine-edge:not([data-kind="spine"])').count(), 0);
   await toggle.check();
 });
 
