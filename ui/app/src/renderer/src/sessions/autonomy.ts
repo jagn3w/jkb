@@ -1,6 +1,6 @@
-//! The session header's *Work autonomously* switch, in words: whether it can be used, what its state
-//! says on the header line, and the idle time it takes. Rust decides every fact (`session.autonomy`'s
-//! `watch`, carried on each summary card); this only spells them.
+//! A session's *Work autonomously* switch (a field of its Settings page), in words: whether it can be
+//! used, what its state says on the header line, and the idle time it takes. Rust decides every fact
+//! (`session.autonomy`'s `watch`, carried on each summary card); this only spells them.
 
 import { AUTONOMY_IDLE_MAX, AUTONOMY_IDLE_MIN, type AutonomyWatch } from "@jkb/core";
 

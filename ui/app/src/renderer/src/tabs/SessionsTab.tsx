@@ -1,18 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
-  AUTONOMY_IDLE_DEFAULT_MIN,
-  AUTONOMY_IDLE_MAX,
-  AUTONOMY_IDLE_MIN,
   decodeExecRequest,
-  decodeSessionAutonomy,
   decodeSessionSummaries,
   decodeStrategies,
   execChainId,
   execOps,
   joinSessions,
   planOps,
-  sessionAutonomyOp,
   sessionRenameOp,
   sessionSummaryOp,
   strategyLabel,
@@ -33,10 +28,12 @@ import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { useNavigation } from "../navigation";
 import { ConfirmEnd } from "../ConfirmEnd";
-import { AgentsRules, SECTION_APPROVED, SECTION_OTHER_RULES } from "../sessions/AgentsRules";
+import { AgentsPage } from "../sessions/AgentsPage";
+import { DecisionsPage, SECTION_APPROVED, SECTION_OTHER_RULES } from "../sessions/DecisionsPage";
+import { SettingsPage } from "../sessions/SettingsPage";
 import { unseenCount, useSeen } from "../sessions/approvalsSeen";
 import { activityWords, endConfirm, withAppEnded, type AppEnded } from "../sessions/end";
-import { autonomyDisabled, autonomyWords, clampIdle } from "../sessions/autonomy";
+import { autonomyWords } from "../sessions/autonomy";
 import { MAX_PAGES, loadHolders, loadPrompts, promptName, type Holders, type Prompts } from "../sessions/data";
 import { useJump } from "../sessions/jump";
 import { usePublishCheckoutSessions } from "../code/CheckoutSessions";
@@ -137,13 +134,13 @@ const clock = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour
  * A selected session is a **page of sub-tabs** ("A session is a page of sub-tabs, and a rail keeps
  * what needs you beside the terminal"): one fixed header line naming it, its role, its branch and how
  * many things need the operator, with the `⋯` menu; under it the sub-tab row, **Terminal · Work ·
- * History · Agents & rules**, each with a count or dot when something there is new or waiting. The
+ * History · Decisions · Agents · Settings**, each with a count or dot when something there is new or waiting. The
  * terminal pane is mounted under every sub-tab and covered by the others, never unmounted or
  * resized: its size depends on the window alone. Beside it a fixed-width **needs-you rail** holds
  * only what needs the operator now, and keeps its width when it holds nothing. Each session
  * remembers its sub-tab in the window; a jump to a session's task, run or event opens the sub-tab
  * that shows it, through `navigation.ts`, recorded for *Back*. A request's review or a run's output
- * opens in a **request tab** of its own after Agents & rules ("A run request opened for review is a
+ * opens in a **request tab** of its own after Settings ("A run request opened for review is a
  * sub-tab of its own"), a page like the others: nothing is drawn over the sub-tab row or the pages.
  * Nothing takes keyboard focus on its own: a new request or a state change only moves a dot.
  *
@@ -205,7 +202,7 @@ export function SessionsTab(): React.JSX.Element {
   /**
    * The pane terminal running `session` (if the app runs it) comes forward in the pane, and takes the
    * keyboard only when the page `next` shows for it is the Terminal sub-tab (`terminalTakesFocus`):
-   * never under a request's page, Work, History or Agents & rules. Nothing else moves the focus.
+   * never under a request's page, Work, History, Decisions, Agents or Settings. Nothing else moves the focus.
    */
   const bringTerminal = useCallback(
     (session: string, next: PageView) => {
@@ -448,17 +445,6 @@ export function SessionsTab(): React.JSX.Element {
     },
     [summarize],
   );
-  // *Work autonomously*: switched on with the repo its checkout was read in, or off; then the
-  // summaries read again, so the header shows where it stands.
-  const autonomy = useCallback(
-    async (session: string, on: boolean, repo: string | null, idleAfterMin: number): Promise<string | undefined> => {
-      const done = decodeSessionAutonomy(await op(sessionAutonomyOp(session, on, repo, idleAfterMin)));
-      if (!done.ok) return done.error.message;
-      await summarize("screen", false);
-      return undefined;
-    },
-    [summarize],
-  );
 
   const titles = prompts.kind === "loaded" ? prompts.value.titles : new Map<string, string>();
   const names = useMemo(
@@ -622,7 +608,10 @@ export function SessionsTab(): React.JSX.Element {
     row === undefined
       ? undefined
       : railOf({ session: row.session, open: requests.open ?? [], ended: requests.ended, unseen: requests.unseen, card, finished: runs.rows, limit: railLimit, unread: runs.unread });
-  const badges = rail === undefined ? {} : subTabBadges(rail);
+  // The Settings page's draft has unsaved changes: a dot on its sub-tab while it is on screen.
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const approvedUnseen = row === undefined || card === undefined ? 0 : unseenCount(seenApprovals, row.session, card.approved);
+  const badges = rail === undefined ? {} : subTabBadges(rail, { approvedUnseen, settingsDirty });
   // A jump to one of this session's tasks: the Work sub-tab with its detail open, recorded for *Back*.
   const openWorkTask = (uid: string): void => {
     if (row !== undefined) nav.openSession(row.session, { sub: subTabFor("task"), task: uid });
@@ -754,14 +743,15 @@ export function SessionsTab(): React.JSX.Element {
               need={needOf(row.notify, 0)}
               count={rail?.count ?? 0}
               onRole={() => nav.openSession(row.session, { sub: "agents" })}
+              onSettings={() => nav.openSession(row.session, { sub: "settings" })}
               onOtherRules={() => {
-                nav.openSession(row.session, { sub: "agents" });
+                nav.openSession(row.session, { sub: "decisions" });
                 // Once the page is drawn, at its *Tasks on other rules* section.
                 window.requestAnimationFrame(() => window.requestAnimationFrame(() => document.getElementById(SECTION_OTHER_RULES)?.scrollIntoView({ block: "start" })));
               }}
-              approvedUnseen={card === undefined ? 0 : unseenCount(seenApprovals, row.session, card.approved)}
+              approvedUnseen={approvedUnseen}
               onApproved={() => {
-                nav.openSession(row.session, { sub: "agents" });
+                nav.openSession(row.session, { sub: "decisions" });
                 // The same path as the other-rules count, at *Approved without you*.
                 window.requestAnimationFrame(() => window.requestAnimationFrame(() => document.getElementById(SECTION_APPROVED)?.scrollIntoView({ block: "start" })));
               }}
@@ -769,7 +759,6 @@ export function SessionsTab(): React.JSX.Element {
               {...(shellRoot === undefined ? {} : { onShell: () => shellAt(shellRoot) })}
               {...(owner === undefined ? {} : { onEnd: () => askEnd(row, owner.key) })}
               onRename={(name) => rename(row.session, name)}
-              onAutonomy={(on, idleAfterMin) => autonomy(row.session, on, card?.repo ?? null, idleAfterMin)}
               {...(shownTerminal === undefined ? {} : { terminal: shownTerminal })}
               {...(place === undefined ? {} : { place })}
               {...(defaultStrategy === undefined ? {} : { defaultStrategy })}
@@ -891,9 +880,33 @@ export function SessionsTab(): React.JSX.Element {
                     )}
                   </div>
                 ))}
+              {row !== undefined && page === "decisions" && (
+                <div className="agents-page">
+                  <DecisionsPage
+                    key={row.session}
+                    card={card}
+                    onTask={openWorkTask}
+                    onChanged={() => summarize("request", false)}
+                    onSettings={() => nav.openSession(row.session, { sub: "settings" })}
+                    {...(strategies === undefined ? {} : { strategies })}
+                  />
+                </div>
+              )}
               {row !== undefined && page === "agents" && (
                 <div className="agents-page">
-                  <AgentsRules card={card} onTask={openWorkTask} onChanged={() => summarize("request", false)} {...(strategies === undefined ? {} : { strategies })} />
+                  <AgentsPage key={row.session} card={card} onTask={openWorkTask} />
+                </div>
+              )}
+              {row !== undefined && page === "settings" && (
+                <div className="agents-page">
+                  <SettingsPage
+                    key={row.session}
+                    card={card}
+                    name={nameFor(row)}
+                    onChanged={() => summarize("request", false)}
+                    onDirty={setSettingsDirty}
+                    {...(strategies === undefined ? {} : { strategies })}
+                  />
                 </div>
               )}
             </div>
@@ -921,7 +934,7 @@ export function SessionsTab(): React.JSX.Element {
 }
 
 /**
- * The sub-tab row: Terminal · Work · History · Agents & rules, each with its count or dot, then the
+ * The sub-tab row: Terminal · Work · History · Decisions · Agents · Settings, each with its count or dot, then the
  * session's request tabs ("exec-312 · review"), each with its × — a framed button beside its tab,
  * never inside it.
  */
@@ -934,7 +947,7 @@ export function SubTabRow({
   onClose,
 }: {
   readonly sub: SubTab;
-  /** The session's sub-tabs in row order (`subTabsOf`): the fixed four, then its request tabs. */
+  /** The session's sub-tabs in row order (`subTabsOf`): the fixed six, then its request tabs. */
   readonly subs: readonly SubTab[];
   readonly tabs: readonly RequestTab[];
   readonly badges: Partial<Record<SubTab, Badge>>;
@@ -959,12 +972,16 @@ export function SubTabRow({
             data-active={sub === t || undefined}
             onClick={() => onPick(t)}
           >
-            {id === undefined ? (
-              label
-            ) : (
+            {id !== undefined ? (
               <Explained text={EXPLAIN.sessions.requestTab} focusable={false}>
                 {label}
               </Explained>
+            ) : EXPLAIN.sessions.subTab[t] !== undefined ? (
+              <Explained text={EXPLAIN.sessions.subTab[t]} focusable={false}>
+                {label}
+              </Explained>
+            ) : (
+              label
             )}
             {b !== undefined && (
               <Explained text={EXPLAIN.sessions.badge(t, b)} focusable={false} mark={b.kind === "dot"}>
@@ -1054,8 +1071,9 @@ export function RequestPage({
 
 /**
  * The one fixed header line: name · role summary · branch · "N need you" in the alert colour, then
- * the `⋯` menu (*Rename*, *Shell here*, *Copy id*, *Work autonomously*, *End session…*), with the
- * switch's state on the line while it is on. Its height never changes, so it
+ * the `⋯` menu (*Rename*, *Shell here*, *Copy id*, *Settings…*, *End session…*), with the
+ * autonomy switch's state on the line while it is on. The strategy's label opens Settings, the role
+ * summary Agents, and the other-rules and approved counts Decisions, at their sections. Its height never changes, so it
  * can never change the terminal's rows from one session to the next. The branch is only what the
  * session's checkout says; without one, how many branches its tasks are on.
  */
@@ -1066,13 +1084,13 @@ export function SessionHeader({
   need,
   count,
   onRole,
+  onSettings,
   onOtherRules,
   approvedUnseen = 0,
   onApproved,
   onShell,
   onEnd,
   onRename,
-  onAutonomy,
   terminal,
   place,
   defaultStrategy,
@@ -1087,11 +1105,11 @@ export function SessionHeader({
   readonly defaultStrategy?: string;
   /** The strategies listing: each one's newest version, which a task's version is compared with. */
   readonly listed?: readonly Strategy[];
-  /** Open *Agents & rules* at *Tasks on other rules*. */
+  /** Open *Decisions* at *Tasks on other rules*. */
   readonly onOtherRules?: () => void;
   /** How many designs this session approved without you that you have not seen (`approvalsSeen`). */
   readonly approvedUnseen?: number;
-  /** Open *Agents & rules* at *Approved without you*. */
+  /** Open *Decisions* at *Approved without you*. */
   readonly onApproved?: () => void;
   readonly card: SessionCard | undefined;
   readonly name: string;
@@ -1099,7 +1117,10 @@ export function SessionHeader({
   readonly need: ReturnType<typeof needOf>;
   /** How many things need the operator: what the rail holds. */
   readonly count: number;
+  /** Open *Agents*: what the session acts as, and its agents. */
   readonly onRole: () => void;
+  /** Open *Settings*: the session's strategy, landing check and autonomy; absent, the label is plain. */
+  readonly onSettings?: () => void;
   /** *Shell here*: a login shell in the Shells tab, in the session's checkout; absent until it is read. */
   readonly onShell?: () => void;
   /**
@@ -1109,16 +1130,9 @@ export function SessionHeader({
   readonly onEnd?: () => void;
   /** *Rename…*: `session.rename`; resolves to why it was refused, or `undefined` once renamed. */
   readonly onRename?: (name: string) => Promise<string | undefined>;
-  /**
-   * *Work autonomously*: `session.autonomy`, on (after the idle time, in minutes) or off; resolves to
-   * why it was refused, or `undefined` once switched.
-   */
-  readonly onAutonomy?: (on: boolean, idleAfterMin: number) => Promise<string | undefined>;
 }): React.JSX.Element {
   const [menu, setMenu] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [idleMin, setIdleMin] = useState(AUTONOMY_IDLE_DEFAULT_MIN);
-  const [autonomyError, setAutonomyError] = useState<string | undefined>(undefined);
   // The inline editor: the operator's name so far, or null while the name is shown.
   const [draft, setDraft] = useState<string | null>(null);
   const [renameError, setRenameError] = useState<string | undefined>(undefined);
@@ -1127,18 +1141,8 @@ export function SessionHeader({
     setMenu(false);
     setDraft(null);
     setRenameError(undefined);
-    setAutonomyError(undefined);
-    setIdleMin(AUTONOMY_IDLE_DEFAULT_MIN);
   }, [row.session]);
   const watch = card?.autonomy ?? null;
-  const autonomyBlocked = autonomyDisabled(watch, onAutonomy !== undefined);
-  const switchAutonomy = (): void => {
-    if (onAutonomy === undefined || watch === null) return;
-    void onAutonomy(!watch.on, idleMin).then((refused) => {
-      setAutonomyError(refused);
-      if (refused === undefined) setMenu(false);
-    });
-  };
   const branch = card === undefined ? undefined : branchWords(card);
   const differ = card === undefined ? [] : strategyDiffers(card, defaultStrategy, listed);
   const ownLabel = card === undefined ? "" : strategyLabel(sessionIdentity(card, defaultStrategy, listed) ?? ownStrategy(card, defaultStrategy));
@@ -1196,7 +1200,13 @@ export function SessionHeader({
         {card !== undefined && (
           <>
             <span className="sep">·</span>
-            <Explained text={EXPLAIN.sessions.ownStrategy}>{ownLabel}</Explained>
+            {onSettings === undefined ? (
+              <Explained text={EXPLAIN.sessions.ownStrategy}>{ownLabel}</Explained>
+            ) : (
+              <button type="button" className="link" data-own-strategy="true" aria-description={EXPLAIN.sessions.ownStrategy} onClick={onSettings}>
+                {ownLabel}
+              </button>
+            )}
             {differ.length > 0 && (
               <>
                 <span className="sep">·</span>
@@ -1255,7 +1265,6 @@ export function SessionHeader({
             </span>
           </>
         )}
-        {autonomyError !== undefined && <span className="needs-text">{autonomyError}</span>}
         {terminal !== undefined && <TerminalFacts entry={terminal} />}
         <span className="spacer" />
         <div className="session-menu-anchor">
@@ -1304,28 +1313,16 @@ export function SessionHeader({
               </button>
               <button
                 type="button"
-                role="menuitemcheckbox"
-                aria-checked={watch?.on ?? false}
-                disabled={autonomyBlocked !== undefined}
-                aria-description={autonomyBlocked ?? EXPLAIN.sessions.autonomy}
-                onClick={switchAutonomy}
+                role="menuitem"
+                disabled={onSettings === undefined}
+                aria-description={EXPLAIN.sessions.openSettings}
+                onClick={() => {
+                  setMenu(false);
+                  onSettings?.();
+                }}
               >
-                Work autonomously
+                Settings…
               </button>
-              {watch !== null && !watch.on && autonomyBlocked === undefined && (
-                <label className="session-autonomy-idle" aria-description={EXPLAIN.sessions.autonomyIdle}>
-                  after{" "}
-                  <input
-                    type="number"
-                    min={AUTONOMY_IDLE_MIN}
-                    max={AUTONOMY_IDLE_MAX}
-                    value={idleMin}
-                    aria-label="Idle minutes before a reminder"
-                    onChange={(e) => setIdleMin(clampIdle(Number(e.target.value)))}
-                  />{" "}
-                  idle minutes
-                </label>
-              )}
               <button
                 type="button"
                 role="menuitem"

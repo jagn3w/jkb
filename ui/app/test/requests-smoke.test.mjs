@@ -1,7 +1,7 @@
 //! A session's run requests in the built app, in Electron (the Sessions tab design, and the
 //! Executions design it carries): the session's chip carries the red dot while a request waits; its
 //! needs-you rail shows the request as its command, escaped, and where it runs; *Review & run* opens
-//! the full review in a request sub-tab of its own ("exec-1 · review", after Agents & rules), where Run stays disabled while main cannot say what would run
+//! the full review in a request sub-tab of its own ("exec-1 · review", after Settings), where Run stays disabled while main cannot say what would run
 //! (here: the directory is not on this machine) and Decline asks for a note before it sends anything;
 //! a failure not yet opened is in the rail with its exit code and dot, a run that succeeded is listed
 //! below it with no dot (uncounted, reopenable), and opening the failure shows its output and moves it
@@ -177,7 +177,7 @@ test("the session's chip carries the dot, and its request is shown by its comman
 test("Review & run shows the full argv; Run stays disabled; Decline needs a note", opts, async () => {
   const pane = page.locator("#pane-sessions");
   await pane.getByRole("article", { name: "Run request exec-1" }).getByRole("button", { name: "Review & run" }).click();
-  // The review is a request sub-tab of its own, after Agents & rules, and its page: no overlay.
+  // The review is a request sub-tab of its own, after Settings, and its page: no overlay.
   const tabs = pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab");
   await pane.getByRole("tab", { name: "exec-1 · review" }).waitFor();
   assert.equal(await tabs.last().getAttribute("aria-selected"), "true", "opened and shown, last in the row");

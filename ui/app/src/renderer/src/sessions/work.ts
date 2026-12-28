@@ -13,7 +13,7 @@
 //!   nothing else;
 //! - **the sub-tab each session remembers**, and which sub-tab a jump opens;
 //! - **the request tabs** ("A run request opened for review is a sub-tab of its own"): *Review & run*
-//!   and *Output* open a temporary sub-tab after Agents & rules, at most three per session, each
+//!   and *Output* open a temporary sub-tab after Settings, at most three per session, each
 //!   closing itself once its request has ended and that has been seen.
 //
 // Nothing here decides a phase, a role or a strategy: `session.summary` carries them (Rust's). What is
@@ -38,7 +38,6 @@ import {
   type Hold,
   type SessionCard,
   type Strategy,
-  type StrategyWiden,
   type ToggleFacts,
 } from "@jkb/core";
 
@@ -49,7 +48,7 @@ import { holdsNow, runningAgents } from "./workspace";
 // ---- the sub-tabs ----------------------------------------------------------------------------------
 
 /** A session's fixed sub-tabs, in the order the row draws them; its request tabs follow them. */
-export const SUB_TABS = ["terminal", "work", "history", "agents"] as const;
+export const SUB_TABS = ["terminal", "work", "history", "decisions", "agents", "settings"] as const;
 export type FixedSubTab = (typeof SUB_TABS)[number];
 
 /**
@@ -58,7 +57,7 @@ export type FixedSubTab = (typeof SUB_TABS)[number];
  */
 export type RequestKey = `request:${string}`;
 
-/** A sub-tab: one of the fixed four, or one of the session's request tabs. */
+/** A sub-tab: one of the fixed six, or one of the session's request tabs. */
 export type SubTab = FixedSubTab | RequestKey;
 
 /** What each fixed sub-tab is called. */
@@ -66,7 +65,9 @@ export const SUB_TAB_LABEL: Readonly<Record<FixedSubTab, string>> = {
   terminal: "Terminal",
   work: "Work",
   history: "History",
-  agents: "Agents & rules",
+  decisions: "Decisions",
+  agents: "Agents",
+  settings: "Settings",
 };
 
 /** Whether `v` names a sub-tab: a fixed one, or a request tab's key. */
@@ -119,7 +120,7 @@ export function requestTabsOf(v: PageView, session: string | undefined): readonl
   return (session === undefined ? undefined : v.reqs.get(session)) ?? [];
 }
 
-/** `session`'s sub-tabs, in the order the row draws them: the fixed four, then its request tabs. */
+/** `session`'s sub-tabs, in the order the row draws them: the fixed six, then its request tabs. */
 export function subTabsOf(v: PageView, session: string | undefined): readonly SubTab[] {
   return [...SUB_TABS, ...requestTabsOf(v, session).map((t) => requestKey(t.id))];
 }
@@ -1429,19 +1430,31 @@ export function railOf(input: {
 /** A sub-tab's count, or a dot, on the sub-tab row: what is new or waiting there. */
 export type Badge = { readonly kind: "count"; readonly n: number; readonly alert: boolean } | { readonly kind: "dot" };
 
+/** What the sub-tab row's badges read beyond the rail: the Decisions count and the Settings dot. */
+export interface PageBadges {
+  /** How many designs this session approved without you that you have not seen (`approvalsSeen`). */
+  readonly approvedUnseen?: number;
+  /** Whether the Settings page holds a draft with changes. */
+  readonly settingsDirty?: boolean;
+}
+
 /**
  * The badges, only where something is new or waiting: Terminal counts what the rail holds; Work, its
- * tasks waiting on the operator; History, a dot for an unseen failure; Agents & rules, nothing.
+ * tasks waiting on the operator; History, a dot for an unseen failure; Decisions, the designs approved
+ * without you that you have not seen; Settings, a dot while its draft has unsaved changes; Agents,
+ * nothing.
  */
-export function subTabBadges(rail: Rail): Partial<Record<SubTab, Badge>> {
+export function subTabBadges(rail: Rail, pages: PageBadges = {}): Partial<Record<SubTab, Badge>> {
   const out: Partial<Record<SubTab, Badge>> = {};
   if (rail.count > 0) out.terminal = { kind: "count", n: rail.count, alert: true };
   if (rail.tasks.length > 0) out.work = { kind: "count", n: rail.tasks.length, alert: true };
   if (rail.failures.length > 0) out.history = { kind: "dot" };
+  if ((pages.approvedUnseen ?? 0) > 0) out.decisions = { kind: "count", n: pages.approvedUnseen ?? 0, alert: true };
+  if (pages.settingsDirty === true) out.settings = { kind: "dot" };
   return out;
 }
 
-// ---- Agents & rules ------------------------------------------------------------------------------
+// ---- Decisions -----------------------------------------------------------------------------------
 
 /** One block under Rules: a strategy, once, with the tasks that run it. */
 export interface RulesBlock {
@@ -1557,28 +1570,6 @@ export function strategyOptionWords(s: Pick<Strategy, "name" | "describe" | "tog
   const self = policy === "refuse" ? "" : ` Self-approved design changes: ${selfApprovalWords(policy)}.`;
   const tail = `${who}${self}`.trim();
   return tail === "" ? `${s.name} — ${s.describe}` : `${s.name} — ${s.describe} ${tail}`;
-}
-
-/**
- * The confirmation before a strategy is set on a session: what it lets the session's coordinator do,
- * where (its repositories), and how many tasks waiting on you now would not, from jkb's preview.
- * `strategy` is `null` for the app default, shown as `defaultName`, which clears it.
- */
-export function strategyConfirmWords(
-  strategy: string | null,
-  defaultName: string,
-  widens: readonly StrategyWiden[],
-  repos: readonly string[],
-): string {
-  if (strategy === null) {
-    return `Follow the app default (${defaultName}) again? This session's coordinator then approves designs and lands only where each task's own strategy lets it.`;
-  }
-  const where = repos.join(", ");
-  const head = `Let this session's coordinator approve designs and land as ${strategy} allows, in ${where}? Each task's own strategy still applies on top; tasks you pinned by hand, and designs that need your decision, are left to you.`;
-  const freed = widens.filter((w) => w.now === "operator" && w.after !== "operator").length;
-  if (freed === 0) return `${head} No task waiting on you now would stop waiting.`;
-  const tasks = freed === 1 ? "1 task waiting on you now" : `${freed} tasks waiting on you now`;
-  return `${head} ${tasks} would not.`;
 }
 
 /** Who holds a toggle, in words, the operator read as "you" (`@jkb/core`'s words, re-exported where it was). */

@@ -1,6 +1,6 @@
 //! The Sessions workspace's rules without a window (the Sessions tab design): the strip's order and
 //! what a chip says, the three terminal-area states, *More sessions*' grouping and search, the header's
-//! and *Agents & rules*' wording, a request's command line and a history row's status, and which
+//! and *Decisions*' and *Agents*' wording, a request's command line and a history row's status, and which
 //! failed runs keep their dot.
 //
 // Bundled with esbuild, as in shell.test.mjs.
@@ -332,7 +332,7 @@ test("a session is named by its work, never its id; the same name is told apart 
   assert.deepEqual([...names.values()], ["Fix · a", "Fix · b", "Other"]);
 });
 
-test("the header counts only the subagents running; Agents & rules folds the finished ones, newest first", () => {
+test("the header counts only the subagents running; Agents folds the finished ones, newest first", () => {
   // Operator report 2026-12-12: "coordinator, 40 agents" on a session running none -- the count was
   // every subagent the session had ever started.
   // An unmapped subagent: no type, so no role.
@@ -370,12 +370,12 @@ test("the header counts only the subagents running; Agents & rules folds the fin
     "unmapped, the shared type names them",
   );
   assert.equal(ws.roleWords({ agents: [agent(), impl("a"), sub("b")], holds: [] }), "coordinator, 2 agents running", "an untyped one mixes them");
-  const pane = fs.readFileSync(path.join(renderer, "sessions", "AgentsRules.tsx"), "utf8");
+  const pane = fs.readFileSync(path.join(renderer, "sessions", "AgentsPage.tsx"), "utf8");
   assert.match(pane, /\{\[\.\.\.\(main === undefined \? \[\] : \[main\]\), \.\.\.running\]\.map/, "the grid lists the main agent and the running ones");
   assert.match(pane, /<details className="agents-finished">[\s\S]*?\{finished\.length\} finished/, "the finished ones fold under one line");
 });
 
-test("the header and Agents & rules word the facts session.summary carries, the operator as you", () => {
+test("the header and Decisions word the facts session.summary carries, the operator as you", () => {
   const card = { agents: [agent(), agent({ agent_id: "x", agent_type: "implementer", role: "implementer", role_from: "agent_type" }), agent({ agent_id: "y" })], holds: [hold("a"), hold("b")] };
   assert.equal(ws.roleSummary(card, "design-reviewed"), "coordinator, 2 agents running, design-reviewed");
   assert.equal(ws.roleWords({ agents: [], holds: [] }), "no role");

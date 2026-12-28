@@ -587,12 +587,14 @@ test("asks are numbered per scope, a stale page is dropped, and showing the tab 
 
 // The Sessions workspace's pieces, rendered from fixtures of what `session.summary` and `exec.*`
 // answer (the decoders are ui/core's; the rules are sessions-workspace.test.mjs's).
-test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Agents & rules, the rail, and a review whose Run the keyboard cannot press", async () => {
+test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Decisions, Agents, Settings, the rail, and a review whose Run the keyboard cannot press", async () => {
   const { render } = await load(
     path.join(src, "workspace-entry.tsx"),
     `import { renderToString } from "react-dom/server";
      import { Chip, MoreSessions, SessionHeader, SubTabRow } from "./tabs/SessionsTab";
-     import { AgentsRules } from "./sessions/AgentsRules";
+     import { AgentsPage } from "./sessions/AgentsPage";
+     import { DecisionsPage } from "./sessions/DecisionsPage";
+     import { SettingsPage } from "./sessions/SettingsPage";
      import { WorkPage } from "./sessions/WorkPage";
      import { railOf } from "./sessions/work";
      import { NeedsRail, ReviewRun } from "./executions/RequestsPane";
@@ -602,9 +604,11 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
        header: renderToString(<SessionHeader row={f.row} card={f.card} name="Write the parser" need={{ kind: "input" }} count={2} onRole={() => {}} />),
        unread: renderToString(<SessionHeader row={f.row} card={{ ...f.card, branch: null }} name="Write the parser" need={undefined} count={0} onRole={() => {}} />),
        named: renderToString(<SessionHeader row={f.row} card={{ ...f.card, name: { rung: "operator", name: "Parser work" } }} name="Parser work" need={undefined} count={0} onRole={() => {}} onRename={async () => undefined} />),
-       subtabs: renderToString(<SubTabRow sub="work" subs={["terminal", "work", "history", "agents", "request:exec-312"]} tabs={[{ kind: "review", id: "exec-312", seen: false }]} badges={{ terminal: { kind: "count", n: 2, alert: true }, history: { kind: "dot" } }} onPick={() => {}} onClose={() => {}} />),
+       subtabs: renderToString(<SubTabRow sub="work" subs={["terminal", "work", "history", "decisions", "agents", "settings", "request:exec-312"]} tabs={[{ kind: "review", id: "exec-312", seen: false }]} badges={{ terminal: { kind: "count", n: 2, alert: true }, history: { kind: "dot" } }} onPick={() => {}} onClose={() => {}} />),
        work: renderToString(<WorkPage card={f.card} selected={undefined} onSelect={() => {}} onDesign={() => {}} onTimeline={() => {}} />),
-       rules: renderToString(<AgentsRules card={f.card} onTask={() => {}} onChanged={async () => {}} />),
+       decisions: renderToString(<DecisionsPage card={f.card} onTask={() => {}} onChanged={async () => {}} onSettings={() => {}} />),
+       agents: renderToString(<AgentsPage card={f.card} onTask={() => {}} />),
+       settings: renderToString(<SettingsPage card={f.card} name="Write the parser" onChanged={async () => {}} />),
        rail: renderToString(<NeedsRail session={f.row.session} rail={railOf({ session: f.row.session, open: [], ended: [], unseen: () => false, card: f.card })} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
        empty: renderToString(<NeedsRail session={f.row.session} rail={{ requests: [], tasks: [], failures: [], count: 0, landings: [], running: [], recent: [], more: 0 }} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
        landing: renderToString(<NeedsRail session={f.row.session} rail={railOf({ session: f.row.session, open: [f.landing], ended: [], unseen: () => false, card: undefined })} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
@@ -721,11 +725,15 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     assert.match(out.subtabs, /Terminal<span class="explained" aria-describedby="[^"]+"><span class="subtab-count" data-alert="true">2<\/span><span id="[^"]+" class="explain-text" hidden="">2 things wait on you/, "a count explains itself");
     assert.match(out.subtabs, /aria-selected="true"[^>]*>Work</);
     assert.match(out.subtabs, /History<span class="explained explained-mark" aria-describedby="[^"]+"><span class="needs-dot"/);
-    assert.match(out.subtabs, /Agents &amp; rules<\/button>/);
-    // A request tab after Agents & rules, named by its request, explained, with a framed × beside it.
+    // Decisions, Agents and Settings, each explained on its tab.
+    for (const label of ["Decisions", "Agents", "Settings"]) {
+      assert.match(out.subtabs, new RegExp(`<span class="explained" aria-describedby="[^"]+">${label}<span id="[^"]+" class="explain-text" hidden="">[^<]+</span></span></button>`), label);
+    }
+    assert.doesNotMatch(out.subtabs, /Agents &amp; rules/);
+    // A request tab after Settings, named by its request, explained, with a framed × beside it.
     assert.match(
       out.subtabs,
-      /Agents &amp; rules<\/button><span class="subtab-request"><button type="button" role="tab" aria-selected="false" aria-controls="session-sub-request:exec-312" class="subtab"><span class="explained" aria-describedby="[^"]+">exec-312 · review<span id="[^"]+" class="explain-text" hidden="">A run request you opened/,
+      /Settings<span id="[^"]+" class="explain-text" hidden="">[^<]+<\/span><\/span><\/button><span class="subtab-request"><button type="button" role="tab" aria-selected="false" aria-controls="session-sub-request:exec-312" class="subtab"><span class="explained" aria-describedby="[^"]+">exec-312 · review<span id="[^"]+" class="explain-text" hidden="">A run request you opened/,
     );
     assert.match(out.subtabs, /<button type="button" class="bar-button subtab-close" aria-label="Close exec-312 · review" aria-description="Closes this tab\.[^"]*">×<\/button><\/span><\/div>$/);
     // Work: the staging branch with its state and PR (no repository answer in a render: not known,
@@ -737,28 +745,31 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
     assert.match(out.work, /○[\s\S]*Bound only/);
     assert.match(out.work, /No branch to land on yet[\s\S]*Approve me[\s\S]*awaiting your design approval[\s\S]*waiting on you<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span>: approve its design/);
     assert.match(out.work, /class="phase-bar"(?:(?!<\/span><\/span>)[\s\S])*data-done="true"/, "the bar marks the steps done");
-    // Agents & rules: its sections, each a block with its heading and the question it answers.
-    const sections = [...out.rules.matchAll(/<section class="rules-section" aria-label="([^"]+)"/g)].map((m) => m[1]);
-    assert.deepEqual(
-      sections,
-      ["This session", "Decisions", "Agents", "Choose the strategy for this session&#x27;s work", "How this session&#x27;s landings are checked"],
-      "every task runs the session's own strategy: no Tasks on other rules",
-    );
-    assert.match(out.rules, /Acts as <strong>coordinator<\/strong><span class="muted"> · container credential<\/span> <span class="explained" tabindex="0" aria-describedby="[^"]+">ⓘ<span id="[^"]+" class="explain-text" hidden="">the container credential, checked on each call\./, "the credential on the line, its provenance behind the ⓘ");
+    // Decisions, Agents and Settings: each page's sections, each a block with its heading and the question it answers.
+    const sections = (html) => [...html.matchAll(/<section class="rules-section" aria-label="([^"]+)"/g)].map((m) => m[1]);
+    assert.deepEqual(sections(out.decisions), ["Decisions"], "every task runs the session's own strategy: no Tasks on other rules");
+    assert.deepEqual(sections(out.agents), ["Acts as", "Agents"]);
+    assert.deepEqual(sections(out.settings), ["Strategy for this session&#x27;s work", "Applies in", "How landings are checked", "Work autonomously"]);
+    assert.match(out.decisions, /Under <strong>design-reviewed<\/strong>[\s\S]*?data-open-settings="true"[^>]*>Change in Settings<\/button>/, "which strategy these come from, and where to change it");
+    assert.doesNotMatch(out.decisions, /agents-grid|type="radio"|type="checkbox"/, "no agents and nothing editable on Decisions");
+    assert.doesNotMatch(out.agents, /type="radio"|type="checkbox"|session-strategy|Strategy for/, "no strategy, no grant, nothing editable on Agents");
+    assert.doesNotMatch(out.settings, /agents-grid|data-group="may"/, "no agent rows and no decisions on Settings");
+    assert.doesNotMatch(out.settings, /Save…|Apply</, "nothing drafted yet: no Save, no review");
+    assert.match(out.agents, /Acts as <strong>coordinator<\/strong><span class="muted"> · container credential<\/span> <span class="explained" tabindex="0" aria-describedby="[^"]+">ⓘ<span id="[^"]+" class="explain-text" hidden="">the container credential, checked on each call\./, "the credential on the line, its provenance behind the ⓘ");
     // Decisions read the session's own strategy, which lets the coordinator land: never a contradiction.
-    const may = /data-group="may"[\s\S]*?<\/div>/.exec(out.rules)[0];
-    const waits = /data-group="waits"[\s\S]*?<\/div>/.exec(out.rules)[0];
+    const may = /data-group="may"[\s\S]*?<\/div>/.exec(out.decisions)[0];
+    const waits = /data-group="waits"[\s\S]*?<\/div>/.exec(out.decisions)[0];
     assert.match(may, /data-decision="land"/);
     assert.doesNotMatch(may, /data-decision="approve_design"/);
     for (const d of ["approve_design", "run_outside", "grant_reviewer"]) assert.match(waits, new RegExp(`data-decision="${d}"`));
     assert.doesNotMatch(waits, /data-decision="land"/, "it may land, so landing does not wait for you");
-    assert.match(out.rules, /The coordinator may, without asking you/);
-    assert.doesNotMatch(out.rules, /must-ask|Must ask you/);
-    assert.doesNotMatch(out.rules, /class="you"/, "red is only for waiting on you");
-    assert.match(out.rules, /class="agents-grid" role="table"/);
-    assert.match(out.rules, /implementer<span class="agent-live"> ←<\/span>/);
-    assert.match(out.rules, /Started<span/);
-    assert.match(out.rules, /Last active<span/);
+    assert.match(out.decisions, /The coordinator may, without asking you/);
+    assert.doesNotMatch(out.decisions, /must-ask|Must ask you/);
+    assert.doesNotMatch(out.decisions, /class="you"/, "red is only for waiting on you");
+    assert.match(out.agents, /class="agents-grid" role="table"/);
+    assert.match(out.agents, /implementer<span class="agent-live"> ←<\/span>/);
+    assert.match(out.agents, /Started<span/);
+    assert.match(out.agents, /Last active<span/);
     // The rail: the task waiting on you; with nothing, it says so.
     assert.match(out.rail, /Approve me<\/button><span class="needs-text">waiting on you: approve its design/);
     assert.doesNotMatch(out.rail, /Write the parser/, "nothing else");
@@ -787,20 +798,25 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Age
 });
 
 
-// Agents & rules on the operator's 2026-12-18 card: the session chose agent-designs-agent-lands, whose
+// Decisions, Agents and Settings on the operator's 2026-12-18 card: the session chose agent-designs-agent-lands, whose
 // newest version (v2) lets the coordinator approve designs and land; its tasks run v2, v1 pinned by
 // hand, v1 from an earlier choice of the session, and design-reviewed as the app default.
-test("Agents & rules on the 2026-12-18 card: decisions from the session's own strategy, other rules apart, each strategy listed once", async () => {
+test("Decisions and Settings on the 2026-12-18 card: decisions from the session's own strategy, other rules apart, each strategy listed once", async () => {
   const { render } = await load(
     path.join(src, "rules-entry.tsx"),
     `import { renderToString } from "react-dom/server";
-     import { AgentsRules } from "./sessions/AgentsRules";
+     import { AgentsPage } from "./sessions/AgentsPage";
+     import { DecisionsPage } from "./sessions/DecisionsPage";
+     import { SettingsPage } from "./sessions/SettingsPage";
      import { SessionHeader } from "./tabs/SessionsTab";
      export const render = (f) => ({
-       rules: renderToString(<AgentsRules card={f.card} onTask={() => {}} onChanged={async () => {}} strategies={f.listing} />),
-       pinnedDefault: renderToString(<AgentsRules card={{ ...f.card, strategy: "design-reviewed" }} onTask={() => {}} onChanged={async () => {}} strategies={f.listing} />),
-       followsDefault: renderToString(<AgentsRules card={{ ...f.card, strategy: null }} onTask={() => {}} onChanged={async () => {}} strategies={f.listing} />),
+       decisions: renderToString(<DecisionsPage card={f.card} onTask={() => {}} onChanged={async () => {}} onSettings={() => {}} strategies={f.listing} />),
+       agents: renderToString(<AgentsPage card={f.card} onTask={() => {}} />),
+       settings: renderToString(<SettingsPage card={f.card} name="Sessions feedback" onChanged={async () => {}} strategies={f.listing} />),
+       pinnedDefault: renderToString(<SettingsPage card={{ ...f.card, strategy: "design-reviewed" }} name="Sessions feedback" onChanged={async () => {}} strategies={f.listing} />),
+       followsDefault: renderToString(<SettingsPage card={{ ...f.card, strategy: null }} name="Sessions feedback" onChanged={async () => {}} strategies={f.listing} />),
        header: renderToString(<SessionHeader row={f.row} card={f.card} name="Sessions feedback" need={undefined} count={0} onRole={() => {}} defaultStrategy="design-reviewed" listed={f.listing.strategies} />),
+       linked: renderToString(<SessionHeader row={f.row} card={f.card} name="Sessions feedback" need={undefined} count={0} onRole={() => {}} onSettings={() => {}} defaultStrategy="design-reviewed" listed={f.listing.strategies} />),
      });`,
   );
   const S = "5b0a2f3e-0000-4000-8000-000000000001";
@@ -861,7 +877,8 @@ test("Agents & rules on the 2026-12-18 card: decisions from the session's own st
   globalThis.window = { jkb: {}, localStorage: { getItem: () => null, setItem: () => {} } };
   try {
     const out = Object.fromEntries(Object.entries(render(f)).map(([k, h]) => [k, h.replaceAll("<!-- -->", "")]));
-    const section = (name) => new RegExp(`<section class="rules-section" aria-label="${name}"[^>]*>([\\s\\S]*?)</section>`).exec(out.rules)?.[1] ?? "";
+    const sectionOf = (html, name) => new RegExp(`<section class="rules-section" aria-label="${name}"[^>]*>([\\s\\S]*?)</section>`).exec(html)?.[1] ?? "";
+    const section = (name) => sectionOf(out.decisions, name);
     // Decisions: approve designs and land the coordinator may; run requests and reviewers wait for you.
     const decisions = section("Decisions");
     const may = /data-group="may"[\s\S]*?<\/div>/.exec(decisions)[0];
@@ -895,18 +912,18 @@ test("Agents & rules on the 2026-12-18 card: decisions from the session's own st
     assert.doesNotMatch(pinned.body, /data-grant=/, "no answer from jkb, no line");
     assert.match(dflt.body, /only you may approve designs[\s\S]*only you may land/);
     // Agents: a running reviewer that wrote nothing shows when it started and was last at work.
-    const agents = section("Agents");
+    const agents = sectionOf(out.agents, "Agents");
     assert.match(agents, /jkb-reviewer|reviewer/);
     assert.match(agents, /2m ago[\s\S]*2m ago/, "started and last active");
     assert.doesNotMatch(agents, /none yet/);
     assert.match(agents, /not on a task/);
     // Choose: each strategy once; the default with its tag; factory's description derived.
-    const choose = section("Choose the strategy for this session&#x27;s work");
+    const choose = sectionOf(out.settings, "Strategy for this session&#x27;s work");
     assert.equal((choose.match(/data-strategy="design-reviewed"/g) ?? []).length, 1, "the default is listed once");
     assert.match(choose, /data-strategy="design-reviewed"[\s\S]*?app default<span/);
     assert.match(choose, /data-strategy="agent-designs-agent-lands@2" data-checked="true"/, "the session's choice is checked");
-    assert.match(choose, /Applies in[\s\S]*Reading the repositories jkb knows/, "the scope comes first, from jkb's list");
-    assert.match(section("This session"), /chosen for this session, in jkb/, "the strategy is shown with its scope");
+    assert.match(sectionOf(out.settings, "Applies in"), /Reading the repositories jkb knows/, "the scope, from jkb's list");
+    assert.match(out.decisions, /^<div class="agents-rules decisions-page"><p class="session-follows">Under <strong>agent-designs-agent-lands · v2<\/strong><span class="muted">, <span class="explained"[^>]*>in jkb</, "the strategy is shown with its scope");
     assert.match(choose, /Like design-reviewed, except the coordinator may land\./);
     assert.doesNotMatch(choose, /No description recorded/);
     assert.doesNotMatch(choose, /data-follow-default/, "a session on another strategy has nothing to switch back from");
@@ -916,6 +933,7 @@ test("Agents & rules on the 2026-12-18 card: decisions from the session's own st
     assert.doesNotMatch(out.followsDefault, /pinned by name/);
     // The header: the session's strategy by its label, then how many open tasks follow other rules.
     assert.match(out.header, />agent-designs-agent-lands · v2<span/);
+    assert.match(out.linked, /<button type="button" class="link" data-own-strategy="true" aria-description="[^"]+">agent-designs-agent-lands · v2<\/button>/, "with Settings to open, the label is its link");
     assert.match(out.header, /data-other-rules="3"[^>]*>3 open tasks follow other rules<\/button>/);
     assert.doesNotMatch(out.header, /tasks differ/);
   } finally {

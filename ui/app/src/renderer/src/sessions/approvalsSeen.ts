@@ -1,5 +1,5 @@
 //! Which designs approved without the operator the operator has seen: the header's "N approved
-//! without you" and the "new" mark in *Agents & rules* (the Sessions design, "Approved without you").
+//! without you" and the "new" mark in *Decisions* (the Sessions design, "Approved without you").
 //! "Seen" is the window's localStorage, a convenience and never a record, as `executions/opened.ts`
 //! is for opened runs: another window, or a cleared store, shows the count again, which is harmless
 //! for a feed read after the fact. The CLI shows everything.

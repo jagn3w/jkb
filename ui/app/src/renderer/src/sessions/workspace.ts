@@ -1,7 +1,7 @@
 //! The Sessions workspace's rules (the Sessions tab design), kept apart from React so they are tested
 //! without a window: which sessions the strip shows and in what order, what a chip says, which of
 //! the terminal area's three states a session is in, how *More sessions* groups the ended ones, and
-//! how the header and *Agents & rules* word the facts `session.summary` carries.
+//! how the header, *Decisions* and *Agents* word the facts `session.summary` carries.
 //
 // Nothing here decides a role, a phase or a name: those are Rust's (`session.summary`), and this only
 // spells them. What is decided here is presentation: order, grouping, wording.
@@ -503,7 +503,7 @@ export function finishedAgents<A extends Pick<AgentFacts, "agent_id" | "ended_ms
 /** The holds the header shows before "+N", claimed first (bound-only ones dimmed). */
 export const HOLDS_SHOWN = 2;
 
-// ---- *Agents & rules* -----------------------------------------------------------------------
+// ---- *Decisions* and *Agents* -----------------------------------------------------------------------
 
 /** Who a toggle names, with the operator read as **you** (`@jkb/core`'s words, re-exported where it was). */
 export { toggleWho } from "@jkb/core";

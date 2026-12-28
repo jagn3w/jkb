@@ -354,11 +354,26 @@ test("the sub-tab row's badges, only where something waits: the rail's count on 
   assert.deepEqual(w.subTabBadges({ requests: [], tasks: [], failures: [], count: 0 }), {}, "work merely in flight is not news");
 });
 
+test("Decisions counts the approvals you have not seen, alert-coloured; Settings carries a dot while its draft is dirty; Agents nothing", () => {
+  const quiet = { requests: [], tasks: [], failures: [], count: 0 };
+  assert.deepEqual(w.subTabBadges(quiet, { approvedUnseen: 2, settingsDirty: true }), {
+    decisions: { kind: "count", n: 2, alert: true },
+    settings: { kind: "dot" },
+  });
+  assert.deepEqual(w.subTabBadges(quiet, { approvedUnseen: 0, settingsDirty: false }), {});
+  assert.match(ex.EXPLAIN.sessions.badge("settings", { kind: "dot" }), /not saved yet/);
+  assert.doesNotMatch(ex.EXPLAIN.sessions.badge("settings", { kind: "dot" }), /run/, "the Settings dot is not History's");
+  assert.match(ex.EXPLAIN.sessions.badge("decisions", { kind: "count", n: 2, alert: true }), /^2 designs this session approved without you/);
+});
+
 // ---- the sub-tabs -------------------------------------------------------------------------------
 
 test("each session remembers its sub-tab, the Terminal by default; a jump opens the sub-tab that shows it", () => {
-  assert.deepEqual([...w.SUB_TABS], ["terminal", "work", "history", "agents"]);
-  assert.equal(w.SUB_TAB_LABEL.agents, "Agents & rules");
+  assert.deepEqual([...w.SUB_TABS], ["terminal", "work", "history", "decisions", "agents", "settings"]);
+  assert.deepEqual(
+    w.SUB_TABS.map((t) => w.SUB_TAB_LABEL[t]),
+    ["Terminal", "Work", "History", "Decisions", "Agents", "Settings"],
+  );
   let m = new Map();
   assert.equal(w.subTabOf(m, "s1"), "terminal");
   assert.equal(w.subTabOf(m, undefined), "terminal");
@@ -370,11 +385,13 @@ test("each session remembers its sub-tab, the Terminal by default; a jump opens 
   assert.equal(w.subTabFor("task"), "work");
   assert.equal(w.subTabFor("run"), "history");
   assert.equal(w.subTabFor("event"), "history");
-  assert.equal(w.isSubTab("agents"), true);
+  assert.equal(w.isSubTab("agents"), true, "a remembered or Back-recorded Agents & rules opens the Agents page");
+  assert.equal(w.isSubTab("decisions"), true);
+  assert.equal(w.isSubTab("settings"), true);
   assert.equal(w.isSubTab("requests"), false);
 });
 
-test("Agents & rules: each strategy once with its task count, the unreadable apart, the operator as plain 'you'", () => {
+test("Decisions: each strategy once with its task count, the unreadable apart, the operator as plain 'you'", () => {
   const { blocks, unreadable } = w.rulesOf([
     hold("a"),
     hold("b", { strategy: strategy("autonomous") }),
@@ -393,7 +410,7 @@ test("Agents & rules: each strategy once with its task count, the unreadable apa
   assert.equal(w.mustAskLine, undefined, "Must ask you is gone: Decisions reads the session's own strategy");
 });
 
-test("Agents & rules: each Rules block names where its strategy came from, one origin a block", () => {
+test("Decisions: each Rules block names where its strategy came from, one origin a block", () => {
   const mine = { ...strategy("autonomous"), from: "session", from_session: "s1" };
   const { blocks } = w.rulesOf([
     hold("a", { strategy: mine }),
@@ -410,7 +427,7 @@ test("Agents & rules: each Rules block names where its strategy came from, one o
   ]);
 });
 
-test("the strategy picker says who approves designs and who lands, and the confirmation how many tasks change and from what", () => {
+test("the strategy picker says who approves designs and who lands", () => {
   const toggles = [
     { name: "approves_design", label: "approves designs", roles: ["operator", "coordinator"] },
     { name: "lands", label: "lands", roles: ["operator"] },
@@ -418,38 +435,6 @@ test("the strategy picker says who approves designs and who lands, and the confi
   assert.equal(w.togglesWords(toggles), "Approves designs: you, coordinator. Lands: you.");
   assert.equal(w.togglesWords(undefined), "", "an older jkb lists no toggles");
   assert.equal(w.strategyOptionWords({ name: "coordinated", describe: "The coordinator approves.", toggles }), "coordinated — The coordinator approves. Approves designs: you, coordinator. Lands: you.");
-  const widens = [
-    { uid: "a", title: "A", phase: "design_review", now: "operator", after: "coordinator" },
-    { uid: "b", title: "B", phase: "landable", now: "operator", after: "coordinator" },
-    { uid: "c", title: "C", phase: "implement", now: "implementer", after: "implementer" },
-  ];
-  assert.equal(
-    w.strategyConfirmWords("autonomous", "design-reviewed", widens, ["jkb"]),
-    "Let this session's coordinator approve designs and land as autonomous allows, in jkb? Each task's own strategy still applies on top; tasks you pinned by hand, and designs that need your decision, are left to you. 2 tasks waiting on you now would not.",
-  );
-  assert.equal(
-    w.strategyConfirmWords("autonomous", "design-reviewed", [], ["jkb", "other"]),
-    "Let this session's coordinator approve designs and land as autonomous allows, in jkb, other? Each task's own strategy still applies on top; tasks you pinned by hand, and designs that need your decision, are left to you. No task waiting on you now would stop waiting.",
-  );
-  assert.equal(
-    w.strategyConfirmWords(null, "design-reviewed", [], []),
-    "Follow the app default (design-reviewed) again? This session's coordinator then approves designs and lands only where each task's own strategy lets it.",
-  );
-});
-
-test("the strategy picker asks jkb what a choice widens, confirms it, and only then records it, with a scope", () => {
-  const view = read("sessions", "AgentsRules.tsx");
-  const preview = view.indexOf("sessionStrategyOp(session, next, repos, true)");
-  const confirm = view.indexOf("window.confirm(strategyConfirmWords(");
-  const apply = view.indexOf("sessionStrategyOp(session, next, repos, false)");
-  assert.ok(preview > 0 && confirm > preview && apply > confirm, "preview, then confirm, then apply");
-  assert.match(view, /next !== null && repos\.length === 0/, "a strategy needs at least one repository");
-  assert.match(view, /<StrategyChooser card=\{card\} listing=\{listing\}/, "the last section is the chooser");
-  assert.doesNotMatch(view, /<strong>App default<\/strong>/, "the default is listed once, with a tag, not as a second entry");
-  assert.match(view, /app default<\/Explained>/, "the default's entry carries the tag");
-  assert.doesNotMatch(view, /next === chosen\) return/, "re-choosing the same strategy takes its newest version");
-  assert.doesNotMatch(view, /Move these onto/, "a session's strategy pins nothing, so no group is moved");
-  assert.match(view, /data-follow-default="true" onClick=\{\(\) => void choose\(null\)\}/, "following the app default again records null");
 });
 
 test("a strategy's scope starts at what it applies in now, else the session's own repository, never all of them", () => {
@@ -641,26 +626,26 @@ test("a task's timeline asked for with no session selected has a page to draw on
 
 // ---- request tabs ("A run request opened for review is a sub-tab of its own") ----------------------
 
-test("Review & run adds a request tab after Agents & rules and shows it; clicking Terminal shows the terminal and the tab stays", () => {
+test("Review & run adds a request tab after Settings and shows it; clicking Terminal shows the terminal and the tab stays", () => {
   const win = sessionsWindow();
   win.openSession("S");
   win.openRequest("review", "exec-312");
-  assert.deepEqual(win.row(), ["Terminal", "Work", "History", "Agents & rules", "exec-312 · review"]);
+  assert.deepEqual(win.row(), ["Terminal", "Work", "History", "Decisions", "Agents", "Settings", "exec-312 · review"]);
   assert.equal(win.sub(), "request:exec-312");
   assert.equal(win.page(), "request:exec-312", "the request tab is the page shown, under the sub-tab row");
   win.click("terminal");
   assert.equal(win.sub(), "terminal");
   assert.equal(win.page(), undefined, "the terminal is uncovered");
-  assert.deepEqual(win.row(), ["Terminal", "Work", "History", "Agents & rules", "exec-312 · review"], "the request tab is still listed");
+  assert.deepEqual(win.row(), ["Terminal", "Work", "History", "Decisions", "Agents", "Settings", "exec-312 · review"], "the request tab is still listed");
   win.click("request:exec-312");
   assert.equal(win.page(), "request:exec-312", "and the operator can go back to it");
   // Output opens the same way, named so.
   win.openRequest("output", "exec-9");
-  assert.deepEqual(win.row().slice(4), ["exec-312 · review", "exec-9 · output"]);
+  assert.deepEqual(win.row().slice(6), ["exec-312 · review", "exec-9 · output"]);
   // A review that ran becomes its output, in place.
   win.click("request:exec-312");
   win.shows({ kind: "output", id: "exec-312" });
-  assert.deepEqual(win.row().slice(4), ["exec-312 · output", "exec-9 · output"]);
+  assert.deepEqual(win.row().slice(6), ["exec-312 · output", "exec-9 · output"]);
   assert.equal(win.sub(), "request:exec-312");
 });
 
@@ -746,7 +731,7 @@ test("a request tab's × closes it, and the Terminal is shown when it was the on
   assert.equal(win.sub(), "terminal");
   win.click("work");
   win.close("exec-1");
-  assert.deepEqual(win.row(), ["Terminal", "Work", "History", "Agents & rules"]);
+  assert.deepEqual(win.row(), ["Terminal", "Work", "History", "Decisions", "Agents", "Settings"]);
   assert.equal(win.sub(), "work", "closing a tab not shown leaves the sub-tab alone");
 });
 
@@ -755,10 +740,10 @@ test("two sessions keep separate request tabs", () => {
   win.openSession("S1");
   win.openRequest("review", "exec-1");
   win.openSession("S2");
-  assert.deepEqual(win.row(), ["Terminal", "Work", "History", "Agents & rules"], "S2 has none of S1's");
+  assert.deepEqual(win.row(), ["Terminal", "Work", "History", "Decisions", "Agents", "Settings"], "S2 has none of S1's");
   win.openRequest("output", "exec-2");
   win.openSession("S1");
-  assert.deepEqual(win.row().slice(4), ["exec-1 · review"]);
+  assert.deepEqual(win.row().slice(6), ["exec-1 · review"]);
   assert.equal(win.sub(), "request:exec-1", "S1 remembers it was on its request tab");
   assert.deepEqual(win.tabs("S2").map((t) => t.id), ["exec-2"]);
 });
@@ -912,7 +897,7 @@ test("every derived count and state word on the page explains itself, and link-l
   assert.match(E.work.groupState, /review round N/);
   const tabSrc = read("tabs", "SessionsTab.tsx");
   assert.match(tabSrc, /<Explained text=\{EXPLAIN\.sessions\.badge\(t, b\)\} focusable=\{false\} mark=\{b\.kind === "dot"\}>/);
-  const rules = read("sessions", "AgentsRules.tsx");
+  const rules = read("sessions", "AgentsPage.tsx");
   assert.match(rules, /Last active<\/Explained>/);
   assert.match(rules, /EXPLAIN\.agents\.lastActive\(/, "the last recorded step is the row's hover");
   assert.doesNotMatch(rules, /Last event|title=\{/, "no native tooltip on a row: the explanations are the only hover cards");

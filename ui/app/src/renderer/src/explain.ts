@@ -174,13 +174,13 @@ export const EXPLAIN = {
           ? "Every open task of it runs that one."
           : `${count(differ.length, "open task follows", "open tasks follow")} other rules: ${differ
               .map((d) => (d.runs === null ? `${d.title} (its strategy cannot be read: ${d.why})` : `${d.title} runs ${d.runs} (${d.why})`))
-              .join("; ")}. Other rules: another strategy than the session's. Click to compare them in Agents & rules.`
+              .join("; ")}. Other rules: another strategy than the session's. Click to compare them in Decisions.`
       } Only tasks it holds now count: not finished ones, nor one only a finished agent worked on.`,
     approved:
-      "Designs this session approved on its own since you last looked, because its strategy lets it. Nothing waited on you. Click to read them, and what changed, in Agents & rules.",
+      "Designs this session approved on its own since you last looked, because its strategy lets it. Nothing waited on you. Click to read them, and what changed, in Decisions.",
     ownStrategy:
-      "The strategy this session's work follows: who approves designs, who lands, and what the reviews must show. Its version is the newest one. Agents & rules says what it lets this session decide alone.",
-    role: "Opens Agents & rules: the role this session acts as, how many helper agents are running now (named by their kind when they are all one kind, like implementers), and the strategy its tasks follow. A helper runs from when it starts until it finishes, and runs again if it is sent more work after that. Helpers that have finished are listed there, folded.",
+      "The strategy this session's work follows: who approves designs, who lands, and what the reviews must show. Its version is the newest one. Click to change it in Settings; Decisions says what it lets this session decide alone.",
+    role: "Opens Agents: the role this session acts as, and how many helper agents are running now (named by their kind when they are all one kind, like implementers). A helper runs from when it starts until it finishes, and runs again if it is sent more work after that. Helpers that have finished are listed there, folded.",
     /** Where a session's name came from (Rust picks the source; this only says which). */
     name: (n: SessionName, shown: string, landings: readonly { readonly onto: string | null; readonly landed: number; readonly pr: number | null }[] = []) =>
       `${shown}${/[.!?)]$/.test(shown) ? "" : "."} ${nameSource(n)}${n.rung === "work" && landings.length > 0 ? ` ${EXPLAIN.sessions.landedBranches(landings)}` : ""}`,
@@ -191,6 +191,15 @@ export const EXPLAIN = {
     rename: "Gives this session a name of your own, over the one it is given.",
     shellHere: "Opens a login shell in the container, in this session's checkout, in the Shells tab.",
     copyId: "Copies the session's id, which claude --resume takes.",
+    openSettings:
+      "Opens this session's Settings: its strategy, the repositories it applies in, how its landings are checked, and whether it works autonomously. Nothing there changes until you save.",
+    /** What each of the session's own pages holds, on its sub-tab. */
+    subTab: {
+      decisions:
+        "What this session's main agent may decide without asking you and what waits for you, the designs it approved without you, and its tasks that follow other rules.",
+      agents: "The role this session acts as, the agents working for it now, and the ones that have finished.",
+      settings: "This session's strategy, where it applies, how its landings are checked and whether it works autonomously. A change waits until you save it.",
+    } as Readonly<Record<string, string>>,
     autonomy:
       "While this is on, jkb reminds the session to keep queueing work when it has sat idle with ready tasks: never while you or it is mid-turn, never while a subagent or run request runs, at most once every half hour (longer while nothing changes), and at most 24 times a day. The reminder grants nothing: no approval, no landing.",
     autonomyIdle: "How long the session must sit idle, with nothing running, before jkb reminds it: 5 to 240 minutes.",
@@ -334,7 +343,7 @@ export const EXPLAIN = {
             : "GitHub says its pull request was merged.",
   },
 
-  // ---- Sessions: Agents & rules ----------------------------------------------------------------------
+  // ---- Sessions: Decisions, Agents and Settings -------------------------------------------------------
   agents: {
     toolCall: "← this agent is in a tool call right now.",
     finished:
@@ -403,6 +412,17 @@ export const EXPLAIN = {
     strategyNeedsScope:
       "This strategy was chosen before a strategy named the repositories it applies in, so it lets the coordinator do nothing more. Choose it again with its repositories.",
     reviewGate: "What the reviews must show before the task can land: the last review round found nothing, and an area flagged again and again goes to you.",
+  },
+
+  // ---- Sessions: Settings ----------------------------------------------------------------------------
+  settings: {
+    unsaved:
+      "Changes you made on this page that jkb does not hold yet. Save… shows what they would change before anything is written; Cancel puts every setting back as it is. Leaving the page drops them.",
+    save: "Shows what these changes would do, naming the session, each change, the repositories and the tasks that would stop waiting on you. Nothing is written until you press Apply there.",
+    cancel: "Drops your changes: every setting on this page goes back to what jkb holds now.",
+    apply: "Writes these changes, in order: the strategy, then the landing check, then autonomy. If jkb refuses one, the ones after it are not written and stay on the page as changes, with the reason.",
+    back: "Goes back to your changes without writing anything.",
+    scopeOfDefault: "The app default applies wherever each task's own strategy does, so it names no repository.",
   },
 
   // ---- Sessions: History (and a task's or plan's timeline) --------------------------------------------
@@ -1237,6 +1257,7 @@ export function nameSource(n: SessionName): string {
 
 /** What a sub-tab's badge means, said on the badge itself: every derived count explains itself. */
 export function badgeWords(tab: SubTab, b: Badge): string {
+  if (b.kind === "dot" && tab === "settings") return "You have changed settings on this page that are not saved yet. Save… or Cancel.";
   if (b.kind === "dot") return "A run of this session failed and you have not opened its output. Its row in History, under Runs, has the same dot.";
   const n = b.n;
   switch (tab) {
@@ -1244,6 +1265,8 @@ export function badgeWords(tab: SubTab, b: Badge): string {
       return `${n === 1 ? "1 thing waits" : `${n} things wait`} on you, listed in the rail beside the terminal: run requests to review, tasks whose next step only you can take, and failed runs you have not opened.`;
     case "work":
       return `${n === 1 ? "1 task waits" : `${n} tasks wait`} on a decision only you can make under its strategy: approving its design, or landing it.`;
+    case "decisions":
+      return `${n === 1 ? "1 design" : `${n} designs`} this session approved without you since you last looked, because its strategy lets it. Nothing waited on you.`;
     default:
       return `${n} new here.`;
   }
