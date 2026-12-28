@@ -866,20 +866,22 @@ fn the_fetch_and_the_gate_name_one_pnpm_store_and_cache() {
     let get = |env: &[(String, String)], k: &str| {
         env.iter()
             .find(|(n, _)| n == k)
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| panic!("{k} unset"))
+            .map_or_else(|| panic!("{k} unset"), |(_, v)| v.clone())
     };
     for k in ["pnpm_config_store_dir", "pnpm_config_cache_dir"] {
-        let (f, g) = (get(&fetch, k), get(&gate, k));
-        assert_eq!(f, g, "{k}");
-        assert!(Path::new(&f).starts_with(a.dir.path()), "{k}={f}");
+        let in_fetch = get(&fetch, k);
+        assert_eq!(in_fetch, get(&gate, k), "{k}");
+        assert!(
+            Path::new(&in_fetch).starts_with(a.dir.path()),
+            "{k}={in_fetch}"
+        );
     }
     assert_eq!(
         get(&fetch, "npm_config_store_dir"),
         get(&gate, "npm_config_store_dir")
     );
     for env in [&fetch, &gate] {
-        for (k, v) in env.iter() {
+        for (k, v) in env {
             let Some(rest) = k.strip_prefix("npm_config_") else {
                 continue;
             };
