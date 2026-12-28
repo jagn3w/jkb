@@ -6,15 +6,20 @@
 #
 # jkb's land gate embeds this file (`jkb_types::exec::land::FETCH_SCRIPT`), writes its own copy 0444
 # and hash-checks it, and runs it in the FETCH jail: network bounded by the container's egress
-# firewall, the object store read-only, and only <workdir> (scratch, removed after), the gems cache
-# and the pnpm store writable. It never runs the candidate's code: no Gemfile is evaluated, no package
-# script runs, and nothing in the candidate's tree configures a fetch tool.
+# firewall, the object store read-only, and only <workdir> (scratch, removed after), the gems cache,
+# the pnpm store and this landing's pnpm cache writable. It never runs the candidate's code: no
+# Gemfile is evaluated, no package script runs, and nothing in the candidate's tree configures a
+# fetch tool.
 #
 # The environment (the gate's jail builds it from an allowlist):
 #   LF_FETCH   the declared fetchers, space-separated: `bundler:<dir>` and `pnpm:<dir>` (`.` the root)
 #   LF_GEMS    the gems cache (absolute): the bundler fetcher's downloads, `<full_name>.gem`
 #   LF_PAUSES  the pauses between a tool's tries, in seconds (default `10 30`)
-#   npm_config_store_dir, npm_config_registry, npm_config_manage_package_manager_versions: pnpm's
+#   pnpm's settings in both spellings, `npm_config_*` for pnpm 10 and `pnpm_config_*` for pnpm 11
+#   (which reads no other): the store, the registry and never switching pnpm
+#   (`npm_config_manage_package_manager_versions` / `pnpm_config_pm_on_fail`), and
+#   `pnpm_config_cache_dir`, this landing's pnpm cache, where pnpm 11 records the supply-chain
+#   verdict (`lockfile-verified.jsonl`) its offline gate looks up by the lockfile's content
 #
 # Exit codes, which the gate maps in its own words (never from this script's text):
 #   0   fetched
@@ -76,8 +81,9 @@ for spec in $FETCH; do
 done
 [ "${#BUNDLER_DIRS[@]}" -eq 0 ] || [ -n "$GEMS" ] || die 3 "a bundler fetch needs LF_GEMS"
 
-# 1. EXPORT ONLY THE DECLARED LOCKFILES, from PRE and from HEAD: every line of the graft's textually
-# merged lockfile comes from one of the two. Each is read as a blob and written as a regular file, so
+# 1. EXPORT ONLY THE DECLARED LOCKFILES, from PRE and from HEAD, and on pnpm 11 their clean three-way
+# merge when both changed a pnpm lockfile (below): every line of the graft's textually merged
+# lockfile comes from one of these. Each is read as a blob and written as a regular file, so
 # a symlink in the tree is its link text and no `.npmrc`, `pnpm-workspace.yaml` or `.bundle/config`
 # is ever beside it. A lockfile the head lacks is the candidate's (exit 2); one the base lacks is new.
 # rel_lock <dir> <lockfile name>: the lockfile's path in the tree, the bare name at the root. Never
@@ -100,6 +106,51 @@ for dir in ${PNPM_DIRS[@]+"${PNPM_DIRS[@]}"}; do
   export_lock head "$HEAD" "$dir" pnpm-lock.yaml || die 2 "the head has no $(rel_lock "$dir" pnpm-lock.yaml), which the land profile declares"
   export_lock pre "$PRE" "$dir" pnpm-lock.yaml || true
 done
+
+# The MERGED pnpm lockfile, on pnpm 11 only. pnpm 11 verifies a frozen install's lockfile against
+# its supply-chain policy, and offline the gate passes only on a verdict cached for that lockfile's
+# content. When the base and the candidate both changed a lockfile since their merge base, the
+# graft's lockfile is a third text with no verdict, and the offline gate would eject a clean merge.
+# So its clean three-way merge (`git merge-file`, no config of anyone's) is fetched too, kept only if
+# it differs from both sides; a conflict is the graft step's to rule on. pnpm 10 has no verdict cache
+# and is left as it was. A graft that replays to another text still fails the gate, closed.
+pnpm_major() { # the pinned pnpm's major version, empty when it cannot say ($WORK has no package.json)
+  local v
+  v="$(cd "$WORK" && pnpm --version 2>/dev/null)" || return 0
+  v="${v%%.*}"
+  case "$v" in '' | *[!0-9]*) return 0 ;; esac
+  printf '%s' "$v"
+}
+merged_lock() { # <dir>
+  local dir="$1" rel bases base oid m out
+  rel="$(rel_lock "$dir" pnpm-lock.yaml)"
+  bases="$(_git merge-base --all "$PRE" "$HEAD" 2>/dev/null)" || return 0
+  [ -n "$bases" ] && [ "$(printf '%s\n' "$bases" | wc -l)" -eq 1 ] || return 0
+  base="$bases"
+  for oid in "$base" "$PRE" "$HEAD"; do
+    _git cat-file -e "$oid:$rel" 2>/dev/null || return 0
+  done
+  m="$WORK/.merge/$dir"
+  mkdir -p "$m" || die 3 "cannot make $m"
+  _git cat-file blob "$base:$rel" >"$m/base" || die 3 "cannot export $rel from $base"
+  _git cat-file blob "$PRE:$rel" >"$m/pre" || die 3 "cannot export $rel from $PRE"
+  _git cat-file blob "$HEAD:$rel" >"$m/head" || die 3 "cannot export $rel from $HEAD"
+  if ! _git merge-file -p "$m/pre" "$m/base" "$m/head" >"$m/merged" 2>/dev/null \
+      || cmp -s "$m/merged" "$m/pre" || cmp -s "$m/merged" "$m/head"; then
+    rm -f "$m/merged"
+    return 0
+  fi
+  out="$WORK/merged/$dir"
+  mkdir -p "$out" || die 3 "cannot make $out"
+  mv -f "$m/merged" "$out/pnpm-lock.yaml" || die 3 "cannot keep the merged $rel"
+}
+PNPM_MAJOR=""
+[ "${#PNPM_DIRS[@]}" -eq 0 ] || PNPM_MAJOR="$(pnpm_major)"
+if [ -n "$PNPM_MAJOR" ] && [ "$PNPM_MAJOR" -ge 11 ]; then
+  for dir in "${PNPM_DIRS[@]}"; do
+    merged_lock "$dir"
+  done
+fi
 
 # 2. THE REGISTRIES ANSWER, before any fetch: a connection is the question, not the status (no -f).
 # `-q` first, so no .curlrc is read.
@@ -136,9 +187,9 @@ tries() {
 }
 
 # 3. pnpm: the PINNED pnpm (first on PATH), scripts off by flag so nothing outranks it, in each
-# exported lock directory alone.
+# exported lock directory alone: the base's, the head's and the merged one's, when there is one.
 pnpm_fetch() { (cd "$1" && pnpm fetch --ignore-scripts); }
-for side in pre head; do
+for side in pre head merged; do
   for dir in ${PNPM_DIRS[@]+"${PNPM_DIRS[@]}"}; do
     [ -f "$WORK/$side/$dir/pnpm-lock.yaml" ] || continue
     tries "pnpm fetch of $(rel_lock "$dir" pnpm-lock.yaml) ($side)" pnpm_fetch "$WORK/$side/$dir"

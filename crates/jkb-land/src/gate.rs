@@ -791,6 +791,15 @@ fn gate(l: &mut Landing<'_>, mut input: impl Read) -> Result<Outcome> {
     l.git(&work, &HostOp::UnbornHead)?;
     l.git(&work, &HostOp::SetBranch(branch.clone(), head_oid.clone()))?;
     l.git(&work, &HostOp::SetBranch(onto.clone(), pre_oid))?;
+    // XDG_CACHE_HOME (the queue's lock, logs and screenshots): one per landing, never bound into a
+    // later gate, so nothing a candidate writes there reaches another's verdict; the last ten are
+    // kept for their screenshots. pnpm's cache (pnpm 11's supply-chain verdicts) lives inside it,
+    // for the same reason: a gate trusts only what this landing's own fetch or gate wrote.
+    let cache = {
+        let all = l.dir.dir("cache", &policy)?;
+        all.prune_dirs(KEEP_CACHES);
+        all.dir(&l.h.id, &policy)?
+    };
     let area = RepoArea {
         objects: l.objects.clone(),
         work,
@@ -803,14 +812,8 @@ fn gate(l: &mut Landing<'_>, mut input: impl Read) -> Result<Outcome> {
             l.dir.remove("fetch").context("clearing fetch/")?;
             l.dir.dir("fetch", &policy)?.dir(&l.h.id, &policy)?
         },
-        // XDG_CACHE_HOME (the queue's lock, logs and screenshots): one per landing, never bound
-        // into a later gate, so nothing a candidate writes there reaches another's verdict; the last
-        // ten are kept for their screenshots.
-        cache: {
-            let all = l.dir.dir("cache", &policy)?;
-            all.prune_dirs(KEEP_CACHES);
-            all.dir(&l.h.id, &policy)?
-        },
+        pnpm_cache: cache.dir("pnpm", &policy)?,
+        cache,
         dir: l.dir.clone(),
     };
     // jkb's own queue and fetch script, never the checkout's, read-only, hashed from the bytes written.
