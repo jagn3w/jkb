@@ -1172,9 +1172,11 @@
 }
 
 /* A task row: glyph, title (cut at a fixed column), phase bar, phase, then the right slot. */
+/* The step column takes its longest words ("design approved, waiting to be scheduled") on one line
+ * where the page is wide enough, so a row and its time line stay two lines, not three. */
 .task-row {
   display: grid;
-  grid-template-columns: 2ch minmax(0, 32ch) max-content 22ch minmax(0, 1fr);
+  grid-template-columns: 2ch minmax(0, 32ch) max-content minmax(22ch, 44ch) minmax(0, 1fr);
   align-items: center;
   column-gap: var(--space-2);
   padding: 2px 0;
@@ -1231,9 +1233,53 @@
   text-overflow: ellipsis;
 }
 
-.task-waits {
+.task-waits,
+.task-time {
   grid-column: 2 / -1;
   font-size: var(--text-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A task a row names (what it waits on, what it holds up): a link in the line's own size. */
+.task-link {
+  font-size: inherit;
+}
+
+/* A row a link went to, highlighted for a moment. */
+.task-row[data-flash] {
+  background: var(--accent-approved-soft);
+  transition: background var(--motion) var(--ease);
+}
+
+/* The mark on a phase whose status was moved past its workflow record. */
+.task-lag {
+  color: var(--accent-proposed);
+}
+
+/* The ready-to-land list, numbered in landing order, each entry with why it waits. */
+.work-landables {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.work-landable-head {
+  margin: 0 0 2px var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.work-landable-position {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+/* A group's branch already in trunk with its tasks open: the line, and the operator's action. */
+.work-in-trunk {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+  color: var(--accent-proposed);
 }
 
 .phase-bar {

@@ -1145,8 +1145,11 @@ test("only a running implementer builds: a designer bound earlier leaves a task 
   const row = w.taskRow(t, [MAIN, d1, d2]);
   assert.equal(row.phase, "design approved, waiting to be scheduled");
   assert.equal(row.right.kind, "none", "the actor is the work state's, and nobody is on it");
+  // The group line names who the work states say is on it now: bound designers are past holders.
+  assert.equal(w.groupState([t], [MAIN, d1, d2]), "no implementer on it");
   // Two agents of one role are one entry with a count, never the same words twice.
-  assert.equal(w.groupState([t], [MAIN, d1, d2]), "2 designers on it");
+  const both = { state: "active", who: ["d1", "d2"].map((id) => ({ session: "s", session_name: "s", agent_id: id, role: "designer", agent_type: "jkb-designer", since_ms: 1, in_tool_call: false })) };
+  assert.equal(w.groupState([hold("t", { phase: "design", work: both })], [MAIN, d1, d2]), "2 designers on it");
   assert.deepEqual(w.onWords([d1, { ...d2, live: true }, agent({ agent_id: "i", role: "implementer" })]), ["2 designers working ←", "implementer on it"]);
 });
 

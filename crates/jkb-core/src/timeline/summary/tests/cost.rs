@@ -787,6 +787,7 @@ fn summary_wall_clock_on_the_fixture() {
 /// and a touch from each source — a workflow move, a status move, a review, a binding, a claim, and a
 /// claim taken and released (the changelog's, which outlives it).
 #[test]
+#[allow(clippy::too_many_lines)] // one fixture that shows every fact, then the comparison
 fn batched_hold_facts_match_the_per_task_reads() {
     use crate::transition::{self, Labels};
     let db = super::db();
@@ -870,6 +871,9 @@ fn batched_hold_facts_match_the_per_task_reads() {
                             .rev()
                             .find_map(|r| r.labels.pr_number),
                         waits_on: summary::waits_on(c, *id)?,
+                        waits_since_ms: summary::waits_since(c, *id)?,
+                        blocks: summary::blocks(c, *id)?,
+                        status_moved_ms: summary::status_moved(c, *id)?,
                     },
                 );
             }
@@ -888,6 +892,9 @@ fn batched_hold_facts_match_the_per_task_reads() {
     assert!(facts.iter().any(|f| f.onto.is_some()));
     assert!(facts.iter().any(|f| f.pr.is_some() && f.onto.is_none()));
     assert!(facts.iter().any(|f| f.waits_on.len() == 1));
+    assert!(facts.iter().any(|f| f.blocks.len() == 1));
+    assert!(facts.iter().any(|f| f.waits_since_ms.is_some()));
+    assert!(facts.iter().any(|f| f.status_moved_ms.is_some()));
     assert_eq!(
         facts.iter().filter(|f| f.touched_ms.is_some()).count(),
         7,

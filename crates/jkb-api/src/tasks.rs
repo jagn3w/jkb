@@ -1533,6 +1533,10 @@ mod board_wire {
             group: format!("task:{uid}"),
             group_agents: Vec::new(),
             touched_ms: None,
+            blocks: Vec::new(),
+            waits_since_ms: None,
+            phase_since_ms: None,
+            lag: None,
             earlier: false,
             work: None,
         }

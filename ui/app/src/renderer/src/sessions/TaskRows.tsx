@@ -2,13 +2,14 @@
 //! import rows from (the Sessions tab design): an open task as a Work-tab row, and finished tasks as
 //! one-line rows folded behind one disclosure. So a task is drawn the same way in both places.
 
-import type { Card } from "@jkb/core";
+import { phaseWord, type Card } from "@jkb/core";
 
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { boardRow, cardWaits, depsWords, placeWords, roleWords, strategyMark } from "../queue/board";
 import { WorkMark } from "../queue/WorkMark";
-import { waitsOnWords, type FinishedRow, type PhaseBar, type SessionWork, type TaskRow } from "./work";
+import { spanAgo, spanWords } from "./span";
+import { type FinishedRow, type PhaseBar, type RowTime, type SessionWork, type TaskRow } from "./work";
 
 /** What a board card or List row waits on: you, else its dependencies, else who acts next. */
 function CardWaitsView({ card }: { readonly card: Card }): React.JSX.Element | null {
@@ -192,25 +193,87 @@ export function BoardRowView({
   );
 }
 
+/** A task named on a row (what it waits on, what it holds up): a link that goes to it. */
+function TaskLink({
+  task,
+  kind,
+  onGo,
+}: {
+  readonly task: { readonly uid: string; readonly title: string };
+  readonly kind: "waits" | "holds";
+  readonly onGo: (uid: string) => void;
+}): React.JSX.Element {
+  return (
+    <button type="button" className="link task-link" aria-description={kind === "waits" ? EXPLAIN.work.waitsLink : EXPLAIN.work.holdsUp} onClick={() => onGo(task.uid)}>
+      {task.title}
+    </button>
+  );
+}
+
+/**
+ * A row's time line, from recorded times only: what it waits on and for how long, how long it has
+ * been in its step, and its last activity when that came later. The exact times are its hover.
+ */
+function TimeLine({ time, onGo }: { readonly time: RowTime; readonly onGo: (uid: string) => void }): React.JSX.Element {
+  const parts: React.ReactNode[] = [];
+  if (time.waits !== null) {
+    parts.push(
+      <span key="waits">
+        <Explained text={EXPLAIN.work.waits}>waiting on</Explained> <TaskLink task={time.waits.first} kind="waits" onGo={onGo} />
+        {time.waits.more > 0 && ` +${time.waits.more}`}
+        {time.waits.for_ms !== null && ` for ${spanWords(time.waits.for_ms)}`}
+      </span>,
+    );
+  }
+  const told: string[] = [];
+  if (time.step !== null) told.push(`${time.step.words} for ${spanWords(time.step.for_ms)}`);
+  if (time.last_ago_ms !== null) told.push(`last activity ${spanAgo(time.last_ago_ms)}`);
+  if (told.length > 0) {
+    parts.push(
+      <Explained key="time" text={EXPLAIN.work.time(time.at)}>
+        {told.join(" · ")}
+      </Explained>,
+    );
+  }
+  return (
+    <span className="task-time muted">
+      {parts.map((p, i) => (
+        <span key={i}>
+          {i > 0 && " · "}
+          {p}
+        </span>
+      ))}
+    </span>
+  );
+}
+
 /**
  * One task row, the anatomy of the approved header rows: the claim glyph, the title (a link: it opens
  * the task's detail; one line, cut with an ellipsis), the phase bar, the phase in plain words (the raw
- * phase and the strategy in its explanation), and on the right "waiting on you: <what>" in the alert
- * colour, else the agent on it with ← when it is in a tool call, else, once the session has ended,
- * that resuming it picks the task up. A task a dependency blocks says what it waits on.
+ * phase and the strategy in its explanation; a status moved past its workflow record draws the
+ * status's step, marked), and on the right "waiting on you: <what>" in the alert colour, else the
+ * agent on it with ← when it is in a tool call, else, once the session has ended, that resuming it
+ * picks the task up. Under it, its time line (what it waits on first), and what it holds up; each
+ * task named is a link (`onGo`, else `onOpen`).
  */
 export function TaskRowView({
   row,
   selected,
   onOpen,
+  onGo = onOpen,
+  flash = false,
 }: {
   readonly row: TaskRow;
   readonly selected: boolean;
   readonly onOpen: (uid: string) => void;
+  /** Go to a task this row names: its row when it is drawn, else its detail. */
+  readonly onGo?: (uid: string) => void;
+  /** Highlighted for a moment: a link elsewhere went to it. */
+  readonly flash?: boolean;
 }): React.JSX.Element {
-  const waits = waitsOnWords(row);
+  const [held, ...more] = row.blocks;
   return (
-    <li className="task-row" data-claimed={row.claimed ? "true" : "false"} data-selected={selected || undefined}>
+    <li className="task-row" data-task={row.uid} data-claimed={row.claimed ? "true" : "false"} data-selected={selected || undefined} data-flash={flash || undefined}>
       <span className="task-glyph" aria-label={row.claimed ? "claimed" : "worked by an agent"}>
         <Explained text={EXPLAIN.work.glyph} mark>
           {row.glyph}
@@ -222,6 +285,14 @@ export function TaskRowView({
       <PhaseBarView bar={row.bar} />
       <span className="task-phase">
         <Explained text={EXPLAIN.work.rowPhase(row.notStarted, row.rawPhase, row.strategy)}>{row.phase}</Explained>
+        {row.lag !== null && (
+          <>
+            {" "}
+            <Explained text={EXPLAIN.work.lag(phaseWord(row.rawPhase))} mark className="task-lag">
+              ✱
+            </Explained>
+          </>
+        )}
       </span>
       <span className="task-right">
         {row.right.kind === "you" && (
@@ -243,9 +314,11 @@ export function TaskRowView({
           </span>
         )}
       </span>
-      {waits !== undefined && (
+      {row.time !== null && <TimeLine time={row.time} onGo={onGo} />}
+      {held !== undefined && (
         <span className="task-waits muted">
-          <Explained text={EXPLAIN.work.waits}>{waits}</Explained>
+          <Explained text={EXPLAIN.work.holdsUp}>holds up</Explained> <TaskLink task={held} kind="holds" onGo={onGo} />
+          {more.length > 0 && ` +${more.length}`}
         </span>
       )}
     </li>

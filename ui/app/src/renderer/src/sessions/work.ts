@@ -23,6 +23,7 @@ import {
   groupOf,
   isDefaultTrunk,
   isLanding,
+  landingOrder,
   onlyYou,
   parseArgv,
   phaseWord,
@@ -36,13 +37,17 @@ import {
   type DecisionKey,
   type ExecView,
   type Hold,
+  type Landable,
+  type LandRow,
   type SessionCard,
   type Strategy,
   type ToggleFacts,
+  type Worker,
 } from "@jkb/core";
 
 import type { ReviewOverlay } from "../executions/review";
 import { FINISHED_SHOWN, requestsShown } from "../executions/shown";
+import { spanAgo, spanWords } from "./span";
 import { holdsNow, runningAgents } from "./workspace";
 
 // ---- the sub-tabs ----------------------------------------------------------------------------------
@@ -549,24 +554,76 @@ const mainAgent = (agents: readonly AgentFacts[]): AgentFacts | undefined => age
  * the session claims it and has not ended. A finished agent works on nothing.
  */
 export function agentOn(
-  hold: Pick<Hold, "uid" | "claimed"> & Partial<Pick<Hold, "group_agents" | "work">>,
+  hold: Pick<Hold, "uid" | "claimed"> & Partial<Pick<Hold, "group_agents" | "work" | "phase" | "lag">>,
   agents: readonly AgentFacts[],
 ): Pick<AgentFacts, "agent_id" | "agent_type" | "role" | "live"> | undefined {
   const work = hold.work ?? null;
   if (work !== null) {
     if (work.state !== "active") return undefined;
-    const who = work.who.find((w) => w.in_tool_call) ?? work.who[0];
-    return who === undefined ? undefined : { agent_id: who.agent_id, agent_type: who.agent_type, role: who.role, live: who.in_tool_call };
+    const who = pickActor(work.who.map((w) => workerAsAgent(w, agents)), stepOf(hold));
+    return who === undefined ? undefined : { agent_id: who.agent_id, agent_type: who.agent_type, role: who.role, live: who.live };
   }
+  // An older daemon, with no work state: by bindings, with the same preference.
   const running = runningAgents(agents);
   const group = new Set(hold.group_agents ?? []);
   for (const on of [running.filter((a) => a.task === hold.uid), running.filter((a) => a.agent_id !== null && group.has(a.agent_id))]) {
-    const busy = on.find((a) => a.live);
-    if (busy !== undefined) return busy;
-    if (on[0] !== undefined) return on[0];
+    const who = pickActor(on, stepOf(hold));
+    if (who !== undefined) return who;
   }
   const main = mainAgent(agents);
   return hold.claimed && main !== undefined && (main.ended_ms ?? null) === null ? main : undefined;
+}
+
+/** The one actor a row names (`agentOn`): the work state's, by the phase-role rule. */
+export const actorOf = agentOn;
+
+/** The role whose work a step is: who a row names first when several are on a task. */
+const STEP_ROLE: Readonly<Record<string, string>> = {
+  design: "designer",
+  implement: "implementer",
+  review: "reviewer",
+  systemic_review: "reviewer",
+};
+
+/** The step a row draws a hold at: the one its status implies when its record lags, else its phase. */
+export function stepOf(hold: Partial<Pick<Hold, "phase" | "lag">>): string | null {
+  return hold.lag?.implied ?? hold.phase ?? null;
+}
+
+/** An agent a row could name, with when it was last at work. */
+type Candidate = Pick<AgentFacts, "agent_id" | "agent_type" | "role" | "live"> & Partial<Pick<AgentFacts, "last_active_ms">>;
+
+/**
+ * The actor among `on` a row names for `step`: the one whose role is the step's (designing: the
+ * designer; building: the implementer; in review: the reviewer), else the one in a tool call, else
+ * the one active most recently, else the first.
+ */
+export function pickActor<A extends Candidate>(on: readonly A[], step: string | null): A | undefined {
+  const role = step === null ? undefined : STEP_ROLE[step];
+  const matched = role === undefined ? [] : on.filter((a) => a.role === role);
+  const pool = matched.length > 0 ? matched : on;
+  return pool.find((a) => a.live) ?? newestFirst(pool)[0];
+}
+
+/** Agents, the most recently active first; one with no recorded activity last, ties as given. */
+function newestFirst<A extends Partial<Pick<AgentFacts, "last_active_ms">>>(on: readonly A[]): readonly A[] {
+  return on
+    .map((a, i) => ({ a, i }))
+    .sort((x, y) => (y.a.last_active_ms ?? -Infinity) - (x.a.last_active_ms ?? -Infinity) || x.i - y.i)
+    .map((x) => x.a);
+}
+
+/** A worker the work state names, as an agent: its last activity from the session's own agents when it is one of them. */
+function workerAsAgent(w: Worker, agents: readonly AgentFacts[]): Candidate & { readonly key: string } {
+  const own = w.agent_id === null ? undefined : agents.find((a) => a.agent_id === w.agent_id);
+  return {
+    key: `${w.session}\u0000${w.agent_id ?? ""}`,
+    agent_id: w.agent_id,
+    agent_type: w.agent_type,
+    role: w.role,
+    live: w.in_tool_call,
+    last_active_ms: own?.last_active_ms ?? w.since_ms,
+  };
 }
 
 /**
@@ -607,30 +664,99 @@ export interface TaskRow {
   readonly right: RowRight;
   /** The dependencies it waits on: "waits on <task>". */
   readonly waitsOn: readonly { readonly uid: string; readonly title: string }[];
+  /** The open tasks it holds up: "holds up <task>". */
+  readonly blocks: readonly { readonly uid: string; readonly title: string }[];
+  /** Its status is past its workflow record: the bar and the phase words are drawn from the status. */
+  readonly lag: { readonly status: string; readonly implied: string } | null;
+  /** How long it has been where it is, from recorded times only; `null` when none is recorded. */
+  readonly time: RowTime | null;
   readonly hold: Hold;
+}
+
+/**
+ * A row's time line, from recorded times only, shown and never judged: how long it has waited on an
+ * unsettled dependency, how long it has been in its current step, and its last activity when that is
+ * later than the step's start. Spans are in ms to `now`.
+ */
+export interface RowTime {
+  /** It waits on a dependency: the first, how many more, and for how long (from the later of its step's start and the edge's). */
+  readonly waits: { readonly first: { readonly uid: string; readonly title: string }; readonly more: number; readonly for_ms: number | null } | null;
+  /** Its current step in words, and how long it has been in it. */
+  readonly step: { readonly words: string; readonly for_ms: number } | null;
+  /** How long ago its last activity was, when that is a minute or more after its step's start (or no start is recorded). */
+  readonly last_ago_ms: number | null;
+  /** The exact times, for the hover. */
+  readonly at: { readonly step: number | null; readonly touched: number | null; readonly claimed: number | null };
+}
+
+/** A step in the words a row's time line says it in: "in review", "being built". */
+export function stepWords(step: string | null, notStarted: boolean): string {
+  switch (step) {
+    case "design":
+      return "in design";
+    case "design_review":
+      return "awaiting design approval";
+    case "implement":
+      return notStarted ? "waiting to be built" : "being built";
+    case null:
+      return "in its current step";
+    default:
+      return phaseWord(step);
+  }
+}
+
+export { spanAgo, spanWords } from "./span";
+
+/** A row's time line at `now` (`RowTime`); `null` when nothing is recorded to say. */
+export function rowTime(hold: Pick<Hold, "phase" | "touched_ms" | "claimed_at_ms" | "waits_on"> & Partial<Pick<Hold, "lag" | "phase_since_ms" | "waits_since_ms">>, now: number, notStarted: boolean): RowTime | null {
+  const since = hold.phase_since_ms ?? null;
+  const touched = hold.touched_ms ?? null;
+  const [first, ...rest] = hold.waits_on;
+  const edge = hold.waits_since_ms ?? null;
+  const waitFrom = edge === null ? null : Math.max(edge, since ?? edge);
+  const waits = first === undefined ? null : { first, more: rest.length, for_ms: waitFrom === null ? null : now - waitFrom };
+  const step = since === null ? null : { words: stepWords(stepOf(hold), notStarted), for_ms: now - since };
+  const last_ago_ms = touched !== null && (since === null || touched - since >= 60_000) ? now - touched : null;
+  if (waits === null && step === null && last_ago_ms === null) return null;
+  return { waits, step, last_ago_ms, at: { step: since, touched, claimed: hold.claimed_at_ms } };
+}
+
+/** A row's time line as words, in the order drawn: "waiting on X for 5 h · in review for 2 h · last activity 3 h ago". */
+export function rowTimeWords(t: RowTime): string {
+  const parts: string[] = [];
+  if (t.waits !== null) {
+    const more = t.waits.more > 0 ? ` +${t.waits.more}` : "";
+    parts.push(`waiting on ${t.waits.first.title}${more}${t.waits.for_ms === null ? "" : ` for ${spanWords(t.waits.for_ms)}`}`);
+  }
+  if (t.step !== null) parts.push(`${t.step.words} for ${spanWords(t.step.for_ms)}`);
+  if (t.last_ago_ms !== null) parts.push(`last activity ${spanAgo(t.last_ago_ms)}`);
+  return parts.join(" · ");
 }
 
 /**
  * A hold as a row. Its right slot, in order: waiting on you; else the agent on it; else, for a task the
  * session claims whose main agent has ended, a resume of this session picks it up; else nothing.
  */
-export function taskRow(hold: Hold, agents: readonly AgentFacts[], groupBuilding = false): TaskRow {
+export function taskRow(hold: Hold, agents: readonly AgentFacts[], groupBuilding = false, now = Date.now()): TaskRow {
   const you = waitingOnYou(hold);
-  const agent = you === undefined ? agentOn(hold, agents) : undefined;
+  const agent = you === undefined ? actorOf(hold, agents) : undefined;
   // A task of a group takes the group's state: the second task of a group built on the lead's branch
   // is being built when the lead is.
   const building = groupBuilding || builderOn(hold, agents) !== undefined;
   const ended = mainAgent(agents)?.ended_ms ?? null;
   const resume = you === undefined && agent === undefined && hold.claimed && ended !== null;
+  // A record a step behind its status: the bar and the words are the status's, marked.
+  const lag = hold.lag ?? null;
+  const notStarted = lag === null && hold.phase === "implement" && !building;
   return {
     uid: hold.uid,
     title: hold.title,
     glyph: hold.claimed ? "●" : "○",
     claimed: hold.claimed,
-    bar: phaseBar(hold.strategy?.phases, hold.phase),
-    phase: rowPhaseWords(hold, building),
+    bar: phaseBar(hold.strategy?.phases, stepOf(hold)),
+    phase: lag === null ? rowPhaseWords(hold, building) : phaseWord(lag.implied),
     rawPhase: hold.phase ?? hold.status ?? "none",
-    notStarted: hold.phase === "implement" && !building,
+    notStarted,
     strategy: hold.strategy?.name ?? null,
     right:
       you !== undefined
@@ -641,6 +767,9 @@ export function taskRow(hold: Hold, agents: readonly AgentFacts[], groupBuilding
             ? { kind: "resume" }
             : { kind: "none" },
     waitsOn: hold.waits_on,
+    blocks: hold.blocks ?? [],
+    lag,
+    time: rowTime(hold, now, notStarted),
     hold,
   };
 }
@@ -658,6 +787,13 @@ export function orderRows(rows: readonly TaskRow[]): readonly TaskRow[] {
     .map((r, i) => ({ r, i }))
     .sort((a, b) => rank(a.r) - rank(b.r) || a.i - b.i)
     .map((x) => x.r);
+}
+
+/** "holds up <task>", "holds up <task> +2", or `undefined`. */
+export function blocksWords(r: Pick<TaskRow, "blocks">): string | undefined {
+  const [first, ...rest] = r.blocks;
+  if (first === undefined) return undefined;
+  return rest.length === 0 ? `holds up ${first.title}` : `holds up ${first.title} +${rest.length}`;
 }
 
 /** "waits on <task>", "waits on <task> +1", or `undefined`. */
@@ -681,6 +817,12 @@ export interface WorkGroup {
   readonly landed: boolean;
   /** Its implementer or reviewer state, in words. */
   readonly state: string;
+  /**
+   * Its own branch is already in trunk with built work on it (the repository's merge-commit or content
+   * evidence): the pull request and commit that brought it in, and the open, built tasks that may be
+   * recorded as landed. `null` when not, or not known.
+   */
+  readonly inTrunk?: { readonly pr: number | null; readonly commit: string | null; readonly trunk: string | null; readonly tasks: readonly string[] } | null;
 }
 
 /** A branch the session's work lands on, and the groups landing there. */
@@ -797,23 +939,30 @@ export function endedSummary(endedAt: number | null, w: SessionWork): EndedSumma
 }
 
 /**
- * A group's implementer or reviewer state: each agent bound to one of its tasks, by role, with ←
- * when in a tool call; with none, what its furthest task waits for; and its review round when one
- * is recorded.
+ * A group's state, the current holders only: the agents its tasks' work states name as on them now
+ * (`Hold.work`, Rust's), one entry per role in phase order (designer, implementer, reviewer), with ←
+ * while one is in a tool call. Past holders are History's. With nobody on it, what its furthest task
+ * waits for ("no reviewer on it", "no implementer on it"), else that it is claimed with nobody on it
+ * and how long it has been idle. Then its review round when one is recorded. From an older daemon,
+ * with no work state, the running agents bound to its tasks.
  */
-export function groupState(holds: readonly Hold[], agents: readonly AgentFacts[]): string {
+export function groupState(holds: readonly Hold[], agents: readonly AgentFacts[], now = Date.now()): string {
   if (holds.length > 0 && holds.every(isLanded)) return "landed";
-  const uids = new Set(holds.map((h) => h.uid));
-  const leads = new Set(holds.flatMap((h) => h.group_agents ?? []));
-  // Only running subagents are on it: a finished reviewer's binding stays, and "no reviewer on it" is then true.
-  const on = runningAgents(agents).filter((a) => (a.task !== null && uids.has(a.task)) || (a.agent_id !== null && leads.has(a.agent_id)));
   const parts: string[] = [];
+  const on = holdersOf(holds, agents);
   if (on.length > 0) {
     parts.push(...onWords(on));
   } else {
-    const phases = new Set(holds.map((h) => h.phase));
+    const phases = new Set(holds.map((h) => stepOf(h)));
     if (phases.has("review") || phases.has("systemic_review")) parts.push("no reviewer on it");
     else if (phases.has("implement")) parts.push("no implementer on it");
+    else {
+      const claimed = holds.flatMap((h) => (h.work?.state === "claimed" ? [h.work] : []));
+      if (claimed.length > 0) {
+        const idle = claimed.reduce<number | null>((m, w) => (w.idle_since_ms !== null && (m === null || w.idle_since_ms > m) ? w.idle_since_ms : m), null);
+        parts.push(idle === null ? "claimed, nobody on it now" : `claimed, nobody on it now, idle ${spanWords(now - idle)}`);
+      }
+    }
   }
   const rounds = Math.max(0, ...holds.map((h) => h.review_rounds));
   if (rounds > 0) parts.push(`review round ${rounds}`);
@@ -821,9 +970,37 @@ export function groupState(holds: readonly Hold[], agents: readonly AgentFacts[]
 }
 
 /**
+ * Who is on a group now: each agent its tasks' work states name as active, once however many of its
+ * tasks it is on, the most recently active first. When none of its tasks carries a work state (an
+ * older daemon), the running agents bound to its tasks or to its lead: only running ones, since a
+ * finished reviewer's binding stays.
+ */
+export function holdersOf(holds: readonly Hold[], agents: readonly AgentFacts[]): readonly Candidate[] {
+  if (holds.some((h) => (h.work ?? null) !== null)) {
+    const seen = new Map<string, Candidate>();
+    for (const h of holds) {
+      if (h.work?.state !== "active") continue;
+      for (const w of h.work.who) {
+        const a = workerAsAgent(w, agents);
+        const was = seen.get(a.key);
+        seen.set(a.key, was === undefined ? a : { ...was, live: was.live || a.live });
+      }
+    }
+    return newestFirst([...seen.values()]);
+  }
+  const uids = new Set(holds.map((h) => h.uid));
+  const leads = new Set(holds.flatMap((h) => h.group_agents ?? []));
+  return newestFirst(runningAgents(agents).filter((a) => (a.task !== null && uids.has(a.task)) || (a.agent_id !== null && leads.has(a.agent_id))));
+}
+
+/** The order roles are named in on a group's line: the workflow's. */
+const ROLE_ORDER = ["designer", "implementer", "reviewer"];
+
+/**
  * The agents on a group, one entry per role (or name): "implementer working ←", "2 designers on it".
  * Two agents of one role are one entry with a count, never the same words twice; ← while any of
- * them is in a tool call. In the order each role was first met.
+ * them is in a tool call. Roles in phase order (designer, implementer, reviewer), any other after
+ * them in the order first met.
  */
 export function onWords(on: readonly Pick<AgentFacts, "agent_id" | "agent_type" | "role" | "live">[]): readonly string[] {
   const by = new Map<string, { n: number; live: boolean }>();
@@ -834,7 +1011,22 @@ export function onWords(on: readonly Pick<AgentFacts, "agent_id" | "agent_type" 
     e.live ||= a.live;
     by.set(word, e);
   }
-  return [...by].map(([word, e]) => `${e.n === 1 ? word : `${e.n} ${word}s`} ${e.live ? "working ←" : "on it"}`);
+  const rank = (word: string): number => {
+    const i = ROLE_ORDER.indexOf(word);
+    return i < 0 ? ROLE_ORDER.length : i;
+  };
+  return [...by]
+    .map(([word, e], i) => ({ word, e, i }))
+    .sort((x, y) => rank(x.word) - rank(y.word) || x.i - y.i)
+    .map(({ word, e }) => `${e.n === 1 ? word : `${e.n} ${word}s`} ${e.live ? "working ←" : "on it"}`);
+}
+
+/**
+ * A branch name an operator can read: an adopted Claude Code checkout (`worktree-agent-<hex>`, the
+ * shape `jkb task start` adopts) is "the agent's own checkout"; any other name is itself.
+ */
+export function branchLabel(branch: string): { readonly text: string; readonly adopted: boolean } {
+  return /^worktree-agent-[0-9a-f]+$/.test(branch) ? { text: "the agent's own checkout", adopted: true } : { text: branch, adopted: false };
 }
 
 export { holdsNow };
@@ -871,7 +1063,7 @@ export interface PlacedGroup {
  * on one branch, else one task alone — each group's rows in row order. The one group builder the Work
  * tree and the staging frame both read.
  */
-export function workGroups(card: Pick<SessionCard, "holds" | "agents">): readonly PlacedGroup[] {
+export function workGroups(card: Pick<SessionCard, "holds" | "agents">, now = Date.now()): readonly PlacedGroup[] {
   const groups = new Map<string, { at: number; holds: Hold[] }>();
   card.holds.forEach((h, at) => {
     if (isEarlier(h, card.agents)) return;
@@ -888,9 +1080,9 @@ export function workGroups(card: Pick<SessionCard, "holds" | "agents">): readonl
       key,
       lead: holds[0]?.lead ?? null,
       branch: holds.find((h) => h.branch !== null)?.branch ?? null,
-      rows: orderRows(holds.map((h) => taskRow(h, card.agents, building))),
+      rows: orderRows(holds.map((h) => taskRow(h, card.agents, building, now))),
       landed: holds.every(isLanded),
-      state: groupState(holds, card.agents),
+      state: groupState(holds, card.agents, now),
     };
     const pr = holds.reduce<number | null>((m, h) => (h.pr !== null && (m === null || h.pr > m) ? h.pr : m), null);
     return { onto: holds.find((h) => h.onto !== null)?.onto ?? null, pr, group, at };
@@ -1055,6 +1247,8 @@ export interface StagingBranch {
   };
   /** The groups slated to land on it, by bucket, each group whole in the bucket of its furthest task. */
   readonly slated: Readonly<Record<Bucket, readonly WorkGroup[]>>;
+  /** The ready-to-land groups numbered in landing order, each with why it waits (`landingOrder`). */
+  readonly landables: readonly Landable<WorkGroup>[];
   readonly finished: readonly FinishedRow[];
   readonly landed: number;
   readonly cancelled: number;
@@ -1114,7 +1308,8 @@ export function branchState(facts: BranchFacts | undefined, landedOnto: boolean)
 function holdBucket(row: TaskRow): Bucket | undefined {
   const h = row.hold;
   if (finishedAs(h) !== undefined) return undefined;
-  switch (h.phase) {
+  // A record behind its status sits where the status says, as its row is drawn.
+  switch (stepOf(h)) {
     case "landable":
       return "landable";
     case "review":
@@ -1177,6 +1372,63 @@ export function frameBranches(card: Pick<SessionCard, "holds" | "agents" | "bran
   return names;
 }
 
+/** The most branches one read may name: main's `MAX_BRANCHES`, `jkb code branches`' own bound. */
+export const READ_BRANCHES_MAX = 64;
+
+/**
+ * The branches the repository is asked about: the staging branches (`frameBranches`), then each open
+ * group's own branch, whose merged state says when its work is already in trunk — as many of those as
+ * fit under `READ_BRANCHES_MAX`, since a read naming more is refused whole and the staging branches'
+ * states with it. A group whose branch is left out is not said to be in trunk.
+ */
+export function readBranches(card: Pick<SessionCard, "holds" | "agents" | "branch">): readonly string[] {
+  const names = [...frameBranches(card)];
+  for (const p of workGroups(card)) {
+    if (names.length >= READ_BRANCHES_MAX) break;
+    const b = p.group.branch;
+    if (b !== null && !p.group.landed && !names.includes(b)) names.push(b);
+  }
+  return names;
+}
+
+/** The repository's landing rows, pending or running, as the landing order reads them; `repo` keeps those of one repository. */
+export function landRowsOf(requests: readonly ExecView[], repo: string | null): readonly LandRow[] {
+  return requests.flatMap((v): LandRow[] => {
+    if (!isLanding(v) || v.land === undefined || (v.state !== "pending" && v.state !== "running")) return [];
+    if (repo !== null && v.land.repo !== repo) return [];
+    return [{ branch: v.land.branch, onto: v.land.onto, state: v.state, since_ms: v.state === "running" ? (v.started_at ?? v.created_at) : v.created_at }];
+  });
+}
+
+/** Steps a task reaches once it is built: from these on, its branch carries work of its own. */
+const BUILT_STEPS: ReadonlySet<string> = new Set(["review", "systemic_review", "landable"]);
+
+/** Whether an open task is built: it was reviewed, or its step is past building. */
+function isBuilt(h: Hold): boolean {
+  return (h.review_rounds ?? 0) > 0 || BUILT_STEPS.has(stepOf(h) ?? "");
+}
+
+/**
+ * Whether a group's own branch is in trunk with built work on it, the proof, and the tasks it may be
+ * recorded for: SB's `merge_commit` or `content` evidence, and the group's open tasks that are each
+ * built themselves (reviewed, or in review or ready to land). A branch cut from a staging branch that
+ * has since merged carries that evidence too, before anything is built on it, and a group's settled
+ * tasks (one done by hand, or landed) say nothing of its other members: so "built" is judged task by
+ * task, only those tasks are offered, and with none there is no proof. `pr` is the pull request the
+ * merge names, or the one the forge says merged. Pure.
+ */
+export function inTrunkProof(
+  facts: BranchFacts,
+  holds: readonly Hold[],
+): { readonly pr: number | null; readonly commit: string | null; readonly tasks: readonly string[] } | null {
+  const ev = facts.merged.evidence;
+  if (ev !== "merge_commit" && ev !== "content") return null;
+  const tasks = holds.filter((h) => finishedAs(h) === undefined && isBuilt(h)).map((h) => h.uid);
+  if (tasks.length === 0) return null;
+  const forgePr = facts.pr?.state === "merged" ? (facts.pr.number ?? null) : null;
+  return { pr: facts.merged.pr ?? forgePr, commit: facts.merged.commit, tasks };
+}
+
 /**
  * The Work tab's frame (the Work tab design, "The frame, top to bottom"): the session's staging
  * branches — the land targets its holds record, and its checkout's branch when that is no trunk and
@@ -1186,14 +1438,26 @@ export function frameBranches(card: Pick<SessionCard, "holds" | "agents" | "bran
  * or went away, each with the offer; then the history of merged and gone branches. Pure.
  */
 export function stagingFrame(
-  card: Pick<SessionCard, "holds" | "agents" | "branch">,
+  card: Pick<SessionCard, "holds" | "agents" | "branch"> & Partial<Pick<SessionCard, "repo">>,
   read: BranchRead | undefined,
   requests: readonly ExecView[],
+  landings: readonly ExecView[] = requests,
+  now = Date.now(),
 ): StagingFrame {
-  const placed = workGroups(card);
+  const factsOf = (name: string): BranchFacts | undefined => (read?.ok === true ? read.facts.find((f) => f.name === name) : undefined);
+  // A group's own branch already in trunk while its tasks are open: the repository's proof.
+  const trunk = read?.ok === true ? (read.trunk ?? null) : null;
+  const placed = workGroups(card, now).map((p): PlacedGroup => {
+    const b = p.group.branch;
+    const facts = b === null || p.group.landed ? undefined : factsOf(b);
+    const holds = card.holds.filter((h) => p.group.rows.some((r) => r.uid === h.uid));
+    const proof = facts === undefined ? null : inTrunkProof(facts, holds);
+    const inTrunk = proof === null ? null : { ...proof, pr: proof.pr ?? p.pr, trunk };
+    return { ...p, group: { ...p.group, inTrunk } };
+  });
   const names = frameBranches(card);
   const checkout = card.branch;
-  const factsOf = (name: string): BranchFacts | undefined => (read?.ok === true ? read.facts.find((f) => f.name === name) : undefined);
+  const rows = landRowsOf(landings, card.repo ?? null);
   const landedOnto = (name: string): boolean => card.holds.some((h) => h.onto === name && finishedAs(h) === "landed");
   const branches = names.map((name): StagingBranch => {
     const facts = factsOf(name);
@@ -1241,6 +1505,10 @@ export function stagingFrame(
         pushDue: unpushed !== null && unpushed > 0 && !waiting.some((v) => requestBranch(v)?.kind === "push"),
       },
       slated,
+      landables: landingOrder(slated.landable, (g) => ({ key: g.key, branch: g.branch, holds: g.rows.map((r) => r.hold) }), {
+        landRows: rows,
+        waitsOnYou: (h) => waitingOnYou(h) !== undefined,
+      }),
       finished,
       landed: finished.filter((r) => r.end === "landed").length,
       cancelled: finished.filter((r) => r.end === "cancelled").length,

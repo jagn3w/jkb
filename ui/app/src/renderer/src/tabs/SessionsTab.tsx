@@ -42,6 +42,7 @@ import { checkoutSessions, sessionTask } from "../code/model";
 import { useNeedsInput } from "../sessions/NeedsInputProvider";
 import { owningTerminals } from "../sessions/resume";
 import { containerPathOf } from "../../../shared/terminal";
+import { spanAgo } from "../sessions/span";
 import { checkAgain, registryReread } from "../sessions/sweep";
 import { hintOf, PlaceReader, PLACE_REREAD_MS, placeOf, SUMMARY_REREAD_MS, SummaryCoalescer, summaryTargets, type PlaceRead, type SummaryAsk, type SummaryTrigger } from "../sessions/places";
 import { TerminalArea } from "../sessions/TerminalArea";
@@ -94,7 +95,12 @@ import {
   otherRulesWords,
   ownStrategy,
   paneStep,
+  lastActivity,
+  mainAgent,
   roleWords,
+  runningAgents,
+  runningList,
+  runningWords,
   sessionIdentity,
   strategyDiffers,
   stripOf,
@@ -849,6 +855,7 @@ export function SessionsTab(): React.JSX.Element {
                   onSelect={openWorkTask}
                   onDesign={(uid) => void openTask(uid)}
                   onTimeline={(uid) => nav.openTimeline("task", uid)}
+                  landings={requests.open ?? []}
                 />
               )}
               {page === "history" &&
@@ -1144,6 +1151,9 @@ export function SessionHeader({
   }, [row.session]);
   const watch = card?.autonomy ?? null;
   const branch = card === undefined ? undefined : branchWords(card);
+  const now = Date.now();
+  const running = card === undefined ? [] : runningList(card);
+  const lastAt = card === undefined ? null : lastActivity(card);
   const differ = card === undefined ? [] : strategyDiffers(card, defaultStrategy, listed);
   const ownLabel = card === undefined ? "" : strategyLabel(sessionIdentity(card, defaultStrategy, listed) ?? ownStrategy(card, defaultStrategy));
   // Each differing task, what it runs and why, for the count's description.
@@ -1195,8 +1205,25 @@ export function SessionHeader({
         {renameError !== undefined && draft !== null && <span className="needs-text">{renameError}</span>}
         <span className="sep">·</span>
         <button type="button" className="link" aria-description={EXPLAIN.sessions.role} onClick={onRole}>
-          {card === undefined ? "…" : roleWords(card)}
+          {card === undefined ? (
+            "…"
+          ) : running.length === 0 ? (
+            roleWords(card)
+          ) : (
+            <>
+              {mainAgent(card.agents)?.role ?? "no role"},{" "}
+              <Explained text={EXPLAIN.sessions.running(running, now)} focusable={false}>
+                {runningWords(runningAgents(card.agents))}
+              </Explained>
+            </>
+          )}
         </button>
+        {lastAt !== null && (
+          <>
+            <span className="sep">·</span>
+            <Explained text={EXPLAIN.sessions.lastActivity} className="muted">{`last activity ${spanAgo(now - lastAt)}`}</Explained>
+          </>
+        )}
         {card !== undefined && (
           <>
             <span className="sep">·</span>

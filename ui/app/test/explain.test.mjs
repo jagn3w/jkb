@@ -287,6 +287,23 @@ const SAMPLES = {
   ],
   "execute.confirmWaitingAlongside": [[["coordinator"]], [["a", "b"]]],
   "board.queueUnreadable": [["queue queue:jkb has unreadable metadata: expected value"], ["it broke."]],
+  "sessions.running": [
+    [[{ name: "jkb-implementer", task: "Fix the parser", started_ms: 0, last_active_ms: 60_000, live: true }], 120_000],
+    [Array.from({ length: 20 }, (_, i) => ({ name: "jkb-designer", task: null, started_ms: null, last_active_ms: i * 60_000, live: false })), 200 * 3_600_000],
+  ],
+  "work.time": [[{ step: 0, touched: 60_000, claimed: 0 }], [{ step: null, touched: 60_000, claimed: null }], [{ step: 0, touched: null, claimed: null }]],
+  "work.lag": [["designing"]],
+  "work.adopted": [["worktree-agent-ac51ef3292f04cb2e", "fleet/next"], ["worktree-agent-ab", null]],
+  "work.inTrunk": [[91], [null]],
+  "work.landingReason": [
+    [{ kind: "landing_now", state: "running", since_ms: 0, for: "4 min" }],
+    [{ kind: "landing_now", state: "pending", since_ms: 0 }],
+    [{ kind: "slot_held", by_branch: "swarm-task/ui-gate", since_ms: 0, for: "2 h" }],
+    [{ kind: "waits_on", task: { uid: "task:x", title: "Fix the ui gate" } }],
+    [{ kind: "you" }],
+    [{ kind: "review_not_clean", task: { uid: "task:x", title: "Fix the ui gate" }, round: 2 }],
+    [{ kind: "next" }],
+  ],
 };
 
 /** Every explanation the module can say, by key. */

@@ -704,8 +704,11 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
     // The header: one line — name · role summary · branch · "N need you" — then the ⋯ menu. No task
     // rows, no History button: those are sub-tabs now.
     // Its one running subagent is an implementer, so the count names the type.
-    // The role and its running helpers, then the session's own strategy, explained on its own.
-    assert.match(out.header, /coordinator, 1 implementer running<\/button><span class="sep">·<\/span><span class="explained"[^>]*>design-reviewed<span/);
+    // The role and its running helpers (the count's hover lists each, the most recently active
+    // first), then the session's own strategy, explained on its own.
+    assert.match(out.header, /coordinator, <span class="explained" aria-describedby="[^"]+">1 implementer running<span id="[^"]+" class="explain-text" hidden="">Running now, most recently active first: implementer on Write the parser, in a tool call now\.[^<]*<\/span><\/span><\/button>/);
+    assert.match(out.header, /<\/button>(?:<span class="sep">·<\/span><span class="explained muted"[^>]*>last activity [^<]+<span[^]*?<\/span><\/span>)?<span class="sep">·<\/span><span class="explained"[^>]*>design-reviewed<span/);
+    assert.doesNotMatch(out.header, /NaN/);
     assert.match(out.header, /<code class="session-branch">task\/parser<\/code>/, "the checkout's own branch");
     assert.match(out.header, /<span class="needs-text"><span class="explained" tabindex="0" aria-describedby="[^"]+">2 need you/);
     assert.match(out.header, /needs your input/);
@@ -741,7 +744,8 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
     assert.match(out.work, /Staging branch<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span> <code>fleet\/x<\/code><\/h3>/);
     assert.match(out.work, /state not known<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span> · <span class="explained" tabindex="0" aria-describedby="[^"]+">PR #83<span id="[^"]+" class="explain-text"/);
     assert.match(out.work, /<code>swarm-task\/g<\/code><span class="muted"> · <span class="explained" tabindex="0" aria-describedby="[^"]+">implementer working ←<span id="[^"]+" class="explain-text"/, "the group's state explains itself");
-    assert.match(out.work, /●[\s\S]*Write the parser[\s\S]*implementing[\s\S]*implementer ←[\s\S]*waits on The lexer/);
+    // What it waits on is a link to that task, at the head of the row's time line.
+    assert.match(out.work, /●[\s\S]*Write the parser[\s\S]*implementing[\s\S]*implementer ←[\s\S]*waiting on<span[^]*?<button type="button" class="link task-link"[^>]*>The lexer<\/button>/);
     assert.match(out.work, /○[\s\S]*Bound only/);
     assert.match(out.work, /No branch to land on yet[\s\S]*Approve me[\s\S]*awaiting your design approval[\s\S]*waiting on you<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span>: approve its design/);
     assert.match(out.work, /class="phase-bar"(?:(?!<\/span><\/span>)[\s\S])*data-done="true"/, "the bar marks the steps done");
