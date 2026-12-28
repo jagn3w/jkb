@@ -718,7 +718,16 @@ fn a_hold_says_when_it_entered_its_phase_and_when_its_record_lags() {
                 crate::trace::spool::iso_ms(&r.at).unwrap()
             };
             let newest_status = |id| super::status_moved(c, id).map(|t| t.unwrap());
-            Ok((at(&history(c, a)?[0]), newest_status(b)?, newest_status(d)?))
+            // The move into design_review, not the history's first row: `fire` pins the strategy
+            // first, in a row of its own (design to design) that can be a millisecond earlier.
+            let into_review = history(c, a)?
+                .into_iter()
+                .find(|r| {
+                    r.to_phase == "design_review"
+                        && r.from_phase.as_deref() != Some("design_review")
+                })
+                .unwrap();
+            Ok((at(&into_review), newest_status(b)?, newest_status(d)?))
         })
         .unwrap();
     let card = one(&db, hint(S1), Vec::new());
