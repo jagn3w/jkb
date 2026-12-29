@@ -827,6 +827,7 @@ export function SessionsTab(): React.JSX.Element {
                 shown={shown}
                 name={nameFor(row)}
                 onTask={openWorkTask}
+                onDesign={openDesign}
                 onCheckAgain={() => checkSession(row.session)}
               />
             )}

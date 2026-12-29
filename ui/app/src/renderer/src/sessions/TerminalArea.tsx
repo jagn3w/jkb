@@ -57,6 +57,7 @@ export function TerminalArea({
   shown,
   name,
   onTask,
+  onDesign,
   onCheckAgain,
 }: {
   readonly row: SessionRow;
@@ -67,6 +68,8 @@ export function TerminalArea({
   readonly shown: boolean;
   readonly name: string;
   readonly onTask: (uid: string) => void;
+  /** Open a design waiting on you in its own tab: an open-work row's title does, as the rail's does. */
+  readonly onDesign: (uid: string, title: string) => void;
   /**
    * *Check again*: the container's sweep, then a re-read of the registry (`checkAgain`). Answers what
    * to say when the session is still live; a session it proved ended comes back Ended.
@@ -175,7 +178,7 @@ export function TerminalArea({
               : it may still be running, so Resume is not offered until it has been silent for 30 minutes.
             </p>
           )}
-          {work !== undefined && <OpenAndFinished work={work} onOpen={onTask} />}
+          {work !== undefined && <OpenAndFinished work={work} onTask={onTask} onDesign={onDesign} />}
           <Waiting requests={requests} />
           <LastSteps card={card} />
         </div>
@@ -201,7 +204,7 @@ export function TerminalArea({
             )}
             <EndedLine endedAt={row.endedAt} work={work} now={now} />
           </div>
-          {work !== undefined && <OpenAndFinished work={work} onOpen={onTask} />}
+          {work !== undefined && <OpenAndFinished work={work} onTask={onTask} onDesign={onDesign} />}
         </div>
       )}
     </div>

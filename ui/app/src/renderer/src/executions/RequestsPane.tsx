@@ -30,7 +30,7 @@ import {
 import type { ExecChainPreview, ExecLog, ExecPreview, ExecStarted, ExecStepPreview } from "../../../shared/bridge";
 import { useNavigation } from "../navigation";
 import { useJump } from "../sessions/jump";
-import { railOpens, type Rail } from "../sessions/work";
+import { openRow, railOpens, type Rail } from "../sessions/work";
 import { commandLine, dirTailShown, historyStatus, runDuration } from "./command";
 import { DiffPre, EscapedPre, Segments } from "./Escaped";
 import { Explained } from "../Explained";
@@ -195,7 +195,7 @@ export function NeedsRail({
         <ul className="rail-tasks" aria-label="Tasks waiting on you">
           {rail.tasks.map((t) => {
             const design = railOpens(t) === "design";
-            const open = design ? () => onDesign(t.uid, t.title) : () => onTask(t.uid);
+            const open = (): void => openRow(t, { onDesign, onTask });
             return (
               <li key={t.uid}>
                 <button type="button" className="link" onClick={open}>

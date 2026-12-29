@@ -157,7 +157,7 @@ test("a rail row waiting on your design approval opens the design; one waiting o
   assert.deepEqual(w.decisionOf(hold("a", { phase: "design_review" })), { key: "approve_design", what: "approve its design" });
   // The rail branches on railOpens, and its design rows carry *Read & decide*.
   const pane = fs.readFileSync(path.join(renderer, "executions", "RequestsPane.tsx"), "utf8");
-  assert.match(pane, /const design = railOpens\(t\) === "design";\s*const open = design \? \(\) => onDesign\(t\.uid, t\.title\) : \(\) => onTask\(t\.uid\);/);
+  assert.match(pane, /const design = railOpens\(t\) === "design";\s*const open = \(\): void => openRow\(t, \{ onDesign, onTask \}\);/);
   assert.match(pane, /aria-description=\{EXPLAIN\.sessions\.decideDesign\} onClick=\{open\}>\s*Read &amp; decide/);
   const tab = read("tabs", "SessionsTab.tsx");
   assert.match(tab, /onDesign=\{openDesign\}/);
@@ -167,6 +167,49 @@ test("a rail row waiting on your design approval opens the design; one waiting o
     ex.EXPLAIN.sessions.decideDesign,
     "Opens this task's design. Approving it moves the task to implement, so a builder can start. Rejecting sends it back to the designer with your note.",
   );
+});
+
+test("openRow opens a design waiting on you in its tab and anything else in Work; the rail and the terminal area's open work both go through it", async () => {
+  const design = w.taskRow(hold("a", { phase: "design_review" }), [MAIN]);
+  const land = w.taskRow(hold("b", { phase: "landable" }), [MAIN]);
+  const opened = [];
+  const to = { onDesign: (uid, title) => opened.push(["design", uid, title]), onTask: (uid) => opened.push(["task", uid]) };
+  w.openRow(design, to);
+  w.openRow(land, to);
+  assert.deepEqual(opened, [["design", "a", "Task a"], ["task", "b"]]);
+
+  // The terminal area's open work, drawn by OpenAndFinished: an approve_design row's title opens the
+  // design, a land row's the task, and so do a finished row and a task a row names.
+  const outfile = path.join(work, "TaskRows.tsx.cjs");
+  await esbuild.build({ entryPoints: [path.join(renderer, "sessions", "TaskRows.tsx")], bundle: true, format: "cjs", platform: "node", jsx: "automatic", outfile, logLevel: "silent" });
+  const rows = require(outfile);
+  const clicked = [];
+  const tree = rows.OpenAndFinished({
+    work: { open: [design, land], finished: [{ uid: "f", title: "Task f", end: "landed" }] },
+    onDesign: (uid, title) => clicked.push(["design", uid, title]),
+    onTask: (uid) => clicked.push(["task", uid]),
+  });
+  const found = (el, type, out = []) => {
+    if (Array.isArray(el)) for (const c of el) found(c, type, out);
+    else if (el !== null && typeof el === "object" && "props" in el) {
+      if (el.type === type) out.push(el);
+      found(el.props.children, type, out);
+    }
+    return out;
+  };
+  const open = found(tree, rows.TaskRowView);
+  assert.deepEqual(open.map((r) => r.props.row.uid), ["a", "b"]);
+  for (const r of open) r.props.onOpen(r.props.row.uid);
+  assert.deepEqual(clicked, [["design", "a", "Task a"], ["task", "b"]], "the terminal area's design row opens the design; its land row opens Work");
+  clicked.length = 0;
+  open[0].props.onGo("held");
+  const [finished] = found(tree, rows.FinishedRows);
+  finished.props.onOpen("f");
+  assert.deepEqual(clicked, [["task", "held"], ["task", "f"]], "a task the row names, and a finished row, open the task");
+
+  const area = read("sessions", "TerminalArea.tsx");
+  assert.equal((area.match(/<OpenAndFinished work=\{work\} onTask=\{onTask\} onDesign=\{onDesign\} \/>/g) ?? []).length, 2, "both of the terminal area's states pass the design opener");
+  assert.match(read("tabs", "SessionsTab.tsx"), /<TerminalArea(?:(?!\/>)[\s\S])*?onDesign=\{openDesign\}/);
 });
 
 test("a row's right slot: waiting on you first, else the agent on it with ← in a tool call, else the main agent when claimed", () => {

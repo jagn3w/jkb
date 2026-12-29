@@ -532,6 +532,22 @@ export function railOpens(row: Pick<TaskRow, "right">): "design" | "task" {
   return row.right.kind === "you" && row.right.key === "approve_design" ? "design" : "task";
 }
 
+/** Where a row's title can open: its design, in its own tab, or the task, in the Work sub-tab. */
+export interface RowOpeners {
+  readonly onDesign: (uid: string, title: string) => void;
+  readonly onTask: (uid: string) => void;
+}
+
+/**
+ * Open the row a title was clicked on, where `railOpens` says: every row outside the Work page that
+ * opens a task (the rail's, the terminal area's open work) goes through this one call, so none has to
+ * remember that a design waiting on you opens the design.
+ */
+export function openRow(row: Pick<TaskRow, "uid" | "title" | "right">, to: RowOpeners): void {
+  if (railOpens(row) === "design") to.onDesign(row.uid, row.title);
+  else to.onTask(row.uid);
+}
+
 /**
  * The repositories a session's strategy applies in, initially: the ones it applies in now, else the
  * session's own repository when jkb knows it, never all of them. Pure.

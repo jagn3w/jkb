@@ -337,8 +337,14 @@ test("Sessions, a design waiting on you: Read & decide opens it in its own tab, 
         const decide = pane.locator(".needs-rail").getByRole("button", { name: "Read & decide", exact: true });
         await decide.waitFor();
         await shootSchemes("sessions-design-rail");
-        await decide.click();
         const tab = pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: /· design$/ });
+        // The terminal area's open-work row opens the same tab the rail's does.
+        await pane.locator(".session-work .task-title", { hasText: DECIDE_TITLE }).click();
+        await tab.waitFor();
+        await pane.locator(".design-decision .overlay-head").getByRole("button", { name: "Close the design" }).click();
+        await tab.waitFor({ state: "detached" });
+        await pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: /^Terminal/ }).click();
+        await decide.click();
         await tab.waitFor();
         assert.match(await tab.textContent(), /^Approve its design rows… · design/, say("the tab is named by the task, cut to 24", DECIDE_TITLE));
         const view = pane.locator(".design-decision");

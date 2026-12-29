@@ -9,7 +9,7 @@ import { EXPLAIN } from "../explain";
 import { boardRow, cardWaits, depsWords, placeWords, roleWords, strategyMark } from "../queue/board";
 import { WorkMark } from "../queue/WorkMark";
 import { spanAgo, spanWords } from "./span";
-import { type FinishedRow, type PhaseBar, type RowTime, type SessionWork, type TaskRow } from "./work";
+import { openRow, type FinishedRow, type PhaseBar, type RowOpeners, type RowTime, type SessionWork, type TaskRow } from "./work";
 
 /** What a board card or List row waits on: you, else its dependencies, else who acts next. */
 function CardWaitsView({ card }: { readonly card: Card }): React.JSX.Element | null {
@@ -366,19 +366,23 @@ export function FinishedRows({
   );
 }
 
-/** A session's work: the open rows first, never folded, then the finished rows folded. */
-export function OpenAndFinished({ work, onOpen }: { readonly work: SessionWork; readonly onOpen: (uid: string) => void }): React.JSX.Element | null {
+/**
+ * A session's work: the open rows first, never folded, then the finished rows folded. An open row's
+ * title opens where the rail's would (`openRow`: a design waiting on you opens the design); the tasks
+ * a row names, and the finished rows, open the task.
+ */
+export function OpenAndFinished({ work, onTask, onDesign }: { readonly work: SessionWork } & RowOpeners): React.JSX.Element | null {
   if (work.open.length === 0 && work.finished.length === 0) return null;
   return (
     <div className="session-work">
       {work.open.length > 0 && (
         <ul className="task-rows" aria-label="Its open tasks">
           {work.open.map((r) => (
-            <TaskRowView key={r.uid} row={r} selected={false} onOpen={onOpen} />
+            <TaskRowView key={r.uid} row={r} selected={false} onOpen={() => openRow(r, { onDesign, onTask })} onGo={onTask} />
           ))}
         </ul>
       )}
-      <FinishedRows rows={work.finished} onOpen={onOpen} />
+      <FinishedRows rows={work.finished} onOpen={onTask} />
     </div>
   );
 }
