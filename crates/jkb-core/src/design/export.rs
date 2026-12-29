@@ -44,15 +44,16 @@ pub const EXPORT_WORD_BUDGET: usize = 7_500;
 /// The generated files over [`EXPORT_WORD_BUDGET`] when the budget was introduced, each capped at its
 /// word count then: such a file may shrink but never grow past its cap, and the consolidation pass
 /// that brings it under the budget deletes its entry in the same change (`--check` reports an entry
-/// for a file under the budget as stale). Raising a cap is a visible code change.
+/// for a file under the budget as stale). A pass that only shrinks a file recuts its cap to the new
+/// count in the same change. Raising a cap is a visible code change.
 pub const BUDGET_RATCHET: &[(&str, usize)] = &[
-    ("docs/agents-and-roles.md", 22_634),
-    ("docs/code-factory.md", 35_408),
-    ("docs/daemon-and-messaging.md", 23_840),
-    ("docs/foundation.md", 11_775),
-    ("docs/git-hooks-installer.md", 9_512),
-    ("docs/sandbox-and-container.md", 18_542),
-    ("docs/task-lifecycle.md", 17_713),
+    ("docs/agents-and-roles.md", 22_477),
+    ("docs/code-factory.md", 32_199),
+    ("docs/daemon-and-messaging.md", 22_422),
+    ("docs/foundation.md", 10_796),
+    ("docs/git-hooks-installer.md", 8_624),
+    ("docs/sandbox-and-container.md", 16_526),
+    ("docs/task-lifecycle.md", 16_503),
 ];
 
 /// The words of an exported body: its whitespace-separated runs.
