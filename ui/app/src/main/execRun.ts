@@ -411,13 +411,18 @@ function refusalFor(p: Preparation): Refusal | undefined {
 }
 
 /**
- * The base a changed tree is weighed against (`pinChange`): the answer in hand, and whether it is the
- * remote's own (`live`: the review's live ask answered, verified or not) rather than the clean
- * clone's, read offline — by the prefetch, every preview, or a live ask that could not reach the remote.
+ * The base a changed tree is weighed against (`pinChange`): the answer in hand, and whether it settles
+ * the tree (`live`): the review's live ask answered, verified or `unverified` (then there is no base to
+ * re-pin onto, and the label rule refuses). Not live: the clean clone's answer read offline, by the
+ * prefetch or a preview before the review asked — or by a live ask that could not reach the remote,
+ * whose verified clean-clone answer stands in for it (`unreached`, the reason it gave). Only those
+ * wait, since the clean clone may only be behind the remote.
  */
 export interface PinChangeBase {
   readonly answer: BaseAnswer | undefined;
   readonly live: boolean;
+  /** The live ask was made, and the remote could not be reached: why. */
+  readonly unreached?: string;
 }
 
 /**
@@ -480,9 +485,13 @@ export function pinChange(request: ExecView, now: ExecPin | null, base: PinChang
   }
   if (now.head === request.pin.head) return { kind: "refuse", why: treeChangedWhy(false) };
   if (!base.live && sha === undefined) {
+    const moved = `The tree changed since the request: its HEAD moved to ${now.head.slice(0, 12)}, which is not the base this machine's clean clone knows.`;
     return {
       kind: "await_live",
-      why: `The tree changed since the request: its HEAD moved to ${now.head.slice(0, 12)}, which is not the base this machine's clean clone knows. Opening the review asks the remote whether it is the verified base, and until then nothing runs and nothing is refused.`,
+      why:
+        base.unreached === undefined
+          ? `${moved} Opening the review asks the remote whether it is the verified base, and until then nothing runs and nothing is refused.`
+          : `${moved} The remote was asked whether it is the verified base, and could not be reached (${base.unreached}), so nothing runs and nothing is refused yet. Check again asks the remote once more; Decline refuses it now.`,
     };
   }
   return { kind: "refuse", why: treeChangedWhy(true) };
@@ -1265,10 +1274,14 @@ export class ExecRunner {
       answer = await this.deps.base(hostDir, { offline: true });
       ask = { answer, shown: { state: "not_asked", offline: answer } };
     }
-    // The remote's own answer settles it; the clean clone's may only be behind the remote. With no
-    // way to ask any base, there is nothing to wait for.
-    const live = typeof baseAsk === "object" ? baseAsk.shown.state === "verified" : this.deps.base === undefined;
-    const base: PinChangeBase = { answer, live };
+    // The live ask's answer settles it — verified, or unverified (no base to re-pin onto) — unless
+    // the remote could not be reached and the clean clone's verified answer stands in: that one may
+    // only be behind the remote, so the tree waits. With no way to ask any base, there is nothing to
+    // wait for.
+    const shown = typeof baseAsk === "object" ? baseAsk.shown : undefined;
+    const unreached = shown?.state === "unreached" && shown.offline.state === "verified" ? shown.why : undefined;
+    const live = shown === undefined ? this.deps.base === undefined : unreached === undefined;
+    const base: PinChangeBase = { answer, live, ...(unreached === undefined ? {} : { unreached }) };
     const sha = repinCandidate(request, pin.pin, base);
     const commit = sha === undefined || this.deps.pinCommit === undefined ? undefined : await this.deps.pinCommit(hostDir, sha);
     return { change: pinChange(request, pin.pin, base, commit), ask, ...(answer === undefined ? {} : { answer }) };

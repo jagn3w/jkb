@@ -2713,14 +2713,27 @@ test("a moved label the clean clone does not know waits for the remote: its tip 
   assert.match(refused.preview.problem, /not a clean checkout of the verified base/);
   assert.deepEqual(refusals(no.d), ["tree_changed"]);
 
-  // The remote unreached (the clone answers again): still waiting, nothing refused.
+  // The remote unreached, the clone's verified answer standing in: still waiting, nothing refused —
+  // and the review, having asked, says what happened and what comes next, not to open it again.
   const away = repinRig({ offline: H1, live: { state: "verified", sha: H1, ref: "refs/heads/main", source: "clone", url: GITHUB, remoteError: "ssh: connect refused" } });
   const q = (await away.runner.preview(away.row.id)).value;
   const still = (await away.runner.askBase(away.row.id, q.nonce)).value;
   assert.equal(still.state, "moved");
   assert.equal(still.preview.request.state, "pending");
-  assert.match(still.preview.problem, /Opening the review asks the remote/);
+  assert.doesNotMatch(still.preview.problem, /Opening the review/);
+  assert.match(still.preview.problem, /could not be reached \(ssh: connect refused\)/);
+  assert.match(still.preview.problem, /Check again asks the remote once more; Decline refuses it now/);
+  assert.ok(queue.runBlocked(still.preview), "Run still waits");
   assert.deepEqual(refusals(away.d), []);
+
+  // The same with an `unverified` live answer (the remote not trusted) but a verified clean clone:
+  // the clone stands in for the remote, so the tree waits rather than being refused on it.
+  const untrusted = repinRig({ offline: H1, live: { state: "unverified", message: "the remote is not one jkb trusts" } });
+  const u = (await untrusted.runner.preview(untrusted.row.id)).value;
+  const waits = (await untrusted.runner.askBase(untrusted.row.id, u.nonce)).value;
+  assert.equal(waits.preview.request.state, "pending");
+  assert.match(waits.preview.problem, /could not be reached \(the remote is not one jkb trusts\)/);
+  assert.deepEqual(refusals(untrusted.d), []);
 });
 
 test("a tree labelled with the base that is not exactly its clean checkout is refused", async () => {
@@ -2771,16 +2784,21 @@ test("Run with a kept re-pin on a tree that moved again begins nothing, and it i
   assert.notEqual(newer.nonce, p.nonce);
 });
 
-test("an unverified base never re-pins: an unmoved label refuses, a moved one waits, and with no base at all it refuses", async () => {
+test("an unverified base never re-pins: an unmoved label refuses, a moved one is refused once the remote answers, and with no base at all it refuses", async () => {
   const unverified = { state: "unverified", message: "no clean clone, and the remote is not trusted" };
   const moved = repinRig({ offline: unverified, live: unverified });
   const p = (await moved.runner.preview(moved.row.id)).value;
-  assert.deepEqual(refusals(moved.d), []);
+  assert.deepEqual(refusals(moved.d), [], "the prefetch waits for the live ask");
   assert.match(p.problem, /Opening the review asks the remote/);
+  // The live answer is unverified too: no base to re-pin onto, so the label rule refuses it.
   const asked = (await moved.runner.askBase(moved.row.id, p.nonce)).value;
+  assert.equal(asked.state, "moved");
   assert.equal(asked.preview.repin, undefined);
-  assert.equal(asked.preview.request.state, "pending", "an unverified answer re-pins nothing and refuses nothing");
+  assert.equal(asked.preview.request.state, "refused");
+  assert.match(asked.preview.problem, /not a clean checkout of the verified base/);
+  assert.deepEqual(refusals(moved.d), ["tree_changed"]);
   assert.deepEqual(moved.pinCommits, [], "never pinned onto anything");
+  assert.deepEqual(beginsOf(moved.d), []);
 
   const unmoved = repinRig({ tree: { pin: { head: H1, changes: "3".repeat(64) } }, offline: unverified, live: unverified });
   await unmoved.runner.preview(unmoved.row.id);
