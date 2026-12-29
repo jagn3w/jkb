@@ -173,6 +173,10 @@ test("each pair the design names is declared: its source and its landing", () =>
   declares("queue/Execute.tsx", /data-morph=\{`session:\$\{s\.session\}`\}/, "Open session is a source");
   declares("tabs/SessionsTab.tsx", /<h2 data-morph-land=\{`session:\$\{row\.session\}`\}>/, "the session's head is a landing");
   declares("tabs/SessionsTab.tsx", /"data-morph-land": `session:\$\{row\.session\}`/, "and its chip");
+  declares("executions/RequestsPane.tsx", /className="link" onClick=\{open\} data-morph=\{t\.uid\}/, "the rail's task rows are sources");
+  declares("executions/RequestsPane.tsx", /data-morph=\{t\.uid\} aria-description=\{EXPLAIN\.sessions\.decideDesign\} onClick=\{open\}>/, "and so is a design row's Read & decide");
+  declares("sessions/WorkPage.tsx", /onDecide\(hold\.uid, hold\.title\)\} data-morph=\{hold\.uid\}/, "the Work page's Read the design is a source");
+  declares("sessions/DesignDecision.tsx", /className="design-decision-title" data-morph-land=\{uid\}/, "the design tab's title is a landing");
   // Back and the top tabs carry none: they jump at once.
   assert.doesNotMatch(read("App.tsx"), /data-morph/, "the top bar and the tabs are no sources");
 });

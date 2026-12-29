@@ -159,3 +159,14 @@ test("cuesForEnds: a landing that ended 0 is landed, a run that ended non-zero i
   assert.deepEqual(sfx.cuesForEnds(new Set(["exec-9"]), ended), [], "only what was running at the last read");
   assert.deepEqual(sfx.cuesForEnds(new Set(["exec-2"]), [{ id: "exec-2", state: "running" }]), [], "no exit yet: nothing");
 });
+
+test("a run that ends between the running read and the all read sounds once, not again at the next read", () => {
+  // Read 1: exec-7 runs. Read 2: the running list still has it, but `all` already shows its exit.
+  const first = sfx.runningAfter([{ id: "exec-7" }], [{ id: "exec-7" }]);
+  assert.deepEqual([...first], ["exec-7"], "running, no exit yet: carried to the next read");
+  const ended = [{ id: "exec-7", kind: "land", exit_status: 0, state: "finished" }];
+  assert.deepEqual(sfx.cuesForEnds(first, ended), ["landed"], "it sounds at the read that sees it end");
+  const second = sfx.runningAfter([{ id: "exec-7" }, { id: "exec-8" }], ended);
+  assert.deepEqual([...second], ["exec-8"], "an id `all` shows ended is not carried, though `running` still lists it");
+  assert.deepEqual(sfx.cuesForEnds(second, ended), [], "the next read is quiet");
+});

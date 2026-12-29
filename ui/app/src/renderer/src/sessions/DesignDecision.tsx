@@ -89,7 +89,9 @@ export function DesignDecision({
   return (
     <div className="review-run design-decision" aria-label={`The design of ${title}`}>
       <header className="overlay-head">
-        <strong className="design-decision-title">{title}</strong>
+        <strong className="design-decision-title" data-morph-land={uid}>
+          {title}
+        </strong>
         <span className="muted">· design</span>
         <span className="spacer" />
         <button type="button" className="bar-button" onClick={onClose} aria-label="Close the design">

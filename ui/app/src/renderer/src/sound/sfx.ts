@@ -176,3 +176,16 @@ export function cuesForEnds(
   }
   return out;
 }
+
+/**
+ * The ids running at a read, for the next read's `cuesForEnds`: `running`'s, less any `all` already
+ * shows ended (with an exit). The reads are made side by side, so a request that ends between them
+ * is listed by both: its cue plays at this read, and must not play again at the next.
+ */
+export function runningAfter(
+  running: readonly { readonly id: string }[],
+  all: readonly { readonly id: string; readonly exit_status?: number }[],
+): ReadonlySet<string> {
+  const ended = new Set(all.filter((v) => v.exit_status !== undefined).map((v) => v.id));
+  return new Set(running.map((v) => v.id).filter((id) => !ended.has(id)));
+}

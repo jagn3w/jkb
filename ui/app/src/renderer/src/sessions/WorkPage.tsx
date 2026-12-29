@@ -239,7 +239,7 @@ function TaskDetailView({
       </ol>
       <p className="work-detail-links">
         {hold.phase === "design_review" && onDecide !== undefined && (
-          <button type="button" className="link" aria-description={EXPLAIN.sessions.decideDesign} onClick={() => onDecide(hold.uid, hold.title)}>
+          <button type="button" className="link" aria-description={EXPLAIN.sessions.decideDesign} onClick={() => onDecide(hold.uid, hold.title)} data-morph={hold.uid}>
             Read the design
           </button>
         )}

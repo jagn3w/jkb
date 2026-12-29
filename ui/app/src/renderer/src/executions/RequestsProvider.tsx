@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 
 import type { ExecView } from "@jkb/core";
 
-import { cuesForEnds, sfx } from "../sound/sfx";
+import { cuesForEnds, runningAfter, sfx } from "../sound/sfx";
 import { OPENED_KEY, parseOpened, unseenFailure, withOpened, type Opened } from "./opened";
 import { history, historyFull, listAll } from "./queue";
 import { enoughFinished, pendingBySession } from "./shown";
@@ -102,7 +102,7 @@ export function RequestsProvider({ children }: { readonly children: React.ReactN
     }
     setFailed(undefined);
     for (const cue of cuesForEnds(wasRunning.current, all.value.requests)) sfx.play(cue);
-    wasRunning.current = new Set(running.value.requests.map((v) => v.id));
+    wasRunning.current = runningAfter(running.value.requests, all.value.requests);
     setOpen([...pending.value.requests, ...running.value.requests]);
     setOpenCut(pending.value.cut || running.value.cut);
     setEnded(history(all.value.requests));

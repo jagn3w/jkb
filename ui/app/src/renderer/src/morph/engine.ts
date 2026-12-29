@@ -5,6 +5,10 @@
 //! The box is a GHOST: a fixed overlay with `pointer-events: none`, appended to `document.body`,
 //! never inside React's tree, drawn over the live page. Nothing waits for it and nothing under it is
 //! frozen: any `pointerdown`, `keydown` or `wheel` ends it at once. No call site calls this module.
+//! The flash at the landing is an overlay too (`.morph-block`), drawn at the landing's box and
+//! following it each frame: never the landing's own attributes, which the page that owns it may
+//! redraw at any moment. CodeMirror does exactly that to a span's mark: its next update strips every
+//! attribute its decoration does not declare.
 //! It hears clicks in the capture phase, so a surface only declares `data-morph` (a source) or
 //! `data-morph-land` (a landing); every decision is `plan.ts`'s.
 //!
@@ -41,8 +45,15 @@ interface Run {
   readonly nodes: HTMLElement[];
   readonly anims: Animation[];
   readonly timers: number[];
-  target: Element | undefined;
+  /** The landing hidden while the box flies to it (`data-morph-landing`), if one is. */
+  hidden: Element | undefined;
 }
+
+/**
+ * Whether the page may mark `el` unseen while the box flies: not when an editor owns it. CodeMirror
+ * redraws its content's attributes on any update, so a span's mark keeps showing under the box.
+ */
+const mayHide = (el: Element): boolean => el.closest(".cm-editor") === null;
 
 /** `el`'s box on the viewport. */
 function rectOf(el: Element): Rect {
@@ -144,14 +155,34 @@ export function installMorph(doc: Document, options: MorphOptions = {}): MorphHa
     for (const a of r.anims) a.cancel();
     for (const n of r.nodes) n.remove();
     for (const t of r.timers) view.clearTimeout(t);
-    r.target?.removeAttribute("data-morph-landing");
-    r.target?.removeAttribute("data-morph-block");
+    r.hidden?.removeAttribute("data-morph-landing");
   };
 
-  /** Flash `target` as the cyan block for `ms`, then settle: the end of every landing. */
-  const block = (r: Run, target: Element, ms: number): void => {
-    r.target = target;
-    target.setAttribute("data-morph-block", "");
+  /**
+   * Flash the landing for `ms`, then settle: the end of every landing. The block is an overlay at
+   * the landing's box, the landing's text in it, moved each frame to where the landing is now (or,
+   * should the page have redrawn it, the first element carrying its key that shows).
+   */
+  const block = (r: Run, target: Element, key: string, ms: number): void => {
+    const el = doc.createElement("div");
+    el.className = "morph-block";
+    el.setAttribute("aria-hidden", "true");
+    el.dataset.key = key;
+    el.append(textSpan(doc, target).span);
+    let at = target;
+    const follow = (): void => {
+      if (running !== r) return;
+      if (!at.isConnected) {
+        const again = doc.querySelector(`[data-morph-land="${CSS.escape(key)}"]`);
+        if (again !== null) at = again;
+      }
+      if (at.isConnected) place(el, ghostRect(rectOf(at)));
+      view.requestAnimationFrame(follow);
+    };
+    place(el, ghostRect(rectOf(at)));
+    doc.body.append(el);
+    r.nodes.push(el);
+    view.requestAnimationFrame(follow);
     r.timers.push(
       view.setTimeout(() => {
         if (running === r) finish();
@@ -171,7 +202,7 @@ export function installMorph(doc: Document, options: MorphOptions = {}): MorphHa
     const from = textSpan(doc, box);
     const viewport = (): Rect => ({ left: 0, top: 0, width: view.innerWidth, height: view.innerHeight });
     const before = landings(doc, keys).filter((l) => isVisible(l.rect, l.clips, viewport()));
-    const run: Run = { nodes: [], anims: [], timers: [], target: undefined };
+    const run: Run = { nodes: [], anims: [], timers: [], hidden: undefined };
     running = run;
 
     // The lift: the box on the link at once, so a jump that reads first still answers the click.
@@ -225,15 +256,17 @@ export function installMorph(doc: Document, options: MorphOptions = {}): MorphHa
       options.onLanding?.();
       const target = found.ref;
       if (motion === "reduced" || ghost === undefined || echo === undefined) {
-        block(run, target, REDUCED_BLOCK_MS);
+        block(run, target, found.key, REDUCED_BLOCK_MS);
         return;
       }
       const b = found.rect;
       const to = textSpan(doc, target);
       const same = to.words === from.words;
       ghost.append(to.span);
-      run.target = target;
-      target.setAttribute("data-morph-landing", "");
+      if (mayHide(target)) {
+        run.hidden = target;
+        target.setAttribute("data-morph-landing", "");
+      }
       const frames = flightFrames(a, b, same, to.size / from.size);
       const timing: KeyframeAnimationOptions = { duration: t.flight, easing: FLIGHT_EASING, fill: "forwards" };
       const fly = ghost.animate(frames.ghost as Keyframe[], timing);
@@ -246,9 +279,13 @@ export function installMorph(doc: Document, options: MorphOptions = {}): MorphHa
       fly.finished.then(
         () => {
           if (running !== run) return;
+          for (const a of run.anims) a.cancel();
+          run.anims.length = 0;
           for (const n of run.nodes) n.remove();
-          target.removeAttribute("data-morph-landing");
-          block(run, target, t.land);
+          run.nodes.length = 0;
+          run.hidden?.removeAttribute("data-morph-landing");
+          run.hidden = undefined;
+          block(run, target, found.key, t.land);
         },
         () => undefined,
       );
