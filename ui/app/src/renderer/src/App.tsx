@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
+import type { NotifyRecord } from "@jkb/core";
+
 import { DaemonStatus } from "./DaemonStatus";
 import { ExplainCard } from "./ExplainCard";
 import { Explained } from "./Explained";
@@ -26,7 +28,8 @@ import {
 import { NeedsInputProvider, useNeedsInput } from "./sessions/NeedsInputProvider";
 import { restoreOf } from "./sessions/work";
 import { dottedSessions } from "./sessions/workspace";
-import { ContainerNeedsContext, inProgress, useContainerNeeds, type ContainerNeed, type ContainerNeeds } from "./setup/containerNeeds";
+import { ContainerNeedsContext, useContainerNeeds, type ContainerNeed, type ContainerNeeds } from "./setup/containerNeeds";
+import { NeedDot } from "./setup/NeedDot";
 import { DEFAULT_TAB, TABS, tabForKey, type SetupSection, type TabId } from "./tabs";
 import type { Placement } from "./terminal/state";
 import { TerminalProvider } from "./terminal/TerminalProvider";
@@ -127,13 +130,30 @@ export interface Dots {
   readonly failedOnly?: boolean;
 }
 
+/**
+ * The tabs' marks from what needs the operator: the sessions dotted by a notification, a waiting run
+ * request or a failed run not yet opened (`unseen`), and the container's need. `failedOnly` when
+ * every dotted session is dotted only by an unseen failure, so the Sessions mark is red.
+ */
+export function tabDots(
+  records: readonly NotifyRecord[],
+  pending: ReadonlyMap<string, number>,
+  unseen: ReadonlySet<string>,
+  need: ContainerNeed | undefined,
+): Dots {
+  const dotted = dottedSessions(records, pending, unseen);
+  const waiting = dottedSessions(records, pending, new Set<string>());
+  return { dotted, need, failedOnly: dotted.size > 0 && waiting.size === 0 };
+}
+
 /** Whether `tab` carries a needs-you mark now. */
 export function hasDot(tab: TabId, { dotted, need }: Dots): boolean {
   return (tab === "sessions" && dotted.size > 0) || (tab === "setup" && need !== undefined);
 }
 
 /**
- * A tab's needs-you mark (a yellow square; red when all it marks is a failed run not yet opened),
+ * A tab's needs-you mark (a yellow square; red when all it marks is a failed run: a session's not yet
+ * opened, or the container's last Build or Verify),
  * hidden from the tab's name (the tab is still called "Sessions" or "Setup") and read as its
  * description instead. Sessions: every session whose chip carries one (a run request
  * waiting, a notification awaiting the operator's input or permission, a failed run not yet opened).
@@ -147,12 +167,7 @@ export function TabDot({ tab, dots }: { readonly tab: TabId; readonly dots: Dots
   if (tab === "setup" && need !== undefined) {
     return (
       <Explained text={EXPLAIN.app.setupDot(need)} focusable={false} mark>
-        <span
-          id={dotId(tab)}
-          className={inProgress(need) ? "needs-dot needs-dot-progress" : "needs-dot"}
-          aria-hidden="true"
-          aria-label={inProgress(need) ? "The container is being built" : "The container needs you"}
-        />
+        <NeedDot id={dotId(tab)} need={need} />
       </Explained>
     );
   }
@@ -185,12 +200,10 @@ function Shell({
   const { records } = useNeedsInput();
   const { need } = useContainerNeeds();
   const requests = useRequests();
-  const dotted = useMemo(
-    () => dottedSessions(records, requests.pendingSessions, requests.unseenSessions),
-    [records, requests.pendingSessions, requests.unseenSessions],
+  const dots = useMemo(
+    () => tabDots(records, requests.pendingSessions, requests.unseenSessions, need),
+    [records, requests.pendingSessions, requests.unseenSessions, need],
   );
-  const waiting = useMemo(() => dottedSessions(records, requests.pendingSessions, new Set<string>()), [records, requests.pendingSessions]);
-  const dots = useMemo<Dots>(() => ({ dotted, need, failedOnly: dotted.size > 0 && waiting.size === 0 }), [dotted, need, waiting]);
   const tabRefs = useRef(new Map<TabId, HTMLButtonElement>());
 
   const select = useCallback(

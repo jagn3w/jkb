@@ -218,6 +218,22 @@ test("the rail holds an unopened failure, with its exit code and dot, until its 
   assert.match(await failed.textContent(), /exit 2/);
   assert.equal(await failed.locator(".history-status").getAttribute("data-alert"), "true");
   assert.equal(await failed.locator(".needs-dot").count(), 1);
+  // Its dot is failed's red, not the waiting-for-you yellow: drawn in --state-failed, as the sheet says.
+  const dot = failed.locator(".needs-dot");
+  assert.equal(await dot.getAttribute("data-tone"), "failed");
+  const [drawn, red, yellow] = await dot.evaluate((el) => {
+    const probe = (v) => {
+      const p = document.createElement("span");
+      p.style.background = `var(${v})`;
+      document.body.append(p);
+      const c = getComputedStyle(p).backgroundColor;
+      p.remove();
+      return c;
+    };
+    return [getComputedStyle(el).backgroundColor, probe("--state-failed"), probe("--state-waiting")];
+  });
+  assert.notEqual(red, yellow, "the two tones differ");
+  assert.equal(drawn, red, "an unopened failure's dot is red");
   // A run that succeeded needs nothing of you: it is listed below what does, with no dot, so it can be
   // reopened from here (operator, 2026-12-17: a closed request's tab left no way back to it).
   const recent = pane.getByRole("list", { name: "Running and recent runs" });

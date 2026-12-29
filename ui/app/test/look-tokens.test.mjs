@@ -6,7 +6,8 @@
 //! - each scheme's block sets every colour token, so one mode cannot miss one, and sets no token the
 //!   other lacks;
 //! - the terminal's selection is the app's selection;
-//! - no other sheet names a colour (a hex, rgb() or hsl()), draws a gradient or a blurred shadow;
+//! - no other sheet names a colour (a hex, rgb(), hsl() or a named colour such as `red`), draws a
+//!   gradient, a blurred box or text shadow, or a blur or drop shadow through a filter;
 //! - the window's first frame (main/index.ts) is the page's own ground in each scheme.
 //
 // The contrast is WCAG 2's relative luminance, as terminal.test.mjs measures the ANSI colours.
@@ -132,21 +133,63 @@ test("the terminal's selection is the app's selection, in both schemes", () => {
   }
 });
 
-/** What `file`'s `css` breaks of the look: a colour literal outside tokens.css, a gradient, a blurred shadow. */
+/**
+ * CSS's named colours (CSS Color 4), lower-cased. `transparent` and `currentColor` are not among them:
+ * neither is a colour of its own, so a sheet may name them, as it may `inherit`.
+ */
+const NAMED_COLOURS = new Set(
+  `aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown
+   burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan
+   darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid
+   darkred darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet
+   deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro
+   ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki
+   lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow
+   lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray
+   lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine
+   mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue mediumspringgreen
+   mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin navajowhite navy oldlace
+   olive olivedrab orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred
+   papayawhip peachpuff peru pink plum powderblue purple rebeccapurple red rosybrown royalblue
+   saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey
+   snow springgreen steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow
+   yellowgreen`.split(/\s+/),
+);
+
+/** A property whose value can hold a colour: these and every custom property. */
+const COLOUR_PROPERTY = /^(?:--[a-z0-9-]+|color|background(?:-color)?|(?:border|outline|column-rule|text-decoration|text-emphasis)(?:-[a-z-]+)?|fill|stroke|caret-color|accent-color|scrollbar-color|(?:box|text)-shadow|filter|backdrop-filter)$/;
+
+/** Each declaration in `css`: its property (lower-cased) and its value. */
+const declarations = (css) => [...css.matchAll(/(?:^|[;{\s])(-{0,2}[a-zA-Z][a-zA-Z0-9-]*)\s*:\s*([^;{}]+)(?=[;}])/g)].map((m) => [m[1].toLowerCase(), m[2].trim()]);
+
+/**
+ * What `file`'s `css` breaks of the look: a colour literal or a named colour outside tokens.css, a
+ * gradient, a blurred box or text shadow, or a filter that blurs or draws a (soft) drop shadow.
+ */
 function sheetFaults(file, text) {
   const faults = [];
   const css = uncommented(text);
   if (file !== "tokens.css") {
     for (const m of css.matchAll(/#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?)\(/gi)) faults.push(`${file}: a colour literal ${m[0]}`);
+    for (const [prop, value] of declarations(css)) {
+      if (!COLOUR_PROPERTY.test(prop)) continue;
+      // A token's name, a string and a url are not colours, whatever words they hold.
+      const words = value.replace(/var\([^)]*\)|"[^"]*"|'[^']*'|url\([^)]*\)/g, " ").match(/[a-z]+/gi) ?? [];
+      for (const w of words) if (NAMED_COLOURS.has(w.toLowerCase())) faults.push(`${file}: a named colour ${prop}: ${value}`);
+    }
   }
   for (const m of css.matchAll(/[a-z-]*gradient\(/gi)) faults.push(`${file}: a gradient ${m[0]}`);
-  for (const m of css.matchAll(/(?:^|[;{\s])(--shadow-[a-z]+|box-shadow):\s*([^;]+);/g)) {
+  for (const [prop, value] of declarations(css)) {
+    if ((prop === "filter" || prop === "backdrop-filter") && /\b(?:blur|drop-shadow)\(/i.test(value)) faults.push(`${file}: a blurring filter ${prop}: ${value}`);
+  }
+  for (const [prop, value] of declarations(css)) {
+    if (!/^(?:--shadow-[a-z]+|box-shadow|text-shadow)$/.test(prop)) continue;
     // --shadow-ink is the shadows' colour, not a shadow.
-    if (m[2].trim().startsWith("#")) continue;
+    if (value.startsWith("#")) continue;
     // Each shadow in the list: its lengths are x, y, then the blur, which must be 0.
-    for (const one of m[2].split(/,(?![^(]*\))/)) {
+    for (const one of value.split(/,(?![^(]*\))/)) {
       const lengths = one.replace(/var\([^)]*\)/g, "").match(/-?\d*\.?\d+(?:px|em|rem)?\b/g) ?? [];
-      if (lengths.length >= 3 && parseFloat(lengths[2]) !== 0) faults.push(`${file}: a blurred shadow ${m[1]}: ${m[2].trim()}`);
+      if (lengths.length >= 3 && parseFloat(lengths[2]) !== 0) faults.push(`${file}: a blurred shadow ${prop}: ${value}`);
     }
   }
   return faults;
@@ -161,14 +204,37 @@ test("only tokens.css names a colour, and nothing draws a gradient or a blurred 
   );
 });
 
-test("the sheet check fires on a colour literal, a gradient and a blurred shadow, and passes the look's own", () => {
+test("the sheet check fires on a colour literal, a named colour, a gradient, a blurred shadow and a blur filter, and passes the look's own", () => {
   const bad = ".x {\n  color: #123456;\n  background: linear-gradient(to right, transparent, var(--bg));\n  box-shadow: 0 2px 8px rgb(0 0 0 / 0.12);\n}\n";
   const found = sheetFaults("x.css", bad);
   assert.equal(found.filter((f) => f.includes("colour literal")).length, 2, found.join("\n"));
   assert.equal(found.filter((f) => f.includes("gradient")).length, 1, found.join("\n"));
   assert.equal(found.filter((f) => f.includes("blurred shadow")).length, 1, found.join("\n"));
-  const good = ".x {\n  box-shadow: var(--shadow-sm);\n}\n.y {\n  box-shadow: inset 4px 0 0 var(--neon-violet);\n}\n/* #123456 in prose */\n";
+  // Each alone, as the review appended them to board.css: every one is caught.
+  const one = (css, kind) => {
+    const got = sheetFaults("board.css", css);
+    assert.ok(got.some((f) => f.includes(kind)), `${css} is ${kind}: ${got.join("; ") || "nothing found"}`);
+  };
+  one(".z{color:red}", "named colour");
+  one(".z { border: 2px solid Navy; }", "named colour");
+  one(".z { --chip-edge: tomato; }", "named colour");
+  one(".z { box-shadow: 2px 2px 0 0 black; }", "named colour");
+  one(".z{text-shadow: 0 0 6px var(--focus)}", "blurred shadow");
+  one(".z{filter: blur(4px)}", "blurring filter");
+  one(".z{backdrop-filter: blur(3px)}", "blurring filter");
+  one(".z { filter: drop-shadow(2px 2px 0 var(--shadow-ink)); }", "blurring filter");
+  assert.equal(sheetFaults("board.css", ".z{filter: blur(4px); backdrop-filter: blur(3px)}").length, 2, "both filters");
+  const good = [
+    ".x {\n  box-shadow: var(--shadow-sm);\n}",
+    ".y {\n  box-shadow: inset 4px 0 0 var(--neon-violet);\n}",
+    "/* #123456 and red in prose */",
+    ".z { color: currentColor; background: transparent; border-color: inherit; outline: 2px solid var(--line); }",
+    ".z { text-shadow: 1px 1px 0 var(--shadow-ink); filter: grayscale(1); }",
+    ".z { content: \"red\"; background: url(\"white.svg\"); transition: color 150ms; font-weight: 600; }",
+  ].join("\n");
   assert.deepEqual(sheetFaults("x.css", good), []);
+  // tokens.css is where the colours are named: a named colour there is its business.
+  assert.deepEqual(sheetFaults("tokens.css", ":root { --x: red; }"), []);
 });
 
 test("the window's first frame is the page's own ground in each scheme", () => {

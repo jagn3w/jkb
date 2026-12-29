@@ -51,6 +51,14 @@ export function inProgress(need: ContainerNeed | undefined): boolean {
 }
 
 /**
+ * Whether a need is a run that failed (the last Build or Verify): drawn in failed's red, as every
+ * failure is. The others (no Docker, no container, a stopped one) wait on the operator: yellow.
+ */
+export function failedRun(need: ContainerNeed | undefined): boolean {
+  return need === "build" || need === "verify";
+}
+
+/**
  * Whether the newest run of `action` that has ended failed: a non-zero exit, or ended by a signal.
  * One the operator stopped, or that did not start, did nothing, so it says nothing either way; one
  * still running leaves the last answer standing until it ends.
