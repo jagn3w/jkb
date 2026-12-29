@@ -1291,10 +1291,14 @@ stage, but like `--once` it needs the runner's lock, so it runs only while no ru
 another runner holds the lock it exits 1 saying so and naming the lock, never 0 (it used to log
 "another land runner holds…" and exit 0, a pass with nothing rehearsed). The
 rehearsal holds that lock for its whole run, so no real landing's gate, and no other firewall raise,
-runs beside it. The start-up rehearsal keeps the runner checked in with the real daemon while it runs
-(`jkb_land::checked_in`: an `exec.land.due` every poll interval that claims nothing), because its gate
-can run far past the 90 s after which the daemon refuses every `staging.land` saying no land runner
-is running. A landing admitted meanwhile waits, pending, for the runner's first poll after it.
+runs beside it. The start-up rehearsal keeps the runner checked in with the real daemon while it runs,
+and so does every sweep while it runs the landings it claimed (`jkb_land::checked_in`: an
+`exec.land.due` every poll interval that claims nothing and recovers nothing), because a gate can run
+far past the 90 s after which the daemon refuses every `staging.land` saying no land runner is
+running. Before this, only the landing's `running` row kept the runner alive, so the moment it
+finished, `staging.land` was refused until the loop's next poll, about 10 s later, with the age of
+the poll made before the claim (measured 2026-12-28/29: four refusals, each naming the finished
+landing's length). A landing admitted meanwhile waits, pending, for the runner's next poll.
 
 It reimplements nothing (`crates/jkb-cli/src/exec_cli/land_runner/rehearsal.rs`). It makes a throwaway
 repository, `~/repos/jkb-land-rehearsal`, and runs no git there outside the REPO jail. That directory
