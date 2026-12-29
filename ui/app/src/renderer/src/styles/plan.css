@@ -11,7 +11,7 @@
   align-items: center;
   gap: var(--space-2);
   padding: var(--space-2) var(--space-3);
-  border-bottom: var(--hairline-width) solid var(--hairline);
+  border-bottom: var(--line-width) solid var(--line);
   background: var(--bg);
   min-width: 0;
 }
@@ -19,7 +19,6 @@
 .pane-bar h2 {
   margin: 0;
   font-size: var(--text-md);
-  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -54,7 +53,7 @@
 }
 
 .tasks-detail {
-  border-left: var(--hairline-width) solid var(--hairline);
+  border-left: var(--line-width) solid var(--line);
 }
 
 .task-group h3 {
@@ -108,8 +107,10 @@
 .plan-card h3 {
   flex: 1;
   margin: 0;
+  font-family: var(--font-display);
   font-size: var(--text-md);
-  font-weight: 600;
+  font-weight: var(--display-weight);
+  letter-spacing: var(--display-tracking);
 }
 
 .play-button {
@@ -141,7 +142,7 @@
   font-size: var(--text-xs);
   color: var(--ink-muted);
   border: var(--hairline-width) solid var(--hairline-strong);
-  border-radius: 999px;
+  border-radius: var(--radius);
   padding: 0 var(--space-2);
   white-space: nowrap;
 }
@@ -207,8 +208,10 @@
   background: var(--surface-hover);
 }
 
+/* The chosen task: violet is selection. */
 .plan-task[aria-pressed="true"] {
   background: var(--surface-active);
+  box-shadow: inset 3px 0 0 var(--neon-violet);
 }
 
 .task-title {
@@ -251,8 +254,9 @@
   overflow: auto;
 }
 
+/* Under the detail column's own bar, whose line already closes the region above. */
 .task-pane {
-  border-top: var(--hairline-width) solid var(--hairline-strong);
+  border-top: 0;
 }
 
 .task-facts {
@@ -290,8 +294,8 @@
   font: inherit;
   font-size: var(--text-sm);
   color: var(--ink);
-  background: var(--bg);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--surface);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
   padding: var(--space-1) var(--space-2);
 }
@@ -317,8 +321,10 @@
   margin-top: var(--space-2);
   padding: var(--space-2);
   font-size: var(--text-sm);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--surface);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
+  box-shadow: var(--shadow-lg);
 }
 
 .task-conflict p {

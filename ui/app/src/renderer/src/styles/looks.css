@@ -65,9 +65,10 @@
   text-align: left;
   white-space: normal;
   overflow-wrap: anywhere;
-  background: var(--bg);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--surface);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
   pointer-events: none;
 }
 

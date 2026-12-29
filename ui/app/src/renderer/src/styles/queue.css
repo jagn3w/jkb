@@ -23,6 +23,7 @@
 .queue-notice {
   margin: var(--space-2) 0;
   padding: var(--space-2) var(--space-3);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
   background: var(--accent-proposed-soft);
   font-size: var(--text-sm);
@@ -34,6 +35,7 @@
   gap: var(--space-3);
   margin: var(--space-2) 0;
   padding: var(--space-2) var(--space-3);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
   background: var(--accent-proposed-soft);
   font-size: var(--text-sm);
@@ -45,9 +47,11 @@
 }
 
 .queue-proposal {
-  margin: var(--space-2) 0 var(--space-4);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  margin: var(--space-2) var(--space-1) var(--space-4) 0;
+  background: var(--surface);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
+  box-shadow: var(--shadow-lg);
 }
 
 .queue-diff,
@@ -200,8 +204,9 @@
   white-space: nowrap;
 }
 
+/* Being worked on: working's cyan. */
 .work-mark[data-state="active"] {
-  color: var(--accent-implemented);
+  color: var(--state-working-ink);
 }
 
 .work-mark[data-state="waiting"] {

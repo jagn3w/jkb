@@ -7,8 +7,12 @@
   gap: var(--space-1);
 }
 
+/* The chosen view is pressed in, as every chosen .bar-button is (design.css). */
 .view-switch [data-active] {
-  background: var(--surface-active);
+  color: var(--bg);
+  background: var(--ink);
+  box-shadow: none;
+  transform: translate(2px, 2px);
 }
 
 .board-pane {
@@ -47,9 +51,9 @@
   gap: var(--space-1);
   min-height: 6rem;
   padding: var(--space-2);
-  border: var(--hairline-width) solid var(--hairline);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
-  background: var(--surface);
+  background: var(--bg);
 }
 
 .board-column[data-narrow] {
@@ -60,6 +64,7 @@
 .board-column[data-drop="ok"] {
   border-color: var(--accent-approved);
   background: var(--accent-approved-soft);
+  box-shadow: var(--shadow-sm);
 }
 
 .board-column[data-drop="refused"] {
@@ -72,12 +77,15 @@
   align-items: baseline;
   justify-content: space-between;
   gap: var(--space-2);
-  font-size: var(--text-sm);
-  font-weight: 600;
+  font-size: var(--text-xs);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: var(--label-tracking);
 }
 
 .board-count {
   font-weight: normal;
+  letter-spacing: 0;
 }
 
 .board-drop-hint {
@@ -99,9 +107,10 @@
   flex-direction: column;
   gap: var(--space-1);
   padding: var(--space-2);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
-  background: var(--bg);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
   font-size: var(--text-sm);
   cursor: grab;
 }
@@ -168,6 +177,8 @@
 .board-list-head {
   margin: 0 0 var(--space-1);
   font-size: var(--text-sm);
+  text-transform: uppercase;
+  letter-spacing: var(--label-tracking);
 }
 
 .list-row-extra {
@@ -188,9 +199,10 @@
   min-width: 18rem;
   max-width: 28rem;
   padding: var(--space-3);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
-  background: var(--bg);
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
 }
 
 .move-menu-items {

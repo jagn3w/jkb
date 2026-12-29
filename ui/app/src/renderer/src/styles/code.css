@@ -34,9 +34,11 @@
   max-width: 360px;
   font: inherit;
   color: var(--ink);
-  background: var(--bg);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  font-weight: 600;
+  background: var(--surface);
+  border: var(--look-button-frame);
   border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
   padding: 2px var(--space-2);
   cursor: default;
 }
@@ -57,10 +59,11 @@
   max-width: 560px;
   max-height: 60vh;
   overflow-y: auto;
-  background: var(--bg);
+  background: var(--surface);
   color: var(--ink);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
+  box-shadow: var(--shadow-lg);
   padding: var(--space-1) 0;
 }
 
@@ -161,7 +164,7 @@
 }
 
 .code-view {
-  border-left: var(--hairline-width) solid var(--hairline);
+  border-left: var(--line-width) solid var(--line);
   overflow: hidden;
 }
 

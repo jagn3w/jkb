@@ -6,7 +6,9 @@
 //! code in the mono font and no band behind a span, and finished text with no mark in the text or the
 //! margin while the sidebar row shows only what is left; its prose is held to the reading measure, headings
 //! in the body text's pixels, while code and tables run wider, and an empty thread margin collapses. Each view is then saved as a PNG (electron-harness.mjs's `shoot`, when JKB_SMOKE_SHOTS names a
-//! directory) for a person to read against the design. Two self-tests prove the helpers can fire.
+//! directory) for a person to read against the design, in the light scheme and in the dark one (the
+//! look design). The window's first frame is the page's own ground in each scheme. Two self-tests
+//! prove the helpers can fire.
 //
 // The app talks to the stand-in `jkb serve` (standin-daemon.mjs) answering from fixtures/layout/,
 // in a HOME of its own; anything else is refused, which every tab survives. The window is the
@@ -36,6 +38,7 @@ import { WORK_BRANCHES } from "./fixtures/layout/work-frame.mjs";
 import { fills, noOverlap, oneLine, oneRow, unclipped, uncovered } from "./layout.mjs";
 import { startStandin, unknownOps } from "./standin-daemon.mjs";
 import * as fs from "node:fs";
+import * as path from "node:path";
 
 const skip = smokeSkip();
 // Every test's options: a stall fails as that test, by name, within the bound (electron-harness.mjs).
@@ -87,9 +90,26 @@ async function frame(id) {
 }
 
 /**
- * Run `body`, then save the page as `name` whether it passed or not, so a failing view leaves its
- * picture in the artifact (the Lanes view's did not, 2026-12-20). A failed screenshot never hides the
- * body's own failure.
+ * Save the page as `<name>-light` and `<name>-dark`, each scheme emulated in turn, then hand the
+ * scheme back to the system's, so the merge queue's artifact shows a view in both. Nothing (and no
+ * emulation) when no screenshots are asked for.
+ */
+async function shootSchemes(name) {
+  if (!process.env.JKB_SMOKE_SHOTS) return;
+  try {
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await shoot(page, `${name}-${colorScheme}`);
+    }
+  } finally {
+    await page.emulateMedia({ colorScheme: null });
+  }
+}
+
+/**
+ * Run `body`, then save the page as `name` (in both schemes) whether it passed or not, so a failing
+ * view leaves its picture in the artifact (the Lanes view's did not, 2026-12-20). A failed screenshot
+ * never hides the body's own failure.
  */
 async function pictured(name, body) {
   let failed = false;
@@ -100,12 +120,32 @@ async function pictured(name, body) {
     throw e;
   } finally {
     try {
-      await shoot(page, failed ? `${name}-failed` : name);
+      await shootSchemes(failed ? `${name}-failed` : name);
     } catch (e) {
       if (!failed) throw e;
     }
   }
 }
+
+/** `#rrggbb` as the `rgb(r, g, b)` a computed style reads. */
+const rgb = (hex) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(", ")})`;
+
+test("the window's first frame is the page's own ground, in the light scheme and in the dark one", opts, async () => {
+  // createWindow picks the first frame's colour by nativeTheme before the page has a stylesheet; a
+  // frame of the other colour flashes. Held here to the ground the page then computes.
+  const main = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "main", "index.ts"), "utf8");
+  const literal = /backgroundColor: nativeTheme\.shouldUseDarkColors \? "(#[0-9a-f]{6})" : "(#[0-9a-f]{6})"/i.exec(main);
+  assert.ok(literal, "createWindow picks its backgroundColor by nativeTheme");
+  try {
+    for (const [colorScheme, hex] of [["dark", literal[1]], ["light", literal[2]]]) {
+      await page.emulateMedia({ colorScheme });
+      const ground = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+      assert.equal(ground, rgb(hex), `${colorScheme}: the body's ground is createWindow's ${hex}`);
+    }
+  } finally {
+    await page.emulateMedia({ colorScheme: null });
+  }
+});
 
 for (const id of TABS) {
   test(`${id}: the tab strip is uncovered and one row, and the pane fills its frame`, opts, async () => {
@@ -269,7 +309,7 @@ test("Sessions, Work: an open frame draws its branches, buckets, pending items, 
         // Two pictures: the stranded work, the offer and the history at the foot, then the open
         // branch at the head (the picture `pictured` takes).
         await pane.locator(".work-history").scrollIntoViewIfNeeded();
-        await shoot(page, "sessions-work-history");
+        await shootSchemes("sessions-work-history");
         await next.evaluate((el) => el.scrollIntoView({ block: "start" }));
       } finally {
         WORK.on = false;

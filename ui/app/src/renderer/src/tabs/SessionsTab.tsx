@@ -134,7 +134,7 @@ const clock = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour
 /**
  * The Sessions tab: the session workspace (the Sessions tab design; the Executions tab folded in here
  * on 2026-12-09). A one-row **strip** of chips picks the session, live ones in start order, each
- * named by its work, with the red dot when it needs the operator; *More sessions* floats over the
+ * named by its work, with the needs-you mark when it needs the operator; *More sessions* floats over the
  * terminal with every other session, ended ones of the last 7 days grouped by day.
  *
  * A selected session is a **page of sub-tabs** ("A session is a page of sub-tabs, and a rail keeps
@@ -643,6 +643,7 @@ export function SessionsTab(): React.JSX.Element {
               selected={r.session === row?.session}
               ink={inkOf(r, cards.get(r.session), now)}
               dot={needOf(r.notify, pendingOf(r.session)) !== undefined || requests.unseenSessions.has(r.session)}
+              failed={needOf(r.notify, pendingOf(r.session)) === undefined && requests.unseenSessions.has(r.session)}
               onPick={() => pick(r.session)}
               onDrop={r.live ? undefined : () => setPinned((p) => p.filter((s) => s !== r.session))}
             />
@@ -997,7 +998,7 @@ export function SubTabRow({
                     {b.n}
                   </span>
                 ) : (
-                  <span className="needs-dot" aria-label="something new" />
+                  <span className="needs-dot" data-tone={t === "settings" ? undefined : "failed"} aria-label="something new" />
                 )}
               </Explained>
             )}
@@ -1202,7 +1203,7 @@ export function SessionHeader({
             }}
           />
         )}
-        {renameError !== undefined && draft !== null && <span className="needs-text">{renameError}</span>}
+        {renameError !== undefined && draft !== null && <span className="alert-text">{renameError}</span>}
         <span className="sep">·</span>
         <button type="button" className="link" aria-description={EXPLAIN.sessions.role} onClick={onRole}>
           {card === undefined ? (
@@ -1422,13 +1423,17 @@ function launchedRow(e: TerminalEntry): SessionRow | undefined {
   return { session, live: true, holders: [], cwd: e.spec.cwd, startedAt: null, seenAt: null, endedAt: null, endReason: null, notify: null, needsInput: false, prompt: null };
 }
 
-/** One chip: the session's name and, when it needs the operator, the red dot; its state as ink weight. */
+/**
+ * One chip: the session's name and, when it needs the operator, the waiting-for-you mark (red when all
+ * it marks is a failed run not yet opened); its state as ink weight.
+ */
 export function Chip({
   row,
   name,
   selected,
   ink,
   dot,
+  failed,
   onPick,
   onDrop,
 }: {
@@ -1437,6 +1442,8 @@ export function Chip({
   readonly selected: boolean;
   readonly ink: ReturnType<typeof inkOf>;
   readonly dot: boolean;
+  /** The mark is for a failed run not yet opened, and nothing waits on the operator. */
+  readonly failed?: boolean;
   readonly onPick: () => void;
   /** An ended chip's ×: drops the chip, and does nothing to its session. */
   readonly onDrop: (() => void) | undefined;
@@ -1446,7 +1453,7 @@ export function Chip({
       <button type="button" role="tab" aria-selected={selected} className="chip-pick" onClick={onPick}>
         {dot && (
           <Explained text={EXPLAIN.sessions.chipDot} focusable={false} mark>
-            <span className="needs-dot" aria-label="needs you" />
+            <span className="needs-dot" data-tone={failed ? "failed" : undefined} aria-label="needs you" />
           </Explained>
         )}
         <Explained text={EXPLAIN.full.name(name)} focusable={false} className="chip-name">

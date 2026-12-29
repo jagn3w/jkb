@@ -1,7 +1,8 @@
 /* The Workflows tab (D53.7): the agent graph, the Lifecycle pane and an agent's side panel. Colour is
- * meaning only, and nothing here means a span state: the graphs are ink and hairlines, the selected
- * node and the current state are drawn in ink, a copy is told apart by its border, and the one
- * warning (a copy behind its packaged template) carries the alert. */
+ * meaning only, and nothing here means a span state: the graphs are ink and lines, the selected node
+ * is violet (selection) and a focused one magenta (focus), the current state is drawn in ink, a copy
+ * is told apart by its border, and the one warning (a copy behind its packaged template) carries the
+ * alert. */
 
 /* A column, not a grid of fixed rows: the notice between the bar and the split comes and goes, and
  * in a three-row grid its absence put the split in the bar-sized row, to grow with its content. */
@@ -15,7 +16,7 @@
 /* One muted sentence per picker, under the bar: what the selected agent set and strategy are for. */
 .workflows-describe {
   padding: var(--space-1) var(--space-3) var(--space-2);
-  border-bottom: var(--hairline-width) solid var(--hairline);
+  border-bottom: var(--line-width) solid var(--line);
   font-size: var(--text-sm);
 }
 
@@ -85,7 +86,7 @@
   flex-direction: column;
   min-height: 0;
   overflow: auto;
-  border-left: var(--hairline-width) solid var(--hairline);
+  border-left: var(--line-width) solid var(--line);
   font-size: var(--text-md);
 }
 
@@ -119,14 +120,16 @@
   overflow-y: hidden;
 }
 
+/* A hard dashed edge, not a fade: the picture goes on past it. */
 .machine-graph-fade {
   position: absolute;
   right: 0;
   top: 0;
   bottom: 0;
-  width: 32px;
+  width: 12px;
   pointer-events: none;
-  background: linear-gradient(to right, transparent, var(--bg));
+  background: var(--bg);
+  border-left: var(--line-width) dashed var(--line);
 }
 
 .agent-graph svg,
@@ -144,9 +147,12 @@
   gap: var(--space-1);
 }
 
+/* A chosen option is pressed in, as every chosen .bar-button is (design.css). */
 .segmented .bar-button[data-active="true"] {
-  color: var(--ink);
-  background: var(--surface-active);
+  color: var(--bg);
+  background: var(--ink);
+  box-shadow: none;
+  transform: translate(2px, 2px);
 }
 
 /* ---- graphs ----------------------------------------------------------------------------------- */
@@ -195,8 +201,8 @@
 .graph-node rect,
 .machine-state rect {
   fill: var(--surface);
-  stroke: var(--hairline-strong);
-  stroke-width: 1;
+  stroke: var(--line);
+  stroke-width: 1.5;
 }
 
 .graph-node {
@@ -211,10 +217,14 @@
   outline: none;
 }
 
-.graph-node:focus-visible rect,
 .graph-node[data-selected="true"] rect {
+  stroke: var(--neon-violet);
+  stroke-width: 3;
+}
+
+.graph-node:focus-visible rect {
   stroke: var(--focus);
-  stroke-width: 2;
+  stroke-width: 3;
 }
 
 .graph-node[data-source="operator"] rect {
@@ -251,8 +261,8 @@
   text-decoration: underline;
 }
 
-/* Every state, edge and marker is a button (the side panel shows its rows): focus and the selection
- * are drawn in the focus colour, as the agent graph's are. */
+/* Every state, edge and marker is a button (the side panel shows its rows): the selection is drawn in
+ * violet and keyboard focus in the focus colour, as the agent graph's are. */
 .machine-state,
 .machine-edge,
 .machine-marker {
@@ -265,16 +275,24 @@
   outline: none;
 }
 
-.machine-state:focus-visible rect,
 .machine-state[data-selected="true"] rect,
-.machine-marker:focus-visible rect,
 .machine-marker[data-selected="true"] rect {
-  stroke: var(--focus);
+  stroke: var(--neon-violet);
+  stroke-width: 3;
+}
+
+.machine-edge[data-selected="true"] .graph-edge {
+  stroke: var(--neon-violet);
   stroke-width: 2;
 }
 
-.machine-edge:focus-visible .graph-edge,
-.machine-edge[data-selected="true"] .graph-edge {
+.machine-state:focus-visible rect,
+.machine-marker:focus-visible rect {
+  stroke: var(--focus);
+  stroke-width: 3;
+}
+
+.machine-edge:focus-visible .graph-edge {
   stroke: var(--focus);
   stroke-width: 2;
 }
@@ -466,6 +484,7 @@
 
 .roles-table tr[data-selected="true"] {
   background: var(--surface-active);
+  box-shadow: inset 4px 0 0 var(--neon-violet);
 }
 
 .role-grants,

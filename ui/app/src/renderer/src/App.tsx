@@ -119,20 +119,23 @@ function BackButton({ history, onBack }: { readonly history: BackHistory; readon
 /** The id of a tab's dot, which describes the tab (its name stays the tab's label). */
 const dotId = (tab: TabId): string => `tab-${tab}-needs`;
 
-/** What a tab's red dot reads: the sessions that carry one, and what about the container needs you. */
+/** What a tab's needs-you mark reads: the sessions that carry one, and what about the container needs you. */
 export interface Dots {
   readonly dotted: ReadonlySet<string>;
   readonly need: ContainerNeed | undefined;
+  /** Every dotted session's mark is a failed run not yet opened: nothing waits on the operator. */
+  readonly failedOnly?: boolean;
 }
 
-/** Whether `tab` carries a red dot now. */
+/** Whether `tab` carries a needs-you mark now. */
 export function hasDot(tab: TabId, { dotted, need }: Dots): boolean {
   return (tab === "sessions" && dotted.size > 0) || (tab === "setup" && need !== undefined);
 }
 
 /**
- * A tab's red dot, hidden from the tab's name (the tab is still called "Sessions" or "Setup") and
- * read as its description instead. Sessions: every session whose chip carries one (a run request
+ * A tab's needs-you mark (a yellow square; red when all it marks is a failed run not yet opened),
+ * hidden from the tab's name (the tab is still called "Sessions" or "Setup") and read as its
+ * description instead. Sessions: every session whose chip carries one (a run request
  * waiting, a notification awaiting the operator's input or permission, a failed run not yet opened).
  * Setup: the container needs the operator (it does not run, or its last Verify failed), which the
  * Container tab used to show by being a tab of its own (the shell design, "A dot when the container
@@ -156,7 +159,7 @@ export function TabDot({ tab, dots }: { readonly tab: TabId; readonly dots: Dots
   const said = dotted.size === 1 ? "1 session needs you" : `${dotted.size} sessions need you`;
   return (
     <Explained text={EXPLAIN.app.tabDot(dotted.size)} focusable={false} mark>
-      <span id={dotId(tab)} className="needs-dot" aria-hidden="true" aria-label={said} />
+      <span id={dotId(tab)} className="needs-dot" data-tone={dots.failedOnly ? "failed" : undefined} aria-hidden="true" aria-label={said} />
     </Explained>
   );
 }
@@ -186,7 +189,8 @@ function Shell({
     () => dottedSessions(records, requests.pendingSessions, requests.unseenSessions),
     [records, requests.pendingSessions, requests.unseenSessions],
   );
-  const dots = useMemo<Dots>(() => ({ dotted, need }), [dotted, need]);
+  const waiting = useMemo(() => dottedSessions(records, requests.pendingSessions, new Set<string>()), [records, requests.pendingSessions]);
+  const dots = useMemo<Dots>(() => ({ dotted, need, failedOnly: dotted.size > 0 && waiting.size === 0 }), [dotted, need, waiting]);
   const tabRefs = useRef(new Map<TabId, HTMLButtonElement>());
 
   const select = useCallback(

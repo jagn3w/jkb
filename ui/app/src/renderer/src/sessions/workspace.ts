@@ -64,7 +64,7 @@ export function needWords(need: Need): string {
 }
 
 /**
- * Every session whose chip carries the red dot, and every one with a failed run not yet opened: what
+ * Every session whose chip carries the needs-you mark, and every one with a failed run not yet opened: what
  * the tab's dot counts.
  */
 export function dottedSessions(

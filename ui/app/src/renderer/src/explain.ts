@@ -136,10 +136,10 @@ export const EXPLAIN = {
 
   // ---- the top bar -------------------------------------------------------------------------------
   app: {
-    /** The red dot on the Sessions tab. */
+    /** The needs-you mark on the Sessions tab. */
     tabDot: (n: number) =>
       `${count(n, "session needs", "sessions need")} you: a run request waiting for your review, Claude waiting for your answer or permission, or a failed run you have not opened.`,
-    /** The red dot on the Setup tab: the container needs the operator. */
+    /** The needs-you mark on the Setup tab: the container needs the operator. */
     setupDot: (need: ContainerNeed) =>
       need === "building"
         ? `The container is being built: ${CONTAINER_NEED[need]} Open Setup's Container section to follow it.`
@@ -1190,7 +1190,7 @@ export const EXPLAIN = {
 
   // ---- Container ------------------------------------------------------------------------------------------
   container: {
-    /** The red dot on Setup's Container section. */
+    /** The needs-you mark on Setup's Container section. */
     sectionDot: (need: ContainerNeed) => (need === "building" ? `The container is being built: ${CONTAINER_NEED[need]}` : `The container needs you: ${CONTAINER_NEED[need]}`),
     stamped: "When the image was built, as the kit's build recorded it. Not stamped: the image was built some other way.",
     imageId: (id: string) => `The image's own id, shortened here; in full, ${id}. Two images with the same id are the same image.`,

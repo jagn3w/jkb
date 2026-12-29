@@ -303,7 +303,7 @@ function RunRow({ request, onOpen, unseen = false }: { readonly request: ExecVie
         <span className="history-mark" aria-hidden="true">
           {unseen && (
             <Explained text={EXPLAIN.requests.unseen} focusable={false} mark>
-              <span className="needs-dot" />
+              <span className="needs-dot" data-tone="failed" />
             </Explained>
           )}
         </span>

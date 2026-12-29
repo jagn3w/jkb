@@ -385,7 +385,7 @@ test("the three looks are design tokens, and each class takes its look from them
     ["--look-explain-line", "dotted"],
     ["--look-explain-cursor", "help"],
     ["--look-explain-delay", "400ms"],
-    ["--look-button-frame", "var(--hairline-width) solid var(--hairline)"],
+    ["--look-button-frame", "var(--line-width) solid var(--line)"],
   ]) {
     assert.match(tokens, new RegExp(`\\s${token}: ${value.replace(/[()|]/g, "\\$&")};`), token);
   }

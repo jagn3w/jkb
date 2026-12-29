@@ -621,8 +621,9 @@ function createWindow(): void {
     minHeight: 480,
     show: false,
     title: "Code Factory",
-    // The page's own --bg, so the first frame does not flash the other theme.
-    backgroundColor: nativeTheme.shouldUseDarkColors ? "#191919" : "#ffffff",
+    // The page's own --bg (tokens.css), so the first frame does not flash the other theme. The
+    // layout smoke holds these two to the page's computed ground in each scheme.
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#0c0c12" : "#f3f1ea",
     webPreferences: {
       preload: join(__dirname, "../preload/index.js"),
       contextIsolation: true,

@@ -1,5 +1,7 @@
 /* The Design tab (D53.4–5): the pickers, the Document pane's editor as live preview, and the span
- * states. Colour here is meaning only: the four span-state accents, and the alert for a failure. */
+ * states. Colour here is meaning only: the four span-state accents (PROPOSED yellow, APPROVED cyan,
+ * STAGED violet, IMPLEMENTED mint), and the alert for a failure. The app's button (.bar-button) is
+ * defined here too. */
 
 /* The tab: the design tree on the left, the open design on the right. */
 .design-tab {
@@ -37,7 +39,7 @@
   min-height: 0;
   overflow: auto;
   background: var(--surface);
-  border-right: var(--hairline-width) solid var(--hairline);
+  border-right: var(--line-width) solid var(--line);
   font-size: var(--text-md);
 }
 
@@ -56,10 +58,9 @@
 .sidebar-bar h1 {
   margin: 0;
   font-size: var(--text-sm);
-  font-weight: 600;
-  color: var(--ink-muted);
+  color: var(--ink);
   text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: var(--label-tracking);
 }
 
 .sidebar-bar .spacer {
@@ -145,8 +146,10 @@
   background: var(--surface-hover);
 }
 
+/* The open design: violet is selection. */
 .tree-label[aria-current="page"] {
   background: var(--surface-active);
+  box-shadow: inset 3px 0 0 var(--neon-violet);
   font-weight: 600;
 }
 
@@ -161,7 +164,7 @@
 
 .design-head {
   padding: var(--space-3) var(--space-4) 0;
-  border-bottom: var(--hairline-width) solid var(--hairline);
+  border-bottom: var(--line-width) solid var(--line);
 }
 
 .design-title-row {
@@ -175,7 +178,6 @@
 .design-title-row h2 {
   margin: 0;
   font-size: var(--text-xl, 1.35rem);
-  font-weight: 650;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -191,19 +193,23 @@
   margin-top: var(--space-2);
 }
 
+/* The view tabs, in the sub-tab style: uppercase labels, the selected one a violet underline. */
 .view-tab {
   appearance: none;
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
   font: inherit;
-  font-size: var(--text-md);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: var(--label-tracking);
   color: var(--ink-muted);
   background: transparent;
   border: 0;
-  border-bottom: 2px solid transparent;
+  border-bottom: 3px solid transparent;
   padding: var(--space-2) var(--space-3);
-  margin-bottom: calc(-1 * var(--hairline-width));
+  margin-bottom: calc(-1 * var(--line-width));
   cursor: pointer;
 }
 
@@ -213,24 +219,24 @@
 
 .view-tab[aria-selected="true"] {
   color: var(--ink);
-  font-weight: 600;
-  border-bottom-color: var(--accent-tab, var(--ink));
+  border-bottom-color: var(--neon-violet);
 }
 
 .view-count {
   min-width: 20px;
-  padding: 0 6px;
-  border-radius: 999px;
-  background: var(--surface-active);
+  padding: 0 var(--space-1);
+  border: var(--hairline-width) solid var(--ink-muted);
   color: var(--ink-muted);
   font-size: var(--text-xs);
-  font-weight: 500;
-  line-height: 18px;
+  font-weight: 600;
+  letter-spacing: 0;
+  line-height: 16px;
   text-align: center;
 }
 
 .view-tab[aria-selected="true"] .view-count {
   color: var(--ink);
+  border-color: var(--line);
 }
 
 .view-panes {
@@ -366,8 +372,8 @@
 .review-note-text {
   font: inherit;
   color: var(--ink);
-  background: var(--bg);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--surface);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
   padding: var(--space-1) var(--space-2);
   resize: vertical;
@@ -396,7 +402,6 @@
 
 .design-bar h1 {
   font-size: var(--text-lg);
-  font-weight: 600;
   margin: 0;
 }
 
@@ -415,28 +420,61 @@
 .picker select {
   font: inherit;
   color: var(--ink);
-  background: var(--bg);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--surface);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
   padding: 2px var(--space-2);
   max-width: 280px;
 }
 
+/* The app's button: the 2px frame on the surface with the small hard shadow. Hover lifts it 1px, a press
+ * pushes it in, disabled is a dashed frame with no shadow, and a chosen option (aria-pressed,
+ * aria-checked, data-active) is pressed in: an ink block with no shadow. */
 .bar-button {
   appearance: none;
   font: inherit;
   font-size: var(--text-sm);
-  color: var(--ink-muted);
-  background: transparent;
+  font-weight: 600;
+  color: var(--ink);
+  background: var(--surface);
   border: var(--look-button-frame);
   border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
   padding: 2px var(--space-2);
   cursor: pointer;
+  transition: transform var(--motion) var(--ease), box-shadow var(--motion) var(--ease);
 }
 
 .bar-button:hover:not(:disabled) {
   background: var(--surface-hover);
   color: var(--ink);
+  transform: translate(-1px, -1px);
+  box-shadow: var(--shadow-lift);
+}
+
+.bar-button:active:not(:disabled) {
+  transform: translate(2px, 2px);
+  box-shadow: var(--shadow-press);
+}
+
+.bar-button:disabled {
+  color: var(--ink-faint);
+  background: transparent;
+  border-style: dashed;
+  box-shadow: none;
+  cursor: default;
+}
+
+.bar-button[aria-pressed="true"],
+.bar-button[aria-checked="true"],
+.bar-button[data-active]:not([data-active="false"]),
+.bar-button[aria-pressed="true"]:hover:not(:disabled),
+.bar-button[aria-checked="true"]:hover:not(:disabled),
+.bar-button[data-active]:not([data-active="false"]):hover:not(:disabled) {
+  color: var(--bg);
+  background: var(--ink);
+  box-shadow: none;
+  transform: translate(2px, 2px);
 }
 
 .state-legend {
@@ -459,7 +497,6 @@
   content: "";
   width: 3px;
   height: 10px;
-  border-radius: 1px;
   background: var(--legend);
 }
 
@@ -587,7 +624,6 @@
   font-family: var(--font-mono);
   font-size: 0.86em;
   background: var(--surface);
-  border-radius: 3px;
   padding: 0 2px;
 }
 .cm-md-codeblock {
@@ -596,7 +632,7 @@
   background: var(--surface);
 }
 .cm-md-quote {
-  border-left: 3px solid var(--hairline-strong);
+  border-left: 3px solid var(--line);
   padding-left: var(--space-3) !important;
   color: var(--ink-muted);
 }
@@ -640,7 +676,6 @@
   width: 3px;
   height: 100%;
   min-height: 1em;
-  border-radius: 1px;
 }
 
 /* The bar is explained (`explainedDom`): its explained wrapper stands as tall as the line. */
@@ -668,7 +703,7 @@
   gap: 2px;
   padding: 2px;
   border-radius: var(--radius);
-  box-shadow: 0 2px 8px rgb(0 0 0 / 0.12);
+  box-shadow: var(--shadow-sm);
 }
 
 .cm-selection-actions button {
@@ -743,10 +778,10 @@
   left: 0;
   right: 0;
   padding: var(--space-2) var(--space-3);
-  background: var(--bg);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--surface);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
-  box-shadow: 0 1px 4px rgb(0 0 0 / 0.08);
+  box-shadow: var(--shadow-sm);
   font-size: var(--text-sm);
   cursor: pointer;
   transition: top 120ms ease;
@@ -754,7 +789,7 @@
 
 .thread-card[data-open] {
   border-color: var(--accent-proposed);
-  box-shadow: 0 2px 10px rgb(0 0 0 / 0.14);
+  box-shadow: var(--shadow-lg);
   cursor: default;
 }
 
@@ -800,8 +835,8 @@
   width: 100%;
   font: inherit;
   color: var(--ink);
-  background: var(--bg);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--surface);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
   padding: var(--space-1) var(--space-2);
   margin-top: var(--space-2);
@@ -861,8 +896,8 @@
   font: inherit;
   font-size: var(--text-sm);
   color: var(--ink);
-  background: var(--bg);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--surface);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
   padding: var(--space-1) var(--space-2);
 }
@@ -881,8 +916,10 @@
   gap: var(--space-1);
   margin-top: var(--space-2);
   padding: var(--space-2) var(--space-3);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--surface);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
+  box-shadow: var(--shadow-lg);
   font-size: var(--text-sm);
 }
 
