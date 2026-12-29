@@ -601,6 +601,8 @@ pub fn workflow(b: &dyn Backend, cmd: WorkflowCmd, json_out: bool) -> Result<()>
                     to,
                     from,
                     decisions: decisions.as_deref().map(roles_list),
+                    // The CLI names no digest: it approves the design as the body holds it.
+                    design_digest: None,
                 },
             )?,
             json_out,

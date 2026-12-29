@@ -5,8 +5,8 @@ use proptest::prelude::*;
 use rusqlite::params;
 
 use super::{
-    change_title, decide, diff, list, operator_decisions, rows, sections, DiffKind, Filter,
-    Outcome, MAX_DIFF_LINES,
+    change_title, decide, diff, digest_of, governing, list, operator_decisions, rows, sections,
+    summary_of, DiffKind, Filter, Outcome, MAX_DIFF_LINES, SUMMARY_CHARS,
 };
 use crate::roles::Role;
 use crate::task::{create, NewTask};
@@ -226,6 +226,105 @@ fn sections_and_operator_decisions_are_read_from_the_text() {
         "written before designs carried one"
     );
     assert!(sections("No design here").is_empty());
+}
+
+#[test]
+fn the_governing_design_is_the_last_section_with_its_summary_decisions_and_digest() {
+    let body = "T\n\nDesign: first try\nold\nDesign (revised; x):\n\nRead it once.\n\n\
+                Operator decisions:\n- none";
+    let g = governing(body).unwrap();
+    assert_eq!(
+        g.text,
+        "Design (revised; x):\n\nRead it once.\n\nOperator decisions:\n- none"
+    );
+    assert_eq!(
+        g.summary, "Read it once.",
+        "the first line after the heading"
+    );
+    assert_eq!(
+        g.decisions_text.as_deref(),
+        Some("Operator decisions:\n- none")
+    );
+    assert_eq!(g.digest, digest_of(&g.text));
+    assert_eq!(
+        g.earlier,
+        vec!["Design: first try\nold"],
+        "the one it replaced"
+    );
+    assert_eq!(governing("No design here"), None);
+    assert_eq!(governing(""), None);
+    // One section: nothing earlier, and no decisions paragraph from a design written before them.
+    let one = governing("Design:\nRead it.").unwrap();
+    assert!(one.earlier.is_empty());
+    assert_eq!(one.decisions_text, None);
+}
+
+#[test]
+fn a_summary_is_the_summary_line_else_the_heading_text_else_the_first_line() {
+    assert_eq!(summary_of("Design: Read it once.\nMore."), "Read it once.");
+    assert_eq!(
+        summary_of("Design (revised; after review): Read it twice.\nMore."),
+        "Read it twice."
+    );
+    assert_eq!(
+        summary_of("Design:\n\n  First line.  \nSecond."),
+        "First line."
+    );
+    assert_eq!(
+        summary_of("Design:\n\nSummary: the one line.\nMore."),
+        "the one line.",
+        "a body opening with `Summary:` uses that line, without the word"
+    );
+    assert_eq!(
+        summary_of("Design: heading text\nSummary: wins.\n"),
+        "wins.",
+        "the Summary line outranks the heading's text"
+    );
+    assert_eq!(
+        summary_of("Design:\nFirst.\nSummary: not the opening line."),
+        "First."
+    );
+    assert_eq!(summary_of("Design:"), "", "a heading alone");
+    assert_eq!(
+        summary_of("Design (no close"),
+        "",
+        "a heading with nothing after it"
+    );
+}
+
+#[test]
+fn a_summary_is_cut_at_a_word_boundary() {
+    let fits = "a".repeat(SUMMARY_CHARS);
+    assert_eq!(
+        summary_of(&format!("Design: {fits}")),
+        fits,
+        "exactly the limit fits"
+    );
+    let words = "word ".repeat(60);
+    let cut = summary_of(&format!("Design: {words}"));
+    assert!(cut.chars().count() <= SUMMARY_CHARS, "{cut}");
+    assert!(cut.ends_with("word…"), "cut after a whole word: {cut}");
+    let long = "é".repeat(SUMMARY_CHARS + 10);
+    let cut = summary_of(&format!("Design: {long}"));
+    assert_eq!(
+        cut.chars().count(),
+        SUMMARY_CHARS,
+        "one long word is cut mid-word"
+    );
+    assert!(cut.ends_with('…'));
+}
+
+#[test]
+fn a_digest_is_stable_and_changes_with_one_byte() {
+    let a = governing("Design:\nRead it once.").unwrap().digest;
+    assert_eq!(a, governing("Design:\nRead it once.").unwrap().digest);
+    assert_eq!(a.len(), 64, "blake3, in hex");
+    assert_ne!(a, governing("Design:\nRead it once!").unwrap().digest);
+    assert_eq!(
+        a,
+        governing("Design:\nRead it once.\n\n").unwrap().digest,
+        "trailing blank lines are not part of the section"
+    );
 }
 
 #[test]

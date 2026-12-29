@@ -10,6 +10,7 @@
 
 import type { OpResponse, Outcome } from "./daemon.js";
 import { failed } from "./daemon.js";
+import type { OperatorKind } from "./plan.js";
 import { decodeHold, type Hold } from "./sessionSummary.js";
 import { decodeWorkers, decodeWorkState, type Worker, type WorkState, type WorkStateName } from "./work.js";
 
@@ -170,14 +171,21 @@ export const boardOps = {
     ...(f.state === undefined ? {} : { state: f.state }),
     ...(f.offset === undefined || f.offset === 0 ? {} : { offset: f.offset }),
   }),
-  /** Fire `event` on `uid`, only while it is still in `from` (the phase the card was read in). */
-  fire: (uid: string, event: string, from: string, reason?: string) => ({
+  /**
+   * Fire `event` on `uid`, only while it is still in `from` (the phase the card was read in); with
+   * `designDigest`, an `approve_design` or `reject_design` only while the governing design is still
+   * the text with that digest (`GoverningDesign.digest`, as `workflow.show` served it).
+   */
+  fire: (uid: string, event: string, from: string, reason?: string, designDigest?: string) => ({
     op: "workflow.fire",
     uid,
     event,
     from,
     ...(reason === undefined ? {} : { reason }),
+    ...(designDigest === undefined ? {} : { design_digest: designDigest }),
   }),
+  /** A task's workflow, with its governing design while it waits on the operator's approval. */
+  show: (uid: string) => ({ op: "workflow.show", uid }),
 } as const;
 
 type Rec = Record<string, unknown>;
@@ -330,4 +338,53 @@ export function decodeWorkflowMove(o: Outcome<OpResponse>): Outcome<WorkflowMove
     return failed("internal", "jkb serve did not answer with a well-formed `workflow_moved`");
   }
   return { ok: true, value: { moved: m["moved"], phase: m["phase"], event: m["event"] ?? null, refusal: m["refusal"] ?? null, revoked: m["revoked"] } };
+}
+
+/**
+ * `jkb_core::workflow::approvals::Governing`: the design governing a task (its last Design section),
+ * as `workflow.show` serves it at `design_review`. jkb reads the body; nothing here parses it.
+ */
+export interface GoverningDesign {
+  readonly text: string;
+  /** One line of it; empty when the section is only its heading. */
+  readonly summary: string;
+  /** Its "Operator decisions:" paragraph, the designer's own words: shown, never enforced. */
+  readonly decisions_text: string | null;
+  /** What an approval names, so a design edited since it was read is refused. */
+  readonly digest: string;
+  /** The Design sections it replaced, oldest first. Empty from an older daemon. */
+  readonly earlier: readonly string[];
+}
+
+/** `GoverningDesign`, checked; `undefined` when malformed. */
+export function decodeGoverningDesign(v: unknown): GoverningDesign | undefined {
+  if (!isObject(v) || !isStr(v["text"]) || !isStr(v["summary"]) || !isOptStr(v["decisions_text"]) || !isStr(v["digest"])) return undefined;
+  const earlier = v["earlier"] === undefined ? [] : list(v["earlier"], (e) => (isStr(e) ? e : undefined));
+  if (earlier === undefined) return undefined;
+  return { text: v["text"], summary: v["summary"], decisions_text: v["decisions_text"] ?? null, digest: v["digest"], earlier };
+}
+
+/** `jkb_api::rbac::WorkflowView`, the part the app reads: where a task stands, and what the caller may fire. */
+export interface WorkflowShown {
+  readonly uid: string;
+  readonly phase: string;
+  /** The events the caller may fire from here. */
+  readonly may_fire: readonly string[];
+  /** Why only the operator may decide its design; empty when its strategy decides alone. */
+  readonly operator_only: readonly OperatorKind[];
+  /** Its governing design, at `design_review`; `null` in any other phase, or with no Design section. */
+  readonly design: GoverningDesign | null;
+}
+
+/** `workflow.show`'s answer. */
+export function decodeWorkflowShown(o: Outcome<OpResponse>): Outcome<WorkflowShown> {
+  if (!o.ok) return o;
+  const w = o.value.result === "workflow" ? o.value["workflow"] : undefined;
+  const bad = failed<WorkflowShown>("internal", "jkb serve did not answer with a well-formed `workflow`");
+  if (!isObject(w) || !isStr(w["uid"]) || !isStr(w["phase"])) return bad;
+  const mayFire = list(w["may_fire"], (e) => (isStr(e) ? e : undefined));
+  const only = w["operator_only"] === undefined ? [] : list(w["operator_only"], (k) => (isObject(k) && isStr(k["kind"]) && isStr(k["describe"]) ? { kind: k["kind"], describe: k["describe"] } : undefined));
+  const design = w["design"] === undefined || w["design"] === null ? null : decodeGoverningDesign(w["design"]);
+  if (mayFire === undefined || only === undefined || design === undefined) return bad;
+  return { ok: true, value: { uid: w["uid"], phase: w["phase"], may_fire: mayFire, operator_only: only, design } };
 }

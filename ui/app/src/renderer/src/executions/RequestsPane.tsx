@@ -30,7 +30,7 @@ import {
 import type { ExecChainPreview, ExecLog, ExecPreview, ExecStarted, ExecStepPreview } from "../../../shared/bridge";
 import { useNavigation } from "../navigation";
 import { useJump } from "../sessions/jump";
-import type { Rail } from "../sessions/work";
+import { railOpens, type Rail } from "../sessions/work";
 import { commandLine, dirTailShown, historyStatus, runDuration } from "./command";
 import { DiffPre, EscapedPre, Segments } from "./Escaped";
 import { Explained } from "../Explained";
@@ -141,8 +141,9 @@ export function Peek({ peek }: { readonly peek: ApprovalPeek }): React.JSX.Eleme
  * The needs-you rail beside a session's terminal (the Sessions tab design, "A session is a page of
  * sub-tabs, and a rail keeps what needs you beside the terminal"): only what needs the operator now,
  * in `railOf`'s order — each pending run request as two lines (its command, and where it runs) with
- * *Review & run* opening the full review over the terminal; each task waiting on the operator, which
- * opens in the Work sub-tab; and each failed run not yet opened, with its dot. Finished runs are read
+ * *Review & run* opening the full review over the terminal; each task waiting on the operator, a
+ * design to approve opening that design in its own tab (*Read & decide*) and anything else the task
+ * in the Work sub-tab (`railOpens`); and each failed run not yet opened, with its dot. Finished runs are read
  * in the History sub-tab. With nothing, it says "No pending requests" and keeps its width. A line at the
  * bottom counts requests waiting in other sessions.
  */
@@ -152,6 +153,7 @@ export function NeedsRail({
   onReview,
   onOutput,
   onTask,
+  onDesign,
   onSession,
   onMore,
 }: {
@@ -160,6 +162,8 @@ export function NeedsRail({
   readonly onReview: (id: string) => void;
   readonly onOutput: (id: string) => void;
   readonly onTask: (uid: string) => void;
+  /** A task's design waiting on the operator: opened in its own tab to read and decide on. */
+  readonly onDesign: (uid: string, title: string) => void;
   readonly onSession: (session: string) => void;
   /** *Show N more*: twenty more of the session's finished requests. */
   readonly onMore?: () => void;
@@ -189,14 +193,25 @@ export function NeedsRail({
       })}
       {rail.tasks.length > 0 && (
         <ul className="rail-tasks" aria-label="Tasks waiting on you">
-          {rail.tasks.map((t) => (
-            <li key={t.uid}>
-              <button type="button" className="link" onClick={() => onTask(t.uid)}>
-                {t.title}
-              </button>
-              {t.right.kind === "you" && <span className="needs-text">waiting on you: {t.right.what}</span>}
-            </li>
-          ))}
+          {rail.tasks.map((t) => {
+            const design = railOpens(t) === "design";
+            const open = design ? () => onDesign(t.uid, t.title) : () => onTask(t.uid);
+            return (
+              <li key={t.uid}>
+                <button type="button" className="link" onClick={open}>
+                  {t.title}
+                </button>
+                {t.right.kind === "you" && <span className="needs-text">waiting on you: {t.right.what}</span>}
+                {design && (
+                  <span className="request-actions">
+                    <button type="button" className="bar-button primary" aria-description={EXPLAIN.sessions.decideDesign} onClick={open}>
+                      Read &amp; decide
+                    </button>
+                  </span>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
       {rail.failures.length > 0 && (

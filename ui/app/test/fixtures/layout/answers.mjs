@@ -7,6 +7,7 @@ import * as Y from "yjs";
 
 import { feedAnswer, FEED_OPS } from "../../standin-daemon.mjs";
 import { lanesFixture } from "../history-lanes.mjs";
+import { decideCard, decideShown } from "./decide.mjs";
 import { workCard, workRequests } from "./work-frame.mjs";
 
 /**
@@ -160,6 +161,12 @@ const PLANS = {
  */
 export const WORK = { on: false };
 
+/**
+ * Whether the session answers as one holding a task whose design waits on the operator (decide.mjs):
+ * switched on by the smoke for the design tab's own test, and off after it.
+ */
+export const DECIDE = { on: false };
+
 /** Every op the stand-in answers. */
 export const SERVED = [
   "session.list",
@@ -177,6 +184,7 @@ export const SERVED = [
   "session.gate.get",
   "role.whoami",
   "task.unplanned",
+  "workflow.show",
   ...FEED_OPS,
 ];
 
@@ -189,7 +197,7 @@ export function answer(req) {
     case "notify.open_sessions":
       return { result: "sessions", sessions: [] };
     case "session.summary":
-      return { result: "session_summaries", sessions: [WORK.on ? workCard(LANES.card) : LANES.card] };
+      return { result: "session_summaries", sessions: [WORK.on ? workCard(LANES.card) : DECIDE.on ? decideCard(LANES.card) : LANES.card] };
     case "timeline.session":
       return { result: "timeline_session", timeline: LANES.timeline };
     case "exec.list":
@@ -214,6 +222,8 @@ export function answer(req) {
       return { result: "who_am_i", whoami: { label: "operator", roles: ["operator"], task: null } };
     case "task.unplanned":
       return { result: "unplanned", count: 0, repos: [] };
+    case "workflow.show":
+      return decideShown(req.uid);
     default:
       return feedAnswer(req);
   }

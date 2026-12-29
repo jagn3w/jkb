@@ -204,11 +204,14 @@ function reasonFacts(r: LandingReason, now: number): LandingReason & { readonly 
 function TaskDetailView({
   hold,
   onDesign,
+  onDecide,
   onTimeline,
 }: {
   /** The task: a hold of the session, or a task one of its rows names (what it waits on or holds up). */
   readonly hold: Pick<Hold, "uid" | "title"> & Partial<Hold>;
   readonly onDesign: (uid: string) => void;
+  /** Open its design waiting on your approval, in its own tab. */
+  readonly onDecide?: ((uid: string, title: string) => void) | undefined;
   readonly onTimeline: (uid: string) => void;
 }): React.JSX.Element {
   const [detail, setDetail] = useState<{ readonly uid: string; readonly value: TaskDetail } | { readonly uid: string; readonly failed: string } | undefined>(undefined);
@@ -235,6 +238,11 @@ function TaskDetailView({
         ))}
       </ol>
       <p className="work-detail-links">
+        {hold.phase === "design_review" && onDecide !== undefined && (
+          <button type="button" className="link" aria-description={EXPLAIN.sessions.decideDesign} onClick={() => onDecide(hold.uid, hold.title)}>
+            Read the design
+          </button>
+        )}
         <button type="button" className="link" data-leaves onClick={() => onDesign(hold.uid)}>
           Open in design
         </button>
@@ -571,6 +579,7 @@ export function WorkPage({
   selected,
   onSelect,
   onDesign,
+  onDecide,
   onTimeline,
   landings,
 }: {
@@ -591,6 +600,8 @@ export function WorkPage({
   readonly onSelect: (uid: string) => void;
   /** Open a task in its design (a jump: it leaves the tab). */
   readonly onDesign: (uid: string) => void;
+  /** Open a task's design waiting on your approval in its own tab of the session. */
+  readonly onDecide?: (uid: string, title: string) => void;
   /** Show a task's timeline in the History sub-tab. */
   readonly onTimeline: (uid: string) => void;
   /** Every open landing of the repository, any session's: who holds its one landing slot. */
@@ -715,7 +726,7 @@ export function WorkPage({
           </p>
         )}
       </div>
-      {held !== undefined && <TaskDetailView key={held.uid} hold={held} onDesign={onDesign} onTimeline={onTimeline} />}
+      {held !== undefined && <TaskDetailView key={held.uid} hold={held} onDesign={onDesign} onDecide={onDecide} onTimeline={onTimeline} />}
     </div>
   );
 }

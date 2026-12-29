@@ -3353,7 +3353,17 @@ pub struct WorkflowView {
     /// strategy decides alone, and from a daemon that predates it.
     #[serde(default)]
     pub operator_only: Vec<OperatorKind>,
+    /// The design the operator approves or rejects, while the task waits on that (`design_review`):
+    /// its governing Design section, summary, declared decisions paragraph and digest
+    /// ([`approvals::governing`]). Absent in any other phase, for a body with no Design section, and
+    /// from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub design: Option<GoverningDesign>,
 }
+
+/// The design governing a task, as `workflow.show` serves it ([`approvals::Governing`]): a fire of
+/// `approve_design` or `reject_design` naming its `digest` is refused if the text has changed.
+pub type GoverningDesign = approvals::Governing;
 
 /// One operator decision kind, with what it means ([`Reason::describe`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3454,6 +3464,12 @@ pub fn show(
             })
             .collect(),
         operator_only: cur.operator_only().iter().map(operator_kind).collect(),
+        // Read only where it is decided on: no other phase pays for the body.
+        design: if cur.phase == Phase::DesignReview {
+            approvals::governing(&jkb_core::item::get_content(conn, id)?.unwrap_or_default())
+        } else {
+            None
+        },
     })
 }
 
@@ -3515,6 +3531,9 @@ pub struct FireAsk<'a> {
     pub from: Option<&'a str>,
     /// The operator decisions a `submit_design` declares.
     pub decisions: Option<&'a [String]>,
+    /// The digest of the governing design the caller read ([`approvals::digest_of`]): an
+    /// `approve_design` or `reject_design` naming one fires only while the design is still that text.
+    pub design_digest: Option<&'a str>,
 }
 
 /// `workflow.fire`. With `from`, the move is made only while the task is still in that phase: a
@@ -3522,11 +3541,16 @@ pub struct FireAsk<'a> {
 /// a phase it did not see — `cancel`, say, which every phase takes. A task that has moved on is
 /// answered with a refusal, and nothing is written (the version check `task.edit`'s `expected`
 /// makes). With `decisions`, a `submit_design` records the operator decisions its design touches
-/// ([`decisions::parse_declared`]).
+/// ([`decisions::parse_declared`]). With `design_digest`, an `approve_design` or `reject_design`
+/// fires only while the task's governing design ([`approvals::governing`]) is the text with that
+/// digest: a design edited after the caller read it is refused, never approved unseen. The digest
+/// only adds a refusal; everything else is decided as without it.
 ///
 /// # Errors
-/// [`ErrorCode::Invalid`] for an unknown event or phase, a missing reason, or a declaration that is
-/// malformed or given to any event but `submit_design`.
+/// [`ErrorCode::Invalid`] for an unknown event or phase, a missing reason, a declaration that is
+/// malformed or given to any event but `submit_design`, or a digest given to any event but
+/// `approve_design` and `reject_design`; [`ErrorCode::Stale`] for a digest the governing design no
+/// longer has.
 pub fn fire(
     conn: &Connection,
     meta: &WriteMeta,
@@ -3540,6 +3564,7 @@ pub fn fire(
         to,
         from,
         decisions: declared,
+        design_digest,
     } = *ask;
     let id = task_id(conn, uid)?;
     if let Some(from) = from {
@@ -3575,6 +3600,9 @@ pub fn fire(
         }
         None => None,
     };
+    if let Some(digest) = design_digest {
+        check_design_digest(conn, id, event, digest)?;
+    }
     let mut out = to_wire(wf::fire(
         conn,
         meta,
@@ -3592,6 +3620,34 @@ pub fn fire(
             .clone_into(&mut out.phase);
     }
     Ok(out)
+}
+
+/// The refusal of an `approve_design` or `reject_design` whose design digest is not the governing
+/// design's.
+pub const DESIGN_CHANGED: &str = "the design changed since you opened it; read it again";
+
+/// Refuse a fire naming `digest` unless it is an `approve_design` or `reject_design` and the task's
+/// governing design, read now, in the fire's transaction, has that digest.
+fn check_design_digest(
+    conn: &Connection,
+    id: ItemId,
+    event: WorkflowEvent,
+    digest: &str,
+) -> Result<(), ApiError> {
+    if !matches!(
+        event,
+        WorkflowEvent::ApproveDesign | WorkflowEvent::RejectDesign
+    ) {
+        return Err(invalid(format!(
+            "only `approve_design` and `reject_design` name a design digest, not `{}`",
+            event.as_str()
+        )));
+    }
+    let body = jkb_core::item::get_content(conn, id)?.unwrap_or_default();
+    match approvals::governing(&body) {
+        Some(g) if g.digest == digest => Ok(()),
+        _ => Err(ApiError::with_code(ErrorCode::Stale, DESIGN_CHANGED)),
+    }
 }
 
 /// The refusal of a `workflow.fire` whose `from` is no longer the task's phase.

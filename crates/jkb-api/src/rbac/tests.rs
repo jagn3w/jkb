@@ -3585,9 +3585,15 @@ fn a_fire_round_trips_with_and_without_from_and_leaves_it_out_when_absent() {
             to: None,
             from: from.clone(),
             decisions: decisions.clone(),
+            design_digest: from.as_ref().map(|_| "ab".repeat(32)),
         };
         let wire = serde_json::to_value(&request).unwrap();
         assert_eq!(wire.get("from").is_some(), from.is_some(), "{wire}");
+        assert_eq!(
+            wire.get("design_digest").is_some(),
+            from.is_some(),
+            "left out when absent: {wire}"
+        );
         assert_eq!(
             wire.get("decisions").is_some(),
             decisions.is_some(),
@@ -3635,6 +3641,180 @@ fn a_fire_from_a_phase_the_task_has_left_is_refused_and_writes_nothing() {
     )
     .unwrap_err();
     assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+}
+
+/// `uid`'s workflow, as `workflow.show` answers `b`.
+fn shown(b: &LocalBackend, uid: &str) -> super::WorkflowView {
+    match ok(b, json!({ "op": "workflow.show", "uid": uid })) {
+        Response::Workflow { workflow } => *workflow,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A task whose body holds a Design section, submitted for review by the operator: at `design_review`.
+fn in_design_review(kb: &Kb, design: &str) -> String {
+    let a = add(&kb.op, "task a");
+    ok(
+        &kb.op,
+        json!({ "op": "task.edit", "uid": a, "text": design, "append": true }),
+    );
+    let m = fired(
+        &kb.op,
+        json!({ "op": "workflow.fire", "uid": a, "event": "submit_design" }),
+    );
+    assert_eq!(m.phase, "design_review", "{m:?}");
+    a
+}
+
+const DESIGN: &str = "Design:\n\nSummary: read it once.\n\nRead the config once.\n\n\
+                      Operator decisions:\n- none";
+
+#[test]
+fn workflow_show_carries_the_governing_design_only_in_design_review() {
+    let kb = Kb::new();
+    let a = add(&kb.op, "task a");
+    ok(
+        &kb.op,
+        json!({ "op": "task.edit", "uid": a, "text": DESIGN, "append": true }),
+    );
+    assert_eq!(shown(&kb.op, &a).design, None, "at `design`: not read");
+    fired(
+        &kb.op,
+        json!({ "op": "workflow.fire", "uid": a, "event": "submit_design" }),
+    );
+    let view = shown(&kb.op, &a);
+    let design = view.design.expect("at `design_review`");
+    assert_eq!(design.text, DESIGN);
+    assert_eq!(design.summary, "read it once.");
+    assert_eq!(
+        design.decisions_text.as_deref(),
+        Some("Operator decisions:\n- none")
+    );
+    assert_eq!(
+        design.digest,
+        jkb_core::workflow::approvals::digest_of(DESIGN)
+    );
+    let wire = serde_json::to_value(shown(&kb.op, &a)).unwrap();
+    assert_eq!(wire["design"]["digest"], design.digest.as_str());
+    fired(
+        &kb.op,
+        json!({ "op": "workflow.fire", "uid": a, "event": "approve_design" }),
+    );
+    let view = serde_json::to_value(shown(&kb.op, &a)).unwrap();
+    assert!(view.get("design").is_none(), "left out after: {view}");
+    // A task in review whose body has no Design section has none to serve.
+    let b = add(&kb.op, "task b");
+    fired(
+        &kb.op,
+        json!({ "op": "workflow.fire", "uid": b, "event": "submit_design" }),
+    );
+    assert_eq!(shown(&kb.op, &b).design, None);
+}
+
+#[test]
+fn an_approval_naming_the_digest_read_fires_and_a_stale_one_moves_nothing() {
+    let kb = Kb::new();
+    let a = in_design_review(&kb, DESIGN);
+    let read = shown(&kb.op, &a).design.unwrap().digest;
+    // The designer edits the design after the operator opened it.
+    ok(
+        &kb.op,
+        json!({ "op": "task.edit", "uid": a, "text": "One more line.", "append": true }),
+    );
+    let before = counts(&kb);
+    let e = call(
+        &kb.op,
+        json!({ "op": "workflow.fire", "uid": a, "event": "approve_design",
+                "from": "design_review", "design_digest": read }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Stale, "{e:?}");
+    assert_eq!(e.message, super::DESIGN_CHANGED);
+    assert_eq!(counts(&kb), before, "nothing written: the log is unchanged");
+    assert_eq!(shown(&kb.op, &a).phase, "design_review");
+    // Read again, the new digest fires.
+    let now = shown(&kb.op, &a).design.unwrap().digest;
+    assert_ne!(now, read);
+    let m = fired(
+        &kb.op,
+        json!({ "op": "workflow.fire", "uid": a, "event": "approve_design",
+                "from": "design_review", "design_digest": now }),
+    );
+    assert!(m.moved, "{m:?}");
+    assert_eq!(m.phase, "implement");
+}
+
+#[test]
+fn without_a_digest_an_approval_fires_as_before() {
+    let kb = Kb::new();
+    let a = in_design_review(&kb, DESIGN);
+    ok(
+        &kb.op,
+        json!({ "op": "task.edit", "uid": a, "text": "Edited.", "append": true }),
+    );
+    let m = fired(
+        &kb.op,
+        json!({ "op": "workflow.fire", "uid": a, "event": "approve_design" }),
+    );
+    assert!(m.moved, "{m:?}");
+}
+
+#[test]
+fn a_rejection_naming_the_digest_records_its_reason() {
+    let kb = Kb::new();
+    let a = in_design_review(&kb, DESIGN);
+    let digest = shown(&kb.op, &a).design.unwrap().digest;
+    let m = fired(
+        &kb.op,
+        json!({ "op": "workflow.fire", "uid": a, "event": "reject_design",
+                "reason": "split the second step", "from": "design_review",
+                "design_digest": digest }),
+    );
+    assert!(m.moved, "{m:?}");
+    assert_eq!(m.phase, "design");
+    let history = shown(&kb.op, &a).history;
+    let last = history.last().unwrap();
+    assert!(
+        last.contains("reject_design") && last.ends_with(": split the second step"),
+        "{history:?}"
+    );
+}
+
+/// The digest only ever adds a refusal: a caller the strategy refuses is refused with the right
+/// digest too, and a digest given to any other event is invalid rather than ignored.
+#[test]
+fn a_digest_never_lets_a_refused_fire_through() {
+    let kb = Kb::new();
+    let a = in_design_review(&kb, DESIGN);
+    let digest = shown(&kb.op, &a).design.unwrap().digest;
+    let (_, coord) = grant(&kb.op, "coordinator", Some(&a), "c");
+    let c = kb.as_token(&coord);
+    assert!(
+        !shown(&c, &a)
+            .may_fire
+            .contains(&"approve_design".to_owned()),
+        "the default strategy keeps approval the operator's"
+    );
+    let before = counts(&kb);
+    let no = fired(
+        &c,
+        json!({ "op": "workflow.fire", "uid": a, "event": "approve_design",
+                "design_digest": digest }),
+    );
+    assert!(!no.moved, "{no:?}");
+    assert!(no.refusal.is_some(), "{no:?}");
+    assert_eq!(counts(&kb), before);
+    for event in ["submit_design", "cancel"] {
+        let e = call(
+            &kb.op,
+            json!({ "op": "workflow.fire", "uid": a, "event": event, "reason": "r",
+                    "design_digest": digest }),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Invalid, "{event}: {e:?}");
+    }
+    assert_eq!(counts(&kb), before);
+    assert_eq!(shown(&kb.op, &a).phase, "design_review");
 }
 
 #[test]

@@ -30,6 +30,7 @@ import { useNavigation } from "../navigation";
 import { ConfirmEnd } from "../ConfirmEnd";
 import { AgentsPage } from "../sessions/AgentsPage";
 import { DecisionsPage, SECTION_APPROVED, SECTION_OTHER_RULES } from "../sessions/DecisionsPage";
+import { DesignDecision } from "../sessions/DesignDecision";
 import { SettingsPage } from "../sessions/SettingsPage";
 import { unseenCount, useSeen } from "../sessions/approvalsSeen";
 import { activityWords, endConfirm, withAppEnded, type AppEnded } from "../sessions/end";
@@ -535,9 +536,11 @@ export function SessionsTab(): React.JSX.Element {
   const onScreenSub = shown && shownSession !== undefined ? sub : undefined;
   useEffect(() => {
     if (openRequests === undefined) return;
-    const ended = (id: string): boolean => requestTabEnded(id, openRequests, endedRequests, openCut);
+    // A design tab is over once its session's card no longer holds the task in design review.
+    const ended = (id: string, tab: RequestTab, session: string): boolean =>
+      requestTabEnded(id, openRequests, endedRequests, openCut, tab.kind === "design" ? { holds: cards.get(session)?.holds } : undefined);
     setView((v) => settleRequestTabs(v, shownSession === undefined || onScreenSub === undefined ? undefined : { session: shownSession, sub: onScreenSub }, ended));
-  }, [openRequests, endedRequests, openCut, shownSession, onScreenSub]);
+  }, [openRequests, endedRequests, openCut, shownSession, onScreenSub, cards]);
 
   // Bumped by Refresh: the Work tab reads its staging branches again, past main's cache.
   const [branchRefresh, setBranchRefresh] = useState(0);
@@ -573,6 +576,10 @@ export function SessionsTab(): React.JSX.Element {
       if (found.ok) nav.openSession(found.session, { request: { kind, id } });
       else setRequestNotice(found.why);
     });
+  };
+  /** *Read & decide*: a task's design waiting on you opens in its own tab of the session shown, a jump recorded for *Back*. */
+  const openDesign = (uid: string, title: string): void => {
+    if (row !== undefined) nav.openSession(row.session, { request: { kind: "design", id: uid, title } });
   };
   const onHistoryJump = (link: RowLink): void => (link.kind === "run" ? openRequest("output", link.id) : historyJump(link));
   // The session's checkout, as main read it from git's files: where *Shell here* opens.
@@ -835,6 +842,7 @@ export function SessionsTab(): React.JSX.Element {
                 onReview={(id) => openRequest("review", id)}
                 onOutput={(id) => openRequest("output", id)}
                 onTask={openWorkTask}
+                onDesign={openDesign}
                 onSession={(s) => {
                   pick(s);
                   setPinned((p) => (p.includes(s) ? p : [...p, s]));
@@ -855,6 +863,7 @@ export function SessionsTab(): React.JSX.Element {
                   selected={workTask}
                   onSelect={openWorkTask}
                   onDesign={(uid) => void openTask(uid)}
+                  onDecide={openDesign}
                   onTimeline={(uid) => nav.openTimeline("task", uid)}
                   landings={requests.open ?? []}
                 />
@@ -931,6 +940,7 @@ export function SessionsTab(): React.JSX.Element {
                 // the Code tab, say) re-checks its preview before Run is enabled again.
                 hidden={page !== requestKey(tab.id) || !shown}
                 open={requests.open}
+                version={designVersion(card, tab.id, branchRefresh)}
                 onClose={() => setView((v) => closeRequestTab(v, row.session, tab.id))}
                 onShows={(shows) => setView((v) => withRequestTab(v, row.session, shows))}
               />
@@ -981,7 +991,7 @@ export function SubTabRow({
             onClick={() => onPick(t)}
           >
             {id !== undefined ? (
-              <Explained text={EXPLAIN.sessions.requestTab} focusable={false}>
+              <Explained text={EXPLAIN.sessions.tabOf(tabs.find((x) => x.id === id)?.kind ?? "request")} focusable={false}>
                 {label}
               </Explained>
             ) : EXPLAIN.sessions.subTab[t] !== undefined ? (
@@ -1026,6 +1036,15 @@ export function SubTabRow({
 }
 
 /**
+ * What re-reads a design tab's design: the session card's facts of the task (its phase and its last
+ * change) and the page's Refresh — every change of the feed the Work page listens to.
+ */
+export function designVersion(card: SessionCard | undefined, uid: string, refresh: number): string {
+  const hold = card?.holds.find((h) => h.uid === uid);
+  return `${hold?.phase ?? ""}:${hold?.touched_ms ?? ""}:${refresh}`;
+}
+
+/**
  * A request tab's page (the Sessions tab design, "A run request opened for review is a sub-tab of its
  * own"): the request's review, or its run's output — keyed by the request, so another request's
  * review starts from nothing (`reviewKey`). Run takes the nonce of the preview on screen, as before:
@@ -1036,16 +1055,26 @@ export function RequestPage({
   tab,
   hidden,
   open,
+  version = "",
   onClose,
   onShows,
 }: {
   readonly tab: RequestTab;
   readonly hidden: boolean;
   readonly open: readonly ExecView[] | undefined;
+  /** For a design tab: what re-reads the design (`designVersion`). */
+  readonly version?: string;
   readonly onClose: () => void;
   readonly onShows: (shows: ReviewOverlay) => void;
 }): React.JSX.Element {
   const key = requestKey(tab.id);
+  if (tab.kind === "design") {
+    return (
+      <div className="subtab-page request-page" role="tabpanel" id={`session-sub-${key}`} aria-label={subTabLabel(key, [tab])} hidden={hidden}>
+        <DesignDecision uid={tab.id} title={tab.title ?? tab.id} version={version} onClose={onClose} />
+      </div>
+    );
+  }
   const chain = execChainId(tab.id);
   // A chain's id names no request, so it has no target here: its tab is the chain's own review.
   const reviewed = tab.kind === "review" ? reviewTarget(open, tab) : undefined;

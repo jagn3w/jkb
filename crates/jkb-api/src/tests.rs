@@ -508,6 +508,7 @@ pub(crate) fn samples() -> Vec<Request> {
             to: None,
             from: None,
             decisions: None,
+            design_digest: None,
         },
         Request::WorkflowObserve {
             uid: "task:x".into(),

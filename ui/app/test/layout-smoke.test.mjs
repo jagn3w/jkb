@@ -22,8 +22,10 @@ import test, { after, before } from "node:test";
 
 import { countOnce, launch, mainEntry, quit, shoot, SMOKE_TEST_MS, smokeSkip } from "./electron-harness.mjs";
 import { LANES_IN_DAY } from "./fixtures/history-lanes.mjs";
+import { DECIDE_TITLE } from "./fixtures/layout/decide.mjs";
 import {
   answer,
+  DECIDE,
   FINISHED,
   LONG_CODE,
   LONG_PARAGRAPH,
@@ -313,6 +315,49 @@ test("Sessions, Work: an open frame draws its branches, buckets, pending items, 
         await next.evaluate((el) => el.scrollIntoView({ block: "start" }));
       } finally {
         WORK.on = false;
+      }
+    }),
+  ));
+
+/**
+ * A design waiting on you (fixtures/layout/decide.mjs): the rail's row offers *Read & decide*, which
+ * opens the design in a sub-tab of its own, named by the task; its head, summary, declared decisions
+ * and foot are uncovered, the head and the buttons each one row, and the design scrolls between them.
+ */
+test("Sessions, a design waiting on you: Read & decide opens it in its own tab, with Approve and Reject", opts, () =>
+  restoring(() =>
+    pictured("sessions-design-decision", async () => {
+      DECIDE.on = true;
+      try {
+        await open("sessions");
+        const pane = page.locator("#pane-sessions");
+        await pane.getByRole("button", { name: "Refresh", exact: true }).click();
+        await pane.locator(".session-chip").first().click();
+        await pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: /^Terminal/ }).click();
+        const decide = pane.locator(".needs-rail").getByRole("button", { name: "Read & decide", exact: true });
+        await decide.waitFor();
+        await shootSchemes("sessions-design-rail");
+        await decide.click();
+        const tab = pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: /· design$/ });
+        await tab.waitFor();
+        assert.match(await tab.textContent(), /^Approve its design rows… · design/, say("the tab is named by the task, cut to 24", DECIDE_TITLE));
+        const view = pane.locator(".design-decision");
+        await view.locator(".design-decision-text").first().waitFor();
+        for (const part of [".overlay-head", ".review-summary", ".design-decision-kinds", ".overlay-foot"]) {
+          const u = await uncovered(view.locator(part).first());
+          assert.ok(u.ok, say(`${part} is uncovered`, u));
+        }
+        const close = await uncovered(view.locator(".overlay-head").getByRole("button", { name: "Close the design" }));
+        assert.ok(close.ok, say("the head's × is uncovered", close));
+        const buttons = await oneRow(view.locator(".overlay-foot > button"));
+        assert.ok(buttons.ok, say("Approve and Reject are one row", buttons));
+        assert.equal(await view.getByRole("button", { name: "Reject", exact: true }).isDisabled(), true, "Reject waits for a note");
+        assert.equal(await view.getByRole("button", { name: "Approve", exact: true }).isDisabled(), false);
+        await view.locator(".design-decision-note textarea").fill("Split the second step: the digest check is its own change.");
+        assert.equal(await view.getByRole("button", { name: "Reject", exact: true }).isDisabled(), false, "a note lets Reject through");
+        await view.locator(".design-decision-earlier > summary").click();
+      } finally {
+        DECIDE.on = false;
       }
     }),
   ));

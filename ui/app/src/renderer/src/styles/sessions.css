@@ -867,6 +867,75 @@
   margin: var(--space-1) 0;
 }
 
+/*
+ * A design waiting on you, in its own tab: the summary, the decisions it declared as chips, its
+ * text, and Approve and Reject under a note. Laid out as a review is (`.review-run`): the head and
+ * the foot stay put while the design scrolls.
+ */
+.design-decision-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.design-decision-kinds {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.decision-kind {
+  padding: 0 var(--space-1);
+  color: var(--on-neon);
+  background: var(--state-waiting);
+  border: var(--line-width) solid var(--line);
+  border-radius: var(--radius);
+  font-weight: 600;
+}
+
+.design-decision-declared,
+.design-decision-text {
+  margin: 0 0 var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.design-decision-text {
+  max-width: 100ch;
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface);
+  border: var(--line-width) solid var(--line);
+  border-radius: var(--radius);
+}
+
+.design-decision-changed {
+  margin: 0 0 var(--space-1);
+  font-weight: 600;
+}
+
+.design-decision-earlier {
+  margin: 0 0 var(--space-2);
+}
+
+.design-decision-earlier summary {
+  margin-bottom: var(--space-1);
+}
+
+.design-decision-note {
+  flex: 1 1 100%;
+}
+
+.design-decision-note textarea {
+  display: block;
+  width: 100%;
+  font: inherit;
+}
+
 /* A strategy's decisions as a small grid: approves designs, lands, edits designs. */
 .decision-grid {
   display: grid;

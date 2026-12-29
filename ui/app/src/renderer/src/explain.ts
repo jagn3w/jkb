@@ -232,9 +232,19 @@ export const EXPLAIN = {
     endSession: "Stops this session's Claude process, after asking.",
     endNoTerminal: "This app runs no terminal for this session, so it cannot end it.",
     endEnded: "Its program has already ended.",
+    /** A request tab's hover: a design's, or a run request's (`requestTab`). */
+    tabOf: (kind: string): string => (kind === "design" ? EXPLAIN.sessions.designTab : EXPLAIN.sessions.requestTab),
     requestTab:
       "A run request you opened, its review or its output. It stays here while you look at the other sub-tabs, and closes itself once the request has ended and you have seen how. A session keeps three; opening a fourth closes the oldest.",
     requestTabClose: "Closes this tab. The request itself is not touched: a waiting one stays in the list beside the terminal, and a finished one is in History.",
+    /** *Read & decide*, and the design tab's Approve and Reject. */
+    decideDesign: "Opens this task's design. Approving it moves the task to implement, so a builder can start. Rejecting sends it back to the designer with your note.",
+    approveDesign: "Approves the design as it is on screen: the task moves to implement, so a builder can start. If it changed since you opened it, nothing is approved and the new text is shown.",
+    rejectDesign: "Sends the design back to the designer with your note. If it changed since you opened it, nothing is sent and the new text is shown.",
+    /** A declared operator decision's chip, said in jkb's own clause for it. */
+    declaredKind: (describe: string) => `Only you may approve this design: ${describe}.`,
+    designTab:
+      "A task's design waiting on your approval, as you opened it from the list beside the terminal. It closes itself once the task is no longer waiting on that and you have seen it. A session keeps three such tabs, with its run requests.",
     /** The sub-tab badges: a count or a dot. */
     badge: (tab: SubTab, b: Badge) => badgeWords(tab, b),
     // The terminal area, for a session this app does not run.

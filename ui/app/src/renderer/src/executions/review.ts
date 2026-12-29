@@ -14,10 +14,14 @@ import { escapeArg, execChainId, type BaseAnswer, type ExecView } from "@jkb/cor
 import type { ExecPreview, PreviewBase } from "../../../shared/bridge";
 import { runBlocked } from "./queue";
 
-/** The overlay over the terminal, as far as a review is concerned. */
+/**
+ * The overlay over the terminal, as far as a review is concerned: a request's review or output, or a
+ * task's design waiting on the operator (`design`, its id the task's uid, its title for the tab).
+ */
 export type ReviewOverlay =
   | { readonly kind: "review"; readonly id: string; readonly held?: ExecView }
-  | { readonly kind: "output"; readonly id: string };
+  | { readonly kind: "output"; readonly id: string }
+  | { readonly kind: "design"; readonly id: string; readonly title?: string };
 
 /**
  * The key a review or an output view is mounted by: its request's id — or, for a chain
@@ -30,9 +34,22 @@ export function reviewKey(o: ReviewOverlay): string {
 /**
  * Whether the request tab for `id` is over: a request once the ended list has it, or the open list
  * was read whole without it; a chain (`exec-chain-<n>`) once the open list, read whole, holds none of
- * its steps.
+ * its steps. A design tab (`design`: `id` is a task, and `holds` its session's holds, `undefined`
+ * while unread) once the session no longer holds the task, or holds it in a phase other than
+ * `design_review`.
  */
-export function requestTabEnded(id: string, open: readonly ExecView[], ended: readonly ExecView[], openCut: boolean): boolean {
+export function requestTabEnded(
+  id: string,
+  open: readonly ExecView[],
+  ended: readonly ExecView[],
+  openCut: boolean,
+  design?: { readonly holds: readonly { readonly uid: string; readonly phase: string | null }[] | undefined },
+): boolean {
+  if (design !== undefined) {
+    if (design.holds === undefined) return false;
+    const hold = design.holds.find((h) => h.uid === id);
+    return hold === undefined || hold.phase !== "design_review";
+  }
   if (execChainId(id) !== undefined) return !openCut && !open.some((v) => v.chain === id);
   return ended.some((v) => v.id === id) || (!openCut && !open.some((v) => v.id === id));
 }

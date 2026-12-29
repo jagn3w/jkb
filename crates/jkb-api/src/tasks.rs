@@ -1705,7 +1705,33 @@ mod board_wire {
         }
     }
 
-    /// The `task.board` and `workflow.fire` answers, held to `ui/core/test/fixtures/board-wire.json`
+    /// A task at `design_review`, as `workflow.show` serves it to the operator: its governing design
+    /// read from a body with an earlier Design section.
+    fn workflow() -> crate::rbac::WorkflowView {
+        let body = "Design: first\n\nDesign (revised; split):\n\nSummary: read it once.\n\n\
+                    Operator decisions:\n- flagged: a new screen";
+        crate::rbac::WorkflowView {
+            uid: "task:a-1".into(),
+            phase: "design_review".into(),
+            source: "default:design-reviewed".into(),
+            spec: serde_json::json!({}),
+            via: None,
+            grant_skipped: None,
+            next_role: "operator".into(),
+            next_step: "approve or reject the design of task:a-1".into(),
+            may_fire: vec!["approve_design".into(), "reject_design".into()],
+            caller_acts_next: true,
+            matrix: String::new(),
+            history: Vec::new(),
+            operator_only: vec![crate::rbac::OperatorKind {
+                kind: "flagged".into(),
+                describe: "it is flagged for the operator".into(),
+            }],
+            design: jkb_core::workflow::approvals::governing(body),
+        }
+    }
+
+    /// The `task.board`, `workflow.fire` and `workflow.show` answers, held to `ui/core/test/fixtures/board-wire.json`
     /// — what `@jkb/core`'s decoders are tested against (`board.test.mjs`), so neither side renames
     /// a field alone.
     #[test]
@@ -1719,6 +1745,7 @@ mod board_wire {
                 refusal: Some(crate::rbac::stale_from(Phase::Design, Phase::Implement)),
                 revoked: 0,
             } },
+            "workflow": Response::Workflow { workflow: Box::new(workflow()) },
         });
         let file = crate::manifest_dir().join("../../ui/core/test/fixtures/board-wire.json");
         if std::env::var_os(WRITE_FIXTURE).is_some() {

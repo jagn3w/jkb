@@ -1485,6 +1485,11 @@ pub enum Request {
         /// request when absent, like `from`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decisions: Option<Vec<String>>,
+        /// The digest of the governing design the caller read (`workflow.show`'s `design.digest`):
+        /// an `approve_design` or `reject_design` naming one is refused, as stale, once the design
+        /// has changed ([`rbac::fire`]). Left out of the request when absent, like `from`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        design_digest: Option<String>,
     },
     /// Take the one reconciliation that applies ([`rbac::observe`]).
     #[serde(rename = "workflow.observe")]
@@ -7778,6 +7783,7 @@ impl LocalBackend {
                 to,
                 from,
                 decisions,
+                design_digest,
             } => {
                 let p = principal.clone();
                 let roots = self.file_roots.clone();
@@ -7795,6 +7801,7 @@ impl LocalBackend {
                                 to: to.as_deref(),
                                 from: from.as_deref(),
                                 decisions: decisions.as_deref(),
+                                design_digest: design_digest.as_deref(),
                             },
                         )
                     })?,
