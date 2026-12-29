@@ -12,7 +12,8 @@
 // program. The pin is recomputed by the HOST jkb at an absolute path (`HOST_JKB_IN_HOME`, the binary
 // scripts/setup.sh installs and the daemon service runs) — never one found on a PATH, and never the
 // container's. `exec.begin`'s compare-and-set decides the rest: a pin that differs refuses the
-// request (`tree_changed`), an expiry that came due expires it, and a request already begun —
+// request (`tree_changed`) — unless Run re-pins it onto a clean checkout of the verified base its
+// preview showed (`pinChange`) — an expiry that came due expires it, and a request already begun —
 // from this window, another, or another runner — is not begun again. The per-id gate here only
 // stops this app asking twice.
 //
@@ -69,6 +70,8 @@ import type {
   ExecPinCheck,
   ExecPreview,
   ExecRecheck,
+  ExecRepin,
+  ExecRunResult,
   ExecStarted,
   ExecStepPreview,
   PreviewBase,
@@ -393,21 +396,96 @@ interface Refusal {
 }
 
 /**
- * Whether request `p` names must be refused, on what `prepare` found: the one rule Run and the
- * preview both read (`ExecRunner.run`, `ExecRunner.previewNow`), so neither can refuse what the
- * other would let through. A refusal needs a cause Run would refuse on, identified:
- * - `prepare` stopped with a reason — the directory is gone or outside the mount (`dir_gone`), the
- *   host jkb's audit refused the repository (`audit_refused`), or the tree cannot be pinned or the
- *   directory moved while it was pinned (`tree_changed`);
- * - the host's pin was taken, and it is not the request's (`tree_changed`).
- * A fault refuses nothing: a pin the host jkb could not answer, a daemon that did not answer, a
- * request no longer pending, a landing, a program not found.
+ * Whether request `p` names must be refused because `prepare` stopped with a reason: the one rule
+ * Run and the preview both read (`ExecRunner.run`, `ExecRunner.previewNow`), so neither can refuse
+ * what the other would let through — the directory is gone or outside the mount (`dir_gone`), the
+ * host jkb's audit refused the repository (`audit_refused`), or the tree cannot be pinned or the
+ * directory moved while it was pinned (`tree_changed`). A pin taken that is not the request's is
+ * `pinChange`'s to decide, which both read too. A fault refuses nothing: a pin the host jkb could
+ * not answer, a daemon that did not answer, a request no longer pending, a landing, a program not
+ * found.
  */
 function refusalFor(p: Preparation): Refusal | undefined {
   if (!p.ok) return p.stopped.refuse === undefined ? undefined : { reason: p.stopped.refuse, why: p.stopped.error };
-  const { pin, request } = p.value;
-  if (pin.kind === "pinned" && !samePin(pin.pin, request.pin)) return { reason: "tree_changed", why: "the tree changed since the request" };
   return undefined;
+}
+
+/**
+ * The base a changed tree is weighed against (`pinChange`): the answer in hand, and whether it is the
+ * remote's own (`live`: the review's live ask answered, verified or not) rather than the clean
+ * clone's, read offline — by the prefetch, every preview, or a live ask that could not reach the remote.
+ */
+export interface PinChangeBase {
+  readonly answer: BaseAnswer | undefined;
+  readonly live: boolean;
+}
+
+/**
+ * What a pin taken now that is not the request's means (`pinChange`):
+ * - `rebased`: the tree is exactly a clean checkout of the verified base: Run re-pins it (`repin`);
+ * - `refuse`: it is not, and nothing will make it so (`why`, in the operator's words);
+ * - `await_live`: its `HEAD` label moved, and the offline base does not settle it — the clean clone
+ *   may only be behind the remote — so it waits, refusing nothing, until the live ask answers.
+ */
+export type PinChange =
+  | { readonly kind: "match" }
+  | { readonly kind: "rebased"; readonly repin: ExecRepin }
+  | { readonly kind: "refuse"; readonly why: string }
+  | { readonly kind: "await_live"; readonly why: string };
+
+/** Why a changed tree is refused: what it is not, and what would have survived. */
+export function treeChangedWhy(labelMoved: boolean): string {
+  const why = labelMoved
+    ? "the tree changed since the request, and it is not a clean checkout of the verified base"
+    : "the tree changed since the request, and its HEAD did not move, so no pull or checkout explains it";
+  return `${why} (a clean checkout of the verified base is the one tree change a request survives, as after a pull of the default branch)`;
+}
+
+/**
+ * The commit request `request`'s changed tree (`now`) could be re-pinned onto, before the host is
+ * asked to pin a clean checkout of it: the verified base, when the tree's `HEAD` label is that
+ * commit (a clean checkout's label is its commit, so this filter is free) and the request is a
+ * standalone one filed with a pin. `undefined` when none can be.
+ */
+export function repinCandidate(request: ExecView, now: ExecPin | null, base: PinChangeBase): string | undefined {
+  if (request.chain !== undefined || request.pin === undefined || now === null) return undefined;
+  const a = base.answer;
+  return a?.state === "verified" && a.sha === now.head ? a.sha : undefined;
+}
+
+/**
+ * The one rule for a request whose tree pins now to `now`: the preview, the live base ask and Run all
+ * read it. `commit` is `jkb exec pin --commit <repinCandidate>`'s answer — the pin of a clean checkout
+ * of the verified base — asked only when there is a candidate. The tree survives only when it is
+ * EXACTLY that checkout, head and changes: a clean checkout of a verified commit holds no
+ * container-written byte the pin covers, so the run executes strictly less unreviewed code than the
+ * filed one. Never on the `HEAD` label alone: the label only says when to refuse (unmoved: at once;
+ * moved: once the remote has answered), never that a run may go ahead, so a container that forges it
+ * can only delay its own refusal. A fault (the checkout could not be pinned) refuses nothing.
+ */
+export function pinChange(request: ExecView, now: ExecPin | null, base: PinChangeBase, commit: PinAnswer | undefined): PinChange {
+  if (samePin(now, request.pin)) return { kind: "match" };
+  const sha = repinCandidate(request, now, base);
+  if (sha !== undefined && now !== null && request.pin !== undefined && base.answer?.state === "verified") {
+    if (commit?.kind === "pinned" && samePin(commit.pin, now)) {
+      return { kind: "rebased", repin: { base: sha, source: base.answer.source, filedPin: request.pin, pin: now } };
+    }
+    if (commit === undefined || commit.kind !== "pinned") {
+      const why = commit === undefined ? "this app cannot pin a clean checkout of it" : commit.message;
+      return { kind: "await_live", why: `The tree changed since the request, and whether it is a clean checkout of the verified base ${sha.slice(0, 12)} could not be checked: ${why}. Nothing runs, and nothing is refused.` };
+    }
+  }
+  if (now === null || request.pin === undefined) {
+    return { kind: "refuse", why: `${now === null ? "the directory is no longer in a repository" : "the directory is in a repository now, and was in none"}, so it is not the tree the request was filed from` };
+  }
+  if (now.head === request.pin.head) return { kind: "refuse", why: treeChangedWhy(false) };
+  if (!base.live && sha === undefined) {
+    return {
+      kind: "await_live",
+      why: `The tree changed since the request: its HEAD moved to ${now.head.slice(0, 12)}, which is not the base this machine's clean clone knows. Opening the review asks the remote whether it is the verified base, and until then nothing runs and nothing is refused.`,
+    };
+  }
+  return { kind: "refuse", why: treeChangedWhy(true) };
 }
 
 /** A finished preview main keeps, for *Review & run* to open on before anything is recomputed. */
@@ -424,6 +502,13 @@ interface Kept {
    * live ask falls back on, and compares the remote's tip with. Absent when there was no diff to take.
    */
   readonly diffBase?: BaseAnswer;
+  /** The preview re-pins the request (`pinChange`'s `rebased`): `shownPin` is its pin. */
+  readonly repin?: ExecRepin;
+  /**
+   * The tree changed and the offline base did not settle it (`pinChange`'s `await_live`): the live
+   * base ask classifies it again, against the remote's answer.
+   */
+  readonly awaitLive?: true;
 }
 
 /**
@@ -614,6 +699,12 @@ export class ExecRunner {
   private readonly previewed = new Map<string, { readonly nonce: string; readonly window: boolean }>();
   /** Finished previews, by request: the newest [`PREFETCHED_KEPT`] requests' latest. */
   private readonly kept = new Map<string, Kept>();
+  /**
+   * The re-pin each request's latest preview showed, by its nonce: what Run begins a changed tree on.
+   * Kept apart from `kept`, which drops all but the newest requests' previews, so an older request's
+   * re-pin is never lost to newer ones; bounded as `previewed` is.
+   */
+  private readonly repins = new Map<string, { readonly nonce: string; readonly repin: ExecRepin }>();
   /** Finished chain previews, by chain: each counts as one of [`PREFETCHED_KEPT`] with `kept`. */
   private readonly keptChains = new Map<string, KeptChain>();
   /** The prefetches running now, by request: *Review & run* waits on one rather than starting another. */
@@ -801,8 +892,9 @@ export class ExecRunner {
    * What Run would do now, for the queue to show before it is clicked. Changes nothing.
    *
    * Pin, diff, pin: `prepare` takes the first pin, the diff carries the pin of exactly the tree it
-   * showed, and a last pin is taken after it. Unless all three are the request's, the tree moved and
-   * the verdict says Run will refuse — here, in main, so a window cannot say otherwise. The diff is
+   * showed, and a last pin is taken after it. Unless all three are the request's — or, for a tree
+   * re-pinned onto the verified base (`pinChange`), all three that clean checkout's — the tree moved
+   * and the verdict says Run will not take it — here, in main, so a window cannot say otherwise. The diff is
    * against the base the clean clone already knows, or, failing that, the request's own `HEAD`
    * label, and nothing here touches the network: the window asks the remote after (`askBase`), and
    * Run never waits for that.
@@ -872,6 +964,11 @@ export class ExecRunner {
   private stamp(id: string, nonce: string, computed: Computed, computedAt?: number): ExecPreview {
     const now = Date.now();
     const preview: ExecPreview = { ...computed.preview, nonce, checkedAt: now, computedAt: computedAt ?? now };
+    if (this.isLatest(id, nonce)) {
+      this.repins.delete(id);
+      if (computed.repin !== undefined) this.repins.set(id, { nonce, repin: computed.repin });
+      if (this.repins.size > PREVIEWS_KEPT) this.repins.delete(this.repins.keys().next().value as string);
+    }
     this.keep(id, nonce, { ...computed, preview });
     return preview;
   }
@@ -1022,6 +1119,23 @@ export class ExecRunner {
     const found = liveBaseShown(live, diffBase);
     const now = current();
     if (now === undefined) return { ok: true, value: { state: "superseded" } };
+    // A changed tree the offline base could not settle: weighed again, against this answer. A re-pin,
+    // a refusal (both under a new nonce), or — the remote unreached — the same wait.
+    if (kept.awaitLive === true) {
+      await this.previews.acquire();
+      try {
+        const shown = await this.previewNow(id, found);
+        if (!shown.ok) return shown;
+        // Refused by this very ask, it has left the queue: the window is shown why, whatever else
+        // replaced its preview meanwhile.
+        const refused = shown.value.preview.request.state !== "pending";
+        if (!refused && current() === undefined) return { ok: true, value: { state: "superseded" } };
+        const nonce = this.windowAsks(id);
+        return { ok: true, value: { state: "moved", changed: ["the remote was asked whether the changed tree is the verified base"], preview: this.stamp(id, nonce, shown.value) } };
+      } finally {
+        this.previews.release();
+      }
+    }
     const head = was.request.pin?.head;
     const against = found.answer.state === "verified" ? found.answer.sha : head;
     if (was.diff === undefined || was.diff.against === against) {
@@ -1091,7 +1205,8 @@ export class ExecRunner {
 
   /**
    * Request `id`'s preview, computed now. When the first look at it — `prepare`, before the diff —
-   * finds a cause Run would refuse on (`refusalFor`), the request is refused here and then, so the
+   * finds a cause Run would refuse on (`refusalFor`, or a changed tree `pinChange` refuses), the
+   * request is refused here and then, so the
    * operator is never left to decline a request jkb already knows will not run: the session is told
    * at once and re-files in one call. Not while this app is running it: Run's own check decides. A
    * tree that changes only during the preview (the first pin matched, a later one did not) refuses
@@ -1100,7 +1215,11 @@ export class ExecRunner {
   private async previewNow(id: string, baseAsk: BaseAsk): Promise<TerminalResult<Computed>> {
     const p = await this.prepare(id);
     if (!p.ok && p.stopped.step === true) return { ok: false, error: p.stopped.error };
-    const once = this.previewOf(p, false);
+    // A pin that is not the request's is weighed against the base in hand (`pinChange`): a re-pin,
+    // a refusal, or a wait for the remote.
+    const weighed = p.ok ? await this.weigh(p.value, baseAsk) : undefined;
+    const change = weighed?.change;
+    const once = this.previewOf(p, false, change);
     if (!once.ok) return once;
     const { refusal } = once.value;
     if (refusal !== undefined && !this.taken.has(id)) {
@@ -1111,14 +1230,55 @@ export class ExecRunner {
       }
       this.deps.log(`refusing ${id} (${refusal.reason}) at its preview failed: ${r.error.message}`);
     }
-    return this.reviewed(once.value.preview, baseAsk);
+    const ask = weighed?.ask ?? baseAsk;
+    if (change?.kind === "await_live") {
+      // Nothing to review until the remote has answered: the preview says so, and keeps the base
+      // the review's live ask (`askBase`) weighs the tree against again.
+      const answer = weighed?.answer;
+      const base: PreviewBase | undefined = typeof ask === "object" ? ask.shown : answer;
+      return {
+        ok: true,
+        value: {
+          preview: { ...once.value.preview, ...(base === undefined ? {} : { base }) },
+          shownPin: undefined,
+          awaitLive: true,
+          ...(answer === undefined ? {} : { diffBase: answer }),
+        },
+      };
+    }
+    return this.reviewed(once.value.preview, ask, change?.kind === "rebased" ? change.repin : undefined);
+  }
+
+  /**
+   * `pinChange` for prepared request `v`, when its pin now is not the request's, with the base it was
+   * weighed against: the live ask's answer, or the clean clone's read offline — returned as a base ask
+   * too (`ask`), so the review that follows diffs against the same answer without asking again.
+   * `undefined` when the pin is the request's, or none was taken.
+   */
+  private async weigh(v: Prepared, baseAsk: BaseAsk): Promise<{ readonly change: PinChange; readonly ask: BaseAsk; readonly answer?: BaseAnswer } | undefined> {
+    const { request, pin, hostDir } = v;
+    if (pin.kind !== "pinned" || samePin(pin.pin, request.pin)) return undefined;
+    let ask: BaseAsk = baseAsk;
+    let answer: BaseAnswer | undefined;
+    if (typeof baseAsk === "object") answer = baseAsk.answer;
+    else if (this.deps.base !== undefined && request.pin !== undefined) {
+      answer = await this.deps.base(hostDir, { offline: true });
+      ask = { answer, shown: { state: "not_asked", offline: answer } };
+    }
+    // The remote's own answer settles it; the clean clone's may only be behind the remote. With no
+    // way to ask any base, there is nothing to wait for.
+    const live = typeof baseAsk === "object" ? baseAsk.shown.state === "verified" : this.deps.base === undefined;
+    const base: PinChangeBase = { answer, live };
+    const sha = repinCandidate(request, pin.pin, base);
+    const commit = sha === undefined || this.deps.pinCommit === undefined ? undefined : await this.deps.pinCommit(hostDir, sha);
+    return { change: pinChange(request, pin.pin, base, commit), ask, ...(answer === undefined ? {} : { answer }) };
   }
 
   /**
    * A preview as `previewOf` gave it, its tree reviewed: the base, the diff and the program file, and
    * the pin taken again after the diff (pin → diff → pin). Refuses nothing.
    */
-  private async reviewed(v: ExecPreview, baseAsk: BaseAsk): Promise<TerminalResult<Computed>> {
+  private async reviewed(v: ExecPreview, baseAsk: BaseAsk, repin?: ExecRepin): Promise<TerminalResult<Computed>> {
     const firstPin = v.pin.state === "match" ? (v.request.pin ?? null) : v.pin.state === "differs" ? v.pin.now : undefined;
     const shown = { ok: true as const, value: { preview: v, shownPin: firstPin } };
     if (v.request.state !== "pending" || v.hostDir === undefined || v.pin.state === "refused" || v.pin.state === "error" || v.pin.state === "base") return shown;
@@ -1127,7 +1287,8 @@ export class ExecRunner {
     const pin2 = await this.deps.pin(v.hostDir);
     const pinAfter = pin2.kind === "pinned" ? pin2.pin : undefined;
     const diffPin = extra.diff?.state === "shown" ? extra.diff.pin : undefined;
-    let verdict = previewVerdict(v.request.pin, [pin1, diffPin, pinAfter]);
+    // A re-pinned preview is held to the tree it re-pins onto: every pin must be that clean checkout.
+    let verdict = previewVerdict(repin?.pin ?? v.request.pin, [pin1, diffPin, pinAfter]);
     // The diff saw a file change under it, or the last pin could not be taken: the tree moved.
     if ((extra.diff?.state === "refused" && extra.diff.reason === "tree_changed") || pin2.kind === "refused") {
       verdict = { state: "changed", message: TREE_CHANGED };
@@ -1141,9 +1302,10 @@ export class ExecRunner {
     return {
       ok: true,
       value: {
-        preview: { ...v, ...extra, verdict, ...(problem === undefined ? {} : { problem }) },
-        shownPin: diffPin ?? firstPin,
+        preview: { ...v, ...extra, verdict, ...(problem === undefined ? {} : { problem }), ...(repin === undefined ? {} : { repin }) },
+        shownPin: repin?.pin ?? diffPin ?? firstPin,
         ...(diffBase === undefined ? {} : { diffBase }),
+        ...(repin === undefined ? {} : { repin }),
       },
     };
   }
@@ -1187,8 +1349,8 @@ export class ExecRunner {
    * What `p` (a preparation, or for a chain's `base` step — `base` — a resolution with no pin) shows
    * as a preview, before its tree is reviewed, and the refusal Run would act on.
    */
-  private previewOf(p: Preparation | Resolution, base: boolean): TerminalResult<{ readonly preview: ExecPreview; readonly refusal?: Refusal }> {
-    const refusal = base ? undefined : refusalFor(p as Preparation);
+  private previewOf(p: Preparation | Resolution, base: boolean, change?: PinChange): TerminalResult<{ readonly preview: ExecPreview; readonly refusal?: Refusal }> {
+    const refusal = base ? undefined : (refusalFor(p as Preparation) ?? (change?.kind === "refuse" ? { reason: "tree_changed", why: change.why } : undefined));
     const facts: Partial<Prepared> = p.ok ? p.value : { ...(p.stopped.partial ?? {}) };
     const request = p.ok ? p.value.request : p.stopped.request;
     if (request === undefined) return { ok: false, error: p.ok ? "" : p.stopped.error };
@@ -1209,7 +1371,10 @@ export class ExecRunner {
       request.chain === undefined
         ? "the tree changed since the request: Run refuses it (tree_changed)"
         : "the tree changed since the chain was filed, so Run cannot approve it: decline the chain, and the session can file it again";
-    const problem = !p.ok ? p.stopped.error : pin.state === "differs" ? differs : undefined;
+    // A standalone request's changed tree says what `pinChange` made of it: a re-pin is no problem.
+    const changed =
+      change === undefined ? differs : change.kind === "rebased" || change.kind === "match" ? undefined : change.kind === "await_live" ? change.why : `${change.why}: Run refuses it (tree_changed)`;
+    const problem = !p.ok ? p.stopped.error : pin.state === "differs" ? changed : undefined;
     const program = facts.program;
     return {
       ok: true,
@@ -1247,7 +1412,7 @@ export class ExecRunner {
    * to running: one run per request from this app, whatever happens. No window opens anything: main
    * spawns the program itself, and its status and output are read from the request.
    */
-  async run(rawId: unknown, rawShown: unknown): Promise<TerminalResult<ExecStarted>> {
+  async run(rawId: unknown, rawShown: unknown): Promise<ExecRunResult> {
     const id = execId(rawId);
     if (id === undefined) return { ok: false, error: `not a run request id: ${JSON.stringify(rawId)}` };
     const shown = rawShown as { hostDir?: unknown; program?: unknown; preview?: unknown } | null;
@@ -1289,7 +1454,22 @@ export class ExecRunner {
         return { ok: false, error: `${id} was refused (tree_changed): ${why}` };
       }
       const pin = p.value.pin.kind === "pinned" ? p.value.pin.pin : null;
-      const started = await this.begin(id, pin);
+      // A tree that is not the request's runs only as the preview on screen re-pinned it, onto exactly
+      // this tree. Otherwise nothing begins and nothing is refused: it moved since that preview, and
+      // the preview computed again says what becomes of it (`pinChange`) — not running is as safe as
+      // refusing, and loses no click to a pull that landed between the preview and the click.
+      let repinBase: string | undefined;
+      if (!samePin(pin, request.pin)) {
+        const shownRepin = this.repins.get(id);
+        const repin = shownRepin?.nonce === shown.preview ? shownRepin.repin : undefined;
+        if (repin === undefined || !samePin(pin, repin.pin)) {
+          this.kept.delete(id);
+          this.repins.delete(id);
+          return { ok: false, recheck: true, error: `${id}'s tree changed since its preview, so nothing ran and nothing was refused: it is checked again` };
+        }
+        repinBase = repin.base;
+      }
+      const started = await this.begin(id, pin, repinBase);
       if (!started.ok) {
         if (started.held === true) begun = true;
         return { ok: false, error: started.error };
@@ -1312,8 +1492,14 @@ export class ExecRunner {
    * (`held`), and the record is read on in the background: if the begin did take, the request is
    * finished `interrupted` under this runner rather than left `running` with nothing running it.
    */
-  private async begin(id: string, pin: ExecPin | null): Promise<TerminalResult<null> & { readonly held?: boolean; readonly notRun?: boolean }> {
-    const r = await this.deps.op({ op: "exec.begin", id, runner: this.runner, ...(pin === null ? {} : { recomputed_pin: pin }) });
+  private async begin(id: string, pin: ExecPin | null, repinBase?: string): Promise<TerminalResult<null> & { readonly held?: boolean; readonly notRun?: boolean }> {
+    const r = await this.deps.op({
+      op: "exec.begin",
+      id,
+      runner: this.runner,
+      ...(pin === null ? {} : { recomputed_pin: pin }),
+      ...(repinBase === undefined ? {} : { repin_base: repinBase }),
+    });
     if (r.ok) {
       const b = decodeExecBegun(r.value);
       if (!b.ok) return { ok: false, error: b.error.message };

@@ -564,7 +564,7 @@ export const EXPLAIN = {
         case "refused":
           switch (v.refuse_reason) {
             case "tree_changed":
-              return `This app stopped it before it ran: the files changed after the session asked, so what you would have reviewed is not what it asked to run. ${told} It can ask again.`;
+              return `This app stopped it before it ran: the files changed after the session asked, so what you would have reviewed is not what it asked to run. The one change a request survives is its folder becoming an exact copy of the main branch's checked commit, as after you pull it; this was not that. ${told} It can ask again.`;
             case "audit_refused":
               return `This app stopped it before it ran: the repository's git settings failed jkb's safety check. ${told}`;
             default:
@@ -652,6 +652,10 @@ export const EXPLAIN = {
     /** How a chain step's files are checked before it runs. */
     pinMode: (mode: string): string => (mode === "base" ? EXPLAIN.requests.pinBase : EXPLAIN.requests.pinFiled),
     notRun: "The chain stopped before this step's turn, so it never ran. The session that asked was told.",
+    repin:
+      "The files changed after the session asked, but the folder is now an exact copy of the main branch's checked commit, as after you pull it. Nothing in it is unreviewed, so Run runs the request on these files instead of refusing it, and records both the files it was asked from and the commit it ran on.",
+    repinned:
+      "Its files changed after the session asked, and it ran on an exact copy of the main branch's checked commit instead, as after you pull it. The session was told which commit it ran on.",
     baseCheck:
       "Some steps run only on the main branch's newest commit, so this app asks the remote which commit that is before Run. This is the one check Run waits on the network for: until the remote answers, Run stays off.",
     stopChain:

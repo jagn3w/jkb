@@ -58,8 +58,9 @@ function home({ answer = { pin: PIN }, code = 0 } = {}) {
 
 /**
  * A stand-in `jkb serve` holding run requests by `jkb_core::exec`'s rules: every move a
- * compare-and-set on state, `begin` refusing a different pin, output and finish only from the runner
- * that began it. `down` makes every op unreachable; `downFor` only the named ones.
+ * compare-and-set on state, `begin` refusing a different pin — unless it re-pins a standalone request
+ * onto a pin labelled with the `repin_base` it names — output and finish only from the runner that
+ * began it. `down` makes every op unreachable; `downFor` only the named ones.
  */
 function daemon() {
   const rows = new Map();
@@ -100,6 +101,11 @@ function daemon() {
         case "exec.begin": {
           if (row.state !== "pending") return fail("stale", `cannot begin ${row.id}: it is ${row.state}, not pending`);
           const same = (row.pin ?? null) === null ? req.recomputed_pin === undefined : JSON.stringify(req.recomputed_pin) === JSON.stringify(row.pin);
+          if (req.repin_base !== undefined) {
+            if (same || row.chain !== undefined || row.pin === undefined || req.recomputed_pin?.head !== req.repin_base) return fail("invalid", `${row.id} cannot be re-pinned onto ${req.repin_base}`);
+            Object.assign(row, { state: "running", runner: req.runner, filed_pin: row.pin, pin: req.recomputed_pin, repin_base: req.repin_base });
+            return { ok: true, value: { result: "exec_begun", begun: "running", request: view(row) } };
+          }
           if (!same) {
             Object.assign(row, { state: "refused", refuse_reason: "tree_changed" });
             return { ok: true, value: { result: "exec_begun", begun: "refused", request: view(row) } };
@@ -373,7 +379,7 @@ test("a pin that differs never opens a terminal: the preview refuses the request
   assert.equal(preview.ok, true);
   assert.equal(preview.value.pin.state, "differs");
   assert.deepEqual(preview.value.pin.now, OTHER_PIN);
-  assert.match(preview.value.problem, /will not run, so it was refused: the tree changed since the request\. The session that asked has been told/);
+  assert.match(preview.value.problem, /will not run, so it was refused: the tree changed since the request, and its HEAD did not move, .*\. The session that asked has been told/);
   assert.equal(preview.value.request.state, "refused", "the preview shows the request as it is now");
   assert.equal(row.state, "refused");
   assert.equal(row.refuse_reason, "tree_changed");
@@ -1917,8 +1923,10 @@ test("the machine's offline ask passes --offline; a live one is as before", asyn
 });
 
 test("Run and the preview refuse on the same causes, each once, and on nothing else", async () => {
+  // A pin that is not the request's is refused by the preview; at Run, it neither begins nor is
+  // refused — it is checked again ("a tree that moves between the preview and Run …").
   const cases = [
-    ["a pin that is not the request's", (repo) => ({ kind: "pinned", pin: OTHER_PIN, dir: repo }), "tree_changed"],
+    ["a pin that is not the request's", (repo) => ({ kind: "pinned", pin: OTHER_PIN, dir: repo }), "tree_changed", undefined],
     ["an audit the host jkb refused", () => ({ kind: "refused", reason: "audit_refused", message: "a hook is set" }), "audit_refused"],
     ["a tree that cannot be pinned", () => ({ kind: "refused", reason: "unpinnable", message: "a socket" }), "tree_changed"],
     ["a directory the pin found gone", () => ({ kind: "refused", reason: "dir_gone", message: "gone" }), "dir_gone"],
@@ -1926,8 +1934,9 @@ test("Run and the preview refuse on the same causes, each once, and on nothing e
     ["a pin the host jkb could not answer", () => ({ kind: "error", message: "jkb exec pin failed (exit 2)" }), undefined],
     ["the request's own pin", (repo) => ({ kind: "pinned", pin: PIN, dir: repo }), undefined],
   ];
-  for (const [what, answer, reason] of cases) {
+  for (const [what, answer, previewReason, ...atRun] of cases) {
     for (const by of ["preview", "run"]) {
+      const reason = by === "run" && atRun.length > 0 ? atRun[0] : previewReason;
       const h = home();
       // Run's case: the preview sees the request's own pin, and the cause appears before Run.
       let pinned = by === "preview" ? answer(h.repo) : { kind: "pinned", pin: PIN, dir: h.repo };
@@ -1941,6 +1950,10 @@ test("Run and the preview refuse on the same causes, each once, and on nothing e
         if (reason !== undefined) {
           assert.equal(r.ok, false, what);
           assert.match(r.error, new RegExp(`refused \\(${reason}\\)`), what);
+        } else if (atRun.length > 0) {
+          assert.equal(r.ok, false, what);
+          assert.equal(r.recheck, true, `${what}: nothing began, and it is checked again`);
+          assert.equal(d.calls.filter((c) => c.op === "exec.begin").length, 0, what);
         } else if (r.ok) {
           await finished(d, row.id);
         }
@@ -2577,4 +2590,233 @@ test("the exec feed hears a chain's moves, and the prefetcher prefetches a pendi
   p.learn("exec-chain-9", "pending");
   await until(() => started.length === 4, "a chain heard live");
   assert.equal(started[3], "exec-chain-9");
+});
+
+// ---- a tree that changed since the request: re-pinned onto the verified base, or refused ------
+//
+// The Executions design, "the tree pin": a request survives a tree change only when its directory
+// is now exactly a clean checkout of the verified base (`jkb exec pin --commit`). Measured 2026-12-28:
+// exec-833..835 were each refused `tree_changed` once the operator's host pull of main landed.
+
+const H1 = "1".repeat(40);
+const H2 = "2".repeat(40);
+const H3 = "3".repeat(40);
+const FILED = { head: H1, changes: "1".repeat(64) };
+const PULLED = { head: H2, changes: "2".repeat(64) };
+const clean = (sha) => ({ head: sha, changes: sha === H2 ? PULLED.changes : "9".repeat(64) });
+
+/**
+ * A rig whose tree pins to `tree.pin` (changeable), whose clean clone knows `offline` and whose
+ * remote answers `live` (a base answer, or a function of nothing), and whose `pinCommit(sha)` pins a
+ * clean checkout of `sha` to `checkout(sha)` — or is absent when `checkout` is `null`.
+ */
+function repinRig({ tree = { pin: PULLED }, offline = H2, live = H2, checkout = clean, base } = {}) {
+  const h = home();
+  const pinCommits = [];
+  const answer = (sha, source) => ({ state: "verified", sha, ref: "refs/heads/main", source, url: GITHUB });
+  const r = rig({
+    h,
+    deps: {
+      pin: async (dir) => ({ kind: "pinned", pin: tree.pin, dir }),
+      base:
+        base ??
+        (async (_dir, o) => {
+          if (o?.offline === true) return typeof offline === "string" ? answer(offline, "clone") : offline;
+          if (typeof live === "function") return live();
+          return typeof live === "string" ? answer(live, "ls-remote") : live;
+        }),
+      diff: async (dir) => ({ ...shownDiff(tree.pin, dir), files: [] }),
+      ...(checkout === null
+        ? {}
+        : {
+            pinCommit: async (dir, sha) => {
+              pinCommits.push(sha);
+              return { kind: "pinned", pin: checkout(sha), dir };
+            },
+          }),
+    },
+  });
+  const row = r.d.add({ dir: h.repo, argv: ["/home/u/.cargo/bin/jkb", "workflow", "fire", "task:x", "approve_design"], pin: FILED });
+  return { ...r, h, tree, pinCommits, row };
+}
+
+const beginsOf = (d) => d.calls.filter((c) => c.op === "exec.begin");
+
+test("exec-833: a request filed before a pull of the default branch is re-pinned onto the verified base and runs", async () => {
+  const { d, runner, row, pinCommits } = repinRig();
+  // The prefetch, offline, refuses nothing: the tree is a clean checkout of the clone's base.
+  await runner.prefetch(row.id);
+  assert.deepEqual(refusals(d), [], "nothing is refused");
+  assert.equal(row.state, "pending");
+  assert.deepEqual(pinCommits, [H2], "a clean checkout of the base was pinned, once");
+  const kept = (await runner.prefetched(row.id)).value;
+  assert.deepEqual(kept.repin, { base: H2, source: "clone", filedPin: FILED, pin: PULLED });
+  assert.deepEqual(kept.verdict, { state: "match" }, "held to the tree it re-pins onto");
+  assert.equal(kept.problem, undefined);
+  assert.equal(kept.diff.against, H2);
+  assert.equal(queue.runBlocked(kept), undefined, "Run may be clicked");
+  const started = await runner.run(row.id, shownOf(kept));
+  assert.equal(started.ok, true, started.error);
+  const begin = beginsOf(d);
+  assert.equal(begin.length, 1);
+  assert.deepEqual(begin[0].recomputed_pin, PULLED);
+  assert.equal(begin[0].repin_base, H2);
+  assert.deepEqual(row.filed_pin, FILED);
+  assert.equal(row.repin_base, H2);
+  await finished(d, row.id);
+});
+
+test("a tree that changed with its HEAD label where it was is refused at once, and says what would have survived", async () => {
+  const { d, runner, row, pinCommits } = repinRig({ tree: { pin: { head: H1, changes: "3".repeat(64) } } });
+  await runner.prefetch(row.id);
+  assert.deepEqual(refusals(d), ["tree_changed"]);
+  assert.equal(row.state, "refused");
+  assert.deepEqual(pinCommits, [], "no clean checkout is pinned for a label that is not the base");
+  const why = exec.pinChange(
+    { ...row, state: "pending", pin: FILED },
+    { head: H1, changes: "3".repeat(64) },
+    { answer: { state: "verified", sha: H2, ref: "r", source: "clone", url: "u" }, live: false },
+    undefined,
+  );
+  assert.equal(why.kind, "refuse");
+  assert.match(why.why, /HEAD did not move/);
+  assert.match(why.why, /clean checkout of the verified base is the one tree change a request survives/);
+});
+
+test("a moved label the clean clone does not know waits for the remote: its tip re-pins, another commit refuses", async () => {
+  // The clone knows H1 (behind origin); the remote says H2: the live ask re-pins.
+  const ok = repinRig({ offline: H1, live: H2 });
+  const first = (await ok.runner.preview(ok.row.id)).value;
+  assert.deepEqual(refusals(ok.d), [], "the prefetch refuses nothing");
+  assert.equal(ok.row.state, "pending");
+  assert.match(first.problem, /Opening the review asks the remote/);
+  assert.ok(queue.runBlocked(first), "Run waits");
+  assert.equal(first.base.state, "not_asked", "the review asks the remote");
+  assert.deepEqual(ok.pinCommits, [], "nothing to pin until a base names the tree's commit");
+  const asked = (await ok.runner.askBase(ok.row.id, first.nonce)).value;
+  assert.equal(asked.state, "moved");
+  assert.deepEqual(asked.preview.repin, { base: H2, source: "ls-remote", filedPin: FILED, pin: PULLED });
+  assert.equal(asked.preview.problem, undefined);
+  assert.equal(queue.runBlocked(asked.preview), undefined);
+  const started = await ok.runner.run(ok.row.id, shownOf(asked.preview));
+  assert.equal(started.ok, true, started.error);
+  assert.equal(beginsOf(ok.d)[0].repin_base, H2);
+  await finished(ok.d, ok.row.id);
+
+  // The remote says H3: the tree is not its clean checkout, so it is refused now.
+  const no = repinRig({ offline: H1, live: H3 });
+  const p = (await no.runner.preview(no.row.id)).value;
+  assert.deepEqual(refusals(no.d), []);
+  const refused = (await no.runner.askBase(no.row.id, p.nonce)).value;
+  assert.equal(refused.state, "moved");
+  assert.equal(refused.preview.request.state, "refused");
+  assert.match(refused.preview.problem, /not a clean checkout of the verified base/);
+  assert.deepEqual(refusals(no.d), ["tree_changed"]);
+
+  // The remote unreached (the clone answers again): still waiting, nothing refused.
+  const away = repinRig({ offline: H1, live: { state: "verified", sha: H1, ref: "refs/heads/main", source: "clone", url: GITHUB, remoteError: "ssh: connect refused" } });
+  const q = (await away.runner.preview(away.row.id)).value;
+  const still = (await away.runner.askBase(away.row.id, q.nonce)).value;
+  assert.equal(still.state, "moved");
+  assert.equal(still.preview.request.state, "pending");
+  assert.match(still.preview.problem, /Opening the review asks the remote/);
+  assert.deepEqual(refusals(away.d), []);
+});
+
+test("a tree labelled with the base that is not exactly its clean checkout is refused", async () => {
+  // One untracked file: the label is the base, the bytes are not.
+  const { d, runner, row, pinCommits } = repinRig({ checkout: (sha) => ({ head: sha, changes: "8".repeat(64) }) });
+  const p = (await runner.preview(row.id)).value;
+  assert.deepEqual(pinCommits, [H2]);
+  assert.deepEqual(refusals(d), ["tree_changed"]);
+  assert.equal(row.state, "refused");
+  assert.match(p.problem, /not a clean checkout of the verified base/);
+  assert.equal(p.repin, undefined);
+});
+
+test("a tree that moves between the preview and Run neither begins nor is refused; the next preview re-pins it", async () => {
+  const { d, runner, row, tree } = repinRig({ tree: { pin: FILED } });
+  const p = (await runner.preview(row.id)).value;
+  assert.equal(p.repin, undefined);
+  assert.equal(queue.runBlocked(p), undefined);
+  tree.pin = PULLED; // the operator's pull lands before the click
+  const r = await runner.run(row.id, shownOf(p));
+  assert.equal(r.ok, false);
+  assert.equal(r.recheck, true, "the window checks it again");
+  assert.match(r.error, /nothing ran and nothing was refused/);
+  assert.deepEqual(beginsOf(d), []);
+  assert.deepEqual(refusals(d), []);
+  assert.equal(row.state, "pending");
+  const again = (await runner.preview(row.id)).value;
+  assert.deepEqual(again.repin?.pin, PULLED);
+  const started = await runner.run(row.id, shownOf(again));
+  assert.equal(started.ok, true, started.error);
+  assert.equal(beginsOf(d)[0].repin_base, H2);
+  await finished(d, row.id);
+});
+
+test("Run with a kept re-pin on a tree that moved again begins nothing, and it is checked again", async () => {
+  const { d, runner, row, tree } = repinRig();
+  const p = (await runner.preview(row.id)).value;
+  assert.deepEqual(p.repin.pin, PULLED);
+  tree.pin = { head: H3, changes: "3".repeat(64) };
+  const r = await runner.run(row.id, shownOf(p));
+  assert.equal(r.ok, false);
+  assert.equal(r.recheck, true);
+  assert.deepEqual(beginsOf(d), []);
+  assert.deepEqual(refusals(d), []);
+  assert.equal(row.state, "pending");
+  // An earlier preview's re-pin is not the one on screen: a stale nonce runs nothing either.
+  const newer = (await runner.preview(row.id)).value;
+  assert.notEqual(newer.nonce, p.nonce);
+});
+
+test("an unverified base never re-pins: an unmoved label refuses, a moved one waits, and with no base at all it refuses", async () => {
+  const unverified = { state: "unverified", message: "no clean clone, and the remote is not trusted" };
+  const moved = repinRig({ offline: unverified, live: unverified });
+  const p = (await moved.runner.preview(moved.row.id)).value;
+  assert.deepEqual(refusals(moved.d), []);
+  assert.match(p.problem, /Opening the review asks the remote/);
+  const asked = (await moved.runner.askBase(moved.row.id, p.nonce)).value;
+  assert.equal(asked.preview.repin, undefined);
+  assert.equal(asked.preview.request.state, "pending", "an unverified answer re-pins nothing and refuses nothing");
+  assert.deepEqual(moved.pinCommits, [], "never pinned onto anything");
+
+  const unmoved = repinRig({ tree: { pin: { head: H1, changes: "3".repeat(64) } }, offline: unverified, live: unverified });
+  await unmoved.runner.preview(unmoved.row.id);
+  assert.deepEqual(refusals(unmoved.d), ["tree_changed"]);
+
+  // No way to ask any base: nothing to wait for.
+  const h = home();
+  const none = rig({ h, deps: { pin: async (dir) => ({ kind: "pinned", pin: PULLED, dir }) } });
+  const row = none.d.add({ dir: h.repo, argv: ["/bin/true"], pin: FILED });
+  await none.runner.preview(row.id);
+  assert.deepEqual(refusals(none.d), ["tree_changed"]);
+});
+
+test("a chain step whose tree the step before it changed is refused as ever: a chain step is never re-pinned", async () => {
+  // exec-chain-15: step 6 (`git checkout`) moved the tree, so step 7 (a read-only `git status`) is
+  // refused. The design leaves chains unchanged; this pins that it is still so.
+  const tree = { pin: PIN };
+  const { d, h, runner, pinCommits } = chainRig({
+    tree,
+    onRun: (id) => {
+      if (id === "exec-1") tree.pin = { head: B, changes: "e".repeat(64) };
+    },
+  });
+  const { chain, steps } = d.addChain([{ dir: h.repo, argv: ["/usr/bin/git", "checkout", "main"] }, { dir: h.repo, argv: ["/usr/bin/git", "status"] }]);
+  const { started } = await reviewAndRun(runner, chain.id);
+  assert.equal(started.ok, true, started.error);
+  await until(() => chain.state === "stopped", "the chain stopped");
+  assert.equal(steps[1].state, "refused");
+  assert.equal(steps[1].refuse_reason, "tree_changed");
+  assert.equal(chain.stop_reason, "step_refused");
+  assert.ok(beginsOf(d).every((c) => c.repin_base === undefined), "no step's begin re-pins");
+  assert.deepEqual(pinCommits, [], "no clean checkout is pinned for a filed step");
+});
+
+test("a history row's status marks a re-pinned run, and its words explain the one change a request survives", () => {
+  assert.match(EXPLAIN.requests.status({ state: "refused", refuse_reason: "tree_changed" }), /exact copy of the main branch's checked commit/);
+  assert.match(EXPLAIN.requests.repinned, /ran on an exact copy of the main branch's checked commit/);
+  assert.match(EXPLAIN.requests.repin, /instead of refusing it/);
 });

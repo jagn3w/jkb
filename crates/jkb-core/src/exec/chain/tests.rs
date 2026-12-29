@@ -118,7 +118,9 @@ fn try_approve(
 }
 
 fn try_begin(db: &Db, step: i64, p: Option<TreePin>, now: i64) -> crate::Result<Begun> {
-    db.write_txn("t", move |c, m| begin(c, m, step, p.as_ref(), RUNNER, now))
+    db.write_txn("t", move |c, m| {
+        begin(c, m, step, p.as_ref(), None, RUNNER, now)
+    })
 }
 
 fn end(db: &Db, step: i64, outcome: Outcome, code: Option<i64>, now: i64) {
@@ -884,4 +886,61 @@ proptest! {
         prop_assert_eq!(take(&db, now + 10).len(), 1);
         prop_assert!(take(&db, now + 11).is_empty());
     }
+}
+
+/// A chain step is never re-pinned (the Executions design, "the tree pin": chains are unchanged), even
+/// when the step before it is what changed its tree — exec-chain-15's step 7, a read-only `git status`
+/// refused after step 6's `git checkout`: the runner's re-pin is an error that consumes nothing, the
+/// step is refused `tree_changed` as ever, and the schema refuses a re-pin written to a step by hand.
+#[test]
+fn a_chain_step_whose_tree_an_earlier_step_changed_is_never_re_pinned() {
+    let db = Db::open_in_memory().unwrap();
+    let c = file(&db, &three(), T0);
+    try_approve(&db, c.id, None, vec![], T0 + 1).unwrap();
+    assert!(matches!(
+        try_begin(&db, c.steps[0].id, Some(pin(1)), T0 + 2).unwrap(),
+        Begun::Running(_)
+    ));
+    end(&db, c.steps[0].id, Outcome::Exited, Some(0), T0 + 3);
+
+    // Step 1 moved the checkout: step 2's tree is now a clean checkout of another commit.
+    let base = "c8aece5c00000000000000000000000000000000";
+    let onto = TreePin {
+        head: base.to_owned(),
+        changes: "09".repeat(32),
+    };
+    let step2 = c.steps[1].id;
+    let (o, at) = (onto.clone(), T0 + 4);
+    let e = db
+        .write_txn("t", move |c, m| {
+            begin(c, m, step2, Some(&o), Some(base), RUNNER, at)
+        })
+        .unwrap_err();
+    assert!(
+        is_invalid(&e) && e.to_string().contains("chain step"),
+        "{e}"
+    );
+    // The schema refuses a step a re-pin record outright.
+    let raw = db
+        .write_txn("t", move |c, _| {
+            Ok(c.execute(
+                "INSERT INTO exec_output (request_id, filed_pin_head, filed_pin_changes, \
+                   repin_base) SELECT id, pin_head, pin_changes, ?2 FROM exec_requests \
+                   WHERE id = ?1",
+                rusqlite::params![step2, base],
+            )?)
+        })
+        .unwrap_err();
+    assert!(raw.to_string().contains("never a chain step"), "{raw}");
+    assert_eq!(chain(&db, c.id).steps[1].state, ExecState::Pending);
+
+    // Begun on the tree as it is, it is refused, and the chain stops there.
+    let Begun::Refused(r) = try_begin(&db, step2, Some(onto), T0 + 5).unwrap() else {
+        panic!("a step whose tree changed ran")
+    };
+    assert_eq!(r.refuse_reason, Some(RefuseReason::TreeChanged));
+    assert_eq!(r.repin_base, None);
+    let after = chain(&db, c.id);
+    assert_eq!(after.state, ChainState::Stopped);
+    assert_eq!(after.stop_reason, Some(StopReason::StepRefused));
 }

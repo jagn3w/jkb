@@ -303,6 +303,14 @@ export interface ExecPreview {
   /** Why Run would not start now, when it would not. Run is disabled while there is one. */
   readonly problem?: string;
   /**
+   * The tree changed since the request, and is now exactly a clean checkout of the verified base
+   * (`jkb exec pin --commit <base>` pins to it): Run re-pins the request onto `pin` and runs it there,
+   * keeping `filedPin`, the pin it was filed with. A clean checkout of a verified commit holds nothing
+   * unreviewed, so this is the one tree change a request survives (as after a pull of the default
+   * branch). The verdict and the diff are of that tree. Absent for every other preview.
+   */
+  readonly repin?: ExecRepin;
+  /**
    * This preview, as Run must name it: main runs a request only for its latest preview, so a click
    * cannot act on another request's preview, or on one *Check again* has replaced.
    */
@@ -314,6 +322,17 @@ export interface ExecPreview {
   readonly checkedAt?: number;
   /** When its base, diff and program file were computed in full; `checkedAt` when it was not re-checked since. */
   readonly computedAt?: number;
+}
+
+/** A preview's re-pin (`ExecPreview.repin`): the verified base, where it was verified, the filed pin and the pin Run begins on. */
+export interface ExecRepin {
+  /** The verified base commit: the directory is a clean checkout of it. */
+  readonly base: string;
+  /** `ls-remote` (the remote itself answered) or `clone` (the host's clean clone of it). */
+  readonly source: string;
+  readonly filedPin: ExecPin;
+  /** The pin of the tree now — a clean checkout of `base` — which Run begins on. */
+  readonly pin: ExecPin;
 }
 
 /**
@@ -444,6 +463,13 @@ export type ExecFeedEvent =
  * What Run started. Main runs it headless: no window opens a terminal for it, and its status and
  * output are read from the request (`exec.status`, `exec.follow`).
  */
+/**
+ * What Run answered: what started, or why nothing did. `recheck`: the tree changed between the
+ * preview and the click, so nothing began and nothing was refused, and the window checks it again —
+ * the new preview says whether it will run (a re-pin) or is refused.
+ */
+export type ExecRunResult = TerminalResult<ExecStarted> | { readonly ok: false; readonly error: string; readonly recheck: true };
+
 export interface ExecStarted {
   readonly id: string;
   /** The chain it is the first step of, when Run approved a chain. */
@@ -493,7 +519,7 @@ export interface ExecBridge {
    * `preview` is that preview's `nonce`: anything but the request's latest is answered with an error
    * and nothing runs.
    */
-  run(id: string, shown: { readonly hostDir: string; readonly program?: string; readonly preview: string }): Promise<TerminalResult<ExecStarted>>;
+  run(id: string, shown: { readonly hostDir: string; readonly program?: string; readonly preview: string }): Promise<ExecRunResult>;
   /** Request `id`'s whole log (its last 8 MiB), read by main from the path main names: *Open full log*. */
   log(id: string): Promise<TerminalResult<ExecLog>>;
   /** What Run would do for chain `id` now: every step. Changes nothing. */

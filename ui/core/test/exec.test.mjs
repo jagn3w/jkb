@@ -169,6 +169,10 @@ test("a request decodes, and a malformed one says why", () => {
   assert.equal(decodeExecView({ ...view, argv: [] }).ok, false);
   assert.equal(decodeExecView({ ...view, id: "3" }).ok, false);
   assert.equal(decodeExecView({ ...view, pin: { head: 1 } }).ok, false);
+  // A re-pinned request: its filed pin and the base it ran on are held to their types.
+  assert.equal(decodeExecView({ ...view, filed_pin: { head: "a".repeat(40), changes: "b".repeat(64) }, repin_base: "c".repeat(40) }).ok, true);
+  assert.equal(decodeExecView({ ...view, filed_pin: { head: 1 } }).ok, false);
+  assert.equal(decodeExecView({ ...view, repin_base: 7 }).ok, false);
 });
 
 test("a landing decodes with its kind and land, a row without them is a run request, and only a run request waits on the operator", () => {

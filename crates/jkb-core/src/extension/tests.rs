@@ -393,8 +393,10 @@ fn the_autonomy_tables_and_their_entity_are_execs() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("jkb.db");
-    drop(Db::open(&path).unwrap());
-    let conn = crate::db::open(&path, &registry).unwrap();
+    // Built without exec, whose migration history would refuse the open before its rows do: the
+    // frozen legacy sequence made the table, so a nudge can be in it all the same.
+    let without_exec: &[&'static Extension] = &[&crate::claude_session::EXTENSION];
+    let conn = crate::db::open(&path, &Registry::new(without_exec).unwrap()).unwrap();
     conn.execute(
         "INSERT INTO autonomy_nudges (session, epoch, created_at, idle_since, fingerprint, \
          ready_count) VALUES ('s', 1, 1, 1, ?1, 1)",
@@ -402,7 +404,7 @@ fn the_autonomy_tables_and_their_entity_are_execs() {
     )
     .unwrap();
     drop(conn);
-    let message = open_err(&path, &[&crate::claude_session::EXTENSION]);
+    let message = open_err(&path, without_exec);
     assert!(
         message.contains("table `autonomy_nudges` holds rows"),
         "{message}"

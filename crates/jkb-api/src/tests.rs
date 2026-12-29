@@ -1006,6 +1006,7 @@ pub(crate) fn samples() -> Vec<Request> {
         Request::ExecBegin {
             id: "exec-1".into(),
             recomputed_pin: None,
+            repin_base: None,
             runner: "r".into(),
         },
         Request::ExecDecline {

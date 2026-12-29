@@ -322,6 +322,14 @@ function RunRow({ request, onOpen, unseen = false }: { readonly request: ExecVie
           <Explained text={EXPLAIN.requests.status(request)} focusable={false}>
             {status.text}
           </Explained>
+          {request.repin_base !== undefined && (
+            <>
+              {" · "}
+              <Explained text={EXPLAIN.requests.repinned} focusable={false}>
+                re-pinned
+              </Explained>
+            </>
+          )}
         </span>
         {took !== undefined && (
           <span className="muted history-took">
@@ -1106,6 +1114,9 @@ export function ReviewRun({
         GATE.release(request.id);
         setBusy(false);
         setSaid(r.error);
+        // The tree moved between the preview and the click: nothing began and nothing was refused,
+        // and the preview computed again says what becomes of it.
+        if ("recheck" in r) void check();
       }
       requests.reload();
     })();
@@ -1326,6 +1337,15 @@ function Preview({
     <div className="request-preview">
       {verdict?.state === "changed" && <p className="request-verdict" role="alert">{escapeArg(verdict.message)}</p>}
       {verdict?.state === "no_repo" && <p className="muted">{NOT_IN_A_REPOSITORY}</p>}
+      {preview.repin !== undefined && (
+        <p className="request-repin" role="status">
+          <strong>
+            <Explained text={EXPLAIN.requests.repin}>Re-pinned.</Explained>
+          </strong>{" "}
+          Asked from the files at <code>{preview.repin.filedPin.head.slice(0, 12)}</code>; they are now an exact copy of the checked main-branch
+          commit <code>{preview.repin.base.slice(0, 12)}</code>, so nothing in them is unreviewed. Run runs it on these files.
+        </p>
+      )}
       {preview.problem !== undefined && verdict?.state !== "changed" && <p className="request-verdict" role="alert">{escapeArg(preview.problem)}</p>}
       {said !== undefined && (
         <p className={said.warn ? "request-unverified" : "muted"} role={said.warn ? "alert" : "status"}>

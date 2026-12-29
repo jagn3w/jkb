@@ -243,7 +243,9 @@ fn the_operator_declines_a_pending_landing_and_nothing_runs_it_app_side() {
     let db = open();
     let r = file(&db, "jkb", T0).unwrap();
     let e = db
-        .write_txn("t", move |c, m| begin(c, m, r.id, None, "app", T0 + 1))
+        .write_txn("t", move |c, m| {
+            begin(c, m, r.id, None, None, "app", T0 + 1)
+        })
         .unwrap_err();
     assert!(
         is_invalid(&e) && e.to_string().contains("land runner"),
@@ -345,6 +347,7 @@ fn only_a_land_runner_reports_on_a_landing_and_never_on_a_run_request() {
             c,
             m,
             run.id,
+            None,
             None,
             "land@box#b1",
             T0 + 6

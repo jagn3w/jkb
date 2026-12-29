@@ -21,6 +21,12 @@ pub const NOT_AN_INSTRUCTION: &str =
 
 pub use jkb_types::exec::escape;
 
+/// A standalone request's `tree_changed` refusal, in the message's words: the tree is not the one it
+/// was filed from, nor the one change a request survives, and the session can ask again.
+pub const TREE_CHANGED_WORDS: &str = "tree changed: its directory is no longer the tree it was \
+     filed from, and is not a clean checkout of the verified base either (the one tree change a \
+     request survives, as after a pull of the default branch); ask again from the tree as it is now";
+
 /// What became of the request, in the message's words.
 fn state_words(row: &ExecRow) -> String {
     let note = || escape(row.note.as_deref().unwrap_or(""), false);
@@ -40,6 +46,8 @@ fn state_words(row: &ExecRow) -> String {
         ExecState::Refused => format!(
             "refused: {}",
             match row.refuse_reason {
+                // A chain step is never re-pinned, so it has no "clean checkout" to fall short of.
+                Some(RefuseReason::TreeChanged) if row.chain.is_none() => TREE_CHANGED_WORDS,
                 Some(RefuseReason::TreeChanged) => "tree changed",
                 Some(RefuseReason::AuditRefused) => "audit refused",
                 Some(RefuseReason::DirGone) | None => "directory gone",
@@ -129,6 +137,10 @@ pub fn delivery_text(row: &ExecRow, output: Option<&Output>, delivery: &Delivery
     );
     if let Some(p) = log {
         let _ = write!(about, " · log: {}", escape(p, false));
+    }
+    if let Some(line) = repin_line(row) {
+        about.push('\n');
+        about.push_str(&line);
     }
     if let Some(land) = landing_lines(row) {
         about.push('\n');
@@ -317,6 +329,22 @@ pub fn chain_delivery_text(
         }
         kept -= 1;
     }
+}
+
+/// The line a re-pinned run carries ([`ExecRow::repin_base`]): the `HEAD` label it was filed at, and
+/// the verified base it ran on instead. `None` for a request that was not re-pinned.
+fn repin_line(row: &ExecRow) -> Option<String> {
+    let base = row.repin_base.as_deref()?;
+    let filed = row
+        .filed_pin
+        .as_ref()
+        .map_or("an unrecorded pin", |p| p.head.as_str());
+    Some(format!(
+        "re-pinned: filed at HEAD {}, its tree changed, and it ran on a clean checkout of the \
+         verified base {}",
+        escape(filed, false),
+        escape(base, false)
+    ))
 }
 
 /// What a landing's message says beyond a run request's: what it landed where, the queue's outcome and

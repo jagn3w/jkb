@@ -1155,6 +1155,17 @@ fn print_view(v: &ExecView, out: &mut dyn Write) -> Result<()> {
         Some(p) => writeln!(out, "pin      {} + {}", p.head, p.changes)?,
         None => writeln!(out, "pin      none (the directory is in no repository)")?,
     }
+    // A request re-pinned at Run: `pin` is the one it ran on, and the one it was filed with is kept.
+    if let Some(p) = &v.filed_pin {
+        writeln!(out, "filed pin {} + {}", p.head, p.changes)?;
+    }
+    if let Some(base) = &v.repin_base {
+        writeln!(
+            out,
+            "re-pinned onto verified {base}: its tree changed after it was filed, and it ran on a \
+             clean checkout of that base"
+        )?;
+    }
     writeln!(out, "timeout  {}s", v.timeout_ms / 1000)?;
     if let Some(r) = &v.refuse_reason {
         writeln!(out, "refused  {r}")?;

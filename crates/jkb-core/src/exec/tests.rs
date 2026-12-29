@@ -54,8 +54,21 @@ fn req(db: &Db, r: &Requester, a: &Ask, now: i64) -> Requested {
 }
 
 fn try_begin(db: &Db, id: i64, p: Option<TreePin>, runner: &str, now: i64) -> crate::Result<Begun> {
-    let runner = runner.to_owned();
-    db.write_txn("t", move |c, m| begin(c, m, id, p.as_ref(), &runner, now))
+    try_repin(db, id, p, None, runner, now)
+}
+
+fn try_repin(
+    db: &Db,
+    id: i64,
+    p: Option<TreePin>,
+    base: Option<&str>,
+    runner: &str,
+    now: i64,
+) -> crate::Result<Begun> {
+    let (runner, base) = (runner.to_owned(), base.map(str::to_owned));
+    db.write_txn("t", move |c, m| {
+        begin(c, m, id, p.as_ref(), base.as_deref(), &runner, now)
+    })
 }
 
 fn try_finish(
@@ -248,6 +261,332 @@ fn a_changed_pin_refuses_the_request_for_good() {
     let msgs = messages(&db, id);
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].1["refuse_reason"], "tree_changed");
+}
+
+/// A clean checkout of base `sha`: the pin `jkb exec pin --commit <sha>` answers, labelled with it.
+fn checkout_of(sha: &str, n: u8) -> TreePin {
+    TreePin {
+        head: sha.to_owned(),
+        changes: format!("{n:02x}").repeat(32),
+    }
+}
+
+const BASE: &str = "c8aece5c00000000000000000000000000000000";
+
+#[test]
+fn a_tree_that_is_a_clean_checkout_of_the_verified_base_is_re_pinned_and_runs() {
+    let db = Db::open_in_memory().unwrap();
+    let id = req(
+        &db,
+        &who("s1"),
+        &ask(&["jkb", "workflow"], Some(pin(1))),
+        T0,
+    )
+    .row
+    .id;
+    let onto = checkout_of(BASE, 9);
+    let Begun::Running(r) =
+        try_repin(&db, id, Some(onto.clone()), Some(BASE), "app", T0 + 1).unwrap()
+    else {
+        panic!("a re-pin onto the verified base did not run")
+    };
+    assert_eq!(r.state, ExecState::Running);
+    assert_eq!(r.runner.as_deref(), Some("app"));
+    assert_eq!(
+        r.ask.pin.as_ref(),
+        Some(&onto),
+        "it runs on the pin it was re-pinned onto"
+    );
+    assert_eq!(r.filed_pin, Some(pin(1)), "the filed pin is kept beside it");
+    assert_eq!(r.repin_base.as_deref(), Some(BASE));
+    assert_eq!(row(&db, id), r, "as stored");
+    // The re-pin is audited by the move's own entry: the filed pin before, the base's after.
+    let (before, after): (String, String) = db
+        .read(move |c| {
+            Ok(c.query_row(
+                "SELECT before, after FROM changelog WHERE entity_type = 'exec_requests' \
+                   AND entity_id = ?1 AND op = 'update'",
+                [id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    let json = |t: &str| serde_json::from_str::<serde_json::Value>(t).unwrap();
+    assert_eq!(json(&before)["pin_head"], pin(1).head);
+    assert_eq!(json(&before)["pin_changes"], pin(1).changes);
+    assert_eq!(json(&before)["state"], "pending");
+    assert_eq!(json(&after)["pin_head"], BASE);
+    assert_eq!(json(&after)["pin_changes"], onto.changes);
+    assert_eq!(json(&after)["state"], "running");
+    // It ran once: a second begin, re-pin or not, is stale.
+    assert!(is_stale(
+        &try_repin(&db, id, Some(onto), Some(BASE), "app", T0 + 2).unwrap_err()
+    ));
+
+    // Its result names the label it was filed at and the base it ran on.
+    db.write_txn("t", move |c, m| {
+        finish(
+            c,
+            m,
+            id,
+            &Finished {
+                runner: "app",
+                outcome: Outcome::Exited,
+                exit_status: Some(0),
+                tail: b"",
+                total_bytes: 0,
+                log_path: None,
+            },
+            T0 + 3,
+        )
+    })
+    .unwrap();
+    let text = super::delivery_text(&row(&db, id), None, &delivery());
+    let line = text.lines().nth(2).unwrap();
+    assert_eq!(
+        line,
+        format!(
+            "re-pinned: filed at HEAD {}, its tree changed, and it ran on a clean checkout of the \
+             verified base {BASE}",
+            pin(1).head
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_re_pin_the_request_cannot_take_is_an_error_that_consumes_nothing() {
+    let db = Db::open_in_memory().unwrap();
+    let id = req(&db, &who("s1"), &ask(&["make"], Some(pin(1))), T0)
+        .row
+        .id;
+    let pending = |db: &Db| row(db, id).state == ExecState::Pending;
+    // The pin given is not labelled with the base: not a clean checkout of it.
+    let e = try_repin(&db, id, Some(pin(2)), Some(BASE), "app", T0 + 1).unwrap_err();
+    assert!(is_invalid(&e), "{e:?}");
+    assert!(pending(&db));
+    // The request's own pin needs no re-pin.
+    let e = try_repin(&db, id, Some(pin(1)), Some(&pin(1).head), "app", T0 + 1).unwrap_err();
+    assert!(is_invalid(&e), "{e:?}");
+    assert!(pending(&db));
+    // No pin to re-pin onto.
+    let e = try_repin(&db, id, None, Some(BASE), "app", T0 + 1).unwrap_err();
+    assert!(is_invalid(&e), "{e:?}");
+    assert!(pending(&db));
+    // A malformed base.
+    let e = try_repin(
+        &db,
+        id,
+        Some(checkout_of(BASE, 9)),
+        Some("HEAD"),
+        "app",
+        T0 + 1,
+    )
+    .unwrap_err();
+    assert!(is_invalid(&e), "{e:?}");
+    assert!(pending(&db));
+    // A request filed with no pin has nothing to re-pin.
+    let none = req(&db, &who("s1"), &ask(&["ls"], None), T0).row.id;
+    let e = try_repin(
+        &db,
+        none,
+        Some(checkout_of(BASE, 9)),
+        Some(BASE),
+        "app",
+        T0 + 1,
+    )
+    .unwrap_err();
+    assert!(is_invalid(&e), "{e:?}");
+    assert_eq!(row(&db, none).state, ExecState::Pending);
+    // Nothing was published either: every refusal above was before any move.
+    assert!(messages(&db, id).is_empty());
+    // And with none of it, the request still begins as ever.
+    assert!(matches!(
+        try_begin(&db, id, Some(pin(1)), "app", T0 + 2).unwrap(),
+        Begun::Running(_)
+    ));
+}
+
+#[test]
+fn the_schema_holds_a_re_pin_to_its_shape() {
+    let db = Db::open_in_memory().unwrap();
+    let id = req(&db, &who("s1"), &ask(&["make"], Some(pin(1))), T0)
+        .row
+        .id;
+    let raw = |db: &Db, sql: &str| {
+        let sql = sql.replace("?1", &id.to_string());
+        db.write_txn("t", move |c, _| Ok(c.execute_batch(&sql)?))
+    };
+    let refused = |r: crate::Result<()>, what: &str| {
+        let e = r.expect_err(what);
+        assert!(e.to_string().contains("exec repin"), "{what}: {e}");
+    };
+    let record = "INSERT INTO exec_output (request_id, filed_pin_head, filed_pin_changes, \
+                    repin_base) SELECT id, pin_head, pin_changes, \
+                    'c8aece5c00000000000000000000000000000000' FROM exec_requests WHERE id = ?1;";
+    let begun_onto_base = "UPDATE exec_requests SET state = 'running', runner = 'app', \
+                             started_at = 1, pin_head = 'c8aece5c00000000000000000000000000000000' \
+                           WHERE id = ?1;";
+    // A pinned standalone request's pin never changes on its own: not while pending, not with no
+    // re-pin recorded.
+    refused(
+        raw(
+            &db,
+            "UPDATE exec_requests SET pin_changes = '00' || substr(pin_changes, 3) WHERE id = ?1",
+        ),
+        "a pin changed while pending",
+    );
+    refused(
+        raw(&db, begun_onto_base),
+        "a pin changed with no re-pin recorded",
+    );
+    // With one recorded, still not while it stays pending, nor onto a pin not labelled with the base.
+    refused(
+        raw(
+            &db,
+            &format!(
+                "{record} UPDATE exec_requests SET \
+                   pin_head = 'c8aece5c00000000000000000000000000000000' WHERE id = ?1;"
+            ),
+        ),
+        "a re-pin that stays pending",
+    );
+    refused(
+        raw(
+            &db,
+            &format!(
+                "{record} UPDATE exec_requests SET state = 'running', runner = 'app', \
+                   started_at = 1, pin_changes = '00' || substr(pin_changes, 3) WHERE id = ?1;"
+            ),
+        ),
+        "a re-pin not onto its base",
+    );
+    // A re-pin is recorded whole, and for the pin the request holds.
+    refused(
+        raw(
+            &db,
+            "INSERT INTO exec_output (request_id, repin_base) \
+               VALUES (?1, 'c8aece5c00000000000000000000000000000000');",
+        ),
+        "half a re-pin",
+    );
+    refused(
+        raw(
+            &db,
+            "INSERT INTO exec_output (request_id, filed_pin_head, filed_pin_changes, repin_base) \
+               SELECT id, pin_head, substr(pin_changes, 3) || '00', \
+                 'c8aece5c00000000000000000000000000000000' FROM exec_requests WHERE id = ?1;",
+        ),
+        "a re-pin of a pin the request was not filed with",
+    );
+    assert_eq!(row(&db, id).state, ExecState::Pending);
+    assert_eq!(
+        row(&db, id).repin_base,
+        None,
+        "every refusal took its record with it"
+    );
+    // The whole re-pin, written by hand, is what `begin` writes: the schema lets it through.
+    raw(&db, &format!("{record} {begun_onto_base}")).unwrap();
+    assert_eq!(row(&db, id).repin_base.as_deref(), Some(BASE));
+}
+
+#[test]
+fn the_schema_holds_a_recorded_re_pin_and_never_adds_one_to_a_run() {
+    let db = Db::open_in_memory().unwrap();
+    let refused = |r: crate::Result<()>, what: &str| {
+        let e = r.expect_err(what);
+        assert!(e.to_string().contains("exec repin"), "{what}: {e}");
+    };
+    // On a request `begin` re-pinned: the re-pin never changes, and the pin it ran on stays.
+    let other = req(&db, &who("s1"), &ask(&["make"], Some(pin(1))), T0)
+        .row
+        .id;
+    try_repin(
+        &db,
+        other,
+        Some(checkout_of(BASE, 9)),
+        Some(BASE),
+        "app",
+        T0 + 1,
+    )
+    .unwrap();
+    let raw_other = |sql: &str| {
+        let sql = sql.replace("?1", &other.to_string());
+        db.write_txn("t", move |c, _| Ok(c.execute_batch(&sql)?))
+    };
+    for (sql, what) in [
+        (
+            "UPDATE exec_output SET repin_base = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' \
+               WHERE request_id = ?1",
+            "re-setting the base",
+        ),
+        (
+            "UPDATE exec_output SET filed_pin_head = NULL, filed_pin_changes = NULL, \
+               repin_base = NULL WHERE request_id = ?1",
+            "clearing the re-pin",
+        ),
+        (
+            "UPDATE exec_requests SET pin_changes = '00' || substr(pin_changes, 3) WHERE id = ?1",
+            "changing the pin it ran on",
+        ),
+    ] {
+        refused(raw_other(sql), what);
+    }
+    assert_eq!(row(&db, other).repin_base.as_deref(), Some(BASE));
+    assert_eq!(row(&db, other).filed_pin, Some(pin(1)));
+
+    // A run that began without one is never given one afterwards.
+    let plain = req(&db, &who("s1"), &ask(&["make"], Some(pin(1))), T0)
+        .row
+        .id;
+    try_begin(&db, plain, Some(pin(1)), "app", T0 + 1).unwrap();
+    let e = db
+        .write_txn("t", move |c, _| {
+            Ok(c.execute(
+                "UPDATE exec_output SET filed_pin_head = ?2, filed_pin_changes = ?3, \
+                   repin_base = ?4 WHERE request_id = ?1",
+                rusqlite::params![plain, pin(1).head, pin(1).changes, BASE],
+            )?)
+        })
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("never on a run already under way"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_standalone_tree_changed_refusal_says_what_would_have_survived_and_a_step_s_does_not() {
+    let db = Db::open_in_memory().unwrap();
+    let id = req(&db, &who("s1"), &ask(&["make"], Some(pin(1))), T0)
+        .row
+        .id;
+    let Begun::Refused(r) = try_begin(&db, id, Some(pin(2)), "app", T0 + 1).unwrap() else {
+        panic!("a different tree ran")
+    };
+    let text = super::delivery_text(&r, None, &delivery());
+    let head = text.lines().next().unwrap();
+    for said in [
+        "no longer the tree it was filed from",
+        "not a clean checkout of the verified base",
+        "ask again from the tree as it is now",
+    ] {
+        assert!(head.contains(said), "{head}");
+    }
+    let mut step = r;
+    step.chain = Some(super::ChainLink {
+        id: 1,
+        pos: 2,
+        pin_mode: super::PinMode::Filed,
+    });
+    let text = super::delivery_text(&step, None, &delivery());
+    assert!(
+        text.lines()
+            .next()
+            .unwrap()
+            .ends_with("refused: tree changed: run the gate the sandbox cannot"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1440,7 +1779,7 @@ fn the_message_says_what_became_of_the_request() {
         format!("{head} declined: ask for the gate\\u{{000a}}only{why}")
     );
     for (reason, said) in [
-        (RefuseReason::TreeChanged, "tree changed"),
+        (RefuseReason::TreeChanged, super::TREE_CHANGED_WORDS),
         (RefuseReason::AuditRefused, "audit refused"),
         (RefuseReason::DirGone, "directory gone"),
     ] {

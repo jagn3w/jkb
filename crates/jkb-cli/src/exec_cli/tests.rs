@@ -9,7 +9,9 @@ use jkb_api::{Backend, LocalBackend, Request, Response};
 use jkb_core::exec::{self, Ask, ExecTarget, Finished, Outcome, RefuseReason, Requester};
 use jkb_core::Db;
 
-use super::{check_visible, escape_for_terminal, exit_code, parse_timeout, wait, TargetArg};
+use super::{
+    check_visible, escape_for_terminal, exit_code, parse_timeout, print_view, wait, TargetArg,
+};
 
 fn requested(db: &Db, argv: &str) -> (i64, ExecView) {
     let argv = argv.to_owned();
@@ -56,7 +58,7 @@ fn ran(db: &Db, id: i64, chunks: &[&[u8]], outcome: Outcome, status: Option<i64>
     let chunks: Vec<Vec<u8>> = chunks.iter().map(|c| c.to_vec()).collect();
     db.write_txn("t", move |c, m| {
         let now = jkb_core::mq::now_ms();
-        exec::begin(c, m, id, None, "app", now)?;
+        exec::begin(c, m, id, None, None, "app", now)?;
         for chunk in &chunks {
             exec::output(c, m, id, "app", chunk, now)?;
         }
@@ -176,7 +178,7 @@ fn output_the_topic_dropped_is_reported_as_a_gap() {
     let (id, view) = requested(&db, "make");
     db.write_txn("t", move |c, m| {
         let now = jkb_core::mq::now_ms();
-        exec::begin(c, m, id, None, "app", now)?;
+        exec::begin(c, m, id, None, None, "app", now)?;
         let chunk = vec![b'x'; exec::MAX_CHUNK_BYTES];
         // Fill the topic, then one more chunk that is dropped.
         while exec::output(c, m, id, "app", &chunk, now)?.0.is_some() {}
@@ -321,7 +323,7 @@ fn began_long_ago(db: &Db, id: i64) {
     db.write_txn("t", move |c, m| {
         let long_ago =
             jkb_core::mq::now_ms() - exec::DEFAULT_TIMEOUT_MS - exec::RUN_GRACE_MS - 60_000;
-        exec::begin(c, m, id, None, "app", long_ago)?;
+        exec::begin(c, m, id, None, None, "app", long_ago)?;
         Ok(())
     })
     .unwrap();
@@ -590,6 +592,7 @@ fn frames_published_through_the_ops_reach_the_waiter_byte_for_byte() {
         .call(Request::ExecBegin {
             id: view.id.clone(),
             recomputed_pin: None,
+            repin_base: None,
             runner: "code-factory:1@boot".into(),
         })
         .unwrap()
@@ -904,5 +907,49 @@ fn a_chain_s_wait_exits_with_the_stopping_step_s_code() {
         exit_code(&chain_view(&db, id).steps[2]),
         Some(super::EXIT_EXPIRED),
         "a step never run has an exit code"
+    );
+}
+
+/// `jkb exec status` names a re-pinned run's filed pin and the verified base it ran on — and says
+/// nothing of either for a request never re-pinned.
+#[test]
+fn status_prints_a_re_pinned_run_s_filed_pin_and_base() {
+    let db = Db::open_in_memory().unwrap();
+    let (_, mut view) = requested(&db, "jkb");
+    let mut plain = Vec::new();
+    print_view(&view, &mut plain).unwrap();
+    let plain = String::from_utf8(plain).unwrap();
+    assert!(
+        !plain.contains("filed pin") && !plain.contains("re-pinned"),
+        "{plain}"
+    );
+    let base = "c8".repeat(20);
+    view.pin = Some(jkb_api::exec::Pin {
+        head: base.clone(),
+        changes: "09".repeat(32),
+    });
+    view.filed_pin = Some(jkb_api::exec::Pin {
+        head: "62".repeat(20),
+        changes: "25".repeat(32),
+    });
+    view.repin_base = Some(base.clone());
+    let mut out = Vec::new();
+    print_view(&view, &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains(&format!("pin      {base} + {}", "09".repeat(32))),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "filed pin {} + {}",
+            "62".repeat(20),
+            "25".repeat(32)
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("re-pinned onto verified {base}")),
+        "{out}"
     );
 }
