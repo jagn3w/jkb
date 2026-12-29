@@ -721,7 +721,8 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
         .trim();
     const chipButton = /<button[^>]*class="chip-pick"[^>]*>([\s\S]*?)<\/button>/.exec(out.chip)[1];
     assert.equal(nameOf(chipButton), "Write the parserstalled 40m", "the chip says its name and state, not the explanations");
-    assert.match(chipButton, /<span class="explained chip-name" aria-describedby="[^"]+">Write the parser<span id/, "the name cuts itself: it is the explained element");
+    assert.match(chipButton, /<span class="explained chip-name"(?: data-[\w-]+="[^"]*")* aria-describedby="[^"]+">Write the parser<span id/, "the name cuts itself: it is the explained element");
+    assert.match(chipButton, /class="explained chip-name" data-morph-land="session:[^"]+"/, "and it is where a link to the session lands");
     const subtabs = nameOf(out.subtabs);
     assert.doesNotMatch(subtabs, /wait on you|you have not opened/, "a sub-tab's name leaves its badge's explanation out");
     assert.match(out.chip, /<span class="explained explained-mark" aria-describedby="[^"]+"><span class="needs-dot" aria-label="needs you"><\/span><span id="[^"]+" class="explain-text" hidden="">This session needs you/, "the dot, explained");
@@ -729,7 +730,8 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
     assert.match(out.failedChip, /<span class="needs-dot" data-tone="failed" aria-label="needs you">/, "a chip whose only mark is a failed run not yet opened: red");
     assert.match(out.chip, /data-ink="stalled"/);
     assert.match(out.chip, /<span class="explained" aria-describedby="[^"]+"><span class="chip-stalled">stalled 40m<\/span><span id="[^"]+" class="explain-text"/, "stalled, explained");
-    assert.doesNotMatch(out.chip, / title=|0f8fad5b/, "no native tooltip, and no uuid");
+    // The link morph's landing key is the one place the uuid may be: an attribute, never shown.
+    assert.doesNotMatch(out.chip.replace(/ data-morph-land="session:[0-9a-f-]+"/, ""), / title=|0f8fad5b/, "no native tooltip, and no uuid");
     assert.doesNotMatch(out.chip, /chip-drop/, "a live chip has no ×");
     assert.match(out.ended, /aria-label="Drop Old from the strip"/, "an ended chip's × drops the chip");
     // The header: one line — name · role summary · branch · "N need you" — then the ⋯ menu. No task
@@ -746,8 +748,9 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
     assert.match(out.header, /aria-label="Session menu">⋯<\/button>/);
     assert.doesNotMatch(out.header, /session-holds|History/);
     // The name says where it came from, on hover; the uuid is only in that card and under Copy id.
-    assert.match(out.header, /<h2><span class="explained session-name" tabindex="0" aria-describedby="[^"]+">Write the parser<span id="[^"]+" class="explain-text" hidden="">Write the parser\. Named after the task it claims, with 2 more/, "the full name, then where it came from");
-    assert.doesNotMatch(out.header, new RegExp(S), "the uuid is under Copy id, not on the page");
+    // The h2 carries the session's key for the link morph (an attribute, never shown).
+    assert.match(out.header, /<h2 data-morph-land="session:[0-9a-f-]+"><span class="explained session-name" tabindex="0" aria-describedby="[^"]+">Write the parser<span id="[^"]+" class="explain-text" hidden="">Write the parser\. Named after the task it claims, with 2 more/, "the full name, then where it came from");
+    assert.doesNotMatch(out.header.replace(/ data-morph-land="session:[0-9a-f-]+"/, ""), new RegExp(S), "the uuid is under Copy id, not on the page");
     assert.match(out.named, /The name you gave this session/);
     assert.doesNotMatch(out.named, /Named after/);
     // Without a reading of the checkout, never one task's branch: how many its claimed tasks are on.

@@ -162,7 +162,7 @@ export function BoardView({
           <ul className="board-cards">
             {unreadable.map((c) => (
               <li key={c.hold.uid} className="task-card">
-                <button type="button" className="link task-card-title" onClick={() => onOpen(c)}>
+                <button type="button" className="link task-card-title" onClick={() => onOpen(c)} data-morph={c.hold.uid}>
                   {c.hold.title}
                 </button>
                 <span className="muted task-card-place">{c.hold.unreadable}</span>

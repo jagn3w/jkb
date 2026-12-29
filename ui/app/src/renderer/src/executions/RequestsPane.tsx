@@ -29,7 +29,7 @@ import {
 
 import type { ExecChainPreview, ExecLog, ExecPreview, ExecStarted, ExecStepPreview } from "../../../shared/bridge";
 import { useNavigation } from "../navigation";
-import { useJump } from "../sessions/jump";
+import { jumpMorph, useJump } from "../sessions/jump";
 import { openRow, railOpens, type Rail } from "../sessions/work";
 import { commandLine, dirTailShown, historyStatus, runDuration } from "./command";
 import { DiffPre, EscapedPre, Segments } from "./Escaped";
@@ -198,13 +198,13 @@ export function NeedsRail({
             const open = (): void => openRow(t, { onDesign, onTask });
             return (
               <li key={t.uid}>
-                <button type="button" className="link" onClick={open}>
+                <button type="button" className="link" onClick={open} data-morph={t.uid}>
                   {t.title}
                 </button>
                 {t.right.kind === "you" && <span className="needs-text">waiting on you: {t.right.what}</span>}
                 {design && (
                   <span className="request-actions">
-                    <button type="button" className="bar-button primary" aria-description={EXPLAIN.sessions.decideDesign} onClick={open}>
+                    <button type="button" className="bar-button primary" data-morph={t.uid} aria-description={EXPLAIN.sessions.decideDesign} onClick={open}>
                       Read &amp; decide
                     </button>
                   </span>
@@ -266,9 +266,9 @@ function RequestCard({ request, session, onReview }: { readonly request: ExecVie
   const [peeking, setPeeking] = useState(false);
   const view = requestView(request, Date.now());
   return (
-    <article className="request-card" aria-label={`Run request ${request.id}`} data-state={request.state}>
+    <article className="request-card" aria-label={`Run request ${request.id}`} data-state={request.state} data-morph={jumpMorph(summary?.jump)}>
       <p className="request-command">
-        <Explained as="code" text={EXPLAIN.full.command(view.argv.map((a) => a.text).join(" "))}>
+        <Explained as="code" text={EXPLAIN.full.command(view.argv.map((a) => a.text).join(" "))} data={{ "data-morph-box": "" }}>
           {commandLine(request.argv, summary)}
         </Explained>
       </p>
@@ -288,7 +288,7 @@ function RequestCard({ request, session, onReview }: { readonly request: ExecVie
             drop below the facts rather than squeezing them into run-together ellipses. */}
         <span className="request-actions">
           {summary?.peek !== undefined && (
-            <button type="button" className="bar-button" aria-expanded={peeking} onClick={() => setPeeking(!peeking)}>
+            <button type="button" className="bar-button" aria-expanded={peeking} onClick={() => setPeeking(!peeking)} data-morph="">
               Peek
             </button>
           )}
@@ -297,7 +297,8 @@ function RequestCard({ request, session, onReview }: { readonly request: ExecVie
               Jump
             </button>
           )}
-          <button type="button" className="bar-button primary" onClick={onReview}>
+          {/* Acts here, and goes nowhere: no morph from the card around it. */}
+          <button type="button" className="bar-button primary" onClick={onReview} data-morph="">
             Review &amp; run
           </button>
         </span>
@@ -1176,7 +1177,13 @@ export function ReviewRun({
         )}
         <span className="spacer" />
         {summary?.jump !== undefined && (
-          <button type="button" className="link" data-leaves onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
+          <button
+            type="button"
+            className="link"
+            data-leaves
+            data-morph={jumpMorph(summary.jump)}
+            onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}
+          >
             Jump
           </button>
         )}

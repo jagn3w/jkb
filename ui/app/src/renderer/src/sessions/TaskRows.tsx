@@ -79,7 +79,7 @@ export function TaskCard({
             p{card.priority}
           </Explained>
         )}
-        <button type="button" className="link task-card-title" onClick={() => onOpen(card)}>
+        <button type="button" className="link task-card-title" onClick={() => onOpen(card)} data-morph={card.hold.uid}>
           {card.hold.title}
         </button>
         <button type="button" className="bar-button task-card-menu" aria-haspopup="menu" aria-label={`Moves for ${card.hold.title}`} aria-description={EXPLAIN.board.menu} onClick={() => onMenu(card)}>
@@ -155,7 +155,7 @@ export function BoardRowView({
           {row.glyph}
         </Explained>
       </span>
-      <button type="button" className="link board-row-title" onClick={() => onOpen(card)}>
+      <button type="button" className="link board-row-title" onClick={() => onOpen(card)} data-morph={card.hold.uid}>
         {/* The title takes the row's free width, up to two lines; the whole of it on hover. */}
         <Explained text={EXPLAIN.full.name(card.hold.title)} focusable={false} className="board-row-name">
           {card.hold.title}
@@ -262,6 +262,7 @@ export function TaskRowView({
   onOpen,
   onGo = onOpen,
   flash = false,
+  land = false,
 }: {
   readonly row: TaskRow;
   readonly selected: boolean;
@@ -270,6 +271,8 @@ export function TaskRowView({
   readonly onGo?: (uid: string) => void;
   /** Highlighted for a moment: a link elsewhere went to it. */
   readonly flash?: boolean;
+  /** Where a link to this task lands (the link morph's `data-morph-land`): the Work page's rows. */
+  readonly land?: boolean;
 }): React.JSX.Element {
   const [held, ...more] = row.blocks;
   return (
@@ -279,7 +282,14 @@ export function TaskRowView({
           {row.glyph}
         </Explained>
       </span>
-      <button type="button" className="link task-title" onClick={() => onOpen(row.uid)} aria-current={selected || undefined}>
+      <button
+        type="button"
+        className="link task-title"
+        onClick={() => onOpen(row.uid)}
+        aria-current={selected || undefined}
+        data-morph={row.uid}
+        data-morph-land={land ? row.uid : undefined}
+      >
         {row.title}
       </button>
       <PhaseBarView bar={row.bar} />
@@ -353,7 +363,7 @@ export function FinishedRows({
       <ul className="finished-rows">
         {rows.map((r) => (
           <li key={r.uid} className="finished-row" data-selected={r.uid === selected || undefined}>
-            <button type="button" className="link finished-title" onClick={() => onOpen(r.uid)}>
+            <button type="button" className="link finished-title" onClick={() => onOpen(r.uid)} data-morph={r.uid}>
               {r.title}
             </button>
             <span className="muted finished-end">

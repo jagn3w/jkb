@@ -28,7 +28,8 @@ const uncommented = (css) => css.replace(/\/\*[\s\S]*?\*\//g, "");
 const parse = (css) => Object.fromEntries([...uncommented(css).matchAll(/(--[a-z0-9-]+):\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]));
 
 const DARK = "@media (prefers-color-scheme: dark)";
-const REDUCED = "@media (prefers-reduced-motion: reduce)";
+/** The Motion setting's rule, after the dark block: its --motion is no colour of either scheme. */
+const REDUCED = ':root[data-motion="reduced"]';
 
 /** The light block (the first :root), the dark block alone, and each scheme as the page sees it. */
 function blocks(css = tokensCss) {

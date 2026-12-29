@@ -47,7 +47,7 @@ function Entry({
   return (
     <li className="approved-entry" data-row={a.row} data-new={fresh ? "true" : undefined}>
       <p className="approved-head">
-        <button type="button" className="link task-link" onClick={() => onTask(a.task.uid)}>
+        <button type="button" className="link task-link" onClick={() => onTask(a.task.uid)} data-morph={a.task.uid}>
           {a.task.title}
         </button>
         {fresh && (

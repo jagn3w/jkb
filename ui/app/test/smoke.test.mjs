@@ -103,7 +103,7 @@ test("the renderer has no Node, only the bridge", opts, async () => {
     process: typeof globalThis.process,
     bridge: Object.keys(window.jkb).sort(),
   }));
-  assert.deepEqual(globals, { require: "undefined", process: "undefined", bridge: ["code", "container", "design", "exec", "hello", "info", "notify", "op", "preview", "sessions", "terminal"] });
+  assert.deepEqual(globals, { require: "undefined", process: "undefined", bridge: ["appearance", "code", "container", "design", "exec", "hello", "info", "notify", "op", "preview", "sessions", "terminal"] });
 });
 
 test("the daemon's status is shown, and an absent daemon reads unreachable", opts, async () => {

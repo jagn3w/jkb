@@ -150,7 +150,7 @@ function Group({
       )}
       <ul className="task-rows">
         {group.rows.map((r) => (
-          <TaskRowView key={r.uid} row={r} selected={r.uid === selected} onOpen={onOpen} {...(going === undefined ? {} : { onGo: going.onGo, flash: going.flash === r.uid })} />
+          <TaskRowView key={r.uid} row={r} selected={r.uid === selected} onOpen={onOpen} land {...(going === undefined ? {} : { onGo: going.onGo, flash: going.flash === r.uid })} />
         ))}
       </ul>
     </div>
@@ -714,7 +714,7 @@ export function WorkPage({
             </summary>
             <ul className="task-rows" aria-label="Earlier work, not held now">
               {earlier.map((r) => (
-                <TaskRowView key={r.uid} row={r} selected={selected === r.uid} onOpen={onSelect} onGo={going.onGo} flash={flash === r.uid} />
+                <TaskRowView key={r.uid} row={r} selected={selected === r.uid} onOpen={onSelect} onGo={going.onGo} flash={flash === r.uid} land />
               ))}
             </ul>
           </details>

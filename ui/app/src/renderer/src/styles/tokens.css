@@ -6,7 +6,8 @@
  * nativeTheme follows): a component names a token, never a colour, and no other sheet holds a hex
  * value (app/test/look-tokens.test.mjs). Hard 2px lines, flat blocks of colour, offset hard shadows
  * with no blur, square corners; Inter for UI with an 800 display weight for headings, JetBrains Mono
- * for code and terminals. Motion only where it explains a change of state, never longer than --motion.
+ * for code and terminals. Motion only where it explains a change of state, never longer than --motion,
+ * and the link morph (--morph-*); both follow the Motion setting (<html data-motion>).
  *
  * Colour carries meaning only, one hue per meaning wherever it appears:
  *   working and APPROVED cyan · waiting for you and PROPOSED yellow · STAGED violet ·
@@ -154,6 +155,13 @@
   /* Motion. */
   --motion: 150ms;
   --ease: cubic-bezier(0.2, 0, 0, 1);
+  /*
+   * The link morph (morph/engine.ts reads these): the box's flight from the link to where its text
+   * lands, the landing's one flash, and how long a jump may take to show a landing before none flies.
+   */
+  --morph-flight: 220ms;
+  --morph-land: 80ms;
+  --morph-wait: 400ms;
 
   /*
    * The three interaction looks (the shell design, "A link and an explanation look different, and
@@ -253,8 +261,11 @@
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  :root {
-    --motion: 0ms;
-  }
+/*
+ * The Motion setting (Appearance…), resolved by the renderer into <html data-motion>: System follows
+ * the OS's reduce-motion setting. Reduced and Off move nothing.
+ */
+:root[data-motion="reduced"],
+:root[data-motion="off"] {
+  --motion: 0ms;
 }

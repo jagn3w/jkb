@@ -1,0 +1,58 @@
+/*
+ * The link morph (morph/engine.ts; the Code Factory design, "Link jumps morph the shared element").
+ *
+ *   .morph-ghost         the box that flies: a flat cyan block in its 2px line (a neon fill is never
+ *                        drawn without it), the link's text in --on-neon. Over everything, terminals
+ *                        included, and never in the way: no pointer reaches it.
+ *   .morph-ghost.echo    its afterimage, trailing a few ms behind: the same block, no shadow, no text.
+ *   [data-morph-landing] the landing while the box is on its way: unseen, still clickable.
+ *   [data-morph-block]   the landing for one flash once the box arrives (and Reduced's only mark):
+ *                        the cyan block with a 2px ring, then a hard cut back. Never a fade, whose
+ *                        middle steps put cyan link text on teal.
+ */
+
+.morph-ghost {
+  position: fixed;
+  z-index: 2147483000;
+  display: grid;
+  align-items: center;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0 var(--space-1);
+  overflow: hidden;
+  contain: strict;
+  pointer-events: none;
+  border: var(--line-width) solid var(--line);
+  border-radius: var(--radius);
+  background: var(--neon-cyan);
+  box-shadow: var(--shadow-sm);
+}
+
+.morph-ghost.echo {
+  box-shadow: none;
+}
+
+.morph-ghost > span {
+  grid-area: 1 / 1;
+  overflow: hidden;
+  line-height: 1.2;
+  color: var(--on-neon);
+  white-space: nowrap;
+  text-overflow: clip;
+  transform-origin: 0 50%;
+}
+
+[data-morph-landing] {
+  opacity: 0 !important;
+}
+
+[data-morph-block],
+[data-morph-block] * {
+  color: var(--on-neon) !important;
+  text-decoration-color: var(--on-neon) !important;
+  background: var(--neon-cyan) !important;
+}
+
+[data-morph-block] {
+  box-shadow: 0 0 0 var(--line-width) var(--line) !important;
+}

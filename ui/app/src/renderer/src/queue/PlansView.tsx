@@ -178,7 +178,7 @@ export function PlansView({
                           onMenu(c);
                         }}
                       >
-                        <button type="button" className="link board-row-title" onClick={() => onOpen(c)}>
+                        <button type="button" className="link board-row-title" onClick={() => onOpen(c)} data-morph={c.hold.uid}>
                           <Explained text={EXPLAIN.full.name(c.hold.title)} focusable={false} className="board-row-name">
                             {c.hold.title}
                           </Explained>

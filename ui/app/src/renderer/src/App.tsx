@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 
 import type { NotifyRecord } from "@jkb/core";
 
+import { AppearanceDialog } from "./appearance/AppearanceDialog";
 import { DaemonStatus } from "./DaemonStatus";
 import { ExplainCard } from "./ExplainCard";
 import { Explained } from "./Explained";
@@ -79,6 +80,10 @@ export function App(): React.JSX.Element {
   // Setup tab's dot and its Container section's dot both draw it (setup/containerNeeds.ts).
   const [need, setNeed] = useState<ContainerNeed | undefined>(undefined);
   const containerNeeds = useMemo<ContainerNeeds>(() => ({ need, report: setNeed }), [need]);
+  // *jkb ▸ Appearance…* (Cmd/Ctrl+,): main asks the window in front to open the dialog.
+  const [appearance, setAppearance] = useState(false);
+  useEffect(() => window.jkb.appearance.onOpen(() => setAppearance(true)), []);
+  const closeAppearance = useCallback(() => setAppearance(false), []);
   // The app's one hover card sits at the root, outside every pane: nothing scrolled or clipped can
   // cut it off (the shell design, "A link and an explanation look different").
   return (
@@ -95,6 +100,7 @@ export function App(): React.JSX.Element {
             </ContainerNeedsContext.Provider>
           </RequestsProvider>
         </NeedsInputProvider>
+        {appearance && <AppearanceDialog onClose={closeAppearance} />}
       </TerminalProvider>
       <ExplainCard />
     </>

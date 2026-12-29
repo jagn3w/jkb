@@ -1205,7 +1205,7 @@ export function SessionHeader({
     <header className="session-header">
       <div className="session-header-line">
         {draft === null ? (
-          <h2>
+          <h2 data-morph-land={`session:${row.session}`}>
             {card === undefined ? (
               <span className="session-name">{name}</span>
             ) : (
@@ -1486,7 +1486,7 @@ export function Chip({
             <span className="needs-dot" data-tone={failed ? "failed" : undefined} aria-label="needs you" />
           </Explained>
         )}
-        <Explained text={EXPLAIN.full.name(name)} focusable={false} className="chip-name">
+        <Explained text={EXPLAIN.full.name(name)} focusable={false} className="chip-name" data={{ "data-morph-land": `session:${row.session}` }}>
           {name}
         </Explained>
         {ink.kind === "stalled" && (

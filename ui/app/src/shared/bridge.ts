@@ -98,7 +98,45 @@ export const BRIDGE_CHANNELS = {
   codeChanges: "jkb:code:changes",
   codeFile: "jkb:code:file",
   codeBranches: "jkb:code:branches",
+  appearanceGet: "jkb:appearance:get",
+  appearanceSet: "jkb:appearance:set",
+  /** main → renderer: the preferences changed (in any window). */
+  appearanceChanged: "jkb:appearance:changed",
+  /** main → renderer: *jkb ▸ Appearance…* was chosen with this window focused. */
+  appearanceOpen: "jkb:appearance:open",
 } as const;
+
+/**
+ * The app's own preferences (*jkb ▸ Appearance…*), kept per machine by main (main/appearance.ts):
+ * the colour scheme, the Motion setting (System follows the OS's reduce-motion setting) and sound.
+ */
+export interface Appearance {
+  readonly scheme: "system" | "light" | "dark";
+  readonly motion: "system" | "on" | "reduced" | "off";
+  /** `volume` is clamped to [0, 1]. */
+  readonly sound: { readonly on: boolean; readonly volume: number };
+}
+
+/** The preferences before any are chosen: follow the system, and no sound. */
+export const DEFAULT_APPEARANCE: Appearance = { scheme: "system", motion: "system", sound: { on: false, volume: 0.5 } };
+
+/** A change to the preferences: only the fields named change. */
+export interface AppearancePatch {
+  readonly scheme?: Appearance["scheme"];
+  readonly motion?: Appearance["motion"];
+  readonly sound?: Partial<Appearance["sound"]>;
+}
+
+/** `window.jkb.appearance`: the app's own preferences, which every window shares. */
+export interface AppearanceBridge {
+  get(): Promise<Appearance>;
+  /** Change them; answers them as main now holds them. Every window hears `onChange`. */
+  set(patch: AppearancePatch): Promise<Appearance>;
+  /** Hear every change, from any window. Returns the unsubscribe. */
+  onChange(listener: (value: Appearance) => void): () => void;
+  /** Hear *jkb ▸ Appearance…* chosen for this window. Returns the unsubscribe. */
+  onOpen(listener: () => void): () => void;
+}
 
 /** What the renderer may know about where it runs. Nothing secret: no token, no token path. */
 export interface AppInfo {
@@ -578,6 +616,8 @@ export interface JkbBridge {
   readonly exec: ExecBridge;
   /** The Code tab's reads. */
   readonly code: CodeBridge;
+  /** The app's own preferences. */
+  readonly appearance: AppearanceBridge;
 }
 
 /** A directory entry, as the file tree shows it. A link says where it leads, and is never listed through. */

@@ -1,7 +1,7 @@
 //! What every Electron smoke shares (D53.2): finding the binary, the skip and where a skip is a
 //! failure, the one launch (a fixed window), a death reported with its reason and crash dumps,
 //! screenshots, and quitting the app within a bound. The smokes (smoke, lifecycle, requests, tasks,
-//! history-lanes, layout) use it; smoke-required.test.mjs pins the skip for each of them, that no
+//! history-lanes, layout, morph) use it; smoke-required.test.mjs pins the skip for each of them, that no
 //! other file launches Electron, and that they run one at a time; electron-death.test.mjs pins the
 //! death report.
 //

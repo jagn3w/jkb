@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useState } from "react";
 
 import type { NotifyRecord } from "@jkb/core";
 
+import { sfx } from "../sound/sfx";
 import { NotifyWatch } from "./watch";
 
 /** The needs-input state every part of the window reads: the tab's dot and the Sessions list's (D53.9). */
@@ -33,8 +34,15 @@ export function NeedsInputProvider({ children }: { readonly children: React.Reac
       onEvent: (listener) => window.jkb.notify.onEvent(listener),
     });
     const refresh = (): void => void watch.read();
-    const publish = (): void =>
+    // The needs-you count rising sounds (sound/sfx.ts), never its first reading.
+    let needed: number | undefined;
+    const publish = (): void => {
+      if (watch.loaded) {
+        if (needed !== undefined && watch.needing.size > needed) sfx.play("needs-you");
+        needed = watch.needing.size;
+      }
       setValue({ records: watch.records, needing: watch.needing, problem: watch.problem, loaded: watch.loaded, refresh });
+    };
     const off = watch.onChange(publish);
     publish();
     void watch.open();

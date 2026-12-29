@@ -1186,6 +1186,33 @@ export const EXPLAIN = {
             : "Unknown: what the Sessions tab knows of this session could not be read, so whether it is working is not known.",
   },
 
+  // ---- Appearance: the app's own preferences (jkb ▸ Appearance…) ----------------------------------
+  appearance: {
+    scheme:
+      "The colours every window of this app draws in. System follows your computer's light or dark setting; Light and Dark keep one whatever it is set to.",
+    schemeChoice: (choice: "system" | "light" | "dark") =>
+      choice === "system"
+        ? "Follow your computer's light or dark setting, and change with it."
+        : choice === "light"
+          ? "Dark text on a paper-coloured ground, whatever your computer is set to."
+          : "Light text on a near-black ground, whatever your computer is set to.",
+    motion:
+      "Whether things move when they change. When a link opens a place showing the same task, design or session, a box carrying its words flies there and flashes once. Nothing ever waits for it: a click or a key ends it at once.",
+    motionChoice: (choice: "system" | "on" | "reduced" | "off", system: "on" | "reduced") =>
+      choice === "system"
+        ? `Follow your computer's reduce-motion setting: ${system === "reduced" ? "it asks for less motion, so this is Reduced now" : "it does not ask for less motion, so this is On now"}.`
+        : choice === "on"
+          ? "A link's box flies to where its words land, and flashes once there."
+          : choice === "reduced"
+            ? "Nothing moves: where a link lands flashes once in place, a change of colour only."
+            : "Nothing moves and nothing flashes: a link jumps at once.",
+    sound:
+      "Quiet sounds made by the app itself: a short chirp when a link's box lands, two notes when a landing succeeds, a low buzz when a run you ran fails, and two pulses when something starts needing you. With the window in the background only the last two play.",
+    volume: "How loud every sound is. It never plays on a keystroke, a hover or a scroll.",
+    sample: "Plays the link sound, then the needs-you sound, at the volume set here.",
+    stored: "Kept on this computer for this app only, and shared by all of its windows. They are not kept in jkb.",
+  },
+
   // ---- Onboard a repository ------------------------------------------------------------------------------
   onboard: {
     action:

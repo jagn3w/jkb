@@ -52,6 +52,7 @@ export function TaskRow({
         style={{ paddingLeft: `calc(var(--space-2) + ${task.depth} * var(--space-3))` }}
         onClick={() => onSelect(task.uid)}
         data-finding-of={finding}
+        data-morph={task.uid}
       >
         {finding !== undefined && (
           <Explained text={EXPLAIN.design.finding} focusable={false}>
@@ -66,11 +67,13 @@ export function TaskRow({
           </span>
         </Explained>
         {muted ? (
-          <Explained text={EXPLAIN.design.dimmedParent} focusable={false} className="task-title">
+          <Explained text={EXPLAIN.design.dimmedParent} focusable={false} className="task-title" data={{ "data-morph-box": "" }}>
             {task.title}
           </Explained>
         ) : (
-          <span className="task-title">{task.title}</span>
+          <span className="task-title" data-morph-box>
+            {task.title}
+          </span>
         )}
         {from !== undefined && <span className="task-from muted">from {from}</span>}
         {task.claimed_by !== null && (
