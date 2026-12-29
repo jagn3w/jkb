@@ -16,6 +16,7 @@ import { times, type DecisionKey, type JournalChip, type SessionName, type SpanS
 import type { Measure } from "./design/measure";
 import type { ExecuteBlock } from "./queue/inFlight";
 import type { WorkFacts } from "./queue/workState";
+import { spanAgo } from "./sessions/span";
 import type { Badge, SubTab } from "./sessions/work";
 import type { ContainerNeed } from "./setup/containerNeeds";
 
@@ -143,6 +144,9 @@ export const EXPLAIN = {
       need === "building"
         ? `The container is being built: ${CONTAINER_NEED[need]} Open Setup's Container section to follow it.`
         : `The container needs you: ${CONTAINER_NEED[need]} Open Setup's Container section to act on it.`,
+    /** The top bar's "jkb · schema N". */
+    schema:
+      "The version of the database layout of the jkb this app talks to, the one running outside the container. It is not this checkout's: when this checkout's code expects a newer one, the app's jkb is behind it.",
   },
 
   // ---- Sessions: the strip and the header --------------------------------------------------------
@@ -174,13 +178,30 @@ export const EXPLAIN = {
           ? "Every open task of it runs that one."
           : `${count(differ.length, "open task follows", "open tasks follow")} other rules: ${differ
               .map((d) => (d.runs === null ? `${d.title} (its strategy cannot be read: ${d.why})` : `${d.title} runs ${d.runs} (${d.why})`))
-              .join("; ")}. Other rules: another strategy than the session's. Click to compare them in Agents & rules.`
+              .join("; ")}. Other rules: another strategy than the session's. Click to compare them in Decisions.`
       } Only tasks it holds now count: not finished ones, nor one only a finished agent worked on.`,
     approved:
-      "Designs this session approved on its own since you last looked, because its strategy lets it. Nothing waited on you. Click to read them, and what changed, in Agents & rules.",
+      "Designs this session approved on its own since you last looked, because its strategy lets it. Nothing waited on you. Click to read them, and what changed, in Decisions.",
     ownStrategy:
-      "The strategy this session's work follows: who approves designs, who lands, and what the reviews must show. Its version is the newest one. Agents & rules says what it lets this session decide alone.",
-    role: "Opens Agents & rules: the role this session acts as, how many helper agents are running now (named by their kind when they are all one kind, like implementers), and the strategy its tasks follow. A helper runs from when it starts until it finishes, and runs again if it is sent more work after that. Helpers that have finished are listed there, folded.",
+      "The strategy this session's work follows: who approves designs, who lands, and what the reviews must show. Its version is the newest one. Click to change it in Settings; Decisions says what it lets this session decide alone.",
+    /** The header's running count: each helper running now, the most recently active first. */
+    running: (
+      entries: readonly { readonly name: string; readonly task: string | null; readonly started_ms: number | null; readonly last_active_ms: number | null; readonly live: boolean }[],
+      now: number,
+    ): string => {
+      // At most a few, so the card stays readable; Agents lists every one.
+      const SHOWN = 5;
+      const ago = (ms: number): string => spanAgo(now - ms);
+      const one = (e: (typeof entries)[number]): string =>
+        `${e.name}${e.task === null ? "" : ` on ${e.task}`}${e.started_ms === null ? "" : `, started ${clock(e.started_ms)}`}${e.last_active_ms === null ? "" : `, last active ${ago(e.last_active_ms)}`}${e.live ? ", in a tool call now" : ""}`;
+      const rest = entries.slice(SHOWN);
+      const quietest = rest.reduce<number | null>((m, e) => (e.last_active_ms !== null && (m === null || e.last_active_ms < m) ? e.last_active_ms : m), null);
+      const more = rest.length === 0 ? "" : `; ${rest.length} more${quietest === null ? "" : `, the quietest last active ${ago(quietest)}`}`;
+      return `Running now, most recently active first: ${entries.slice(0, SHOWN).map(one).join("; ")}${more}. A helper runs until jkb hears it finish; a quiet one is never called finished for its age.`;
+    },
+    lastActivity:
+      "When anything last happened on this session's open tasks, by anyone: a task moved on or back, its status changed, a review round, a claim taken or let go, an agent tied to it. Shown, never judged: nothing is marked stuck by how long ago it was.",
+    role: "Opens Agents: the role this session acts as, and how many helper agents are running now (named by their kind when they are all one kind, like implementers). A helper runs from when it starts until it finishes, and runs again if it is sent more work after that. Helpers that have finished are listed there, folded.",
     /** Where a session's name came from (Rust picks the source; this only says which). */
     name: (n: SessionName, shown: string, landings: readonly { readonly onto: string | null; readonly landed: number; readonly pr: number | null }[] = []) =>
       `${shown}${/[.!?)]$/.test(shown) ? "" : "."} ${nameSource(n)}${n.rung === "work" && landings.length > 0 ? ` ${EXPLAIN.sessions.landedBranches(landings)}` : ""}`,
@@ -191,6 +212,15 @@ export const EXPLAIN = {
     rename: "Gives this session a name of your own, over the one it is given.",
     shellHere: "Opens a login shell in the container, in this session's checkout, in the Shells tab.",
     copyId: "Copies the session's id, which claude --resume takes.",
+    openSettings:
+      "Opens this session's Settings: its strategy, the repositories it applies in, how its landings are checked, and whether it works autonomously. Nothing there changes until you save.",
+    /** What each of the session's own pages holds, on its sub-tab. */
+    subTab: {
+      decisions:
+        "What this session's main agent may decide without asking you and what waits for you, the designs it approved without you, and its tasks that follow other rules.",
+      agents: "The role this session acts as, the agents working for it now, and the ones that have finished.",
+      settings: "This session's strategy, where it applies, how its landings are checked and whether it works autonomously. A change waits until you save it.",
+    } as Readonly<Record<string, string>>,
     autonomy:
       "While this is on, jkb reminds the session to keep queueing work when it has sat idle with ready tasks: never while you or it is mid-turn, never while a subagent or run request runs, at most once every half hour (longer while nothing changes), and at most 24 times a day. The reminder grants nothing: no approval, no landing.",
     autonomyIdle: "How long the session must sit idle, with nothing running, before jkb reminds it: 5 to 240 minutes.",
@@ -251,9 +281,44 @@ export const EXPLAIN = {
       end === "cancelled" ? "Cancelled: this task will not be done." : "Landed: this task's work is in its landing branch.",
     resume: "No agent works on this task now: the session that claimed it has ended. Resume this session and it picks the task up.",
     groupState:
-      'Who is on this group\'s work: the agents working on its tasks, by role ("2 designers on it" when two of one role are), with ← while one is in a tool call. ' +
-      '"no implementer on it" or "no reviewer on it": a task is being built or reviewed, and no agent of this session works on it. ' +
+      'Who is on this group\'s work now: the agents working on its tasks at this moment, by role ("2 designers on it" when two of one role are), with ← while one is in a tool call. Agents that worked on it earlier are in its history. ' +
+      '"no implementer on it" or "no reviewer on it": a task is being built or reviewed, and nobody works on it now. ' +
       '"review round N": how many review rounds are recorded for its tasks.',
+    historyLink: "Opens History on this group's lead task: every agent that worked on it, each review round and each move, with when.",
+    /** A row's time line: the exact times behind it. */
+    time: (at: { readonly step: number | null; readonly touched: number | null; readonly claimed: number | null }) =>
+      `How long this task has been where it is, from the times jkb recorded${at.step === null ? "" : `: it reached this step at ${clock(at.step)}`}${at.touched === null ? "" : `${at.step === null ? ":" : ","} the last thing happened on it at ${clock(at.touched)}`}${at.claimed === null ? "" : `, and it was claimed at ${clock(at.claimed)}`}. Shown, never judged: nothing is marked slow by its age.`,
+    holdsUp: "Open tasks that cannot move until this one is finished: each waits on it. Click one to go to it.",
+    waitsLink: "A task this one waits on: it cannot move until that one is finished. Click it to go to it.",
+    /** A row whose status is ahead of its workflow record. */
+    lag: (step: string) =>
+      `Its status was moved by hand, so jkb's record of its workflow step was not moved with it. The bar shows where its status says it is; its workflow record still says ${step}.`,
+    /** A branch Claude Code made for the agent, with its raw name and where it lands. */
+    adopted: (branch: string, onto: string | null) =>
+      `This work is on a checkout Claude Code made for the agent, not on a named branch ("${branch}"). It lands on ${onto ?? "its staging branch"} like any other.`,
+    inTrunk: (pr: number | null) =>
+      `Its branch is already in the default branch${pr === null ? "" : `, through pull request #${pr}`}, but jkb has not recorded its built tasks as landed: those reviewed, or in review or ready to land. Recording it closes only those, with that as the proof; nothing does it without you.`,
+    recordLanded: "Records this group's built open tasks as landed (not one still being designed or built), with the repository's proof that their branch is already in the default branch. A task put back to work meanwhile is held, not closed.",
+    /** Its number in the ready-to-land list. */
+    position:
+      "Its place in the order these land in: the order the scheduler set when it has one, else the order each reached ready to land, oldest first, which is the order the land runner takes them.",
+    /** Why a ready group waits, from what jkb records. */
+    landingReason: (r: { readonly kind: string; readonly state?: string; readonly by_branch?: string; readonly task?: { readonly title: string }; readonly round?: number; readonly for?: string }) => {
+      switch (r.kind) {
+        case "landing_now":
+          return `Its landing is ${r.state === "running" ? "running" : "queued"}${r.for === undefined ? "" : `, for ${r.for}`}: the land runner merges its reviewed work onto this branch.`;
+        case "slot_held":
+          return `Another branch, ${r.by_branch ?? "another"}, is landing in this repository${r.for === undefined ? "" : `, for ${r.for}`}. A repository lands one branch at a time, so this one waits for that to finish.`;
+        case "waits_on":
+          return `A task of it waits on "${r.task?.title ?? "another task"}", which is not finished yet. It cannot land before that one is.`;
+        case "you":
+          return "Landing it is a decision only you can make under its strategy.";
+        case "review_not_clean":
+          return `"${r.task?.title ?? "A task"}" of this group has had ${r.round ?? 0} review rounds and is not ready to land: its last round found something to fix, or another is owed. Every task of a group needs a clean last round first.`;
+        default:
+          return "Nothing jkb records holds it back: it is next to land when a landing runs.";
+      }
+    },
     phase: (phase: string, workflow: string | null) =>
       `The step this task is at${workflow === null ? "" : ` under its strategy, ${workflow}`}: jkb calls it "${phase}". The bar beside it shows how far along that is.`,
     agentOnIt: "The agent working on this task. ← means it is in a tool call right now.",
@@ -334,7 +399,7 @@ export const EXPLAIN = {
             : "GitHub says its pull request was merged.",
   },
 
-  // ---- Sessions: Agents & rules ----------------------------------------------------------------------
+  // ---- Sessions: Decisions, Agents and Settings -------------------------------------------------------
   agents: {
     toolCall: "← this agent is in a tool call right now.",
     finished:
@@ -403,6 +468,17 @@ export const EXPLAIN = {
     strategyNeedsScope:
       "This strategy was chosen before a strategy named the repositories it applies in, so it lets the coordinator do nothing more. Choose it again with its repositories.",
     reviewGate: "What the reviews must show before the task can land: the last review round found nothing, and an area flagged again and again goes to you.",
+  },
+
+  // ---- Sessions: Settings ----------------------------------------------------------------------------
+  settings: {
+    unsaved:
+      "Changes you made on this page that jkb does not hold yet. Save… shows what they would change before anything is written; Cancel puts every setting back as it is. Leaving the page drops them.",
+    save: "Shows what these changes would do, naming the session, each change, the repositories and the tasks that would stop waiting on you. Nothing is written until you press Apply there.",
+    cancel: "Drops your changes: every setting on this page goes back to what jkb holds now.",
+    apply: "Writes these changes, in order: the strategy, then the landing check, then autonomy. If jkb refuses one, the ones after it are not written and stay on the page as changes, with the reason.",
+    back: "Goes back to your changes without writing anything.",
+    scopeOfDefault: "The app default applies wherever each task's own strategy does, so it names no repository.",
   },
 
   // ---- Sessions: History (and a task's or plan's timeline) --------------------------------------------
@@ -1237,6 +1313,7 @@ export function nameSource(n: SessionName): string {
 
 /** What a sub-tab's badge means, said on the badge itself: every derived count explains itself. */
 export function badgeWords(tab: SubTab, b: Badge): string {
+  if (b.kind === "dot" && tab === "settings") return "You have changed settings on this page that are not saved yet. Save… or Cancel.";
   if (b.kind === "dot") return "A run of this session failed and you have not opened its output. Its row in History, under Runs, has the same dot.";
   const n = b.n;
   switch (tab) {
@@ -1244,6 +1321,8 @@ export function badgeWords(tab: SubTab, b: Badge): string {
       return `${n === 1 ? "1 thing waits" : `${n} things wait`} on you, listed in the rail beside the terminal: run requests to review, tasks whose next step only you can take, and failed runs you have not opened.`;
     case "work":
       return `${n === 1 ? "1 task waits" : `${n} tasks wait`} on a decision only you can make under its strategy: approving its design, or landing it.`;
+    case "decisions":
+      return `${n === 1 ? "1 design" : `${n} designs`} this session approved without you since you last looked, because its strategy lets it. Nothing waited on you.`;
     default:
       return `${n} new here.`;
   }

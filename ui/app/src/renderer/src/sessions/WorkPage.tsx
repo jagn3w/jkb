@@ -1,24 +1,41 @@
 import { useEffect, useRef, useState } from "react";
 
-import { decodeLandTargetSet, decodeTaskDetail, describeArgv, planOps, taskLandTargetOp, type ExecView, type Hold, type SessionCard, type TaskDetail } from "@jkb/core";
+import {
+  decodeCloseMerged,
+  decodeLandTargetSet,
+  decodePrObserved,
+  decodeTaskDetail,
+  describeArgv,
+  planOps,
+  taskCloseMergedOp,
+  taskLandTargetOp,
+  taskPrFactsOp,
+  type ExecView,
+  type Hold,
+  type LandingReason,
+  type SessionCard,
+  type TaskDetail,
+} from "@jkb/core";
 
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { useShowFinished } from "../finished";
 import { ShowFinishedButton } from "../ShowFinished";
+import { spanWords } from "./span";
 import { FinishedRows, TaskRowView } from "./TaskRows";
 import {
   BUCKET_WORDS,
   BUCKETS,
+  branchLabel,
   dropReveal,
   earlierHolds,
   followSelection,
-  frameBranches,
   historyWords,
   offerTasks,
   visibleBranches,
   PHASE_WORDS,
   phaseBar,
+  readBranches,
   revealKey,
   revealOf,
   stagingFrame,
@@ -35,14 +52,78 @@ import {
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
-function Group({ group, selected, onOpen }: { readonly group: WorkGroup; readonly selected: string | undefined; readonly onOpen: (uid: string) => void }): React.JSX.Element {
+/** How a link in the tree goes to a task, and which row a link just went to. */
+interface Going {
+  readonly onGo: (uid: string) => void;
+  readonly flash: string | undefined;
+  readonly onTimeline: (uid: string) => void;
+}
+
+/**
+ * Record a group's open tasks as landed, the operator's action on "already in main": for each, what
+ * its landing history says now (`task.pr_facts`), then `task.close_merged` with the repository's proof.
+ * A task jkb holds back (put back to work meanwhile) says why.
+ */
+function RecordLanded({ group }: { readonly group: WorkGroup }): React.JSX.Element {
+  const [state, setState] = useState<{ readonly busy: boolean; readonly said?: string }>({ busy: false });
+  const proof = group.inTrunk ?? null;
+  // Only the tasks the proof names: each open and built itself, never a member not yet built.
+  const uids = proof?.tasks ?? [];
+  const take = async (): Promise<void> => {
+    setState({ busy: true });
+    const held: string[] = [];
+    for (const uid of uids) {
+      const facts = decodePrObserved(await window.jkb.op(taskPrFactsOp(uid)));
+      if (!facts.ok) {
+        setState({ busy: false, said: facts.error.message });
+        return;
+      }
+      const r = decodeCloseMerged(await window.jkb.op(taskCloseMergedOp(uid, facts.value, proof?.pr ?? facts.value.pr, proof?.commit ?? null)));
+      if (!r.ok) {
+        setState({ busy: false, said: r.error.message });
+        return;
+      }
+      if (r.value !== null) held.push(r.value);
+    }
+    setState({ busy: false, ...(held.length === 0 ? {} : { said: held.join("; ") }) });
+  };
+  return (
+    <>
+      {" "}
+      <button type="button" className="bar-button" aria-description={EXPLAIN.work.recordLanded} disabled={state.busy || uids.length === 0} onClick={() => void take()}>
+        Record as landed
+      </button>
+      {state.said !== undefined && <span className="error">{` ${state.said}`}</span>}
+    </>
+  );
+}
+
+function Group({
+  group,
+  onto,
+  selected,
+  onOpen,
+  going,
+}: {
+  readonly group: WorkGroup;
+  /** Where it lands, for an adopted checkout's hover. */
+  readonly onto: string | null;
+  readonly selected: string | undefined;
+  readonly onOpen: (uid: string) => void;
+  readonly going?: Going;
+}): React.JSX.Element {
+  const label = group.branch === null ? undefined : branchLabel(group.branch);
+  const lead = group.lead ?? group.rows[0]?.uid;
+  const inTrunk = group.inTrunk ?? null;
   return (
     <div className="work-group">
       <p className="work-group-head">
-        {group.branch === null ? (
+        {group.branch === null || label === undefined ? (
           <span className="muted">
             <Explained text={EXPLAIN.work.noBranch}>no branch recorded</Explained>
           </span>
+        ) : label.adopted ? (
+          <Explained text={EXPLAIN.work.adopted(group.branch, onto)}>{label.text}</Explained>
         ) : (
           <code>{group.branch}</code>
         )}
@@ -52,14 +133,71 @@ function Group({ group, selected, onOpen }: { readonly group: WorkGroup; readonl
             <Explained text={EXPLAIN.work.groupState}>{group.state}</Explained>
           </span>
         )}
+        {going !== undefined && lead !== undefined && (
+          <span className="muted">
+            {" · "}
+            <button type="button" className="link" aria-description={EXPLAIN.work.historyLink} onClick={() => going.onTimeline(lead)}>
+              history
+            </button>
+          </span>
+        )}
       </p>
+      {inTrunk !== null && (
+        <p className="work-in-trunk">
+          <Explained text={EXPLAIN.work.inTrunk(inTrunk.pr)}>{`its branch is already in ${inTrunk.trunk ?? "the default branch"}${inTrunk.pr === null ? "" : ` (PR #${inTrunk.pr})`}, but jkb has not recorded it as landed`}</Explained>
+          <RecordLanded group={group} />
+        </p>
+      )}
       <ul className="task-rows">
         {group.rows.map((r) => (
-          <TaskRowView key={r.uid} row={r} selected={r.uid === selected} onOpen={onOpen} />
+          <TaskRowView key={r.uid} row={r} selected={r.uid === selected} onOpen={onOpen} {...(going === undefined ? {} : { onGo: going.onGo, flash: going.flash === r.uid })} />
         ))}
       </ul>
     </div>
   );
+}
+
+/** Why a numbered ready group waits, in a few words; its hover says it whole. */
+function reasonWords(r: LandingReason, now: number): string {
+  switch (r.kind) {
+    case "landing_now":
+      return `${r.state === "running" ? "landing now" : "landing queued"}, for ${spanWords(now - r.since_ms)}`;
+    case "slot_held":
+      return `waiting for the landing slot: ${r.by_branch} is landing`;
+    case "waits_on":
+      return `waits on ${r.task.title}`;
+    case "you":
+      return "waiting on you";
+    case "review_not_clean":
+      return `its last review round is not clean (round ${r.round})`;
+    case "next":
+      return "next";
+  }
+}
+
+/** Why a numbered ready group waits: its words, with the task it waits on as a link. */
+function ReasonView({ reason: r, now, onGo }: { readonly reason: LandingReason; readonly now: number; readonly onGo: (uid: string) => void }): React.JSX.Element {
+  if (r.kind === "waits_on") {
+    const task = r.task;
+    return (
+      <span className="muted">
+        <Explained text={EXPLAIN.work.landingReason(reasonFacts(r, now))}>waits on</Explained>{" "}
+        <button type="button" className="link task-link" aria-description={EXPLAIN.work.waitsLink} onClick={() => onGo(task.uid)}>
+          {task.title}
+        </button>
+      </span>
+    );
+  }
+  return (
+    <Explained text={EXPLAIN.work.landingReason(reasonFacts(r, now))} className={r.kind === "you" ? "needs-text" : "muted"}>
+      {reasonWords(r, now)}
+    </Explained>
+  );
+}
+
+/** A reason as its hover says it: with its time in words. */
+function reasonFacts(r: LandingReason, now: number): LandingReason & { readonly for?: string } {
+  return r.kind === "landing_now" || r.kind === "slot_held" ? { ...r, for: spanWords(now - r.since_ms) } : r;
 }
 
 /** A task's detail beside the tree: its phase path with the current step marked, its review findings, and its links. */
@@ -68,7 +206,8 @@ function TaskDetailView({
   onDesign,
   onTimeline,
 }: {
-  readonly hold: Hold;
+  /** The task: a hold of the session, or a task one of its rows names (what it waits on or holds up). */
+  readonly hold: Pick<Hold, "uid" | "title"> & Partial<Hold>;
   readonly onDesign: (uid: string) => void;
   readonly onTimeline: (uid: string) => void;
 }): React.JSX.Element {
@@ -84,7 +223,7 @@ function TaskDetailView({
     };
   }, [hold.uid]);
   const shown = detail?.uid === hold.uid ? detail : undefined;
-  const bar = phaseBar(hold.strategy?.phases, hold.phase);
+  const bar = phaseBar(hold.strategy?.phases, hold.phase ?? null);
   return (
     <aside className="work-detail" aria-label="Task">
       <h3>{hold.title}</h3>
@@ -109,7 +248,7 @@ function TaskDetailView({
       ) : "failed" in shown ? (
         <p className="muted">Cannot read the task: {shown.failed}</p>
       ) : shown.value.findings.length === 0 ? (
-        <p className="muted">{hold.review_rounds === 0 ? "No review recorded." : "No findings."}</p>
+        <p className="muted">{(hold.review_rounds ?? 0) === 0 ? "No review recorded." : "No findings."}</p>
       ) : (
         <ul className="work-findings">
           {shown.value.findings.map((f) => (
@@ -127,11 +266,23 @@ function TaskDetailView({
           ))}
         </ul>
       )}
-      {hold.waits_on.length > 0 && (
+      {(hold.waits_on ?? []).length > 0 && (
         <>
           <h4>Waits on</h4>
           <ul className="work-findings">
-            {hold.waits_on.map((t) => (
+            {(hold.waits_on ?? []).map((t) => (
+              <li key={t.uid}>{t.title}</li>
+            ))}
+          </ul>
+        </>
+      )}
+      {(hold.blocks ?? []).length > 0 && (
+        <>
+          <h4>
+            <Explained text={EXPLAIN.work.holdsUp}>Holds up</Explained>
+          </h4>
+          <ul className="work-findings">
+            {(hold.blocks ?? []).map((t) => (
               <li key={t.uid}>{t.title}</li>
             ))}
           </ul>
@@ -200,6 +351,8 @@ function BranchSection({
   selected,
   onOpen,
   onRequest,
+  going,
+  now,
 }: {
   readonly branch: StagingBranch;
   readonly trunk: string;
@@ -207,6 +360,8 @@ function BranchSection({
   readonly selected: string | undefined;
   readonly onOpen: (uid: string) => void;
   readonly onRequest: ((id: string) => void) | undefined;
+  readonly going: Going;
+  readonly now: number;
 }): React.JSX.Element {
   const slated = BUCKETS.filter((k) => b.slated[k].length > 0);
   const pending = b.pending.landing !== null || b.pending.requests.length > 0 || b.pending.pushDue;
@@ -281,9 +436,21 @@ function BranchSection({
           <h4 className="work-bucket-head">
             <Explained text={EXPLAIN.work.bucket(k)}>{BUCKET_WORDS[k]}</Explained>
           </h4>
-          {b.slated[k].map((g) => (
-            <Group key={g.key} group={g} selected={selected} onOpen={onOpen} />
-          ))}
+          {k === "landable" ? (
+            <ol className="work-landables" aria-label={`Ready to land on ${b.name}, in order`}>
+              {b.landables.map((l) => (
+                <li key={l.group.key} className="work-landable" data-reason={l.reason.kind}>
+                  <p className="work-landable-head">
+                    <Explained text={EXPLAIN.work.position} className="work-landable-position">{`${l.position}.`}</Explained>{" "}
+                    <ReasonView reason={l.reason} now={now} onGo={going.onGo} />
+                  </p>
+                  <Group group={l.group} onto={b.name} selected={selected} onOpen={onOpen} going={going} />
+                </li>
+              ))}
+            </ol>
+          ) : (
+            b.slated[k].map((g) => <Group key={g.key} group={g} onto={b.name} selected={selected} onOpen={onOpen} going={going} />)
+          )}
         </div>
       ))}
       {fold !== "none" && (
@@ -405,6 +572,7 @@ export function WorkPage({
   onSelect,
   onDesign,
   onTimeline,
+  landings,
 }: {
   readonly card: SessionCard | undefined;
   /** What the repository said, given rather than read through main: a render with no window. */
@@ -425,19 +593,42 @@ export function WorkPage({
   readonly onDesign: (uid: string) => void;
   /** Show a task's timeline in the History sub-tab. */
   readonly onTimeline: (uid: string) => void;
+  /** Every open landing of the repository, any session's: who holds its one landing slot. */
+  readonly landings?: readonly ExecView[];
 }): React.JSX.Element {
   const [show, setShow] = useShowFinished();
+  // A row a link went to, highlighted for a moment.
+  const [flash, setFlash] = useState<string | undefined>(undefined);
+  const tree = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (flash === undefined) return;
+    const t = setTimeout(() => setFlash(undefined), 1600);
+    return () => clearTimeout(t);
+  }, [flash]);
   // Whether the selected task's reveal still stands: a press drops it for this selection, and a new
   // selection or session starts it again (adjusted while rendering, so no frame draws the old one).
   const key = revealKey(card?.summary.session, selected);
   const [kept, setKept] = useState<RevealState>({ key, dropped: false });
   const reveal = followSelection(kept, key);
   if (reveal !== kept) setKept(reveal);
-  const names = card === undefined || given !== undefined ? [] : frameBranches(card);
+  const names = card === undefined || given !== undefined ? [] : readBranches(card);
   const fetched = useBranchRead(root, names, refresh, card);
   const read = given ?? fetched;
   if (card === undefined) return <p className="muted plan-hint">Reading this session&apos;s work…</p>;
-  const frame = stagingFrame(card, read, requests);
+  const now = Date.now();
+  const frame = stagingFrame(card, read, requests, landings ?? requests, now);
+  // A task a row names: its row when the tree draws it (scrolled to, and highlighted), else its detail.
+  const going: Going = {
+    onGo: (uid) => {
+      const row = tree.current?.querySelector(`[data-task="${CSS.escape(uid)}"]`);
+      if (row instanceof HTMLElement) {
+        row.scrollIntoView({ block: "center", behavior: "smooth" });
+        setFlash(uid);
+      } else onSelect(uid);
+    },
+    flash,
+    onTimeline,
+  };
   const trunk = read?.ok === true ? (read.trunk ?? "main") : "main";
   // What "Show finished" holds back: the finished folds of current branches and of untargeted work.
   // The history is a fold of its own, always drawn: a merged branch is history, never hidden work.
@@ -450,11 +641,15 @@ export function WorkPage({
     return show ? "closed" : "none";
   };
   const earlier = earlierHolds(card).map((h) => taskRow(h, card.agents));
-  const held = selected === undefined ? undefined : card.holds.find((h) => h.uid === selected);
+  // The selected task: a hold, else a task a hold names (what it waits on or holds up).
+  const held =
+    selected === undefined
+      ? undefined
+      : (card.holds.find((h) => h.uid === selected) ?? card.holds.flatMap((h) => [...h.waits_on, ...(h.blocks ?? [])]).find((t) => t.uid === selected));
   const empty = frame.open.length === 0 && frame.stranded.length === 0 && frame.untargeted.groups.length === 0 && frame.untargeted.finished.length === 0 && frame.history.length === 0;
   return (
     <div className="work-page" data-detail={held !== undefined || undefined}>
-      <div className="work-tree">
+      <div className="work-tree" ref={tree}>
         {(finishedRows.length > 0 || show) && (
           <p className="work-finished-bar">
             <ShowFinishedButton
@@ -470,7 +665,7 @@ export function WorkPage({
         )}
         {empty && <p className="muted plan-hint">This session has claimed no task, and none of its agents works on one.</p>}
         {drawn.map((b) => (
-          <BranchSection key={b.name} branch={b} trunk={trunk} fold={foldOf(b.finished)} selected={selected} onOpen={onSelect} onRequest={onRequest} />
+          <BranchSection key={b.name} branch={b} trunk={trunk} fold={foldOf(b.finished)} selected={selected} onOpen={onSelect} onRequest={onRequest} going={going} now={now} />
         ))}
         {frame.stranded.map((s) => (
           <section key={`stranded:${s.branch.name}`} className="work-landing" aria-label={`Set to land on ${s.branch.name}`}>
@@ -480,7 +675,7 @@ export function WorkPage({
             </h3>
             <Offer offer={s.offer} groups={s.groups} />
             {s.groups.map((g) => (
-              <Group key={g.key} group={g} selected={selected} onOpen={onSelect} />
+              <Group key={g.key} group={g} onto={s.branch.name} selected={selected} onOpen={onSelect} going={going} />
             ))}
           </section>
         ))}
@@ -491,7 +686,7 @@ export function WorkPage({
             </h3>
             {frame.untargeted.groups.length > 0 && <Offer offer={frame.untargeted.offer} groups={frame.untargeted.groups} />}
             {frame.untargeted.groups.map((g) => (
-              <Group key={g.key} group={g} selected={selected} onOpen={onSelect} />
+              <Group key={g.key} group={g} onto={null} selected={selected} onOpen={onSelect} going={going} />
             ))}
             {foldOf(frame.untargeted.finished) !== "none" && (
               <div className="work-landed">
@@ -508,7 +703,7 @@ export function WorkPage({
             </summary>
             <ul className="task-rows" aria-label="Earlier work, not held now">
               {earlier.map((r) => (
-                <TaskRowView key={r.uid} row={r} selected={selected === r.uid} onOpen={onSelect} />
+                <TaskRowView key={r.uid} row={r} selected={selected === r.uid} onOpen={onSelect} onGo={going.onGo} flash={flash === r.uid} />
               ))}
             </ul>
           </details>

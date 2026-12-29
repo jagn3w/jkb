@@ -481,7 +481,7 @@
   border-bottom-color: var(--ink);
 }
 
-/* A request tab and its ×, after Agents & rules: the × is a framed button beside the tab. */
+/* A request tab and its ×, after Settings: the × is a framed button beside the tab. */
 .subtab-request {
   display: inline-flex;
   align-items: center;
@@ -602,7 +602,7 @@
   text-overflow: ellipsis;
 }
 
-/* A task title as a link in a list (Agents & rules): one line, cut, however long the title. The
+/* A task title as a link in a list (Decisions, Agents): one line, cut, however long the title. The
  * whole title is in the task it opens. */
 .task-link {
   display: inline-block;
@@ -675,7 +675,7 @@
   border-top: var(--hairline-width) solid var(--hairline);
 }
 
-/* ---- Agents & rules, the full page ------------------------------------------------------------ */
+/* ---- Decisions, Agents and Settings, the full pages ----------------------------------------------- */
 
 .agents-rules {
   max-width: 900px;
@@ -740,7 +740,7 @@
   margin-top: var(--space-2);
 }
 
-/* Approved without you (Agents & rules › Decisions): one block per approval, read after the fact. */
+/* Approved without you (Decisions): one block per approval, read after the fact. */
 .approved-without-you {
   margin-top: var(--space-3);
 }
@@ -912,6 +912,123 @@
   margin-right: var(--space-1);
 }
 
+/* Settings: the form's fieldsets carry no frame of their own: each sits in its section's block. */
+.session-strategy-scope,
+.session-gate,
+.session-autonomy-setting {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.session-strategy-repos {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.session-strategy-repos input,
+.session-autonomy-setting input[type="checkbox"] {
+  margin-right: var(--space-1);
+}
+
+.session-autonomy-idle {
+  display: block;
+  margin: var(--space-1) 0 0 var(--space-6);
+}
+
+.session-autonomy-idle input {
+  width: 6ch;
+}
+
+.settings-refused {
+  margin: var(--space-1) 0 0;
+}
+
+/* While the draft has changes, Save… and Cancel stay in view at the page's foot; the review takes
+   their place, drawn in the page and never over the sub-tabs. */
+.settings-footer,
+.settings-review {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  max-width: 900px;
+  background: var(--bg);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+}
+
+.settings-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+}
+
+.settings-unsaved {
+  margin-right: auto;
+  font-weight: 600;
+}
+
+.settings-footer .settings-refused {
+  flex-basis: 100%;
+}
+
+.settings-review {
+  max-height: 60vh;
+  overflow: auto;
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  border-color: var(--alert);
+}
+
+.settings-review > h3 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-md);
+  color: var(--ink);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.settings-review > p {
+  margin: 0 0 var(--space-2);
+}
+
+.settings-review-list {
+  margin: 0;
+  padding-left: var(--space-4);
+}
+
+.settings-review-list > li + li {
+  margin-top: var(--space-2);
+}
+
+.settings-review-tasks {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-4);
+}
+
+.session-strategy-scope-note {
+  margin: var(--space-1) 0 0;
+}
+
+.settings-review-head {
+  font-weight: 600;
+}
+
+.settings-actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.settings-review .settings-actions {
+  margin-top: var(--space-3);
+}
+
 .rules-block {
   padding: var(--space-1) 0 var(--space-2);
   border-bottom: var(--hairline-width) solid var(--hairline);
@@ -1055,9 +1172,11 @@
 }
 
 /* A task row: glyph, title (cut at a fixed column), phase bar, phase, then the right slot. */
+/* The step column takes its longest words ("design approved, waiting to be scheduled") on one line
+ * where the page is wide enough, so a row and its time line stay two lines, not three. */
 .task-row {
   display: grid;
-  grid-template-columns: 2ch minmax(0, 32ch) max-content 22ch minmax(0, 1fr);
+  grid-template-columns: 2ch minmax(0, 32ch) max-content minmax(22ch, 44ch) minmax(0, 1fr);
   align-items: center;
   column-gap: var(--space-2);
   padding: 2px 0;
@@ -1114,9 +1233,53 @@
   text-overflow: ellipsis;
 }
 
-.task-waits {
+.task-waits,
+.task-time {
   grid-column: 2 / -1;
   font-size: var(--text-xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A task a row names (what it waits on, what it holds up): a link in the line's own size. */
+.task-link {
+  font-size: inherit;
+}
+
+/* A row a link went to, highlighted for a moment. */
+.task-row[data-flash] {
+  background: var(--accent-approved-soft);
+  transition: background var(--motion) var(--ease);
+}
+
+/* The mark on a phase whose status was moved past its workflow record. */
+.task-lag {
+  color: var(--accent-proposed);
+}
+
+/* The ready-to-land list, numbered in landing order, each entry with why it waits. */
+.work-landables {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.work-landable-head {
+  margin: 0 0 2px var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.work-landable-position {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+/* A group's branch already in trunk with its tasks open: the line, and the operator's action. */
+.work-in-trunk {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+  color: var(--accent-proposed);
 }
 
 .phase-bar {

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 
 import type { ApiError, Hello } from "@jkb/core";
 
+import { EXPLAIN } from "./explain";
+
 type Status =
   | { readonly kind: "checking" }
   | { readonly kind: "connected"; readonly hello: Hello }
@@ -49,7 +51,7 @@ export function DaemonStatus(): React.JSX.Element {
     status.kind === "failed"
       ? status.error.message
       : status.kind === "connected"
-        ? `${url} · ${status.hello.ops.length} ops`
+        ? `${EXPLAIN.app.schema}\n${url} · ${status.hello.ops.length} ops`
         : url;
 
   return (

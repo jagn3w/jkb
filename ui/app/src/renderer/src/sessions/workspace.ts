@@ -1,7 +1,7 @@
 //! The Sessions workspace's rules (the Sessions tab design), kept apart from React so they are tested
 //! without a window: which sessions the strip shows and in what order, what a chip says, which of
 //! the terminal area's three states a session is in, how *More sessions* groups the ended ones, and
-//! how the header and *Agents & rules* word the facts `session.summary` carries.
+//! how the header, *Decisions* and *Agents* word the facts `session.summary` carries.
 //
 // Nothing here decides a role, a phase or a name: those are Rust's (`session.summary`), and this only
 // spells them. What is decided here is presentation: order, grouping, wording.
@@ -495,6 +495,49 @@ export function holdsNow(hold: Pick<Hold, "claimed" | "bound_agents"> & Partial<
   return hold.bound_agents.some((a) => running.has(a)) || (hold.group_agents ?? []).some((a) => running.has(a));
 }
 
+/** A running subagent as the header's hover lists it. */
+export interface RunningEntry {
+  /** Its type, else its role, else "subagent". */
+  readonly name: string;
+  /** The task it is bound to, by title; `null` when none. */
+  readonly task: string | null;
+  readonly started_ms: number | null;
+  readonly last_active_ms: number | null;
+  /** In a tool call now. */
+  readonly live: boolean;
+}
+
+/**
+ * The running subagents (`runningAgents`) for the header's hover, the most recently active first.
+ * Nothing is judged by age: one quiet for two days is listed with exactly that last activity.
+ */
+export function runningList(card: Pick<SessionCard, "agents">): readonly RunningEntry[] {
+  return runningAgents(card.agents)
+    .map((a, i) => ({ a, i }))
+    .sort((x, y) => (y.a.last_active_ms ?? -Infinity) - (x.a.last_active_ms ?? -Infinity) || x.i - y.i)
+    .map(({ a }) => ({
+      name: a.agent_type ?? a.role ?? "subagent",
+      task: a.task_title ?? a.task,
+      started_ms: a.started_ms ?? null,
+      last_active_ms: a.last_active_ms ?? null,
+      live: a.live,
+    }));
+}
+
+/**
+ * When anything last happened on the session's open work: the newest `touched_ms` over its holds that
+ * have not finished. `null` when none is recorded.
+ */
+export function lastActivity(card: Pick<SessionCard, "holds">): number | null {
+  let at: number | null = null;
+  for (const h of card.holds) {
+    const done = h.phase === "landed" || h.phase === "cancelled" || h.status === "done" || h.status === "cancelled";
+    const t = h.touched_ms ?? null;
+    if (!done && t !== null && (at === null || t > at)) at = t;
+  }
+  return at;
+}
+
 /** The subagents that have finished, the newest end first. */
 export function finishedAgents<A extends Pick<AgentFacts, "agent_id" | "ended_ms">>(agents: readonly A[]): readonly A[] {
   return agents.filter((a) => a.agent_id !== null && (a.ended_ms ?? null) !== null).sort((a, b) => (b.ended_ms ?? 0) - (a.ended_ms ?? 0));
@@ -503,7 +546,7 @@ export function finishedAgents<A extends Pick<AgentFacts, "agent_id" | "ended_ms
 /** The holds the header shows before "+N", claimed first (bound-only ones dimmed). */
 export const HOLDS_SHOWN = 2;
 
-// ---- *Agents & rules* -----------------------------------------------------------------------
+// ---- *Decisions* and *Agents* -----------------------------------------------------------------------
 
 /** Who a toggle names, with the operator read as **you** (`@jkb/core`'s words, re-exported where it was). */
 export { toggleWho } from "@jkb/core";

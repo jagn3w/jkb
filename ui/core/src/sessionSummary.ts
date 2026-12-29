@@ -133,6 +133,11 @@ export interface Hold {
   readonly pr: number | null;
   /** The dependencies it waits on: those not yet settled, in id order. */
   readonly waits_on: readonly { readonly uid: string; readonly title: string }[];
+  /**
+   * When the oldest of those dependency edges was made: how long it has waited, at most. `null` when
+   * it waits on nothing, and from an older daemon.
+   */
+  readonly waits_since_ms: number | null;
   /** How many review rounds are recorded for it. */
   readonly review_rounds: number;
   /**
@@ -144,6 +149,22 @@ export interface Hold {
   readonly group_agents: readonly string[];
   /** The newest thing that happened on the task, by anyone; `null` when none is recorded. */
   readonly touched_ms: number | null;
+  /**
+   * The open tasks, in any session, with an unsettled `depends_on` edge to this one: what it holds
+   * up. Empty when none, and from an older daemon.
+   */
+  readonly blocks: readonly { readonly uid: string; readonly title: string }[];
+  /**
+   * When it entered its current workflow step (for a hold whose record lags, its newest status
+   * move); `null` when none is recorded, and from an older daemon.
+   */
+  readonly phase_since_ms: number | null;
+  /**
+   * Its status is past what its workflow phase allows: moved by hand, the workflow record not moved
+   * with it. `implied` is the step the status implies (`review` or `landed`). `null` when they
+   * agree, and from an older daemon.
+   */
+  readonly lag: RecordLag | null;
   /**
    * Earlier work, not held now, as Rust judged it: unclaimed, and untouched since the session's
    * current process started. `false` from an older daemon.
@@ -160,6 +181,13 @@ export interface Hold {
    * strategy, and from an older daemon.
    */
   readonly grant: HoldGrant | null;
+}
+
+/** `jkb_core::timeline::RecordLag`: a hold's status ahead of its workflow phase. */
+export interface RecordLag {
+  readonly status: string;
+  /** `review` or `landed`; a word a newer daemon added is kept as sent. */
+  readonly implied: string;
 }
 
 /** Whether a session's grant applies to one task it holds (`jkb_core::timeline::HoldGrant`). */
@@ -332,6 +360,61 @@ export function decodeLandTargetSet(o: Outcome<OpResponse>): Outcome<LandTargetS
     return failed<LandTargetSet>("internal", "jkb serve did not answer with a well-formed `land_target_set`");
   }
   return { ok: true, value: { uid: v["uid"], onto: v["onto"], previous: nul(v["previous"]) } };
+}
+
+/** `task.pr_facts`: what a task's history says of its landing, read before `task.close_merged`. */
+export function taskPrFactsOp(uid: string): { readonly op: "task.pr_facts"; readonly uid: string } {
+  return { op: "task.pr_facts", uid };
+}
+
+/** The part of `task.pr_facts`' answer `task.close_merged` is asked with: the landing history as read. */
+export interface PrObserved {
+  readonly live_landing: boolean;
+  readonly resumed_at: string | null;
+  readonly pr: number | null;
+}
+
+/** `task.pr_facts`' answer, checked, as `task.close_merged` echoes it. */
+export function decodePrObserved(o: Outcome<OpResponse>): Outcome<PrObserved> {
+  if (!o.ok) return o;
+  const v = o.value as Rec;
+  if (v["result"] !== "pr_facts" || !isBool(v["live_landing"]) || !optString(v["resumed_at"]) || !optNumber(v["pr"])) {
+    return failed<PrObserved>("internal", "jkb serve did not answer with well-formed `pr_facts`");
+  }
+  return { ok: true, value: { live_landing: v["live_landing"], resumed_at: nul(v["resumed_at"]), pr: nul(v["pr"]) } };
+}
+
+/**
+ * `task.close_merged`: record that task `uid`'s work is already in trunk (`observed_landed`), as the
+ * repository proved it — the Work tab's "already in main" line, taken by the operator. `observed` is
+ * the landing history `task.pr_facts` read, so a task put back to work meanwhile is held, not closed;
+ * `pr` the pull request that merged it, `head` the merge commit.
+ */
+export function taskCloseMergedOp(
+  uid: string,
+  observed: PrObserved,
+  pr: number | null,
+  head: string | null,
+): {
+  readonly op: "task.close_merged";
+  readonly uid: string;
+  readonly merged: "yes";
+  readonly observed: PrObserved;
+  readonly pr?: number;
+  readonly head?: string;
+  readonly dry_run: false;
+} {
+  return { op: "task.close_merged", uid, merged: "yes", observed, ...(pr === null ? {} : { pr }), ...(head === null ? {} : { head }), dry_run: false };
+}
+
+/** `task.close_merged`'s answer: `null` when it closed, else why it was held. */
+export function decodeCloseMerged(o: Outcome<OpResponse>): Outcome<string | null> {
+  if (!o.ok) return o;
+  const v = o.value as Rec;
+  if (v["result"] !== "closed" || !optString(v["refusal"])) {
+    return failed<string | null>("internal", "jkb serve did not answer with a well-formed `closed`");
+  }
+  return { ok: true, value: nul(v["refusal"]) };
 }
 
 /**
@@ -542,13 +625,15 @@ export function decodeHold(v: unknown): Hold | undefined {
   const s = strategy(v["strategy"]);
   if (s === undefined) return undefined;
   // Added later, each left out when it says nothing, and absent from an older daemon: read as none.
-  const waits = v["waits_on"] ?? [];
-  const refs =
-    Array.isArray(waits) && waits.every((w) => isObject(w) && isString(w["uid"]) && isString(w["title"]))
-      ? waits.map((w: Rec) => ({ uid: w["uid"] as string, title: w["title"] as string }))
-      : undefined;
+  const refs = taskRefs(v["waits_on"]);
+  const blocks = taskRefs(v["blocks"]);
+  const lag = recordLag(v["lag"]);
   if (
     refs === undefined ||
+    blocks === undefined ||
+    lag === undefined ||
+    !optNumber(v["phase_since_ms"]) ||
+    !optNumber(v["waits_since_ms"]) ||
     !optString(v["branch"]) ||
     !optString(v["onto"]) ||
     !optString(v["lead"]) ||
@@ -583,14 +668,33 @@ export function decodeHold(v: unknown): Hold | undefined {
     lead: nul(v["lead"]),
     pr: nul(v["pr"]),
     waits_on: refs,
+    waits_since_ms: nul(v["waits_since_ms"]),
     review_rounds: v["review_rounds"] ?? 0,
     group,
     group_agents: (v["group_agents"] as string[] | undefined) ?? [],
     touched_ms: nul(v["touched_ms"]),
+    blocks,
+    phase_since_ms: nul(v["phase_since_ms"]),
+    lag,
     earlier: (v["earlier"] as boolean | undefined) ?? false,
     work,
     grant,
   };
+}
+
+/** A list of task references (uid and title), absent read as none; `undefined` when malformed. */
+function taskRefs(v: unknown): { readonly uid: string; readonly title: string }[] | undefined {
+  const list = v ?? [];
+  return Array.isArray(list) && list.every((w) => isObject(w) && isString(w["uid"]) && isString(w["title"]))
+    ? list.map((w: Rec) => ({ uid: w["uid"] as string, title: w["title"] as string }))
+    : undefined;
+}
+
+/** A hold's `lag`: `null` when absent, `undefined` when malformed. */
+function recordLag(v: unknown): RecordLag | null | undefined {
+  if (v === null || v === undefined) return null;
+  if (!isObject(v) || !isString(v["status"]) || !isString(v["implied"])) return undefined;
+  return { status: v["status"], implied: v["implied"] };
 }
 
 /** A hold's `grant`: `null` when absent, `undefined` when malformed. */

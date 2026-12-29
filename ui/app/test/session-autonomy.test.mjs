@@ -1,6 +1,6 @@
-//! The session header's *Work autonomously* switch (the Sessions design, "jkb nudges an idle
-//! session"): the op it sends, the answer it decodes, why it is disabled for a session jkb cannot
-//! reach, the state and its reason on the header line, and the wiring that calls the op.
+//! A session's *Work autonomously* switch (the Sessions design, "jkb nudges an idle session"): the op
+//! it sends, the answer it decodes, why it is disabled for a session jkb cannot reach, the state and
+//! its reason on the header line, and the wiring: a field of the Settings page, saved with the rest.
 //
 // Bundled with esbuild and rendered to a string with react-dom/server, as in approved.test.mjs.
 
@@ -120,19 +120,22 @@ test("the header line shows the switch's state with its reason on hover; off sho
   }
 });
 
-test("the switch is in the header's ⋯ menu and calls session.autonomy with the checkout's repo", () => {
+test("the switch is a Settings field, saved with the rest; the header's ⋯ menu opens Settings and switches nothing", () => {
   const tab = read("tabs", "SessionsTab.tsx");
   const header = tab.slice(tab.indexOf("export function SessionHeader"), tab.indexOf("export function TerminalHeader"));
   const menu = header.slice(header.indexOf('className="session-menu"'));
-  assert.match(menu, /role="menuitemcheckbox"[\s\S]*?Work autonomously/);
-  assert.match(menu, /disabled=\{autonomyBlocked !== undefined\}/);
-  assert.match(menu, /aria-description=\{autonomyBlocked \?\? EXPLAIN\.sessions\.autonomy\}/, "disabled, it says why");
-  assert.match(header, /onAutonomy\(!watch\.on, idleMin\)/);
-  assert.match(tab, /onAutonomy=\{\(on, idleAfterMin\) => autonomy\(row\.session, on, card\?\.repo \?\? null, idleAfterMin\)\}/);
-  assert.match(tab, /decodeSessionAutonomy\(await op\(sessionAutonomyOp\(session, on, repo, idleAfterMin\)\)\)/);
-  // Not in Agents & rules, nor the Work sub-tab.
-  assert.doesNotMatch(read("sessions", "AgentsRules.tsx"), /session\.autonomy|sessionAutonomyOp/);
-  assert.doesNotMatch(read("sessions", "WorkPage.tsx"), /session\.autonomy|sessionAutonomyOp/);
+  assert.doesNotMatch(menu, /Work autonomously|menuitemcheckbox|type="number"/, "no switch, no idle input in the menu");
+  assert.match(menu, /role="menuitem"[\s\S]*?onSettings\?\.\(\);[\s\S]*?Settings…/, "Settings… opens the Settings sub-tab");
+  assert.doesNotMatch(tab, /sessionAutonomyOp|onAutonomy/, "the tab calls no session.autonomy of its own");
+  assert.match(tab, /onSettings=\{\(\) => nav\.openSession\(row\.session, \{ sub: "settings" \}\)\}/);
+  // The header still says where the switch stands.
+  assert.match(header, /data-autonomy=\{watch\.state\}/);
+  // Settings carries it, and only Apply writes it, with the checkout's repo.
+  const settings = read("sessions", "settings.ts");
+  assert.match(settings, /decodeSessionAutonomy\(await call\(sessionAutonomyOp\(session, c\.to\.on, repo, c\.to\.idleMin\)\)\)/);
+  assert.match(read("sessions", "SettingsPage.tsx"), /applyChanges\(session, review\.changes, card\.repo \?\? null, op\)/);
+  // Not in Decisions, Agents, nor the Work sub-tab.
+  for (const page of ["DecisionsPage.tsx", "AgentsPage.tsx", "WorkPage.tsx"]) assert.doesNotMatch(read("sessions", page), /session\.autonomy|sessionAutonomyOp/, page);
 });
 
 test("History words a reminder and each switch change plainly", async () => {

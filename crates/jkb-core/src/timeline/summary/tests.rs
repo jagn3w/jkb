@@ -569,10 +569,12 @@ fn a_hold_carries_its_landing_group_pr_and_what_it_waits_on() {
         [("task:dep", "The dependency")],
         "a settled dependency is not waited on"
     );
+    assert!(h.waits_since_ms.is_some(), "when its edge was made");
     assert_eq!(h.review_rounds, 0);
     // Older clients read none of it: each field is left out when it says nothing.
     let json = serde_json::to_value(one(&db, hint(S1), Vec::new()).holds.remove(0)).unwrap();
     assert!(json.get("branch").is_none() && json.get("review_rounds").is_none());
+    assert!(json.get("blocks").is_none() && json.get("lag").is_none());
 
     // Each recorded review round counts; the same round recorded twice is one.
     for (ns, sha) in [
@@ -600,6 +602,209 @@ fn a_hold_carries_its_landing_group_pr_and_what_it_waits_on() {
         json["review_rounds"], 2,
         "a count is carried once it says something"
     );
+}
+
+/// A hold lists what it holds up: the open tasks, in any session, whose `depends_on` edge to it is
+/// unsettled. A finished dependent is not held up, and a settled task holds up nothing.
+#[test]
+fn a_hold_lists_the_open_tasks_it_holds_up() {
+    let db = db();
+    let a = new_task(&db, "task:a", "A");
+    let settled = new_task(&db, "task:settled", "Settled");
+    let other = new_task(&db, "task:other", "Another session's");
+    let finished = new_task(&db, "task:finished", "Finished dependent");
+    let late = new_task(&db, "task:late", "Waits on the settled one");
+    with(&db, move |c, m| {
+        claim(c, a, S1, T0);
+        // A done task's claim is released: a binding keeps it on the card.
+        bind(c, S1, "sub-1", settled);
+        claim(c, other, S2, T0);
+        crate::task::add_dependency(c, m, other, "task:a").unwrap();
+        crate::task::add_dependency(c, m, finished, "task:a").unwrap();
+        crate::task::add_dependency(c, m, late, "task:settled").unwrap();
+        crate::task::set_status(c, m, finished, jkb_types::TaskStatus::Done).unwrap();
+        crate::task::set_status(c, m, settled, jkb_types::TaskStatus::Done).unwrap();
+    });
+    let _ = (finished, late);
+    let card = one(&db, hint(S1), Vec::new());
+    let of = |uid: &str| card.holds.iter().find(|h| h.uid == uid).unwrap().clone();
+    let blocks: Vec<(String, String)> = of("task:a")
+        .blocks
+        .iter()
+        .map(|t| (t.uid.clone(), t.title.clone()))
+        .collect();
+    assert_eq!(
+        blocks,
+        [("task:other".to_owned(), "Another session's".to_owned())],
+        "an open dependent of another session, never a finished one"
+    );
+    assert!(
+        of("task:settled").blocks.is_empty(),
+        "a settled task holds nothing up"
+    );
+}
+
+/// `task`'s design submitted by a designer: it moves to `design_review`.
+fn submit_design(c: &Connection, m: &crate::WriteMeta, task: ItemId) {
+    let designer = crate::workflow::store::Actor {
+        roles: vec![Role::Designer],
+        principal: "d@1".to_owned(),
+        session: None,
+    };
+    crate::workflow::store::fire(
+        c,
+        m,
+        task,
+        crate::workflow::WorkflowEvent::SubmitDesign,
+        &designer,
+        None,
+        None,
+        Some(&[]),
+    )
+    .unwrap();
+}
+
+/// A hold says when it entered its current workflow phase, which a status-only move leaves alone; a
+/// hold whose status was moved past its phase by hand carries the lag, and its step's start is that
+/// status move. The measured sequence: start, a note, then an override to `needs_review` with no
+/// workflow event.
+#[test]
+fn a_hold_says_when_it_entered_its_phase_and_when_its_record_lags() {
+    use crate::workflow::store::{fire, history, Actor};
+    use crate::workflow::WorkflowEvent;
+    let db = db();
+    let a = new_task(&db, "task:a", "Designed");
+    let b = new_task(&db, "task:b", "Overridden");
+    let d = new_task(&db, "task:d", "Done by hand");
+    with(&db, move |c, m| {
+        registry(c, S1, T0);
+        for id in [a, b] {
+            claim(c, id, S1, T0);
+        }
+        // A done task's claim is released: a binding keeps it on the card.
+        bind(c, S1, "sub-1", d);
+        submit_design(c, m, a);
+        // A status-only move after it.
+        crate::task::set_status(c, m, a, jkb_types::TaskStatus::InProgress).unwrap();
+        // b: start, note, override to needs_review, the workflow still in design.
+        crate::task::set_status(c, m, b, jkb_types::TaskStatus::InProgress).unwrap();
+        crate::transition::note(
+            c,
+            m,
+            b,
+            &crate::lifecycle::TaskFacts::default(),
+            &crate::transition::Labels::default(),
+        )
+        .unwrap();
+        crate::task::set_status(c, m, b, jkb_types::TaskStatus::NeedsReview).unwrap();
+        // d: designed and approved (implement), then done by hand.
+        submit_design(c, m, d);
+        fire(
+            c,
+            m,
+            d,
+            WorkflowEvent::ApproveDesign,
+            &Actor::operator(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        crate::task::set_status(c, m, d, jkb_types::TaskStatus::Done).unwrap();
+    });
+    let (submitted, b_moved, d_moved) = db
+        .read(move |c| {
+            let at = |r: &crate::workflow::store::WorkflowRow| {
+                crate::trace::spool::iso_ms(&r.at).unwrap()
+            };
+            let newest_status = |id| super::status_moved(c, id).map(|t| t.unwrap());
+            // The move into design_review, not the history's first row: `fire` pins the strategy
+            // first, in a row of its own (design to design) that can be a millisecond earlier.
+            let into_review = history(c, a)?
+                .into_iter()
+                .find(|r| {
+                    r.to_phase == "design_review"
+                        && r.from_phase.as_deref() != Some("design_review")
+                })
+                .unwrap();
+            Ok((at(&into_review), newest_status(b)?, newest_status(d)?))
+        })
+        .unwrap();
+    let card = one(&db, hint(S1), Vec::new());
+    let of = |uid: &str| card.holds.iter().find(|h| h.uid == uid).unwrap().clone();
+    let ha = of("task:a");
+    assert_eq!(ha.phase.as_deref(), Some("design_review"));
+    assert_eq!(ha.status.as_deref(), Some("in_progress"));
+    assert_eq!(
+        ha.phase_since_ms,
+        Some(submitted),
+        "the workflow move, not the status move"
+    );
+    assert_eq!(ha.lag, None, "status and phase agree");
+
+    let hb = of("task:b");
+    assert_eq!(hb.phase.as_deref(), Some("design"));
+    assert_eq!(
+        hb.lag,
+        Some(super::RecordLag {
+            status: "needs_review".into(),
+            implied: "review".into(),
+        })
+    );
+    assert_eq!(
+        hb.phase_since_ms,
+        Some(b_moved),
+        "a lagged hold's step starts at its status move"
+    );
+
+    let hd = of("task:d");
+    assert_eq!(hd.phase.as_deref(), Some("implement"));
+    assert_eq!(hd.lag.as_ref().map(|l| l.implied.as_str()), Some("landed"));
+    assert_eq!(hd.phase_since_ms, Some(d_moved));
+
+    // An older client reads none of it, and a hold from an older daemon decodes without it.
+    let json = serde_json::to_value(&ha).unwrap();
+    assert!(json.get("lag").is_none() && json.get("blocks").is_none());
+    let mut old = serde_json::to_value(&hb).unwrap();
+    for k in ["lag", "blocks", "phase_since_ms"] {
+        old.as_object_mut().unwrap().remove(k);
+    }
+    let back: super::Hold = serde_json::from_value(old).unwrap();
+    assert_eq!(
+        (back.lag, back.phase_since_ms, back.blocks.len()),
+        (None, None, 0)
+    );
+}
+
+/// The lag rule, every pairing: only a status past what the phase allows lags.
+#[test]
+fn the_record_lag_rule() {
+    use super::record_lag;
+    for phase in ["design", "design_review", "implement"] {
+        assert_eq!(
+            record_lag(Some("needs_review"), Some(phase)).map(|l| l.implied),
+            Some("review".to_owned()),
+            "{phase}"
+        );
+    }
+    for phase in ["review", "systemic_review", "landable", "landed"] {
+        assert_eq!(
+            record_lag(Some("needs_review"), Some(phase)),
+            None,
+            "{phase}"
+        );
+    }
+    for phase in ["design", "implement", "review", "landable"] {
+        assert_eq!(
+            record_lag(Some("done"), Some(phase)).map(|l| l.implied),
+            Some("landed".to_owned()),
+            "{phase}"
+        );
+    }
+    assert_eq!(record_lag(Some("done"), Some("landed")), None);
+    assert_eq!(record_lag(Some("in_progress"), Some("design")), None);
+    assert_eq!(record_lag(Some("done"), None), None, "an unreadable phase");
+    assert_eq!(record_lag(None, Some("design")), None);
 }
 
 /// No sessions named: every live session the registry holds. A malformed id, or too many, is

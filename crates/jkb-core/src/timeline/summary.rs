@@ -323,6 +323,10 @@ pub struct Hold {
     /// id order: what it waits on. Absent when none, and from an older daemon.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waits_on: Vec<TaskRef>,
+    /// When the oldest of those `depends_on` edges was made (Unix ms): how long it has waited on
+    /// something, at most. Absent when it waits on nothing, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_since_ms: Option<i64>,
     /// How many review rounds are recorded for it. Absent when none, and from an older daemon.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub review_rounds: usize,
@@ -341,6 +345,22 @@ pub struct Hold {
     /// changelog's, which outlive the claim). Absent when none is recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub touched_ms: Option<i64>,
+    /// The open tasks, in any session, with an unsettled `depends_on` edge to this one: what it holds
+    /// up ([`crate::task::is_blocked`]'s rule read the other way), in id order. Empty when this task is
+    /// settled itself. Absent when none, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<TaskRef>,
+    /// When it entered its current workflow phase (Unix ms): the newest workflow move into that
+    /// phase from another, which a status-only move leaves alone. For a hold whose record lags
+    /// ([`Self::lag`]), its newest status move instead, since that is where the view draws it. Absent
+    /// when neither is recorded, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_since_ms: Option<i64>,
+    /// Its status is past what its workflow phase allows ([`RecordLag`]): the status was moved by
+    /// hand and the workflow record was not moved with it. Absent when they agree, and from an older
+    /// daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lag: Option<RecordLag>,
     /// Earlier work, not held now ([`is_earlier`]): the session does not claim it, and nothing has
     /// happened on it since the session's current process started. Absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -354,6 +374,48 @@ pub struct Hold {
     /// an older daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<HoldGrant>,
+}
+
+/// A hold whose status is past what its workflow phase allows: `needs_review` while the phase is
+/// still `design`, `design_review` or `implement`, or `done` while it is not `landed`. The status was
+/// moved by hand (an `override`) and no workflow event fired with it, so the phase is a record
+/// behind. The Work view draws the step the status implies, with a mark that says so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordLag {
+    /// The status that is ahead.
+    pub status: String,
+    /// The step that status implies: `review` or `landed`.
+    pub implied: String,
+}
+
+/// [`Hold::lag`] for a task at `status` in `phase`: `None` when they agree, or either is unknown.
+#[must_use]
+pub fn record_lag(status: Option<&str>, phase: Option<&str>) -> Option<RecordLag> {
+    let status = status?;
+    let implied = match (status, phase?) {
+        ("needs_review", "design" | "design_review" | "implement") => "review",
+        ("done", p) if p != "landed" => "landed",
+        _ => return None,
+    };
+    Some(RecordLag {
+        status: status.to_owned(),
+        implied: implied.to_owned(),
+    })
+}
+
+/// When a task entered `phase`, from its workflow history (oldest first): the newest row into `phase`
+/// from another phase (or from none), so a row that stays in the phase (a strategy set, say) does not
+/// restart it. `None` when the newest row is not into `phase`, or there is none.
+fn entered_phase_ms(history: &[wf::WorkflowRow], phase: &str) -> Option<i64> {
+    for r in history.iter().rev() {
+        if r.to_phase != phase {
+            return None;
+        }
+        if r.from_phase.as_deref() != Some(phase) {
+            return crate::trace::spool::iso_ms(&r.at);
+        }
+    }
+    None
 }
 
 /// Whether a session's grant applies to one task it holds, as its card says it
@@ -421,10 +483,17 @@ pub struct HoldFacts {
     pub pr: Option<i64>,
     /// [`Hold::waits_on`].
     pub waits_on: Vec<TaskRef>,
+    /// [`Hold::waits_since_ms`].
+    pub waits_since_ms: Option<i64>,
+    /// [`Hold::blocks`].
+    pub blocks: Vec<TaskRef>,
+    /// Its newest status move (Unix ms): a status transition that changed the status. What
+    /// [`Hold::phase_since_ms`] is for a hold whose record lags.
+    pub status_moved_ms: Option<i64>,
 }
 
 impl HoldFacts {
-    /// Each of `ids`' facts, by id: four statements plus one item read, whatever the number of ids.
+    /// Each of `ids`' facts, by id: six statements plus two item reads, whatever the number of ids.
     /// An id with none of them recorded has the default (no facts), as an absent one would.
     ///
     /// # Errors
@@ -443,8 +512,16 @@ impl HoldFacts {
         for (id, pr) in transition::newest_pr_many(conn, ids)? {
             out.entry(id).or_default().pr = Some(pr);
         }
-        for (id, waits) in waits_on_many(conn, ids)? {
-            out.entry(id).or_default().waits_on = waits;
+        for (id, (waits, since)) in waits_on_many(conn, ids)? {
+            let f = out.entry(id).or_default();
+            f.waits_on = waits;
+            f.waits_since_ms = since;
+        }
+        for (id, blocks) in blocks_many(conn, ids)? {
+            out.entry(id).or_default().blocks = blocks;
+        }
+        for (id, at) in status_moved_many(conn, ids)? {
+            out.entry(id).or_default().status_moved_ms = Some(at);
         }
         Ok(out)
     }
@@ -530,37 +607,108 @@ pub(crate) fn claim_ops_term() -> String {
     )
 }
 
-/// [`Hold::waits_on`] for each of `ids` that waits on something: one edge read and one item read.
-fn waits_on_many(conn: &Connection, ids: &[ItemId]) -> Result<HashMap<ItemId, Vec<TaskRef>>> {
+/// What a hold waits on, and since when: [`Hold::waits_on`] and [`Hold::waits_since_ms`].
+type Waits = (Vec<TaskRef>, Option<i64>);
+
+/// [`Hold::waits_on`] and [`Hold::waits_since_ms`] for each of `ids` that waits on something: one
+/// edge read and one item read.
+fn waits_on_many(conn: &Connection, ids: &[ItemId]) -> Result<HashMap<ItemId, Waits>> {
     let edges = conn
-        .prepare_cached(
-            "SELECT src_item_id, dst_item_id FROM edges
+        .prepare_cached(&format!(
+            "SELECT src_item_id, dst_item_id, {made} FROM edges
               WHERE type = 'depends_on' AND src_item_id IN (SELECT value FROM json_each(?1))
               ORDER BY src_item_id, dst_item_id",
-        )?
+            made = ms("created_at"),
+        ))?
         .query_map([crate::sql::json_ids(ids.iter().map(|i| i.get()))], |r| {
-            Ok((ItemId::new(r.get(0)?), ItemId::new(r.get(1)?)))
+            Ok((
+                ItemId::new(r.get(0)?),
+                ItemId::new(r.get(1)?),
+                r.get::<_, Option<i64>>(2)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let deps: Vec<ItemId> = edges
         .iter()
-        .map(|(_, d)| *d)
+        .map(|(_, d, _)| *d)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
     let metas = item::get_many(conn, &deps)?;
-    let mut out: HashMap<ItemId, Vec<TaskRef>> = HashMap::new();
-    for (src, dst) in edges {
+    let mut out: HashMap<ItemId, Waits> = HashMap::new();
+    for (src, dst, made) in edges {
         let Some(m) = metas.get(&dst) else { continue };
         if jkb_types::TaskStatus::is_terminal_str(m.status.as_deref()) {
             continue;
         }
-        out.entry(src).or_default().push(TaskRef {
+        let (waits, since) = out.entry(src).or_default();
+        waits.push(TaskRef {
+            uid: m.uid.clone(),
+            title: item::title_of(m),
+        });
+        *since = match (*since, made) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    Ok(out)
+}
+
+/// [`Hold::blocks`] for each of `ids` that holds something up: one edge read (the reverse edges,
+/// from `idx_edges_dst`, kept only while the held task itself is unsettled) and one item read.
+fn blocks_many(conn: &Connection, ids: &[ItemId]) -> Result<HashMap<ItemId, Vec<TaskRef>>> {
+    let edges = conn
+        .prepare_cached(concat!(
+            "SELECT e.dst_item_id, e.src_item_id FROM edges e JOIN items d ON d.id = e.dst_item_id
+              WHERE e.type = 'depends_on' AND e.dst_item_id IN (SELECT value FROM json_each(?1))
+                AND ",
+            jkb_types::sql_not_terminal!("d.status"),
+            "
+              ORDER BY e.dst_item_id, e.src_item_id",
+        ))?
+        .query_map([crate::sql::json_ids(ids.iter().map(|i| i.get()))], |r| {
+            Ok((ItemId::new(r.get(0)?), ItemId::new(r.get(1)?)))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let dependents: Vec<ItemId> = edges
+        .iter()
+        .map(|(_, s)| *s)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let metas = item::get_many(conn, &dependents)?;
+    let mut out: HashMap<ItemId, Vec<TaskRef>> = HashMap::new();
+    for (dst, src) in edges {
+        let Some(m) = metas.get(&src) else { continue };
+        if jkb_types::TaskStatus::is_terminal_str(m.status.as_deref()) {
+            continue;
+        }
+        out.entry(dst).or_default().push(TaskRef {
             uid: m.uid.clone(),
             title: item::title_of(m),
         });
     }
     Ok(out)
+}
+
+/// [`HoldFacts::status_moved_ms`] for each of `ids` that has one, in one statement.
+fn status_moved_many(conn: &Connection, ids: &[ItemId]) -> Result<HashMap<ItemId, i64>> {
+    let rows = conn
+        .prepare_cached(&format!(
+            "SELECT item_id, {at} FROM task_transitions
+              WHERE item_id IN (SELECT value FROM json_each(?1))
+                AND from_status IS NOT to_status
+              GROUP BY item_id",
+            at = ms("max(at)"),
+        ))?
+        .query_map([crate::sql::json_ids(ids.iter().map(|i| i.get()))], |r| {
+            Ok((ItemId::new(r.get(0)?), r.get::<_, Option<i64>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, at)| at.map(|at| (id, at)))
+        .collect())
 }
 
 /// The newest thing that happened on `task` (Unix ms): [`Hold::touched_ms`]. The per-task reference
@@ -1168,11 +1316,26 @@ fn hold_and_current(
         onto,
         pr,
         waits_on,
+        waits_since_ms,
+        blocks,
+        status_moved_ms,
     } = facts;
+    let lag = record_lag(meta.status.as_deref(), phase.as_deref());
+    let phase_since_ms = if lag.is_some() {
+        status_moved_ms
+    } else {
+        match (&current, phase.as_deref()) {
+            (Some(cur), Some(p)) => entered_phase_ms(&cur.history, p),
+            _ => None,
+        }
+    };
     let hold = Hold {
         group: group_key(&meta.uid, lead.as_deref(), branch.as_deref()),
         group_agents,
         touched_ms,
+        blocks,
+        phase_since_ms,
+        lag,
         earlier: is_earlier(claim.is_some(), touched_ms, process_started_ms),
         uid: meta.uid.clone(),
         title: item::title_of(meta),
@@ -1192,6 +1355,7 @@ fn hold_and_current(
         lead,
         pr,
         waits_on,
+        waits_since_ms,
         review_rounds,
         work: None,
         grant: None,
@@ -1304,6 +1468,58 @@ fn waits_on(conn: &Connection, task: ItemId) -> Result<Vec<TaskRef>> {
             title: item::title_of(m),
         })
         .collect())
+}
+
+/// When the oldest of `task`'s unsettled `depends_on` edges was made: the per-task reference
+/// [`waits_on_many`]'s time is held to.
+#[cfg(test)]
+fn waits_since(conn: &Connection, task: ItemId) -> Result<Option<i64>> {
+    let sql = format!(
+        "SELECT min({made}) FROM edges e JOIN items d ON d.id = e.dst_item_id
+          WHERE e.type = 'depends_on' AND e.src_item_id = ?1 AND {open}",
+        made = ms("e.created_at"),
+        open = jkb_types::sql_not_terminal!("d.status"),
+    );
+    Ok(conn.query_row(&sql, [task.get()], |r| r.get(0))?)
+}
+
+/// The open tasks with an unsettled `depends_on` edge to `task`, as uid and title, in id order:
+/// none when `task` is settled. The per-task reference [`blocks_many`] is held to.
+#[cfg(test)]
+fn blocks(conn: &Connection, task: ItemId) -> Result<Vec<TaskRef>> {
+    let me = item::get_many(conn, &[task])?;
+    if me
+        .get(&task)
+        .is_none_or(|m| jkb_types::TaskStatus::is_terminal_str(m.status.as_deref()))
+    {
+        return Ok(Vec::new());
+    }
+    let mut srcs: Vec<ItemId> = conn
+        .prepare("SELECT src_item_id FROM edges WHERE type = 'depends_on' AND dst_item_id = ?1")?
+        .query_map([task.get()], |r| Ok(ItemId::new(r.get(0)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    srcs.sort();
+    let metas = item::get_many(conn, &srcs)?;
+    Ok(srcs
+        .iter()
+        .filter_map(|s| metas.get(s))
+        .filter(|m| !jkb_types::TaskStatus::is_terminal_str(m.status.as_deref()))
+        .map(|m| TaskRef {
+            uid: m.uid.clone(),
+            title: item::title_of(m),
+        })
+        .collect())
+}
+
+/// `task`'s newest status move, from its whole transition history: the per-task reference
+/// [`status_moved_many`] is held to.
+#[cfg(test)]
+fn status_moved(conn: &Connection, task: ItemId) -> Result<Option<i64>> {
+    Ok(transition::history(conn, task)?
+        .into_iter()
+        .filter(|r| r.from_status.as_deref() != Some(r.to_status.as_str()))
+        .filter_map(|r| crate::trace::spool::iso_ms(&r.at))
+        .max())
 }
 
 /// The ladder, first match wins: the operator's name, the work it coordinates ([`work_name`]), the

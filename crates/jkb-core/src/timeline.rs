@@ -32,8 +32,9 @@ mod summary;
 pub(crate) use summary::cards as summary_cards;
 pub use summary::{
     hold, name_for_notification, summaries, toggle_facts, AgentFacts, Describes, EndedFrom, Hold,
-    HoldFacts, LiveAgent, SessionCard, SessionHint, SessionName, StrategyFacts, ToggleFacts,
-    FACET_SWARM_LEAD, MAX_SUMMARY_SESSIONS, ROLE_FROM_CONTAINER_DEFAULT, ROLE_FROM_CREDENTIAL,
+    HoldFacts, LiveAgent, RecordLag, SessionCard, SessionHint, SessionName, StrategyFacts,
+    ToggleFacts, FACET_SWARM_LEAD, MAX_SUMMARY_SESSIONS, ROLE_FROM_CONTAINER_DEFAULT,
+    ROLE_FROM_CREDENTIAL,
 };
 
 /// How long a session holding a claim may go without an event before it is shown as stalled

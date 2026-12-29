@@ -143,7 +143,7 @@ test("the sub-block: each entry with its Revisit wording, the new mark, the fold
   assert.match(render([], []), /No design approved without you in this session\./);
 });
 
-test("the header counts unseen approvals and opens Agents & rules at them; none, no count", async () => {
+test("the header counts unseen approvals and opens Decisions at them; none, no count", async () => {
   const { render } = await load(
     path.join(src, "approved-header-entry.tsx"),
     `import { renderToString } from "react-dom/server";
@@ -173,14 +173,17 @@ test("the header counts unseen approvals and opens Agents & rules at them; none,
   } finally {
     delete globalThis.window;
   }
-  // Its click opens the session's Agents & rules and scrolls to the sub-block, the other-rules count's path.
+  // Its click opens the session's Decisions and scrolls to the sub-block, the other-rules count's path.
   const tab = read("tabs", "SessionsTab.tsx");
   const wiring = /onApproved=\{\(\) => \{([\s\S]*?)\}\}/.exec(tab)?.[1] ?? "";
-  assert.match(wiring, /nav\.openSession\(row\.session, \{ sub: "agents" \}\)/);
+  assert.match(wiring, /nav\.openSession\(row\.session, \{ sub: "decisions" \}\)/);
   assert.match(wiring, /SECTION_APPROVED/);
-  assert.match(tab, /approvedUnseen=\{card === undefined \? 0 : unseenCount\(seenApprovals, row\.session, card\.approved\)\}/);
+  assert.match(tab, /const approvedUnseen = row === undefined \|\| card === undefined \? 0 : unseenCount\(seenApprovals, row\.session, card\.approved\);/);
+  assert.match(tab, /approvedUnseen=\{approvedUnseen\}/);
+  // The same count is the Decisions sub-tab's badge.
+  assert.match(tab, /subTabBadges\(rail, \{ approvedUnseen, settingsDirty \}\)/);
   // Opening the page marks what it read seen; the rows new at opening keep their mark.
-  const rules = read("sessions", "AgentsRules.tsx");
+  const rules = read("sessions", "DecisionsPage.tsx");
   assert.match(rules, /markSeen\(s, newest\.row\)/);
   assert.match(rules, /fresh=\{\(a\) => unseen\(seenAtOpen, session, a\)\}/);
 });
@@ -189,8 +192,8 @@ test("Decisions: the exception waits for you only where the role may approve des
   const { render } = await load(
     path.join(src, "approved-rules-entry.tsx"),
     `import { renderToString } from "react-dom/server";
-     import { AgentsRules } from "./sessions/AgentsRules";
-     export const render = (card, listing) => renderToString(<AgentsRules card={card} onTask={() => {}} onChanged={async () => {}} strategies={listing} />).replaceAll("<!-- -->", "");`,
+     import { DecisionsPage } from "./sessions/DecisionsPage";
+     export const render = (card, listing) => renderToString(<DecisionsPage card={card} onTask={() => {}} onChanged={async () => {}} onSettings={() => {}} strategies={listing} />).replaceAll("<!-- -->", "");`,
   );
   const S = "5b0a2f3e-0000-4000-8000-00000000000a";
   const toggles = (approves) => [

@@ -88,6 +88,7 @@ fn image() -> Arc<Tree> {
         "/var/lib/jkb-land/jkb/fetch",
         "/var/lib/jkb-land/jkb/fetch/exec-1",
         "/var/lib/jkb-land/jkb/cache",
+        "/var/lib/jkb-land/jkb/cache/pnpm",
         "/var/lib/jkb-land/jkb/run",
         "/var/lib/jkb-land/jkb/out",
         "/var/lib/jkb-land/jkb/logs",
@@ -146,6 +147,7 @@ fn area(policy: &Policy) -> RepoArea {
         bundle: at("bundle"),
         fetch: at("fetch/exec-1"),
         cache: at("cache"),
+        pnpm_cache: at("cache/pnpm"),
     }
 }
 
@@ -705,6 +707,17 @@ fn a_command_gate_jail_is_offline_with_its_tools_first() {
     assert_eq!(env("MQ_FETCHED").as_deref(), Some("1"));
     assert_eq!(env("MQ_RECORDS").as_deref(), Some("caller"));
     assert_eq!(env("npm_config_offline").as_deref(), Some("true"));
+    // pnpm 11 reads only `pnpm_config_*`: the same settings in its spelling.
+    assert_eq!(env("pnpm_config_offline").as_deref(), Some("true"));
+    assert_eq!(
+        env("pnpm_config_store_dir").as_deref(),
+        Some("/var/lib/jkb-land/jkb/pnpm-store")
+    );
+    assert_eq!(
+        env("pnpm_config_cache_dir").as_deref(),
+        Some("/var/lib/jkb-land/jkb/cache/pnpm")
+    );
+    assert_eq!(env("pnpm_config_pm_on_fail").as_deref(), Some("ignore"));
     assert_eq!(env("BUNDLE_FROZEN").as_deref(), Some("true"));
     assert_eq!(
         env("BUNDLE_CACHE_PATH").as_deref(),
@@ -754,9 +767,13 @@ fn a_fetch_jail_binds_only_the_caches_writable_and_shares_the_network() {
         [
             "/var/lib/jkb-land/jkb/fetch/exec-1",
             "/var/lib/jkb-land/jkb/gems",
-            "/var/lib/jkb-land/jkb/pnpm-store"
+            "/var/lib/jkb-land/jkb/pnpm-store",
+            "/var/lib/jkb-land/jkb/cache/pnpm"
         ]
     );
+    // Of `cache/`, only this landing's pnpm cache: never the queue's lock and logs.
+    assert!(!spec.binds.iter().any(|b| matches!(b,
+        Bind::Ro(t) | Bind::Rw(t) if t.path() == Path::new("/var/lib/jkb-land/jkb/cache"))));
     let ro: Vec<String> = spec
         .binds
         .iter()
@@ -792,6 +809,31 @@ fn a_fetch_jail_binds_only_the_caches_writable_and_shares_the_network() {
         env("npm_config_manage_package_manager_versions").as_deref(),
         Some("false")
     );
+    // pnpm 10's spelling, unchanged.
+    assert_eq!(
+        env("npm_config_store_dir").as_deref(),
+        Some("/var/lib/jkb-land/jkb/pnpm-store")
+    );
+    assert_eq!(
+        env("npm_config_registry").as_deref(),
+        Some("https://registry.npmjs.org/")
+    );
+    assert_eq!(env("npm_config_cache_dir"), None);
+    // pnpm 11's spelling, which is the only one it reads.
+    assert_eq!(
+        env("pnpm_config_store_dir").as_deref(),
+        Some("/var/lib/jkb-land/jkb/pnpm-store")
+    );
+    assert_eq!(
+        env("pnpm_config_cache_dir").as_deref(),
+        Some("/var/lib/jkb-land/jkb/cache/pnpm")
+    );
+    assert_eq!(
+        env("pnpm_config_registry").as_deref(),
+        Some("https://registry.npmjs.org/")
+    );
+    assert_eq!(env("pnpm_config_pm_on_fail").as_deref(), Some("ignore"));
+    assert_eq!(env("XDG_CACHE_HOME"), None);
     assert_eq!(
         spec.program,
         [
@@ -809,6 +851,48 @@ fn a_fetch_jail_binds_only_the_caches_writable_and_shares_the_network() {
         ..run.clone()
     };
     assert!(jail::fetch(&a, &outside).is_err());
+}
+
+/// The fetch and the command gate name one pnpm store and one pnpm cache, both in the land area,
+/// so the gate's offline install finds what the fetch wrote (pnpm 11's supply-chain verdicts
+/// included), and every pnpm setting either gives in pnpm 10's spelling it also gives in pnpm 11's.
+#[test]
+fn the_fetch_and_the_gate_name_one_pnpm_store_and_cache() {
+    let t = image();
+    let p = policy(&t);
+    let a = area(&p);
+    let fetch = jail::fetch_env(&a, &fetch_run(&p));
+    let gate = jail::gate_env(&a, &command_run(&p));
+    let get = |env: &[(String, String)], k: &str| {
+        env.iter()
+            .find(|(n, _)| n == k)
+            .map_or_else(|| panic!("{k} unset"), |(_, v)| v.clone())
+    };
+    for k in ["pnpm_config_store_dir", "pnpm_config_cache_dir"] {
+        let in_fetch = get(&fetch, k);
+        assert_eq!(in_fetch, get(&gate, k), "{k}");
+        assert!(
+            Path::new(&in_fetch).starts_with(a.dir.path()),
+            "{k}={in_fetch}"
+        );
+    }
+    assert_eq!(
+        get(&fetch, "npm_config_store_dir"),
+        get(&gate, "npm_config_store_dir")
+    );
+    for env in [&fetch, &gate] {
+        for (k, v) in env {
+            let Some(rest) = k.strip_prefix("npm_config_") else {
+                continue;
+            };
+            if rest == "manage_package_manager_versions" {
+                assert_eq!(v, "false");
+                assert_eq!(get(env, "pnpm_config_pm_on_fail"), "ignore");
+            } else {
+                assert_eq!(&get(env, &format!("pnpm_config_{rest}")), v, "{k}");
+            }
+        }
+    }
 }
 
 /// A fetcher over the repository's root reaches both scripts as `<fetcher>:.`, verbatim: the one

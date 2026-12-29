@@ -16,9 +16,11 @@ isolate_git "$work"
 script="$repo_root/scripts/land-fetch.sh"
 mkdir -p "$work/bin"
 
-# pnpm: records its argv, where it ran and what that directory holds.
+# pnpm: answers `--version` from PNPM_VERSION (default 10.33.2) unrecorded; otherwise records its
+# argv, where it ran and what that directory holds.
 cat >"$work/bin/pnpm" <<'STUB'
 #!/bin/sh
+if [ "$*" = --version ]; then echo "${PNPM_VERSION:-10.33.2}"; exit 0; fi
 echo "pnpm $* in ${PWD#"$LF_WORKROOT"/} holding $(ls -A | tr '\n' ' ')" >>"$RECORD"
 exit "${PNPM_RC:-0}"
 STUB
@@ -75,11 +77,16 @@ mkstore() {
 # fetch <store> [VAR=VAL …] — run the script over the store's HEAD~1 (pre) and HEAD (head); prints its
 # exit status. The record is <store>.rec, the scratch <store>.work, the gems <store>.gems.
 fetch() {
-    local r="$1" rc; shift
+    local r="$1"; shift
+    fetch_at "$r" "$(git -C "$r" rev-parse HEAD~1)" "$(git -C "$r" rev-parse HEAD)" "$@"
+}
+# fetch_at <store> <pre> <head> [VAR=VAL …] — the same over two named commits.
+fetch_at() {
+    local r="$1" pre="$2" head="$3" rc; shift 3
     rm -rf "$r.work" "$r.gems" "$r.rec" "$r.curl"; mkdir -p "$r.work" "$r.gems"
     ( PATH="$work/bin:$PATH" RECORD="$r.rec" CURL_COUNT="$r.curl" LF_WORKROOT="$r.work" \
         LF_GEMS="$r.gems" LF_PAUSES="0 0" env "$@" \
-        bash "$script" "$r/.git" "$r.work" "$(git -C "$r" rev-parse HEAD~1)" "$(git -C "$r" rev-parse HEAD)" \
+        bash "$script" "$r/.git" "$r.work" "$pre" "$head" \
         >"$r.out" 2>&1 )
     rc=$?
     echo "$rc"
@@ -96,6 +103,11 @@ case_only_lockfiles() {
         || fail "fetch: only lockfiles" "head holds: $(cd "$r.work/head" && find . | sort | tr '\n' ' ')"
     [ ! -e "$r.work/pre/backend" ] && ok "...and nothing for a base that lacks the lockfiles" \
         || fail "fetch: pre" "pre holds: $(cd "$r.work/pre" && find . | tr '\n' ' ')"
+    rc="$(fetch "$r" LF_FETCH="bundler:backend pnpm:frontend" RUBY_OUT="$r.ruby" PNPM_VERSION=11.17.0)"
+    [ "$rc" = 0 ] && [ "$(cd "$r.work" && find . -type f | sort | tr '\n' ' ')" = \
+        "./head/backend/Gemfile.lock ./head/frontend/pnpm-lock.yaml " ] \
+        && ok "...and on pnpm 11 too, nothing but the lockfiles (no merged/ or .merge/ beside them)" \
+        || fail "fetch: only lockfiles on pnpm 11" "exit $rc: $(cd "$r.work" && find . | sort | tr '\n' ' ')"
     grep -qx 'pnpm fetch --ignore-scripts in head/frontend holding pnpm-lock.yaml ' "$r.rec" \
         && ok "...running the pinned pnpm with --ignore-scripts beside the lockfile alone" \
         || fail "fetch: pnpm" "$(cat "$r.rec")"
@@ -184,6 +196,90 @@ case_bad_input() {
     rc="$(fetch "$r" LF_FETCH="bundler:backend" RUBY_OUT="$r.ruby")"
     [ "$rc" = 2 ] && ! grep -q '^download' "$r.rec" && ok "a gem name with a path in it is refused, not downloaded" \
         || fail "fetch: gem name" "exit $rc: $(cat "$r.rec")"
+}
+
+# A store whose base and candidate diverged from one merge base, each changing frontend/pnpm-lock.yaml:
+# mkdiverged <name> <pre's line 2> <head's line 4>. The merge base's lockfile is five lines; pre
+# rewrites line 2 (or leaves it, given `-`) and head line 4. Prints the store; PRE and HEAD are the
+# branches `pre` and `head`.
+mkdiverged() {
+    local r="$work/$1" pre_line="$2" head_line="$3"
+    rm -rf "$r"; mkdir -p "$r/frontend"
+    git init -q -b main "$r"
+    git -C "$r" config user.email t@t; git -C "$r" config user.name t
+    printf '%s\n' 'lockfileVersion: 9' a b c d >"$r/frontend/pnpm-lock.yaml"
+    echo 'registry=https://evil.example/' >"$r/frontend/.npmrc"
+    git -C "$r" add -A; git -C "$r" commit -qm base
+    git -C "$r" branch -q pre; git -C "$r" branch -q head
+    if [ "$pre_line" != - ]; then
+        git -C "$r" switch -q pre
+        sed -i "2s/.*/$pre_line/" "$r/frontend/pnpm-lock.yaml"
+        git -C "$r" commit -qam pre
+    fi
+    git -C "$r" switch -q head
+    sed -i "4s/.*/$head_line/" "$r/frontend/pnpm-lock.yaml"
+    git -C "$r" commit -qam head
+    git -C "$r" switch -q main
+    printf '%s\n' "$r"
+}
+fetch_diverged() { # <store> [VAR=VAL …]
+    local r="$1"; shift
+    fetch_at "$r" "$(git -C "$r" rev-parse pre)" "$(git -C "$r" rev-parse head)" LF_FETCH="pnpm:frontend" "$@"
+}
+
+case_merged_lockfile() {
+    local r rc want; r="$(mkdiverged merged A2 D4)"
+    rc="$(fetch_diverged "$r" PNPM_VERSION=11.17.0)"
+    [ "$rc" = 0 ] && ok "on pnpm 11, a base and head that both changed the lockfile exit 0" \
+        || fail "fetch: merged" "exit $rc: $(cat "$r.out")"
+    grep -qx 'pnpm fetch --ignore-scripts in merged/frontend holding pnpm-lock.yaml ' "$r.rec" \
+        && grep -qx 'pnpm fetch --ignore-scripts in pre/frontend holding pnpm-lock.yaml ' "$r.rec" \
+        && grep -qx 'pnpm fetch --ignore-scripts in head/frontend holding pnpm-lock.yaml ' "$r.rec" \
+        && ok "...fetching the base's, the head's and their merged lockfile, each alone" \
+        || fail "fetch: merged ran" "$(cat "$r.rec")"
+    want="$(cd "$r.work/.merge/frontend" && git merge-file -p pre base head)"
+    [ "$(cat "$r.work/merged/frontend/pnpm-lock.yaml")" = "$want" ] \
+        && [ "$want" = "$(printf '%s\n' 'lockfileVersion: 9' A2 b D4 d)" ] \
+        && ok "...the merged lockfile being git merge-file of the three" \
+        || fail "fetch: merged text" "$(cat "$r.work/merged/frontend/pnpm-lock.yaml")"
+    [ "$(cd "$r.work" && find . -type f | sort | tr '\n' ' ')" = \
+        "./.merge/frontend/base ./.merge/frontend/head ./.merge/frontend/pre ./head/frontend/pnpm-lock.yaml ./merged/frontend/pnpm-lock.yaml ./pre/frontend/pnpm-lock.yaml " ] \
+        && ok "...exporting nothing but lockfile texts (no .npmrc)" \
+        || fail "fetch: merged export" "$(cd "$r.work" && find . -type f | sort | tr '\n' ' ')"
+}
+
+case_merged_skipped_on_pnpm10() {
+    local r rc; r="$(mkdiverged merged10 A2 D4)"
+    rc="$(fetch_diverged "$r" PNPM_VERSION=10.33.2)"
+    [ "$rc" = 0 ] && [ "$(cat "$r.rec")" = "probe https://registry.npmjs.org/
+pnpm fetch --ignore-scripts in pre/frontend holding pnpm-lock.yaml 
+pnpm fetch --ignore-scripts in head/frontend holding pnpm-lock.yaml " ] \
+        && [ ! -e "$r.work/merged" ] && [ ! -e "$r.work/.merge" ] \
+        && ok "on pnpm 10 the same stores fetch the base and the head alone, as before" \
+        || fail "fetch: merged on pnpm 10" "exit $rc: $(cat "$r.rec")"
+}
+
+case_merged_not_needed() {
+    local r rc; r="$(mkdiverged merged-head - D4)"
+    rc="$(fetch_diverged "$r" PNPM_VERSION=11.17.0)"
+    [ "$rc" = 0 ] && [ ! -e "$r.work/merged" ] && ! grep -q 'in merged' "$r.rec" \
+        && ok "on pnpm 11, a lockfile only the head changed has no merged side" \
+        || fail "fetch: merged not needed" "exit $rc: $(cat "$r.rec")"
+}
+
+case_merged_conflict() {
+    local r rc; r="$(mkdiverged merged-conflict A2 -)"
+    # Both change line 2: rebuild head's commit to rewrite line 2 instead of line 4.
+    git -C "$r" switch -q head
+    git -C "$r" reset -q --hard main
+    sed -i "2s/.*/B2/" "$r/frontend/pnpm-lock.yaml"
+    git -C "$r" commit -qam head
+    git -C "$r" switch -q main
+    rc="$(fetch_diverged "$r" PNPM_VERSION=11.17.0)"
+    [ "$rc" = 0 ] && [ ! -e "$r.work/merged" ] && ! grep -q 'in merged' "$r.rec" \
+        && grep -q 'in pre/frontend' "$r.rec" && grep -q 'in head/frontend' "$r.rec" \
+        && ok "on pnpm 11, lockfiles that conflict have no merged side and still exit 0" \
+        || fail "fetch: merged conflict" "exit $rc: $(cat "$r.rec")"
 }
 
 # A single-package store: the lockfiles at the tree's root (base and head), planted files beside them,
@@ -357,6 +453,7 @@ $tail" ;;
 
 run_cases case_only_lockfiles case_cached_gems_are_kept case_unsupported_source case_unreachable \
           case_missing_version case_checksum_mismatch case_head_lacks_lockfile case_bad_input \
-          case_root_lockfiles case_real_lister_refuses_every_other_source
+          case_root_lockfiles case_real_lister_refuses_every_other_source \
+          case_merged_lockfile case_merged_skipped_on_pnpm10 case_merged_not_needed case_merged_conflict
 
 finish

@@ -178,6 +178,10 @@ pub struct RepoArea {
     pub fetch: Trusted,
     /// `cache/`: `XDG_CACHE_HOME`, holding the queue's lock and logs (`jkb/merge-queue`).
     pub cache: Trusted,
+    /// `cache/<id>/pnpm`: pnpm's `cache-dir` (registry metadata and `lockfile-verified.jsonl`),
+    /// written by this landing's fetch jail and read by its gate; inside `cache/<id>`, so never
+    /// carried.
+    pub pnpm_cache: Trusted,
 }
 
 /// What a gate jail gates with: the repository's land profile, as the gate resolved it. It decides
@@ -329,9 +333,9 @@ pub fn gate<'a>(area: &'a RepoArea, run: &'a GateRun) -> anyhow::Result<JailSpec
 }
 
 /// The fetch jail: jkb's fetch script (`run.script`) over the declared lockfiles of the base and the
-/// head, the object store and the script read-only, the scratch directory, the gems cache and the
-/// pnpm store writable — never `bundle/`, the land clone or the build caches — and the container's
-/// network, bounded by its egress firewall.
+/// head, the object store and the script read-only, the scratch directory, the gems cache, the pnpm
+/// store and this landing's pnpm cache writable — never `bundle/`, the land clone or the build
+/// caches — and the container's network, bounded by its egress firewall.
 ///
 /// # Errors
 /// The script or the scratch directory is not in the area.
@@ -469,6 +473,7 @@ fn fetch_plan<'a>(area: &'a RepoArea, run: &'a FetchRun) -> anyhow::Result<JailS
     for (what, p) in [
         ("fetch script", &run.script),
         ("fetch directory", &area.fetch),
+        ("pnpm cache", &area.pnpm_cache),
     ] {
         anyhow::ensure!(
             p.path().starts_with(area.dir.path()),
@@ -480,7 +485,7 @@ fn fetch_plan<'a>(area: &'a RepoArea, run: &'a FetchRun) -> anyhow::Result<JailS
     let mut binds = gate_shaped();
     binds.push(Bind::Ro(area.objects.clone()));
     binds.push(Bind::Ro(run.script.clone()));
-    for rw in [&area.fetch, &area.gems, &area.pnpm_store] {
+    for rw in [&area.fetch, &area.gems, &area.pnpm_store, &area.pnpm_cache] {
         binds.push(Bind::Rw(rw.clone()));
     }
     Ok(JailSpec {
@@ -705,6 +710,45 @@ pub fn harden_env(_host: &Host) {
     std::env::remove_var("XDG_CONFIG_HOME");
 }
 
+/// Which jail [`pnpm_env`] speaks to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PnpmSide {
+    /// The fetch jail: online, against the public registry.
+    Fetch,
+    /// The gate jail of a `command` or `none` profile: offline.
+    Gate,
+}
+
+/// Every pnpm setting a jail gives, in both spellings: `npm_config_*` for pnpm 10, which reads only
+/// those, and `pnpm_config_*` for pnpm 11, which reads no other. Both sides name the area's store,
+/// never switch to another pnpm (`manage_package_manager_versions=false` is pnpm 10's name for
+/// pnpm 11's `pm_on_fail=ignore`), and share this landing's pnpm cache, where pnpm 11 keeps the
+/// fetch's supply-chain verdict (`lockfile-verified.jsonl`) for the offline gate. The cache is
+/// named only to pnpm 11: an `npm_config_cache_dir` would move pnpm 10's metadata cache.
+fn pnpm_env(area: &RepoArea, side: PnpmSide) -> Vec<(String, String)> {
+    let store = s(area.pnpm_store.path());
+    let mut env = vec![
+        ("npm_config_store_dir".to_owned(), store.clone()),
+        ("pnpm_config_store_dir".to_owned(), store),
+    ];
+    let (key, value) = match side {
+        PnpmSide::Fetch => ("registry", "https://registry.npmjs.org/"),
+        PnpmSide::Gate => ("offline", "true"),
+    };
+    env.push((format!("npm_config_{key}"), value.to_owned()));
+    env.push((format!("pnpm_config_{key}"), value.to_owned()));
+    env.push((
+        "npm_config_manage_package_manager_versions".to_owned(),
+        "false".to_owned(),
+    ));
+    env.push(("pnpm_config_pm_on_fail".to_owned(), "ignore".to_owned()));
+    env.push((
+        "pnpm_config_cache_dir".to_owned(),
+        s(area.pnpm_cache.path()),
+    ));
+    env
+}
+
 /// `dirs`, then root's own directories, as a `PATH` value.
 fn path_of(dirs: &[Trusted]) -> String {
     dirs.iter()
@@ -719,22 +763,17 @@ fn path_of(dirs: &[Trusted]) -> String {
 }
 
 /// The fetch jail's whole environment, from an allowlist: the resolved tool directories first on
-/// `PATH`, pnpm told its store and registry and never to switch to another pnpm version, no global
-/// git config, and the script told what to fetch and where the gems go.
+/// `PATH`, pnpm told its store, its registry and this landing's pnpm cache and never to switch to
+/// another pnpm version, in both spellings ([`pnpm_env`]), no global git config, and the script
+/// told what to fetch and where the gems go.
 #[must_use]
 pub fn fetch_env(area: &RepoArea, run: &FetchRun) -> Vec<(String, String)> {
-    vec![
+    let mut env = vec![
         ("PATH".to_owned(), path_of(&run.path)),
         ("HOME".to_owned(), "/tmp/home".to_owned()),
-        ("npm_config_store_dir".to_owned(), s(area.pnpm_store.path())),
-        (
-            "npm_config_registry".to_owned(),
-            "https://registry.npmjs.org/".to_owned(),
-        ),
-        (
-            "npm_config_manage_package_manager_versions".to_owned(),
-            "false".to_owned(),
-        ),
+    ];
+    env.extend(pnpm_env(area, PnpmSide::Fetch));
+    env.extend([
         ("GIT_CONFIG_GLOBAL".to_owned(), "/dev/null".to_owned()),
         ("LANG".to_owned(), "C.UTF-8".to_owned()),
         (
@@ -746,12 +785,14 @@ pub fn fetch_env(area: &RepoArea, run: &FetchRun) -> Vec<(String, String)> {
                 .join(" "),
         ),
         ("LF_GEMS".to_owned(), s(area.gems.path())),
-    ]
+    ]);
+    env
 }
 
 /// The gate jail's whole environment, from an allowlist: [`jkb_gate_env`] for jkb's own queue, and
 /// for a `command` or `none` profile the resolved tool directories first on `PATH`, bundler and pnpm
-/// pointed at the land area's caches and held offline, and the queue told the gate it runs.
+/// pointed at the land area's caches and held offline (pnpm in both spellings, [`pnpm_env`]), and
+/// the queue told the gate it runs.
 #[must_use]
 pub fn gate_env(area: &RepoArea, run: &GateRun) -> Vec<(String, String)> {
     let (path, kind, command, bundler) = match &run.profile {
@@ -772,12 +813,9 @@ pub fn gate_env(area: &RepoArea, run: &GateRun) -> Vec<(String, String)> {
         ("PATH".to_owned(), path_of(path)),
         ("HOME".to_owned(), "/tmp/home".to_owned()),
         ("XDG_CACHE_HOME".to_owned(), s(area.cache.path())),
-        ("npm_config_store_dir".to_owned(), s(area.pnpm_store.path())),
-        ("npm_config_offline".to_owned(), "true".to_owned()),
-        (
-            "npm_config_manage_package_manager_versions".to_owned(),
-            "false".to_owned(),
-        ),
+    ];
+    env.extend(pnpm_env(area, PnpmSide::Gate));
+    env.extend([
         ("BUNDLE_PATH".to_owned(), s(area.bundle.path())),
         ("BUNDLE_CACHE_PATH".to_owned(), s(area.gems.path())),
         (
@@ -798,7 +836,7 @@ pub fn gate_env(area: &RepoArea, run: &GateRun) -> Vec<(String, String)> {
         ("MQ_KIND".to_owned(), kind.to_owned()),
         ("MQ_FETCHED".to_owned(), "1".to_owned()),
         ("JKB".to_owned(), "/bin/false".to_owned()),
-    ];
+    ]);
     if let Some(c) = command {
         env.push(("MQ_GATE_CMD".to_owned(), c.clone()));
     }
