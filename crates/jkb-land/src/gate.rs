@@ -531,39 +531,101 @@ const INCOMING_PACK: &str = "incoming.pack";
 /// `Broken pipe`, which threw its own reason away; and git checks for bytes after the pack only when
 /// its stdin is a regular file, so on a pipe that check depended on timing. A pack that indexes is
 /// removed; one that does not is KEPT, for the operator to inspect, until the next landing begins and
-/// [`clear_stale_pack`] removes it, so the area never holds more than one.
-fn spool_and_index(l: &Landing<'_>, input: &mut dyn Read) -> Result<()> {
+/// [`clear_stale_pack`] removes it, so the area never holds more than one. An index-pack killed by a
+/// signal is run once more from the same file ([`index_with_retry`]).
+fn spool_and_index(l: &mut Landing<'_>, input: &mut dyn Read) -> Result<()> {
     let bytes = {
         let mut f = l
             .dir
             .create_new(INCOMING_PACK, 0o644)
             .with_context(|| format!("creating {INCOMING_PACK}"))?;
-        let n = std::io::copy(input, &mut f).context("reading the pack from the runner")?;
+        // By hand rather than `io::copy`, so a failed read (the runner's side) and a failed write
+        // (this area's disk) say which they were. The whole input is drained before git runs.
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut n: u64 = 0;
+        loop {
+            let got = match input.read(&mut buf) {
+                Ok(0) => break,
+                Ok(got) => got,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e).context("reading the pack from the runner"),
+            };
+            f.write_all(&buf[..got])
+                .with_context(|| format!("spooling the pack to {INCOMING_PACK}"))?;
+            n += got as u64;
+        }
         f.flush()
-            .with_context(|| format!("writing {INCOMING_PACK}"))?;
+            .with_context(|| format!("spooling the pack to {INCOMING_PACK}"))?;
         n
     };
-    let pack = l
-        .dir
-        .child(INCOMING_PACK, &l.cfg.policy)?
-        .open_read()
-        .with_context(|| format!("reopening {INCOMING_PACK}"))?;
-    let o = git::host_git(&l.objects, &l.home, &HostOp::IndexPack)?
-        .stdin(pack)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .context("running git index-pack")?;
-    anyhow::ensure!(
-        o.status.success(),
-        "{}; the pack is kept at {}",
-        index_failure(o.status, &o.stderr, Some(bytes)),
-        l.dir.path().join(INCOMING_PACK).display()
-    );
+    let kept = l.dir.path().join(INCOMING_PACK).display().to_string();
+    let retried = index_with_retry(Some(bytes), || {
+        let pack = l
+            .dir
+            .child(INCOMING_PACK, &l.cfg.policy)
+            .map_err(std::io::Error::other)?
+            .open_read()?;
+        git::host_git(&l.objects, &l.home, &HostOp::IndexPack)
+            .map_err(std::io::Error::other)?
+            .stdin(pack)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+    })
+    .map_err(|e| anyhow::anyhow!("{e:#}; the pack is kept at {kept}"))?;
+    if let Some(first) = retried {
+        l.say(&format!(
+            "git index-pack {}: indexed on a retry",
+            how_it_ended(first)
+        ));
+    }
     l.dir
         .remove(INCOMING_PACK)
         .with_context(|| format!("removing {INCOMING_PACK}"))?;
     Ok(())
+}
+
+/// Whether an index-pack that ended `s` is worth one more run over the same bytes: only a death by
+/// signal (killed, which under load is the out-of-memory killer), never an exit code — that is git
+/// judging the bytes, which is deterministic, and a retry would only hide its verdict.
+fn worth_retry(s: std::process::ExitStatus) -> bool {
+    s.code().is_none()
+}
+
+/// Run `run` (one `git index-pack` over a pack of `bytes` bytes) until it succeeds, at most twice: the
+/// second run only when [`worth_retry`] says the first's end was not git's verdict. A failure to start
+/// it is not retried. `Ok(Some(first))` when the first run ended `first` and the retry indexed.
+///
+/// # Errors
+/// `run` could not start index-pack, or index-pack did not index: in its own words
+/// ([`index_failure`]), saying how the first run ended when the retry was spent.
+fn index_with_retry(
+    bytes: Option<u64>,
+    mut run: impl FnMut() -> std::io::Result<std::process::Output>,
+) -> Result<Option<std::process::ExitStatus>> {
+    let mut first = None;
+    loop {
+        let o = run().context("running git index-pack")?;
+        if o.status.success() {
+            return Ok(first);
+        }
+        let why = index_failure(o.status, &o.stderr, bytes);
+        match first {
+            None if worth_retry(o.status) => first = Some(o.status),
+            None => anyhow::bail!(why),
+            Some(f) => anyhow::bail!("{why} (after a retry: the first run {})", how_it_ended(f)),
+        }
+    }
+}
+
+/// How a run that ended `s` ended, after its subject: `exited 1`, `was killed by signal 9, SIGKILL`.
+fn how_it_ended(s: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt as _;
+    match (s.code(), s.signal()) {
+        (Some(c), _) => format!("exited {c}"),
+        (None, Some(sig)) => format!("was killed by signal {sig}, {}", signal_name(sig)),
+        (None, None) => format!("ended {s}"),
+    }
 }
 
 /// Remove the [`INCOMING_PACK`] an earlier failed landing kept, before the free-space check: this
@@ -1556,5 +1618,91 @@ fn signal_name(sig: i32) -> &'static str {
         24 => "SIGXCPU",
         25 => "SIGXFSZ",
         _ => "another signal",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::{ExitStatus, Output};
+
+    use super::index_with_retry;
+
+    /// The `Output` of a run that ended with the raw wait status `raw`.
+    fn output(raw: i32, stderr: &str) -> Output {
+        Output {
+            status: ExitStatus::from_raw(raw),
+            stdout: Vec::new(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    /// `index_with_retry` over the runs `ends`, one per call, and how many it made.
+    fn retry(ends: Vec<std::io::Result<Output>>) -> (anyhow::Result<Option<ExitStatus>>, usize) {
+        let calls = Cell::new(0);
+        let mut ends = ends.into_iter();
+        let r = index_with_retry(Some(64), || {
+            calls.set(calls.get() + 1);
+            ends.next()
+                .expect("index_with_retry ran index-pack more often than expected")
+        });
+        (r, calls.get())
+    }
+
+    #[test]
+    fn a_signal_death_is_retried_once_and_a_retry_that_indexes_is_ok() {
+        let (r, calls) = retry(vec![Ok(output(9, "")), Ok(output(0, ""))]);
+        assert_eq!(r.unwrap(), Some(ExitStatus::from_raw(9)));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn an_exit_is_git_s_verdict_and_never_retried() {
+        let (r, calls) = retry(vec![Ok(output(128 << 8, "")), Ok(output(0, ""))]);
+        let why = format!("{:#}", r.unwrap_err());
+        assert!(why.contains("exited 128"), "{why}");
+        assert!(!why.contains("after a retry"), "{why}");
+        assert_eq!(calls, 1);
+        // With git's own words, those are what it names.
+        let (r, calls) = retry(vec![Ok(output(
+            128 << 8,
+            "fatal: pack signature mismatch\n",
+        ))]);
+        let why = format!("{:#}", r.unwrap_err());
+        assert!(why.contains("fatal: pack signature mismatch"), "{why}");
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn two_signal_deaths_spend_the_retry_and_name_both() {
+        let (r, calls) = retry(vec![
+            Ok(output(9, "")),
+            Ok(output(9, "")),
+            Ok(output(0, "")),
+        ]);
+        let why = format!("{:#}", r.unwrap_err());
+        assert!(why.contains("killed by signal 9"), "{why}");
+        assert!(why.contains("after a retry"), "{why}");
+        assert_eq!(calls, 2);
+        // A retry that ends in an exit names the exit, and the first run's signal.
+        let (r, calls) = retry(vec![Ok(output(15, "")), Ok(output(1 << 8, ""))]);
+        let why = format!("{:#}", r.unwrap_err());
+        assert!(why.contains("exited 1"), "{why}");
+        assert!(why.contains("after a retry"), "{why}");
+        assert!(why.contains("signal 15, SIGTERM"), "{why}");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn a_run_that_cannot_start_is_not_retried() {
+        let (r, calls) = retry(vec![
+            Err(std::io::Error::other("no such program")),
+            Ok(output(0, "")),
+        ]);
+        let why = format!("{:#}", r.unwrap_err());
+        assert!(why.contains("running git index-pack"), "{why}");
+        assert!(why.contains("no such program"), "{why}");
+        assert_eq!(calls, 1);
     }
 }

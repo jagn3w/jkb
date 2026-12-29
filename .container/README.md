@@ -1182,7 +1182,10 @@ the guard measures by default. Without it the first landing through the land run
 reads the staging branch's tip and the branch's (a head moved since admission is exit 6, nothing
 exported), and packs the head and the base, less what the land clone already has, inside the REPO jail.
 The gate spools the pack to `incoming.pack`, then indexes it into its object store (every object
-named by its own hash; the file is kept on failure, for diagnosis), points the
+named by its own hash; the file is kept on failure, for diagnosis). It drains the whole pack before
+git runs, so an index-pack that ends early no longer breaks the runner's pipe, and an index-pack
+killed by a signal is run once more from the same file, while an exit code, git's verdict on the
+bytes, never is. It then points the
 clone's branches at the admitted tips, writes the queue's embedded copy, and runs the GATE jail:
 `bash <copy> <branch> <onto> <work>` with `MQ_APPROVED_HEAD` and `MQ_RECORDS=caller`. It takes the
 commit to move in from the queue's FIRST `merge-queue: graft <PRE> <GRAFT>` line, which the queue

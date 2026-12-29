@@ -672,6 +672,8 @@ fn a_green_landing_lands_moves_the_staging_branch_and_closes_the_task() {
     );
     assert!(Path::new(&log).is_file());
     assert!(!e.area(&format!("run/{}.sh", s.id)).exists());
+    // The pack it indexed is not kept.
+    assert!(!e.area("incoming.pack").exists());
     // The repository's slot is free again.
     assert_eq!(e.db.read(|c| land::holder(c, "t")).unwrap(), None);
 }
@@ -1078,6 +1080,52 @@ fn a_pack_index_pack_rejects_is_reported_by_its_own_error_not_a_broken_pipe() {
     // The pack that failed is kept, whole, for the operator to inspect.
     let kept = e.area("incoming.pack");
     assert_eq!(std::fs::metadata(&kept).unwrap().len(), 1 << 20);
+}
+
+/// The runner's side of the same failure, over a real pipe as its feeder writes one: 4 MiB of junk is
+/// far more than a pipe holds, and index-pack refuses the signature in its first few KiB, so a gate
+/// that wrote into index-pack as it read met `Broken pipe` with megabytes left, every time. The gate
+/// drains the whole pipe before git runs, so the feeder's write succeeds and the outcome is git's.
+#[test]
+fn a_pack_index_pack_rejects_early_drains_the_runner_s_pipe_and_reports_git_s_reason() {
+    use std::io::Write as _;
+    const JUNK: usize = 4 << 20;
+    let e = E2e::new(|r| std::fs::write(r.join("f"), "base\nwork\n").unwrap());
+    let cfg = gate_config(&e);
+    for _ in 0..100 {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let mut input = gate_header(&e, "exec-1").into_bytes();
+        input.push(b'\n');
+        let feeder = std::thread::spawn(move || {
+            writer.write_all(&input)?;
+            writer.write_all(&b"JUNK".repeat(JUNK / 4))
+        });
+        let mut out = Vec::new();
+        let o = jkb_land::gate::run(&cfg, reader, &mut out).unwrap();
+        let fed = feeder.join().unwrap();
+        if o.verdict == Verdict::Requeue {
+            // The lock was held for an instant (see `gate_pack`): the gate read nothing. Again.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            continue;
+        }
+        assert_eq!(o.verdict, Verdict::Error, "{}", o.detail);
+        assert!(!o.detail.contains("Broken pipe"), "{}", o.detail);
+        assert!(o.detail.contains("did not index"), "{}", o.detail);
+        assert!(o.detail.contains("fatal: pack signature"), "{}", o.detail);
+        assert!(
+            o.detail.contains(&format!("({JUNK} bytes)")),
+            "{}",
+            o.detail
+        );
+        fed.expect("the gate drained the runner's whole pack before git ran");
+        // Kept whole for the operator, until the next landing begins.
+        assert_eq!(
+            std::fs::metadata(e.area("incoming.pack")).unwrap().len(),
+            JUNK as u64
+        );
+        return;
+    }
+    panic!("the repository's gate lock stayed held for two seconds");
 }
 
 /// Git checks for bytes after a pack only when its stdin is a regular file, so on a pipe this was a
