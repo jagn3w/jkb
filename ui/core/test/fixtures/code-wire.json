@@ -1,0 +1,107 @@
+{
+  "worktrees": {
+    "dir": "/r/jkb",
+    "worktrees": [
+      {
+        "path": "/r/jkb",
+        "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "branch": "main",
+        "detached": false,
+        "bare": false,
+        "locked": false,
+        "prunable": false,
+        "landed": true
+      },
+      {
+        "path": "/c/wt",
+        "head": null,
+        "branch": null,
+        "detached": true,
+        "bare": false,
+        "locked": true,
+        "prunable": true,
+        "landed": null
+      },
+      {
+        "path": "/r/jkb/.claude/worktrees/agent-0a1b",
+        "head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "branch": null,
+        "detached": true,
+        "bare": false,
+        "locked": false,
+        "prunable": false,
+        "landed": false
+      }
+    ]
+  },
+  "changes": {
+    "dir": "/r/jkb",
+    "top": "/r/jkb",
+    "pin": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "changes": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "tip": "cccccccccccccccccccccccccccccccccccccccc",
+    "base": "dddddddddddddddddddddddddddddddddddddddd",
+    "files": [
+      { "status": "M", "path": "a.rs", "old_path": null },
+      { "status": "R", "path": "new.rs", "old_path": "old.rs" }
+    ],
+    "files_truncated": false,
+    "masks": [".bashrc", ".claude/settings.json"]
+  },
+  "file": {
+    "dir": "/r/jkb",
+    "top": "/r/jkb",
+    "path": "new.rs",
+    "old_path": "old.rs",
+    "base": "dddddddddddddddddddddddddddddddddddddddd",
+    "old": { "kind": "text", "text": "x\n", "size": 2 },
+    "new": { "kind": "binary", "size": 3 }
+  },
+  "branches": {
+    "dir": "/r/jkb",
+    "top": "/r/jkb",
+    "trunk": { "name": "main", "ref": "origin/main" },
+    "branches": [
+      {
+        "name": "fleet/merged",
+        "local": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "remote": "cccccccccccccccccccccccccccccccccccccccc",
+        "exists": "both",
+        "ahead": 0,
+        "unpushed": 1,
+        "merged": { "evidence": "merge_commit", "commit": "dddddddddddddddddddddddddddddddddddddddd", "pr": 84, "reason": null },
+        "pr": null
+      },
+      {
+        "name": "fleet/open",
+        "local": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "remote": null,
+        "exists": "local",
+        "ahead": 3,
+        "unpushed": 3,
+        "merged": { "evidence": "none", "commit": null, "pr": null, "reason": null },
+        "pr": { "number": 91, "state": "open", "reason": null }
+      },
+      {
+        "name": "fleet/gone",
+        "local": null,
+        "remote": null,
+        "exists": "unknown",
+        "ahead": null,
+        "unpushed": null,
+        "merged": { "evidence": "unknown", "commit": null, "pr": null, "reason": "the branch's refs could not be read" },
+        "pr": { "number": null, "state": "unknown", "reason": "`gh` is not installed" }
+      }
+    ]
+  },
+  "sides": [
+    { "kind": "text", "text": "x\n", "size": 2 },
+    { "kind": "binary", "size": 3 },
+    { "kind": "too_large", "size": 9 },
+    { "kind": "link", "target": "../t" },
+    { "kind": "absent" },
+    { "kind": "other" }
+  ]
+}

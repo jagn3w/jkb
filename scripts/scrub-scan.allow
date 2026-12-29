@@ -1,0 +1,4 @@
+# scripts/scrub-scan.sh's exemptions: one `<kind> <path-glob>  # <reason>` per line. They apply to
+# the structural kinds (email, home-path, mac-hostname) only, never to a value rule, and every
+# exemption says why it is safe.
+email ui/pnpm-lock.yaml  # third-party package authors, recorded by pnpm

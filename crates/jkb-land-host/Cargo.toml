@@ -1,0 +1,20 @@
+[package]
+name = "jkb-land-host"
+description = "The binary's own handle on the land runner's trust base: what only the host wiring may do."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+# THE HOST'S, NOT THE RUNNER'S. `jkb-cli` (the binary's land-runner wiring) and `jkb-land-trust`
+# depend on this crate; `jkb-land` does not, so runner code cannot name anything here — not the
+# `Host` token the trust base's host-only constructors ask for, not the admissions lookup or its
+# install. `jkb-land`'s `tests/boundary.rs` holds all three dependency lists.
+[dependencies]
+
+[features]
+# A test's `Host` that installs nothing, and a per-thread admissions lookup: test builds only.
+testing = []

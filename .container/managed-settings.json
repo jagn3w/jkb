@@ -1,0 +1,57 @@
+{
+  "crossSessionInbound": "accept",
+  "sandbox": { "enabled": true, "failIfUnavailable": true, "allowUnsandboxedCommands": false },
+  "permissions": {
+    "deny": [
+      "Read(~/.jkb-container/**)",
+      "Read(~/.jkb-container)",
+      "Edit(~/repos/**/.claude/settings.json)",
+      "Edit(~/repos/**/.claude/settings.local.json)",
+      "Edit(~/repos/**/.claude/hooks/**)",
+      "Edit(~/repos/**/.claude/agents/**)",
+      "Edit(~/repos/**/.claude/skills/**)",
+      "Edit(~/repos/**/.claude/workflows/**)",
+      "Edit(~/repos/**/.mcp.json)",
+      "Edit(~/.claude/agents/**)",
+      "Edit(~/.claude/skills/**)",
+      "Edit(~/.claude/hooks/**)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb attest hook", "timeout": 10 }] },
+      { "matcher": "Write|Edit|MultiEdit|NotebookEdit", "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb attest hook", "timeout": 10 }] },
+      { "matcher": ".*", "hooks": [{ "type": "command", "command": "/usr/local/bin/deny-transcripts.sh", "timeout": 10 }] }
+    ],
+    "PostToolUse": [
+      { "matcher": ".*", "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb attest hook", "timeout": 10 }] }
+    ],
+    "PostToolUseFailure": [
+      { "matcher": ".*", "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb attest hook", "timeout": 10 }] }
+    ],
+    "PermissionDenied": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb attest hook", "timeout": 10 }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb attest hook", "timeout": 10 }] }
+    ],
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb attest hook", "timeout": 10 }] }
+    ],
+    "SubagentStart": [
+      { "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb attest hook", "timeout": 10 }] }
+    ],
+    "SubagentStop": [
+      { "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb attest hook", "timeout": 10 }] },
+      { "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb trace hook", "timeout": 10 }] }
+    ],
+    "SessionEnd": [
+      { "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb attest hook", "timeout": 10 }] },
+      { "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb trace hook", "timeout": 10 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb workflow next --stop-hook", "timeout": 20 }] },
+      { "hooks": [{ "type": "command", "command": "/usr/local/lib/jkb-hook/jkb trace hook", "timeout": 10 }] }
+    ]
+  }
+}

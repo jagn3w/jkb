@@ -1,0 +1,68 @@
+[package]
+name = "jkb-cli"
+description = "The jkb command-line interface."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# The crate is `jkb-cli` but the installed binary is `jkb`.
+[[bin]]
+name = "jkb"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.103"
+# The land runner sends a landing's output as `exec.output` does; the version jkb-api locks.
+base64 = "0.22.1"
+# The tree pin of a run request (`gitrepo::tree_pin`); already in the tree through jkb-core.
+blake3 = "1.8.5"
+clap = { version = "4.6.1", features = ["derive"] }
+# SIGINT only. Its `termination` feature would add SIGTERM, but SIGHUP with it, installed over an
+# ignored one — `nohup` would stop the daemon on a hangup. SIGTERM is tokio's, below (src/stop.rs).
+ctrlc = "3.5.2"
+jkb-fsm = { version = "0.1.0", path = "../jkb-fsm" }
+jkb-rbac = { version = "0.1.0", path = "../jkb-rbac" }
+jkb-api = { version = "0.1.0", path = "../jkb-api" }
+jkb-daemon = { version = "0.1.0", path = "../jkb-daemon" }
+jkb-core = { version = "0.1.0", path = "../jkb-core" }
+jkb-embed = { version = "0.1.0", path = "../jkb-embed" }
+jkb-index = { version = "0.1.0", path = "../jkb-index" }
+jkb-ingest = { version = "0.1.0", path = "../jkb-ingest" }
+jkb-land = { version = "0.1.0", path = "../jkb-land" }
+# The allowlist of repository-config keys (`git::config_key_allowed`), one copy for both audits.
+jkb-land-trust = { version = "0.1.0", path = "../jkb-land-trust" }
+# The binary's own handle on the land runner's trust base (`exec_cli::land_runner`): the `Host` token the
+# host-only constructors take and the admissions lookup it installs. `jkb-land` cannot name it.
+jkb-land-host = { version = "0.1.0", path = "../jkb-land-host" }
+jkb-mcp = { version = "0.1.0", path = "../jkb-mcp" }
+jkb-search = { version = "0.1.0", path = "../jkb-search" }
+jkb-sync = { version = "0.1.0", path = "../jkb-sync" }
+jkb-types = { version = "0.1.0", path = "../jkb-types" }
+# For the liveness probe: a safe wrapper over `kill(pid, 0)`, so the probe needs no subprocess and
+# no `unsafe` (the workspace denies it). Already in the tree transitively; named here because
+# owner.rs calls it directly. `fs` for the tree pin's no-follow reads (gitrepo::tree_pin).
+rustix = { version = "1.1.4", features = ["fs", "net", "process", "system"] }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json.workspace = true
+# SIGTERM alone, safely (src/stop.rs); the tokio jkb-daemon already locks, these features of it.
+tokio = { version = "1.52.3", features = ["rt", "signal"] }
+# `jkb staging ci fetch`: GitHub's public REST API over HTTPS (rustls, ring). The workspace's reqwest
+# carries no TLS backend; ureq 3.3.0 with rustls is already in the tree (headless_chrome's build, ort).
+ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
+# The onboarding inventory's walk of a checkout (src/onboard.rs); the version jkb-sync already locks.
+walkdir = "2"
+
+[dev-dependencies]
+# The land runner's end-to-end tests: each jail's program without `bwrap`, the gate on a thread.
+jkb-land = { version = "0.1.0", path = "../jkb-land", features = ["testing"] }
+jkb-land-host = { version = "0.1.0", path = "../jkb-land-host", features = ["testing"] }
+assert_cmd = "2.2.2"
+predicates = "3.1.4"
+# The attest hook's shell reader: nothing before a line hides a prune (src/worktree_ops.rs).
+proptest = { workspace = true }
+tempfile = "3.27.0"

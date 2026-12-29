@@ -1,0 +1,416 @@
+/* The Design tab's Plans and Tasks views (D53.6). Colour is meaning only: a staged span
+ * carries its state's accent, a failed or cancelled task is muted, nothing else is coloured. */
+
+/* Sticky: a pane bar sits inside the region that scrolls (a Design view, the Sessions preview, the
+ * Workflows column), and stays at its top while its own section scrolls under it. */
+.pane-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: var(--hairline-width) solid var(--hairline);
+  background: var(--bg);
+  min-width: 0;
+}
+
+.pane-bar h2 {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pane-bar .spacer {
+  flex: 1;
+}
+
+.pane-bar .picker select {
+  max-width: 150px;
+}
+
+.pane-body {
+  padding: var(--space-2) var(--space-3);
+}
+
+/* The Tasks view: the list on the left, the chosen task beside it. */
+.tasks-view {
+  display: grid;
+  grid-template-columns: minmax(260px, 2fr) minmax(320px, 3fr);
+  height: 100%;
+  min-height: 0;
+}
+
+.tasks-list,
+.tasks-detail {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+}
+
+.tasks-detail {
+  border-left: var(--hairline-width) solid var(--hairline);
+}
+
+.task-group h3 {
+  margin: var(--space-3) 0 var(--space-1);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.task-group:first-child h3 {
+  margin-top: 0;
+}
+
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.plan-hint {
+  margin: var(--space-1) 0;
+  font-size: var(--text-sm);
+}
+
+.plan-hint code {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  word-break: break-all;
+}
+
+.plan-card {
+  padding: var(--space-2) 0;
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.plan-card:last-child {
+  border-bottom: 0;
+}
+
+.plan-card[data-archived="true"] {
+  color: var(--ink-muted);
+}
+
+.plan-card > header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.plan-card h3 {
+  flex: 1;
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+.play-button {
+  color: var(--ink);
+}
+
+/* No list numbers: a sprint's heading carries its place ("sprint 2."), and a milestone's only sprint
+   has none. */
+.plan-steps {
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-2);
+  list-style: none;
+}
+
+.plan-steps > li {
+  margin-bottom: var(--space-2);
+}
+
+.step-text {
+  font-weight: 500;
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+/* A sprint's size against the cap: quiet until it is full. */
+.sprint-size {
+  font-weight: 400;
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: 999px;
+  padding: 0 var(--space-2);
+  white-space: nowrap;
+}
+
+.sprint-size[data-full] {
+  color: var(--alert);
+  border-color: var(--alert);
+  background: var(--alert-soft);
+}
+
+.milestone-progress {
+  font-size: var(--text-xs);
+}
+
+.step-spans {
+  list-style: none;
+  margin: var(--space-1) 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.step-spans li {
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+  border-left: 3px solid var(--span-accent, var(--hairline-strong));
+  padding-left: var(--space-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.step-spans [data-state="PROPOSED"] { --span-accent: var(--accent-proposed); }
+.step-spans [data-state="APPROVED"] { --span-accent: var(--accent-approved); }
+.step-spans [data-state="STAGED"] { --span-accent: var(--accent-staged); }
+.step-spans [data-state="IMPLEMENTED"] { --span-accent: var(--accent-implemented); }
+
+.plan-tasks {
+  list-style: none;
+  margin: var(--space-1) 0 0;
+  padding: 0;
+}
+
+.plan-task {
+  appearance: none;
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  width: 100%;
+  font: inherit;
+  font-size: var(--text-sm);
+  color: var(--ink);
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius);
+  padding: 2px var(--space-2);
+  cursor: pointer;
+}
+
+.plan-task:hover {
+  background: var(--surface-hover);
+}
+
+.plan-task[aria-pressed="true"] {
+  background: var(--surface-active);
+}
+
+.task-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-status {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.task-status[data-status="done"],
+.task-status[data-status="cancelled"] {
+  color: var(--ink-faint);
+}
+
+.task-claim {
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  padding: 0 var(--space-1);
+}
+
+.history {
+  margin-top: auto;
+  padding: var(--space-2) var(--space-3);
+  border-top: var(--hairline-width) solid var(--hairline);
+}
+
+.history-drawer {
+  margin-top: var(--space-2);
+  max-height: 40vh;
+  overflow: auto;
+}
+
+.task-pane {
+  border-top: var(--hairline-width) solid var(--hairline-strong);
+}
+
+.task-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 2px var(--space-3);
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.task-facts dt {
+  color: var(--ink-muted);
+}
+
+.task-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.task-facts code {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.task-notes {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.task-notes textarea,
+.task-append input {
+  font: inherit;
+  font-size: var(--text-sm);
+  color: var(--ink);
+  background: var(--bg);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  padding: var(--space-1) var(--space-2);
+}
+
+.task-notes textarea {
+  font-family: var(--font-mono);
+  resize: vertical;
+}
+
+.task-actions,
+.task-append {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.task-append input {
+  flex: 1;
+  min-width: 0;
+}
+
+.task-conflict {
+  margin-top: var(--space-2);
+  padding: var(--space-2);
+  font-size: var(--text-sm);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+}
+
+.task-conflict p {
+  margin: 0 0 var(--space-1);
+}
+
+.task-current {
+  margin: 0;
+  max-height: 12em;
+  overflow: auto;
+  white-space: pre-wrap;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.task-subhead {
+  margin: var(--space-3) 0 var(--space-1);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.task-transitions {
+  margin: 0;
+  padding-left: var(--space-4);
+  font-size: var(--text-sm);
+}
+
+.task-transitions time {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+}
+
+/* A finished task kept only as the parent of an open one below it. */
+.plan-tasks li[data-muted] .plan-task {
+  opacity: 0.55;
+}
+
+/* A review finding drawn under the task it was found in (`nestFindings`): indented one step by its
+   class, never by depth, so it never reads as a subtask. */
+.plan-tasks li.task-finding .plan-task {
+  margin-left: var(--space-3);
+  border-left: var(--hairline-width) dashed var(--hairline-strong);
+}
+
+.finding-marker,
+.finding-must-fix {
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  padding: 0 var(--space-1);
+  white-space: nowrap;
+}
+
+.finding-must-fix {
+  font-weight: 600;
+}
+
+.task-from,
+.finding-step {
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 40%;
+}
+
+.task-findings ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.finding-round h4 {
+  margin: var(--space-2) 0 var(--space-1);
+  font-size: var(--text-xs);
+  font-family: var(--font-mono);
+  color: var(--ink-muted);
+  font-weight: normal;
+}
+
+.task-found-in {
+  font-size: var(--text-sm);
+  margin: var(--space-1) 0;
+}
+
+
+.task-move {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-2) 0;
+}

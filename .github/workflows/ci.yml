@@ -1,0 +1,499 @@
+# Continuous integration — mirrors ./scripts/check.sh on every pull request and every push to
+# main, so both humans and the task-swarm merge queue get a trustworthy green signal (design D30).
+# The toolchain is pinned by rust-toolchain.toml (1.96.1); the two live-smoke tests (ollama,
+# Chrome) stay #[ignore]d because CI has neither. cargo-deny honours deny.toml, which ignores
+# RUSTSEC-2026-0192 (the unmaintained ttf-parser transitive dep, tracked separately) and
+# RUSTSEC-2026-0215 (the unmaintained smallstr, a transitive dep of yrs).
+name: CI
+
+# A pull request's branch is checked by its `pull_request` runs only. `on: [push, pull_request]` ran
+# every job twice for each push to a branch with an open pull request -- once as `push`, once as
+# `pull_request` -- and the concurrency group below could not cancel either, since the two runs'
+# `github.ref` differ (`refs/heads/<branch>` against `refs/pull/<n>/merge`). A push to any branch
+# other than main, with no pull request open, runs no CI.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Cancel superseded runs on the same ref so a rapid push sequence doesn't pile up.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # A CI build is thrown away, so incremental compilation's bookkeeping is pure cost (and bloats
+  # the cache), and full debuginfo only slows the link and the cache upload: keep line tables, so
+  # a panic's backtrace still names the line.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      # No credential left in .git/config: nothing in this job pushes, and jkb's audited git refuses
+      # a repository whose local config carries `http.*.extraheader`. (The generated-docs check
+      # below no longer runs git at all; this keeps the job's checkout like a developer's.)
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The workspace pulls heavy transitive deps (fastembed/ONNX, headless_chrome,
+      # rav1e/image) and checks them twice (default, and the fastembed clippy and tests), which
+      # overflowed the runner's ~14 GB free disk ("No space left on device"). Reclaim ~25 GB from
+      # preinstalled SDKs first. (cargo-deny now runs in its own job.)
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/graalvm \
+            /usr/local/share/powershell || true
+          sudo apt-get clean || true
+          df -h /
+
+      # rustup reads rust-toolchain.toml and installs the pinned channel; ensure the
+      # rustfmt/clippy components are present for the gates below.
+      - name: Install pinned toolchain + components
+        run: |
+          rustup show
+          rustup component add rustfmt clippy
+
+      # rust-cache rather than a hand-keyed actions/cache of the whole target/: it keys on the
+      # toolchain as well as the lockfile (a toolchain bump no longer restores artifacts it cannot
+      # use) and prunes the workspace's own crates before saving, so the cache is the dependencies a
+      # build reuses rather than a target/ that only grows. Like actions/cache it does not re-save on
+      # an exact key hit. Saved from `main` only: a branch restores main's cache, and a branch that
+      # changes Cargo.lock does not spend the repository's 10 GB quota on a multi-GB cache of its own.
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # Workspace-wide, because the feature changes jkb-embed's public API (it adds an
+      # `EmbedderConfig` variant), so a dependent can fail to compile only with it on.
+      - name: clippy (fastembed)
+        run: cargo clippy --all-targets --features fastembed -- -D warnings
+
+      # The worktree guard's shell oracle runs each refused line in bash and zsh, and two rows run
+      # only in zsh, which the runner image lacks. JKB_ORACLE_REQUIRE_ZSH below makes the test fail,
+      # rather than skip those rows, if zsh ever goes missing here.
+      - name: Install zsh (the guard oracle's second shell)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zsh
+
+      # Each gate step tees its output, and on failure an annotation carries its last 60 lines: the
+      # one place GitHub serves a failure's text without a credential, which is where
+      # `jkb staging ci fetch` reads it (its job logs need one). The default shell has no pipefail.
+      - name: test
+        env:
+          JKB_ORACLE_REQUIRE_ZSH: "1"
+        run: |
+          set -o pipefail
+          cargo test --all 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: annotate test
+        if: failure()
+        run: |
+          ./scripts/ci-annotate.sh "$RUNNER_TEMP/test.log" "check: test"
+
+      # The tests, though, are jkb-embed's alone: its one `cfg(feature)` is the only code the feature
+      # turns on, and the clippy above has already compiled every dependent's tests with it.
+      # Workspace-wide, this re-ran every other crate's tests against identical code.
+      - name: test (fastembed)
+        run: cargo test -p jkb-embed --features fastembed
+
+      # setup.sh's installs are not reachable from a Rust test, and one of them replaces the
+      # very hook that runs it. The same parallel runner check.sh uses (lib.sh's run_shell_tests).
+      # No `-e` guard on the glob, unlike check.sh: here, finding no tests is a failure (the
+      # unmatched pattern is passed as a file, which does not exist, and that file fails).
+      # AFTER the tests, which build target/debug/jkb: notify-hook.test.sh
+      # cross-checks the hook against `jkb notify events`, and run before any build it found no
+      # binary and skipped that check green on every run. JKB_REQUIRE_BUILT_JKB makes a missing
+      # binary a failure, as in check.sh.
+      - name: shell tests
+        env:
+          JKB_CHECK_BIN: ${{ github.workspace }}/target/debug/jkb
+          JKB_REQUIRE_BUILT_JKB: "1"
+        run: |
+          set -o pipefail
+          bash -c '. scripts/lib.sh; run_shell_tests scripts/tests/*.test.sh' 2>&1 | tee "$RUNNER_TEMP/shell.log"
+      - name: annotate shell tests
+        if: failure()
+        run: |
+          ./scripts/ci-annotate.sh "$RUNNER_TEMP/shell.log" "check: shell tests"
+
+      # The editor's `yjs` against jkb's `yrs`, byte for byte (D53.4): ui/app/test/yjs-wire.test.mjs
+      # drives a real jkb. It runs HERE, against the jkb the tests above built, rather than in the
+      # `ui` job, which has no Rust toolchain — there it skipped on every run and passed green.
+      # JKB_REQUIRE_WIRE turns a missing binary into a failure, so this step cannot skip.
+      #
+      # It installs with ELECTRON_SKIP_BINARY_DOWNLOAD, and shares its pnpm store cache with the
+      # `ui` job (same lockfile key). pnpm's side-effects cache records a package's postinstall
+      # result in the store, keyed by package and not by environment, so a skipped Electron
+      # download saved here was restored there as "already built" and the `ui` job's smoke found
+      # no binary. --config.side-effects-cache=false keeps this install's skip out of the store.
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ui/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - name: yjs ↔ yrs wire (against the jkb built above)
+        working-directory: ui
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+          JKB_BIN: ${{ github.workspace }}/target/debug/jkb
+          JKB_REQUIRE_WIRE: "1"
+        run: |
+          pnpm install --frozen-lockfile --config.side-effects-cache=false
+          node --test app/test/yjs-wire.test.mjs
+
+      # docs/ generated from jkb designs (design D55.6), the same step scripts/check.sh runs. The
+      # check is database-free -- each generated file's header records the blake3 of its body -- so
+      # a runner with no jkb store judges it exactly as a developer's machine does.
+      - name: generated docs (jkb design export --check)
+        run: cargo run -q -p jkb-cli --bin jkb -- design export --check
+
+  # Everything that needs no Rust build, in parallel with `check` rather than after its tests: the
+  # shell and container checks take seconds but waited behind the whole compile, and fail fast here.
+  static:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      # Full history, so the personal-identifier scan below can read a pull request's commits.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # The repository is public: no personal email, home path or machine name in the tree, or in
+      # the messages of a pull request's commits. The structural rules only (a runner has no
+      # operator denylist); the same scanner check.sh runs. It never prints a matched value.
+      - name: personal identifiers
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            ./scripts/scrub-scan.sh --tree HEAD --messages "$PR_BASE..HEAD"
+          else
+            ./scripts/scrub-scan.sh --tree HEAD
+          fi
+
+      # The SAME code check.sh runs, not a second copy of the list: the two hand-written
+      # copies drifted by a `*.md` skip within one commit of each other — green locally, red
+      # here, on the same tree. A broken PreToolUse hook is the sharp case: bash exits 2 on a
+      # syntax error and a PreToolUse hook exiting 2 reads as DENY, so it does not fail open
+      # the way its header promises.
+      - name: shell syntax
+        run: bash -c '. scripts/lib.sh; check_shell_syntax "$PWD"'
+
+      # The auto-mode posture's tests (design D48). Hermetic and seconds-long: no Rust, no
+      # session, no network — they only exercise the JSON merge/subset logic against a temp
+      # CLAUDE_CONFIG_DIR. `check.sh` skips them when jq is missing; the runner always has jq,
+      # so a local skip never becomes a CI skip.
+      - name: auto-mode posture
+        run: ./scripts/auto-mode-test.sh
+
+      # The dev container's static configuration checks (design D49): seconds, no Docker needed.
+      - name: container config
+        run: ./.container/check-config.sh
+
+      # Each of those assertions, watched failing. No Docker needed; the container-level harness
+      # (mutate-verify.sh) is the one that cannot run here.
+      - name: container config guards fire
+        run: ./.container/mutate-config.sh
+
+      # The pure derivations behind the container, each exercised without Docker. They were in
+      # scripts/check.sh only — behind a jq guard whose skip text says "CI runs this gate", which
+      # was not true: on a machine without jq they ran NOWHERE. A skip is only honest if the thing
+      # it defers to actually happens.
+      #   run.sh          the docker argument derivation and the staleness fingerprint
+      #   entrypoint.sh   the boot decision, against a stubbed firewall raise (D50.3)
+      #   init-firew...   the reason it records, and the format the reader parses (D50.2/D51.8)
+      #   egress-lib      what "egress is bounded" means — one definition, two callers (D51.1)
+      #   egress-status   the live-chain report the entrypoint now boots on (D51.1)
+      #   fetch-ext...    the marketplace URL and platform mapping
+      #   verify.sh       the mount-exclusion regex
+      #   sweep-tra...    the backstop transcript byte budget (the hook below is the defence)
+      #   deny-tran...    the transcript hook's decisions, run as Claude Code runs it
+      - name: container derivations
+        run: |
+          ./.container/run.sh --self-test
+          ./.container/sweep-transcripts.sh --self-test
+          ./.container/entrypoint.sh --self-test
+          ./.container/init-firewall.sh --self-test
+          ./.container/egress-lib.sh --self-test
+          ./.container/deny-transcripts.sh --self-test
+          ./.container/egress-status.sh --self-test
+          ./.container/fetch-extensions.sh --self-test
+          ./.container/verify.sh --self-test
+          ./.container/bwrap-probe.sh --self-test
+          # Ran in scripts/check.sh and NOWHERE in CI until check-config.sh started comparing the
+          # two lists — the exact drift that check exists to catch, found on its first run.
+          ./scripts/link-claude-memory.sh --self-test
+          ./.container/check-drift.sh --self-test
+          ./.container/generate-apparmor.sh --self-test
+
+      # EVERY VENDORED POLICY IS REPRODUCIBLE FROM UPSTREAM. This is the only check that can see a
+      # bad transcription: every other one is written from the same understanding as the file, so
+      # it agrees with it. The AppArmor profile's first version was typed from memory of moby's
+      # template and was silently missing `deny network alg`, `deny network vsock`,
+      # `deny /sys/devices/virtual/powercap/**`, the `abi <abi/3.0>` declaration (without which
+      # AppArmor 4.0 reads `network,` as excluding unix sockets) and the runc/crun signal peers
+      # `docker stop` needs — while loading fine, keeping its name, and passing every static check.
+      #
+      # It runs HERE rather than in the Docker job because it needs only the network, and it is not
+      # in scripts/check.sh because the gate must work offline. Upstream drift and a hand-edit both
+      # fail, with different messages: a security policy upstream has moved on from is worth a red
+      # build, and the two are repaired by looking at different diffs.
+      - name: vendored policies are reproducible from upstream
+        run: ./.container/check-drift.sh
+
+  # The dependency audit reads Cargo.lock and the advisory database; it builds nothing, so it does
+  # not wait for `check`'s compile either.
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The action defaults to `cargo deny check --all-features`, so feature-gated deps
+      # (e.g. the `fastembed` graph) are audited — matching `scripts/check.sh`.
+      - name: cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+  # The dev container, BUILT AND RUN (design D52). Everything above this job is a statement about
+  # the TEXT of the container scripts; this is the only job that executes them.
+  #
+  # WHY IT DID NOT EXIST UNTIL NOW, which is the whole point of D52. `.container/verify.sh` and
+  # `mutate-verify.sh` need a Docker daemon, and the D48 auto-mode posture blankets `~` under
+  # `denyRead`, so `~/.docker/bin/docker` is unreachable on the machine this repo is developed on.
+  # They were therefore documented as human-run steps — and nobody ran them, for four review rounds
+  # and 53 findings. That state is STABLE precisely because it is unrepeatable, which is why the
+  # static layer kept growing: it was the only thing the gate could reach.
+  #
+  # A runner is not under that posture and ships a working rootful daemon. `--cap-add NET_ADMIN`
+  # and `--security-opt seccomp=<file>` are ordinary docker-CLI flags here, and the bwrap-nesting
+  # measurement this container is built around was taken on Ubuntu/Docker, which is what this is.
+  #
+  # SETTLED (D52.2/D52.13, task 1.3): bubblewrap DOES start, and this job is what established it.
+  # It took three runs, and each failure named the next thing:
+  #   1. docker-default (enforce)  →  Failed to make / slave        (AppArmor denies `mount`)
+  #   2. jkb-dev (enforce)         →  pivot_root: Permission denied (a rule type of its own)
+  #   3. jkb-dev (enforce)         →  green
+  # Run 2 is also what ruled out the kernel-policy explanation: the host sets
+  # apparmor_restrict_unprivileged_userns=1, and had that been transitioning bwrap into a restricted
+  # profile the MS_SLAVE mount would still have been refused. It was not, so the profile applies
+  # INSIDE the user namespace. The nested sandbox is therefore reachable on a stock Ubuntu/Docker
+  # host with the profile loaded — which was the open question this whole change exists for.
+  #
+  # verify.sh asserts it directly and JKB_ACCEPT_NO_BWRAP is not set, so a regression here fails the
+  # build rather than being narrated. The static layer has now been observed green against this job,
+  # which is the precondition D52.6 attaches to deleting any of it — a separate piece of work.
+  container:
+    runs-on: ubuntu-24.04
+    # JKB_ACCEPT_NO_BWRAP IS DELIBERATELY NOT SET. It parked the bubblewrap failure while the cause
+    # was unknown; the cause is established (docker-default denies `mount`, and names no pivot_root
+    # rule at all), the container ships a profile that fixes it, and the job is green with it. So a
+    # bubblewrap failure is a real failure again and must fail the build -- with the acceptance set,
+    # the remedy could silently stop working. The stock-seccomp mutation is meaningful again too:
+    # it was CAUGHT for the wrong reason while the healthy container failed that same assertion.
+
+    # The build is minutes and the harness starts ~13 containers; a wedged docker pull would
+    # otherwise sit for the runner's six-hour default. Generous enough that a slow-but-working
+    # run is not reported as a broken one.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # The image carries a Rust toolchain, the Claude CLI and the pinned VS Code extensions, so
+      # it is a genuinely large build (~4 GB, several minutes). Deliberately NOT cached on the
+      # first pass: a cache that silently serves a stale image would make this job report on
+      # something other than the committed Dockerfile, which is the failure mode the job exists to
+      # remove. Revisit once it has a track record.
+      # THE CONTAINER'S APPARMOR PROFILE, loaded before anything starts a container. Docker's
+      # docker-default denies `mount`, so bubblewrap creates its namespaces and then fails at its
+      # first mount -- which is how the nested sandbox came to have never started on any AppArmor
+      # host. The profile is docker-default with that one rule allowed and every other restriction
+      # kept, so this is a narrower change than `apparmor=unconfined` and is asserted at runtime by
+      # verify.sh, which checks the profile by name AND that a restriction it keeps still bites.
+      #
+      # Loading needs root and a container cannot do it for itself, which is why run.sh refuses
+      # with this command rather than silently falling back to docker-default.
+      - name: Load the container's AppArmor profile
+        run: |
+          if [ -r /sys/module/apparmor/parameters/enabled ] \
+             && grep -qi '^Y' /sys/module/apparmor/parameters/enabled; then
+            sudo apparmor_parser -r -W .container/apparmor-jkb-dev
+            echo "loaded jkb-dev"
+          else
+            echo "AppArmor is not enabled on this runner — nothing to load, and run.sh adds no profile"
+          fi
+
+      # Without the sibling-repo Ruby/Postgres layer: a from-source Ruby compile this job verifies
+      # nothing about (the Dockerfile says why it is on by default and off here).
+      - name: Build the image
+        run: docker build --build-arg JKB_WITH_RUBY=0 -t jkb-dev .container
+
+      # ONE HEALTHY CONTAINER, with the real flags and the real preamble. Deliberately reuses
+      # mutate-verify.sh's own --control rather than spelling a `docker run` here: a hand-rolled
+      # one omitted the seccomp profile, NET_ADMIN, the binds and the firewall-raising preamble,
+      # and produced a dozen FAILs that read as a broken container instead of as a wrong command.
+      # "Is the container healthy" and "did that guard fire" must not be answerable about two
+      # different containers.
+      - name: The container is what it claims to be
+        run: ./.container/mutate-verify.sh --control
+      # WHY BUBBLEWRAP CAN OR CANNOT START. `verify.sh` reports THAT the nested sandbox cannot
+      # start; this reports WHY, by removing one security flag at a time from the container that
+      # ships and re-measuring. It is a diagnostic, so it runs on failure too and asserts nothing.
+      #
+      # ONE COMMAND, because this used to be four hand-spelled `docker run` arms here. They were a
+      # second copy of the shipped security configuration and they drifted from it in every review
+      # round they survived: an arm claiming to be "what the container ships" while missing a flag
+      # it ships, a probe weaker than verify.sh's own, and a header and an arm's comment
+      # contradicting each other about which arm was the real one. `--ladder` subtracts from the
+      # control, so the top rung IS the shipped container and no rung can lose a flag by omission
+      # — and it can be run by hand on any Docker host, which YAML never could.
+      - name: Why bubblewrap can or cannot start (the discriminator, task 1.3)
+        if: always()
+        run: |
+          echo "--- runner facts ---"
+          for s in kernel.unprivileged_userns_clone user.max_user_namespaces \
+                   kernel.apparmor_restrict_unprivileged_userns; do
+            printf '%s = %s\n' "$s" "$(sysctl -n $s 2>&1 || true)"
+          done
+          echo
+          ./.container/mutate-verify.sh --ladder
+
+      - name: What the memory linker actually says
+        if: always()
+        run: |
+          ./.container/mutate-verify.sh --shell '
+            echo "--- linker, verbose (the preamble already ran it quietly) ---"
+            ./scripts/link-claude-memory.sh; echo "linker exit=$?"
+            echo "--- what it reports for this repo ---"
+            ./scripts/link-claude-memory.sh --status /home/vscode/repos/jkb
+            echo "--- the paths it works over ---"
+            ls -ld /home/vscode/.claude /home/vscode/.claude/projects /home/vscode/.jkb 2>&1
+            ls -la /home/vscode/.jkb 2>&1 | head -5'
+
+      # ...and every one of those assertions watched failing. This harness has NEVER executed:
+      # each of its mutations breaks one property (an undeclared mount, the host ~/.claude mounted,
+      # stock seccomp, no NET_ADMIN, running as root, the sudoers grant restored) and requires
+      # verify.sh to fail naming it, with a negative control proving the matcher discriminates.
+      #
+      # `if: always()` so a failing control does not hide whether the guards themselves work —
+      # those are different questions, and the first real run needs both answered in one go.
+      - name: Every container guard, watched failing
+        if: always()
+        run: ./.container/mutate-verify.sh
+
+  # The `ui/` pnpm workspace, gated separately: it needs neither the Rust toolchain nor the
+  # disk cleanup above, so it runs in parallel and fails fast on its own.
+  #
+  # This job exists because `scripts/check.sh` *skips* the UI when pnpm is missing. A skip
+  # locally must not become a skip in CI, or a type error merges on a green tick.
+  ui:
+    runs-on: ubuntu-24.04
+    # Install, build and every package's tests take a few minutes. Bounded so a hung Electron
+    # smoke fails here rather than holding a runner for GitHub's six-hour default.
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+
+      # pnpm only (never npm): the store is content-addressed and the lockfile is
+      # pnpm-lock.yaml. `--frozen-lockfile` fails rather than silently resolving new versions.
+      # Pin from ui/package.json's `packageManager` rather than a floating major. The
+      # workspace config is version-sensitive — pnpm 11 renamed `onlyBuiltDependencies` to
+      # `allowBuilds`, and reading the wrong key fails the install outright — so CI must run
+      # the version the config was written for.
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: ui/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+
+      - name: install
+        run: pnpm install --frozen-lockfile
+
+      # Fetch the Electron binary explicitly rather than trusting the install to have run
+      # electron's postinstall: a store restored from a cache can carry that postinstall's result
+      # from an install that skipped the download (see the `check` job's wire step). install.js is
+      # the postinstall itself; it does nothing when the binary is already there.
+      - name: Electron binary
+        run: node app/node_modules/electron/install.js
+
+      # `build` is the whole gate: each package type-checks before emitting, and `pnpm -r`
+      # runs topologically so @jkb/core's .d.ts exists before the adapter checks against it.
+      # (`pnpm -r run typecheck` alone is NOT equivalent — every typecheck is --noEmit, so on
+      # a clean checkout nothing produces that .d.ts and the adapter cannot resolve it.)
+      - name: build (type-checks)
+        run: pnpm run build
+
+      # The packages' tests. The adapter's bundle the module under test themselves (with `vscode`
+      # stubbed), so they need no VS Code and no dist — but they do need a node new enough
+      # for `node --test`, which is why this job pins one rather than taking the runner's.
+      #
+      # The app's Electron smoke (ui/app/test/smoke.test.mjs) launches the built app, so it needs
+      # a display — xvfb-run gives it one — and Chromium's sandbox, which Ubuntu 24.04's AppArmor
+      # denies unprivileged user namespaces by default. The sysctl lifts that one restriction on
+      # this throwaway runner, rather than launching Electron with --no-sandbox: the renderer
+      # sandbox is the boundary the smoke exists to exercise (D53.1). Without a binary or a display
+      # the smoke skips and says so; JKB_REQUIRE_ELECTRON_SMOKE=1 turns that skip into a failure
+      # here, so a runner that lost either cannot pass green having run none of it
+      # (ui/app/test/smoke-required.test.mjs pins that the flag does).
+      #
+      # yjs-wire.test.mjs skips here (no jkb in this job, so no JKB_BIN): it runs, required, in the
+      # `check` job against the jkb that job builds.
+      - name: allow Chromium's sandbox (Ubuntu 24.04 AppArmor)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: test
+        env:
+          JKB_REQUIRE_ELECTRON_SMOKE: "1"
+          # The layout smoke's screenshots, one PNG per tab view, kept as an artifact below.
+          JKB_SMOKE_SHOTS: ${{ github.workspace }}/ui/app/test-results/screenshots
+        # -noreset, as scripts/ui-gate.sh starts its Xvfb and for the same cause: by default Xvfb
+        # resets when its last client disconnects, closing every connection still in its handshake,
+        # so an Electron starting as another quits dies with "Missing X server or $DISPLAY". -s
+        # replaces xvfb-run's server arguments, so the screen is named too: 24-bit, as the gate's,
+        # rather than whatever depth this runner's xvfb-run defaults to.
+        run: |
+          set -o pipefail
+          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" pnpm run test 2>&1 | tee "$RUNNER_TEMP/ui-test.log"
+      - name: annotate test
+        if: failure()
+        run: |
+          ../scripts/ci-annotate.sh "$RUNNER_TEMP/ui-test.log" "ui: test"
+      # The screenshots are evidence for a person (the reviewer, the operator at the pull request),
+      # on a green run and a red one alike.
+      - name: upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-screenshots
+          path: ui/app/test-results/screenshots
+          retention-days: 14
+          if-no-files-found: ignore

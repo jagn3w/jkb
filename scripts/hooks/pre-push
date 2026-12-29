@@ -1,0 +1,172 @@
+#!/bin/sh
+# Repo-local pre-push hook: refuse to publish history that does not descend from the public root.
+# Installed by scripts/setup.sh, beside post-merge, and through the same chainer when a global
+# `core.hooksPath` replaces .git/hooks.
+#
+# After the fresh start, a branch based on the old history republishes all of it — old author
+# email included — the moment it is pushed to the new origin. Every push from this repository
+# (by hand on the host, a Code Factory run request, Contribute in the container) is a `git push`
+# from a checkout whose common git directory is the host checkout's `.git`, so a hook there
+# guards all of them.
+#
+# THE RULE. Every commit's ancestry ends at some parentless commit, so "the only root reachable
+# from the pushed ref is the public root" is exactly "every commit it carries descends from the
+# public root". That one question also catches a merge that brings old history in (a second
+# root), an orphan branch, and a tag on an old commit.
+#
+# SELF-CONTAINED ON PURPOSE. Plain sh, bare git, nothing else: it sources no file from the
+# checkout and calls neither `jkb` nor `jkb serve`, so a push never depends on the daemon and the
+# hook behaves the same on the host and in the container. The root is a constant here rather
+# than a file read at push time, so the bytes installed are the bytes a PR reviewed.
+#
+# UNARMED, it exits 0 and prints nothing: today's pushes of the old history keep working. The
+# fresh-start runbook arms it by setting `public_root` in a PR, then pulling on the host (the
+# post-merge hook re-runs setup.sh, which installs it).
+#
+# It applies to EVERY remote. Remote names change during the runbook (origin becomes archive,
+# then origin is added again), so a guard keyed on a name would guard the wrong repository for a
+# while. A push meant to carry the old history bypasses it with `git push --no-verify`.
+
+public_root=""   # armed by the fresh-start runbook; 40 or 64 lower-case hex, or empty
+
+[ -n "$public_root" ] || exit 0
+
+say() { printf 'jkb pre-push: %s\n' "$*" >&2; }
+
+case "$public_root" in
+    *[!0-9a-f]*) bad_root=1 ;;
+    *) case "${#public_root}" in 40|64) bad_root=0 ;; *) bad_root=1 ;; esac ;;
+esac
+if [ "$bad_root" -ne 0 ]; then
+    say "the guard is misconfigured: public_root in this hook is '$public_root', which is not a"
+    say "  40- or 64-character lower-case hex commit id. Refusing every push until it is fixed."
+    exit 1
+fi
+
+# case6-ambient: git runs this hook with the repository selection already set, and reading it is
+# how the hook learns WHICH repository is pushing — `GIT_DIR` is the only pointer to it when the
+# push was `git --git-dir=… push` from somewhere else. That one ask is ambient; every question
+# after it is asked of that repository's common directory with the six selection variables
+# dropped (in `g` below), so nothing else in the pusher's environment — a leaked
+# `GIT_WORK_TREE`/`GIT_INDEX_FILE` from a dotfiles alias, a stray `GIT_OBJECT_DIRECTORY` — can
+# steer a part of the answer. Every one of those questions is about objects and refs, which live
+# in the common directory. If dropping a redirected object directory hides an object the push
+# itself can see, the check below fails CLOSED (a missing root or an unreadable commit is a
+# refusal), never open: an object id names the same content in every store.
+common="$(git rev-parse --git-common-dir 2>/dev/null)" || common=""
+if [ -z "$common" ]; then
+    say "could not ask git which repository is pushing; refusing."
+    exit 1
+fi
+case "$common" in /*) ;; *) common="$PWD/$common" ;; esac
+common="$(cd "$common" 2>/dev/null && pwd -P)" || common=""
+if [ -z "$common" ]; then
+    say "could not resolve this repository's git directory; refusing."
+    exit 1
+fi
+
+# g … — git, asked of the pushing repository and nothing else. `--no-replace-objects` on every
+# call because a replace ref can rewrite a commit's parents, which is exactly the fact checked.
+g() {
+    (
+        unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR \
+              GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+              GIT_GRAFT_FILE
+        exec git --git-dir="$common" --no-replace-objects "$@"
+    )
+}
+
+# --- fail closed, loudly: states where the answer below cannot be trusted --------------------
+# A shallow boundary is a commit whose parents are missing, so it looks exactly like a root.
+case "$(g rev-parse --is-shallow-repository 2>/dev/null)" in
+    false) ;;
+    true)
+        say "this clone is shallow, so its oldest commits look like roots and the check cannot"
+        say "  be trusted. Unshallow it first: git fetch --unshallow"
+        exit 1 ;;
+    *)
+        say "could not ask git whether this clone is shallow; refusing."
+        exit 1 ;;
+esac
+# `GIT_GRAFT_FILE` names a grafts file from the environment, and git resolves a RELATIVE value
+# against the pusher's working directory, not against this repository — so trying to find the
+# file it names is a guess. Refused whenever it is set at all: the simplest rule that cannot
+# miss. (`g` drops it too, so no walk below can follow one.)
+if [ -n "${GIT_GRAFT_FILE+set}" ]; then
+    say "GIT_GRAFT_FILE is set ('$GIT_GRAFT_FILE'), and a grafts file can rewrite parentage, so the"
+    say "  check cannot be trusted. Unset it and push again."
+    exit 1
+fi
+# A grafts file rewrites parentage. (`--no-replace-objects` covers replace refs; the grafts file
+# is refused outright rather than trusted to be covered too.)
+grafts="$(g rev-parse --git-path info/grafts 2>/dev/null)" || grafts=""
+if [ -z "$grafts" ]; then
+    say "could not ask git where its grafts file is; refusing."
+    exit 1
+fi
+case "$grafts" in /*) ;; *) grafts="$common/$grafts" ;; esac
+if [ -e "$grafts" ]; then
+    say "a grafts file exists at $grafts and can rewrite parentage, so the check cannot be"
+    say "  trusted. Remove it (git replace --convert-graft-file converts it) and push again."
+    exit 1
+fi
+if ! g rev-parse --verify -q "$public_root^{commit}" >/dev/null 2>&1; then
+    say "the public root $public_root is not in this clone. Fetch the new origin first"
+    say "  (git fetch origin), then push again."
+    exit 1
+fi
+
+# --- the rule, for every ref git is about to push -------------------------------------------
+# Every line is checked and every refusal printed before exiting: a non-zero exit aborts the
+# whole push, so a push mixing good and bad refs sends nothing, and the operator should see all
+# of what is wrong at once.
+refused=0
+while read -r local_ref local_oid remote_ref remote_oid; do
+    [ -n "$local_oid" ] || continue
+    case "$local_oid" in
+        *[!0]*) ;;
+        *) continue ;;   # a deletion carries no history
+    esac
+    if ! g cat-file -e "$local_oid" 2>/dev/null; then
+        say "refusing $local_ref -> $remote_ref: $local_oid was not found in this repository, so"
+        say "  it cannot be shown to descend from the public root $public_root."
+        refused=1
+        continue
+    fi
+    commit="$(g rev-parse --verify -q "$local_oid^{commit}" 2>/dev/null)" || commit=""
+    if [ -z "$commit" ]; then
+        say "refusing $local_ref -> $remote_ref: $local_oid is not a commit (a tag of a tree or"
+        say "  a blob), so it cannot be shown to descend from the public root $public_root."
+        refused=1
+        continue
+    fi
+    if ! roots="$(g rev-list --max-parents=0 "$commit" 2>/dev/null)"; then
+        say "refusing $local_ref -> $remote_ref: git could not walk its history."
+        refused=1
+        continue
+    fi
+    [ "$roots" = "$public_root" ] && continue
+    foreign=""
+    shown=0
+    more=0
+    for r in $roots; do
+        [ "$r" = "$public_root" ] && continue
+        if [ "$shown" -lt 3 ]; then
+            foreign="$foreign $r"
+            shown=$((shown + 1))
+        else
+            more=$((more + 1))
+        fi
+    done
+    [ "$more" -eq 0 ] || foreign="$foreign (and $more more)"
+    branch="${local_ref#refs/heads/}"
+    say "refusing $local_ref -> $remote_ref: it carries history that does not descend from the"
+    say "  public root $public_root. Foreign root(s):$foreign"
+    say "  Replay it onto the public history:"
+    say "    git rebase --onto origin/main refs/archive/heads/main $branch"
+    say "  A push meant to carry the old history (to the private archive) bypasses this guard:"
+    say "    git push --no-verify ..."
+    refused=1
+done
+
+exit "$refused"

@@ -1,0 +1,22 @@
+# The files outside ui/ that a ui test reads, one repo-relative path per line. scripts/check.sh's
+# fast tier runs the ui step when one of them changes (as it does for any change under ui/), and a
+# listed path that does not exist fails the gate by name. A ui test reads them only through
+# ui/test-support/repo-file.mjs's repoFile(), which refuses a path not listed here, and
+# ui/core/test/repo-reads.test.mjs refuses any other read outside ui/.
+#
+# Never a Rust source (*.rs): a Rust value the ui copies is generated into
+# ui/core/src/generated/wire.ts by crates/jkb-cli/src/ui_wire.rs, and a struct's shape is a wire
+# fixture under ui/core/test/fixtures that a Rust test writes and holds.
+
+# The packaged swarm the Workflows tab's Agents graph is tested on (ui/app/test/workflows.test.mjs).
+crates/jkb-core/src/workflow/agents.json
+# The container's launcher and config, whose mounts the terminal and drop tests read.
+.container/run.sh
+.container/container.json
+# The image's Dockerfile, which the preview test reads for the socat the relay runs.
+.container/Dockerfile
+# The app's installer and the library it sources, which the update tests run
+# (ui/app/test/update.test.mjs). check.sh lists lib.sh as a ui input already; it is here too so
+# the tests reach it through repoFile().
+scripts/install-app.sh
+scripts/lib.sh

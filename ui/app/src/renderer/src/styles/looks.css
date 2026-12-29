@@ -1,0 +1,80 @@
+/*
+ * The three interaction looks (the shell design, "A link and an explanation look different, and
+ * nothing else reacts to the pointer"), from the --look-* tokens in tokens.css. Each is for one thing
+ * only, in every tab:
+ *   .link       goes somewhere: full ink, a solid underline, the pointer. `data-leaves` (it leaves
+ *               the tab) ends it in ↗. Clicking it is a jump, recorded for the app-wide Back.
+ *   .explained  waits behind a dotted underline in the muted ink, with the help cursor. The only thing
+ *               that opens the app's one hover card (.explain-card, drawn by `ExplainCard`): after the
+ *               delay on hover, and on keyboard focus. Clicking it does nothing of its own.
+ *               `.explained-mark` is a glyph's dotted ring.
+ *   buttons     act here, in their own frame (--look-button-frame; .bar-button and the rest).
+ * Plain text, rows and badges with none of these looks open no card and change no cursor.
+ */
+
+.link {
+  appearance: none;
+  padding: 0;
+  font: inherit;
+  color: var(--look-link-ink);
+  text-align: left;
+  background: none;
+  border: none;
+  text-decoration-line: underline;
+  text-decoration-style: var(--look-link-line);
+  text-decoration-color: currentColor;
+  text-underline-offset: 2px;
+  cursor: var(--look-link-cursor);
+}
+
+.link[data-leaves]::after {
+  content: var(--look-link-leaves);
+}
+
+.explained {
+  text-decoration-line: underline;
+  text-decoration-style: var(--look-explain-line);
+  text-decoration-color: var(--look-explain-ink);
+  text-underline-offset: 2px;
+  cursor: var(--look-explain-cursor);
+}
+
+/* A glyph or badge with an explanation (●, ○, a dot, a bar): a dotted ring, so it is marked like text. */
+.explained-mark {
+  display: inline-block;
+  text-decoration: none;
+  outline: var(--hairline-width) var(--look-explain-line) var(--look-explain-ink);
+  outline-offset: 2px;
+  border-radius: var(--radius);
+  cursor: var(--look-explain-cursor);
+}
+
+/* The app's one hover card (`ExplainCard`), on the viewport: nothing scrolled or clipped can cut it
+ * off, and there is never a second. Until it is measured and placed it is not seen. */
+.explain-card {
+  position: fixed;
+  z-index: 100;
+  width: max-content;
+  max-width: 40ch;
+  padding: var(--space-1) var(--space-2);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: 400;
+  line-height: var(--leading);
+  color: var(--ink);
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  background: var(--bg);
+  border: var(--hairline-width) solid var(--hairline-strong);
+  border-radius: var(--radius);
+  pointer-events: none;
+}
+
+.explain-card[hidden] {
+  display: none;
+}
+
+.explain-card:not([data-placed]) {
+  visibility: hidden;
+}

@@ -1,0 +1,122 @@
+{
+  "in_flight": {
+    "code": "in_flight",
+    "in_flight": {
+      "active": [
+        [
+          "task:a-1",
+          {
+            "agent_id": "agent-1",
+            "agent_type": "jkb-implementer",
+            "in_tool_call": true,
+            "role": "implementer",
+            "session": "11111111-aaaa-4bbb-8ccc-000000000001",
+            "session_name": "fleet coordinator",
+            "since_ms": 1765000000000
+          }
+        ]
+      ],
+      "claimed": [
+        [
+          "task:b-2",
+          {
+            "claimant": "claude-session:11111111-aaaa-4bbb-8ccc-000000000001",
+            "session": "11111111-aaaa-4bbb-8ccc-000000000001",
+            "session_name": "fleet coordinator",
+            "session_state": "ended"
+          }
+        ]
+      ],
+      "sessions": [
+        [
+          "plan:p-1",
+          {
+            "in_tool_call": false,
+            "session": "11111111-aaaa-4bbb-8ccc-000000000002",
+            "session_name": "plan coordinator",
+            "since_ms": 1765000000000
+          }
+        ]
+      ],
+      "waiting": [
+        "task:c-3"
+      ]
+    },
+    "message": "already in flight"
+  },
+  "onboarding": {
+    "result": "onboarding",
+    "status": {
+      "checks": [
+        {
+          "detail": "repos/ct is mounted",
+          "name": "repo",
+          "state": "done"
+        },
+        {
+          "detail": "no step:inbox@ct",
+          "name": "triage_step",
+          "state": "missing"
+        },
+        {
+          "detail": "the stored gate names no script",
+          "name": "gate",
+          "state": "attention"
+        },
+        {
+          "detail": "design-reviewed",
+          "name": "strategy",
+          "state": "info"
+        },
+        {
+          "detail": "no checkout to read",
+          "name": "sources",
+          "state": "unknown"
+        }
+      ],
+      "designs": [],
+      "filed": {},
+      "gate": "./scripts/check.sh",
+      "inbox_open": 3,
+      "legacy": [],
+      "mounts": [
+        {
+          "dir": "/r/ct",
+          "include": "**/*.md",
+          "namespace": "repos/ct",
+          "serializer": "document",
+          "sync_mode": "bidirectional"
+        }
+      ],
+      "namespace": "repos/ct",
+      "namespace_exists": true,
+      "overview": [
+        "design:ct-1"
+      ],
+      "repo": "ct",
+      "root_mount": {
+        "dir": "/r/ct",
+        "include": "**/*.md",
+        "namespace": "repos/ct",
+        "serializer": "document",
+        "sync_mode": "bidirectional"
+      },
+      "strategy": "design-reviewed",
+      "triage_exists": false,
+      "triage_step": "step:inbox@ct",
+      "unplanned": 1
+    }
+  },
+  "whoami": {
+    "result": "who_am_i",
+    "whoami": {
+      "agent_id": "a0b1c2d3e4f5a6b7c",
+      "label": "ticket:9",
+      "owner": "claude-session:11111111-aaaa-4bbb-8ccc-000000000001",
+      "roles": [
+        "implementer"
+      ],
+      "task": "task:x-1"
+    }
+  }
+}

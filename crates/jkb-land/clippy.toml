@@ -1,0 +1,115 @@
+# THE LAND RUNNER OPENS, STATS, REMOVES AND SPAWNS NOTHING ITSELF. Every such call goes through
+# `jkb-land-trust` (`trust` for a path no agent can write, `jail` for a program in a jail it built),
+# and these lists refuse the std ones here. `lib.rs` denies both lints, so a warning is an error even
+# outside `-D warnings`; the crate's only `#[allow]` of either is on its `#[cfg(test)]` test modules,
+# which `tests::the_disallow_lints_are_allowed_only_on_test_modules` holds.
+#
+# Clippy resolves each call to the item it names, so an alias (`use std::fs as d`), `extern crate std
+# as s`, a re-export, a macro, `include!` or `#[path]` all name the same item and are refused alike.
+# Reaching another crate's helper is the dependency list's to refuse (`Cargo.toml`), not this file's.
+
+disallowed-methods = [
+    # std::fs: every free function opens, stats, creates, removes or renames.
+    "std::fs::canonicalize",
+    "std::fs::copy",
+    "std::fs::create_dir",
+    "std::fs::create_dir_all",
+    "std::fs::exists",
+    "std::fs::hard_link",
+    "std::fs::metadata",
+    "std::fs::read",
+    "std::fs::read_dir",
+    "std::fs::read_link",
+    "std::fs::read_to_string",
+    "std::fs::remove_dir",
+    "std::fs::remove_dir_all",
+    "std::fs::remove_file",
+    "std::fs::rename",
+    "std::fs::set_permissions",
+    "std::fs::soft_link",
+    "std::fs::symlink_metadata",
+    "std::fs::write",
+    "std::fs::File::open",
+    "std::fs::File::create",
+    "std::fs::File::create_new",
+    "std::fs::File::options",
+    "std::fs::File::open_buffered",
+    "std::fs::File::create_buffered",
+    "std::fs::OpenOptions::new",
+    "std::fs::OpenOptions::open",
+    "std::fs::DirBuilder::new",
+    "std::fs::DirBuilder::create",
+    # std::path: the methods that ask the filesystem.
+    "std::path::Path::canonicalize",
+    "std::path::Path::exists",
+    "std::path::Path::is_dir",
+    "std::path::Path::is_file",
+    "std::path::Path::is_symlink",
+    "std::path::Path::metadata",
+    "std::path::Path::read_dir",
+    "std::path::Path::read_link",
+    "std::path::Path::symlink_metadata",
+    "std::path::Path::try_exists",
+    # std::os::unix::fs: the openers and changers.
+    "std::os::unix::fs::chown",
+    "std::os::unix::fs::chroot",
+    "std::os::unix::fs::fchown",
+    "std::os::unix::fs::lchown",
+    "std::os::unix::fs::symlink",
+    "std::os::unix::fs::mkfifo",
+    # std::process: a program starts only from a jail's `Spawn`.
+    "std::process::Command::new",
+    # std::env: the working directory resolves every relative path, and a variable set here would
+    # re-aim whatever reads the environment after it (the trust base sets the few it needs, in
+    # `jail::harden_env`, before any runner code runs).
+    "std::env::set_current_dir",
+    "std::env::set_var",
+    "std::env::remove_var",
+    # ...and none read: a token, the daemon's address or a grant can sit in the environment, and what
+    # the runner can read it can send out. The binary reads what the runner needs and hands it over.
+    "std::env::var",
+    "std::env::var_os",
+    "std::env::vars",
+    "std::env::vars_os",
+    "std::env::home_dir",
+    # std::net: name resolution is network I/O too (DNS).
+    "std::net::ToSocketAddrs::to_socket_addrs",
+]
+
+disallowed-types = [
+    "std::fs::File",
+    "std::fs::OpenOptions",
+    "std::fs::DirBuilder",
+    "std::fs::ReadDir",
+    "std::fs::DirEntry",
+    "std::os::unix::fs::OpenOptionsExt",
+    "std::os::unix::fs::DirBuilderExt",
+    "std::process::Command",
+    "std::os::unix::process::CommandExt",
+    # Every std::net item the lint can name: no socket, address or resolver at all.
+    "std::net::TcpListener",
+    "std::net::TcpStream",
+    "std::net::UdpSocket",
+    "std::net::ToSocketAddrs",
+    "std::net::SocketAddr",
+    "std::net::SocketAddrV4",
+    "std::net::SocketAddrV6",
+    "std::net::IpAddr",
+    "std::net::Ipv4Addr",
+    "std::net::Ipv6Addr",
+    "std::net::Shutdown",
+    "std::net::Incoming",
+    "std::os::unix::net::UnixDatagram",
+    "std::os::unix::net::UnixListener",
+    "std::os::unix::net::UnixStream",
+    "std::os::unix::net::SocketAddr",
+    "std::os::unix::net::Incoming",
+]
+
+# Code or data from a file the lint never reads, at build time: refused outright (the boundary test
+# refuses them too, and `#[path]`).
+disallowed-macros = [
+    "std::include",
+    "std::include_str",
+    "std::include_bytes",
+]

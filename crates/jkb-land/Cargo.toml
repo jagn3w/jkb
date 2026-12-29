@@ -1,0 +1,37 @@
+[package]
+name = "jkb-land"
+description = "The land runner and its gate: land reviewed branches on staging branches, outside every agent's sandbox."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+# WHAT THE RUNNER CAN REACH IS THIS LIST. The runner talks to the daemon only through the `Daemon`
+# trait `jkb-cli` implements, and touches the filesystem and starts programs only through
+# `jkb-land-trust`; `clippy.toml` beside this file refuses every std call that would do either
+# itself. `tests::the_dependencies_are_the_named_ones` fails when this list changes, so a crate that
+# opens a database, reads a token or speaks to the network (`jkb-core`, `jkb-api`, `jkb-daemon`,
+# `rusqlite`, `rustix`…) arrives here only by a reviewed edit of that test as well.
+[dependencies]
+anyhow = "1.0.103"
+jkb-land-trust = { version = "0.1.0", path = "../jkb-land-trust" }
+jkb-types = { version = "0.1.0", path = "../jkb-types" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[features]
+# The end-to-end tests' launchers: a jail's program without `bwrap`, and the gate on a thread of the
+# test process. Enabled only by test builds (`jkb-cli`'s dev-dependency); the runner never builds
+# either.
+testing = ["jkb-land-trust/testing"]
+
+[dev-dependencies]
+# The boundary test reads the runner's sources as Rust, not as lines (`tests/boundary.rs`): every
+# attribute and macro, and every public item of the trust base. Already in the tree (serde_derive).
+proc-macro2 = "1.0.106"
+quote = "1.0.40"
+syn = { version = "2.0.118", default-features = false, features = ["full", "parsing", "printing", "visit"] }
+tempfile = "3.27.0"

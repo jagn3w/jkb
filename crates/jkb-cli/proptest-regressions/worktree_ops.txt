@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc fb391521ca90d153c08203b3fb500c866060369beefbfa4de53f0c1b378583f2 # shrinks to s = "( $(\"a \\\" b\") )"
+cc 18377147073f71a68ba1a61b121a5259f88f35985a0e5f524b97e5d98ed73901 # shrinks to s = "{ $'a\\'b'; }"

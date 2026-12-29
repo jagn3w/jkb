@@ -1,0 +1,1284 @@
+//! The future crate graph, held while jkb-core is still one crate (T6 and T7 of the kernel split).
+//!
+//! **T7 `layering`.** Every module `lib.rs` declares is placed at a level ([`PLACED`]), and
+//! production code may name only its own level or lower:
+//!
+//! - **code edges:** every `crate::<module>` path, grouped imports included and comments
+//!   stripped, points at the same level or lower; the only exceptions are the in-tree defaults of
+//!   `Db::open` and `Db::open_in_memory` ([`ALLOWED`]), which S1 cuts;
+//! - **SQL edges:** every statement names only tables (and, through `INDEXED BY`, indexes on
+//!   tables) owned at its level or lower, read from the live registry. The exceptions are the
+//!   pinned cross-layer reads of [`CROSS_READS`]: each a `SELECT` of tables the frozen legacy
+//!   migrations created, forcing only legacy indexes, and each row must still match its statement
+//!   (a stale pin fails too).
+//!
+//! **T6 `migration-ownership`.** Every migration outside the frozen legacy set (the kernel's V067
+//! on and every extension's own sequence) may create, alter or drop only objects on its own
+//! owner's tables, never alter or drop a table a pinned read names, and never drop or re-create
+//! an index one forces. To change one, first replace the read with a slot.
+//!
+//! Test code is out of scope: tests move with their domain in S1 to S6.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use crate::extension::Registry;
+
+/// The levels of the approved crate graph, lowest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Layer {
+    Kernel,
+    Mq,
+    Design,
+    Work,
+    Sessions,
+    Exec,
+    Distribution,
+}
+
+/// Whether a module is compiled into the library or only into its tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Build {
+    Production,
+    TestOnly,
+}
+
+use Build::{Production, TestOnly};
+use Layer::{Design, Distribution, Exec, Kernel, Mq, Sessions, Work};
+
+/// Every module `lib.rs` declares, at the level of the crate it moves to, and every item `lib.rs`
+/// itself defines. A module missing here fails by name, so a new module is placed in the change
+/// that adds it; a test-only module is listed with its marker and its edges are not scanned.
+const PLACED: &[(&str, Layer, Build)] = &[
+    // L1 kernel
+    ("activity", Kernel, Production),
+    ("binding", Kernel, Production),
+    ("blob", Kernel, Production),
+    ("changelog", Kernel, Production),
+    ("containment", Kernel, Production),
+    ("db", Kernel, Production),
+    ("dsl", Kernel, Production),
+    ("edge", Kernel, Production),
+    ("error", Kernel, Production),
+    ("extension", Kernel, Production),
+    ("host", Kernel, Production),
+    ("id_sequence", Kernel, Production),
+    ("ingestion", Kernel, Production),
+    ("investigation", Kernel, Production),
+    ("item", Kernel, Production),
+    ("migrate", Kernel, Production),
+    ("mount", Kernel, Production),
+    ("nofollow", Kernel, Production),
+    ("ns", Kernel, Production),
+    ("nstype", Kernel, Production),
+    ("placement", Kernel, Production),
+    ("query", Kernel, Production),
+    ("retire", Kernel, Production),
+    ("shared_fs", Kernel, Production),
+    ("sql", Kernel, Production),
+    ("store", Kernel, Production),
+    ("sync_state", Kernel, Production),
+    ("tag", Kernel, Production),
+    ("undo", Kernel, Production),
+    ("view", Kernel, Production),
+    ("refuse_shared_filesystem", Kernel, Production),
+    // L2 mq
+    ("mq", Mq, Production),
+    ("lease", Mq, Production),
+    // L3 design
+    ("design", Design, Production),
+    // L4 work
+    ("task", Work, Production),
+    ("claim", Work, Production),
+    ("lifecycle", Work, Production),
+    ("transition", Work, Production),
+    ("reviews", Work, Production),
+    ("location", Work, Production),
+    ("roles", Work, Production),
+    ("workflow", Work, Production),
+    ("plan", Work, Production),
+    ("check_run", Work, Production),
+    ("ci_ledger", Work, Production),
+    ("message_board", Work, Production),
+    ("onboard", Work, Production),
+    ("protected", Work, Production),
+    ("repo_forge", Work, Production),
+    ("land_profile", Work, Production),
+    // L5 sessions
+    ("claude_session", Sessions, Production), // harness-leak: the sessions module, placed by name
+    ("timeline", Sessions, Production),
+    ("notify", Sessions, Production),
+    ("removal", Sessions, Production),
+    ("session_gate", Sessions, Production),
+    ("work_state", Sessions, Production),
+    ("board", Sessions, Production),
+    ("queue", Sessions, Production),
+    ("staging", Sessions, Production),
+    ("trace", Sessions, Production),
+    ("plan_audit", Sessions, TestOnly),
+    // L6 exec
+    ("exec", Exec, Production),
+    ("exec_delivery", Exec, Production),
+    ("assignments", Exec, Production),
+    ("autonomy", Exec, Production),
+    // L7 distribution: lib.rs's own items
+    ("EXTENSIONS", Distribution, Production),
+    ("in_tree_registry", Distribution, Production),
+    ("in_tree_cell", Distribution, Production),
+    ("in_tree_registry_ref", Distribution, TestOnly),
+    ("open_knowing", Distribution, TestOnly),
+    ("manifest_dir", Distribution, TestOnly),
+    ("manifest_dir_tests", Distribution, TestOnly),
+    ("layering", Distribution, TestOnly),
+];
+
+/// The only upward code edges: the in-tree defaults of the two `Db` opens, which S1 cuts with
+/// these entries. `(file, enclosing item)`.
+const ALLOWED: &[(&str, &str)] = &[("store.rs", "Db::open"), ("store.rs", "Db::open_in_memory")];
+
+/// A production `SELECT` that reads tables owned above its level, pinned by name.
+struct CrossRead {
+    /// The file, from `src/`.
+    file: &'static str,
+    /// The enclosing fn (`Type::fn` for a method) or const, never a line number.
+    item: &'static str,
+    /// The higher-owned tables it names.
+    tables: &'static [&'static str],
+    /// The indexes it forces through `INDEXED BY`, each on one of `tables`.
+    indexes: &'static [&'static str],
+    /// Why it is one statement rather than a slot method.
+    why: &'static str,
+}
+
+/// The pinned cross-layer reads: each reads exec activity for a session's or task's timeline in
+/// one statement, or at work joins sessions' subagent activity. (The amendment's ninth,
+/// `timeline/summary.rs`'s `newest`, is now the test-only reference the cards' run index is held
+/// to, so it is no production read to pin.)
+const CROSS_READS: &[CrossRead] = &[
+    CrossRead {
+        file: "claude_session.rs", // harness-leak: the sessions module, pinned by file
+        item: "end_open_subagents",
+        tables: &["exec_delivery", "exec_requests"],
+        indexes: &[],
+        why: "one UNION of a session's agents: bindings, filed requests, activity",
+    },
+    CrossRead {
+        file: "timeline.rs",
+        item: "exec_rows",
+        tables: &["exec_requests"],
+        indexes: &[],
+        why: "the timeline's Exec source, a windowed statement per source by design",
+    },
+    CrossRead {
+        file: "timeline/summary.rs",
+        item: "filed_agents",
+        tables: &["exec_requests", "exec_delivery"],
+        indexes: &[],
+        why: "the subagents that filed requests",
+    },
+    CrossRead {
+        file: "timeline/summary.rs",
+        item: "Activity::read",
+        tables: &["exec_requests", "exec_delivery"],
+        indexes: &[],
+        why: "the cards' run index: one grouped read for every card",
+    },
+    CrossRead {
+        file: "trace/fold.rs",
+        item: "run_requests",
+        tables: &["exec_requests"],
+        indexes: &[],
+        why: "the trace's run-request spans",
+    },
+    CrossRead {
+        file: "work_state.rs",
+        item: "RUNNING_RUNS_SQL",
+        tables: &["exec_requests"],
+        indexes: &["idx_exec_requests_running_task"],
+        why: "running requests as work evidence, an arm of the one-pass evidence read",
+    },
+    CrossRead {
+        file: "work_state.rs",
+        item: "IDLE_RUNS_SQL",
+        tables: &["exec_requests"],
+        indexes: &["idx_exec_requests_task"],
+        why: "an arm of the one UNION ALL of a task's newest activity",
+    },
+    CrossRead {
+        file: "workflow/store.rs",
+        item: "building_since",
+        tables: &["claude_subagent_activity"], // harness-leak: a sessions table, pinned by name
+        indexes: &[],
+        why: "work joining agent_bindings to sessions' subagent activity",
+    },
+];
+
+/// The level of the extension named `name`.
+fn layer_of_extension(name: &str) -> Layer {
+    match name {
+        "kernel" => Kernel,
+        "mq" => Mq,
+        "design" => Design,
+        "work" => Work,
+        "sessions" => Sessions,
+        "exec" => Exec,
+        other => panic!("extension `{other}` has no level in the crate graph: place it"),
+    }
+}
+
+fn placed(name: &str) -> Option<(Layer, Build)> {
+    PLACED
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, l, b)| (*l, *b))
+}
+
+// ---- reading Rust source -------------------------------------------------------------------------
+
+/// One source file: its code with comments and string contents blanked (newlines kept, so offsets
+/// keep their lines), and its string literals by offset.
+struct Source {
+    code: String,
+    strings: Vec<(usize, String)>,
+}
+
+impl Source {
+    fn lex(text: &str) -> Self {
+        let b = text.as_bytes();
+        let mut code = String::with_capacity(text.len());
+        let mut strings = Vec::new();
+        // Blanked byte for byte, so an offset into `text` is the same offset into `code`.
+        let blank = |code: &mut String, s: &str| {
+            for c in s.chars() {
+                if c == '\n' {
+                    code.push('\n');
+                } else {
+                    code.push_str(&" ".repeat(c.len_utf8()));
+                }
+            }
+        };
+        let mut i = 0;
+        while i < b.len() {
+            let rest = &text[i..];
+            if rest.starts_with("//") {
+                let end = rest.find('\n').map_or(text.len(), |n| i + n);
+                blank(&mut code, &text[i..end]);
+                i = end;
+            } else if rest.starts_with("/*") {
+                let mut depth = 0;
+                let mut j = i;
+                while j < b.len() {
+                    if text[j..].starts_with("/*") {
+                        depth += 1;
+                        j += 2;
+                    } else if text[j..].starts_with("*/") {
+                        depth -= 1;
+                        j += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        j += text[j..].chars().next().map_or(1, char::len_utf8);
+                    }
+                }
+                blank(&mut code, &text[i..j]);
+                i = j;
+            } else if let Some((open, hashes)) = raw_string_start(text, i) {
+                let close = format!("\"{}", "#".repeat(hashes));
+                let body_start = i + open;
+                let end = text[body_start..]
+                    .find(&close)
+                    .map_or(text.len(), |n| body_start + n);
+                strings.push((i, text[body_start..end].to_owned()));
+                code.push_str(&" ".repeat(open));
+                blank(&mut code, &text[body_start..end]);
+                let stop = (end + close.len()).min(text.len());
+                code.push_str(&" ".repeat(stop - end));
+                i = stop;
+            } else if b[i] == b'"'
+                || (b[i] == b'b' && b.get(i + 1) == Some(&b'"') && !ident_before(b, i))
+            {
+                let start = i;
+                let mut j = i + if b[i] == b'b' { 2 } else { 1 };
+                let mut value = String::new();
+                while j < b.len() && b[j] != b'"' {
+                    if b[j] == b'\\' && b.get(j + 1) == Some(&b'\n') {
+                        // A line continuation: the newline and the next line's indent vanish.
+                        j += 2;
+                        while j < b.len() && (b[j] == b' ' || b[j] == b'\t' || b[j] == b'\n') {
+                            j += 1;
+                        }
+                        continue;
+                    }
+                    if b[j] == b'\\' {
+                        value.push(' ');
+                        j += 2;
+                        continue;
+                    }
+                    let c = text[j..].chars().next().unwrap();
+                    value.push(c);
+                    j += c.len_utf8();
+                }
+                let end = (j + 1).min(text.len());
+                strings.push((start, value));
+                blank(&mut code, &text[start..end]);
+                i = end;
+            } else if b[i] == b'\'' {
+                // A char literal ('x', '\n', '\u{..}') is blanked; a lifetime is code.
+                if let Some(end) = char_literal_end(text, i) {
+                    blank(&mut code, &text[i..end]);
+                    i = end;
+                } else {
+                    code.push('\'');
+                    i += 1;
+                }
+            } else {
+                let c = rest.chars().next().unwrap();
+                code.push(c);
+                i += c.len_utf8();
+            }
+        }
+        let mut source = Self { code, strings };
+        source.drop_test_items();
+        source
+    }
+
+    /// Blank every `#[cfg(test)]` item (and drop its strings): test code is out of scope.
+    fn drop_test_items(&mut self) {
+        let mut cut: Vec<(usize, usize)> = Vec::new();
+        let mut from = 0;
+        while let Some(at) = self.code[from..].find("#[cfg(test)]") {
+            let start = from + at;
+            let mut i = start + "#[cfg(test)]".len();
+            // Further attributes.
+            loop {
+                i = skip_ws(&self.code, i);
+                if self.code[i..].starts_with("#[") {
+                    i = matching(&self.code, i + 1, b'[', b']').map_or(self.code.len(), |e| e + 1);
+                } else {
+                    break;
+                }
+            }
+            let end = item_end(&self.code, i);
+            cut.push((start, end));
+            from = end.max(start + 1);
+        }
+        for (start, end) in &cut {
+            let blanked: String = self.code[*start..*end]
+                .chars()
+                .map(|c| {
+                    if c == '\n' {
+                        "\n".to_owned()
+                    } else {
+                        " ".repeat(c.len_utf8())
+                    }
+                })
+                .collect();
+            self.code.replace_range(*start..*end, &blanked);
+        }
+        self.strings
+            .retain(|(at, _)| !cut.iter().any(|(s, e)| (*s..*e).contains(at)));
+    }
+
+    fn line_of(&self, offset: usize) -> usize {
+        self.code[..offset].matches('\n').count() + 1
+    }
+
+    /// The fns (as `Type::fn` inside an `impl`), consts and statics, by the range they span.
+    fn items(&self) -> Vec<(usize, usize, String)> {
+        let code = &self.code;
+        let mut impls: Vec<(usize, usize, String)> = Vec::new();
+        for (at, _) in code.match_indices("impl") {
+            if !word_at(code, at, "impl") {
+                continue;
+            }
+            let Some(open) = code[at..].find(['{', ';']).map(|n| at + n) else {
+                continue;
+            };
+            if code.as_bytes()[open] != b'{' {
+                continue;
+            }
+            let header = &code[at + 4..open];
+            let header = header.rsplit(" for ").next().unwrap_or(header);
+            let ty: String = header
+                .trim()
+                .split(['<', ' ', '('])
+                .find(|s| !s.is_empty() && !s.starts_with('\''))
+                .unwrap_or_default()
+                .rsplit("::")
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            if let Some(close) = matching(code, open, b'{', b'}') {
+                impls.push((open, close, ty));
+            }
+        }
+        let mut out = Vec::new();
+        for keyword in ["fn", "const", "static"] {
+            for (at, _) in code.match_indices(keyword) {
+                if !word_at(code, at, keyword) {
+                    continue;
+                }
+                let name_start = skip_ws(code, at + keyword.len());
+                let name: String = code[name_start..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if name.is_empty() || name == "fn" {
+                    continue;
+                }
+                let end = item_end(code, at);
+                let full = match impls.iter().find(|(s, e, _)| (*s..*e).contains(&at)) {
+                    Some((_, _, ty)) if keyword == "fn" => format!("{ty}::{name}"),
+                    _ => name,
+                };
+                out.push((at, end, full));
+            }
+        }
+        out
+    }
+
+    /// The innermost item containing `offset`.
+    fn item_at(items: &[(usize, usize, String)], offset: usize) -> Option<&str> {
+        items
+            .iter()
+            .filter(|(s, e, _)| (*s..*e).contains(&offset))
+            .min_by_key(|(s, e, _)| e - s)
+            .map(|(_, _, n)| n.as_str())
+    }
+}
+
+/// The end of the char literal starting at `i` (`'x'`, `'\n'`, `'\u{..}'`), or `None` for a lifetime.
+fn char_literal_end(text: &str, i: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    if b.get(i + 1) == Some(&b'\\') {
+        return text
+            .get(i + 3..)
+            .and_then(|t| t.find('\''))
+            .map(|n| i + 3 + n + 1);
+    }
+    let c = text[i + 1..].chars().next()?;
+    let after = i + 1 + c.len_utf8();
+    (b.get(after) == Some(&b'\'')).then_some(after + 1)
+}
+
+/// A raw string starting at `i` (`r"`, `r#"`, `br"` …): the length of its opening and its hashes.
+fn raw_string_start(text: &str, i: usize) -> Option<(usize, usize)> {
+    let b = text.as_bytes();
+    if ident_before(b, i) {
+        return None;
+    }
+    let mut j = i;
+    if b.get(j) == Some(&b'b') {
+        j += 1;
+    }
+    if b.get(j) != Some(&b'r') {
+        return None;
+    }
+    j += 1;
+    let hashes = b[j..].iter().take_while(|c| **c == b'#').count();
+    (b.get(j + hashes) == Some(&b'"')).then_some((j + hashes + 1 - i, hashes))
+}
+
+/// Whether the byte before `i` continues an identifier.
+fn ident_before(b: &[u8], i: usize) -> bool {
+    i.checked_sub(1)
+        .is_some_and(|k| b[k].is_ascii_alphanumeric() || b[k] == b'_')
+}
+
+fn skip_ws(code: &str, mut i: usize) -> usize {
+    let b = code.as_bytes();
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn word_at(code: &str, at: usize, word: &str) -> bool {
+    let b = code.as_bytes();
+    let before = at.checked_sub(1).map(|i| b[i]);
+    let after = b.get(at + word.len()).copied();
+    let ident = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_');
+    !ident(before) && !ident(after)
+}
+
+/// The offset of the bracket closing the one at `open`.
+fn matching(code: &str, open: usize, up: u8, down: u8) -> Option<usize> {
+    let b = code.as_bytes();
+    let mut depth = 0usize;
+    for (i, c) in b.iter().enumerate().skip(open) {
+        if *c == up {
+            depth += 1;
+        } else if *c == down {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// The end of the item starting at `at`: past its body's closing brace, or its `;` at depth 0.
+fn item_end(code: &str, at: usize) -> usize {
+    let b = code.as_bytes();
+    let mut depth = 0i32;
+    let mut i = at;
+    while i < b.len() {
+        match b[i] {
+            b';' if depth == 0 => return i + 1,
+            b'{' if depth == 0 => {
+                return matching(code, i, b'{', b'}').map_or(code.len(), |e| e + 1);
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    code.len()
+}
+
+/// The first segment of every `crate::` path in `code`, grouped imports included, by offset.
+fn crate_paths(code: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices("crate::") {
+        if at > 0 && {
+            let c = code.as_bytes()[at - 1];
+            c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
+        } {
+            continue;
+        }
+        let rest = &code[at + "crate::".len()..];
+        let rest_at = at + "crate::".len();
+        if rest.starts_with('{') {
+            let Some(close) = matching(code, rest_at, b'{', b'}') else {
+                continue;
+            };
+            let inner = &code[rest_at + 1..close];
+            let mut depth = 0;
+            let mut member = String::new();
+            let mut members = Vec::new();
+            for c in inner.chars() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    ',' if depth == 0 => members.push(std::mem::take(&mut member)),
+                    _ => {}
+                }
+                if !(c == ',' && depth == 0) {
+                    member.push(c);
+                }
+            }
+            members.push(member);
+            for m in members {
+                let first: String = m
+                    .trim()
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !first.is_empty() && first != "self" {
+                    out.push((at, first));
+                }
+            }
+        } else {
+            let first: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !first.is_empty() {
+                out.push((at, first));
+            }
+        }
+    }
+    out
+}
+
+/// Every `.rs` file under `dir`, by its path from `src/`.
+fn sources(dir: &Path, src: &Path, out: &mut Vec<(String, String)>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if path.file_name().is_some_and(|n| n == "migrations") {
+                continue;
+            }
+            sources(&path, src, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            let rel = path
+                .strip_prefix(src)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, std::fs::read_to_string(&path).unwrap()));
+        }
+    }
+}
+
+/// Whether `rel` is a test file: its tests move with their domain, so they are out of scope.
+fn is_test_file(rel: &str) -> bool {
+    rel.split('/').any(|s| s == "tests") || rel.ends_with("tests.rs")
+}
+
+/// The module `rel` belongs to: its first path segment, or `lib` for `lib.rs`.
+fn module_of(rel: &str) -> &str {
+    let first = rel.split('/').next().unwrap_or(rel);
+    first.strip_suffix(".rs").unwrap_or(first)
+}
+
+/// The names `lib.rs` re-exports (`pub use m::{..}`), each with the module it comes from.
+fn reexports(lib: &Source) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (at, _) in lib.code.match_indices("pub use ") {
+        let end = lib.code[at..].find(';').map_or(lib.code.len(), |n| at + n);
+        let stmt = &lib.code[at + "pub use ".len()..end];
+        let (module, rest) = stmt.split_once("::").unwrap_or((stmt, ""));
+        let names = rest.trim_matches(|c: char| c == '{' || c == '}' || c.is_whitespace());
+        for name in names.split(',') {
+            let name = name.trim();
+            let alias = name.rsplit(" as ").next().unwrap_or(name).trim();
+            if !alias.is_empty() {
+                out.insert(alias.to_owned(), module.trim().to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// What `lib.rs` declares: each `mod` with whether it is `#[cfg(test)]`, and each item it defines.
+fn lib_declarations(raw: &str) -> BTreeMap<String, Build> {
+    // The production declarations survive the test-item blanking; the rest were test-only. Read
+    // the whole text first and the production text second, so a production name ends Production.
+    let production = Source::lex(raw).code;
+    let whole = strip_comments_only(raw);
+    let mut out = BTreeMap::new();
+    for (code, build) in [(&whole, TestOnly), (&production, Production)] {
+        for keyword in ["mod", "fn", "static"] {
+            for (at, _) in code.match_indices(keyword) {
+                if !word_at(code, at, keyword) {
+                    continue;
+                }
+                // Only lib.rs's own top level: no indent before the declaration's line start.
+                let line_start = code[..at].rfind('\n').map_or(0, |n| n + 1);
+                let lead = &code[line_start..at];
+                if lead.starts_with(char::is_whitespace) || code[..at].ends_with('\'') {
+                    continue;
+                }
+                let name_start = skip_ws(code, at + keyword.len());
+                let name: String = code[name_start..]
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    out.insert(name, build);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn strip_comments_only(raw: &str) -> String {
+    raw.lines()
+        .map(|l| match l.find("//") {
+            Some(i) => &l[..i],
+            None => l,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// ---- reading SQL ---------------------------------------------------------------------------------
+
+/// One SQL reference in a string literal: the keyword before it and the name.
+fn sql_refs(text: &str) -> Vec<(String, String)> {
+    let words: Vec<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let upper = w.to_ascii_uppercase();
+        let next = |k: usize| words.get(i + k).map(|s| (*s).to_owned());
+        match upper.as_str() {
+            "FROM" | "JOIN" | "INTO" | "UPDATE" => {
+                let deleting =
+                    upper == "FROM" && i > 0 && words[i - 1].eq_ignore_ascii_case("DELETE");
+                if let Some(n) = next(1) {
+                    out.push((
+                        if deleting {
+                            "DELETE FROM".to_owned()
+                        } else {
+                            upper
+                        },
+                        n,
+                    ));
+                }
+            }
+            "INDEXED"
+                if words
+                    .get(i + 1)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("BY")) =>
+            {
+                if let Some(n) = next(2) {
+                    out.push(("INDEXED BY".to_owned(), n));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether a literal defines schema, which no pin may.
+fn defines(text: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    let words: BTreeSet<&str> = upper
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .collect();
+    ["CREATE", "DROP", "ALTER"]
+        .iter()
+        .any(|w| words.contains(w))
+}
+
+/// Every index of a fresh database, with the table it is on.
+fn index_tables() -> BTreeMap<String, String> {
+    let db = crate::Db::open_in_memory().unwrap();
+    db.read(|c| {
+        let rows = c
+            .prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        Ok(rows)
+    })
+    .unwrap()
+}
+
+/// The registry the real database is opened with.
+fn registry() -> std::sync::Arc<Registry> {
+    crate::in_tree_registry().unwrap()
+}
+
+/// What each pin's statement was found to read: its higher-owned tables and forced indexes.
+type Seen = BTreeMap<(&'static str, &'static str), (BTreeSet<String>, BTreeSet<String>)>;
+
+/// Every lib.rs declaration is placed, with its marker; every placed name is declared.
+fn placement_problems(declared: &BTreeMap<String, Build>) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (name, build) in declared {
+        match placed(name) {
+            None => problems.push(format!(
+                "lib.rs declares `{name}`, which PLACED does not list: place it at a level"
+            )),
+            Some((_, want)) if want != *build => problems.push(format!(
+                "lib.rs declares `{name}` as {build:?}, which PLACED lists as {want:?}"
+            )),
+            Some(_) => {}
+        }
+    }
+    for (name, _, _) in PLACED {
+        if !declared.contains_key(*name) {
+            problems.push(format!(
+                "PLACED lists `{name}`, which lib.rs does not declare"
+            ));
+        }
+    }
+    problems
+}
+
+/// The code edges of one production file at level `here`.
+fn code_problems(
+    rel: &str,
+    here: Layer,
+    source: &Source,
+    items: &[(usize, usize, String)],
+    level: &dyn Fn(&str) -> Option<Layer>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (at, name) in crate_paths(&source.code) {
+        let Some(to) = level(&name) else { continue };
+        if to <= here {
+            continue;
+        }
+        let item = Source::item_at(items, at).unwrap_or("");
+        if ALLOWED.contains(&(rel, item)) {
+            continue;
+        }
+        problems.push(format!(
+            "{rel}:{}: {here:?} code names `crate::{name}`, which is {to:?}",
+            source.line_of(at)
+        ));
+    }
+    problems
+}
+
+/// What the scan knows of the schema: each index's table, and each table's level.
+struct Schema {
+    indexes: BTreeMap<String, String>,
+    registry: std::sync::Arc<Registry>,
+}
+
+impl Schema {
+    fn table_level(&self, table: &str) -> Option<Layer> {
+        self.registry.owner_of(table).map(layer_of_extension)
+    }
+}
+
+/// The SQL edges of one production file at level `here`, recording what each pin's statement
+/// reads into `seen`.
+fn sql_problems(
+    rel: &str,
+    here: Layer,
+    source: &Source,
+    items: &[(usize, usize, String)],
+    schema: &Schema,
+    seen: &mut Seen,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (at, text) in &source.strings {
+        let item = Source::item_at(items, *at).unwrap_or("").to_owned();
+        let pin = CROSS_READS.iter().find(|r| r.file == rel && r.item == item);
+        let line = source.line_of(*at);
+        for (keyword, name) in sql_refs(text) {
+            let is_index = keyword == "INDEXED BY";
+            let target = if is_index {
+                let Some(table) = schema.indexes.get(&name) else {
+                    problems.push(format!(
+                        "{rel}:{line}: `INDEXED BY {name}` names no index of a fresh database"
+                    ));
+                    continue;
+                };
+                table.clone()
+            } else {
+                name.clone()
+            };
+            let Some(to) = schema.table_level(&target) else {
+                continue;
+            };
+            if to <= here {
+                continue;
+            }
+            let Some(pin) = pin else {
+                problems.push(if is_index {
+                    format!(
+                        "{rel}:{line}: {here:?} SQL forces `{name}` on `{target}`, which is \
+                         {to:?}: an unpinned cross-layer read"
+                    )
+                } else {
+                    format!(
+                        "{rel}:{line}: {here:?} SQL names `{target}`, which is {to:?}: an \
+                         unpinned cross-layer read"
+                    )
+                });
+                continue;
+            };
+            // A pin reads the higher table: it may write its own (an `INSERT … SELECT` into a
+            // table of its level), never the higher one, and never defines schema.
+            if matches!(keyword.as_str(), "INTO" | "UPDATE" | "DELETE FROM") || defines(text) {
+                problems.push(format!(
+                    "{rel}:{line}: the pinned read `{}` writes `{target}`, so it is not a \
+                     SELECT: a pin only reads",
+                    pin.item
+                ));
+            }
+            let entry = seen.entry((pin.file, pin.item)).or_default();
+            if is_index {
+                entry.1.insert(name);
+            } else {
+                entry.0.insert(target);
+            }
+        }
+    }
+    problems
+}
+
+/// What the layering scan finds wrong in the tree `src` (the crate's `src/`).
+fn layering_problems(src: &Path) -> Vec<String> {
+    let lib_raw = std::fs::read_to_string(src.join("lib.rs")).unwrap();
+    let lib = Source::lex(&lib_raw);
+    let mut problems = placement_problems(&lib_declarations(&lib_raw));
+    let reexports = reexports(&lib);
+    let level = |name: &str| -> Option<Layer> {
+        placed(name)
+            .map(|(l, _)| l)
+            .or_else(|| reexports.get(name).and_then(|m| placed(m)).map(|(l, _)| l))
+    };
+    let schema = Schema {
+        indexes: index_tables(),
+        registry: registry(),
+    };
+    let mut files = Vec::new();
+    sources(src, src, &mut files);
+    files.sort();
+    let mut seen = Seen::new();
+    for (rel, raw) in &files {
+        if is_test_file(rel) {
+            continue;
+        }
+        let module = module_of(rel);
+        let here = if module == "lib" {
+            Some((Distribution, Production))
+        } else {
+            placed(module)
+        };
+        let Some((here, build)) = here else {
+            problems.push(format!("{rel}: module `{module}` is not placed"));
+            continue;
+        };
+        if build == TestOnly {
+            continue;
+        }
+        let source = Source::lex(raw);
+        let items = source.items();
+        problems.extend(code_problems(rel, here, &source, &items, &level));
+        problems.extend(sql_problems(rel, here, &source, &items, &schema, &mut seen));
+    }
+
+    // Each row still matches its statement, in both directions.
+    for pin in CROSS_READS {
+        let (tables, forced) = seen.remove(&(pin.file, pin.item)).unwrap_or_default();
+        let want: BTreeSet<String> = pin.tables.iter().map(|t| (*t).to_owned()).collect();
+        if tables != want {
+            problems.push(format!(
+                "the pin of {}::{} lists tables {want:?}, and its statement reads {tables:?}: a \
+                 stale pin",
+                pin.file, pin.item
+            ));
+        }
+        let want: BTreeSet<String> = pin.indexes.iter().map(|t| (*t).to_owned()).collect();
+        if forced != want {
+            problems.push(format!(
+                "the pin of {}::{} lists forced indexes {want:?}, and its statement forces \
+                 {forced:?}: a stale pin",
+                pin.file, pin.item
+            ));
+        }
+    }
+    problems
+}
+
+/// Every pin reads only tables, and forces only indexes on them, that the frozen legacy
+/// migrations created: what exists in every database whatever its registry.
+fn pin_problems() -> Vec<String> {
+    let legacy = legacy_sql();
+    let created = |kind: &str, name: &str| {
+        legacy.iter().any(|sql| {
+            ddl(sql).iter().any(|d| {
+                d.verb == "CREATE" && d.object.eq_ignore_ascii_case(kind) && d.name == name
+            })
+        })
+    };
+    let indexes = index_tables();
+    let mut problems = Vec::new();
+    for pin in CROSS_READS {
+        for table in pin.tables {
+            if !created("TABLE", table) {
+                problems.push(format!(
+                    "the pin of {}::{} reads `{table}`, which no legacy migration created",
+                    pin.file, pin.item
+                ));
+            }
+        }
+        for index in pin.indexes {
+            if !created("INDEX", index) {
+                problems.push(format!(
+                    "the pin of {}::{} forces `{index}`, which no legacy migration created",
+                    pin.file, pin.item
+                ));
+            }
+            if !indexes
+                .get(*index)
+                .is_some_and(|t| pin.tables.contains(&t.as_str()))
+            {
+                problems.push(format!(
+                    "the pin of {}::{} forces `{index}`, which is on none of its tables",
+                    pin.file, pin.item
+                ));
+            }
+        }
+    }
+    problems
+}
+
+// ---- T6: migration ownership ---------------------------------------------------------------------
+
+/// One DDL statement: `CREATE INDEX name ON table` is `{ verb: CREATE, object: INDEX, name, on }`.
+#[derive(Debug)]
+struct Ddl {
+    verb: String,
+    object: String,
+    name: String,
+    on: Option<String>,
+}
+
+/// The DDL statements of a migration's SQL.
+fn ddl(sql: &str) -> Vec<Ddl> {
+    let text: String = sql
+        .lines()
+        .map(|l| l.find("--").map_or(l, |i| &l[..i]))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let words: Vec<String> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
+    let mut out = Vec::new();
+    for i in 0..words.len() {
+        let verb = upper[i].as_str();
+        if !matches!(verb, "CREATE" | "ALTER" | "DROP") {
+            continue;
+        }
+        let mut j = i + 1;
+        while upper
+            .get(j)
+            .is_some_and(|w| matches!(w.as_str(), "UNIQUE" | "TEMP" | "TEMPORARY" | "VIRTUAL"))
+        {
+            j += 1;
+        }
+        let Some(object) = upper.get(j) else { continue };
+        if !matches!(object.as_str(), "TABLE" | "INDEX" | "TRIGGER" | "VIEW") {
+            continue;
+        }
+        j += 1;
+        // IF [NOT] EXISTS
+        while upper
+            .get(j)
+            .is_some_and(|w| matches!(w.as_str(), "IF" | "NOT" | "EXISTS"))
+        {
+            j += 1;
+        }
+        let Some(name) = words.get(j) else { continue };
+        let on = upper[j..]
+            .iter()
+            .position(|w| w == "ON")
+            .filter(|_| matches!(object.as_str(), "INDEX" | "TRIGGER"))
+            .and_then(|k| words.get(j + k + 1).cloned());
+        out.push(Ddl {
+            verb: verb.to_owned(),
+            object: object.clone(),
+            name: name.clone(),
+            on,
+        });
+    }
+    out
+}
+
+/// Every frozen legacy migration's SQL, named by the pin `LEGACY`.
+fn legacy_sql() -> Vec<String> {
+    crate::migrate::kernel_runner()
+        .get_migrations()
+        .iter()
+        .filter(|m| legacy_names().contains(&format!("V{:03}__{}.sql", m.version(), m.name())))
+        .map(|m| m.sql().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// The frozen legacy set's file names, read from the one pin.
+fn legacy_names() -> BTreeSet<String> {
+    crate::extension::tests::LEGACY
+        .lines()
+        .filter_map(|l| l.split_once("  ").map(|(_, n)| n.to_owned()))
+        .collect()
+}
+
+/// What T6 refuses in one non-legacy migration of `owner`'s sequence.
+fn migration_problems(
+    owner: &str,
+    file: &str,
+    sql: &str,
+    registry: &Registry,
+    pins: &[CrossRead],
+) -> Vec<String> {
+    let indexes = index_tables();
+    let mut problems = Vec::new();
+    for d in ddl(sql) {
+        let table = match d.object.as_str() {
+            "TABLE" | "VIEW" => Some(d.name.clone()),
+            "INDEX" => d.on.clone().or_else(|| indexes.get(&d.name).cloned()),
+            "TRIGGER" => d.on.clone(),
+            _ => None,
+        };
+        if let Some(table) = &table {
+            let table_owner = registry.owner_of(table);
+            if table_owner != Some(owner) {
+                problems.push(format!(
+                    "{file}: `{} {} {}` is DDL on `{table}`, which is {}'s, not {owner}'s",
+                    d.verb,
+                    d.object,
+                    d.name,
+                    table_owner.unwrap_or("no extension")
+                ));
+            }
+            if d.object == "TABLE" && matches!(d.verb.as_str(), "ALTER" | "DROP") {
+                for pin in pins.iter().filter(|p| p.tables.contains(&table.as_str())) {
+                    problems.push(format!(
+                        "{file}: `{} TABLE {table}` changes a table the pinned read {}::{} names: \
+                         replace the read with a slot first",
+                        d.verb, pin.file, pin.item
+                    ));
+                }
+            }
+        }
+        if d.object == "INDEX" && matches!(d.verb.as_str(), "DROP" | "CREATE") {
+            for pin in pins.iter().filter(|p| p.indexes.contains(&d.name.as_str())) {
+                problems.push(format!(
+                    "{file}: `{} INDEX {}` changes an index the pinned read {}::{} forces: \
+                     replace the read with a slot first",
+                    d.verb, d.name, pin.file, pin.item
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// Every non-legacy migration of every sequence, with its owner.
+fn non_legacy_migrations() -> Vec<(String, String, String)> {
+    let legacy = legacy_names();
+    let mut out = Vec::new();
+    for m in crate::migrate::kernel_runner().get_migrations() {
+        let name = format!("V{:03}__{}.sql", m.version(), m.name());
+        if !legacy.contains(&name) {
+            out.push((
+                "kernel".to_owned(),
+                name,
+                m.sql().unwrap_or_default().to_owned(),
+            ));
+        }
+    }
+    for ext in registry().extensions() {
+        if let Some(migrations) = &ext.migrations {
+            for m in (migrations.runner)().get_migrations() {
+                out.push((
+                    ext.name.to_owned(),
+                    format!("{}/V{:03}__{}.sql", ext.name, m.version(), m.name()),
+                    m.sql().unwrap_or_default().to_owned(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+// ---- the tests -----------------------------------------------------------------------------------
+
+fn src() -> std::path::PathBuf {
+    crate::manifest_dir().join("src")
+}
+
+/// T7: the tree holds the crate graph.
+#[test]
+fn every_module_names_only_its_level_or_lower() {
+    let problems = layering_problems(&src());
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// T7: each pin reads legacy tables and forces legacy indexes on them.
+#[test]
+fn every_pinned_read_is_of_legacy_tables_and_indexes() {
+    let problems = pin_problems();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// T6: no migration outside the frozen legacy set touches another owner's table or what a pin
+/// reads. Today there is none; the fixtures below show what each rule refuses.
+#[test]
+fn every_non_legacy_migration_touches_only_its_owners_tables() {
+    let registry = registry();
+    let mut problems = Vec::new();
+    for (owner, file, sql) in non_legacy_migrations() {
+        problems.extend(migration_problems(
+            &owner,
+            &file,
+            &sql,
+            &registry,
+            CROSS_READS,
+        ));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert_eq!(legacy_names().len(), 66, "the exemption is the frozen pin");
+}
+
+/// T6 fixture: a kernel V067 creating an index on an exec table is domain DDL; the same migration
+/// on a kernel table passes.
+#[test]
+fn a_kernel_migration_indexing_a_domain_table_is_refused() {
+    let registry = registry();
+    let bad = "CREATE INDEX idx_exec_requests_kind ON exec_requests (kind);";
+    let problems = migration_problems("kernel", "V067__x.sql", bad, &registry, CROSS_READS);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("which is exec's, not kernel's")),
+        "{problems:?}"
+    );
+    let good = "CREATE INDEX idx_items_kind_uid ON items (kind, uid);";
+    assert!(migration_problems("kernel", "V067__x.sql", good, &registry, CROSS_READS).is_empty());
+}
+
+/// T6 fixture: exec altering a table a pinned read names is refused, naming the read; without the
+/// pin it passes.
+#[test]
+fn an_extension_altering_a_pinned_table_is_refused_naming_the_read() {
+    let registry = registry();
+    let sql = "ALTER TABLE exec_requests ADD COLUMN note TEXT;";
+    let problems = migration_problems("exec", "exec/V001__x.sql", sql, &registry, CROSS_READS);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("timeline.rs::exec_rows")),
+        "{problems:?}"
+    );
+    let unpinned: Vec<CrossRead> = CROSS_READS
+        .iter()
+        .filter(|p| !p.tables.contains(&"exec_requests"))
+        .map(copy)
+        .collect();
+    assert!(migration_problems("exec", "exec/V001__x.sql", sql, &registry, &unpinned).is_empty());
+}
+
+/// T6 fixture: exec dropping or re-creating an index a pin forces is refused, naming the read;
+/// without the pin it passes.
+#[test]
+fn an_extension_changing_a_forced_index_is_refused_naming_the_read() {
+    let registry = registry();
+    for sql in [
+        "DROP INDEX idx_exec_requests_task;",
+        "DROP INDEX IF EXISTS idx_exec_requests_task;\n\
+         CREATE INDEX idx_exec_requests_task ON exec_requests (task_id, created_at);",
+    ] {
+        let problems = migration_problems("exec", "exec/V001__x.sql", sql, &registry, CROSS_READS);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("work_state.rs::IDLE_RUNS_SQL")),
+            "{sql}: {problems:?}"
+        );
+        let unpinned: Vec<CrossRead> = CROSS_READS
+            .iter()
+            .filter(|p| p.item != "IDLE_RUNS_SQL")
+            .map(copy)
+            .collect();
+        assert!(
+            migration_problems("exec", "exec/V001__x.sql", sql, &registry, &unpinned).is_empty(),
+            "{sql}"
+        );
+    }
+}
+
+fn copy(p: &CrossRead) -> CrossRead {
+    CrossRead {
+        file: p.file,
+        item: p.item,
+        tables: p.tables,
+        indexes: p.indexes,
+        why: p.why,
+    }
+}
+
+/// Every pin says why it is one statement.
+#[test]
+fn every_pin_says_why() {
+    assert!(CROSS_READS.iter().all(|p| !p.why.is_empty()));
+}

@@ -1,0 +1,36 @@
+[package]
+name = "jkb-land-trust"
+description = "The land runner's trust base: the only code of the land runner that opens, stats or spawns."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+# THE TRUST BASE OF THE LAND RUNNER. `jkb-land` (the runner and its gate) may not open, stat, create,
+# remove or spawn anything itself: its clippy configuration refuses every such std call, and it has no
+# dependency that could do one for it but this crate. So every path the runner touches and every
+# program it starts goes through `trust` (a path no agent can write, opened without following a link)
+# and `jail` (a jail built by one function). `jkb-land`'s `the_dependencies_are_the_named_ones` holds
+# this list too: a dependency added here is one more thing the runner can reach.
+[dependencies]
+anyhow = "1.0.103"
+# `name_problem`, the one rule for a branch a landing may name (`git::Branch`): pure, no I/O.
+jkb-types = { version = "0.1.0", path = "../jkb-types" }
+# The `Host` token the host-only constructors ask for, and the admissions lookup `git::repo_git` asks
+# before a branch move. `jkb-land` does not depend on it, so the runner can make neither.
+jkb-land-host = { version = "0.1.0", path = "../jkb-land-host" }
+rustix = { version = "1.1.4", features = ["fs", "process"] }
+
+[features]
+# `Launcher::Direct`: a jail's program run without `bwrap`, for the end-to-end tests, which run inside
+# an agent sandbox where a nested `bwrap` cannot start. Enabled only by test builds (the
+# dev-dependencies of `jkb-land` and `jkb-cli`); nothing in the runner ever constructs it.
+testing = []
+
+[dev-dependencies]
+jkb-land-host = { version = "0.1.0", path = "../jkb-land-host", features = ["testing"] }
+proptest = { workspace = true }
+tempfile = "3.27.0"

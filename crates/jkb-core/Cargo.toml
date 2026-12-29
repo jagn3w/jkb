@@ -1,0 +1,50 @@
+[package]
+name = "jkb-core"
+description = "Virtual-filesystem source of truth: schema, migrations, writer-actor, repositories, changelog, query engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Version tokens and the update bytes a design op carries (D53.4).
+base64 = "0.22.1"
+blake3 = "1.8.5"
+getrandom = "0.2.17"
+jkb-fsm = { version = "0.1.0", path = "../jkb-fsm" }
+jkb-rbac = { version = "0.1.0", path = "../jkb-rbac" }
+jkb-types = { version = "0.1.0", path = "../jkb-types" }
+refinery = { version = "0.10", features = ["rusqlite"] }
+# `trace`: the per-statement timing callback a caller installs through `Db::on_slow_statement`
+# (`jkb serve`'s `slow_sql` line). `hooks`: the progress handler that stops a reader's statement
+# past its time budget (`activity::read_deadline`). Features of the same workspace pin, so still one
+# libsqlite3-sys.
+rusqlite = { workspace = true, features = ["trace", "hooks"] }
+serde = { workspace = true }
+serde_json.workspace = true
+thiserror.workspace = true
+unicode-normalization = "0.1.25"
+# The design document CRDT (D53.4): the Rust port of Yjs by its authors, wire-compatible with the
+# app's `yjs`, so the CLI and the editor merge the same updates with no translation layer.
+yrs = "0.28.0"
+
+# `statfs`, for refusing a database on a filesystem shared with another kernel (src/shared_fs.rs, Linux),
+# and the `openat` walk that keeps sync from following a symbolic link (src/nofollow.rs, every Unix —
+# declared for Linux alone, it did not build on macOS), `uname` for this host's name (src/host.rs), and
+# `geteuid` for refusing a credential file another user owns (`nofollow::read_private`).
+# The same version jkb-cli already locks, so nothing new is fetched.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs", "process", "system"] }
+
+[dev-dependencies]
+# Onboarding's tests compile the globs it writes into a mount, with the matcher sync uses
+# (jkb-sync's globset; the version already locked).
+globset = "0.4"
+proptest.workspace = true
+# The queue's read path is bounded by counting statements (`trace_v2`): the same workspace pin, so
+# still one libsqlite3-sys.
+rusqlite = { workspace = true, features = ["trace"] }
+tempfile = "3.27.0"

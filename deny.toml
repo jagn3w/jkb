@@ -1,0 +1,89 @@
+# cargo-deny configuration: supply-chain hygiene (advisories, licenses, sources).
+# Run with `cargo deny check` (install once: `cargo install cargo-deny`).
+
+[advisories]
+version = 2
+# Fail on a yanked crate in Cargo.lock. Config version 2 defaults this to "warn", and
+# `./scripts/check.sh` does not fail on warnings, so the default let two yanked crates
+# (chacha20 0.10.1, der 0.8.0) sit in the lockfile through every green gate. A yanked
+# version can vanish from the registry index, which turns a clean build into an
+# unreproducible one; the fix is nearly always a `cargo update -p <crate>` to its
+# non-yanked successor, so failing loudly costs little.
+yanked = "deny"
+# Fail on any security advisory for a dependency. Add specific IDs to `ignore`
+# only with a written justification.
+ignore = [
+    # `ttf-parser` is unmaintained (not a vulnerability). It is a transitive dep of
+    # `pdf-extract` (via `lopdf`) used only for PDF text extraction; there is no
+    # actively-maintained drop-in and no known exploit. Revisit if `pdf-extract`
+    # gains a replacement or a real CVE is filed against `ttf-parser`.
+    "RUSTSEC-2026-0192",
+    # `paste` is unmaintained (not a vulnerability). It is a transitive proc-macro dep of
+    # the `fastembed` feature only (via `tokenizers`/`macro_rules_attribute` and
+    # `rav1e`/`image`); there is no maintained drop-in and no known exploit. Revisit when
+    # those upstreams migrate off `paste`.
+    "RUSTSEC-2024-0436",
+    # `smallstr` is unmaintained (not a vulnerability). It is a transitive dep of `yrs`,
+    # the CRDT behind design documents (D53.4), which uses it for one 8-byte inline string
+    # buffer (`SplittableString` in yrs's block.rs). yrs 0.28.0 is the latest release and
+    # still depends on it, so there is no upgrade path and no known exploit. Revisit when
+    # yrs moves to `compact_str`/`smol_str` (the advisory's suggested alternatives).
+    "RUSTSEC-2026-0215",
+    # `chrono` is unmaintained (not a vulnerability; no release fixes it). `rmcp` and
+    # `schemars` depend on it, and `jkb-daemon` uses it only to format the RFC 3339 stamp on
+    # `jkb serve`'s log lines. Revisit when rmcp and schemars move to `jiff` or `time`, and
+    # move the daemon's stamp at the same time.
+    "RUSTSEC-2026-0543",
+    # rmcp's OAuth client checks host strings, not resolved addresses (fixed in 3.7.0).
+    # jkb builds rmcp with only `server` and `transport-io` (crates/jkb-mcp/Cargo.toml):
+    # the OAuth client is behind the `auth` feature and is not compiled in, as the lockfile's
+    # rmcp entry shows (no `oauth2` or `reqwest` dependency). Revisit on the move to rmcp 3.
+    "RUSTSEC-2026-0457",
+    # rmcp's Streamable HTTP clients buffer response bodies without a limit (fixed in
+    # 3.9.0). Both affected clients are behind `transport-streamable-http-client-*` features
+    # jkb does not enable; `jkb mcp` is a stdio server. Revisit on the move to rmcp 3.
+    "RUSTSEC-2026-0462",
+]
+
+[licenses]
+version = 2
+# Allow only permissive licenses compatible with jkb's own MIT/Apache-2.0.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "MPL-2.0",
+    "CC0-1.0",
+    # `webpki-roots` (Mozilla's CA bundle, pulled in transitively by `headless_chrome`)
+    # ships under CDLA-Permissive-2.0, a permissive data license. Safe to allow.
+    "CDLA-Permissive-2.0",
+    # `libfuzzer-sys` (a fuzzing harness pulled by `rav1e` → `image` → `fastembed` only
+    # under `--all-features`) is dual MIT/Apache-2.0 AND NCSA. NCSA (University of
+    # Illinois/NCSA Open Source License) is a permissive, OSI-approved BSD-style license.
+    "NCSA",
+]
+
+# Scoped exception: `auto_generate_cdp` is GPL-3.0 but is a **build-dependency only**
+# of `headless_chrome` — a codegen tool that generates the Chrome DevTools Protocol
+# bindings at compile time. It is not linked into or distributed in the `jkb` binary
+# (what ships is the generated code, embedded in the MIT-licensed `headless_chrome`),
+# so GPL copyleft does not reach jkb. Accepted here explicitly rather than hidden.
+# (If URL ingestion is later feature-gated off by default, this dep — and this
+# exception — drop out of the default build entirely.)
+[[licenses.exceptions]]
+name = "auto_generate_cdp"
+allow = ["GPL-3.0-or-later"]
+
+[bans]
+# Warn (not fail) when two versions of the same crate are pulled in; tighten later.
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
