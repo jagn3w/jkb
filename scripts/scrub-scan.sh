@@ -456,6 +456,30 @@ string_kinds() {
     return 0
 }
 
+# escaped_path <path> — sets `shown` to <path> spelled `$'…'`, as bash's printf %q spells it: a name
+# holding a newline would otherwise print as two finding lines (which the sort then separates), and
+# one holding an escape sequence would reach the reader's terminal. Byte by byte, so bash 3.2 and
+# every locale spell it alike.
+escaped_path() {
+    local LC_ALL=C s="$1" c o out=""
+    while [ -n "$s" ]; do
+        c="${s:0:1}"
+        s="${s:1}"
+        case "$c" in
+            $'\n') out+='\n' ;;
+            $'\t') out+='\t' ;;
+            $'\r') out+='\r' ;;
+            \\) out+='\\' ;;
+            \') out+="\\'" ;;
+            [[:cntrl:]])
+                printf -v o '\\%03o' "'$c"
+                out+="$o" ;;
+            *) out+="$c" ;;
+        esac
+    done
+    shown="\$'$out'"
+}
+
 # shown_path <path> — sets `shown` to <path> as a finding may print it: the path itself, unless the
 # path breaks a rule, when printing it would publish the value; then `[redacted path <hash>]`, the
 # start of the blob hash of the path, which finds it again (`git ls-files | git hash-object
@@ -468,6 +492,7 @@ shown_path() {
     string_kinds "$1"
     if [ "${#kinds[@]}" -eq 0 ]; then
         shown="$1"
+        [[ "$1" != *[[:cntrl:]]* ]] || escaped_path "$1"
     else
         shown="[redacted path $(printf '%s' "$1" | git hash-object --stdin | cut -c1-12)]"
     fi
@@ -553,22 +578,64 @@ scan_messages() {
 # a side table naming each one's commit, path and line in the new file. The added lines are then
 # matched by the same `git grep` passes, with the same options, as --tree's files, so the two modes
 # cannot come to disagree about what a value looks like; only the split is a shell loop.
+#
+# NO PATH IS EVER READ FROM PATCH TEXT. git C-quotes a header path holding a tab, a newline, a quote
+# or a backslash, whatever core.quotePath says, so a path taken from `+++ ` was printed and redacted
+# as its quoted spelling: a whole-word entry after `\t` was printed, and reading the quoting back
+# was a second parser of git's escapes, wrong the first time it was written. Instead a second
+# `git log -z --raw`, with the same diff options, lists every file pair NUL-separated, and the
+# patch's `diff --git ` headers are only counted: a commit's Nth header is its Nth raw entry. A
+# typechange is the one pair the patch prints twice (a deletion, then a creation). A commit whose
+# header and entry counts differ refuses the scan rather than pairing a line with the wrong file.
 diff_sha=()
 diff_path=()
 diff_line=()
+# The raw entries in order: the commit (full id) and the new-side path of each `diff --git` header.
+raw_commit=()
+raw_path=()
+# The options both passes take, so they list the same pairs in the same order.
+diff_pairs=(--no-relative --diff-merges=first-parent)
+
+# read_raw <raw> — `git log -z --raw --no-abbrev --format=%x01%H` into raw_commit/raw_path.
+read_raw() {
+    local tok sha="" status k=0
+    while IFS= read -r -d '' tok; do
+        tok="${tok#$'\n'}"
+        case "$tok" in
+            $'\001'*) sha="${tok#?}"; continue ;;
+            :*) ;;
+            *) die2 "--diffs: git log --raw printed an entry this cannot read" ;;
+        esac
+        [ -n "$sha" ] || die2 "--diffs: git log --raw printed an entry before its commit"
+        status="${tok##* }"
+        IFS= read -r -d '' tok || die2 "--diffs: git log --raw ended inside an entry"
+        case "$status" in
+            R* | C*) IFS= read -r -d '' tok || die2 "--diffs: git log --raw ended inside a rename" ;;
+        esac
+        raw_commit[k]="$sha"
+        raw_path[k]="$tok"
+        k=$((k + 1))
+        if [ "${status:0:1}" = T ]; then
+            raw_commit[k]="$sha"
+            raw_path[k]="$tok"
+            k=$((k + 1))
+        fi
+    done <"$1"
+}
 
 # split_patch <patch> — the added lines of <patch> on stdout; the side table into diff_*, indexed by
 # the line's number in that output. A hunk is read by its header's counts, so an added line that
-# itself starts with `+++ ` or `@@ ` is content, never a header.
+# itself starts with `diff --git `, `+++ ` or `@@ ` is content, never a header. Each file's path is
+# the raw entry its header stands for.
 split_patch() {
-    local line sha="" path="" in_hunk=0 old_left=0 new_left=0 at=0 n=0
+    local line sha="" short="" path="" in_hunk=0 old_left=0 new_left=0 at=0 n=0 k=0
     while IFS= read -r line || [ -n "$line" ]; do
         if [ "$in_hunk" -eq 1 ]; then
             case "$line" in
                 +*)
                     n=$((n + 1))
                     printf '%s\n' "${line#+}"
-                    diff_sha[n]="$sha"
+                    diff_sha[n]="$short"
                     diff_path[n]="$path"
                     diff_line[n]="$at"
                     at=$((at + 1))
@@ -583,63 +650,28 @@ split_patch() {
             continue
         fi
         case "$line" in
-            $'\001'*) sha="${line#?}"; path="" ;;
-            "diff --git "*) path="" ;;
-            "+++ "*)
-                path="${line#"+++ "}"
-                path="${path%$'\t'}"
-                unquote_path "$path"
-                path="${unquoted#b/}" ;;
+            $'\001'*)
+                line="${line#?}"
+                sha="${line%% *}"
+                short="${line#* }"
+                path="" ;;
+            "diff --git "*)
+                [ "$k" -lt "${#raw_commit[@]}" ] && [ "${raw_commit[k]}" = "$sha" ] \
+                    || die2 "--diffs: commit $short lists its files differently in its patch and in --raw"
+                path="${raw_path[k]}"
+                k=$((k + 1)) ;;
             "@@ "*)
                 [[ "$line" =~ ^@@\ -[0-9]+(,([0-9]+))?\ \+([0-9]+)(,([0-9]+))?\ @@ ]] \
                     || die2 "--diffs: git log printed a hunk header this cannot read"
+                [ -n "$path" ] || die2 "--diffs: a hunk came before any file header"
                 old_left="${BASH_REMATCH[2]:-1}"
                 at="${BASH_REMATCH[3]}"
                 new_left="${BASH_REMATCH[5]:-1}"
                 [ "$old_left" -eq 0 ] && [ "$new_left" -eq 0 ] || in_hunk=1 ;;
         esac
     done <"$1"
-}
-
-# unquote_path <path as a patch header prints it> — the path itself, into $unquoted. git C-quotes a
-# header path holding a control character, a double quote or a backslash, whatever core.quotePath
-# says ("b/x\tname"), so a quoted path is read back here: a finding prints and redacts the real
-# name, and an exemption glob or a whole-word entry sees the byte git escaped (a tab is a word
-# boundary; the `t` of `\t` is not). An escape git does not write refuses the scan.
-unquote_path() {
-    local LC_ALL=C s="$1" c o out=""
-    case "$s" in
-        \"*\") s="${s:1:${#s}-2}" ;;
-        *) unquoted="$s"; return 0 ;;
-    esac
-    while [ -n "$s" ]; do
-        c="${s:0:1}"
-        s="${s:1}"
-        if [ "$c" != "\\" ]; then
-            out+="$c"
-            continue
-        fi
-        c="${s:0:1}"
-        s="${s:1}"
-        case "$c" in
-            a) out+=$'\a' ;;
-            b) out+=$'\b' ;;
-            t) out+=$'\t' ;;
-            n) out+=$'\n' ;;
-            v) out+=$'\v' ;;
-            f) out+=$'\f' ;;
-            r) out+=$'\r' ;;
-            '"' | '\\') out+="$c" ;;
-            [0-3])
-                o="$c${s:0:2}"
-                [[ "$o" =~ ^[0-3][0-7][0-7]$ ]] || die2 "--diffs: git printed a quoted path this cannot read"
-                s="${s:2}"
-                printf -v c "\\$o"
-                out+="$c" ;;
-            *) die2 "--diffs: git printed a quoted path this cannot read" ;;
-        esac
-    done
-    unquoted="$out"
+    [ "$k" -eq "${#raw_commit[@]}" ] \
+        || die2 "--diffs: the patch lists fewer files than --raw (${k} of ${#raw_commit[@]})"
 }
 
 # added_grep <git grep option>… — `git grep` over the added lines into $hits, as tree_grep does. In
@@ -663,11 +695,17 @@ scan_diffs() {
     local patch kind p l m i k sha="" tok
     diff_dir="$(mktemp -d)" || die2 "mktemp failed"
     patch="$diff_dir/patch"
-    if ! commits_log "$diff_range" -p -U0 --no-color --no-ext-diff --no-textconv --no-relative \
-        --src-prefix=a/ --dst-prefix=b/ --diff-merges=first-parent --format='%x01%h' >"$patch"; then
+    if ! commits_log "$diff_range" -p -U0 --no-color --no-ext-diff --no-textconv \
+        --src-prefix=a/ --dst-prefix=b/ "${diff_pairs[@]}" --format='%x01%H %h' >"$patch"; then
         rm -rf "$diff_dir"
         die2 "--diffs: git log failed for '$diff_range'"
     fi
+    if ! commits_log "$diff_range" -z --raw --no-abbrev "${diff_pairs[@]}" \
+        --format='%x01%H' >"$diff_dir/raw"; then
+        rm -rf "$diff_dir"
+        die2 "--diffs: git log --raw failed for '$diff_range'"
+    fi
+    read_raw "$diff_dir/raw"
     git init -q --template= "$diff_dir/r" >/dev/null 2>&1 || die2 "--diffs: git init failed"
     diff_empty="$(git -C "$diff_dir/r" hash-object -t tree /dev/null)" \
         || die2 "--diffs: git could not name the empty tree"

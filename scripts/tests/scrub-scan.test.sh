@@ -613,37 +613,66 @@ case_redact_entries() {
         || fail "redact entries" "$bad"
 }
 
-# --diffs over a path git C-quotes in its patch headers (a tab, a double quote): the finding prints
-# and redacts the real name, so a whole-word entry after the tab is caught in the path (the `t` of
-# `\t` is no word boundary), the b/ prefix comes off, and an exemption glob matches it. A made-up
-# entry; the tab-named file is written by printf so this file holds no tab in a path.
+# --diffs over the names git C-quotes in a patch header (a backslash, a tab, a double quote, a
+# newline) and one it does not under core.quotePath=false (non-ASCII bytes): no path comes from patch
+# text, so each finding prints the real name, a name holding a made-up whole-word entry is redacted to
+# the hash of its real bytes, and each line number is the line in that file. A rename, a binary file,
+# a mode-only change and a typechange (two patch headers, one raw entry) in the same commit pin the
+# pairing of each patch header with its raw entry: one header out of step would print a line under
+# its neighbour's name. A name holding a control character prints as `$'…'`, one line. An exemption
+# glob matches a backslash path as the shell spells it. The names are built by printf, so this file
+# holds none.
 case_quoted_diff_paths() {
-    local bad="" tabbed all
+    local bad="" c name hidden short all
     mkrepo quoted
     printf 'x\n' >"$r/a.txt"
+    printf '1\n2\n3\n' >"$r/old.txt"
+    printf 'x\n' >"$r/m.sh"
+    printf 'x\n' >"$r/link"
     commit_all
-    tabbed="$(printf 'x\tZorblax')"
-    printf 'by Qwertzelle\n' >"$r/$tabbed"
-    printf 'by Qwertzelle\n' >"$r/q\"t.txt"
-    mkdir -p "$r/ven\"dor"
-    printf 'by %s\n' "$s_email" >"$r/ven\"dor/a.txt"
+    rm "$r/link"
+    ln -s a.txt "$r/link"
+    for c in '\' $'\t' '"' $'\n' $'\xc3\xa9'; do
+        printf 'one\nby Zorblax\n' >"$r/d${c}Zorblax"
+        printf 'one\ntwo\nby Zorblax\n' >"$r/p${c}q.txt"
+    done
+    git_q -C "$r" mv old.txt r.txt
+    printf '1\n2\n3\n4\nby Zorblax\n' >"$r/r.txt"
+    printf 'bin\000by Zorblax\n' >"$r/b.bin"
+    chmod +x "$r/m.sh"
+    mkdir -p "$r/ven\\dor"
+    printf 'by %s\n' "$s_email" >"$r/ven\\dor/a.txt"
     commit_all
-    printf '~Zorblax\nQwertzelle\n' >"$work/deny-quoted"
+    short="$(git -C "$r" rev-parse --short HEAD)"
+    printf '~Zorblax\n' >"$work/deny-quoted"
     JKB_SCRUB_DENYLIST="$work/deny-quoted" scan --diffs HEAD --redact-entries
     all="$out$err"
-    [ "$rc" = 1 ] || bad="$bad [exit $rc, wanted 1]"
+    [ "$rc" = 1 ] || bad="$bad [exit $rc, wanted 1: $(tr '\n\t' '|~' <<<"$all")]"
     grep -qi 'zorblax' <<<"$all" && bad="$bad [the whole-word entry was printed: $(tr '\n\t' '|~' <<<"$all")]"
-    grep -qi 'qwertzelle' <<<"$all" && bad="$bad [the value was printed]"
-    grep -qE 'commit [0-9a-f]+ \[redacted path [0-9a-f]+\]:1: a denylist entry' <<<"$out" \
-        || bad="$bad [the tab-named file's line is not redacted by path: $(tr '\n\t' '|~' <<<"$out")]"
-    grep -qE '^commit [0-9a-f]+ q"t\.txt:1: a denylist entry$' <<<"$out" \
-        || bad="$bad [a quoted path is not printed as its name: $(tr '\n\t' '|~' <<<"$out")]"
-    grep -qE '^commit [0-9a-f]+ ven"dor/a\.txt:1: email$' <<<"$out" \
-        || bad="$bad [the unexempted email in a quoted directory: $(tr '\n\t' '|~' <<<"$out")]"
-    printf 'email ven"dor/*\n' >"$work/allow-quoted"
+    for c in '\' $'\t' '"' $'\n' $'\xc3\xa9'; do
+        name="p${c}q.txt"
+        case "$c" in $'\t') name="\$'p\\tq.txt'" ;; $'\n') name="\$'p\\nq.txt'" ;; esac
+        case "$out" in
+            *"commit $short $name:3: a denylist entry"*) ;;
+            *) bad="$bad [$(printf %q "$name") is not printed by its name at line 3: $(tr '\n\t' '|~' <<<"$out")]" ;;
+        esac
+        hidden="[redacted path $(printf '%s' "d${c}Zorblax" | git hash-object --stdin | cut -c1-12)]"
+        case "$out" in
+            *"commit $short $hidden:2: a denylist entry"*) ;;
+            *) bad="$bad [$(printf %q "d${c}Zorblax")'s line is not under its redacted real name]" ;;
+        esac
+        case "$out" in
+            *"commit $short $hidden: a denylist entry in the path"*) ;;
+            *) bad="$bad [$(printf %q "d${c}Zorblax") is not a path finding]" ;;
+        esac
+    done
+    case "$out" in *"commit $short r.txt:5: a denylist entry"*) ;; *) bad="$bad [the rename's line]" ;; esac
+    case "$out" in *"b.bin"* | *"m.sh"*) bad="$bad [a binary or mode-only file got a line]" ;; esac
+    case "$out" in *'commit '"$short"' ven\dor/a.txt:1: email'*) ;; *) bad="$bad [the unexempted email]" ;; esac
+    printf '%s\n' 'email ven\\dor/*' >"$work/allow-quoted"
     JKB_SCRUB_DENYLIST="$work/deny-quoted" scan --diffs HEAD --redact-entries --allow-file "$work/allow-quoted"
-    grep -q 'ven"dor' <<<"$out" && bad="$bad [an exemption glob missed a quoted path: $(tr '\n\t' '|~' <<<"$out")]"
-    [ -z "$bad" ] && ok "--diffs reads a quoted patch path as its name: redacted, printed and exempted as the tree is" \
+    case "$out" in *'ven\dor'*) bad="$bad [an exemption glob missed a backslash path: $(tr '\n\t' '|~' <<<"$out")]" ;; esac
+    [ -z "$bad" ] && ok "--diffs names each file from --raw, never the patch: quoted and non-ASCII names print, redact and exempt by their real bytes" \
         || fail "quoted diff paths" "$bad"
 }
 
