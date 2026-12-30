@@ -145,14 +145,17 @@ fn task_sessions(conn: &Connection, task: ItemId) -> Result<Vec<String>> {
     Ok(out.into_iter().take(MAX_TASK_SESSIONS).collect())
 }
 
+/// The session registry's table.
+const REGISTRY: &str = "claude_sessions"; // harness-leak: the session registry, read for who is live
+
 /// Every session the registry shows live, at most [`MAX_LIVE_SESSIONS`].
 fn live_sessions(conn: &Connection) -> Result<Vec<String>> {
     let cap = i64::try_from(MAX_LIVE_SESSIONS).unwrap_or(i64::MAX);
     Ok(conn
-        .prepare_cached(
-            "SELECT DISTINCT session FROM claude_sessions WHERE ended_at IS NULL \
-             ORDER BY session LIMIT ?1",
-        )?
+        .prepare_cached(&format!(
+            "SELECT DISTINCT session FROM {REGISTRY} WHERE ended_at IS NULL \
+             ORDER BY session LIMIT ?1"
+        ))?
         .query_map([cap], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }

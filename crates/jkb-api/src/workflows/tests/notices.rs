@@ -40,17 +40,12 @@ fn submitted() -> Swarm {
                 "decisions": ["none"] }),
     ));
     assert!(m.moved && m.phase == "design_review", "{m:?}");
-    s.kb.db
-        .write_txn("t", |c, _| {
-            c.execute(
-                "INSERT INTO claude_sessions (session, pid, instance, cwd, started_at, \
-                     start_source, seen_at, process_started_at) \
-                 VALUES ('swarm', '7', 'h#b', '/w', 1, 'startup', 1, 1)",
-                [],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    // The swarm's session starts, as its hook reports it.
+    ok(
+        &s.hook,
+        json!({ "op": "session.started", "session": SESSION, "source": "startup", "pid": "42",
+                "instance": "h#b/pid:[9]" }),
+    );
     s
 }
 

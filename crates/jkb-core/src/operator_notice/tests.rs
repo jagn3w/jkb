@@ -23,6 +23,12 @@ const S2: &str = "22222222-aaaa-4bbb-8ccc-000000000002";
 const S3: &str = "33333333-aaaa-4bbb-8ccc-000000000003";
 const BOOT: &str = "h#b";
 const LEASE: i64 = 30_000;
+/// The session registry's table.
+const REGISTRY: &str = "claude_sessions"; // harness-leak: the registry addressees come from
+/// A session strategy's changelog entity.
+const STRATEGIES: &str = "claude_session_strategies"; // harness-leak: its changelog entity
+use crate::claude_session::strategy as session_strategy; // harness-leak: a callee
+use crate::claude_session::EXTENSION as SESSIONS; // harness-leak: below exec
 
 fn db() -> Db {
     let db = Db::open_in_memory().unwrap();
@@ -70,10 +76,12 @@ fn bind(db: &Db, session: &'static str, agent: &'static str, task: ItemId) {
 fn registry(db: &Db, session: &'static str, ended: Option<i64>) {
     db.write_txn("t", move |c, _| {
         c.execute(
-            "INSERT INTO claude_sessions (session, pid, instance, cwd, started_at, start_source, \
-                 seen_at, process_started_at, ended_at, end_reason, inbox_socket, inbox_token) \
-             VALUES (?1, '7', ?2, '/w', ?3, 'startup', ?3, ?3, ?4, \
-                     CASE WHEN ?4 IS NULL THEN NULL ELSE 'other' END, '/s', 'tok')",
+            &format!(
+                "INSERT INTO {REGISTRY} (session, pid, instance, cwd, started_at, start_source, \
+                     seen_at, process_started_at, ended_at, end_reason, inbox_socket, inbox_token) \
+                 VALUES (?1, '7', ?2, '/w', ?3, 'startup', ?3, ?3, ?4, \
+                         CASE WHEN ?4 IS NULL THEN NULL ELSE 'other' END, '/s', 'tok')"
+            ),
             params![session, BOOT, T0, ended],
         )?;
         Ok(())
@@ -270,7 +278,7 @@ fn a_task_change_tells_each_session_acting_on_it_once() {
     let db = db();
     let id = task(&db, "task:t", "T");
     // Claimed through an attested call of S1's main agent.
-    let owner = AgentId::claude_session(S1, None).unwrap().as_str();
+    let owner = AgentId::claude_session(S1, None).unwrap().as_str(); // harness-leak: an owner
     db.write_txn("t", move |c, m| {
         crate::claim::claim(c, m, id, &owner).map(|_| ())
     })
@@ -332,7 +340,7 @@ fn an_ended_session_hears_on_resume_and_a_lapsed_notice_is_never_handed_over() {
     // Resumed with the same id: the socket is due it, and the claim hands it over.
     db.write_txn("t", |c, _| {
         c.execute(
-            "UPDATE claude_sessions SET ended_at = NULL, end_reason = NULL WHERE session = ?1",
+            &format!("UPDATE {REGISTRY} SET ended_at = NULL, end_reason = NULL WHERE session = ?1"),
             [S1],
         )?;
         Ok(())
@@ -478,8 +486,7 @@ fn a_session_strategy_and_gate_tell_that_session_old_to_new() {
             } else {
                 Vec::new()
             };
-            crate::claude_session::strategy::set(c, m, S1, s, &repos, &Actor::operator())
-                .map(|_| ())
+            session_strategy::set(c, m, S1, s, &repos, &Actor::operator()).map(|_| ())
         })
         .unwrap();
     };
@@ -561,9 +568,11 @@ fn a_global_change_tells_at_most_64_sessions() {
     db.write_txn("t", |c, _| {
         for i in 0..70 {
             c.execute(
-                "INSERT INTO claude_sessions (session, pid, instance, cwd, started_at, \
-                     start_source, seen_at, process_started_at) \
-                 VALUES (?1, '7', 'h#b', '/w', ?2, 'startup', ?2, ?2)",
+                &format!(
+                    "INSERT INTO {REGISTRY} (session, pid, instance, cwd, started_at, \
+                         start_source, seen_at, process_started_at) \
+                     VALUES (?1, '7', 'h#b', '/w', ?2, 'startup', ?2, ?2)"
+                ),
                 params![format!("s-{i:03}"), T0],
             )?;
         }
@@ -782,7 +791,7 @@ fn a_notice_wire_id_round_trips() {
 
 /// The extensions below exec: sessions pulls in work, design and mq.
 fn without_exec() -> crate::Result<crate::Registry> {
-    crate::Registry::new(&[&crate::claude_session::EXTENSION])
+    crate::Registry::new(&[&SESSIONS])
 }
 
 #[test]
@@ -808,7 +817,7 @@ fn without_exec_each_change_is_written_and_tells_nobody() {
     db.write_txn("t", move |c, m| {
         let below = crate::WriteMeta::for_test_with(m.txn_id, "t", without_exec()?);
         crate::session_gate::set(c, &below, S1, SessionGate::Ci, &Actor::operator())?;
-        crate::claude_session::strategy::set(
+        session_strategy::set(
             c,
             &below,
             S1,
@@ -837,7 +846,7 @@ fn without_exec_each_change_is_written_and_tells_nobody() {
         SessionGate::Ci
     );
     assert_eq!(
-        db.read(|c| crate::claude_session::strategy::get(c, S1))
+        db.read(|c| session_strategy::get(c, S1))
             .unwrap()
             .as_deref(),
         Some("coordinated")
@@ -845,9 +854,8 @@ fn without_exec_each_change_is_written_and_tells_nobody() {
     let entries: i64 = db
         .read(|c| {
             Ok(c.query_row(
-                "SELECT count(*) FROM changelog WHERE entity_type IN \
-                 ('session_gates', 'claude_session_strategies')",
-                [],
+                "SELECT count(*) FROM changelog WHERE entity_type IN ('session_gates', ?1)",
+                [STRATEGIES],
                 |r| r.get(0),
             )?)
         })
