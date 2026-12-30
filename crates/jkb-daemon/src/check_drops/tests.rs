@@ -406,7 +406,12 @@ fn the_collector_creates_a_missing_directory_retries_a_failed_one_and_collects()
         &drop_bytes(id, &key, pass_tail()),
     );
     eventually("the drop is collected", || !path.exists());
-    assert_eq!(state_of(&db, id), RunState::Finished);
+    assert_eq!(
+        state_of(&db, id),
+        RunState::Finished,
+        "the collector logged: {:?}",
+        daemon.lines.lock().unwrap()
+    );
     assert_eq!(
         daemon
             .lines
