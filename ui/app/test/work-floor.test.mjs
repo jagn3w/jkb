@@ -6,6 +6,7 @@
 // Bundled with esbuild, as in work-live-state.test.mjs.
 
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import test from "node:test";
@@ -31,6 +32,7 @@ const bundle = guard(async (name, contents) => {
 });
 
 const fl = await load(path.join(renderer, "floor", "floor.ts"));
+const sp = await load(path.join(renderer, "floor", "sprites.ts"));
 const { renderFloor } = await bundle(
   "floor-view",
   `import { renderToString } from "react-dom/server";
@@ -129,4 +131,39 @@ test("the session's Work sub-tab shows its floor, with Everything as a list besi
   assert.match(html, /aria-pressed="true"[^>]*>Floor</);
   assert.match(html, /aria-pressed="false"[^>]*>Everything as a list</);
   assert.match(html, /aria-label="Lane fleet\/deps"/);
+});
+
+// ---- the sprites ------------------------------------------------------------------------------------
+
+test("every sprite frame is 12 by 12 of known pixels, and only a working agent's moves", () => {
+  for (const [kind, sprite] of Object.entries(sp.SPRITES)) {
+    for (const frame of sprite.frames) {
+      assert.equal(frame.length, sp.SPRITE_SIZE, `${kind}: 12 rows`);
+      for (const row of frame) {
+        assert.equal(row.length, sp.SPRITE_SIZE, `${kind}: ${row} is 12 wide`);
+        for (const c of row) assert.ok(c === "." || sp.PALETTE[c] !== undefined, `${kind}: ${c} is in the palette`);
+      }
+    }
+    assert.equal(sprite.frames.length, kind === "working" ? 2 : 1, kind);
+  }
+  assert.equal(sp.verdictSprite("working"), "working");
+  assert.equal(sp.verdictSprite("stopped"), "sitting");
+});
+
+test("a sprite is hidden from assistive technology, beside the words that say the same", () => {
+  const html = renderFloor(floor());
+  const sprites = [...html.matchAll(/<svg class="floor-sprite"[^>]*>/g)].map((m) => m[0]);
+  assert.equal(sprites.length, 4, "one per worker (three), and the landed marker");
+  for (const svg of sprites) assert.match(svg, /aria-hidden="true"/);
+  assert.match(html, /data-sprite="working" data-animated="true"/);
+  assert.doesNotMatch(html, /data-sprite="sitting" data-animated/);
+  assert.match(text(html), /<\/svg><span class="explained"[^>]*>implementer · working 3m/, "the words beside the sprite");
+  assert.match(renderFloor({ seq: "x", now_ms: NOW, repos: [] }), /data-sprite="empty"/);
+});
+
+test("the sprites step two frames a second, and hold still under the Motion setting and reduce-motion", () => {
+  const css = fs.readFileSync(path.join(renderer, "styles", "floor.css"), "utf8");
+  assert.match(css, /\.floor-sprite-sheet \{\s*animation: floor-sprite-frames 1s steps\(2\) infinite;/);
+  assert.match(css, /:root\[data-motion="reduced"\] \.floor-sprite-sheet,\s*:root\[data-motion="off"\] \.floor-sprite-sheet \{\s*animation: none;/);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{\s*\.floor-sprite-sheet \{\s*animation: none;/);
 });

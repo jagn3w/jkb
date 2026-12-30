@@ -5,12 +5,15 @@ import type { FloorCard, FloorLane, FloorWorker } from "@jkb/core";
 
 import { EXPLAIN } from "../explain";
 import { Explained } from "../Explained";
+import { Sprite } from "./Sprite";
+import { verdictSprite } from "./sprites";
 import { drawnStages, finishedWords, ontoWords, stageAge, STAGE_WORDS, workerWords, workersInOrder } from "./floor";
 
 /** One agent on a card: who it is and what it is doing, explained. */
 export function WorkerChip({ worker, now }: { readonly worker: FloorWorker; readonly now: number }): React.JSX.Element {
   return (
     <li className="floor-worker" data-verdict={worker.verdict}>
+      <Sprite kind={verdictSprite(worker.verdict)} />
       <Explained text={EXPLAIN.floor.worker(worker.session_name, worker.verdict, worker.basis)}>{workerWords(worker, now)}</Explained>
     </li>
   );
@@ -82,6 +85,7 @@ export function Lane({ lane, now, onOpen }: { readonly lane: FloorLane; readonly
       {finished !== "" && (
         <details className="floor-landed">
           <summary>
+            <Sprite kind="landed" />
             <Explained text={EXPLAIN.floor.landed}>{finished}</Explained>
           </summary>
           <ul className="floor-landed-list">

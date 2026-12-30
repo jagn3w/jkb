@@ -146,3 +146,47 @@
   gap: var(--space-1);
   margin: 0 0 var(--space-2);
 }
+
+/*
+ * The pixel sprites (floor/sprites.ts): decoration beside words that say the same. A working agent's
+ * sheet holds two frames side by side, stepped across once a second; the Motion setting (Reduced,
+ * Off) and the system's reduce-motion hold it on its first frame.
+ */
+.floor-sprite {
+  flex: none;
+  vertical-align: middle;
+  image-rendering: pixelated;
+}
+
+.floor-empty .floor-sprite,
+.floor-landed .floor-sprite {
+  margin-right: var(--space-1);
+}
+
+.floor-sprite[data-animated] {
+  overflow: hidden;
+}
+
+.floor-sprite-sheet {
+  animation: floor-sprite-frames 1s steps(2) infinite;
+}
+
+@keyframes floor-sprite-frames {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-24px);
+  }
+}
+
+:root[data-motion="reduced"] .floor-sprite-sheet,
+:root[data-motion="off"] .floor-sprite-sheet {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .floor-sprite-sheet {
+    animation: none;
+  }
+}

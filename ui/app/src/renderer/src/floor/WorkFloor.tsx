@@ -10,6 +10,7 @@ import { EXPLAIN } from "../explain";
 import { Explained } from "../Explained";
 import { floorEmpty, lanesInOrder } from "./floor";
 import { CardView, Lane } from "./Lane";
+import { Sprite } from "./Sprite";
 
 /** What the floor's reading stands at: none yet, the floor (perhaps with a busy note), or a failure. */
 export type FloorRead =
@@ -76,7 +77,13 @@ function Loose({ label, kind, cards, now, onOpen }: { readonly label: string; re
 /** The floor itself, from a reading: one section per repository, its trunk strip, then its lanes. */
 export function FloorView({ floor, onOpen, emptyText }: { readonly floor: Floor; readonly onOpen: (uid: string) => void; readonly emptyText: string }): React.JSX.Element {
   const now = floor.now_ms;
-  if (floorEmpty(floor)) return <p className="muted plan-hint floor-empty">{emptyText}</p>;
+  if (floorEmpty(floor))
+    return (
+      <p className="muted plan-hint floor-empty">
+        <Sprite kind="empty" />
+        {emptyText}
+      </p>
+    );
   return (
     <div className="work-floor">
       {floor.repos.map((r) => (
