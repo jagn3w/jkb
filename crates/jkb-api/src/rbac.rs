@@ -170,7 +170,10 @@ impl OpPermission {
                  bindings; record a task's worktree location and its pull request; ingest text; \
                  write investigations."
             }
-            Self::TaskStatus => "Set a task's status directly, past its workflow.",
+            Self::TaskStatus => {
+                "Set a task's status directly, past its workflow, and retire a staging branch that \
+                 shares no history with trunk, reopening its unfinished tasks."
+            }
             Self::TaskClaim => {
                 "Claim, start, take, abandon, decline or release work; choose where a task's work \
                  lands (the operator and coordinators); take and release a repo's land lease; \
@@ -200,7 +203,8 @@ impl OpPermission {
             Self::Attest => {
                 "Vouch for which agent made a tool call, and whether an agent may edit files, and \
                  hand a session the results of the run requests it filed, as hook context or posted \
-                 to its inbox socket, and claim the landings the land runner runs: the dev \
+                 to its inbox socket, report how live agents' transcripts grow (their size and \
+                 time, never their content), and claim the landings the land runner runs: the dev \
                  container's credential alone."
             }
             Self::BoardPost => {
@@ -434,6 +438,7 @@ impl Request {
             | Self::TraceReport { .. }
             | Self::TraceStatus {}
             | Self::SessionSummary { .. }
+            | Self::WorkFloor(_)
             // Where a session's "work autonomously" switch stands, as the summary carries it.
             | Self::SessionAutonomy { on: None, .. }
             // Held to the reader's own session by the op ([`crate::exec::reader`]).
@@ -479,6 +484,9 @@ impl Request {
             Self::TaskSet {
                 status: Some(_), ..
             } => OpPermission::TaskStatus,
+            // It reopens tasks and releases claims of ended sessions: setting statuses past their
+            // workflow, which is the coordinator's and the operator's alone.
+            Self::StagingRetire(_) => OpPermission::TaskStatus,
             Self::TaskAdd(_)
             | Self::TaskSet { .. }
             | Self::TaskEdit { .. }
@@ -563,6 +571,7 @@ impl Request {
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
             | Self::AttestActive { .. }
+            | Self::SessionPulse { .. }
             // Answering the hook's file-edit question resolves another call's principal.
             | Self::AttestMayEdit { .. }
             | Self::ExecInboxTake { .. }
@@ -735,6 +744,7 @@ impl Request {
             | Self::TraceReport { .. }
             | Self::TraceStatus {}
             | Self::SessionSummary { .. }
+            | Self::WorkFloor(_)
             | Self::ExecStatus { .. }
             | Self::ExecList { .. }
             | Self::ExecDescribe { .. }
@@ -788,6 +798,7 @@ impl Request {
             | Self::TaskDecline { .. }
             | Self::TaskStart(_)
             | Self::TaskLandTarget { .. }
+            | Self::StagingRetire(_)
             | Self::TaskTake(_)
             | Self::TaskAbandon { .. }
             | Self::LeaseTake { .. }
@@ -824,6 +835,7 @@ impl Request {
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
             | Self::AttestActive { .. }
+            | Self::SessionPulse { .. }
             | Self::AttestMayEdit { .. }
             | Self::ExecInboxTake { .. }
             | Self::ExecInboxAck { .. }
@@ -1075,7 +1087,9 @@ impl Request {
             | Self::CheckFinish(_)
             // A landing records every task on a branch: no one task's, and refused to a principal
             // held to one (`land::requester`).
-            | Self::StagingLand(_) => Target::Shared,
+            | Self::StagingLand(_)
+            // Every unfinished task on a branch: no one task's.
+            | Self::StagingRetire(_) => Target::Shared,
             // An approval is held to the reviewer the span names by the engine (`design::approve`),
             // and is how a mapped `reviewer` subagent — attested, so held to one task for shared
             // writes — signs off a span naming `claude` (D53.5). Shared, it could never run.
@@ -1093,6 +1107,7 @@ impl Request {
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
             | Self::AttestActive { .. }
+            | Self::SessionPulse { .. }
             | Self::AttestMayEdit { .. }
             | Self::ExecInboxTake { .. }
             | Self::ExecInboxAck { .. }
@@ -1176,6 +1191,7 @@ impl Request {
             | Self::TraceReport { .. }
             | Self::TraceStatus {}
             | Self::SessionSummary { .. }
+            | Self::WorkFloor(_)
             | Self::MqTopicCreate { .. }
             | Self::MqSend { .. }
             | Self::MqGroupCreate { .. }

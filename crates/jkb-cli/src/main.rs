@@ -1573,6 +1573,24 @@ enum StagingCmd {
         #[command(subcommand)]
         cmd: StagingCiCmd,
     },
+    /// Retire a staging branch that shares no history with trunk (it was cut before the history was
+    /// rewritten, so nothing on it can land): for each unfinished task whose land target is it, clear
+    /// that target, drop a `branch=` that shares no history either, release a claim whose session has
+    /// ended, and reopen it at its approved design. Finished tasks are left as the branch's history.
+    /// Says what it would do and writes nothing unless `--apply`; refuses a branch that shares history
+    /// with trunk, which is a land-target move, not a retirement. The coordinator's and the
+    /// operator's. With `--json`, the op's answer: `{repo, branch, applied, tasks: [{uid, title,
+    /// cleared_target, dropped_branch, released_claim, status_from, status_to}], refused}`.
+    Retire {
+        /// The staging branch.
+        branch: String,
+        /// Any directory of the repository (default: this one).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Write. Without it, only say what would be written.
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Subcommand)]

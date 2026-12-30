@@ -31,7 +31,7 @@ use crate::{design, item, transition, Error, Result};
 mod summary;
 pub(crate) use summary::cards as summary_cards;
 pub use summary::{
-    hold, name_for_notification, summaries, toggle_facts, AgentFacts, Describes, EndedFrom, Hold,
+    hold, name_for_notification, record_lag, summaries, toggle_facts, AgentFacts, Describes, EndedFrom, Hold,
     HoldFacts, LiveAgent, RecordLag, SessionCard, SessionHint, SessionName, StrategyFacts,
     ToggleFacts, FACET_SWARM_LEAD, MAX_SUMMARY_SESSIONS, ROLE_FROM_CONTAINER_DEFAULT,
     ROLE_FROM_CREDENTIAL,

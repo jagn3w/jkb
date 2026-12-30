@@ -121,6 +121,7 @@ const PLACED: &[(&str, Layer, Build)] = &[
     ("exec_delivery", Exec, Production),
     ("assignments", Exec, Production),
     ("autonomy", Exec, Production),
+    ("work_floor", Exec, Production),
     // L7 distribution: lib.rs's own items
     ("EXTENSIONS", Distribution, Production),
     ("in_tree_registry", Distribution, Production),

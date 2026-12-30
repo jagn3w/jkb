@@ -102,3 +102,186 @@ pub fn staging(
     }
     Ok(out)
 }
+
+/// The most branches a `staging.retire` may name as sharing no history with trunk.
+pub const MAX_RETIRE_UNRELATED: usize = 256;
+
+/// `staging.retire`'s ask: retire `branch` of `repo`, a staging branch that shares no history with
+/// trunk. **Dry-run unless `apply`.**
+///
+/// Whether a branch shares history is a git fact this daemon cannot read: the caller reads it
+/// (`jkb staging retire` asks `git merge-base` in the repository) and names, in `unrelated`, every
+/// branch it established shares none — the staging branch itself, and each task branch that does.
+/// The op is the coordinator's and the operator's ([`crate::rbac`]: it sets statuses directly), so
+/// the reading is theirs to vouch for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetireAsk {
+    /// The repository key (`repo=`).
+    pub repo: String,
+    /// The staging branch to retire.
+    pub branch: String,
+    /// Write; otherwise only say what would be written.
+    #[serde(default)]
+    pub apply: bool,
+    /// The branches the caller established share no history with trunk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unrelated: Vec<String>,
+}
+
+/// What retiring did, or would do, to one task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredTask {
+    /// The task.
+    pub uid: String,
+    /// Its title.
+    pub title: String,
+    /// Its land target was the retired branch, and is cleared.
+    pub cleared_target: bool,
+    /// The `branch=` it recorded, dropped because that branch shares no history with trunk: the work
+    /// on it is not kept, and is salvaged by cherry-pick if at all.
+    pub dropped_branch: Option<String>,
+    /// The claim it held, released because its holder's session has ended.
+    pub released_claim: Option<String>,
+    /// Its status before.
+    pub status_from: String,
+    /// Its status after: `open`, keeping whatever design approval it has.
+    pub status_to: String,
+}
+
+/// `staging.retire`'s answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retired {
+    /// The repository.
+    pub repo: String,
+    /// The branch.
+    pub branch: String,
+    /// Whether it wrote (`apply`), or only said.
+    pub applied: bool,
+    /// Each unfinished task whose land target is the branch, in id order. Finished tasks are left as
+    /// the retired lane's history.
+    pub tasks: Vec<RetiredTask>,
+    /// Why nothing was done, when the branch is not one to retire.
+    pub refused: Option<String>,
+}
+
+/// `staging.retire`: for each unfinished task of `ask.repo` whose land target is `ask.branch`, clear
+/// that target ([`jkb_core::transition::clear_land_target`]), drop a `branch=` naming a branch in
+/// `ask.unrelated`, release a claim whose holder's session has ended, and put its status back to
+/// `open` — its workflow phase, and so its design approval, untouched. Through the audited writers,
+/// in the caller's one transaction, so `jkb undo` takes it all back. With `ask.apply` false the same
+/// plan is answered and nothing is written: the caller runs this in a read.
+///
+/// Refused (answered with [`Retired::refused`], nothing done) for a branch the caller did not name
+/// in `ask.unrelated`: a branch that shares history with trunk is moved with `task.land_target`,
+/// never retired.
+///
+/// # Errors
+/// [`crate::ErrorCode::Invalid`] for a malformed repository key or branch, or too many unrelated
+/// branches; a database error.
+pub fn retire(
+    conn: &Connection,
+    meta: Option<&jkb_core::WriteMeta>,
+    ask: &RetireAsk,
+) -> Result<Retired, ApiError> {
+    check_name("repo key", &ask.repo)?;
+    check_name("branch", &ask.branch)?;
+    if ask.unrelated.len() > MAX_RETIRE_UNRELATED {
+        return Err(crate::ApiError::with_code(
+            crate::ErrorCode::Invalid,
+            format!("at most {MAX_RETIRE_UNRELATED} unrelated branches a retirement"),
+        ));
+    }
+    for b in &ask.unrelated {
+        check_name("branch", b)?;
+    }
+    let mut out = Retired {
+        repo: ask.repo.clone(),
+        branch: ask.branch.clone(),
+        applied: ask.apply && meta.is_some(),
+        tasks: Vec::new(),
+        refused: None,
+    };
+    if !ask.unrelated.contains(&ask.branch) {
+        out.refused = Some(format!(
+            "`{}` was not established to share no history with trunk, so it is not retired: a \
+             staging branch that shares history is moved with `jkb task land-target`, and one \
+             whose history could not be read is left alone",
+            ask.branch
+        ));
+        return Ok(out);
+    }
+    let mut status_of = conn
+        .prepare_cached("SELECT status, claimant_id FROM items WHERE id = ?1")
+        .map_err(jkb_core::Error::from)?;
+    let ids = jkb_core::location::tasks_in_repo(&ask.repo).evaluate(conn)?;
+    let targets = transition::land_target_many(conn, &ids)?;
+    let mut on_it: Vec<ItemIdRow> = Vec::new();
+    for id in ids {
+        if targets.get(&id) != Some(&ask.branch) {
+            continue;
+        }
+        let (status, claimant): (Option<String>, Option<String>) = status_of
+            .query_row([id.get()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(jkb_core::Error::from)?;
+        let status = status.unwrap_or_default();
+        if jkb_types::TaskStatus::is_terminal_str(Some(status.as_str())) {
+            continue;
+        }
+        on_it.push(ItemIdRow {
+            id,
+            status,
+            claimant,
+        });
+    }
+    let metas = item::get_many(conn, &on_it.iter().map(|r| r.id).collect::<Vec<_>>())?;
+    for row in on_it {
+        let Some(m) = metas.get(&row.id) else {
+            continue;
+        };
+        let dropped_branch = tag::applications(conn, row.id)?
+            .into_iter()
+            .find(|(f, v)| f == jkb_core::location::FACET_BRANCH && ask.unrelated.contains(v))
+            .map(|(_, v)| v);
+        let released_claim = match &row.claimant {
+            Some(owner) => {
+                let ended = jkb_core::claude_session::owner_alive(
+                    // harness-leak: the registry's liveness, by module
+                    conn,
+                    &jkb_types::AgentId::parse(owner),
+                )?
+                .is_some_and(|f| f.is_no());
+                ended.then(|| owner.clone())
+            }
+            None => None,
+        };
+        let status_to = jkb_types::TaskStatus::Open.as_str().to_owned();
+        if let Some(meta) = meta.filter(|_| ask.apply) {
+            transition::clear_land_target(conn, meta, row.id)?;
+            if let Some(b) = &dropped_branch {
+                tag::remove(conn, meta, row.id, jkb_core::location::FACET_BRANCH, b)?;
+            }
+            if let Some(owner) = &released_claim {
+                jkb_core::claim::release(conn, meta, row.id, owner)?;
+            }
+            if row.status != status_to {
+                task::set_status(conn, meta, row.id, jkb_types::TaskStatus::Open)?;
+            }
+        }
+        out.tasks.push(RetiredTask {
+            uid: m.uid.clone(),
+            title: item::title_of(m),
+            cleared_target: true,
+            dropped_branch,
+            released_claim,
+            status_from: row.status,
+            status_to,
+        });
+    }
+    Ok(out)
+}
+
+struct ItemIdRow {
+    id: jkb_types::ItemId,
+    status: String,
+    claimant: Option<String>,
+}

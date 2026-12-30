@@ -1245,3 +1245,179 @@ fn a_broken_stored_profile_or_a_command_profile_with_no_gate_refuses_the_landing
         );
     }
 }
+
+// ---- staging.retire -------------------------------------------------------------------------------
+
+/// A task of repo `t` on branch `branch`, started onto `onto` and claimed by `owner`.
+fn on_branch(kb: &Kb, text: &str, branch: &str, onto: &str, owner: &str) -> String {
+    let uid = match ok(&kb.op, &json!({ "op": "task.add", "text": text })) {
+        Response::Added { added } => added.uid,
+        other => panic!("{other:?}"),
+    };
+    ok(
+        &kb.op,
+        &json!({ "op": "task.start", "uid": uid, "take": { "owner": owner },
+                 "place": { "branch": branch, "repo": "t", "onto": onto } }),
+    );
+    uid
+}
+
+fn retire(apply: bool) -> Value {
+    json!({ "op": "staging.retire", "repo": "t", "branch": "fleet/old", "apply": apply,
+            "unrelated": ["fleet/old", "swarm/old-a"] })
+}
+
+fn facts_of(kb: &Kb, uid: &str) -> crate::sessions::TaskState {
+    match ok(&kb.op, &json!({ "op": "task.facts", "uid": uid })) {
+        Response::TaskState { state } => state,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A dry run writes nothing; applying reopens the branch's unfinished tasks, clears their land
+/// targets, drops a `branch=` that shares no history, releases a claim of an ended session, leaves
+/// finished tasks alone, and is taken back whole by `jkb undo`.
+#[test]
+fn retiring_an_unrelated_branch_reopens_its_unfinished_work() {
+    const GONE: &str = "99999999-aaaa-4bbb-8ccc-000000000009";
+    let kb = Kb::new();
+    let a = on_branch(&kb, "on the old root", "swarm/old-a", "fleet/old", "box:1");
+    let b = on_branch(
+        &kb,
+        "held by an ended session",
+        "swarm/b",
+        "fleet/old",
+        &format!("claude-session:{GONE}"), // harness-leak: a claim's owner as a session records it
+    );
+    let done = on_branch(&kb, "finished", "swarm/done", "fleet/old", "box:1");
+    let elsewhere = on_branch(&kb, "elsewhere", "swarm/e", "fleet/next", "box:1");
+    kb.db
+        .write_txn("test", move |c, _| {
+            c.execute(
+                "INSERT INTO claude_sessions (session, pid, instance, cwd, started_at, start_source, seen_at, process_started_at, ended_at, end_reason) VALUES (?1, '7', 'h', '/w', 1, 'startup', 1, 1, 2, 'other')", // harness-leak: the registry table the fixture fills
+                [GONE],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    ok(
+        &kb.op,
+        &json!({ "op": "task.set", "uid": done, "status": "done" }),
+    );
+    let before: Vec<_> = [&a, &b, &done, &elsewhere]
+        .iter()
+        .map(|u| facts_of(&kb, u))
+        .collect();
+
+    let planned = match ok(&kb.op, &retire(false)) {
+        Response::StagingRetired { retired } => retired,
+        other => panic!("{other:?}"),
+    };
+    assert!(!planned.applied);
+    assert_eq!(planned.refused, None);
+    let uids: Vec<&str> = planned.tasks.iter().map(|t| t.uid.as_str()).collect();
+    assert_eq!(
+        uids,
+        vec![a.as_str(), b.as_str()],
+        "finished work is left alone"
+    );
+    assert_eq!(
+        planned.tasks[0].dropped_branch.as_deref(),
+        Some("swarm/old-a")
+    );
+    assert_eq!(
+        planned.tasks[1].dropped_branch, None,
+        "swarm/b shares history"
+    );
+    assert_eq!(
+        planned.tasks[0].released_claim, None,
+        "box:1 is not proved ended"
+    );
+    assert!(planned.tasks[1].released_claim.is_some());
+    let after_dry: Vec<_> = [&a, &b, &done, &elsewhere]
+        .iter()
+        .map(|u| facts_of(&kb, u))
+        .collect();
+    assert_eq!(before, after_dry, "the dry run wrote nothing");
+
+    match ok(&kb.op, &retire(true)) {
+        Response::StagingRetired { retired } => {
+            assert!(retired.applied);
+            assert_eq!(retired.tasks, {
+                let mut t = planned.tasks.clone();
+                for r in &mut t {
+                    r.status_to = "open".into();
+                }
+                t
+            });
+        }
+        other => panic!("{other:?}"),
+    }
+    let fa = facts_of(&kb, &a);
+    assert_eq!(fa.land_target, None);
+    assert_eq!(fa.status, "open");
+    assert!(!fa
+        .tags
+        .get("branch")
+        .is_some_and(|v| v.iter().any(|b| b == "swarm/old-a")));
+    let fb = facts_of(&kb, &b);
+    assert_eq!(fb.claim, None, "the ended session's claim is released");
+    assert_eq!(fb.land_target, None);
+    assert_eq!(
+        facts_of(&kb, &done),
+        before[2],
+        "a finished task is untouched"
+    );
+    assert_eq!(facts_of(&kb, &elsewhere), before[3]);
+
+    kb.db
+        .write_txn("test", jkb_core::undo::undo_last)
+        .expect("undo");
+    assert_eq!(facts_of(&kb, &a), before[0], "undo takes it all back");
+    assert_eq!(facts_of(&kb, &b), before[1]);
+}
+
+/// A branch the caller did not establish as unrelated is refused, with nothing done; and an
+/// implementer may not retire anything.
+#[test]
+fn retiring_is_refused_for_a_shared_branch_and_an_implementer() {
+    let kb = Kb::new();
+    let a = on_branch(&kb, "on a live branch", "swarm/a", "fleet/old", "box:1");
+    let before = facts_of(&kb, &a);
+    let shared = json!({ "op": "staging.retire", "repo": "t", "branch": "fleet/old",
+                         "apply": true, "unrelated": [] });
+    match ok(&kb.op, &shared) {
+        Response::StagingRetired { retired } => {
+            assert!(retired.refused.is_some());
+            assert!(retired.tasks.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(facts_of(&kb, &a), before);
+    let implementer = kb.ticket("s1", Some(("ag1", "implementer")));
+    let e = call(&implementer, &retire(true)).expect_err("an implementer retired a branch");
+    assert_eq!(e.code, ErrorCode::Forbidden, "{e:?}");
+    assert_eq!(facts_of(&kb, &a), before);
+}
+
+// ---- session.pulse --------------------------------------------------------------------------------
+
+/// Only the container credential reports pulses, and a pulse carries its four fields and no other.
+#[test]
+fn a_pulse_is_the_container_credentials_and_carries_four_fields() {
+    let kb = Kb::new();
+    let pulse = json!({ "op": "session.pulse", "pulses": [
+        { "session": "s-1", "agent_id": "ag1", "size": 10, "mtime_ms": 5 } ] });
+    match ok(&kb.runner(), &pulse) {
+        Response::Pulsed { stored } => assert_eq!(stored, 1),
+        other => panic!("{other:?}"),
+    }
+    let e = call(&kb.coordinator(), &pulse).expect_err("a session reported a pulse");
+    assert_eq!(e.code, ErrorCode::Forbidden, "{e:?}");
+    let extra = json!({ "op": "session.pulse", "pulses": [
+        { "session": "s-1", "agent_id": "ag1", "size": 10, "mtime_ms": 5, "line": "secret" } ] });
+    assert!(
+        serde_json::from_value::<crate::Request>(extra).is_err(),
+        "a pulse with a fifth field parsed"
+    );
+}

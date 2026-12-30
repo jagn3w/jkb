@@ -280,6 +280,20 @@ impl<'a> Ops<'a> {
                         cmd: super::StagingCiCmd::Fetch { branch },
                     },
             } => crate::gate_cli::staging_ci_fetch(self, &branch),
+            Command::Staging {
+                cmd:
+                    super::StagingCmd::Retire {
+                        branch,
+                        repo,
+                        apply,
+                    },
+            } => crate::staging::retire_cli(
+                &crate::session_cli::Kb::from_ops(self),
+                repo.as_deref(),
+                &branch,
+                apply,
+                self.json,
+            ),
             Command::Session {
                 cmd: super::SessionCmd::Gate { session, gate },
             } => crate::gate_cli::session_gate(self, session.as_deref(), gate.as_deref()),

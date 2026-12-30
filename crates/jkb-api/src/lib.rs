@@ -2146,6 +2146,17 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sessions: Vec<jkb_core::timeline::SessionHint>,
     },
+    /// Retire a staging branch that shares no history with trunk ([`staging::retire`]): clear its
+    /// unfinished tasks' land target, drop their unrelated `branch=`, release claims of ended sessions
+    /// and reopen them. Dry-run unless `apply`.
+    #[serde(rename = "staging.retire")]
+    StagingRetire(staging::RetireAsk),
+    /// The Work floor: the open work landing on each repository's staging branches, who is on each
+    /// card and whether they are moving, and what landed in the last day as a count
+    /// ([`jkb_core::work_floor::floor`]). Every session's, or one session's; answered `unchanged` when
+    /// `since_seq` is still current, after two indexed lookups.
+    #[serde(rename = "work.floor")]
+    WorkFloor(jkb_core::work_floor::FloorAsk),
     /// Fold a design's updates into its snapshot (operator; [`jkb_core::design::compact`]).
     #[serde(rename = "design.compact")]
     DesignCompact {
@@ -2222,6 +2233,14 @@ pub enum Request {
         /// Its type, as the hook event names it.
         #[serde(default)]
         agent_type: Option<String>,
+    },
+    /// Live transcripts' sizes and modification times, from the sampler where the transcripts are
+    /// (`jkb attest pulse`): the Work floor's signal C ([`jkb_core::claude_session::pulse`]). The
+    /// container credential's alone, as every hook record is. Nothing of any transcript's content.
+    #[serde(rename = "session.pulse")]
+    SessionPulse {
+        /// Each transcript whose growing-or-quiet reading changed, or whose heartbeat is due.
+        pulses: Vec<jkb_core::claude_session::Pulse>,
     },
     /// A page of the held task claims ([`claims::claims`]).
     #[serde(rename = "task.claims")]
@@ -3268,12 +3287,15 @@ impl Request {
         "trace.report",
         "trace.status",
         "session.summary",
+        "work.floor",
+        "staging.retire",
         "design.compact",
         "attest.mint",
         "attest.park",
         "attest.release",
         "attest.may_edit",
         "attest.active",
+        "session.pulse",
         "task.claims",
         "task.reclaim",
         "kb.health",
@@ -3466,6 +3488,8 @@ impl Request {
             Self::TraceReport { .. } => "trace.report",
             Self::TraceStatus {} => "trace.status",
             Self::SessionSummary { .. } => "session.summary",
+            Self::WorkFloor(_) => "work.floor",
+            Self::StagingRetire(_) => "staging.retire",
             Self::DesignCompact { .. } => "design.compact",
             Self::DesignRetire { .. } => "design.retire",
             Self::DesignRestore { .. } => "design.restore",
@@ -3473,6 +3497,7 @@ impl Request {
             Self::AttestPark { .. } => "attest.park",
             Self::AttestRelease { .. } => "attest.release",
             Self::AttestActive { .. } => "attest.active",
+            Self::SessionPulse { .. } => "session.pulse",
             Self::AttestMayEdit { .. } => "attest.may_edit",
             Self::TaskClaims { .. } => "task.claims",
             Self::TaskReclaim { .. } => "task.reclaim",
@@ -3592,6 +3617,9 @@ impl Request {
             Self::DesignPrompt { ask } if ask.takes_over() => None,
             Self::SessionSummary { .. } => Some(ReadLane::Summary),
             Self::TaskBoard { .. } => Some(ReadLane::Board),
+            // Not a heavy read: its full answer reads the open work alone, and a re-read of a quiet
+            // floor is two indexed lookups. Served beside the agent reads, never behind a summary.
+            Self::WorkFloor(_) => Some(ReadLane::Agent),
             Self::TimelineSessions {}
             | Self::TimelineSession { .. }
             | Self::TimelineTask { .. }
@@ -3718,6 +3746,8 @@ impl Request {
             | Self::IngestText(_)
             | Self::TaskStart(_)
             | Self::TaskLandTarget { .. }
+            // Its dry run too: one function plans and applies, so the two cannot disagree.
+            | Self::StagingRetire(_)
             | Self::TaskTake(_)
             | Self::TaskLocate { .. }
             | Self::TaskAbandon { .. }
@@ -3762,6 +3792,8 @@ impl Request {
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
             | Self::AttestActive { .. }
+            // An observation write, one row a transcript.
+            | Self::SessionPulse { .. }
             | Self::TaskReclaim { .. }
             // FTS5's integrity check is an `INSERT`, which the `query_only` reader refuses.
             | Self::KbHealth {}
@@ -4860,6 +4892,21 @@ pub enum Response {
         /// The running agents and pending run requests.
         status: Box<jkb_core::trace::status::AgentsNow>,
     },
+    /// A `session.pulse`.
+    Pulsed {
+        /// How many transcripts' readings were stored.
+        stored: usize,
+    },
+    /// A `staging.retire`.
+    StagingRetired {
+        /// What was done, or would be.
+        retired: staging::Retired,
+    },
+    /// A `work.floor`.
+    WorkFloor {
+        /// The floor, or that it is unchanged.
+        floor: jkb_core::work_floor::FloorAnswer,
+    },
     /// A `session.summary`.
     SessionSummaries {
         /// Each session, in the order asked (or by id, for every live one).
@@ -5007,6 +5054,8 @@ impl Response {
             | Self::TaskState { .. }
             | Self::BranchTasks { .. }
             | Self::LandTargetSet(_)
+            | Self::StagingRetired { .. }
+            | Self::Pulsed { .. }
             | Self::Taken { .. }
             | Self::Abandoned { .. }
             | Self::Gate { .. }
@@ -5078,6 +5127,7 @@ impl Response {
             | Self::TraceReport { .. }
             | Self::TraceStatus { .. }
             | Self::SessionSummaries { .. }
+            | Self::WorkFloor { .. }
             | Self::SessionStrategy { .. }
             | Self::SessionAutonomy { .. }
             | Self::ExecDescribed { .. }
@@ -5230,6 +5280,8 @@ impl Response {
             | Self::TaskState { .. }
             | Self::BranchTasks { .. }
             | Self::LandTargetSet(_)
+            | Self::StagingRetired { .. }
+            | Self::Pulsed { .. }
             | Self::Taken { .. }
             | Self::Abandoned { .. }
             | Self::Gate { .. }
@@ -5298,6 +5350,7 @@ impl Response {
             | Self::TraceReport { .. }
             | Self::TraceStatus { .. }
             | Self::SessionSummaries { .. }
+            | Self::WorkFloor { .. }
             | Self::SessionStrategy { .. }
             | Self::SessionAutonomy { .. }
             | Self::ExecDescribed { .. }
@@ -8436,6 +8489,25 @@ impl LocalBackend {
                     sessions: db.read_with(move |c| timeline::summary(c, &sessions, &live, now))?,
                 }
             }
+            Request::StagingRetire(ask) => {
+                let retired = if ask.apply {
+                    db.write_txn_with(actor, move |c, m| staging::retire(c, Some(m), &ask))?
+                } else {
+                    db.read_with(move |c| staging::retire(c, None, &ask))?
+                };
+                Response::StagingRetired { retired }
+            }
+            Request::WorkFloor(ask) => {
+                let live = match &self.tickets {
+                    Some(t) => t.acting()?,
+                    None => Vec::new(),
+                };
+                Response::WorkFloor {
+                    floor: db.read_with(move |c| {
+                        jkb_core::work_floor::floor(c, &ask, &live, now).map_err(ApiError::from)
+                    })?,
+                }
+            }
             Request::DesignCompact { uid } => {
                 let done = db.write_txn_with(actor, move |c, m| {
                     jkb_core::design::compact(c, m, &uid).map_err(ApiError::from)
@@ -8499,6 +8571,11 @@ impl LocalBackend {
                     agent_type.as_deref(),
                     now,
                 )?,
+            },
+            Request::SessionPulse { pulses } => Response::Pulsed {
+                stored: db.write_txn(actor, move |c, m| {
+                    jkb_core::claude_session::pulse(c, m, &pulses, now)
+                })?,
             },
             Request::AttestPark {
                 session,

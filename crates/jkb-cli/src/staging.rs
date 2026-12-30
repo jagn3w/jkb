@@ -492,6 +492,113 @@ fn stage_task(
     })
 }
 
+/// `jkb staging retire <branch>`: read where it matters — git, here — whether `branch` and each
+/// task branch on it share history with trunk, then ask `staging.retire` with what was established,
+/// dry-run unless `apply`. A ref that does not resolve, or a history git could not read, is never
+/// named unrelated: the op then refuses the branch, or keeps the task's `branch=`.
+///
+/// # Errors
+/// Not in a repository, no trunk, git failing to run, or the op's refusal.
+pub(crate) fn retire_cli(
+    kb: &Kb<'_>,
+    dir: Option<&std::path::Path>,
+    branch: &str,
+    apply: bool,
+    json: bool,
+) -> Result<()> {
+    use anyhow::Context as _;
+    let cwd = match dir {
+        Some(d) => d.to_path_buf(),
+        None => std::env::current_dir()?,
+    };
+    let root = gitrepo::main_root(&cwd)?
+        .with_context(|| format!("{} is not inside a git repository", cwd.display()))?;
+    let key = gitrepo::key(&root)?.context("could not determine this repo's name")?;
+    let trunk = gitrepo::trunk(&root)?
+        .context("this repository has no trunk to judge the branch's history against")?;
+    let refs = gitrepo::branch_refs(&root)?;
+    let unrelated_to_trunk = |name: &str| -> Result<bool> {
+        let Some(r) = refs.get(name) else {
+            return Ok(false);
+        };
+        Ok(gitrepo::merge_base_strict(&root, &trunk, r)?.is_none())
+    };
+    let mut unrelated = Vec::new();
+    if unrelated_to_trunk(branch)? {
+        unrelated.push(branch.to_owned());
+    }
+    for t in kb.staging(&key, true)? {
+        if t.land_target != branch || jkb_types::TaskStatus::is_terminal_str(Some(&t.status)) {
+            continue;
+        }
+        for b in facet_values(&t.tags, FACET_BRANCH) {
+            if !unrelated.contains(b) && unrelated_to_trunk(b)? {
+                unrelated.push(b.clone());
+            }
+        }
+    }
+    let retired = match kb.call(jkb_api::Request::StagingRetire(
+        jkb_api::staging::RetireAsk {
+            repo: key,
+            branch: branch.to_owned(),
+            apply,
+            unrelated,
+        },
+    ))? {
+        jkb_api::Response::StagingRetired { retired } => retired,
+        other => anyhow::bail!("staging.retire answered {other:?}"),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&retired)?);
+    } else {
+        print!("{}", retire_text(&retired));
+    }
+    if retired.refused.is_some() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// `jkb staging retire`'s text: what was done, or would be, task by task.
+fn retire_text(r: &jkb_api::staging::Retired) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if let Some(why) = &r.refused {
+        let _ = writeln!(out, "refused: {why}");
+        return out;
+    }
+    let verb = if r.applied { "retired" } else { "would retire" };
+    let _ = writeln!(
+        out,
+        "{verb} {} in {}: {} unfinished task(s)",
+        r.branch,
+        r.repo,
+        r.tasks.len()
+    );
+    for t in &r.tasks {
+        let _ = writeln!(out, "  {}  {}", t.uid, t.title);
+        let mut acts = vec![format!("land target {} cleared", r.branch)];
+        if t.status_from != t.status_to {
+            acts.push(format!("{} -> {}", t.status_from, t.status_to));
+        }
+        if let Some(owner) = &t.released_claim {
+            acts.push(format!("claim of ended {owner} released"));
+        }
+        let _ = writeln!(out, "    {}", acts.join(" · "));
+        if let Some(b) = &t.dropped_branch {
+            let _ = writeln!(
+                out,
+                "    branch={b} dropped: it shares no history with trunk, so its work is not kept; \
+                 cherry-pick it onto a branch cut from trunk to salvage it"
+            );
+        }
+    }
+    if !r.applied && !r.tasks.is_empty() {
+        let _ = writeln!(out, "nothing written: run again with --apply");
+    }
+    out
+}
+
 /// Which checkout a land onto `onto` advances, as [`land_dir_in`] finds it. (The graft and its
 /// gate happen in `.jkb/graft`, which is always detached and so is never this.)
 pub(crate) enum LandDir {

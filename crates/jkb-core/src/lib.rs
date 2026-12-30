@@ -71,6 +71,7 @@ pub mod trace;
 pub mod transition;
 pub mod undo;
 pub mod view;
+pub mod work_floor;
 pub mod work_state;
 pub mod workflow;
 
