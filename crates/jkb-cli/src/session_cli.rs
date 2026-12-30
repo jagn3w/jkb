@@ -57,6 +57,20 @@ impl<'a> Kb<'a> {
         }
     }
 
+    /// Serves through `backend` as if it were `jkb serve`: a test's stand-in daemon.
+    #[cfg(test)]
+    pub(crate) const fn remote(backend: &'a dyn Backend) -> Self {
+        Self {
+            backend,
+            remote: true,
+        }
+    }
+
+    /// Whether this serves through `jkb serve` rather than in this process.
+    pub(crate) const fn is_remote(&self) -> bool {
+        self.remote
+    }
+
     /// Serves through whatever `ops` serves through — `jkb serve`, in remote mode.
     pub(crate) fn from_ops(ops: &Ops<'a>) -> Self {
         Self {

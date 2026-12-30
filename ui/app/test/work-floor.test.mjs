@@ -169,12 +169,13 @@ test("each lane's head is its repository and branch, and its state line says ahe
   assert.match(text(renderFloor(f, reads())), /data-ci="red"[\s\S]*?CI red: CI\/test/);
 });
 
-test("each repository's trunk strip names the pull requests into trunk and what reached it in 24 h", () => {
+test("each repository's trunk strip names the pull requests into trunk and what landed straight on it in 24 h", () => {
   const html = text(renderFloor(floor(), reads()));
   const strip = html.slice(html.indexOf('aria-label="Trunk of repo-a"'));
   assert.match(strip, /repo-a<\/span> · <code>main<\/code>/);
-  assert.match(strip, /Pull requests into main[\s\S]*?fleet\/deps<\/code> [\s\S]*?PR #41 open[\s\S]*?fleet\/next<\/code> [\s\S]*?PR #39 merged/, "the open one first");
-  assert.match(strip, /<details class="floor-trunk-line floor-trunk-reached"><summary>[\s\S]*?Reached main in 24 h: 2/);
+  assert.match(strip, /Pull requests into main[\s\S]*?fleet\/deps<\/code> [\s\S]*?PR #41 open/);
+  assert.doesNotMatch(strip, /PR #39/, "fleet/next lands on fleet/deps, so its pull request is not into main");
+  assert.match(strip, /<details class="floor-trunk-line floor-trunk-reached"><summary>[\s\S]*?Landed straight on main in 24 h: 2/);
   assert.match(strip, /Straight to trunk/);
   assert.match(html.slice(html.indexOf('aria-label="Trunk of repo-b"')), /its branches could not be read/);
   // With no window to read through, no git facts are drawn at all: no strip, no state line.
@@ -195,6 +196,26 @@ test("the strip and state line are pure over the read", () => {
   );
   assert.deepEqual(tr.laneState({ branch: "x", ci: null }, undefined), []);
   assert.equal(tr.trunkStrip({ lanes: [], landed_onto: [] }, r).reached, null);
+  // Only lanes onto trunk have a pull request into it, the open ones first.
+  const many = {
+    kind: "read",
+    trunk: "main",
+    facts: new Map([
+      ["a", facts("a", { pr: { number: 7, state: "merged", reason: null } })],
+      ["b", facts("b", { pr: { number: 8, state: "open", reason: null } })],
+      ["c", facts("c", { pr: { number: 9, state: "open", reason: null } })],
+    ]),
+  };
+  const lanes = [
+    { branch: "a", onto_lane: null },
+    { branch: "b", onto_lane: null },
+    { branch: "c", onto_lane: { repo: "repo-a", branch: "a" } },
+  ];
+  assert.deepEqual(
+    tr.trunkStrip({ lanes, landed_onto: [] }, many).prs.map((p) => p.number),
+    [8, 7],
+    "c's pull request is into a, not main",
+  );
 });
 
 test("an empty floor says so", () => {

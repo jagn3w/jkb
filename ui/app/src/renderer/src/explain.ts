@@ -450,7 +450,8 @@ export const EXPLAIN = {
       `${repo}'s trunk, ${trunk}: where every lane of it lands in the end. It names the pull requests open from its staging branches into ${trunk}, and how many tasks landed straight onto ${trunk} in the last 24 hours.`,
     prsInto: (trunk: string) =>
       `The pull request on GitHub from each staging branch above into ${trunk}, and its state: open ones first. Merging one is what brings that branch's work into ${trunk}.`,
-    reached: (trunk: string) => `Tasks whose landing onto ${trunk} itself finished in the last 24 hours. Open it to list them; a title opens that task.`,
+    reached: (trunk: string) =>
+      `Tasks landed onto ${trunk} itself, not onto a staging branch, in the last 24 hours. Work that reaches ${trunk} when a staging branch's pull request merges is not counted here: that shows as the pull request's merged state above. Open it to list them; a title opens that task.`,
     ci: (ci: "green" | "red" | "pending") =>
       ci === "green"
         ? "CI on GitHub ran green on every landing on this branch."

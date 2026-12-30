@@ -342,15 +342,10 @@ fn record_history(kb: &Kb<'_>, ctx: &RepoCtx, listed: &[Staging]) -> Option<Stri
              reading of which staging branches share history with trunk"
         )),
         Err(e) if e.code == jkb_api::ErrorCode::Forbidden => None,
-        Err(e)
-            if e.code == jkb_api::ErrorCode::BadRequest
-                && e.message.starts_with(&format!("unknown variant `{op}`")) =>
-        {
-            Some(format!(
-                "the daemon does not know `{op}` (its jkb is older than this client), so the Work \
-                 floor cannot be told which staging branches share history with trunk"
-            ))
-        }
+        Err(e) if crate::ops_cli::daemon_lacks_op(&e, kb.is_remote(), op) => Some(format!(
+            "the daemon does not know `{op}` (its jkb is older than this client), so the Work \
+             floor cannot be told which staging branches share history with trunk"
+        )),
         Err(e) => Some(format!(
             "{op} was not recorded ({}), so the Work floor keeps its last reading of which staging \
              branches share history with trunk",
@@ -1464,7 +1459,7 @@ mod history_tests {
                 "unknown variant `staging.history`, expected one of `mq.topic_create`, …",
             ),
         );
-        let note = record_history(&Kb::new(&older), &ctx(), &listed()).expect("a note");
+        let note = record_history(&Kb::remote(&older), &ctx(), &listed()).expect("a note");
         assert!(note.contains("older than this client"), "{note}");
         for code in [
             ErrorCode::Busy,

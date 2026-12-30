@@ -113,7 +113,7 @@ export function useRepoReads(floor: Floor | undefined): ReadonlyMap<string, Repo
   return out;
 }
 
-/** A repository's trunk strip, under its lanes: pull requests into trunk, and what reached it in 24 h. */
+/** A repository's trunk strip, under its lanes: pull requests into trunk, and what landed straight on it in 24 h. */
 function TrunkStripView({ repo, read, onOpen }: { readonly repo: RepoFloor; readonly read: RepoRead | undefined; readonly onOpen: (uid: string) => void }): React.JSX.Element | null {
   const strip = trunkStrip(repo, read);
   if (read === undefined) return null;
@@ -148,7 +148,7 @@ function TrunkStripView({ repo, read, onOpen }: { readonly repo: RepoFloor; read
           </p>
           <details className="floor-trunk-line floor-trunk-reached">
             <summary>
-              <Explained text={EXPLAIN.floor.reached(trunk)}>{`Reached ${trunk} in 24 h: ${strip.reached?.count ?? 0}`}</Explained>
+              <Explained text={EXPLAIN.floor.reached(trunk)}>{`Landed straight on ${trunk} in 24 h: ${strip.reached?.count ?? 0}`}</Explained>
             </summary>
             {strip.reached !== null && (
               <ul className="floor-landed-list">

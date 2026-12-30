@@ -1,7 +1,7 @@
 //! What the repository's own git says of the floor's lanes, joined in by the floor itself so no view
 //! that draws it has a read to remember: each lane's state line (ahead of trunk, not pushed, its pull
 //! request and CI) and each repository's trunk strip (which staging branches have a pull request into
-//! trunk and its state, and what reached trunk in the last 24 hours). Read by main through the host
+//! trunk and its state, and how many tasks landed straight onto trunk in the last 24 hours). Read by main through the host
 //! jkb (`window.jkb.code.branches`, `jkb code branches --prs`), answered from main's cache unless a ref
 //! moved: no new git read. Pure here; `useRepoReads` in `WorkFloor.tsx` asks.
 
@@ -73,7 +73,7 @@ export interface TrunkPr {
   readonly state: "open" | "merged" | "closed" | "unknown";
 }
 
-/** A repository's trunk strip: its trunk, the pull requests into it, and what reached it in 24 h. */
+/** A repository's trunk strip: its trunk, the pull requests into it, and what landed straight on it in 24 h. */
 export interface TrunkStrip {
   readonly trunk: string | null;
   readonly prs: readonly TrunkPr[];
@@ -82,11 +82,16 @@ export interface TrunkStrip {
   readonly unread: string | null;
 }
 
-/** The trunk strip of `repo`, from its read: the open pull requests first, then by branch. */
-export function trunkStrip(repo: Pick<RepoFloor, "lanes" | "landed_onto">, read: RepoRead | undefined): TrunkStrip {
+/**
+ * The trunk strip of `repo`, from its read: the open pull requests first, then by branch. Only a lane
+ * that lands on trunk itself has a pull request into trunk: a lane landing on another lane opens its
+ * pull request into that lane, and the read names a branch's newest pull request whatever its base.
+ */
+export function trunkStrip(repo: { readonly lanes: readonly Pick<FloorLane, "branch" | "onto_lane">[]; readonly landed_onto: RepoFloor["landed_onto"] }, read: RepoRead | undefined): TrunkStrip {
   if (read === undefined || read.kind !== "read") return { trunk: null, prs: [], reached: null, unread: read === undefined ? null : read.kind === "reading" ? "The repository's branches are being read." : read.why };
   const prs: TrunkPr[] = [];
   for (const l of repo.lanes) {
+    if (l.onto_lane !== null) continue;
     const pr = read.facts.get(l.branch)?.pr;
     if (pr !== undefined && pr !== null && pr.number !== null) prs.push({ branch: l.branch, number: pr.number, state: pr.state });
   }
