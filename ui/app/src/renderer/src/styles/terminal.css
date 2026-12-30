@@ -153,6 +153,20 @@
   display: none;
 }
 
+/* A terminal and the find row drawn over its top right (TerminalFind), which never resizes it. */
+.terminal-frame {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.terminal-find {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-4);
+  z-index: 5;
+}
+
 .terminal-view,
 .terminal-host {
   width: 100%;

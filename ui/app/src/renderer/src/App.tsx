@@ -7,6 +7,8 @@ import { DaemonStatus } from "./DaemonStatus";
 import { ExplainCard } from "./ExplainCard";
 import { Explained } from "./Explained";
 import { EXPLAIN } from "./explain";
+import { PageFindBar } from "./find/FindBar";
+import { FindProvider } from "./find/FindProvider";
 import { CheckoutSessionsProvider } from "./code/CheckoutSessions";
 import { RecentRepoProvider } from "./sessions/RecentRepo";
 import { RequestsProvider, useRequests } from "./executions/RequestsProvider";
@@ -330,56 +332,60 @@ function Shell({
 
   return (
     <NavigationContext.Provider value={navigation}>
-      <div className="shell">
-        <header className="topbar">
-          <span className="wordmark">Code Factory</span>
-          <div className="tablist" role="tablist" aria-label="Sections" onKeyDown={onTabKey}>
-            {TABS.map((t) => (
-              <button
-                key={t.id}
-                ref={(el) => {
-                  if (el) tabRefs.current.set(t.id, el);
-                  else tabRefs.current.delete(t.id);
-                }}
-                type="button"
-                role="tab"
-                id={`tab-${t.id}`}
-                className="tab"
-                aria-selected={active === t.id}
-                aria-controls={`pane-${t.id}`}
-                aria-describedby={hasDot(t.id, dots) ? dotId(t.id) : undefined}
-                tabIndex={active === t.id ? 0 : -1}
-                onClick={() => select(t.id, false)}
-              >
-                {t.label}
-                <TabDot tab={t.id} dots={dots} />
-              </button>
-            ))}
-          </div>
-          <BackButton history={history} onBack={back} />
-          <DaemonStatus />
-        </header>
-        <main className="panes">
-          {TABS.map((t) => {
-            const Pane = PANES[t.id];
-            // Every pane stays mounted and only the active one is shown, so a pane keeps its state
-            // (an open document, a scrolled list) across tab switches.
-            return (
-              <section
-                key={t.id}
-                id={`pane-${t.id}`}
-                className="pane"
-                role="tabpanel"
-                aria-labelledby={`tab-${t.id}`}
-                data-tab={t.id}
-                hidden={active !== t.id}
-              >
-                <Pane />
-              </section>
-            );
-          })}
-        </main>
-      </div>
+      {/* Find in page: one bar for the window, in the top bar, and its keys (find/keys.ts). */}
+      <FindProvider>
+        <div className="shell">
+          <header className="topbar">
+            <span className="wordmark">Code Factory</span>
+            <div className="tablist" role="tablist" aria-label="Sections" onKeyDown={onTabKey}>
+              {TABS.map((t) => (
+                <button
+                  key={t.id}
+                  ref={(el) => {
+                    if (el) tabRefs.current.set(t.id, el);
+                    else tabRefs.current.delete(t.id);
+                  }}
+                  type="button"
+                  role="tab"
+                  id={`tab-${t.id}`}
+                  className="tab"
+                  aria-selected={active === t.id}
+                  aria-controls={`pane-${t.id}`}
+                  aria-describedby={hasDot(t.id, dots) ? dotId(t.id) : undefined}
+                  tabIndex={active === t.id ? 0 : -1}
+                  onClick={() => select(t.id, false)}
+                >
+                  {t.label}
+                  <TabDot tab={t.id} dots={dots} />
+                </button>
+              ))}
+            </div>
+            <BackButton history={history} onBack={back} />
+            <PageFindBar />
+            <DaemonStatus />
+          </header>
+          <main className="panes">
+            {TABS.map((t) => {
+              const Pane = PANES[t.id];
+              // Every pane stays mounted and only the active one is shown, so a pane keeps its state
+              // (an open document, a scrolled list) across tab switches.
+              return (
+                <section
+                  key={t.id}
+                  id={`pane-${t.id}`}
+                  className="pane"
+                  role="tabpanel"
+                  aria-labelledby={`tab-${t.id}`}
+                  data-tab={t.id}
+                  hidden={active !== t.id}
+                >
+                  <Pane />
+                </section>
+              );
+            })}
+          </main>
+        </div>
+      </FindProvider>
     </NavigationContext.Provider>
   );
 }

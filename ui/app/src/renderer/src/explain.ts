@@ -149,6 +149,43 @@ export const EXPLAIN = {
       "The version of the database layout of the jkb this app talks to, the one running outside the container. It is not this checkout's: when this checkout's code expects a newer one, the app's jkb is behind it.",
   },
 
+  // ---- find in page (the top bar's find bar, a terminal's find row) -------------------------------
+  find: {
+    /** The bar's count: how many matches, and how many of them are inside closed sections. */
+    count: (total: number, folded: number, capped: boolean) => {
+      if (total === 0)
+        return "Nothing on this page matches. Find searches the text this tab shows, including text inside closed sections, and not the other tabs.";
+      const counted = capped ? `More than ${total} matches in the text this tab shows: find stops counting there.` : `${count(total, "match", "matches")} in the text this tab shows.`;
+      if (folded === 0) return counted;
+      if (total === 1) return `${counted} It is inside a closed section, which opens when you reach it.`;
+      const which = folded === total ? "All of them are" : `${folded} of them ${folded === 1 ? "is" : "are"}`;
+      return `${counted} ${which} inside closed sections, which open when you reach a match there.`;
+    },
+    /** The query field. */
+    field: (open: string, next: string, prev: string) =>
+      `Type to find text on this tab. ${next} goes to the next match, ${prev} to the one before, and Escape closes find. ${open} opens it from anywhere.`,
+    prev: (keys: string) => `Goes to the match before this one (${keys}).`,
+    next: (keys: string) => `Goes to the next match (${keys}).`,
+    matchCase: "Match case: when on, capital and small letters count as different, so \"Task\" does not find \"task\".",
+    close: "Closes find and takes the highlights away (Escape).",
+    /** The page has text find leaves to editors and terminals, which search their own. */
+    elsewhere: (editors: number, terminals: number, editorKey: string, terminalKey: string) => {
+      const own = (n: number, what: string, key: string): string =>
+        n === 1 ? `The ${what} on this page searches its own text: press ${key} inside it.` : `The ${n} ${what}s on this page search their own text: press ${key} inside one.`;
+      const said = [editors === 0 ? "" : own(editors, "editor", editorKey), terminals === 0 ? "" : own(terminals, "terminal", terminalKey)].filter((x) => x !== "");
+      return `${said.join(" ")} Find skips ${editors + terminals === 1 ? "it" : "them"} here, because only the lines on screen are drawn.`;
+    },
+    searchEditor:
+      "Opens the editor's own search with this text. The page's find skips the editor, which draws only the lines on screen: its own search covers the whole document.",
+    /** A terminal's find row. */
+    terminalField: (prev: string) =>
+      `Searches this terminal's output, scrollback included. Enter goes to the next match, ${prev} to the one before, and Escape closes it.`,
+    /** A terminal's find row says found or not: the terminal cannot count its matches. */
+    terminalResult: (found: boolean) =>
+      found ? "Found: the match is selected in the terminal. Enter goes to the next one." : "Nothing in this terminal's output and scrollback matches.",
+    terminalClose: "Closes the terminal's find and clears its selection (Escape).",
+  },
+
   // ---- Sessions: the strip and the header --------------------------------------------------------
   sessions: {
     chipDot:

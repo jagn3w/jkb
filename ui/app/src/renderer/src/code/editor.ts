@@ -20,6 +20,7 @@ import { go } from "@codemirror/legacy-modes/mode/go";
 import { shell } from "@codemirror/legacy-modes/mode/shell";
 import { toml } from "@codemirror/legacy-modes/mode/toml";
 import { MergeView, unifiedMergeView } from "@codemirror/merge";
+import { search, searchKeymap } from "@codemirror/search";
 import { EditorState, StateField, type Extension } from "@codemirror/state";
 import { EditorView, drawSelection, highlightSpecialChars, keymap, lineNumbers, showTooltip, tooltips, type Tooltip } from "@codemirror/view";
 import { defaultKeymap } from "@codemirror/commands";
@@ -119,6 +120,52 @@ export function askOnSelection(side: CodeSelection["side"], onAsk: (selection: C
 }
 
 /**
+ * CodeMirror's own search panel, themed from the tokens (the shell design, "Find is one bar in the top
+ * bar, over what the tab shows"): in a focused editor ⌘F / Ctrl+F opens it at the editor's top, and
+ * it searches the whole document, where the page's find sees only the lines on screen. It only
+ * selects: its replace controls are hidden, so a search never edits a document.
+ *
+ * CodeMirror's base theme draws the panel grey with gradient buttons under its light-theme class,
+ * and the app never tells CodeMirror it is dark; an editor theme is mounted after the base theme, so
+ * these rules of the same specificity win in both schemes.
+ */
+export const SEARCH_THEME_SPEC = {
+  "& .cm-panels": { backgroundColor: "var(--surface)", color: "var(--ink)" },
+  "& .cm-panels.cm-panels-top": { borderBottom: "var(--line-width) solid var(--line)" },
+  "& .cm-search": { fontFamily: "var(--font-ui)", fontSize: "var(--text-sm)", padding: "var(--space-1) var(--space-2)" },
+  "& .cm-search .cm-textfield": {
+    fontSize: "var(--text-sm)",
+    padding: "2px var(--space-1)",
+    backgroundColor: "var(--bg)",
+    color: "var(--ink)",
+    border: "var(--line-width) solid var(--line)",
+    borderRadius: "var(--radius)",
+    fontFamily: "var(--font-mono)",
+  },
+  "& .cm-search .cm-button": {
+    fontSize: "var(--text-sm)",
+    padding: "2px var(--space-2)",
+    backgroundImage: "none",
+    backgroundColor: "var(--surface)",
+    color: "var(--ink)",
+    border: "var(--line-width) solid var(--line)",
+    borderRadius: "var(--radius)",
+  },
+  "& .cm-search .cm-button:hover": { backgroundColor: "var(--surface-hover)" },
+  "& .cm-search label": { color: "var(--ink-muted)", fontSize: "var(--text-sm)" },
+  "& .cm-search button[name=close]": { color: "var(--ink-muted)" },
+  "& .cm-search [name=replace], & .cm-search [name=replaceAll], & .cm-search br": { display: "none" },
+  "& .cm-searchMatch": { backgroundColor: "var(--find-match)" },
+  "& .cm-searchMatch.cm-searchMatch-selected": { backgroundColor: "var(--find-current)", color: "var(--find-current-ink)" },
+  "& .cm-searchMatch-selected *": { color: "var(--find-current-ink)" },
+} as const;
+
+/** The search every editor in the app carries: the panel at the top, its keys, and its theme. */
+export function editorSearch(): Extension {
+  return [search({ top: true }), keymap.of(searchKeymap), EditorView.theme(SEARCH_THEME_SPEC)];
+}
+
+/**
  * What every editor in the Code tab is: read-only (the operator reads; agents write), with line
  * numbers, a selection that can be made and copied, drawn in the app's selection colour whether or
  * not *Ask* is offered, and the file type's colours. Its tooltips are kept inside the editor's pane
@@ -132,6 +179,7 @@ export function readOnly(path: string, label: string, side: CodeSelection["side"
     lineNumbers(),
     highlightSpecialChars(),
     drawSelection(),
+    editorSearch(),
     keymap.of(defaultKeymap),
     syntaxHighlighting(classHighlighter),
     languageFor(path),

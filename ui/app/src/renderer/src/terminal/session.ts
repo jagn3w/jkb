@@ -6,6 +6,7 @@
 // React has removed gives it up. Its size is its placement's (`geometry.ts`), never its own fit.
 
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
 import { Terminal, type ITheme } from "@xterm/xterm";
 
 import { FLOW, chunkWrite, type TerminalEnd, type TerminalEvent, type TerminalSpec } from "../../../shared/terminal";
@@ -53,6 +54,11 @@ export interface Placed {
 export class TerminalSession implements Member {
   readonly term: Terminal;
   private readonly fitAddon = new FitAddon();
+  /**
+   * Its find row's search over the scrollback. Without decorations: xterm 6 draws them through its
+   * proposed API, which stays off (`allowProposedApi`), so the row says found or not, without a count.
+   */
+  private readonly searchAddon = new SearchAddon();
   private readonly host: HTMLDivElement;
   private opened = false;
   private opening: Promise<void> | undefined;
@@ -80,6 +86,7 @@ export class TerminalSession implements Member {
       theme: themeFromTokens(),
     });
     this.term.loadAddon(this.fitAddon);
+    this.term.loadAddon(this.searchAddon);
     this.term.onData((data) => this.send(data));
     this.term.onResize(({ cols, rows }) => {
       const id = this.run.id;
@@ -231,6 +238,22 @@ export class TerminalSession implements Member {
   focus(wanted = true): void {
     this.focusWanted = wanted && !this.opened;
     if (wanted && this.opened && !this.disposed) this.term.focus();
+  }
+
+  /**
+   * Find `query` in the screen and scrollback, after the current match (`dir` 1) or before it (-1),
+   * and select it, scrolling to it. `incremental` while the query is typed, so the match grows in
+   * place. Answers whether one was found.
+   */
+  find(query: string, options: { readonly caseSensitive: boolean; readonly dir: 1 | -1; readonly incremental?: boolean }): boolean {
+    if (this.disposed || query === "") return false;
+    const o = { caseSensitive: options.caseSensitive, ...(options.incremental === true ? { incremental: true } : {}) };
+    return options.dir === 1 ? this.searchAddon.findNext(query, o) : this.searchAddon.findPrevious(query, o);
+  }
+
+  /** The find row closed: clear what it selected. */
+  endFind(): void {
+    if (!this.disposed) this.searchAddon.clearDecorations();
   }
 
   setTheme(theme: ITheme): void {

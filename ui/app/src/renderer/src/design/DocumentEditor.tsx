@@ -7,6 +7,7 @@ import * as Y from "yjs";
 
 import { stateRuns, type DesignDoc } from "@jkb/core";
 
+import { editorSearch } from "../code/editor";
 import { livePreview, refreshActions, selectionActions, setStateMap, spanStates } from "./editor";
 import type { DesignSession } from "./session";
 
@@ -75,6 +76,7 @@ export function DocumentEditor({
         doc: session.text.toString(),
         extensions: [
           keymap.of([...yUndoManagerKeymap, indentWithTab, ...defaultKeymap]),
+          editorSearch(),
           livePreview,
           spanStates,
           selectionActions(

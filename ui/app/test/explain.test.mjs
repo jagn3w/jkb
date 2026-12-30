@@ -152,6 +152,13 @@ test("every key the renderer asks explain.ts for exists", () => {
 /** Samples for the explanations that take facts; anything else is called with plain words. */
 const KINDS = [{ kind: "security", describe: "it touches security boundaries (credentials, the sandbox, the firewall, or who may land or publish branches)" }];
 const SAMPLES = {
+  "find.count": [[0, 0, false], [1, 0, false], [12, 3, false], [1, 1, false], [4, 4, false], [10000, 2, true]],
+  "find.field": [["⌘F", "Enter or ⌘G", "Shift+Enter or ⇧⌘G"], ["Ctrl+F", "Enter or F3", "Shift+Enter or Shift+F3"]],
+  "find.elsewhere": [[1, 0, "⌘F", "⌘F"], [0, 1, "Ctrl+F", "Ctrl+Shift+F"], [2, 3, "Ctrl+F", "Ctrl+Shift+F"]],
+  "find.terminalResult": [[true], [false]],
+  "find.prev": [["Shift+Enter or ⇧⌘G"]],
+  "find.next": [["Enter or F3"]],
+  "find.terminalField": [["Shift+Enter"]],
   "ask.suggested": [["design"], ["recent"]],
   "ask.state": [["working"], ["waiting"], ["idle"], ["unknown"]],
   "previews.group": [[null, null], ["jkb", null], ["jkb", "fix-parser"]],
