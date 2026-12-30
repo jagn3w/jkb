@@ -150,6 +150,7 @@ export const SERVED_OPS = [
   "exec.land.due",
   "exec.land.claim",
   "repo.protect",
+  "repo.scrub",
   "repo.land_profile",
   "repo.forge",
   "repo.forge.show",

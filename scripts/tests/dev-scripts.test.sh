@@ -3889,11 +3889,12 @@ EOF
 }
 
 # --- 33. both tiers run the personal-identifier scan, and a finding fails it ---------------------
-# check.sh's `personal identifiers` step runs scripts/scrub-scan.sh over the tree and the messages
-# since the merge-base, unscoped, in both tiers. Run for real in a planted repository (cargo is a
-# failing stub, as in case2): a planted stand-in address fails the step in each tier and is named by
-# path and kind only, and with it removed the step passes. The address is written in two pieces, so
-# this file is not itself a finding.
+# check.sh's `personal identifiers` step runs scripts/scrub-scan.sh over the tree, and the messages
+# and added lines since the merge-base, unscoped, in both tiers. Run for real in a planted repository
+# (cargo is a failing stub, as in case2): a planted stand-in address fails the step in each tier and
+# is named by path and kind only. A later commit removing it still fails, since the branch's commits
+# are published with the address in them; with the commit rewritten away the step passes. The
+# address is written in two pieces, so this file is not itself a finding.
 case33() {
     local h="$work/home33" r="$work/gate33" args out status bad="" addr="zed.qux""@""gmail.com"
     mkdir -p "$h/.cargo" "$work/bin33"
@@ -3922,10 +3923,18 @@ case33() {
     git_q -C "$r" rm -q docs/y.md && git_q -C "$r" commit -qm unplanted
     for args in "" "--fast --base main"; do
         _run33 "$args"
+        grep -qE '^FAIL  personal identifiers \(scripts/scrub-scan\.sh\)' <<<"$out" \
+            || bad="$bad [${args:-full}: a removal commit hid the address its parent added (status $status)]"
+        grep -qF "docs/y.md:1: email" <<<"$out" || bad="$bad [${args:-full}: the added line is not named]"
+        grep -qF "$addr" <<<"$out" && bad="$bad [${args:-full}: the gate printed the address]"
+    done
+    git_q -C "$r" reset -q --hard HEAD~2
+    for args in "" "--fast --base main"; do
+        _run33 "$args"
         grep -qE '^PASS  personal identifiers \(scripts/scrub-scan\.sh\)' <<<"$out" \
             || bad="$bad [${args:-full}: the step did not pass on a clean tree: $(grep -iE 'personal|scrub' <<<"$out" | tr '\n' '|')]"
     done
-    [ -z "$bad" ] && ok "both tiers run the personal-identifier scan, and a planted address fails it" \
+    [ -z "$bad" ] && ok "both tiers run the personal-identifier scan, and a planted address fails it, removed or not" \
         || fail "scrub step: check.sh" "$bad"
 }
 
