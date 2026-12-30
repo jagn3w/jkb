@@ -163,6 +163,12 @@ export const EXPLAIN = {
     branches:
       "This session's checkout was not read, and its tasks are on these branches. One of them is not the session's branch: a coordinator's tasks land one after another.",
     branch: "The git branch checked out where this session runs.",
+    /** The header's "lands on": where the session's open work lands. */
+    landsOn: (repo: string | null, branch: string) =>
+      `This session's open work lands on ${branch}${repo === null ? "" : ` in ${repo}`}: the staging branch its tasks were started onto. The branch its checkout is on is under Agents & rules.`,
+    landsOnMany: (n: number) =>
+      `This session's open tasks land on ${n} different staging branches. The Work tab shows each as its own lane. The branch its checkout is on is under Agents & rules.`,
+    checkout: "The git branch checked out where this session runs: where its files are, which is not where its work lands.",
     /** The branch, with when it was read: re-read on every refresh, and every 30 s for the session shown. */
     branchRead: (at: number, failed: boolean) =>
       failed
@@ -414,6 +420,69 @@ export const EXPLAIN = {
   },
 
   // ---- Sessions: Decisions, Agents and Settings -------------------------------------------------------
+  // ---- the Work floor: what is happening now, by repository and staging branch -------------------------
+  floor: {
+    intro:
+      "What is happening now: each repository's staging branches as lanes, their open tasks in the stage they are at, and who is on each. Finished work is a count, never a row. It reads again every few seconds while it is on screen.",
+    lane: (branch: string, onto: string) =>
+      `The staging branch ${branch}: work started onto it lands here first, and it lands on ${onto} in its turn. Its open tasks are in the column of the stage each is at.`,
+    trunk: (repo: string) => `${repo}'s trunk: what every lane of it lands on in the end. A lane that lands on another lane says which.`,
+    landsOn: "The lane this one lands on, when it is not the repository's trunk: its work goes on from there.",
+    stage: (stage: string) =>
+      stage === "design"
+        ? "Design: its design is being written or waits for approval. No code is written yet."
+        : stage === "waiting"
+          ? "Waiting: its design is approved and nobody builds it yet."
+          : stage === "building"
+            ? "Building: an implementer is writing its code, or it is claimed for that."
+            : stage === "review"
+              ? "Review: its code waits for, or is in, a review round."
+              : stage === "ready"
+                ? "Ready: reviewed clean and able to land on its staging branch."
+                : "Landing: its landing is queued or running now.",
+    landed:
+      "How many of this lane's tasks landed, and how many were cancelled, in the last 24 hours. Open it to list the newest that landed; a title opens that task.",
+    unbranched:
+      "Not on a branch yet: open tasks of this repository that record no staging branch to land on. They have no lane until a session starts them onto one.",
+    released:
+      "Released without finishing: tasks this session worked on that it no longer holds and no agent of it is on, still open. Someone else may take them up; nothing here releases or changes them.",
+    why: (why: "held" | "bound" | "launched") =>
+      why === "held"
+        ? "This session holds this task's claim."
+        : why === "bound"
+          ? "One of this session's agents is working on this task."
+          : "This session launched the work this task belongs to.",
+    verdict: (verdict: string, basis: string) =>
+      `${
+        verdict === "working"
+          ? "Working: active right now."
+          : verdict === "waiting_on_you"
+            ? "Waiting on you: it asked you something, or waits for you to allow a tool call."
+            : verdict === "quiet"
+              ? "Quiet: nothing has moved for between a minute and a half and half an hour. It may be thinking through a long step."
+              : verdict === "stuck"
+                ? "Stuck?: nothing has moved for over half an hour, and it still holds the task. Worth a look."
+                : verdict === "stopped"
+                  ? "Stopped: this agent has ended. A claim it left is held by nobody working; the coordinator can take it back."
+                  : verdict === "abandoned"
+                    ? "Abandoned: claimed by a session that has ended, so nobody is on it."
+                    : "Held, nobody on it: a live session holds the claim, and none of its agents works on it now."
+      } ${
+        basis === "tool_call"
+          ? "Read from the tool call it is running now."
+          : basis === "transcript"
+            ? "Read from whether its transcript is growing (its size and time only, never its content)."
+            : basis === "steps"
+              ? "Read from the steps jkb recorded only: whether its transcript grows could not be read, so a long step reads as quiet."
+              : "Read from who holds the task's claim."
+      }`,
+    /** A worker chip: its session's name, then its verdict and what it rests on. */
+    worker: (session: string, verdict: string, basis: string) => `${session}: ${EXPLAIN.floor.verdict(verdict, basis)}`,
+    busy: (secs: number) => `jkb is busy, so the floor is read less often for now: the next try is in ${secs} s. What is shown is the last reading.`,
+    list: "Everything this session holds as one list, branch by branch, with what landed: the view this tab had before the floor.",
+    floorView: "The floor: what this session's work is doing now, lane by lane.",
+  },
+
   agents: {
     toolCall: "← this agent is in a tool call right now.",
     finished:
@@ -1020,8 +1089,10 @@ export const EXPLAIN = {
 
   // ---- Board and List: the work manager's other views ------------------------------------------------
   board: {
-    view: (kind: "queue" | "plans" | "board" | "list") =>
-      kind === "plans"
+    view: (kind: "queue" | "plans" | "board" | "list" | "floor") =>
+      kind === "floor"
+        ? "What is happening now: each repository's staging branches as lanes, their open tasks by stage, and who is on each, read again every few seconds."
+        : kind === "plans"
         ? "Milestones: each goal of the repository's designs, in the queue's order, opened into its sprints (small, finishable batches of tasks, worked in order) and each sprint into its tasks: how far each sprint has got, and who is on it."
         : kind === "queue"
         ? "The order to work in: milestones and Open work tasks, ranked."

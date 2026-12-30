@@ -45,6 +45,7 @@ import {
 } from "../queue/queueView";
 import { queueFinished, stepsShown, type FinishedHidden } from "../queue/finished";
 import { rerankSpec } from "../queue/rerank";
+import { WorkFloor } from "../floor/WorkFloor";
 import { BoardPane, ViewSwitch, type WorkView } from "../queue/WorkViews";
 import { PhaseBarView } from "../sessions/TaskRows";
 import { useRecentRepo } from "../sessions/RecentRepo";
@@ -228,7 +229,8 @@ export function TasksTab(): React.JSX.Element {
         </label>
         {/* Straight after the Repository picker, the last control every view has: the button sits
             in the same place in all four views, before anything the Queue alone draws. */}
-        <ShowFinishedButton view={mode} shown={showFinished} held={held} onChange={setShowFinished} />
+        {/* The floor shows finished work as counts, so it has nothing to hide or show. */}
+        {mode !== "floor" && <ShowFinishedButton view={mode} shown={showFinished} held={held} onChange={setShowFinished} />}
         {mode === "queue" && (
           <Explained text={EXPLAIN.queue.what} className="muted">
             Claude proposes, you decide
@@ -294,7 +296,9 @@ export function TasksTab(): React.JSX.Element {
             {notice}
           </p>
         )}
-        {mode !== "queue" ? (
+        {mode === "floor" ? (
+          <WorkFloor ask={picked === EVERY ? {} : { repos: [picked] }} onOpen={(uid) => nav.openTimeline("task", uid)} emptyText="Nothing is open in a lane, and nothing landed in the last 24 hours." />
+        ) : mode !== "queue" ? (
           <BoardPane
             view={mode}
             repo={picked === EVERY ? undefined : picked}

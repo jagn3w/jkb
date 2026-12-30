@@ -50,6 +50,7 @@ import { TerminalArea } from "../sessions/TerminalArea";
 import { WorkPage } from "../sessions/WorkPage";
 import {
   branchWords,
+  landsOnWords,
   EMPTY_VIEW,
   fromWords,
   afterSessionAsk,
@@ -912,6 +913,7 @@ export function SessionsTab(): React.JSX.Element {
               )}
               {row !== undefined && page === "agents" && (
                 <div className="agents-page">
+                  <CheckoutLine card={card} place={place} />
                   <AgentsPage key={row.session} card={card} onTask={openWorkTask} />
                 </div>
               )}
@@ -1108,12 +1110,35 @@ export function RequestPage({
 }
 
 /**
- * The one fixed header line: name · role summary · branch · "N need you" in the alert colour, then
+ * The session's checkout, on Agents & rules: the branch its checkout is on as read (with when), else
+ * how many branches its claimed tasks are on. The header says where the work lands instead.
+ */
+function CheckoutLine({ card, place }: { readonly card: SessionCard | undefined; readonly place: PlaceRead | undefined }): React.JSX.Element | null {
+  const branch = card === undefined ? undefined : branchWords(card);
+  if (branch === undefined || card === undefined) return null;
+  const seen = placeOf(place);
+  return (
+    <p className="agents-checkout">
+      <Explained text={EXPLAIN.sessions.checkout}>Checkout</Explained>:{" "}
+      {card.branch !== null ? (
+        <Explained text={EXPLAIN.sessions.branchSeen(seen)}>
+          <code className="session-branch">{branch}</code>
+          {seen !== undefined && !seen.current && <span className="muted"> (last seen)</span>}
+        </Explained>
+      ) : (
+        <Explained text={EXPLAIN.sessions.branches}>{branch}</Explained>
+      )}
+    </p>
+  );
+}
+
+/**
+ * The one fixed header line: name · role summary · where its work lands · "N need you" in the alert colour, then
  * the `⋯` menu (*Rename*, *Shell here*, *Copy id*, *Settings…*, *End session…*), with the
  * autonomy switch's state on the line while it is on. The strategy's label opens Settings, the role
  * summary Agents, and the other-rules and approved counts Decisions, at their sections. Its height never changes, so it
- * can never change the terminal's rows from one session to the next. The branch is only what the
- * session's checkout says; without one, how many branches its tasks are on.
+ * can never change the terminal's rows from one session to the next. Where the work lands is the
+ * staging branch its open tasks were started onto; the checkout's own branch is on Agents & rules.
  */
 export function SessionHeader({
   row,
@@ -1130,7 +1155,6 @@ export function SessionHeader({
   onEnd,
   onRename,
   terminal,
-  place,
   defaultStrategy,
   listed,
 }: {
@@ -1181,7 +1205,8 @@ export function SessionHeader({
     setRenameError(undefined);
   }, [row.session]);
   const watch = card?.autonomy ?? null;
-  const branch = card === undefined ? undefined : branchWords(card);
+  // Where the session's work lands, not the branch its checkout is on: that is under Agents & rules.
+  const landsOn = card === undefined ? undefined : landsOnWords(card);
   const now = Date.now();
   const running = card === undefined ? [] : runningList(card);
   const lastAt = card === undefined ? null : lastActivity(card);
@@ -1193,7 +1218,6 @@ export function SessionHeader({
     runs: h.strategy === null ? null : strategyLabel(h.strategy.name),
     why: h.strategy === null ? (h.unreadable ?? "unknown") : h.strategy.from === "default" ? "the app default when it was claimed" : fromWords(h.strategy, row.session),
   }));
-  const seen = placeOf(place);
   const save = (text: string): void => {
     if (onRename === undefined) return;
     void onRename(text.trim()).then((refused) => {
@@ -1281,16 +1305,19 @@ export function SessionHeader({
             )}
           </>
         )}
-        {branch !== undefined && card !== undefined && (
+        {landsOn !== undefined && (
           <>
             <span className="sep">·</span>
-            {card.branch !== null ? (
-              <Explained text={EXPLAIN.sessions.branchSeen(seen)}>
-                <code className="session-branch">{branch}</code>
-                {seen !== undefined && !seen.current && <span className="muted"> (last seen)</span>}
+            {"branch" in landsOn ? (
+              <Explained text={EXPLAIN.sessions.landsOn(landsOn.repo, landsOn.branch)}>
+                lands on{" "}
+                <code className="session-lands-on">
+                  {landsOn.repo === null ? "" : `${landsOn.repo} · `}
+                  {landsOn.branch}
+                </code>
               </Explained>
             ) : (
-              <Explained text={EXPLAIN.sessions.branches}>{branch}</Explained>
+              <Explained text={EXPLAIN.sessions.landsOnMany(landsOn.branches)}>lands on {landsOn.branches} branches</Explained>
             )}
           </>
         )}

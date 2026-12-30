@@ -16,12 +16,12 @@ import { MoveConfirm, MoveMenu } from "./MoveConfirm";
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
 /** The work manager's views: the queue, the board and the list. */
-export const WORK_VIEWS = ["queue", "plans", "board", "list"] as const;
+export const WORK_VIEWS = ["queue", "plans", "board", "list", "floor"] as const;
 export type WorkView = (typeof WORK_VIEWS)[number];
 
-const LABEL: Readonly<Record<WorkView, string>> = { queue: "Queue", plans: "Milestones", board: "Board", list: "List" };
+const LABEL: Readonly<Record<WorkView, string>> = { queue: "Queue", plans: "Milestones", board: "Board", list: "List", floor: "Floor" };
 
-/** The switch at the top of the Tasks tab: Queue, Milestones, Board, List. The repository picker is shared. */
+/** The switch at the top of the Tasks tab: Queue, Milestones, Board, List, Floor. The repository picker is shared. */
 export function ViewSwitch({ view, onChange }: { readonly view: WorkView; readonly onChange: (v: WorkView) => void }): React.JSX.Element {
   return (
     <div className="view-switch" role="group" aria-label="View">

@@ -1,0 +1,148 @@
+/*
+ * The Work floor (floor/WorkFloor.tsx): a repository's trunk strip, its lanes (one per staging
+ * branch, a column per stage that holds work), and the loose sections under them.
+ */
+
+.floor-pane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.floor-busy {
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+.work-floor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.floor-repo {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+/* The trunk strip: the line every lane of the repository lands on in the end. */
+.floor-trunk {
+  margin: 0;
+  padding: var(--space-1) var(--space-2);
+  border-bottom: var(--line-width) solid var(--line);
+  font-size: var(--text-sm);
+  letter-spacing: var(--label-tracking);
+}
+
+.floor-repo-name {
+  font-weight: 600;
+}
+
+.floor-lane {
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: var(--space-2) var(--space-3);
+}
+
+.floor-lane-head {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.floor-stages {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(12rem, 1fr);
+  gap: var(--space-2);
+  overflow-x: auto;
+}
+
+.floor-stage-head {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: var(--label-tracking);
+  text-transform: uppercase;
+}
+
+.floor-cards {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.floor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-1) var(--space-2);
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+.floor-card-title {
+  text-align: left;
+  font-size: var(--text-sm);
+}
+
+.floor-card-meta {
+  font-size: var(--text-xs);
+}
+
+.floor-workers {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.floor-worker {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--text-xs);
+}
+
+.floor-worker[data-verdict="waiting_on_you"],
+.floor-worker[data-verdict="stuck"],
+.floor-worker[data-verdict="abandoned"] {
+  color: var(--alert);
+}
+
+.floor-worker[data-verdict="stopped"],
+.floor-worker[data-verdict="held_idle"],
+.floor-worker[data-verdict="quiet"] {
+  color: var(--ink-muted);
+}
+
+.floor-landed {
+  margin-top: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.floor-landed-list {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-4);
+}
+
+.floor-loose-head {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.work-view-switch {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-1);
+  margin: 0 0 var(--space-2);
+}

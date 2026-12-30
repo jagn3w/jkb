@@ -742,7 +742,9 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
     assert.match(out.header, /coordinator, <span class="explained" aria-describedby="[^"]+">1 implementer running<span id="[^"]+" class="explain-text" hidden="">Running now, most recently active first: implementer on Write the parser, in a tool call now\.[^<]*<\/span><\/span><\/button>/);
     assert.match(out.header, /<\/button>(?:<span class="sep">·<\/span><span class="explained muted"[^>]*>last activity [^<]+<span[^]*?<\/span><\/span>)?<span class="sep">·<\/span><span class="explained"[^>]*>design-reviewed<span/);
     assert.doesNotMatch(out.header, /NaN/);
-    assert.match(out.header, /<code class="session-branch">task\/parser<\/code>/, "the checkout's own branch");
+    // Where its work lands, never the checkout's own branch: that is on Agents & rules.
+    assert.match(out.header, /lands on <code class="session-lands-on">jkb · fleet\/x<\/code>/, "where the work lands");
+    assert.doesNotMatch(out.header, /session-branch|task\/parser/, "the checkout's branch is not in the header");
     assert.match(out.header, /<span class="needs-text"><span class="explained" tabindex="0" aria-describedby="[^"]+">2 need you/);
     assert.match(out.header, /needs your input/);
     assert.match(out.header, /aria-label="Session menu">⋯<\/button>/);
@@ -753,8 +755,8 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
     assert.doesNotMatch(out.header.replace(/ data-morph-land="session:[0-9a-f-]+"/, ""), new RegExp(S), "the uuid is under Copy id, not on the page");
     assert.match(out.named, /The name you gave this session/);
     assert.doesNotMatch(out.named, /Named after/);
-    // Without a reading of the checkout, never one task's branch: how many its claimed tasks are on.
-    assert.match(out.unread, /2 branches/);
+    // Without a reading of the checkout, the header is the same: it never names a task's own branch.
+    assert.match(out.unread, /lands on/);
     assert.doesNotMatch(out.unread, /task\/c|swarm-task\/g/);
     assert.doesNotMatch(out.unread, /need you/);
     // The sub-tab row, with a count or a dot.

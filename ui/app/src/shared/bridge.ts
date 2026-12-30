@@ -21,6 +21,8 @@ import type {
   ContainerResult,
   ContainerStatus,
   DesignAnnouncement,
+  Floor,
+  FloorAsk,
   GitPlace,
   Hello,
   OpRequest,
@@ -104,6 +106,10 @@ export const BRIDGE_CHANNELS = {
   appearanceChanged: "jkb:appearance:changed",
   /** main → renderer: *jkb ▸ Appearance…* was chosen with this window focused. */
   appearanceOpen: "jkb:appearance:open",
+  floorWatch: "jkb:floor:watch",
+  floorUnwatch: "jkb:floor:unwatch",
+  floorVisible: "jkb:floor:visible",
+  floorEvent: "jkb:floor:event",
 } as const;
 
 /**
@@ -270,6 +276,32 @@ export interface NotifyBridge {
   unsubscribe(): void;
   /** Hear every notify event for this window. Returns the unsubscribe. */
   onEvent(listener: (event: NotifyFeedEvent) => void): () => void;
+}
+
+/**
+ * What main tells a window about a floor it watches (`work.floor`), by the watch's key.
+ * - `floor`: the floor as it now is (sent only when it moved, and again when a busy daemon recovers).
+ * - `busy`: the daemon is busy; main backs off and tries again in `retry_in_ms`. Sent once a spell.
+ * - `error`: the read failed otherwise; main keeps trying.
+ */
+export type FloorFeedEvent =
+  | { readonly kind: "floor"; readonly key: string; readonly floor: Floor }
+  | { readonly kind: "busy"; readonly key: string; readonly retry_in_ms: number }
+  | { readonly kind: "error"; readonly key: string; readonly message: string };
+
+/**
+ * `window.jkb.floor`: the Work floor, read by main's one fetcher for the window — at most once each
+ * 5 s for each distinct ask, nothing while the window is hidden.
+ */
+export interface FloorBridge {
+  /** Watch the floor `ask` names; resolves to the key its events carry. */
+  watch(ask: FloorAsk): Promise<string>;
+  /** Stop one watch of `key`. */
+  unwatch(key: string): void;
+  /** Tell main whether this window is on screen. */
+  visible(visible: boolean): void;
+  /** Hear every floor event for this window. Returns the unsubscribe. */
+  onEvent(listener: (event: FloorFeedEvent) => void): () => void;
 }
 
 /** `window.jkb.sessions`: what the Sessions tab needs of the host beyond the op set (D53.9). */
@@ -618,6 +650,8 @@ export interface JkbBridge {
   readonly code: CodeBridge;
   /** The app's own preferences. */
   readonly appearance: AppearanceBridge;
+  /** The Work floor. */
+  readonly floor: FloorBridge;
 }
 
 /** A directory entry, as the file tree shows it. A link says where it leads, and is never listed through. */

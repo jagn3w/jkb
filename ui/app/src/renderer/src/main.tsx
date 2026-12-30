@@ -16,6 +16,7 @@ import "./styles/code.css";
 import "./styles/queue.css";
 import "./styles/board.css";
 import "./styles/morph.css";
+import "./styles/floor.css";
 
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";

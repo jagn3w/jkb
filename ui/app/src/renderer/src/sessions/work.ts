@@ -1245,6 +1245,22 @@ export function branchWords(card: Pick<SessionCard, "branch" | "holds">): string
   return named.size === 0 ? undefined : named.size === 1 ? "1 branch" : `${named.size} branches`;
 }
 
+/**
+ * What the header says of where the session's work lands: the staging branch its open tasks were
+ * started onto (with their repository), or how many different ones; nothing when none records one.
+ * Its open tasks are those it holds or an agent of it is on, not an earlier run's and not finished.
+ */
+export function landsOnWords(card: Pick<SessionCard, "repo" | "holds">): { readonly repo: string | null; readonly branch: string } | { readonly branches: number } | undefined {
+  const onto = new Set(
+    card.holds
+      .filter((h) => !h.earlier && (h.claimed || h.bound_agents.length > 0) && h.status !== "done" && h.status !== "cancelled" && h.onto !== null)
+      .map((h) => h.onto as string),
+  );
+  if (onto.size === 0) return undefined;
+  if (onto.size === 1) return { repo: card.repo, branch: [...onto][0] as string };
+  return { branches: onto.size };
+}
+
 // ---- the staging frame -----------------------------------------------------------------------------
 
 /**

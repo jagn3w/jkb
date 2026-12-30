@@ -1,0 +1,132 @@
+//! The Work floor drawn (floor/WorkFloor.tsx, floor/Lane.tsx, floor/floor.ts): a trunk strip and a
+//! lane per staging branch, a column per stage that holds work, each agent's verdict in words,
+//! finished work as a count that never draws a row until opened, the two loose sections, and the
+//! session's Work sub-tab showing the floor with "Everything as a list" beside it.
+//
+// Bundled with esbuild, as in work-live-state.test.mjs.
+
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import * as path from "node:path";
+import test from "node:test";
+
+import * as esbuild from "esbuild";
+
+import { bundleDir } from "./bundle-dir.mjs";
+
+const here = import.meta.dirname;
+const { dir: work, guard } = bundleDir("jkb-app-work-floor-");
+const require = createRequire(import.meta.url);
+const renderer = path.join(here, "..", "src", "renderer", "src");
+
+const load = guard(async (entry) => {
+  const outfile = path.join(work, `${path.basename(entry)}.cjs`);
+  await esbuild.build({ entryPoints: [entry], bundle: true, format: "cjs", platform: "node", outfile, logLevel: "silent" });
+  return require(outfile);
+});
+const bundle = guard(async (name, contents) => {
+  const outfile = path.join(work, `${name}.cjs`);
+  await esbuild.build({ stdin: { contents, resolveDir: renderer, loader: "tsx" }, bundle: true, format: "cjs", platform: "node", jsx: "automatic", outfile, logLevel: "silent" });
+  return require(outfile);
+});
+
+const fl = await load(path.join(renderer, "floor", "floor.ts"));
+const { renderFloor } = await bundle(
+  "floor-view",
+  `import { renderToString } from "react-dom/server";
+   import { FloorView } from "./floor/WorkFloor";
+   export const renderFloor = (floor) => renderToString(<FloorView floor={floor} onOpen={() => {}} emptyText="EMPTY" />);`,
+);
+const { renderPage } = await bundle(
+  "work-page-floor",
+  `import { renderToString } from "react-dom/server";
+   import { WorkPage } from "./sessions/WorkPage";
+   export const renderPage = (card, floor) => renderToString(<WorkPage card={card} floor={floor} selected={undefined} onSelect={() => {}} onDesign={() => {}} onTimeline={() => {}} />);`,
+);
+
+const NOW = 1_800_000_000_000;
+const M = 60_000;
+const worker = (verdict, over = {}) => ({ session: "s", session_name: "Coordinator", agent_id: "a1", agent_type: "implementer", role: "implementer", verdict, basis: "transcript", since_ms: NOW - 3 * M, ...over });
+const card = (uid, stage, workers = [], over = {}) => ({ uid, title: `Task ${uid}`, stage, stage_since_ms: NOW - 20 * M, why_here: null, group: "g", branch: null, status: "open", workers, ...over });
+const stages = (over = {}) => ({ design: [], waiting: [], building: [], review: [], ready: [], landing: [], ...over });
+const lane = (repo, branch, over = {}) => ({ repo, branch, onto_lane: null, stages: stages(), landed_24h: 0, cancelled_24h: 0, landed_recent: [], sessions: [], newest_ms: NOW, ...over });
+const floor = () => ({
+  seq: "c1.p1.t0.b1",
+  now_ms: NOW,
+  repos: [
+    {
+      repo: "repo-a",
+      lanes: [
+        lane("repo-a", "fleet/deps", {
+          stages: stages({ building: [card("t1", "building", [worker("working")])], review: [card("t2", "review", [worker("stuck", { role: "reviewer", basis: "steps" })])] }),
+          landed_24h: 3,
+          cancelled_24h: 1,
+          landed_recent: [{ uid: "t9", title: "Shipped thing" }],
+        }),
+        lane("repo-a", "fleet/next", { onto_lane: { repo: "repo-a", branch: "fleet/deps" }, stages: stages({ design: [card("t3", "design")] }), newest_ms: NOW - 60 * M }),
+      ],
+      unbranched: [card("t4", "waiting")],
+      released: [card("t5", "building", [worker("abandoned", { basis: "claim", agent_id: null, role: null, agent_type: null })])],
+    },
+    { repo: "repo-b", lanes: [lane("repo-b", "fleet/deps", { stages: stages({ ready: [card("t6", "ready")] }) })], unbranched: [], released: [] },
+  ],
+});
+const text = (html) => html.replaceAll("<!-- -->", "").replace(/<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span>/g, "");
+
+test("a lane per repository and staging branch, its columns only the stages that hold work", () => {
+  const html = text(renderFloor(floor()));
+  assert.match(html, /aria-label="Repository repo-a"/);
+  assert.match(html, /aria-label="Repository repo-b"/);
+  assert.equal((html.match(/aria-label="Lane fleet\/deps"/g) ?? []).length, 2, "one fleet/deps lane in each repository");
+  const deps = html.slice(html.indexOf('aria-label="Lane fleet/deps"'), html.indexOf('aria-label="Lane fleet/next"'));
+  assert.match(deps, /aria-label="Building"/);
+  assert.match(deps, /aria-label="Review"/);
+  assert.doesNotMatch(deps, /aria-label="Design"|aria-label="Landing"/, "an empty stage draws no column");
+  assert.match(html, /fleet\/next<\/code>[\s\S]*?→ [\s\S]*?fleet\/deps/, "a lane that lands on another says which");
+  assert.match(html, /fleet\/deps<\/code>[\s\S]*?→ trunk/);
+});
+
+test("each agent's verdict is in words, and finished work is a count, its titles only when opened", () => {
+  const html = text(renderFloor(floor()));
+  assert.match(html, /implementer · working 3m/);
+  assert.match(html, /reviewer · stuck\? 3m/);
+  assert.match(html, /session · abandoned/);
+  assert.match(html, /<details class="floor-landed"><summary>[\s\S]*?3 landed in 24 h · 1 cancelled/);
+  assert.doesNotMatch(html, /<details class="floor-landed" open/, "folded: the count first");
+  assert.doesNotMatch(html, /data-task="t9"/, "a landed task is never a card");
+});
+
+test("the loose sections: not on a branch yet, and released without finishing", () => {
+  const html = text(renderFloor(floor()));
+  assert.match(html, /aria-label="Not on a branch yet"[\s\S]*?data-task="t4"/);
+  assert.match(html, /aria-label="Released without finishing"[\s\S]*?data-task="t5"/);
+});
+
+test("an empty floor says so", () => {
+  assert.match(renderFloor({ seq: "x", now_ms: NOW, repos: [] }), /EMPTY/);
+});
+
+test("the words are the design's", () => {
+  assert.deepEqual(Object.values(fl.STAGE_WORDS), ["Design", "Waiting", "Building", "Review", "Ready", "Landing"]);
+  assert.equal(fl.VERDICT_WORDS.held_idle, "held, nobody on it");
+  assert.equal(fl.finishedWords({ landed_24h: 0, cancelled_24h: 0 }), "");
+  assert.deepEqual(
+    fl.workersInOrder({ workers: [worker("working"), worker("waiting_on_you"), worker("stopped")] }).map((w) => w.verdict),
+    ["waiting_on_you", "working", "stopped"],
+    "the one most in need of a look first",
+  );
+});
+
+test("the session's Work sub-tab shows its floor, with Everything as a list beside it", () => {
+  const sessionCard = {
+    summary: { session: "s" },
+    holds: [],
+    agents: [],
+    branch: null,
+    repo: "repo-a",
+  };
+  const html = text(renderPage(sessionCard, floor()));
+  assert.match(html, /aria-pressed="true"[^>]*>Floor</);
+  assert.match(html, /aria-pressed="false"[^>]*>Everything as a list</);
+  assert.match(html, /aria-label="Lane fleet\/deps"/);
+});

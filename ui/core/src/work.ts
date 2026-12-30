@@ -172,3 +172,186 @@ export function decodeInFlight(v: unknown): InFlight | undefined {
   if (active === undefined || claimed === undefined || sessions === undefined || !Array.isArray(waiting) || !waiting.every(isStr)) return undefined;
   return { active, claimed, waiting: waiting as string[], sessions };
 }
+
+// ---- the Work floor (`work.floor`, `jkb_core::work_floor`) ------------------------------------------
+
+/** `jkb_core::work_floor::Stage`, in the order a lane draws its columns. */
+export const FLOOR_STAGES = ["design", "waiting", "building", "review", "ready", "landing"] as const;
+export type FloorStage = (typeof FLOOR_STAGES)[number];
+
+/** `jkb_core::work_floor::Verdict`: what an agent on a card is doing, from four signals. */
+export const FLOOR_VERDICTS = ["working", "waiting_on_you", "quiet", "stuck", "stopped", "abandoned", "held_idle"] as const;
+export type FloorVerdict = (typeof FLOOR_VERDICTS)[number];
+
+/** `jkb_core::work_floor::Basis`: which signal the verdict rests on. */
+export const FLOOR_BASES = ["tool_call", "transcript", "steps", "claim"] as const;
+export type FloorBasis = (typeof FLOOR_BASES)[number];
+
+/** `jkb_core::work_floor::WhyHere`: why a card is on a session's floor. */
+export const WHY_HERE = ["held", "bound", "launched"] as const;
+export type WhyHere = (typeof WHY_HERE)[number];
+
+/** `jkb_core::work_floor::FloorWorker`. */
+export interface FloorWorker {
+  readonly session: string;
+  readonly session_name: string;
+  readonly agent_id: string | null;
+  readonly agent_type: string | null;
+  readonly role: string | null;
+  readonly verdict: FloorVerdict;
+  readonly basis: FloorBasis;
+  readonly since_ms: number | null;
+}
+
+/** `jkb_core::work_floor::Card`: one open task on the floor. */
+export interface FloorCard {
+  readonly uid: string;
+  readonly title: string;
+  readonly stage: FloorStage;
+  readonly stage_since_ms: number | null;
+  readonly why_here: WhyHere | null;
+  readonly group: string;
+  readonly branch: string | null;
+  readonly status: string;
+  readonly workers: readonly FloorWorker[];
+}
+
+/** `jkb_core::work_floor::LaneRef`. */
+export interface LaneRef {
+  readonly repo: string;
+  readonly branch: string;
+}
+
+/** `jkb_core::work_floor::Finished`. */
+export interface FloorFinished {
+  readonly uid: string;
+  readonly title: string;
+}
+
+/** `jkb_core::work_floor::Lane`: one repository's staging branch. */
+export interface FloorLane {
+  readonly repo: string;
+  readonly branch: string;
+  readonly onto_lane: LaneRef | null;
+  readonly stages: Readonly<Record<FloorStage, readonly FloorCard[]>>;
+  readonly landed_24h: number;
+  readonly cancelled_24h: number;
+  readonly landed_recent: readonly FloorFinished[];
+  readonly sessions: readonly string[];
+  readonly newest_ms: number | null;
+}
+
+/** `jkb_core::work_floor::RepoFloor`. */
+export interface RepoFloor {
+  readonly repo: string;
+  readonly lanes: readonly FloorLane[];
+  readonly unbranched: readonly FloorCard[];
+  readonly released: readonly FloorCard[];
+}
+
+/** `jkb_core::work_floor::Floor`. */
+export interface Floor {
+  readonly seq: string;
+  readonly now_ms: number;
+  readonly repos: readonly RepoFloor[];
+}
+
+/** `jkb_core::work_floor::FloorAnswer`: the floor, or that it has not moved since `seq`. */
+export type FloorAnswer = { readonly kind: "floor"; readonly floor: Floor } | { readonly kind: "unchanged"; readonly seq: string };
+
+/** `jkb_core::work_floor::FloorAsk`. */
+export interface FloorAsk {
+  readonly repos?: readonly string[];
+  readonly session?: string;
+}
+
+const oneOf =
+  <T extends string>(words: readonly T[]) =>
+  (v: unknown): v is T =>
+    typeof v === "string" && (words as readonly string[]).includes(v);
+const isStage = oneOf(FLOOR_STAGES);
+const isVerdict = oneOf(FLOOR_VERDICTS);
+const isBasis = oneOf(FLOOR_BASES);
+const isWhy = oneOf(WHY_HERE);
+
+/** Every element decoded, or `undefined` when any is malformed (or `v` is no array). */
+function every<T>(v: unknown, one: (x: unknown) => T | undefined): readonly T[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: T[] = [];
+  for (const x of v) {
+    const d = one(x);
+    if (d === undefined) return undefined;
+    out.push(d);
+  }
+  return out;
+}
+
+function decodeFloorWorker(v: unknown): FloorWorker | undefined {
+  if (!isObject(v) || !isStr(v["session"]) || !isStr(v["session_name"]) || !isVerdict(v["verdict"]) || !isBasis(v["basis"])) return undefined;
+  const agent_id = optStr(v["agent_id"]);
+  const agent_type = optStr(v["agent_type"]);
+  const role = optStr(v["role"]);
+  const since_ms = optNum(v["since_ms"]);
+  if (agent_id === undefined || agent_type === undefined || role === undefined || since_ms === undefined) return undefined;
+  return { session: v["session"], session_name: v["session_name"], agent_id, agent_type, role, verdict: v["verdict"], basis: v["basis"], since_ms };
+}
+
+function decodeCard(v: unknown): FloorCard | undefined {
+  if (!isObject(v) || !isStr(v["uid"]) || !isStr(v["title"]) || !isStage(v["stage"]) || !isStr(v["group"]) || !isStr(v["status"])) return undefined;
+  const stage_since_ms = optNum(v["stage_since_ms"]);
+  const branch = optStr(v["branch"]);
+  const why = v["why_here"];
+  const why_here = why === null || why === undefined ? null : isWhy(why) ? why : undefined;
+  const workers = every(v["workers"] ?? [], decodeFloorWorker);
+  if (stage_since_ms === undefined || branch === undefined || why_here === undefined || workers === undefined) return undefined;
+  return { uid: v["uid"], title: v["title"], stage: v["stage"], stage_since_ms, why_here, group: v["group"], branch, status: v["status"], workers };
+}
+
+function decodeLane(v: unknown): FloorLane | undefined {
+  if (!isObject(v) || !isStr(v["repo"]) || !isStr(v["branch"]) || !isObject(v["stages"])) return undefined;
+  if (!isCount(v["landed_24h"]) || !isCount(v["cancelled_24h"])) return undefined;
+  const o = v["onto_lane"];
+  let onto_lane: LaneRef | null = null;
+  if (o !== null && o !== undefined) {
+    if (!isObject(o) || !isStr(o["repo"]) || !isStr(o["branch"])) return undefined;
+    onto_lane = { repo: o["repo"], branch: o["branch"] };
+  }
+  const raw = v["stages"];
+  const stages = {} as Record<FloorStage, readonly FloorCard[]>;
+  for (const s of FLOOR_STAGES) {
+    const cards = every(raw[s] ?? [], decodeCard);
+    if (cards === undefined) return undefined;
+    stages[s] = cards;
+  }
+  const landed_recent = every(v["landed_recent"] ?? [], (x) => (isObject(x) && isStr(x["uid"]) && isStr(x["title"]) ? { uid: x["uid"], title: x["title"] } : undefined));
+  const sessions = every(v["sessions"] ?? [], (x) => (isStr(x) ? x : undefined));
+  const newest_ms = optNum(v["newest_ms"]);
+  if (landed_recent === undefined || sessions === undefined || newest_ms === undefined) return undefined;
+  return { repo: v["repo"], branch: v["branch"], onto_lane, stages, landed_24h: v["landed_24h"], cancelled_24h: v["cancelled_24h"], landed_recent, sessions, newest_ms };
+}
+
+function decodeRepoFloor(v: unknown): RepoFloor | undefined {
+  if (!isObject(v) || !isStr(v["repo"])) return undefined;
+  const lanes = every(v["lanes"] ?? [], decodeLane);
+  const unbranched = every(v["unbranched"] ?? [], decodeCard);
+  const released = every(v["released"] ?? [], decodeCard);
+  if (lanes === undefined || unbranched === undefined || released === undefined) return undefined;
+  return { repo: v["repo"], lanes, unbranched, released };
+}
+
+/**
+ * A `work.floor` answer's `floor` field, checked: the floor, or `{unchanged: seq}`; `undefined` when
+ * malformed (an unknown stage or verdict included, so a newer daemon's word is never drawn as another).
+ */
+export function decodeFloorAnswer(v: unknown): FloorAnswer | undefined {
+  if (!isObject(v)) return undefined;
+  if (isStr(v["unchanged"]) && v["repos"] === undefined) return { kind: "unchanged", seq: v["unchanged"] };
+  if (!isStr(v["seq"]) || typeof v["now_ms"] !== "number") return undefined;
+  const repos = every(v["repos"] ?? [], decodeRepoFloor);
+  return repos === undefined ? undefined : { kind: "floor", floor: { seq: v["seq"], now_ms: v["now_ms"], repos } };
+}
+
+/** Every card on a lane, in stage order. */
+export function laneCards(lane: FloorLane): readonly FloorCard[] {
+  return FLOOR_STAGES.flatMap((s) => lane.stages[s]);
+}

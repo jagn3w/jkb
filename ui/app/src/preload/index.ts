@@ -6,7 +6,7 @@
 
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
 
-import { BRIDGE_CHANNELS, type Appearance, type DesignFeedEvent, type ExecFeedEvent, type JkbBridge, type NotifyFeedEvent, type SweepAnswer } from "../shared/bridge";
+import { BRIDGE_CHANNELS, type Appearance, type DesignFeedEvent, type ExecFeedEvent, type FloorFeedEvent, type JkbBridge, type NotifyFeedEvent, type SweepAnswer } from "../shared/bridge";
 import type { ContainerRunEvent } from "../shared/containerRun";
 import type { Forward } from "../shared/preview";
 import type { TerminalEvent } from "../shared/terminal";
@@ -125,6 +125,18 @@ const bridge: JkbBridge = {
     changes: (dir, base) => ipcRenderer.invoke(BRIDGE_CHANNELS.codeChanges, dir, base),
     file: (dir, path, oldPath, base) => ipcRenderer.invoke(BRIDGE_CHANNELS.codeFile, dir, path, oldPath, base),
     branches: (dir, branches, refresh) => ipcRenderer.invoke(BRIDGE_CHANNELS.codeBranches, dir, branches, refresh),
+  },
+  floor: {
+    watch: (ask) => ipcRenderer.invoke(BRIDGE_CHANNELS.floorWatch, ask),
+    unwatch: (key) => ipcRenderer.send(BRIDGE_CHANNELS.floorUnwatch, key),
+    visible: (visible) => ipcRenderer.send(BRIDGE_CHANNELS.floorVisible, visible),
+    onEvent: (listener) => {
+      const handler = (_event: IpcRendererEvent, payload: FloorFeedEvent): void => listener(payload);
+      ipcRenderer.on(BRIDGE_CHANNELS.floorEvent, handler);
+      return () => {
+        ipcRenderer.removeListener(BRIDGE_CHANNELS.floorEvent, handler);
+      };
+    },
   },
   appearance: {
     get: () => ipcRenderer.invoke(BRIDGE_CHANNELS.appearanceGet),
