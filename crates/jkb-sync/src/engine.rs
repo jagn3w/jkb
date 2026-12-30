@@ -390,7 +390,7 @@ pub struct FlaggedJudgements {
 ///   its check's error) differs from `judged`'s record of the last time. Its remedy is a database write
 ///   (`jkb task place … --home` after an undo dropped a placement), so skipping it outright left the flag
 ///   standing after the user did what it said; reconciling it every time re-flagged it every pass.
-/// - `Conflicted`, `Quarantined`: left to a disk change or a full sync, whose remedies are on disk.
+/// - `Conflicted`: left to a disk change or a full sync, whose remedy is on disk.
 ///
 /// A `Settled` file whose check fails is judged like a flagged one, so the reconcile records the failure
 /// against it once, rather than the pass ending before the files after it.
@@ -495,15 +495,10 @@ fn judge_kb_side(conn: &Connection, ctx: &Ctx, path: &Path) -> KbSide {
         Ok(journal) => journal,
         Err(e) => return KbSide::Flagged(key(Err(e.into()))),
     };
-    let state = FileState::from_journal(
-        journal.as_ref().map(|j| j.status.as_str()),
-        journal
-            .as_ref()
-            .is_some_and(|j| j.quarantine_blob_hash.is_some()),
-    );
+    let state = FileState::from_journal(journal.as_ref().map(|j| j.status.as_str()));
     match state {
         FileState::Untracked => KbSide::Changed(key(render())),
-        FileState::Conflicted | FileState::Quarantined => KbSide::Unchanged,
+        FileState::Conflicted => KbSide::Unchanged,
         FileState::Blocked => KbSide::Flagged(key(render())),
         FileState::Settled => match render() {
             Ok(rendered)
@@ -542,9 +537,12 @@ fn reconcile_all(db: &Db, ctx: &Ctx, paths: Vec<PathBuf>) -> Result<SyncReport> 
         // never garbage-collected… the store is a complete history of every synced file").
         //
         // Placed here rather than at a `write_file` call site for two reasons the previous
-        // hand-placed version got wrong. There are FOUR sites that overwrite a synced file
+        // hand-placed version got wrong. There were FOUR sites that overwrote a synced file
         // (`Normalized`, `finish_import`, `finish_export`, the merge arm) and only one carried
-        // the rule, so three could destroy bytes no blob held. And the one that did carry it
+        // the rule, so three could destroy bytes no blob held. Three remain: the merge arm
+        // (`three_way_resolve`'s `Merged`) now settles a converged file without writing it, and
+        // a conflict it hands on is written by `finish_import` or `finish_export`. A site added
+        // later is covered here without remembering the rule. And the one that did carry it
         // ran inside the reconcile's transaction, so a later failure rolled the archive back
         // while the file stayed overwritten — losing exactly the bytes it existed to keep.
         // A settled file — bytes equal to the journal's archived base — costs one hash and one
@@ -1809,7 +1807,7 @@ fn mark_ok(
 ///
 /// The **one** place `sync_state.status` gets a value. It had four hand-written spellings, and
 /// two of them were the same string for two different states — a quarantine and a blocked write
-/// are both `needs_attention`, and `Outcome::Refused`'s own doc warns that the reason "must be
+/// were both `needs_attention`, and `Outcome::Refused`'s own doc warns that the reason "must be
 /// read rather than assumed". The state set says which; this maps it back to the column.
 ///
 /// # Errors
@@ -1817,11 +1815,7 @@ fn mark_ok(
 /// declare from this file's current state.
 fn journal_status(conn: &Connection, bare_uri: &str, event: FileEvent) -> Result<&'static str> {
     let row = sync_state::get(conn, bare_uri)?;
-    let from = FileState::from_journal(
-        row.as_ref().map(|r| r.status.as_str()),
-        row.as_ref()
-            .is_some_and(|r| r.quarantine_blob_hash.is_some()),
-    );
+    let from = FileState::from_journal(row.as_ref().map(|r| r.status.as_str()));
     crate::lifecycle::status_for(from, event)
         .map_err(|e| Error::Types(TypeError::Validation(format!("{bare_uri}: {e}"))))
 }

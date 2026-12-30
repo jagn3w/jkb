@@ -8,8 +8,7 @@
 //! in its own transaction.
 //!
 //! Each write goes through the task-write rules of stage 6.2 (`task_write`): under `jkb serve`'s
-//! [`FileRoots`] a task filed outside the container's view is refused, and every write is held to its
-//! `tasks.md` line's round trip.
+//! [`FileRoots`] a task filed outside the container's view is refused.
 //!
 //! The logic was the CLI's (`swap_claim`, the start and abandon transactions, `tasks_by_branch`,
 //! `stored_gate`); it lives here now so the host CLI, which serves these ops in-process, and the
@@ -423,9 +422,9 @@ pub struct TakeAsk {
 /// holding the task for ever (stage-2 review, round 3).
 ///
 /// **The location is judged here and written later** ([`locate`], once the worktree exists). Every
-/// refusal of it — a malformed place, a line the task's `tasks.md` could not read back with it —
-/// comes now, while there is nothing to undo: the facets are written for trial inside a savepoint,
-/// the line is checked, and the trial is rolled back. Written for real here, a run that then failed
+/// refusal of it — a malformed place, a facet write the store refuses — comes now, while there is
+/// nothing to undo: the facets are written for trial inside a savepoint, and the trial is rolled
+/// back whether or not they were accepted. Written for real here, a run that then failed
 /// its git work left the task pointing at a branch nobody made and unlinked from the one it had
 /// (stage-2 review, round 2); refused only after the worktree was made, it left a claim on a
 /// checkout no verb could find its task from (round 1).

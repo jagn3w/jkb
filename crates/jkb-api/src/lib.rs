@@ -648,12 +648,13 @@ pub enum Request {
         /// The namespace.
         ns: String,
     },
-    /// Bind a task to `managed:` storage, or to a file.
+    /// Bind a task to `managed:` storage.
     #[serde(rename = "task.bind")]
     TaskBind {
         /// A task uid or bare slug.
         uid: String,
-        /// The file uri; `managed:` when absent.
+        /// A file uri. Binding a task to a file was the retired `tasks` serializer's, so any value is
+        /// refused, naming the retirement; kept on the wire for a client one build older.
         #[serde(default)]
         sync: Option<String>,
     },

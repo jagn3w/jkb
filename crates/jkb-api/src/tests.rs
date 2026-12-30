@@ -3058,25 +3058,45 @@ fn a_rooted_backend_neither_files_a_new_task_nor_binds_one_outside_its_roots() {
         };
         assert_eq!(added.binding, None, "{text}: {added:?}");
     }
-    // A file binding is refused through a rooted backend whatever the file: the design refuses a row
-    // choosing a host file for sync, under the root or not.
-    for uri in [
-        "file:///Users/u/repos/in/tasks.md#x",
-        "file:///Users/u/.ssh/tasks.md#x",
-    ] {
-        let e = call(
-            &b,
-            json!({ "op": "task.bind", "uid": managed, "sync": uri }),
-        )
-        .unwrap_err();
-        assert_eq!(e.code, ErrorCode::Forbidden, "{uri}: {e:?}");
+    // A file binding is refused whatever the file and whichever backend, the unrooted host's too:
+    // binding a task to a file was the retired `tasks` serializer's, so the refusal names the
+    // retirement — never a command to run instead (it once named `jkb task bind --sync`, which no
+    // longer exists).
+    let host = LocalBackend::new(db.clone());
+    for backend in [&b, &host] {
+        for uri in [
+            "file:///Users/u/repos/in/tasks.md#x",
+            "file:///Users/u/.ssh/tasks.md#x",
+            "file:///Users/u/repos/in/notes.md",
+        ] {
+            let e = call(
+                backend,
+                json!({ "op": "task.bind", "uid": managed, "sync": uri }),
+            )
+            .unwrap_err();
+            assert_eq!(e.code, ErrorCode::Invalid, "{uri}: {e:?}");
+            assert!(
+                e.message
+                    .starts_with("task.bind's sync: the tasks serializer was retired 2026-12-24 (")
+                    && e.message.ends_with("; a task is always managed in jkb")
+                    && !e.message.contains("--sync"),
+                "{uri}: {e:?}"
+            );
+        }
     }
-    let host = LocalBackend::new(db);
-    call(
-        &host,
-        json!({ "op": "task.bind", "uid": managed, "sync": "file:///Users/u/repos/in/tasks.md#y" }),
-    )
-    .unwrap();
+    // Nothing was bound: the task is still `managed:`.
+    let uid = managed.clone();
+    let bound = db
+        .read(move |c| {
+            let id = jkb_core::task::resolve_ref(c, &uid)?.unwrap();
+            jkb_core::binding::get(c, id)
+        })
+        .unwrap();
+    assert_eq!(bound.map(|b| b.uri).as_deref(), Some("managed:"));
+    // Binding to `managed:` is still served by both.
+    for backend in [&b, &host] {
+        call(backend, json!({ "op": "task.bind", "uid": managed })).unwrap();
+    }
     let _ = inside;
 }
 

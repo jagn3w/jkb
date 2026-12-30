@@ -5,9 +5,9 @@
 //! Every write is pure database work, but one kind of database write is not contained by the database
 //! (design r3.2 H4): a task **bound to a file** is written back to that file by the host's `jkb sync
 //! --watch`. So a backend given [`FileRoots`] — what `jkb serve` gives its clients — refuses any write
-//! to a task whose binding is a file outside those roots, refuses creating a task bound to one, and
-//! refuses binding a task to a file at all. The host CLI's backend has no roots and is refused
-//! nothing.
+//! to a task whose binding is a file outside those roots. Creating a task bound to a file, or binding
+//! one to a file, is refused on every backend: that was the retired `tasks` serializer's, and tasks
+//! are managed in jkb only. The host CLI's backend has no roots and is refused nothing else.
 //!
 //! Not in the set, on purpose: the session verbs, whose database steps are their own ops
 //! ([`crate::sessions`]), `task reclaim` (it probes whether owners' processes are alive, which only their host can
@@ -19,7 +19,7 @@ use jkb_core::lifecycle;
 use jkb_core::location::{self, BranchWrite};
 use jkb_core::transition;
 use jkb_core::{binding, claim, edge, item, ns, placement, tag, task};
-use jkb_types::{EdgeType, ItemId, PlacementRole, SyncMode};
+use jkb_types::{EdgeType, ItemId, PlacementRole};
 use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 
@@ -600,23 +600,29 @@ fn settle_home(
 /// asked for the retired `tasks` serializer's file, so it is refused, naming the retirement.
 fn file_new_task(ask: &AddAsk) -> Result<Option<String>, ApiError> {
     if ask.sync {
-        // Named from the one table of retired serializers, never spelled here.
-        let retired = jkb_core::mount::RETIRED_SERIALIZERS
-            .iter()
-            .map(|r| {
-                format!(
-                    "the {} serializer was retired {} ({})",
-                    r.name, r.since, r.why
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(ApiError::with_code(
-            ErrorCode::Invalid,
-            format!("--sync: {retired}; a task is always managed in jkb"),
-        ));
+        return Err(sync_retired("--sync"));
     }
     Ok(None)
+}
+
+/// The refusal of a task file binding, asked for as `what`: binding a task to a file was the retired
+/// `tasks` serializer's alone, so the retirement is named — from the one table of retired
+/// serializers, never spelled here.
+fn sync_retired(what: &str) -> ApiError {
+    let retired = jkb_core::mount::RETIRED_SERIALIZERS
+        .iter()
+        .map(|r| {
+            format!(
+                "the {} serializer was retired {} ({})",
+                r.name, r.since, r.why
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    ApiError::with_code(
+        ErrorCode::Invalid,
+        format!("{what}: {retired}; a task is always managed in jkb"),
+    )
 }
 
 /// `task.set`: any of status, priority and due, in one transaction.
@@ -1102,12 +1108,16 @@ pub fn unplace(
     })
 }
 
-/// `task.bind`: bind a task to `managed:` storage, or with `sync` to a file.
+/// `task.bind`: bind a task to `managed:` storage — what `jkb task bind --managed` asks, to detach a
+/// task from a file it is still bound to.
+///
+/// `sync`, a file to bind the task to, is refused on every backend, naming the retirement: a task
+/// bound to a file was the retired `tasks` serializer's line in its `tasks.md`, and tasks are now
+/// managed in jkb only. It is kept on the wire for a client one build older.
 ///
 /// # Errors
-/// [`ErrorCode::Forbidden`] for any `sync` binding under `roots` — a file binding is exactly how a
-/// row would choose a host file for sync to read and write (design H4) — or for rebinding a task bound
-/// outside them; [`ErrorCode::NotFound`]; or a failed write.
+/// [`ErrorCode::Invalid`] for any `sync`; [`ErrorCode::Forbidden`] for rebinding a task bound outside
+/// `roots`; [`ErrorCode::NotFound`]; or a failed write.
 pub fn bind(
     conn: &Connection,
     meta: &jkb_core::WriteMeta,
@@ -1115,17 +1125,11 @@ pub fn bind(
     sync: Option<&str>,
     roots: Option<&FileRoots>,
 ) -> Result<(), ApiError> {
-    if sync.is_some() && roots.is_some() {
-        return Err(forbidden(
-            "binding a task to a file is refused through the daemon: the host's sync would read and \
-             write that file. Run `jkb task bind --sync` on the host.",
-        ));
+    if sync.is_some() {
+        return Err(sync_retired("task.bind's sync"));
     }
     let id = writable(conn, reference, roots)?;
-    match sync {
-        Some(uri) => binding::set(conn, meta, id, uri, Some(SyncMode::Bidirectional), None)?,
-        None => binding::set(conn, meta, id, task::MANAGED_BINDING, None, None)?,
-    }
+    binding::set(conn, meta, id, task::MANAGED_BINDING, None, None)?;
     Ok(())
 }
 

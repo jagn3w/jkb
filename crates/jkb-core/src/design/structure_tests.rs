@@ -333,7 +333,7 @@ fn a_stale_ratchet_entry_is_reported() {
 }
 
 /// The designers' templates state the page shape with every fixed section, in its canonical order,
-/// so the template and the check cannot drift apart.
+/// and every spec section the check refuses, so the templates and the check cannot drift apart.
 #[test]
 fn the_designer_templates_name_every_page_section() {
     for name in ["jkb-designer", "swarm-designer"] {
@@ -355,5 +355,19 @@ fn the_designer_templates_name_every_page_section() {
         for needle in ["jkb design export --check", "lead"] {
             assert!(text.contains(needle), "{name}: {needle}");
         }
+        // The refused spec sections are listed whole, in the check's order: a designer working from
+        // a shorter list keeps a refused heading and learns of it only at `export --check`.
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lead_in = "A page never carries a spec's sections, at any heading level (";
+        let listed = flat
+            .split_once(lead_in)
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .unwrap_or_else(|| panic!("{name} lists the refused spec sections after {lead_in:?}"))
+            .0;
+        assert_eq!(
+            listed.split(", ").collect::<Vec<_>>(),
+            SPEC_ONLY_HEADINGS,
+            "{name} lists every refused spec section"
+        );
     }
 }
