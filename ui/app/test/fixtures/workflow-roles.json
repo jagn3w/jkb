@@ -62,7 +62,7 @@
             "name": "task_write"
           },
           {
-            "describe": "Set a task's status directly, past its workflow.",
+            "describe": "Set a task's status directly, past its workflow, and retire a staging branch that shares no history with trunk, reopening its unfinished tasks.",
             "name": "task_status"
           },
           {
@@ -98,7 +98,7 @@
             "name": "grant"
           },
           {
-            "describe": "Vouch for which agent made a tool call, and whether an agent may edit files, and hand a session the results of the run requests it filed, as hook context or posted to its inbox socket, and claim the landings the land runner runs: the dev container's credential alone.",
+            "describe": "Vouch for which agent made a tool call, and whether an agent may edit files, and hand a session the results of the run requests it filed, as hook context or posted to its inbox socket, report how live agents' transcripts grow (their size and time, never their content), and claim the landings the land runner runs: the dev container's credential alone.",
             "name": "attest"
           },
           {
@@ -175,7 +175,7 @@
             "name": "task_write"
           },
           {
-            "describe": "Set a task's status directly, past its workflow.",
+            "describe": "Set a task's status directly, past its workflow, and retire a staging branch that shares no history with trunk, reopening its unfinished tasks.",
             "name": "task_status"
           },
           {
@@ -638,7 +638,7 @@
             "name": "task_write"
           },
           {
-            "describe": "Set a task's status directly, past its workflow.",
+            "describe": "Set a task's status directly, past its workflow, and retire a staging branch that shares no history with trunk, reopening its unfinished tasks.",
             "name": "task_status"
           },
           {
@@ -674,7 +674,7 @@
             "name": "grant"
           },
           {
-            "describe": "Vouch for which agent made a tool call, and whether an agent may edit files, and hand a session the results of the run requests it filed, as hook context or posted to its inbox socket, and claim the landings the land runner runs: the dev container's credential alone.",
+            "describe": "Vouch for which agent made a tool call, and whether an agent may edit files, and hand a session the results of the run requests it filed, as hook context or posted to its inbox socket, report how live agents' transcripts grow (their size and time, never their content), and claim the landings the land runner runs: the dev container's credential alone.",
             "name": "attest"
           },
           {
@@ -753,7 +753,7 @@
             "name": "task_write"
           },
           {
-            "describe": "Set a task's status directly, past its workflow.",
+            "describe": "Set a task's status directly, past its workflow, and retire a staging branch that shares no history with trunk, reopening its unfinished tasks.",
             "name": "task_status"
           },
           {
@@ -1213,7 +1213,7 @@
             "name": "task_write"
           },
           {
-            "describe": "Set a task's status directly, past its workflow.",
+            "describe": "Set a task's status directly, past its workflow, and retire a staging branch that shares no history with trunk, reopening its unfinished tasks.",
             "name": "task_status"
           },
           {
@@ -1249,7 +1249,7 @@
             "name": "grant"
           },
           {
-            "describe": "Vouch for which agent made a tool call, and whether an agent may edit files, and hand a session the results of the run requests it filed, as hook context or posted to its inbox socket, and claim the landings the land runner runs: the dev container's credential alone.",
+            "describe": "Vouch for which agent made a tool call, and whether an agent may edit files, and hand a session the results of the run requests it filed, as hook context or posted to its inbox socket, report how live agents' transcripts grow (their size and time, never their content), and claim the landings the land runner runs: the dev container's credential alone.",
             "name": "attest"
           },
           {
@@ -1324,7 +1324,7 @@
             "name": "task_write"
           },
           {
-            "describe": "Set a task's status directly, past its workflow.",
+            "describe": "Set a task's status directly, past its workflow, and retire a staging branch that shares no history with trunk, reopening its unfinished tasks.",
             "name": "task_status"
           },
           {

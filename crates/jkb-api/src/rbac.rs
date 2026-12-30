@@ -483,10 +483,10 @@ impl Request {
             | Self::SessionObserve { .. } => OpPermission::Hook,
             Self::TaskSet {
                 status: Some(_), ..
-            } => OpPermission::TaskStatus,
+            }
             // It reopens tasks and releases claims of ended sessions: setting statuses past their
             // workflow, which is the coordinator's and the operator's alone.
-            Self::StagingRetire(_) => OpPermission::TaskStatus,
+            | Self::StagingRetire(_) => OpPermission::TaskStatus,
             Self::TaskAdd(_)
             | Self::TaskSet { .. }
             | Self::TaskEdit { .. }

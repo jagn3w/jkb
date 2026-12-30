@@ -222,11 +222,14 @@ fn claim(c: &Connection, id: ItemId, session: &str, at: i64) {
     .unwrap();
 }
 
+/// The session registry's table.
+const REGISTRY: &str = "claude_sessions"; // harness-leak: the registry table the fixture fills
+
 fn registry(c: &Connection, session: &str, started: i64, ended: Option<i64>) {
     c.execute(
-        "INSERT INTO claude_sessions (session, pid, instance, cwd, started_at, start_source, seen_at, \
+        &format!("INSERT INTO {REGISTRY} (session, pid, instance, cwd, started_at, start_source, seen_at, \
              process_started_at, ended_at, end_reason) \
-         VALUES (?1, '7', 'h', '/w', ?2, 'startup', ?2, ?2, ?3, CASE WHEN ?3 IS NULL THEN NULL ELSE 'other' END)", // harness-leak: the registry table the fixture fills
+         VALUES (?1, '7', 'h', '/w', ?2, 'startup', ?2, ?2, ?3, CASE WHEN ?3 IS NULL THEN NULL ELSE 'other' END)"),
         params![session, started, ended],
     )
     .unwrap();
@@ -364,9 +367,10 @@ fn finished_work_is_a_count_never_a_card() {
     assert_eq!(all, vec!["task:open"], "finished rows are never returned");
 }
 
-/// A legacy task whose status is ahead of its phase sits where its status says: needs_review in
-/// design is in review, in_progress in design is being built. A task at landable is ready.
+/// A legacy task whose status is ahead of its phase sits where its status says: `needs_review` in
+/// design is in review, `in_progress` in design is being built. A task at landable is ready.
 #[test]
+#[allow(clippy::many_single_char_names)] // one task a stage, named by its stage's initial
 fn the_stage_follows_a_status_ahead_of_its_phase() {
     let db = db();
     let r = task(&db, "task:r", "repo-a", Some("fleet/x"), "needs_review");
@@ -610,7 +614,7 @@ fn the_full_read_is_cheap_on_a_large_store() {
 /// the short-circuit reads; and the rows go with their session.
 #[test]
 fn a_pulse_marks_growth_only_when_the_transcript_moved() {
-    use crate::claude_session::{pulse, Pulse};
+    use crate::claude_session::{pulse, Pulse}; // harness-leak: the registry's pulse store
     let db = db();
     let p = |size: u64, mtime_ms: i64| Pulse {
         session: S1.to_owned(),

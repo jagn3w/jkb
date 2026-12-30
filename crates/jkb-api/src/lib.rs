@@ -3287,8 +3287,8 @@ impl Request {
         "trace.report",
         "trace.status",
         "session.summary",
-        "work.floor",
         "staging.retire",
+        "work.floor",
         "design.compact",
         "attest.mint",
         "attest.park",
@@ -3617,9 +3617,6 @@ impl Request {
             Self::DesignPrompt { ask } if ask.takes_over() => None,
             Self::SessionSummary { .. } => Some(ReadLane::Summary),
             Self::TaskBoard { .. } => Some(ReadLane::Board),
-            // Not a heavy read: its full answer reads the open work alone, and a re-read of a quiet
-            // floor is two indexed lookups. Served beside the agent reads, never behind a summary.
-            Self::WorkFloor(_) => Some(ReadLane::Agent),
             Self::TimelineSessions {}
             | Self::TimelineSession { .. }
             | Self::TimelineTask { .. }
@@ -3628,7 +3625,10 @@ impl Request {
             | Self::TraceSession { .. }
             | Self::TraceReport { .. }
             | Self::TraceStatus {} => Some(ReadLane::History),
-            Self::KbAmbient { .. }
+            // Not a heavy read: its full answer reads the open work alone, and a re-read of a quiet
+            // floor is two indexed lookups. Served beside the agent reads, never behind a summary.
+            Self::WorkFloor(_)
+            | Self::KbAmbient { .. }
             | Self::KbQuery { .. }
             | Self::KbLs { .. }
             | Self::KbTree { .. }

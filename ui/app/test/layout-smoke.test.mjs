@@ -241,6 +241,8 @@ test("Sessions, Work: the staging frame's sections do not overlap, and their hea
     const pane = page.locator("#pane-sessions");
     await pane.locator(".session-chip").first().click();
     await pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: "Work", exact: true }).click();
+    // The staging frame is the list view; the sub-tab opens on the floor.
+    await pane.getByRole("button", { name: "Everything as a list", exact: true }).click();
     const sections = pane.locator(".work-tree > section");
     await sections.first().waitFor();
     await pane.locator(".work-staging[data-state]").first().waitFor();
@@ -284,6 +286,8 @@ test("Sessions, Work: an open frame draws its branches, buckets, pending items, 
         await pane.getByRole("button", { name: "Refresh", exact: true }).click();
         await pane.locator(".session-chip").first().click();
         await pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: "Work", exact: true }).click();
+        // The staging frame is the list view; the sub-tab opens on the floor.
+        await pane.getByRole("button", { name: "Everything as a list", exact: true }).click();
         const next = pane.locator('.work-staging[aria-label="Staging branch fleet/next"][data-state="open"]');
         await next.waitFor();
         await pane.locator(".work-history > summary").click();

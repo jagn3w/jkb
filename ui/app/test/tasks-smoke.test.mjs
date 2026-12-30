@@ -533,6 +533,8 @@ test("a session's Work sub-tab leaves out a landing whose work has all landed wh
   await pane.getByRole("button", { name: "Refresh", exact: true }).click();
   await pane.locator(".session-chip").first().click();
   await pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: "Work", exact: true }).click();
+  // The staging frame is the list view; the sub-tab opens on the floor.
+  await pane.getByRole("button", { name: "Everything as a list", exact: true }).click();
   const work = pane.locator(".work-tree");
   // The staging frame names each branch's section by the branch (WorkPage's BranchSection).
   await work.getByRole("region", { name: "Staging branch fleet/open" }).waitFor();

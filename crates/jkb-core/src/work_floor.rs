@@ -141,6 +141,7 @@ pub enum ClaimSignal {
 /// What is known of one agent on a card, for [`verdict`]. `None` agent: the card has a claim and no
 /// agent at all (rule 7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // independent observations, each one signal of the verdict
 pub struct Signals {
     /// An agent is on it: a running or ended subagent bound to it, a session launched for it, a run.
     pub agent: bool,

@@ -1661,12 +1661,16 @@ fn command_digest(command: &str) -> String {
 pub fn attest(cmd: &AttestCmd) {
     match cmd {
         AttestCmd::Hook => hook(),
-        AttestCmd::Pulse { once } => {
-            if let Err(e) = crate::harness::claude_code::pulse::run_cli(*once) {
-                eprintln!("jkb attest pulse: {e:#}");
-                std::process::exit(1);
-            }
-        }
+        AttestCmd::Pulse { once } => pulse(*once),
+    }
+}
+
+/// `jkb attest pulse`: the transcript sampler, run where the harness's transcripts are.
+fn pulse(once: bool) {
+    use crate::harness::claude_code::pulse::run_cli; // harness-leak: the sampler is this harness's
+    if let Err(e) = run_cli(once) {
+        eprintln!("jkb attest pulse: {e:#}");
+        std::process::exit(1);
     }
 }
 

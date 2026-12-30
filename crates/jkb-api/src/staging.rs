@@ -234,6 +234,7 @@ pub fn retire(
         });
     }
     let metas = item::get_many(conn, &on_it.iter().map(|r| r.id).collect::<Vec<_>>())?;
+    let owner_alive = jkb_core::claude_session::owner_alive; // harness-leak: registry liveness
     for row in on_it {
         let Some(m) = metas.get(&row.id) else {
             continue;
@@ -244,12 +245,8 @@ pub fn retire(
             .map(|(_, v)| v);
         let released_claim = match &row.claimant {
             Some(owner) => {
-                let ended = jkb_core::claude_session::owner_alive(
-                    // harness-leak: the registry's liveness, by module
-                    conn,
-                    &jkb_types::AgentId::parse(owner),
-                )?
-                .is_some_and(|f| f.is_no());
+                let ended = owner_alive(conn, &jkb_types::AgentId::parse(owner))?
+                    .is_some_and(jkb_fsm::Fact::is_no);
                 ended.then(|| owner.clone())
             }
             None => None,
