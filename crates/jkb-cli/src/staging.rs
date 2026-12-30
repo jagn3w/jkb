@@ -113,8 +113,10 @@ pub(crate) struct StagedTask {
     /// `"yes"`/`"no"`/`"unknown"`, never as a boolean that would make the third case look
     /// like the landable one.
     pub(crate) dirty: Fact,
-    /// Commits the session branch has that the staging branch does not.
-    pub(crate) commits: usize,
+    /// Commits the session branch has that the staging branch does not, or that the two share no
+    /// history ([`gitrepo::Ahead::Unrelated`]: the branch was cut before the history was rewritten,
+    /// and a count would be its whole old history).
+    pub(crate) commits: gitrepo::Ahead,
     /// The branch HEAD a review ran against (`reviewed=`), if any.
     pub(crate) reviewed: Option<String>,
     /// **Every** findings namespace this task records (`review=`), in tag order (which is
@@ -149,8 +151,8 @@ pub(crate) struct Staging {
     pub(crate) branch: String,
     /// Already merged into trunk (squash-safe), so it has nothing left to give.
     pub(crate) merged: bool,
-    /// Commits it has that trunk does not.
-    pub(crate) ahead: usize,
+    /// Commits it has that trunk does not, or that it shares no history with trunk.
+    pub(crate) ahead: gitrepo::Ahead,
     /// Where it is checked out, if anywhere.
     pub(crate) checkout: Option<std::path::PathBuf>,
     pub(crate) tasks: Vec<StagedTask>,
@@ -245,7 +247,7 @@ pub(crate) fn collect(kb: &Kb<'_>, ctx: &RepoCtx, include_merged: bool) -> Resul
         }
         let ahead = match &ctx.trunk {
             Some(trunk) => gitrepo::ahead_count(&ctx.root, trunk, &branch_ref)?,
-            None => 0,
+            None => gitrepo::Ahead::Count(0),
         };
 
         // Per branch, not per task: whether the target checkout is dirty is a property of
@@ -308,7 +310,7 @@ pub(crate) fn collect(kb: &Kb<'_>, ctx: &RepoCtx, include_merged: bool) -> Resul
 struct Cache {
     /// Commits `.1` has that `.0` does not. Keyed on the **resolved refs**, which is what
     /// `ahead_count` takes — a bare branch name may not resolve at all.
-    ahead: BTreeMap<(String, String), usize>,
+    ahead: BTreeMap<(String, String), gitrepo::Ahead>,
     /// The findings of a set of review namespaces, keyed by that set.
     findings: BTreeMap<Vec<String>, std::rc::Rc<review::Findings>>,
     /// Whether a checkout has uncommitted changes, keyed by directory.
@@ -318,7 +320,12 @@ struct Cache {
 impl Cache {
     /// Both arguments are refs that resolve here (see `gitrepo::branch_refs`), never bare
     /// branch names.
-    fn ahead(&mut self, root: &std::path::Path, onto_ref: &str, work_ref: &str) -> Result<usize> {
+    fn ahead(
+        &mut self,
+        root: &std::path::Path,
+        onto_ref: &str,
+        work_ref: &str,
+    ) -> Result<gitrepo::Ahead> {
         let key = (onto_ref.to_owned(), work_ref.to_owned());
         if let Some(n) = self.ahead.get(&key) {
             return Ok(*n);
@@ -436,7 +443,7 @@ fn stage_task(
     let work_ref = work_branch.as_ref().and_then(|b| existing.get(b));
     let commits = match work_ref {
         Some(r) if !terminal => cache.ahead(&ctx.root, onto_ref, r)?,
-        _ => 0,
+        _ => gitrepo::Ahead::Count(0),
     };
 
     // The same findings the land gate reads, through the same function — so a row can never
@@ -843,8 +850,9 @@ pub(crate) struct LandFacts<'a> {
     /// Whether the session checkout has uncommitted changes. `land_blocker` requires it
     /// **proven** clean (`is_no`), so an unreadable checkout refuses rather than landing.
     pub(crate) dirty: Fact,
-    /// Commits the work branch has that the staging branch does not.
-    pub(crate) commits: usize,
+    /// Commits the work branch has that the staging branch does not, or that the two share no
+    /// history, which refuses the land.
+    pub(crate) commits: gitrepo::Ahead,
     /// Whether the task's recorded work branch exists in git. Distinguishes a swarm task
     /// (branch, no session) from an abandoned one (neither).
     pub(crate) branch_exists: bool,
@@ -933,7 +941,17 @@ pub(crate) fn land_blocker(facts: &LandFacts<'_>) -> Option<String> {
             "It has uncommitted changes — commit them in the session first.".to_owned()
         });
     }
-    if facts.commits == 0 {
+    // Before the count: a branch on another root has no count that means anything, and landing it
+    // would replay its whole old history.
+    if facts.commits.is_unrelated() {
+        return Some(
+            "Its branch shares no history with the staging branch: it was cut before the history \
+             was rewritten, so nothing on it can land. Cut a new branch from the staging branch \
+             and cherry-pick the work onto it."
+                .to_owned(),
+        );
+    }
+    if facts.commits.is_nothing() {
         return Some("It has no commits that the staging branch does not.".to_owned());
     }
     // After the session and work-branch facts, before the review. And BEFORE open subtasks: an
@@ -1025,7 +1043,7 @@ mod tests {
             open_subtasks: false,
             worktree: Some(Path::new("/tmp/session")),
             dirty,
-            commits: 3,
+            commits: crate::gitrepo::Ahead::Count(3),
             branch_exists: true,
             target_dirty: None,
             listing_failed: None,
@@ -1161,12 +1179,16 @@ mod tests {
         let own = read(&["task:a"], 0, &[]);
         let mut f = facts(Fact::No);
         f.unplanned = Some(&own);
-        f.commits = 0;
+        f.commits = crate::gitrepo::Ahead::Count(0);
         let reason = land_blocker(&f).expect("refused");
         assert!(reason.contains("no commits"), "{reason}");
+        // A branch that shares no history is refused by name, never as a count of its old history.
+        f.commits = crate::gitrepo::Ahead::Unrelated;
+        let reason = land_blocker(&f).expect("refused");
+        assert!(reason.contains("shares no history"), "{reason}");
         // And it outranks open subtasks: an unplanned subtree is open, and finishing it is not
         // the remedy.
-        f.commits = 3;
+        f.commits = crate::gitrepo::Ahead::Count(3);
         f.open_subtasks = true;
         let reason = land_blocker(&f).expect("refused");
         assert!(reason.contains("of its own"), "{reason}");

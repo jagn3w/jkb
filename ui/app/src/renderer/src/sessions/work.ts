@@ -1252,9 +1252,11 @@ export function branchWords(card: Pick<SessionCard, "branch" | "holds">): string
  * repository says (`jkb code branches`) and what the records say (its tasks' landings): `open` has
  * work not yet in trunk; `new` was cut at trunk with nothing landed on it yet, so it is where new work
  * goes; `closed` has its pull request closed unmerged, which needs a decision; `merged` is in trunk;
- * `gone` exists neither here nor on the remote; `unknown` could not be read.
+ * `gone` exists neither here nor on the remote; `retired` shares no history with trunk (it was cut on
+ * a history trunk no longer has, so nothing on it can merge, and its counts mean nothing); `unknown`
+ * could not be read.
  */
-export type StagingState = "open" | "new" | "closed" | "merged" | "gone" | "unknown";
+export type StagingState = "open" | "new" | "closed" | "merged" | "gone" | "retired" | "unknown";
 
 /** Where a branch's work is in the landing order: the buckets, in the order the frame draws them. */
 export const BUCKETS = ["landable", "review", "building", "waiting", "design"] as const;
@@ -1335,7 +1337,8 @@ export type BranchRead =
 
 /**
  * A branch's state, first match wins (the design's order): no facts, or facts that could not be read,
- * are `unknown` — never drawn as open or as merged; on neither side is `gone`; a merge commit, the
+ * are `unknown` — never drawn as open or as merged; on neither side is `gone`; sharing no history with
+ * trunk is `retired`, never current, whatever it holds; a merge commit, the
  * content probe or a merged pull request is `merged`; a tip on trunk's line is `merged` once a landing
  * onto it is recorded (`landedOnto`), else `new`; a closed pull request is `closed`; the rest is open.
  */
@@ -1343,6 +1346,7 @@ export function branchState(facts: BranchFacts | undefined, landedOnto: boolean)
   if (facts === undefined) return { state: "unknown", reason: "the repository has not answered for it yet" };
   if (facts.exists === "unknown") return { state: "unknown", reason: facts.merged.reason ?? "its refs could not be read" };
   if (facts.exists === "none") return { state: "gone", reason: null };
+  if (facts.history === "unrelated") return { state: "retired", reason: null };
   const pr = facts.pr?.state ?? null;
   const ev = facts.merged.evidence;
   if (ev === "merge_commit" || ev === "content" || pr === "merged") return { state: "merged", reason: null };
@@ -1534,7 +1538,8 @@ export function stagingFrame(
       name,
       state: read !== undefined && !read.ok ? "unknown" : state,
       reason: read !== undefined && !read.ok ? read.why : reason,
-      ahead: facts?.ahead ?? null,
+      // A retired branch's count is meaningless: never shown.
+      ahead: state === "retired" ? null : (facts?.ahead ?? null),
       unpushed,
       pr: recordedPr,
       // A read that failed, or has not answered, is never drawn as "no pull request": it says why.
@@ -1657,6 +1662,8 @@ export function stagingStateWords(b: Pick<StagingBranch, "state" | "ahead" | "un
       return `merged into ${trunk}`;
     case "gone":
       return "no longer exists";
+    case "retired":
+      return `retired: it shares no history with ${trunk}, so nothing on it can merge`;
     case "unknown":
       return "state not known";
   }

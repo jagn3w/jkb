@@ -4124,7 +4124,7 @@ fn land_preflight(
     let onto_ref = refs.get(&onto);
     let ahead = match (work_ref, onto_ref) {
         (Some(work), Some(target)) => gitrepo::ahead_count(&ctx.root, target, work)?,
-        _ => 0,
+        _ => gitrepo::Ahead::Count(0),
     };
     // NOT collapsed here any more. `target_dirty_reason` takes the `Option` and says what an
     // unanswered `git worktree list` means for a landing — which is a refusal, because the
@@ -4227,6 +4227,10 @@ fn land_preflight(
     // Unreachable: `land_blocker` refuses `worktree: None` above. Written as an error rather
     // than an `expect` so the no-panic rule holds even if that arm is ever weakened.
     let sess = sess.context("this task has no session worktree")?;
+    // A count, here: `land_blocker` refuses `Unrelated` above.
+    let ahead = ahead
+        .count()
+        .context("this task's branch shares no history with its target")?;
     Ok(Preflight {
         sess,
         branch,
@@ -6555,7 +6559,8 @@ pub(crate) fn cmd_staging_ls(kb: &session_cli::Kb<'_>, all: bool, json: bool) ->
                 serde_json::json!({
                     "branch": s.branch,
                     "merged": s.merged,
-                    "ahead": s.ahead,
+                    "ahead": s.ahead.count(),
+                    "unrelated_history": s.ahead.is_unrelated(),
                     "checkout": s.checkout,
                     "ci": ci.as_ref().map(|c| gate_cli::ci_json(&ctx.root, c)),
                     "tasks": s.tasks.iter().map(|t| serde_json::json!({
@@ -6566,7 +6571,8 @@ pub(crate) fn cmd_staging_ls(kb: &session_cli::Kb<'_>, all: bool, json: bool) ->
                         "branch": t.branch,
                         "worktree": t.worktree,
                         "dirty": t.dirty.as_str(),
-                        "commits": t.commits,
+                        "commits": t.commits.count(),
+                        "unrelated_history": t.commits.is_unrelated(),
                         "reviewed": t.reviewed,
                         "review_nss": t.review_nss,
                         "review_waived": t.review_waived,
@@ -6589,19 +6595,20 @@ pub(crate) fn cmd_staging_ls(kb: &session_cli::Kb<'_>, all: bool, json: bool) ->
     }
     for (s, ci) in rows.iter().zip(&ci) {
         let merged = if s.merged { "  [merged]" } else { "" };
-        println!(
-            "{}  {} commit(s) vs trunk · {} task(s){merged}",
-            s.branch,
-            s.ahead,
-            s.tasks.len()
+        let ahead = s.ahead.count().map_or_else(
+            || "shares no history with trunk".to_owned(),
+            |n| format!("{n} commit(s) vs trunk"),
         );
+        println!("{}  {ahead} · {} task(s){merged}", s.branch, s.tasks.len());
         for line in ci.iter().flat_map(gate_cli::ci_lines) {
             println!("{line}");
         }
         for t in &s.tasks {
             let mut notes = vec![t.state.as_str().to_owned()];
-            if t.commits > 0 {
-                notes.push(format!("{} commit(s)", t.commits));
+            match t.commits.count() {
+                Some(0) => {}
+                Some(n) => notes.push(format!("{n} commit(s)")),
+                None => notes.push("shares no history with this branch".to_owned()),
             }
             // Three-valued: an unreadable checkout is not the clean case, and saying nothing
             // about it would leave the row looking landable while `land_blocked` refuses it.

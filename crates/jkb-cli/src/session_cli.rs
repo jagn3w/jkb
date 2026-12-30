@@ -2055,6 +2055,10 @@ pub(crate) fn sessions(kb: &Kb<'_>, stores: &archive::Stores<'_>, json: bool) ->
             Some(reference) => Some(gitrepo::ahead_count(&ctx.root, reference, &s.branch)?),
             None => None,
         };
+        // A branch that shares no history with its target has no count worth printing: `null`,
+        // with the reason beside it.
+        let unrelated = ahead.is_some_and(gitrepo::Ahead::is_unrelated);
+        let ahead = ahead.and_then(gitrepo::Ahead::count);
         // Deliberately no "attended" flag: nothing here can observe whether anyone is sitting
         // in a session. The owner's pid belongs to the one-second `jkb task work` process, so
         // a flag built on it reads "unattended" for the session you are working in and tells
@@ -2073,6 +2077,7 @@ pub(crate) fn sessions(kb: &Kb<'_>, stores: &archive::Stores<'_>, json: bool) ->
             // render as the clean, landable `false`.
             "dirty": gitrepo::is_dirty(&s.worktree, &ctx.root)?.as_str(),
             "commits": ahead,
+            "unrelated_history": unrelated,
             "awaiting_archive": awaiting.iter().any(|w| session::same_path(w, &s.worktree)),
             // Distinct from the above rather than folded into it: "nothing will move this until
             // you act" is a different fact from "something will", and a consumer that saw only
@@ -2109,6 +2114,9 @@ pub(crate) fn sessions(kb: &Kb<'_>, stores: &archive::Stores<'_>, json: bool) ->
             // branch nobody had removed.
             let commits = match (r["commits"].as_u64(), r["onto"].as_str()) {
                 (Some(n), _) => format!("{n} commit(s)"),
+                (None, Some(onto)) if r["unrelated_history"].as_bool() == Some(true) => {
+                    format!("shares no history with {onto}")
+                }
                 (None, Some(onto)) => format!("commits unknown ({onto} no longer exists)"),
                 (None, None) => "commits unknown (no land target recorded)".to_owned(),
             };

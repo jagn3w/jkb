@@ -1155,6 +1155,30 @@ pub struct BranchPr {
     pub reason: Option<String>,
 }
 
+/// Whether a branch shares history with trunk: `git merge-base <trunk> <tip>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchHistory {
+    /// They have a common commit.
+    Shared,
+    /// They have none: the branch was cut on a history trunk no longer has (a repository given a
+    /// fresh root), so nothing on it can merge, and no count against trunk means anything.
+    Unrelated,
+    /// It could not be read, or there is no tip or trunk to ask with.
+    Unknown,
+}
+
+impl BranchHistory {
+    /// Its wire word.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Unrelated => "unrelated",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// One branch's facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchFacts {
@@ -1162,8 +1186,11 @@ pub struct BranchFacts {
     pub local: Option<String>,
     pub remote: Option<String>,
     pub exists: BranchExists,
-    /// Commits whose patch is not on trunk (cherry semantics), from the local tip when there is one.
+    /// Commits whose patch is not on trunk (cherry semantics), from the local tip when there is one;
+    /// `None` when unread, and when the branch shares no history with trunk ([`Self::history`]).
     pub ahead: Option<u64>,
+    /// Whether it shares history with trunk.
+    pub history: BranchHistory,
     /// Commits the local tip has that the remote copy lacks (all it adds to trunk when there is no
     /// remote copy); `None` with no local tip, or when it could not be read.
     pub unpushed: Option<u64>,
@@ -1378,6 +1405,7 @@ fn one_branch(
         remote: None,
         exists: BranchExists::Unknown,
         ahead: None,
+        history: BranchHistory::Unknown,
         unpushed: None,
         merged: unknown("the branch's refs could not be read"),
         pr: None,
@@ -1402,6 +1430,21 @@ fn one_branch(
         return Ok(facts);
     };
     let t = trunk.reference.as_str();
+    // Asked first: a branch on another root has no count against trunk and no merge to probe for, so
+    // neither is read. Strict, so a failed read is unknown and never "unrelated".
+    facts.history = match super::merge_base_strict_by(super::git_cmd_unreplaced, top, t, &tip) {
+        Ok(Some(_)) => BranchHistory::Shared,
+        Ok(None) => BranchHistory::Unrelated,
+        Err(_) => BranchHistory::Unknown,
+    };
+    if facts.history == BranchHistory::Unrelated {
+        facts.unpushed = match (&facts.local, &facts.remote) {
+            (Some(l), Some(r)) => count(top, &["rev-list", "--count", l, "--not", r])?,
+            _ => None,
+        };
+        facts.merged = merged(MergeEvidence::None);
+        return Ok(facts);
+    }
     facts.ahead = count(
         top,
         &[

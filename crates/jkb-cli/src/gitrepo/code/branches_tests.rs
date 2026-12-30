@@ -280,3 +280,26 @@ fn a_pull_request_is_asked_only_where_it_can_say_something() {
     assert_eq!(pr.state, "unknown");
     assert!(pr.reason.is_some_and(|r| !r.is_empty()));
 }
+
+/// A staging branch cut on an old root shares no history with trunk: `history` says so, its ahead
+/// count is not given (it would be the whole old history), and it is not merged. A branch on the
+/// shared root keeps its count.
+#[test]
+fn a_branch_on_another_root_is_unrelated_with_no_count() {
+    let (_t, dir) = repo();
+    feature(&dir);
+    git(&dir, &["switch", "-q", "--orphan", "old"]);
+    commit(&dir, "old.txt", "old\n", "old root");
+    commit(&dir, "old2.txt", "old\n", "old work");
+    git(&dir, &["switch", "-q", "main"]);
+    let old = one(&dir, "old");
+    assert_eq!(old.history, super::BranchHistory::Unrelated);
+    assert_eq!(
+        old.ahead, None,
+        "no count against a history it does not share"
+    );
+    assert_eq!(old.merged.evidence, MergeEvidence::None);
+    let feat = one(&dir, "feat");
+    assert_eq!(feat.history, super::BranchHistory::Shared);
+    assert_eq!(feat.ahead, Some(1));
+}

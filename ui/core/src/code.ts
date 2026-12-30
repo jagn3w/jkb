@@ -173,6 +173,9 @@ export function isDefaultTrunk(name: string): boolean {
 /** How a branch's work reached trunk, as the repository tells it (`jkb code branches`). */
 export type MergeEvidence = "merge_commit" | "content" | "at_trunk" | "none" | "unknown";
 
+/** Whether a branch shares history with trunk, as `jkb code branches` reads it. */
+export type BranchHistory = "shared" | "unrelated" | "unknown";
+
 /** A branch's pull request as GitHub tells it: `number` is `null` when it could not be asked. */
 export interface BranchPr {
   readonly number: number | null;
@@ -186,8 +189,13 @@ export interface BranchFacts {
   readonly local: string | null;
   readonly remote: string | null;
   readonly exists: "local" | "remote" | "both" | "none" | "unknown";
-  /** Commits whose patch is not on trunk; `null` when not known. */
+  /** Commits whose patch is not on trunk; `null` when not known, or when it shares no history with trunk. */
   readonly ahead: number | null;
+  /**
+   * Whether it shares history with trunk (`git merge-base`): `unrelated` is a branch cut on a history
+   * trunk no longer has, so nothing on it can merge. Absent from an older jkb, read as not known.
+   */
+  readonly history?: BranchHistory;
   /** Commits not pushed; `null` with no local tip, or when not known. */
   readonly unpushed: number | null;
   readonly merged: {
@@ -215,6 +223,7 @@ export type BranchesAnswer =
 const EXISTS = ["local", "remote", "both", "none", "unknown"] as const;
 const EVIDENCE = ["merge_commit", "content", "at_trunk", "none", "unknown"] as const;
 const PR_STATES = ["open", "merged", "closed", "unknown"] as const;
+const HISTORY = ["shared", "unrelated", "unknown"] as const;
 
 const count = (v: unknown): number | null | undefined =>
   v === null || v === undefined ? null : typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
@@ -233,6 +242,9 @@ function branchFacts(v: unknown): BranchFacts | undefined {
   const reason = optText(m["reason"]);
   if (exists === undefined || evidence === undefined || local === undefined || remote === undefined || commit === undefined) return undefined;
   if (ahead === undefined || unpushed === undefined || mergedPr === undefined || reason === undefined) return undefined;
+  // Absent from an older jkb: left out, which reads as not known. A word this app does not know is malformed.
+  const history = v["history"] === undefined ? undefined : oneOf(HISTORY, v["history"]);
+  if (v["history"] !== undefined && history === undefined) return undefined;
   let pr: BranchPr | null = null;
   const p = v["pr"];
   if (p !== null && p !== undefined) {
@@ -243,7 +255,17 @@ function branchFacts(v: unknown): BranchFacts | undefined {
     if (state === undefined || number === undefined || why === undefined) return undefined;
     pr = { number, state, reason: why };
   }
-  return { name: v["name"], local, remote, exists, ahead, unpushed, merged: { evidence, commit, pr: mergedPr, reason }, pr };
+  return {
+    name: v["name"],
+    local,
+    remote,
+    exists,
+    ahead,
+    ...(history === undefined ? {} : { history }),
+    unpushed,
+    merged: { evidence, commit, pr: mergedPr, reason },
+    pr,
+  };
 }
 
 export function parseBranchesOutput(code: number | null, stdout: string, stderr: string): BranchesAnswer {

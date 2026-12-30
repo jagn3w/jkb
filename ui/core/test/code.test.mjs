@@ -116,6 +116,7 @@ test("the staging branches' facts are parsed from the wire, and nothing half-rea
     remote: "c".repeat(40),
     exists: "both",
     ahead: 0,
+    history: "shared",
     unpushed: 1,
     merged: { evidence: "merge_commit", commit: "d".repeat(40), pr: 84, reason: null },
     pr: null,
@@ -129,12 +130,19 @@ test("the staging branches' facts are parsed from the wire, and nothing half-rea
   for (const bad of [
     (b) => ({ ...b, exists: "maybe" }),
     (b) => ({ ...b, ahead: -1 }),
+    (b) => ({ ...b, history: "forked" }),
     (b) => ({ ...b, local: "HEAD" }),
     (b) => ({ ...b, merged: { ...b.merged, evidence: "squashed" } }),
     (b) => ({ ...b, pr: { number: 1, state: "draft", reason: null } }),
   ]) {
     assert.equal(parseBranchesOutput(0, out(bent(bad)), "").state, "error");
   }
+  // An older jkb sends no history: read as not known, never refused.
+  const older = bent((b) => {
+    delete b.history;
+    return b;
+  });
+  assert.equal(parseBranchesOutput(0, out(older), "").branches[0].history, undefined);
   assert.deepEqual(parseBranchesOutput(0, out({ dir: "/x", repo: null }), ""), { state: "no_repo" });
   const failed = parseBranchesOutput(1, "", "error: the audit refused core.pager\n");
   assert.match(failed.message, /jkb code branches failed \(exit 1\).*core\.pager/s);

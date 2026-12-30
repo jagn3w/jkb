@@ -352,6 +352,8 @@ export const EXPLAIN = {
           return "Merged: everything on it is in the default branch, so it is history, not current work.";
         case "gone":
           return "This branch exists neither on this machine nor on GitHub any more.";
+        case "retired":
+          return "Retired: this branch shares no history with the default branch. It was cut before the history was rewritten, so nothing on it can merge, and how many commits it has is not counted. Its unfinished tasks are reopened by `jkb staging retire`.";
         default:
           return "Its state could not be read just now, so it is shown as it was first used, neither as open nor as merged. The reason follows when there is one.";
       }
@@ -396,8 +398,10 @@ export const EXPLAIN = {
     stranded: (state: string) =>
       state === "gone"
         ? "These open tasks are set to land on a branch that no longer exists. Choose another branch for them."
-        : "These open tasks are set to land on a branch that is already merged. Choose an open branch for them, so their work is not left behind.",
-    history: "Staging branches whose work is done: merged into the default branch, or no longer existing. Each line says how its tasks ended; open one to list them.",
+        : state === "retired"
+          ? "These open tasks are set to land on a retired branch: it shares no history with the default branch, so nothing on it can land. Choose an open branch for them, or have the coordinator run `jkb staging retire` to reopen them."
+          : "These open tasks are set to land on a branch that is already merged. Choose an open branch for them, so their work is not left behind.",
+    history: "Staging branches whose work is done: merged into the default branch, retired (sharing no history with it), or no longer existing. Each line says how its tasks ended; open one to list them.",
     /** How a branch is known to be merged. */
     evidence: (evidence: string) =>
       evidence === "merge_commit"
