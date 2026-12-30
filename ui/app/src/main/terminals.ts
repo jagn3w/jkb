@@ -226,6 +226,22 @@ export const TERM = "xterm-256color";
  */
 export const RUN_SH_PATH: readonly string[] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin", "/opt/homebrew/bin"];
 
+/**
+ * The `PATH` every host program main starts gets: the inherited directories in their order (empty
+ * segments, which mean the current directory, and repeats dropped), then each `RUN_SH_PATH`
+ * directory not already there. A Dock-launched app inherits launchd's `/usr/bin:/bin:/usr/sbin:/sbin`,
+ * so the host `jkb` it started could not find `gh` in `/opt/homebrew/bin` and the Work tab said gh
+ * was not installed. Appending, never replacing: a shell-launched app keeps its own precedence and its
+ * `~/.cargo/bin`, and nothing it preferred is shadowed by `/usr/bin`.
+ */
+export function hostPath(inherited: string | undefined): string {
+  const out: string[] = [];
+  for (const dir of [...(inherited ?? "").split(":"), ...RUN_SH_PATH]) {
+    if (dir !== "" && !out.includes(dir)) out.push(dir);
+  }
+  return out.join(":");
+}
+
 /** The kit home's `path-keep`, under the account's home: run.sh's `jkb_keepf`. */
 export const PATH_KEEP_IN_HOME = ".local/share/jkb-container-kit/path-keep";
 
@@ -329,13 +345,15 @@ export function commandFor(
  * terminal, the container kit's `run.sh --status` and the updater's runs alike (the updater also drops
  * git's repository selection), so the run.sh that `--status` asks and
  * the run.sh a button runs are handed the same `JKB_CONTAINER_NAME`/`JKB_CONTAINER_IMAGE`. Which
- * container a CONTAINER terminal enters is `containerName`'s, below.
+ * container a CONTAINER terminal enters is `containerName`'s, below. `PATH` completed with run.sh's
+ * fixed directories (`hostPath`), so a Dock-launched app's host jkb finds gh.
  */
 export function hostEnv(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) {
     if (v !== undefined && !k.startsWith("ELECTRON_")) out[k] = v;
   }
+  out["PATH"] = hostPath(env["PATH"]);
   return out;
 }
 

@@ -31,7 +31,7 @@ async function load(entry) {
 }
 
 const updateBundle = path.join(work, "update.ts.cjs");
-const { AppUpdater, machineRunner, machineStarter, isInstalledCopy, builtCommit, startupRefusal, describeEnd, GIT_SELECTION } = await load(
+const { AppUpdater, machineEnv, machineRunner, machineStarter, isInstalledCopy, builtCommit, startupRefusal, describeEnd, GIT_SELECTION } = await load(
   path.join(here, "..", "src", "main", "update.ts"),
 );
 const core = await import(path.join(here, "..", "..", "core", "dist", "index.js"));
@@ -543,6 +543,20 @@ test("GIT_TERMINAL_PROMPT=0 is for git and the build only: the install step (and
   assert.match(fs.readFileSync(kept, "utf8"), /^GIT_TERMINAL_PROMPT=1$/m, "the user's own setting passes through");
   const run = await machineRunner(home, parent)("/usr/bin/env", [], 10_000);
   assert.match(run.stdout, /^GIT_TERMINAL_PROMPT=0$/m);
+});
+
+// A Dock-launched app inherits launchd's PATH; the host jkb it starts must still find gh in
+// /opt/homebrew/bin. A test cannot install a gh there, so it pins the PATH the child sees.
+test("a host program started from a Dock-like environment gets run.sh's directories on its PATH", async () => {
+  const dock = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin" };
+  assert.ok(machineEnv("/h", dock).PATH.split(":").includes("/opt/homebrew/bin"));
+  const home = fs.mkdtempSync(path.join(work, "dock-"));
+  const run = await machineRunner(home, dock)("/usr/bin/env", [], 10_000);
+  const line = run.stdout.split("\n").find((l) => l.startsWith("PATH="));
+  assert.ok(line, run.stdout);
+  const dirs = line.slice("PATH=".length).split(":");
+  assert.ok(dirs.includes("/opt/homebrew/bin"), line);
+  assert.ok(dirs.includes("/usr/local/bin"), line);
 });
 
 test("the runner's scrub list is lib.sh's", () => {
