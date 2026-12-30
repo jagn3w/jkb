@@ -118,6 +118,9 @@ pub struct ServeConfig {
     /// The host's CI poller, installed on every backend this daemon builds: `jkb serve` gives one,
     /// a test daemon none.
     pub ci_poll: Option<jkb_api::ci_poll::CiPollHook>,
+    /// The host's landing scanner, installed on every backend this daemon builds: `jkb serve` gives
+    /// one, a test daemon none (and then refuses `staging.land` of a repository switched on).
+    pub land_scan: Option<jkb_api::scrub::LandScanHook>,
     /// Where each op's line goes ([`crate::telemetry`]): its arrival, name, outcome and timings, and
     /// the watchdog's lines too. `None` (the default) keeps no op log; `jkb serve` names
     /// `~/.jkb/logs/serve-ops.log`.
@@ -168,6 +171,7 @@ impl ServeConfig {
             idempotency_max_answer: 1024 * 1024,
             duplicate_wait: Duration::from_mins(1),
             ci_poll: None,
+            land_scan: None,
             ops_log: None,
             ops_log_cap: 8 * 1024 * 1024,
             stall_after: Duration::from_secs(5),
@@ -367,8 +371,8 @@ struct State {
     time_budgets: jkb_api::TimeBudgets,
     ingests: Arc<Semaphore>,
     read_budget_bytes: usize,
-    /// The host's CI poller, for a backend built on a re-open.
-    ci_poll: Option<jkb_api::ci_poll::CiPollHook>,
+    /// The host's CI poller and landing scanner, for a backend built on a re-open.
+    hooks: Hooks,
     /// The `(topic, group)` pairs with a long-poll held right now.
     polling: Mutex<HashSet<(String, String)>>,
     sent: Notify,
@@ -479,7 +483,7 @@ fn backend_for(
     db: &Db,
     read_budget_bytes: usize,
     time_budgets: jkb_api::TimeBudgets,
-    ci_poll: Option<&jkb_api::ci_poll::CiPollHook>,
+    hooks: &Hooks,
     slow_sql: Option<(&OpsLog, Duration)>,
 ) -> LocalBackend {
     let watch = |lane: &Db| {
@@ -493,9 +497,12 @@ fn backend_for(
         .with_read_budget(read_budget_bytes)
         .with_time_budgets(time_budgets)
         .with_file_roots(client_file_roots());
-    if let Some(hook) = ci_poll {
+    if let Some(hook) = &hooks.ci_poll {
         hook.0.attach(db);
         backend = backend.with_ci_poll(hook.clone());
+    }
+    if let Some(hook) = &hooks.land_scan {
+        backend = backend.with_land_scan(hook.clone());
     }
     // Five read-only connections, each with its own thread: the agent reads, one per heavy kind of
     // whole-picture read (`ReadLane::Summary`, `Board`, `History`), and the daemon's own admission
@@ -535,6 +542,22 @@ fn backend_for(
     backend
 }
 
+/// The host's hooks [`backend_for`] installs on every backend: the CI poller and the landing scanner.
+#[derive(Clone, Default)]
+struct Hooks {
+    ci_poll: Option<jkb_api::ci_poll::CiPollHook>,
+    land_scan: Option<jkb_api::scrub::LandScanHook>,
+}
+
+impl Hooks {
+    fn of(cfg: &ServeConfig) -> Self {
+        Self {
+            ci_poll: cfg.ci_poll.clone(),
+            land_scan: cfg.land_scan.clone(),
+        }
+    }
+}
+
 /// The op log and threshold [`backend_for`] installs the `slow_sql` line with: both, or none.
 fn slow_sql(log: Option<&OpsLog>, after: Option<Duration>) -> Option<(&OpsLog, Duration)> {
     log.zip(after)
@@ -545,7 +568,7 @@ fn first_open(
     open: &Opener,
     read_budget_bytes: usize,
     time_budgets: jkb_api::TimeBudgets,
-    ci_poll: Option<&jkb_api::ci_poll::CiPollHook>,
+    hooks: &Hooks,
     slow_sql: Option<(&OpsLog, Duration)>,
 ) -> Serving {
     match open() {
@@ -554,7 +577,7 @@ fn first_open(
                 &db,
                 read_budget_bytes,
                 time_budgets,
-                ci_poll,
+                hooks,
                 slow_sql,
             )),
             db,
@@ -599,7 +622,7 @@ fn out_of_resources(e: &std::io::Error) -> bool {
 /// What a daemon starts serving with, the opener it keeps for a re-open, and its op log (opened
 /// first, so the backend's connections can write their `slow_sql` lines to it).
 fn initial(source: Source, cfg: &ServeConfig) -> (Serving, Option<Opener>, Option<OpsLog>) {
-    let hook = cfg.ci_poll.as_ref();
+    let hook = &Hooks::of(cfg);
     let ops_log = open_ops_log(cfg);
     let slow = slow_sql(ops_log.as_ref(), cfg.slow_sql);
     let (serving, opener) = match source {
@@ -676,7 +699,7 @@ fn start(source: Source, cfg: &ServeConfig) -> Result<Handle, ServeError> {
         time_budgets: cfg.time_budgets,
         ingests: Arc::clone(&ingests),
         read_budget_bytes: cfg.read_budget_bytes,
-        ci_poll: cfg.ci_poll.clone(),
+        hooks: Hooks::of(cfg),
         polling: Mutex::new(HashSet::new()),
         sent: Notify::new(),
         max_body: cfg.max_body_bytes,
@@ -1297,7 +1320,7 @@ async fn ready(state: &Arc<State>) -> Result<(LocalBackend, Db), ApiError> {
                     &db,
                     opener_state.read_budget_bytes,
                     opener_state.time_budgets,
-                    opener_state.ci_poll.as_ref(),
+                    &opener_state.hooks,
                     slow_sql(opener_state.ops_log.as_ref(), opener_state.slow_sql),
                 );
                 *serving = Serving::Ready(Box::new(backend.clone()), db.clone());
@@ -2502,7 +2525,13 @@ mod tests {
             jkb_core::ns::ensure(c, m, "repos/t").map(|_| ())
         })
         .unwrap();
-        let backend = backend_for(&db, 1024 * 1024, jkb_api::TimeBudgets::SERVE, None, None);
+        let backend = backend_for(
+            &db,
+            1024 * 1024,
+            jkb_api::TimeBudgets::SERVE,
+            &super::Hooks::default(),
+            None,
+        );
         let reads = backend.reads().clone();
         let (held, holding) = std::sync::mpsc::channel();
         let blocker = std::thread::spawn(move || {
@@ -2583,7 +2612,13 @@ mod tests {
             jkb_core::ns::ensure(c, m, "repos/t").map(|_| ())
         })
         .unwrap();
-        let backend = backend_for(&db, 1024, jkb_api::TimeBudgets::SERVE, None, None);
+        let backend = backend_for(
+            &db,
+            1024,
+            jkb_api::TimeBudgets::SERVE,
+            &super::Hooks::default(),
+            None,
+        );
         let refused = backend
             .reads()
             .write_txn("t", |c, _| {

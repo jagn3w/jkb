@@ -1421,3 +1421,195 @@ fn a_pulse_is_the_container_credentials_and_carries_four_fields() {
         "a pulse with a fifth field parsed"
     );
 }
+
+// --- the advisory landing scan (`repo.scrub`, [`crate::scrub`]) -------------------------------------
+
+/// A fake landing scanner: answers `verdict`, counts its calls, and — with `probe` — reads and writes
+/// the database first, which would deadlock if admission called it inside its write transaction.
+struct FakeScan {
+    verdict: Result<crate::scrub::ScanVerdict, String>,
+    calls: std::sync::atomic::AtomicUsize,
+    probe: bool,
+    asked: std::sync::Mutex<Option<crate::scrub::LandScanAsk>>,
+}
+
+impl FakeScan {
+    fn new(verdict: Result<crate::scrub::ScanVerdict, String>) -> Arc<Self> {
+        Arc::new(Self {
+            verdict,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            probe: false,
+            asked: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::scrub::LandScan for FakeScan {
+    fn scan_landing(
+        &self,
+        db: &Db,
+        ask: &crate::scrub::LandScanAsk,
+    ) -> Result<crate::scrub::ScanVerdict, String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.asked.lock().unwrap() = Some(ask.clone());
+        if self.probe {
+            db.read(|c| jkb_core::land_scrub::get(c, "t"))
+                .map_err(|e| e.to_string())?;
+            db.write_txn("probe", |c, m| {
+                jkb_core::ns::ensure(c, m, "probe").map(|_| ())
+            })
+            .map_err(|e| e.to_string())?;
+        }
+        self.verdict.clone()
+    }
+}
+
+fn scrub_on(kb: &Kb) {
+    match ok(
+        &kb.op,
+        &json!({ "op": "repo.scrub", "repo": "t", "on": true }),
+    ) {
+        Response::RepoScrubbed { on, .. } => assert!(on),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn scanning(kb: &Kb, scan: &Arc<FakeScan>) -> LocalBackend {
+    kb.coordinator()
+        .with_land_scan(crate::scrub::LandScanHook(Arc::clone(scan) as _))
+}
+
+/// A1: with the setting on, findings refuse with the (already redacted) lines and write no row; a
+/// clean scan admits; a scan that cannot run refuses; and a backend with no scanner refuses rather
+/// than admit unscanned. The scanner is asked about the registered key, the head and onto.
+#[test]
+fn with_the_scan_on_a_landing_is_admitted_only_on_a_clean_scan() {
+    let (kb, _) = landable();
+    scrub_on(&kb);
+    let findings = FakeScan::new(Ok(crate::scrub::ScanVerdict::Findings {
+        count: 1,
+        lines: vec!["commit abc1234 b.txt:2: a denylist entry".to_owned()],
+    }));
+    let e = refused(
+        &scanning(&kb, &findings),
+        &land("staging"),
+        ErrorCode::Forbidden,
+    );
+    assert!(e.message.contains("a denylist entry matched"), "{e:?}");
+    assert!(e.message.contains("early warning"), "{e:?}");
+    assert!(e.message.contains("b.txt:2: a denylist entry"), "{e:?}");
+    assert!(!e.message.contains('#'), "no entry number: {e:?}");
+    assert_eq!(kb.pending_landings(), 0, "no row is written");
+    let asked = findings.asked.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        (
+            asked.repo.as_str(),
+            asked.head.as_str(),
+            asked.onto.as_str()
+        ),
+        ("t", HEAD, "staging")
+    );
+
+    let broken = FakeScan::new(Err("git could not walk the history".to_owned()));
+    let e = refused(
+        &scanning(&kb, &broken),
+        &land("staging"),
+        ErrorCode::Forbidden,
+    );
+    assert!(
+        e.message
+            .contains("the personal-identifier scan of t could not run: git could not walk"),
+        "{e:?}"
+    );
+    assert_eq!(kb.pending_landings(), 0);
+
+    let e = refused(&kb.coordinator(), &land("staging"), ErrorCode::Forbidden);
+    assert!(e.message.contains("no scanner here"), "{e:?}");
+    assert_eq!(kb.pending_landings(), 0);
+
+    let clean = FakeScan::new(Ok(crate::scrub::ScanVerdict::Clean { commits: 2 }));
+    requested(ok(&scanning(&kb, &clean), &land("staging")));
+    assert_eq!(clean.calls(), 1);
+    assert_eq!(kb.pending_landings(), 1);
+}
+
+/// A2: with the setting off (the default), the scanner is never asked. And a caller admission would
+/// refuse is refused before any scan, so the scan answers no one who could not land.
+#[test]
+fn with_the_scan_off_the_scanner_is_never_asked() {
+    let (kb, _) = landable();
+    let scan = FakeScan::new(Ok(crate::scrub::ScanVerdict::Findings {
+        count: 1,
+        lines: Vec::new(),
+    }));
+    requested(ok(&scanning(&kb, &scan), &land("staging")));
+    assert_eq!(scan.calls(), 0);
+
+    let (kb, _) = landable();
+    scrub_on(&kb);
+    let implementer = kb
+        .ticket("s1", Some(("a1", "implementer")))
+        .with_land_scan(crate::scrub::LandScanHook(Arc::clone(&scan) as _));
+    refused(&implementer, &land("staging"), ErrorCode::Forbidden);
+    assert_eq!(scan.calls(), 0, "a subagent's landing is refused unscanned");
+}
+
+/// A3: the scan runs outside the write transaction: a scanner that reads and writes the database
+/// completes, where inside `write_txn` it would wait on the writer thread for ever.
+#[test]
+fn the_scan_runs_outside_the_write_transaction() {
+    let (kb, _) = landable();
+    scrub_on(&kb);
+    let scan = Arc::new(FakeScan {
+        verdict: Ok(crate::scrub::ScanVerdict::Clean { commits: 1 }),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        probe: true,
+        asked: std::sync::Mutex::new(None),
+    });
+    let backend = scanning(&kb, &scan);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(call(&backend, &land("staging")).map(|_| ()));
+    });
+    let answer = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("admission deadlocked: the scan ran inside the write transaction");
+    answer.unwrap();
+    assert_eq!(scan.calls(), 1);
+    assert_eq!(kb.pending_landings(), 1);
+}
+
+/// A4: `repo.scrub` is the operator's: a coordinator, an implementer and the container credential are
+/// refused; the operator's write is changelogged and undoable.
+#[test]
+fn repo_scrub_is_the_operator_s_and_undoable() {
+    let kb = Kb::new();
+    for (who, b) in [
+        ("a coordinator", kb.coordinator()),
+        (
+            "an implementer",
+            kb.ticket("s1", Some(("a1", "implementer"))),
+        ),
+        ("the container credential", kb.runner()),
+    ] {
+        let e = refused(
+            &b,
+            &json!({ "op": "repo.scrub", "repo": "t", "on": true }),
+            ErrorCode::Forbidden,
+        );
+        assert!(!e.message.is_empty(), "{who}");
+    }
+    let shown = |kb: &Kb| match ok(&kb.op, &json!({ "op": "repo.scrub", "repo": "t" })) {
+        Response::RepoScrubbed { on, .. } => on,
+        other => panic!("{other:?}"),
+    };
+    assert!(!shown(&kb), "off by default");
+    scrub_on(&kb);
+    assert!(shown(&kb));
+    kb.db.write_txn("t", jkb_core::undo::undo_last).unwrap();
+    assert!(!shown(&kb), "undo takes it back");
+}

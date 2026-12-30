@@ -51,6 +51,7 @@ pub mod rbac;
 pub mod removals;
 pub mod review;
 pub mod review_gate;
+pub mod scrub;
 pub mod send;
 pub mod sessions;
 pub mod staging;
@@ -1089,6 +1090,17 @@ pub enum Request {
         /// Stop protecting it instead.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unprotect: bool,
+    },
+    /// Switch `staging.land`'s advisory personal-identifier scan on or off for a repository, and
+    /// answer the setting ([`jkb_core::land_scrub`]); with neither, only answer it. The operator's: it
+    /// decides which landings the host's scanner may refuse.
+    #[serde(rename = "repo.scrub")]
+    RepoScrub {
+        /// The repo key.
+        repo: String,
+        /// On or off; absent, only answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<bool>,
     },
     /// Store a repository's land profile, or clear it, and answer what the repository stores
     /// ([`jkb_core::land_profile`]); with neither, only answer it. The operator's: a profile decides
@@ -3197,6 +3209,7 @@ impl Request {
         "exec.land.due",
         "exec.land.claim",
         "repo.protect",
+        "repo.scrub",
         "repo.land_profile",
         "repo.forge",
         "repo.forge.show",
@@ -3577,6 +3590,7 @@ impl Request {
             Self::ExecLandDue { .. } => "exec.land.due",
             Self::ExecLandClaim { .. } => "exec.land.claim",
             Self::RepoProtect { .. } => "repo.protect",
+            Self::RepoScrub { .. } => "repo.scrub",
             Self::RepoLandProfile { .. } => "repo.land_profile",
             Self::RepoForge { .. } => "repo.forge",
             Self::RepoForgeShow { .. } => "repo.forge.show",
@@ -3884,6 +3898,7 @@ impl Request {
             | Self::ExecLandDue { .. }
             | Self::ExecLandClaim { .. }
             | Self::RepoProtect { .. }
+            | Self::RepoScrub { .. }
             | Self::RepoLandProfile { .. }
             | Self::RepoForge { .. }
             | Self::CheckRecord(_)
@@ -4362,6 +4377,13 @@ pub enum Response {
         repo: String,
         /// Its protected branches, beyond the default trunks every repository has.
         protected: Vec<String>,
+    },
+    /// A `repo.scrub`: whether the repository's landings are scanned now.
+    RepoScrubbed {
+        /// The repo key.
+        repo: String,
+        /// The setting.
+        on: bool,
     },
     /// A `repo.land_profile`: what the repository stores now.
     RepoLandProfiled {
@@ -5183,6 +5205,7 @@ impl Response {
             | Self::ExecInboxReported { .. }
             | Self::ExecOutputSent { .. }
             | Self::RepoProtected { .. }
+            | Self::RepoScrubbed { .. }
             | Self::RepoLandProfiled { .. }
             | Self::RepoForge { .. }
             | Self::CheckRecorded { .. }
@@ -5245,6 +5268,7 @@ impl Response {
             // A recorded prompt is announced on its design's topic (D53.6), when it wrote.
             Self::DesignPromptRecorded { wrote, .. } => *wrote,
             Self::RepoProtected { .. }
+            | Self::RepoScrubbed { .. }
             | Self::RepoLandProfiled { .. }
             | Self::RepoForge { .. }
             | Self::CheckRecorded { .. }
@@ -5688,6 +5712,8 @@ pub struct LocalBackend {
     watch_credentials: rbac::SharedWatchCredentials,
     /// The host's CI poller, when `jkb serve` installed one ([`LocalBackend::with_ci_poll`]).
     ci_poll: Option<ci_poll::CiPollHook>,
+    /// The host's landing scanner, when `jkb serve` installed one ([`LocalBackend::with_land_scan`]).
+    land_scan: Option<scrub::LandScanHook>,
 }
 
 /// How far back a trace op reads the spool: as long as the spool keeps it.
@@ -5737,6 +5763,7 @@ impl LocalBackend {
             tickets: None,
             watch_credentials: Arc::default(),
             ci_poll: None,
+            land_scan: None,
         }
     }
 
@@ -5959,6 +5986,14 @@ impl LocalBackend {
         self
     }
 
+    /// The same backend, with the host's landing scanner: `staging.land` of a repository the
+    /// operator switched on (`repo.scrub`) is scanned before it is admitted ([`scrub`]).
+    #[must_use]
+    pub fn with_land_scan(mut self, hook: scrub::LandScanHook) -> Self {
+        self.land_scan = Some(hook);
+        self
+    }
+
     /// The same backend, embedding search text with `embedder` for the vector and hybrid routes.
     #[must_use]
     pub fn with_embedder(mut self, embedder: Arc<dyn Embedder + Send + Sync>) -> Self {
@@ -5968,6 +6003,46 @@ impl LocalBackend {
 }
 
 impl LocalBackend {
+    /// `staging.land`'s advisory scan ([`scrub`]): nothing for a repository the operator has not
+    /// switched on; otherwise the host's scanner over what the landing brings, refusing on a finding,
+    /// on a scan that could not run, and when this backend has no scanner, so a repository that is
+    /// switched on is never admitted unscanned.
+    fn land_scan_admits(&self, db: &Db, ask: &land::LandAsk) -> Result<(), ApiError> {
+        let r = ask.repo.clone();
+        let (on, key) = db.read(move |c| {
+            let key = jkb_core::protected::resolve_repo(c, &r)?;
+            let on = jkb_core::land_scrub::get(c, key.as_str())?;
+            Ok((on, key.as_str().to_owned()))
+        })?;
+        if !on {
+            return Ok(());
+        }
+        let Some(hook) = &self.land_scan else {
+            return Err(ApiError::with_code(
+                ErrorCode::Forbidden,
+                format!(
+                    "no scanner here: staging.land for {key} is admitted by the host's jkb serve"
+                ),
+            ));
+        };
+        let scan = scrub::LandScanAsk {
+            repo: key.clone(),
+            head: ask.head.clone(),
+            onto: ask.onto.clone(),
+        };
+        match hook.0.scan_landing(db, &scan) {
+            Ok(scrub::ScanVerdict::Clean { .. }) => Ok(()),
+            Ok(scrub::ScanVerdict::Findings { count, lines }) => Err(ApiError::with_code(
+                ErrorCode::Forbidden,
+                scrub::findings_refusal(count, &lines),
+            )),
+            Err(why) => Err(ApiError::with_code(
+                ErrorCode::Forbidden,
+                scrub::could_not_run(&key, &why),
+            )),
+        }
+    }
+
     /// `repo`'s `branch`'s CI state, with what the poller (if any) knows of it.
     fn ci_state(
         &self,
@@ -7282,6 +7357,12 @@ impl LocalBackend {
                 Response::ExecOutputSent { seq, n }
             }
             Request::StagingLand(ask) => {
+                // The advisory scan, for a repository the operator switched on: after a read, outside
+                // the write transaction (it takes seconds, and the writer serializes every write),
+                // and before `admit`. A caller `admit` would refuse is refused first, so the scan is
+                // no oracle for it.
+                land::requester(principal)?;
+                self.land_scan_admits(db, &ask)?;
                 let p = principal.clone();
                 db.write_txn_with(actor, move |c, m| {
                     let row = land::admit(c, m, &p, &ask, now)?;
@@ -7439,6 +7520,17 @@ impl LocalBackend {
                     None => db.read(move |c| jkb_core::protected::protected(c, &r))?,
                 };
                 Response::RepoProtected { repo, protected }
+            }
+            Request::RepoScrub { repo, on } => {
+                sessions::check_name("repo key", &repo)?;
+                let r = repo.clone();
+                let on = match on {
+                    Some(on) => {
+                        db.write_txn(actor, move |c, m| jkb_core::land_scrub::set(c, m, &r, on))?
+                    }
+                    None => db.read(move |c| jkb_core::land_scrub::get(c, &r))?,
+                };
+                Response::RepoScrubbed { repo, on }
             }
             Request::RepoLandProfile { repo, set, clear } => {
                 sessions::check_name("repo key", &repo)?;

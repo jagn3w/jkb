@@ -36,6 +36,7 @@ pub mod ingestion;
 pub mod investigation;
 pub mod item;
 pub mod land_profile;
+pub mod land_scrub;
 #[cfg(test)]
 mod layering;
 pub mod lease;

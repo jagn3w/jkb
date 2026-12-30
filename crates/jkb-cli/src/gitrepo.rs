@@ -4149,6 +4149,71 @@ fn ls_remote(dir: &Path, url: &str, pattern: &str) -> Result<std::process::Outpu
         .context("running `git ls-remote`")
 }
 
+/// `git init -q --template=` of the personal-identifier scan's throwaway view (`scrub::View`), a
+/// directory the caller just made: no template, so no hooks, and hooks-off besides. Not through
+/// [`checked`]: the directory is not a repository until this runs, and it is ours.
+///
+/// # Errors
+/// `git` cannot be run, or refuses.
+pub(crate) fn scrub_view_init(dir: &Path) -> Result<()> {
+    let out = git_cmd(dir, &["init", "-q", "--template="])
+        .output()
+        .context("running `git init` for the scan's view")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "`git init` failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
+/// A git command in the scan's view (`scrub::View`): audited, hooks-off, with replace refs, grafts and
+/// lazy fetches off ([`git_cmd_unreplaced`]). The view holds no refs and only the objects its
+/// alternates name, so every answer is about the object ids it is given.
+///
+/// # Errors
+/// A subcommand outside [`SAFE_SUBCOMMANDS`], or the view's config refused by the audit.
+pub(crate) fn scrub_view_cmd(view: &Path, args: &[&str]) -> Result<Command> {
+    checked(view, args)?;
+    Ok(git_cmd_unreplaced(view, args))
+}
+
+/// `git ls-remote --heads --tags --refs -- <url>`, asked from the scan's view: what the server the
+/// push is about to reach already holds, on the server's own word. `url` is the one git gave the
+/// pre-push hook, so it reaches only that server. Network protocols are held to https, ssh and a
+/// local `file` remote (`GIT_ALLOW_PROTOCOL` outranks every `protocol.*` setting, and git's `ext::`
+/// transport is never allowed); the view's config is git's own, so no repository setting rewrites the
+/// URL or names a program; no prompt.
+///
+/// # Errors
+/// `git` cannot be run, or the view's config is refused.
+pub(crate) fn scrub_ls_remote(view: &Path, url: &str) -> Result<std::process::Output> {
+    let args = [
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "protocol.ssh.allow=always",
+        "-c",
+        "protocol.file.allow=always",
+        "ls-remote",
+        "--heads",
+        "--tags",
+        "--refs",
+        "--",
+        url,
+    ];
+    checked(view, &args)?;
+    git_cmd(view, &args)
+        .env("GIT_ALLOW_PROTOCOL", "https:ssh:file")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("running `git ls-remote`")
+}
+
 /// The base a run request's diff is read against: the default branch of the repository's `origin`,
 /// when that remote is one the operator trusts (the clean clone's, or one in `trusted`), verified on
 /// the host — asked of the remote itself (`ls-remote`), or, when that fails, read from
@@ -5137,6 +5202,24 @@ mod tests {
         assert!(source.is::<super::NotPinnable>(), "{source}");
     }
 
+    /// jkb's own hooks-off git cannot push. The pre-push hook is the personal-identifier scan's trust
+    /// boundary, and every jkb git call runs with `core.hooksPath=/dev/null`: a push through it would
+    /// publish unscanned. Adding `push` to `SAFE_SUBCOMMANDS` means running `jkb scrub pre-push`'s
+    /// scan on that path first, as a deliberate, reviewed edit.
+    #[test]
+    fn jkb_s_git_cannot_push_so_no_push_skips_the_pre_push_scan() {
+        for args in [
+            &["push"][..],
+            &["push", "origin", "main"],
+            &["-c", "core.hooksPath=/dev/null", "push", "--no-verify"],
+            &["send-pack", "origin"],
+        ] {
+            let e = super::allowed(args).expect_err("a push must be refused");
+            assert!(e.to_string().contains("does not run `git"), "{args:?}: {e}");
+        }
+        assert!(super::allowed(&["ls-remote"]).is_ok());
+    }
+
     /// Configuration injection is deliberately NOT stripped: the dev container carries
     /// `safe.directory` grants in `GIT_CONFIG_PARAMETERS`, and removing those makes git refuse
     /// the checkout. Pinned so the list is not "tidied" into a blanket sweep.
@@ -5173,6 +5256,8 @@ mod tests {
         ("src/archive.rs", "fixture_git"), // the_archive_fixture_does_not_reach_another_repository
         ("src/git_audit.rs", "fixture_git"), // the_audit_fixture_does_not_reach_another_repository
         ("src/exec_cli/tests.rs", "fixture_git"), // the_exec_fixture_does_not_reach_another_repository
+        ("src/scrub.rs", "scanner_cmd"), // the_scanner_spawn_does_not_inherit_a_repository_selection
+        ("src/scrub/tests.rs", "fixture_git"), // the_scrub_fixture_does_not_reach_another_repository
         // The spawn is in `git_cmd`, which delegates to `isolate_git_env`; the KEY is where
         // the spawn is, since that is what the scan can see.
         ("tests/sessions.rs", "git_cmd"), // the_fixture_isolation_covers_selection_and_config

@@ -223,10 +223,10 @@ impl OpPermission {
                  types, rotate the container credential, rename sessions, send work to running sessions, \
                  switch a session to work autonomously, \
                  reclaim work, break \
-                 leases, protect a repository's branches from landings, declare a repository's \
-                 land profile, pin a repository's forge identity, waive reviews, waive failing CI \
-                 check runs, record what ran on the host, remove items, move \
-                 namespaces, compact the \
+                 leases, protect a repository's branches from landings, switch a repository's \
+                 landing scan for personal identifiers, declare a repository's land profile, pin a \
+                 repository's forge identity, waive reviews, waive failing CI check runs, record \
+                 what ran on the host, remove items, move namespaces, compact the \
                  queue and designs, start and resolve design threads, approve selections, retire \
                  and restore designs, accept, reject, pin, unpin and move work-queue \
                  entries, and \
@@ -612,8 +612,10 @@ impl Request {
             // Revisiting a design approved without the operator is the operator's review after the
             // fact (`revisit_design` is the operator's in every strategy).
             | Self::WorkflowRevisit { .. }
-            // Which branches no landing may target is the operator's, as the strategy is.
+            // Which branches no landing may target is the operator's, as the strategy is; so is which
+            // landings the host's scanner may refuse.
             | Self::RepoProtect { .. }
+            | Self::RepoScrub { .. }
             | Self::RepoLandProfile { .. }
             // So is which forge repository a repo is: it decides where the host's tokens go.
             | Self::RepoForge { .. }
@@ -892,6 +894,7 @@ impl Request {
             | Self::ExecLandDue { .. }
             | Self::ExecLandClaim { .. }
             | Self::RepoProtect { .. }
+            | Self::RepoScrub { .. }
             | Self::RepoLandProfile { .. }
             | Self::RepoForge { .. }
             | Self::RepoForgeShow { .. }
@@ -1086,6 +1089,7 @@ impl Request {
             | Self::QueueMove { .. }
             | Self::ExecOutput { .. }
             | Self::RepoProtect { .. }
+            | Self::RepoScrub { .. }
             | Self::RepoLandProfile { .. }
             | Self::RepoForge { .. }
             | Self::CheckWaive { .. }

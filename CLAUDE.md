@@ -179,8 +179,9 @@ and the MCP server. See `openspec/changes/jkb-v1-foundation/design.md`.
 - **Writes go through the single writer-actor**; core is synchronous, async only
   at the edges (ollama HTTP, file-watching, MCP).
 - **Indexes are derived** — anything in an index must be rebuildable from the VFS.
-- **The repo is public; `scripts/scrub-scan.sh` guards personal identifiers.** Keep your own values
-  in `~/.jkb/scrub-denylist`, never in the repo.
+- **The repo is public; `scripts/scrub-scan.sh` guards personal identifiers, and the pre-push hook
+  scans every push (`jkb scrub pre-push`); `jkb repo scrub` adds an advisory scan at landing.** Keep
+  your own values in `~/.jkb/scrub-denylist`, never in the repo.
 - **Plans are sprint-sized.** The hierarchy is design (or goal) > **milestone** (jkb's `plan`, a
   goal several sprints serve) > **sprint** (jkb's `step`: an ordered, finishable batch toward the
   milestone) > task. A sprint holds about 5 to 10 open tasks, and jkb refuses the 11th without

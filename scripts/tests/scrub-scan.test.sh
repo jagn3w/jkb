@@ -424,8 +424,199 @@ case_usage() {
     [ -z "$bad" ] && ok "usage errors and unknown revisions exit 2" || fail "usage" "$bad"
 }
 
+# --diffs: a value added in one commit and removed in the next is found though the tip is clean;
+# each finding names the commit, the path and the line in the new file; a value in an added PATH is
+# a path finding; a merge is read against its first parent; a binary file is skipped.
+case_diffs() {
+    local bad="" base add rm_ added_path merge_c
+    mkrepo diffs
+    printf 'x\n' >"$r/a.txt"
+    commit_all
+    base="$(git -C "$r" rev-parse HEAD)"
+    printf 'one\ntwo\nby %s\n' "$s_user" >"$r/b.txt"
+    commit_all
+    add="$(git -C "$r" rev-parse --short HEAD)"
+    printf 'one\ntwo\n' >"$r/b.txt"
+    commit_all
+    touch "$r/notes-$s_user.txt"
+    commit_all
+    added_path="$(git -C "$r" rev-parse --short HEAD)"
+    printf '%s\n' "$s_user" >"$work/deny-diffs"
+    JKB_SCRUB_DENYLIST="$work/deny-diffs" scan --tree HEAD
+    case "$out" in *"b.txt"*) bad="$bad [the tip still holds the line]" ;; esac
+    JKB_SCRUB_DENYLIST="$work/deny-diffs" scan --diffs "$base..HEAD"
+    [ "$rc" = 1 ] || bad="$bad [exit $rc, wanted 1]"
+    case "$out" in *"commit $add b.txt:3: denylist entry #1"*) ;; *) bad="$bad [no line finding: $(tr '\n' '|' <<<"$out")]" ;; esac
+    case "$out" in *"commit $added_path [redacted path "*"]: denylist entry #1 in the path"*) ;; *) bad="$bad [no path finding: $(tr '\n' '|' <<<"$out")]" ;; esac
+    grep -qiF "$s_user" <<<"$out$err" && bad="$bad [the output prints the value]"
+    # A merge: its first-parent diff carries the side branch's added line.
+    git_q -C "$r" checkout -q -b side "$base"
+    printf 'side %s\n' "$s_email" >"$r/side.txt"
+    commit_all
+    git_q -C "$r" checkout -q main
+    git_q -C "$r" merge -q --no-ff -m merge side
+    merge_c="$(git -C "$r" rev-parse --short HEAD)"
+    git -C "$r" rev-parse HEAD >"$work/merge-list"
+    scan --diffs "@$work/merge-list"
+    [ "$rc" = 1 ] && [ "$out" = "commit $merge_c side.txt:1: email" ] \
+        || bad="$bad [a merge: exit $rc, $(tr '\n' '|' <<<"$out")]"
+    # A binary file is skipped, as --tree skips it.
+    printf 'bin\000%s\n' "$s_email" >"$r/blob.bin"
+    commit_all
+    scan --diffs HEAD~1..HEAD
+    [ "$rc" = 0 ] && [ -z "$out" ] || bad="$bad [a binary file: exit $rc, $(tr '\n' '|' <<<"$out")]"
+    # An added line that itself looks like a header is content.
+    printf '+++ b/%s\n@@ -1 +1 @@ %s\n' "$s_email" "$s_email" >"$r/hdr.txt"
+    commit_all
+    scan --diffs HEAD~1..HEAD
+    [ "$out" = "$(printf '%s\n' "commit $(git -C "$r" rev-parse --short HEAD) hdr.txt:1: email" \
+        "commit $(git -C "$r" rev-parse --short HEAD) hdr.txt:2: email")" ] \
+        || bad="$bad [header-like lines: $(tr '\n' '|' <<<"$out")]"
+    scan --diffs no-such-ref..HEAD
+    [ "$rc" = 2 ] || bad="$bad [an unreadable range: exit $rc, wanted 2]"
+    [ -z "$bad" ] && ok "--diffs finds added lines and paths per commit, merges by first parent, skips binaries" \
+        || fail "diffs" "$bad"
+}
+
+# @<file>: commit ids one per line; an EMPTY file names no commit and scans nothing, never HEAD.
+case_commit_list() {
+    local bad="" want
+    mkrepo commitlist
+    printf 'by %s\n' "$s_email" >"$r/a.txt"
+    commit_all "with $s_email"
+    : >"$work/empty-list"
+    scan --diffs "@$work/empty-list" --messages "@$work/empty-list"
+    [ "$rc" = 0 ] && [ -z "$out" ] || bad="$bad [an empty list scanned something: exit $rc, $(tr '\n' '|' <<<"$out")]"
+    git -C "$r" rev-parse HEAD >"$work/one-list"
+    want="$(git -C "$r" rev-parse --short HEAD)"
+    scan --diffs "@$work/one-list" --messages "@$work/one-list"
+    [ "$rc" = 1 ] && [ "$out" = "$(printf '%s\n' "commit $want a.txt:1: email" "commit $want: email")" ] \
+        || bad="$bad [a listed commit: exit $rc, $(tr '\n' '|' <<<"$out")]"
+    printf 'nope\n' >"$work/bad-list"
+    scan --diffs "@$work/bad-list"
+    [ "$rc" = 2 ] || bad="$bad [an unreadable id: exit $rc, wanted 2]"
+    scan --messages "@$work/no-such-list"
+    [ "$rc" = 2 ] || bad="$bad [a missing list: exit $rc, wanted 2]"
+    [ -z "$bad" ] && ok "@<file> scans the commits listed, and an empty list scans nothing" \
+        || fail "commit list" "$bad"
+}
+
+# --allow-file replaces the allow file beside the script; a named file that is missing exits 2.
+case_allow_file_flag() {
+    local bad=""
+    mkrepo allowflag
+    mkdir -p "$r/vendor"
+    printf 'by %s\n' "$s_email" >"$r/vendor/a.txt"
+    commit_all
+    printf 'email vendor/*  # third-party authors\n' >"$work/allow-flag"
+    scan --tree HEAD --allow-file "$work/allow-flag"
+    [ "$rc" = 0 ] && [ -z "$out" ] || bad="$bad [the named file's exemption: exit $rc, $(tr '\n' '|' <<<"$out")]"
+    scan --diffs HEAD --allow-file "$work/allow-flag"
+    [ "$rc" = 0 ] && [ -z "$out" ] || bad="$bad [the exemption under --diffs: exit $rc, $(tr '\n' '|' <<<"$out")]"
+    scan --tree HEAD
+    [ "$rc" = 1 ] || bad="$bad [the default allow file exempted it: exit $rc]"
+    scan --tree HEAD --allow-file "$work/no-such-allow"
+    [ "$rc" = 2 ] || bad="$bad [a missing named allow file: exit $rc, wanted 2]"
+    [ -z "$bad" ] && ok "--allow-file replaces the allow file, and a missing one exits 2" \
+        || fail "allow-file flag" "$bad"
+}
+
+# --require-denylist: a missing denylist and an empty one exit 2 instead of skipping the value rules.
+case_require_denylist() {
+    local bad=""
+    mkrepo requiredeny
+    printf 'x\n' >"$r/a.txt"
+    commit_all
+    HOME="$work/no-home" scan --tree HEAD --require-denylist
+    [ "$rc" = 2 ] || bad="$bad [no denylist: exit $rc, wanted 2]"
+    case "$err" in *"~/.jkb/scrub-denylist"*) ;; *) bad="$bad [the refusal does not name ~/.jkb/scrub-denylist: $err]" ;; esac
+    printf '# only a comment\n\n' >"$work/deny-empty"
+    JKB_SCRUB_DENYLIST="$work/deny-empty" scan --tree HEAD --require-denylist
+    [ "$rc" = 2 ] || bad="$bad [an empty denylist: exit $rc, wanted 2]"
+    JKB_SCRUB_DENYLIST=/dev/null scan --tree HEAD --require-denylist
+    [ "$rc" = 2 ] || bad="$bad [/dev/null as the denylist: exit $rc, wanted 2]"
+    HOME="$work/no-home" scan --tree HEAD
+    [ "$rc" = 0 ] || bad="$bad [without the flag, no denylist still passes: exit $rc]"
+    printf '%s\n' "$s_user" >"$work/deny-one"
+    JKB_SCRUB_DENYLIST="$work/deny-one" scan --tree HEAD --require-denylist
+    [ "$rc" = 0 ] || bad="$bad [a denylist with an entry: exit $rc, wanted 0]"
+    [ -z "$bad" ] && ok "--require-denylist refuses a missing or empty denylist" \
+        || fail "require denylist" "$bad"
+}
+
+# Attributes cannot blind the scan: a committed `secret.txt -diff`, a worktree `* -diff` and a global
+# core.attributesFile `* binary` each leave the value found, by --tree and by --diffs.
+case_attribute_neutrality() {
+    local bad="" mode
+    mkrepo attrs
+    printf 'by %s\n' "$s_user" >"$r/secret.txt"
+    printf 'secret.txt -diff\n' >"$r/.gitattributes"
+    commit_all
+    # And the work tree's copy says every file is binary, uncommitted.
+    printf '* -diff\n' >"$r/.gitattributes"
+    printf '%s\n' "$s_user" >"$work/deny-attrs"
+    for mode in "--tree HEAD" "--tree" "--diffs HEAD"; do
+        # shellcheck disable=SC2086
+        JKB_SCRUB_DENYLIST="$work/deny-attrs" scan $mode
+        case "$out" in *"secret.txt"*"denylist entry #1"*) ;; *) bad="$bad [committed -diff, $mode: exit $rc, $(tr '\n' '|' <<<"$out")]" ;; esac
+    done
+    printf '* binary\n' >"$work/global-attrs"
+    git config --global core.attributesFile "$work/global-attrs"
+    for mode in "--tree HEAD" "--diffs HEAD"; do
+        # shellcheck disable=SC2086
+        JKB_SCRUB_DENYLIST="$work/deny-attrs" scan $mode
+        case "$out" in *"secret.txt"*"denylist entry #1"*) ;; *) bad="$bad [global attributes, $mode: exit $rc, $(tr '\n' '|' <<<"$out")]" ;; esac
+    done
+    git config --global --unset core.attributesFile
+    [ -z "$bad" ] && ok "a committed, worktree or global attribute cannot hide a text file from --tree or --diffs" \
+        || fail "attribute neutrality" "$bad"
+}
+
+# One value placed once in a file gives the same kinds from --tree and from --diffs.
+case_tree_diffs_parity() {
+    local bad="" tree_kinds diff_kinds
+    mkrepo parity
+    git_q -C "$r" commit -q --allow-empty -m base
+    printf 'a %s b %s c %s d %s\n' "$s_email" "$s_home/x" "$s_host" "$s_user" >"$r/all.txt"
+    commit_all
+    printf '~%s\n' "$s_user" >"$work/deny-parity"
+    JKB_SCRUB_DENYLIST="$work/deny-parity" scan --tree HEAD
+    tree_kinds="$(sed 's/^all.txt:1: //' <<<"$out")"
+    JKB_SCRUB_DENYLIST="$work/deny-parity" scan --diffs HEAD~1..HEAD
+    diff_kinds="$(sed 's/^commit [0-9a-f]* all.txt:1: //' <<<"$out")"
+    [ -n "$tree_kinds" ] && [ "$tree_kinds" = "$diff_kinds" ] \
+        || bad="$bad [--tree: $(tr '\n' '|' <<<"$tree_kinds") --diffs: $(tr '\n' '|' <<<"$diff_kinds")]"
+    [ "$(grep -c '' <<<"$diff_kinds")" = 4 ] || bad="$bad [not all four kinds: $(tr '\n' '|' <<<"$diff_kinds")]"
+    [ -z "$bad" ] && ok "--tree and --diffs give the same kinds for the same text" \
+        || fail "tree/diffs parity" "$bad"
+}
+
+# --redact-entries: a denylist value and the git user.name each print `a denylist entry`, with no
+# number; without the flag the numbered kinds are unchanged.
+case_redact_entries() {
+    local bad="" all
+    mkrepo redact
+    printf 'by %s\n' "$s_user" >"$r/a.txt"
+    printf 'by Zed Quxley\n' >"$r/b.txt"
+    commit_all
+    git -C "$r" config user.name "Zed Quxley"
+    printf '# one\n%s\n' "$s_user" >"$work/deny-redact"
+    JKB_SCRUB_DENYLIST="$work/deny-redact" scan --tree HEAD --redact-entries
+    [ "$rc" = 1 ] && [ "$out" = "$(printf '%s\n' "a.txt:1: a denylist entry" "b.txt:1: a denylist entry")" ] \
+        || bad="$bad [redacted: exit $rc, $(tr '\n' '|' <<<"$out")]"
+    all="$out$err"
+    grep -qE 'denylist entry #[0-9]|user\.name' <<<"$all" && bad="$bad [a number or kind leaked: $(tr '\n' '|' <<<"$all")]"
+    JKB_SCRUB_DENYLIST="$work/deny-redact" scan --tree HEAD
+    [ "$out" = "$(printf '%s\n' "a.txt:1: denylist entry #2" "b.txt:1: git user.name")" ] \
+        || bad="$bad [unredacted: $(tr '\n' '|' <<<"$out")]"
+    [ -z "$bad" ] && ok "--redact-entries prints every value kind as 'a denylist entry'; without it, numbers stay" \
+        || fail "redact entries" "$bad"
+}
+
 run_cases case_audit_kinds_caught case_placeholders_pass case_output_never_prints_value \
     case_denylist_hygiene case_messages case_allow_file case_case_insensitive case_git_identity \
-    case_host_inside_allowed_match case_url_login case_path_redacted case_whole_word case_whole_word_locales case_usage
+    case_host_inside_allowed_match case_url_login case_path_redacted case_whole_word case_whole_word_locales case_usage \
+    case_diffs case_commit_list case_allow_file_flag case_require_denylist case_attribute_neutrality \
+    case_tree_diffs_parity case_redact_entries
 
 finish

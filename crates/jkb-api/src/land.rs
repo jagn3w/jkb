@@ -21,6 +21,10 @@
 //!    for the land runner; a fast landing is refused while its staging branch's CI is red, here and
 //!    again at claim ([`red_at_claim`]).
 //! 6. **One landing per repository**: the schema's ([`jkb_core::exec::land::request`]).
+//! 7. **The advisory scan**, for a repository the operator switched on ([`jkb_core::land_scrub`]):
+//!    before this transaction, and outside it, the host's scanner reads what the landing brings
+//!    (`head ^onto`) and a finding refuses it ([`crate::scrub`]). An early warning, never a guarantee:
+//!    `onto` is read from refs the container writes, and the push scan is what guards publishing.
 //!
 //! **The record is the daemon's too** ([`record_finish`]): in the land runner's finish transaction,
 //! from the runner's STRUCTURED result ([`LandResult`], required on a landing's finish and refused on a

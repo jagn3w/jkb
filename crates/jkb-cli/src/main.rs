@@ -47,6 +47,7 @@ mod remote;
 mod repo;
 mod review;
 mod scratch;
+mod scrub;
 mod service;
 mod session;
 mod session_cli;
@@ -330,6 +331,12 @@ enum Command {
     Code {
         #[command(subcommand)]
         cmd: code_cli::CodeCmd,
+    },
+    /// The personal-identifier scan of what a push publishes: `jkb scrub pre-push`, which the
+    /// repository's pre-push hook runs. Opens no database.
+    Scrub {
+        #[command(subcommand)]
+        cmd: scrub::ScrubCmd,
     },
     /// The message queue: topics, sends, NDJSON subscriptions (design r3.2 Q6).
     Mq {
@@ -1710,6 +1717,19 @@ enum RepoCmd {
         #[arg(long)]
         repo: Option<String>,
     },
+    /// Show whether `staging.land` scans what each landing brings for personal identifiers, or, with
+    /// `--on`/`--off`, switch it. An advisory early warning, off by default: the pre-push scan
+    /// (`jkb scrub pre-push`) is the guarantee. The operator's.
+    Scrub {
+        /// The repo key (default: this directory's repository).
+        repo: Option<String>,
+        /// Scan every landing of the repository.
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// Stop scanning its landings.
+        #[arg(long)]
+        off: bool,
+    },
     /// Show a repository's land profile — which gate a landing runs (`jkb`: jkb's own queue;
     /// `command`: the stored gate, `jkb task gate`, run offline after a fetch; `none`: landed
     /// unverified) and what its jails get; with `--kind` or `--clear`, store or clear it. The
@@ -2640,6 +2660,11 @@ fn run(cli: Cli) -> Result<()> {
     if let Command::Code { cmd } = &cli.command {
         return code_cli::run(cmd, cli.json);
     }
+    // `jkb scrub pre-push` is git and the embedded scanner, likewise: the pre-push hook runs it on the
+    // host, and in the container (where it finds no denylist and refuses).
+    if let Command::Scrub { cmd } = &cli.command {
+        return scrub::run(cmd);
+    }
     // `jkb staging ready` is git and a verified base, likewise.
     if let Command::Staging {
         cmd: StagingCmd::Ready { .. },
@@ -2869,7 +2894,10 @@ fn run(cli: Cli) -> Result<()> {
             rbac_cli::workflow(&jkb_api::LocalBackend::new(db).with_actor("cli"), cmd, json)
         }
         Command::Attest { .. } => unreachable!("dispatched before the database is opened"),
-        Command::Serve { .. } | Command::Service { .. } | Command::Code { .. } => {
+        Command::Serve { .. }
+        | Command::Service { .. }
+        | Command::Code { .. }
+        | Command::Scrub { .. } => {
             unreachable!("dispatched before the database is opened")
         }
         Command::Guide => {
@@ -5441,6 +5469,12 @@ fn cmd_serve(
         jkb_daemon::log::err(&format!("jkb serve: no CI poller: {e}"));
     }
     cfg.ci_poll = Some(jkb_api::ci_poll::CiPollHook(poller));
+    // The advisory landing scan (`scrub`): for a repository the operator switched on, `staging.land`
+    // scans what the landing brings with the scanner compiled into this binary, the denylist under
+    // the host user's home never leaving this process.
+    cfg.land_scan = Some(jkb_api::scrub::LandScanHook(Arc::new(
+        scrub::HostLandScan::host(),
+    )));
     // Each op's line and the writer watchdog's (`jkb_daemon::telemetry`), under `~/.jkb/logs`: unlike
     // `serve.log`, which sits beside the database, that directory is bound into the dev container, so
     // an agent there can read the daemon's side of a stall it saw. It can write there too, so the log

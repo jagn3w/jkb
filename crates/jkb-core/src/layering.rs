@@ -104,6 +104,7 @@ const PLACED: &[(&str, Layer, Build)] = &[
     ("protected", Work, Production),
     ("repo_forge", Work, Production),
     ("land_profile", Work, Production),
+    ("land_scrub", Work, Production),
     // L5 sessions
     ("claude_session", Sessions, Production), // harness-leak: the sessions module, placed by name
     ("timeline", Sessions, Production),

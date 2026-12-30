@@ -323,6 +323,21 @@ impl<'a> Ops<'a> {
                 self.json,
             ),
             Command::Repo {
+                cmd: super::RepoCmd::Scrub { repo, on, off },
+            } => crate::scrub::repo_scrub(
+                self.backend,
+                self.remote,
+                repo,
+                if on {
+                    Some(true)
+                } else if off {
+                    Some(false)
+                } else {
+                    None
+                },
+                self.json,
+            ),
+            Command::Repo {
                 cmd:
                     super::RepoCmd::LandProfile {
                         repo,

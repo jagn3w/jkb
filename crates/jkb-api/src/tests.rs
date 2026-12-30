@@ -1101,6 +1101,10 @@ pub(crate) fn samples() -> Vec<Request> {
             branch: Some("release".into()),
             unprotect: false,
         },
+        Request::RepoScrub {
+            repo: "r".into(),
+            on: Some(true),
+        },
         Request::RepoForge {
             repo: "r".into(),
             set: Some(crate::ci_poll::ForgePinAsk {
@@ -5292,6 +5296,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("exec.land.due", "land runner"),
     ("exec.land.claim", "land runner"),
     ("repo.protect", "protect"),
+    ("repo.scrub", "landing scan"),
     ("repo.land_profile", "land profile"),
     ("repo.forge", "pin a repository's forge"),
     ("repo.forge.show", "forge pin"),

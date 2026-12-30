@@ -1184,9 +1184,8 @@ pub(crate) fn lookup_repo_id(
 pub(crate) type OriginReader =
     Box<dyn Fn(&Db, &str) -> std::result::Result<Option<String>, String> + Send + Sync>;
 
-/// The `origin` of `repo`'s host checkout: the directory of the root mount of its registered
-/// `repos/<key>` namespace, which must be under `repos_root` (the host's `~/repos`), read with the
-/// hooks-off, environment-scrubbed [`crate::gitrepo::remote_url`]. Evidence only.
+/// The `origin` of `repo`'s host checkout ([`host_checkout`]), read with the hooks-off,
+/// environment-scrubbed [`crate::gitrepo::remote_url`]. Evidence only.
 ///
 /// # Errors
 /// Why there is no checkout to read.
@@ -1195,6 +1194,22 @@ pub(crate) fn host_origin(
     repo: &str,
     repos_root: &std::path::Path,
 ) -> std::result::Result<Option<String>, String> {
+    let dir = host_checkout(db, repo, repos_root)?;
+    crate::gitrepo::remote_url(&dir, "origin")
+        .map_err(|_| format!("could not read the origin of {repo}'s checkout"))
+}
+
+/// `repo`'s host checkout: the directory of the root mount of its registered `repos/<key>`
+/// namespace, which must be under `repos_root` (the host's `~/repos`) — the daemon's own record of
+/// it, never a path a request names. Canonical.
+///
+/// # Errors
+/// Why there is no checkout.
+pub(crate) fn host_checkout(
+    db: &Db,
+    repo: &str,
+    repos_root: &std::path::Path,
+) -> std::result::Result<std::path::PathBuf, String> {
     let r = repo.to_owned();
     let dir = db
         .read(move |c| {
@@ -1208,7 +1223,7 @@ pub(crate) fn host_origin(
         .map_err(|e| format!("could not read {repo}'s mount: {e}"))?;
     let Some(dir) = dir else {
         return Err(format!(
-            "repos/{repo} has no mount on the host, so there is no checkout to read origin from"
+            "repos/{repo} has no mount on the host, so there is no checkout to read"
         ));
     };
     let under = |d: &std::path::Path| {
@@ -1218,13 +1233,7 @@ pub(crate) fn host_origin(
         };
         d.starts_with(&root).then_some(d)
     };
-    let Some(dir) = under(&dir) else {
-        return Err(format!(
-            "{repo}'s mount is not a directory under the host's ~/repos"
-        ));
-    };
-    crate::gitrepo::remote_url(&dir, "origin")
-        .map_err(|_| format!("could not read the origin of {repo}'s checkout"))
+    under(&dir).ok_or_else(|| format!("{repo}'s mount is not a directory under the host's ~/repos"))
 }
 
 /// Clears a commit's settle: every open's one write ([`jkb_core::ci_ledger::clear_settle`] under actor

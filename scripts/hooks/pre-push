@@ -1,37 +1,61 @@
 #!/bin/sh
-# Repo-local pre-push hook: refuse to publish history that does not descend from the public root.
-# Installed by scripts/setup.sh, beside post-merge, and through the same chainer when a global
-# `core.hooksPath` replaces .git/hooks.
+# Repo-local pre-push hook: the one guard on what this repository publishes. Installed by
+# scripts/setup.sh, beside post-merge, and through the same chainer when a global `core.hooksPath`
+# replaces .git/hooks.
 #
-# After the fresh start, a branch based on the old history republishes all of it — old author
-# email included — the moment it is pushed to the new origin. Every push from this repository
-# (by hand on the host, a Code Factory run request, Contribute in the container) is a `git push`
-# from a checkout whose common git directory is the host checkout's `.git`, so a hook there
-# guards all of them.
+# Every push from this repository (by hand on the host, a Code Factory run request, Contribute in the
+# container) is a `git push` from a checkout whose common git directory is the host checkout's
+# `.git`, so a hook there guards all of them. It makes two checks, in order.
 #
-# THE RULE. Every commit's ancestry ends at some parentless commit, so "the only root reachable
-# from the pushed ref is the public root" is exactly "every commit it carries descends from the
-# public root". That one question also catches a merge that brings old history in (a second
-# root), an orphan branch, and a tag on an old commit.
+# 1. THE ROOT GUARD, once armed: refuse to publish history that does not descend from the public
+# root. After the fresh start, a branch based on the old history republishes all of it — old author
+# email included — the moment it is pushed to the new origin. Every commit's ancestry ends at some
+# parentless commit, so "the only root reachable from the pushed ref is the public root" is exactly
+# "every commit it carries descends from the public root". That one question also catches a merge
+# that brings old history in (a second root), an orphan branch, and a tag on an old commit.
 #
-# SELF-CONTAINED ON PURPOSE. Plain sh, bare git, nothing else: it sources no file from the
-# checkout and calls neither `jkb` nor `jkb serve`, so a push never depends on the daemon and the
-# hook behaves the same on the host and in the container. The root is a constant here rather
-# than a file read at push time, so the bytes installed are the bytes a PR reviewed.
+# The root guard is SELF-CONTAINED. Plain sh, bare git, nothing else: it sources no file from the
+# checkout and calls neither `jkb` nor `jkb serve`. The root is a constant here rather than a file
+# read at push time, so the bytes installed are the bytes a PR reviewed. UNARMED, it is skipped and
+# prints nothing. The fresh-start runbook arms it by setting `public_root` in a PR, then pulling on
+# the host (the post-merge hook re-runs setup.sh, which installs it).
 #
-# UNARMED, it exits 0 and prints nothing: today's pushes of the old history keep working. The
-# fresh-start runbook arms it by setting `public_root` in a PR, then pulling on the host (the
-# post-merge hook re-runs setup.sh, which installs it).
+# 2. THE PERSONAL-IDENTIFIER SCAN, always: the push is the scrub's trust boundary. The hook hands
+# `jkb scrub pre-push` git's two hook arguments (the remote's name and the URL git pushes to) and the
+# ref lines git wrote on this hook's stdin, byte for byte, and nothing else: no range, branch or
+# checkout a caller could choose. That is the operator's installed jkb, found on PATH, which opens no
+# database and does not call the daemon; it scans every pushed tip's tree and the added lines, new
+# paths and messages of every commit the server's own `ls-remote` does not hold, with the scanner
+# compiled into it, and refuses on a finding or on any doubt without printing a value or a denylist
+# entry number. Where jkb is missing, the push is refused. In the container there is no denylist, so
+# jkb refuses: a push from there, Contribute's included, is refused, which is wanted — an unscanned
+# publish is the hole.
 #
-# It applies to EVERY remote. Remote names change during the runbook (origin becomes archive,
+# Both checks apply to EVERY remote. Remote names change during the runbook (origin becomes archive,
 # then origin is added again), so a guard keyed on a name would guard the wrong repository for a
-# while. A push meant to carry the old history bypasses it with `git push --no-verify`.
+# while. A push meant to carry the old history (to the private archive) bypasses both with
+# `git push --no-verify`. Measured on git 2.51.1: pre-push runs on `git push --dry-run`, so that is
+# the way to ask the scan without publishing.
 
 public_root=""   # armed by the fresh-start runbook; 40 or 64 lower-case hex, or empty
 
-[ -n "$public_root" ] || exit 0
-
 say() { printf 'jkb pre-push: %s\n' "$*" >&2; }
+
+# git's ref lines, read ONCE: both checks read them, and stdin can be read only once. mktemp makes the
+# file 0600.
+refs="$(mktemp 2>/dev/null)" || refs=""
+if [ -z "$refs" ]; then
+    say "could not make a temporary file for the pushed refs; refusing."
+    exit 1
+fi
+trap 'rm -f "$refs"' EXIT
+if ! cat >"$refs"; then
+    say "could not read the pushed refs from git; refusing."
+    exit 1
+fi
+
+# root_guard — check 1, reading the ref lines on stdin. It exits 1 itself on a refusal.
+root_guard() {
 
 case "$public_root" in
     *[!0-9a-f]*) bad_root=1 ;;
@@ -169,4 +193,20 @@ while read -r local_ref local_oid remote_ref remote_oid; do
     refused=1
 done
 
-exit "$refused"
+[ "$refused" -eq 0 ] || exit 1
+}
+
+[ -z "$public_root" ] || root_guard <"$refs"
+
+# --- check 2: the personal-identifier scan, always ---------------------------------------------
+jkb_bin="$(command -v jkb 2>/dev/null)" || jkb_bin=""
+if [ -z "$jkb_bin" ]; then
+    say "jkb not found: the push cannot be scanned for personal identifiers; refusing."
+    say "  Install jkb (scripts/setup.sh) and push again."
+    exit 1
+fi
+if ! "$jkb_bin" scrub pre-push "$1" "$2" <"$refs"; then
+    say "refusing the push: the personal-identifier scan did not pass (above)."
+    exit 1
+fi
+exit 0

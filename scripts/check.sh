@@ -231,10 +231,11 @@ step_shell_syntax() {
 }
 
 # PERSONAL IDENTIFIERS. The repository is public, and an email, a home path or a machine name
-# committed once is published for good. scripts/scrub-scan.sh scans the working tree's tracked files
-# and the message of every commit since the merge-base with the tier's base (`--base`, else
-# JKB_CHECK_BASE, else main), with the structural rules and, where the machine has one, the
-# operator's denylist. In both tiers and unscoped: it takes about two seconds, and a value can arrive
+# committed once is published for good. scripts/scrub-scan.sh scans the working tree's tracked files,
+# and the message and added lines of every commit since the merge-base with the tier's base
+# (`--base`, else JKB_CHECK_BASE, else main) — a value added in one commit and removed in a later one
+# is published by the history though the tree is clean — with the structural rules and, where the
+# machine has one, the operator's denylist. In both tiers and unscoped: it takes about two seconds, and a value can arrive
 # in any file. It never prints a matched value, so its output can be quoted anywhere.
 step_scrub() {
     local from
@@ -245,7 +246,7 @@ step_scrub() {
         (cd "$root" && bash ./scripts/scrub-scan.sh --tree)
         return
     fi
-    (cd "$root" && bash ./scripts/scrub-scan.sh --tree --messages "$from..HEAD")
+    (cd "$root" && bash ./scripts/scrub-scan.sh --tree --messages "$from..HEAD" --diffs "$from..HEAD")
 }
 
 # `macos/notifier/main.swift` is code no other gate reaches — `cargo` does not know it exists and CI
