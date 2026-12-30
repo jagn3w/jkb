@@ -267,12 +267,32 @@ fn a_filing_is_refused_where_it_would_mix_runs_or_reach_a_file() {
 }
 
 fn started(b: &LocalBackend, text: &str, branch: &str) -> String {
-    let uid = match call(
+    started_from(
         b,
         json!({ "op": "task.add", "text": text, "managed": true }),
+        branch,
     )
-    .unwrap()
-    {
+}
+
+/// Where repo `proj` is checked out, for [`started_in_proj`].
+const PROJ_DIR: &str = "/jkb-test/repo-proj";
+
+/// A task added from `proj`'s own checkout, so it is filed under `proj`'s Open work › Inbox, and
+/// started on `branch` there: the task a review under `repos/proj/codereviews/…` is of. A task
+/// lives in the repository of the step it is filed under, so its findings can be homed there.
+fn started_in_proj(b: &LocalBackend, text: &str, branch: &str) -> String {
+    crate::test_repo::mount_repo(&b.db, "proj", PROJ_DIR);
+    started_from(
+        b,
+        json!({ "op": "task.add", "text": text, "managed": true, "cwd": PROJ_DIR }),
+        branch,
+    )
+}
+
+/// The task `add` creates, started on `branch` in `proj`.
+#[allow(clippy::needless_pass_by_value)] // every call site builds its request inline
+fn started_from(b: &LocalBackend, add: serde_json::Value, branch: &str) -> String {
+    let uid = match call(b, add).unwrap() {
         Response::Added { added } => added.uid,
         other => panic!("{other:?}"),
     };
@@ -564,8 +584,8 @@ fn a_scoped_caller_s_review_credits_only_its_own_task() {
     let db = Db::open_in_memory().unwrap();
     let b = LocalBackend::new(db.clone());
     crate::test_repo::know(&b.db, &["proj"]);
-    let mine = started(&b, "mine", "shared");
-    let theirs = started(&b, "theirs", "shared");
+    let mine = started_in_proj(&b, "mine", "shared");
+    let theirs = started_in_proj(&b, "theirs", "shared");
     let scoped = reviewer_of(&db, &mine);
     file(
         &scoped,
@@ -620,10 +640,10 @@ fn gate(db: &Db, uid: &str, branch: &str) -> crate::review_gate::GateVerdict {
 fn a_scoped_skip_of_a_grafted_task_is_not_covered() {
     let db = Db::open_in_memory().unwrap();
     let b = LocalBackend::new(db.clone());
-    crate::test_repo::know(&b.db, &["proj"]);
+    crate::test_repo::mount_repo(&b.db, "proj", PROJ_DIR);
     let mine = match call(
         &b,
-        json!({ "op": "task.add", "text": "mine", "managed": true }),
+        json!({ "op": "task.add", "text": "mine", "managed": true, "cwd": PROJ_DIR }),
     )
     .unwrap()
     {
@@ -636,7 +656,7 @@ fn a_scoped_skip_of_a_grafted_task_is_not_covered() {
                 "place": { "branch": "staging", "repo": "proj", "onto": "main" } }),
     )
     .unwrap();
-    let grafted = started(&b, "grafted", "feat");
+    let grafted = started_in_proj(&b, "grafted", "feat");
     call(
         &b,
         json!({ "op": "task.landed", "uid": grafted,
@@ -679,7 +699,7 @@ fn a_non_operator_records_only_a_filing_and_the_gate_reads_the_recorded_round() 
     let db = Db::open_in_memory().unwrap();
     let b = LocalBackend::new(db.clone());
     crate::test_repo::know(&b.db, &["t", "proj"]);
-    let mine = started(&b, "mine", "feat");
+    let mine = started_in_proj(&b, "mine", "feat");
     call(
         &b,
         json!({ "op": "task.add", "text": "by hand !p1", "home": "repos/t/codereviews/hand", "managed": true }),
@@ -1544,7 +1564,7 @@ fn a_parent_files_each_round_into_a_fresh_child_and_record_reads_it_back() {
     let b = LocalBackend::new(db.clone());
     crate::test_repo::know(&b.db, &["proj"]);
     let parent = "repos/proj/codereviews";
-    let mine = started(&b, "mine", "swarm-task/x");
+    let mine = started_in_proj(&b, "mine", "swarm-task/x");
 
     let first = reviewer_as(&db, &mine, "r1");
     let one = file(
@@ -1603,8 +1623,8 @@ fn two_reviewers_on_different_branches_the_same_day_get_distinct_rounds() {
     let b = LocalBackend::new(db.clone());
     crate::test_repo::know(&b.db, &["proj"]);
     let parent = "repos/proj/codereviews";
-    let a = started(&b, "a", "feat/a");
-    let c = started(&b, "c", "feat-a");
+    let a = started_in_proj(&b, "a", "feat/a");
+    let c = started_in_proj(&b, "c", "feat-a");
     let ra = reviewer_as(&db, &a, "ra");
     let rc = reviewer_as(&db, &c, "rc");
     let fa = file(&ra, parent, &json!([{ "severity": "nit", "summary": "a" }])).unwrap();
@@ -1623,7 +1643,7 @@ fn two_reviewers_on_different_branches_the_same_day_get_distinct_rounds() {
         Some(fc.ns.as_str())
     );
     // A different branch is a different slug.
-    let d = started(&b, "d", "other");
+    let d = started_in_proj(&b, "d", "other");
     let fd = file(&reviewer_as(&db, &d, "rd"), parent, &json!([])).unwrap();
     assert_eq!(round_name(&fd.ns, parent).1, "other");
 }
@@ -1635,7 +1655,7 @@ fn an_explicit_leaf_overlapping_a_recorded_round_is_still_refused() {
     let db = Db::open_in_memory().unwrap();
     let b = LocalBackend::new(db.clone());
     crate::test_repo::know(&b.db, &["proj"]);
-    let mine = started(&b, "mine", "feat");
+    let mine = started_in_proj(&b, "mine", "feat");
     let r = reviewer_as(&db, &mine, "r");
     let leaf = "repos/proj/codereviews/r1";
     let filed = file(&r, leaf, &json!([{ "severity": "nit", "summary": "x" }])).unwrap();
@@ -1668,8 +1688,8 @@ fn one_label_reading_back_from_a_parent_records_only_the_asked_branch_s_round() 
     let b = LocalBackend::new(db.clone());
     crate::test_repo::know(&b.db, &["proj"]);
     let parent = "repos/proj/codereviews";
-    let a = started(&b, "a", "feat/a");
-    let bb = started(&b, "b", "feat/b");
+    let a = started_in_proj(&b, "a", "feat/a");
+    let bb = started_in_proj(&b, "b", "feat/b");
     let fa = file_for(
         &b,
         parent,

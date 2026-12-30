@@ -865,7 +865,9 @@ const OWNER: &str = "claude-session:swarm";
 /// a second run in the same session takes up what this one gave up.
 const RUN: &str = "swarm@1800000000";
 const BRANCH: &str = "swarm-task/lead";
-const REPO: &str = "r";
+/// The lead's repository: the test checkout's ([`crate::test_repo::DIR`]), where the lead is filed,
+/// so its review rounds are homed in the repository of the step it is under.
+const REPO: &str = "t";
 
 impl Swarm {
     /// A task whose workflow is at `implement`: the operator approved its design.

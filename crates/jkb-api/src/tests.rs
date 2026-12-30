@@ -3466,6 +3466,21 @@ fn a_step(db: &Db) -> String {
     .unwrap()
 }
 
+/// A plan step whose design is placed nowhere, so it names no repository: a task under it is homed
+/// by the ambient mount, or — outside every repo — in the global backlog, once the user agrees.
+fn a_step_in_no_repo(db: &Db) -> String {
+    let step = a_step(db);
+    db.write_txn("t", |c, _| {
+        c.execute(
+            "DELETE FROM placements WHERE item_id IN (SELECT id FROM items WHERE kind = 'design')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    step
+}
+
 /// Test 12: outside every repo, a task naming no step is refused with the words that say how to
 /// name one — before the global-backlog question, which only a request that would succeed is asked.
 #[test]
@@ -3488,7 +3503,7 @@ fn the_global_backlog_is_asked_about_only_once_everything_else_is_valid() {
     let (db, _inside, _outside, _managed) = mutate_fixture();
     let b = rooted(&db);
     // Outside every repo a new task names its step, and only then is the backlog asked about.
-    let step = a_step(&db);
+    let step = a_step_in_no_repo(&db);
     let before = |b: &LocalBackend| match call(
         b,
         json!({ "op": "kb.query", "dsl": "kind:task", "count": true }),
@@ -3728,7 +3743,7 @@ fn the_global_backlog_question_follows_every_other_refusal_and_writes_nothing() 
     let (db, _inside, _outside, _managed) = mutate_fixture();
     let b = rooted(&db);
     // Outside every repo a new task names its step, and only then is the backlog asked about.
-    let step = a_step(&db);
+    let step = a_step_in_no_repo(&db);
     let count =
         |b: &LocalBackend| match call(b, json!({ "op": "kb.query", "dsl": "", "count": true }))
             .unwrap()
@@ -5457,6 +5472,131 @@ fn task_add_under_a_repos_triage_step_creates_it_on_demand() {
     ] {
         assert_eq!(rows_with_uid(&db, uid), 1, "{uid}");
     }
+}
+
+/// Where repo `repo-a` is checked out in the step-repository homing tests.
+const REPO_A_DIR: &str = "/jkb-test/repo-a";
+
+/// Every namespace the item `uid` is placed in, with its role, sorted.
+fn placements_of(db: &Db, uid: &str) -> Vec<(String, String)> {
+    let uid = uid.to_owned();
+    let mut out = db
+        .read(move |c| {
+            Ok(c.prepare(
+                "SELECT n.path, p.role FROM placements p
+                   JOIN namespaces n ON n.id = p.namespace_id
+                   JOIN items i ON i.id = p.item_id WHERE i.uid = ?1",
+            )?
+            .query_map([&uid], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<(String, String)>, _>>()?)
+        })
+        .unwrap();
+    out.sort();
+    out
+}
+
+/// A KB with `repos/repo-a` mounted at [`REPO_A_DIR`] and `repo-b` known, for a caller standing in
+/// repo-a filing under repo-b's triage step.
+fn two_repos() -> (Db, LocalBackend) {
+    let db = Db::open_in_memory().unwrap();
+    let b = LocalBackend::new(db.clone());
+    crate::test_repo::mount_repo(&db, "repo-a", REPO_A_DIR);
+    crate::test_repo::know(&db, &["repo-b"]);
+    (db, b)
+}
+
+/// A task filed `--under` another repository's step is homed in that step's repository, whatever
+/// the cwd: measured 2026-12-30, a coordinator in jkb's worktree filed client repos' tasks into
+/// `tasks/repos/jkb/inbox`.
+#[test]
+fn task_add_under_another_repos_step_is_homed_in_the_steps_repo() {
+    let (db, b) = two_repos();
+    let added = match call(
+        &b,
+        json!({ "op": "task.add", "text": "theirs", "under": "step:inbox@repo-b",
+                "cwd": REPO_A_DIR }),
+    )
+    .unwrap()
+    {
+        Response::Added { added } => added,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(added.home, "tasks/repos/repo-b/inbox");
+    assert_eq!(
+        placements_of(&db, &added.uid),
+        vec![
+            ("tasks/inbox".to_owned(), "reference".to_owned()),
+            ("tasks/repos/repo-b/inbox".to_owned(), "primary".to_owned()),
+        ]
+    );
+    assert_eq!(
+        container_uid(&db, &added.uid).as_deref(),
+        Some("step:inbox@repo-b")
+    );
+
+    // `--backlog` goes to the step's repository's backlog, with no global-backlog question.
+    let later = match call(
+        &b,
+        json!({ "op": "task.add", "text": "later", "under": "step:inbox@repo-b",
+                "backlog": true, "cwd": REPO_A_DIR }),
+    )
+    .unwrap()
+    {
+        Response::Added { added } => added,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(later.home, "tasks/repos/repo-b/.backlog");
+}
+
+/// An explicit home in the caller's repository under another repository's step is refused, by
+/// `--home` and by a `+<ns>` alike, and writes nothing.
+#[test]
+fn task_add_with_a_home_in_another_repo_than_the_steps_is_refused() {
+    let (db, b) = two_repos();
+    for (text, home) in [
+        ("by home", Some("tasks/repos/repo-a/inbox")),
+        ("by plus +repos/repo-a/x", None),
+    ] {
+        let mut ask = json!({ "op": "task.add", "text": text, "under": "step:inbox@repo-b",
+                              "cwd": REPO_A_DIR });
+        if let Some(home) = home {
+            ask["home"] = json!(home);
+        }
+        let e = call(&b, ask).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+        assert!(
+            e.message.contains("repo `repo-b`'s plan")
+                && e.message.contains("tasks/repos/repo-b/inbox"),
+            "{e:?}"
+        );
+    }
+    let filed = db
+        .read(|c| {
+            Ok(
+                c.query_row("SELECT count(*) FROM items WHERE kind = 'task'", [], |r| {
+                    r.get::<_, i64>(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(filed, 0, "nothing written");
+}
+
+/// A step whose design is placed nowhere names no repository, so the ambient mount homes the task.
+#[test]
+fn task_add_under_a_step_of_a_design_placed_nowhere_homes_by_the_cwd() {
+    let (db, b) = two_repos();
+    let step = a_step_in_no_repo(&db);
+    let added = match call(
+        &b,
+        json!({ "op": "task.add", "text": "here", "under": step, "cwd": REPO_A_DIR }),
+    )
+    .unwrap()
+    {
+        Response::Added { added } => added,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(added.home, "tasks/repos/repo-a/inbox");
 }
 
 /// A swarm files a follow-up already settled for its run, in one write: the coordinator's filed line

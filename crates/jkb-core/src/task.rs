@@ -191,7 +191,8 @@ pub fn mint_uid(title: &str) -> String {
 /// every creator says where its task goes and none can leave it in no plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Under {
-    /// Exactly this parent: a plan step, or a task under one; anything else is refused.
+    /// Exactly this parent: a plan step, or a task under one; anything else is refused, as is a
+    /// home in another repository than the parent's.
     Parent(ItemId),
     /// The default step for the task's `home` ([`crate::plan::step_for_home`]): a step the
     /// home's namespace is mapped to, else the Open work › Inbox step of the repo the home names,
@@ -408,7 +409,8 @@ fn check_due(due: Option<&str>) -> Result<()> {
 /// # Errors
 /// [`Error::StepFull`] for a full step and no reason; a validation error if the title is over
 /// [`MAX_TITLE_CHARS`] or is more than one line with a body, the parent is unplanned or none can be
-/// found, the over-cap reason is blank or overlong, a named dependency
+/// found, the home is in another repository than an [`Under::Parent`]'s,
+/// the over-cap reason is blank or overlong, a named dependency
 /// uid does not exist or a dependency edge would create a cycle, or the due date is over
 /// [`MAX_DUE_BYTES`]; [`TypeError::NotFound`] for a parent that does not exist; otherwise a
 /// database error.
@@ -437,6 +439,7 @@ pub fn create(conn: &Connection, meta: &WriteMeta, task: &NewTask) -> Result<Ite
     let (parent, over_cap) = match &task.under {
         Under::Parent(parent) => {
             check_parent(conn, *parent)?;
+            check_home_repo(conn, *parent, &task.home)?;
             let over = crate::plan::check_step_capacity(conn, *parent, &task.over_cap)?;
             (*parent, over)
         }
@@ -506,6 +509,31 @@ fn check_parent(conn: &Connection, parent: ItemId) -> Result<()> {
     } else {
         Err(crate::plan::unplanned_parent(&p.uid, &p.kind))
     }
+}
+
+/// A task filed under `parent` lives in `parent`'s repository: a `home` naming one repository
+/// ([`crate::mount::repo_of_namespace`]) under a step or task of another
+/// ([`crate::plan::repo_of_task`]) is refused, so no creator files one repository's task in
+/// another's namespace. A home naming no repository (`tasks/inbox`), or a parent whose design names
+/// none, is no disagreement. Mirrors are not judged: a mirror is a reference the caller chose.
+fn check_home_repo(conn: &Connection, parent: ItemId, home: &str) -> Result<()> {
+    let normalized = crate::ns::normalize(home).unwrap_or_else(|_| home.to_owned());
+    let Some(home_repo) = crate::mount::repo_of_namespace(&normalized) else {
+        return Ok(());
+    };
+    let Some(parent_repo) = crate::plan::repo_of_task(conn, parent)? else {
+        return Ok(());
+    };
+    if home_repo == parent_repo {
+        return Ok(());
+    }
+    let parent_uid = crate::item::get(conn, parent)?.map_or_else(|| parent.to_string(), |p| p.uid);
+    Err(Error::Types(TypeError::Validation(format!(
+        "`{parent_uid}` is in repo `{parent_repo}`'s plan, but the task's home `{normalized}` is in \
+         repo `{home_repo}`: a task lives in the repository of the step it is filed under. Drop the \
+         `--home`/`+<ns>` to home it in `{DEFAULT_ROOT}/repos/{parent_repo}/inbox`, or file it \
+         under a step of `{home_repo}`"
+    ))))
 }
 
 /// The `tasks/` mirror namespace for a task homed at `home`, or `None` if `home` is already
@@ -2454,3 +2482,7 @@ mod title_tests;
 #[cfg(test)]
 #[path = "task_cap_tests.rs"]
 mod cap_tests;
+
+#[cfg(test)]
+#[path = "task_home_repo_tests.rs"]
+mod home_repo_tests;

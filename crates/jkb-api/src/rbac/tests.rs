@@ -620,7 +620,7 @@ fn rotating_with_keep_keeps_a_live_credential_and_replaces_anything_else() {
 #[test]
 fn a_scoped_caller_adds_only_under_its_task_and_records_only_its_own_review() {
     let kb = Kb::new();
-    crate::test_repo::know(&kb.db, &["r"]);
+    crate::test_repo::know(&kb.db, &["t"]);
     let a = add(&kb.op, "task a");
     let (_, coord) = grant(&kb.op, "coordinator", Some(&a), "c");
     let c = kb.as_token(&coord);
@@ -649,14 +649,14 @@ fn a_scoped_caller_adds_only_under_its_task_and_records_only_its_own_review() {
         other => panic!("{other:?}"),
     };
     let rev = kb.as_token(&ticket);
-    let record = json!({ "op": "task.review_record", "repo": "r", "branch": "b",
+    let record = json!({ "op": "task.review_record", "repo": "t", "branch": "b",
                          "findings": "reviews/x" });
     let e = refused(&rev, record);
     assert!(e.message.contains("jkb role attach <uid>"), "{e:?}");
     let e = refused(
         &rev,
         json!({ "op": "task.review_file", "run": { "reviewers": 1, "returned": 1 },
-                "ns": "repos/r/codereviews/x", "findings": [] }),
+                "ns": "repos/t/codereviews/x", "findings": [] }),
     );
     assert!(
         e.message.contains("jkb role attach <uid>"),
@@ -671,12 +671,12 @@ fn a_scoped_caller_adds_only_under_its_task_and_records_only_its_own_review() {
     // Under its repository's codereviews, which the task names: `jkb task start` records `repo=`.
     ok(
         &kb.op,
-        json!({ "op": "task.tag", "uid": a, "facet_value": "repo=r", "mode": "set" }),
+        json!({ "op": "task.tag", "uid": a, "facet_value": "repo=t", "mode": "set" }),
     );
     match ok(
         &rev,
         json!({ "op": "task.review_file", "run": { "reviewers": 1, "returned": 1 },
-                "ns": "repos/r/codereviews/x",
+                "ns": "repos/t/codereviews/x",
                 "findings": [{ "severity": "nit", "summary": "a nit" }] }),
     ) {
         Response::ReviewFiled { filed } => assert_eq!(filed.uids.len(), 1),
@@ -1112,14 +1112,16 @@ fn a_caller_held_to_a_finding_places_nothing_in_its_round() {
 
 /// A subtask of something inside a review round, asked for by a caller held to a task outside it,
 /// lives at the caller's own task's home — the nearest place it may write — rather than being refused.
+/// The round is in the repository the tasks are filed in (`t`, the test checkout's): a task lives in
+/// the repository of the step it is filed under.
 #[test]
 fn a_subtask_under_a_round_homes_at_the_callers_own_task() {
     let kb = Kb::new();
-    crate::test_repo::know(&kb.db, &["p"]);
+    crate::test_repo::know(&kb.db, &["t"]);
     ok(
         &kb.op,
         json!({ "op": "task.review_file", "run": { "reviewers": 1, "returned": 1 },
-                "ns": "repos/p/codereviews/r8",
+                "ns": "repos/t/codereviews/r8",
                 "findings": [{ "severity": "nit", "summary": "meh" }] }),
     );
     let (task, home) = match ok(&kb.op, json!({ "op": "task.add", "text": "own task" })) {
@@ -1130,7 +1132,7 @@ fn a_subtask_under_a_round_homes_at_the_callers_own_task() {
     let inside = match ok(
         &kb.op,
         json!({ "op": "task.add", "text": "inside", "under": task,
-                "home": "repos/p/codereviews/r8/nit" }),
+                "home": "repos/t/codereviews/r8/nit" }),
     ) {
         Response::Added { added } => added.uid,
         other => panic!("{other:?}"),

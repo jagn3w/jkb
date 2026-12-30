@@ -83,6 +83,30 @@ fn a_step(db: &Path) -> String {
     plan["steps"][0]["uid"].as_str().unwrap().to_owned()
 }
 
+/// A plan step whose design names no repository: made in `designs/nowhere`, then moved out of
+/// `designs/`, so nothing names the step's repository. A task filed under a step is homed in the
+/// step's repository; under this one, as outside every repo, it falls back to `tasks/inbox` (and
+/// `--backlog` to the global backlog question).
+fn a_step_in_no_repo(db: &Path) -> String {
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = jkb(db).arg("--json").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let design = json(&["design", "create", "Loose", "--repo", "nowhere"])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    jkb(db)
+        .args(["ns", "mv", "designs/nowhere", "loose/nowhere"])
+        .assert()
+        .success();
+    let plan = json(&[
+        "design", "plan", "create", &design, "Work", "--step", "work",
+    ]);
+    plan["steps"][0]["uid"].as_str().unwrap().to_owned()
+}
+
 /// A checkout of repo `t` beside `db`, mounted at `repos/t` in it on first use: where a test adds a
 /// task naming no step, so it is filed in `t`'s Open work › Inbox — outside every repo it would be
 /// refused.
@@ -1295,8 +1319,10 @@ fn task_add_backlog_outside_repo_errors() {
         .failure()
         .stderr(predicate::str::contains("outside a mounted repo"))
         .stderr(predicate::str::contains("--under <sprint>"));
-    // With a step, the question is reached; stdin is not a TTY → the global fallback is declined.
-    let step = a_step(&db);
+    // With a step naming no repository, the question is reached; stdin is not a TTY → the global
+    // fallback is declined. (Under a repository's step, the task goes to that repository's
+    // backlog, and nothing is asked.)
+    let step = a_step_in_no_repo(&db);
     jkb(&db)
         .args([
             "task",
@@ -1391,9 +1417,9 @@ fn task_next_scopes_to_the_repo_task_tree() {
     std::fs::create_dir(&repo).unwrap();
     mount_repo(&db, "repos/proj", &repo);
 
-    // A purely-global task — added outside every repo, so it names its step and is homed at
-    // `tasks/inbox` — and a repo-scoped task.
-    let step = a_step(&db);
+    // A purely-global task — added outside every repo under a step naming no repository, so it is
+    // homed at `tasks/inbox` — and a repo-scoped task.
+    let step = a_step_in_no_repo(&db);
     jkb(&db)
         .args(["task", "add", "global only task", "--under", &step])
         .assert()
@@ -4798,17 +4824,32 @@ fn the_read_set_answers_through_the_daemon_exactly_as_on_the_host() {
     let parent = parent["uid"].as_str().unwrap().to_owned();
     host_ok(&["task", "add", "child", "--under", &parent], &host_repo);
     host_ok(&["task", "add", "sibling needle !p2"], &host_repo);
-    // Outside the repo, a task names its step: here the repo's own Inbox, made by the adds above.
-    host_ok(
+    // Outside the repo, a task names its step: here one naming no repository, so it is homed in
+    // `tasks/inbox`, outside the repo's tree (under `step:inbox@proj` it would be the repo's own).
+    let loose = serde_json::from_str::<serde_json::Value>(&host_ok(
+        &["--json", "design", "create", "Loose", "--repo", "nowhere"],
+        &root,
+    ))
+    .unwrap()["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    host_ok(&["ns", "mv", "designs/nowhere", "loose/nowhere"], &root);
+    let loose_step = serde_json::from_str::<serde_json::Value>(&host_ok(
         &[
-            "task",
-            "add",
-            "outside the repo",
-            "--under",
-            "step:inbox@proj",
+            "--json", "design", "plan", "create", &loose, "Work", "--step", "work",
         ],
         &root,
+    ))
+    .unwrap()["steps"][0]["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let outside = host_ok(
+        &["task", "add", "outside the repo", "--under", &loose_step],
+        &root,
     );
+    assert!(outside.contains("at tasks/inbox"), "{outside}");
     host_ok(
         &["inv", "new", "debugging", "bug", "--goal", "it crashes"],
         &host_repo,

@@ -1752,7 +1752,8 @@ pub fn repo_from(
 }
 
 /// The repo `task` belongs to: its design's repo when it sits under a design, else its
-/// namespace's ([`repo_from`]). `None` for a task under neither.
+/// namespace's ([`repo_from`]). `None` for a task under neither. It answers for a plan step too
+/// (the walk starts at the item itself): a step's repo is its design's.
 ///
 /// # Errors
 /// A database error.

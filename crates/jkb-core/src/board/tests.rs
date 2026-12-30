@@ -276,23 +276,37 @@ fn an_unreadable_strategy_goes_to_its_own_strip_with_no_moves() {
 fn a_task_s_repo_is_its_design_s_else_its_namespace_s() {
     let db = db();
     let (_, _, steps) = plan_in(&db, "app", "P", 1);
-    // Homed in web's namespace, but under app's design: app's.
+    // Homed in web's namespace, but under app's design: app's. `task::create` refuses that home
+    // under app's step, so each is re-homed into web after it is filed, as a task homed before that
+    // rule (or moved since) would be.
+    let rehome = |c: &rusqlite::Connection, m: &crate::WriteMeta, t: ItemId| {
+        let web = ns::ensure(c, m, "tasks/repos/web/inbox")?;
+        crate::placement::set_primary(c, m, t, web, 0)
+    };
     let planned = db
         .write_txn("t", {
             let parent = id(&db, &steps[0]);
             move |c, m| {
-                let mut t = NewTask::new("task:planned", "planned", Under::Parent(parent));
-                t.home = "tasks/repos/web/inbox".to_owned();
-                task::create(c, m, &t)
+                let t = task::create(
+                    c,
+                    m,
+                    &NewTask::new("task:planned", "planned", Under::Parent(parent)),
+                )?;
+                rehome(c, m, t)?;
+                Ok(t)
             }
         })
         .unwrap();
     // A subtask of the planned task: its design is two containers up.
     let sub = db
         .write_txn("t", move |c, m| {
-            let mut t = NewTask::new("task:sub", "sub", Under::Parent(planned));
-            t.home = "tasks/repos/web/inbox".to_owned();
-            task::create(c, m, &t)
+            let t = task::create(
+                c,
+                m,
+                &NewTask::new("task:sub", "sub", Under::Parent(planned)),
+            )?;
+            rehome(c, m, t)?;
+            Ok(t)
         })
         .unwrap();
     let loose = loose_task(&db, "task:loose", "tasks/repos/web/inbox");
