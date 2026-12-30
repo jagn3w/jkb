@@ -613,10 +613,61 @@ case_redact_entries() {
         || fail "redact entries" "$bad"
 }
 
+# --diffs over a path git C-quotes in its patch headers (a tab, a double quote): the finding prints
+# and redacts the real name, so a whole-word entry after the tab is caught in the path (the `t` of
+# `\t` is no word boundary), the b/ prefix comes off, and an exemption glob matches it. A made-up
+# entry; the tab-named file is written by printf so this file holds no tab in a path.
+case_quoted_diff_paths() {
+    local bad="" tabbed all
+    mkrepo quoted
+    printf 'x\n' >"$r/a.txt"
+    commit_all
+    tabbed="$(printf 'x\tZorblax')"
+    printf 'by Qwertzelle\n' >"$r/$tabbed"
+    printf 'by Qwertzelle\n' >"$r/q\"t.txt"
+    mkdir -p "$r/ven\"dor"
+    printf 'by %s\n' "$s_email" >"$r/ven\"dor/a.txt"
+    commit_all
+    printf '~Zorblax\nQwertzelle\n' >"$work/deny-quoted"
+    JKB_SCRUB_DENYLIST="$work/deny-quoted" scan --diffs HEAD --redact-entries
+    all="$out$err"
+    [ "$rc" = 1 ] || bad="$bad [exit $rc, wanted 1]"
+    grep -qi 'zorblax' <<<"$all" && bad="$bad [the whole-word entry was printed: $(tr '\n\t' '|~' <<<"$all")]"
+    grep -qi 'qwertzelle' <<<"$all" && bad="$bad [the value was printed]"
+    grep -qE 'commit [0-9a-f]+ \[redacted path [0-9a-f]+\]:1: a denylist entry' <<<"$out" \
+        || bad="$bad [the tab-named file's line is not redacted by path: $(tr '\n\t' '|~' <<<"$out")]"
+    grep -qE '^commit [0-9a-f]+ q"t\.txt:1: a denylist entry$' <<<"$out" \
+        || bad="$bad [a quoted path is not printed as its name: $(tr '\n\t' '|~' <<<"$out")]"
+    grep -qE '^commit [0-9a-f]+ ven"dor/a\.txt:1: email$' <<<"$out" \
+        || bad="$bad [the unexempted email in a quoted directory: $(tr '\n\t' '|~' <<<"$out")]"
+    printf 'email ven"dor/*\n' >"$work/allow-quoted"
+    JKB_SCRUB_DENYLIST="$work/deny-quoted" scan --diffs HEAD --redact-entries --allow-file "$work/allow-quoted"
+    grep -q 'ven"dor' <<<"$out" && bad="$bad [an exemption glob missed a quoted path: $(tr '\n\t' '|~' <<<"$out")]"
+    [ -z "$bad" ] && ok "--diffs reads a quoted patch path as its name: redacted, printed and exempted as the tree is" \
+        || fail "quoted diff paths" "$bad"
+}
+
+# --redact-entries: a short denylist entry's refusal names no line, since its number is the entry's.
+case_short_entry_redacted() {
+    local bad=""
+    mkrepo shortent
+    printf 'x\n' >"$r/a.txt"
+    commit_all
+    printf '# one\nlongenough\nab\n' >"$work/deny-short"
+    JKB_SCRUB_DENYLIST="$work/deny-short" scan --tree HEAD --redact-entries
+    [ "$rc" = 2 ] || bad="$bad [redacted: exit $rc, wanted 2]"
+    grep -qE 'line [0-9]|#[0-9]' <<<"$err" && bad="$bad [a line number leaked: $err]"
+    grep -q 'shorter than 4' <<<"$err" || bad="$bad [the refusal does not say why: $err]"
+    JKB_SCRUB_DENYLIST="$work/deny-short" scan --tree HEAD
+    [ "$rc" = 2 ] && grep -q 'denylist line 3 is shorter' <<<"$err" || bad="$bad [unredacted: exit $rc, $err]"
+    [ -z "$bad" ] && ok "a short entry is refused, by line number only without --redact-entries" \
+        || fail "short entry redacted" "$bad"
+}
+
 run_cases case_audit_kinds_caught case_placeholders_pass case_output_never_prints_value \
     case_denylist_hygiene case_messages case_allow_file case_case_insensitive case_git_identity \
     case_host_inside_allowed_match case_url_login case_path_redacted case_whole_word case_whole_word_locales case_usage \
     case_diffs case_commit_list case_allow_file_flag case_require_denylist case_attribute_neutrality \
-    case_tree_diffs_parity case_redact_entries
+    case_tree_diffs_parity case_redact_entries case_quoted_diff_paths case_short_entry_redacted
 
 finish

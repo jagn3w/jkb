@@ -691,7 +691,10 @@ pub fn run(cli: Cli, remote: &str) -> Result<()> {
                 cmd: ExecCmd::LandGate,
             } => super::exec_cli::land_runner::gate_cli(),
             Command::Code { cmd } => super::code_cli::run(&cmd, cli.json),
-            Command::Scrub { cmd } => super::scrub::run(&cmd),
+            Command::Scrub { cmd } => {
+                super::scrub::run(&cmd);
+                Ok(())
+            }
             command @ Command::Staging {
                 cmd: StagingCmd::Ready { .. },
             } => super::staging_ready_cli(&command, cli.json),

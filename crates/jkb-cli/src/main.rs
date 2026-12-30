@@ -2663,7 +2663,8 @@ fn run(cli: Cli) -> Result<()> {
     // `jkb scrub pre-push` is git and the embedded scanner, likewise: the pre-push hook runs it on the
     // host, and in the container (where it finds no denylist and refuses).
     if let Command::Scrub { cmd } = &cli.command {
-        return scrub::run(cmd);
+        scrub::run(cmd);
+        return Ok(());
     }
     // `jkb staging ready` is git and a verified base, likewise.
     if let Command::Staging {

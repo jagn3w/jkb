@@ -543,3 +543,51 @@ fn the_landing_scan_reads_what_the_landing_brings() {
     let e = landing_scan(&fx.repo, &head, "staging", &fx.host(), LAND_SCAN_BOUND).unwrap_err();
     fx.assert_quiet(&format!("{e:#}"));
 }
+
+/// A whole-word entry, made up, that this file never writes beside a word boundary.
+const WORD: &str = "wordblix";
+
+/// A path git C-quotes in its patch headers (a tab before a whole-word entry) is read as its name,
+/// so the entry is redacted from the path in the push scan and in the landing scan alike.
+#[test]
+fn a_whole_word_entry_after_a_tab_in_a_path_is_not_printed() {
+    let fx = Fx::new();
+    std::fs::write(
+        fx.home.join(".jkb/scrub-denylist"),
+        format!("# made up\n{VALUE}\n~{WORD}\n"),
+    )
+    .unwrap();
+    let base = ok(&fx.repo, &["rev-parse", "HEAD"]);
+    let head = fx.commit(&format!("x\t{WORD}"), &format!("by {VALUE}\n"), "add");
+    let quiet = |text: &str| {
+        fx.assert_quiet(text);
+        assert!(
+            !text.to_lowercase().contains(WORD),
+            "the whole-word entry: {text}"
+        );
+    };
+    let o = fx.push(&["origin", "main"]);
+    assert_eq!(o.code, 1, "{}", said(&o));
+    quiet(&said(&o));
+    assert!(said(&o).contains("[redacted path "), "{}", said(&o));
+
+    ok(&fx.repo, &["branch", "-q", "staging", &base]);
+    let v = landing_scan(&fx.repo, &head, "staging", &fx.host(), LAND_SCAN_BOUND).unwrap();
+    let ScanVerdict::Findings { lines, .. } = v else {
+        panic!("{v:?}");
+    };
+    quiet(&lines.join("\n"));
+    quiet(&jkb_api::scrub::findings_refusal(lines.len(), &lines));
+}
+
+/// git's ref lines are read whole or not at all: one byte past the bound refuses, since scanning
+/// only the first lines would pass refs nobody read.
+#[test]
+fn ref_lines_past_the_bound_are_refused_not_cut() {
+    let bound = usize::try_from(super::MAX_REFS_BYTES).unwrap();
+    let at_bound = vec![b'\n'; bound];
+    assert_eq!(super::read_refs(&at_bound[..]).unwrap().len(), bound);
+    let past = vec![b'\n'; bound + 1];
+    let e = super::read_refs(&past[..]).unwrap_err();
+    assert!(format!("{e:#}").contains("not every pushed ref"), "{e:#}");
+}

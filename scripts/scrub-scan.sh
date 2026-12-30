@@ -363,7 +363,12 @@ else
             entry="${entry#\~}"
             entry="${entry#"${entry%%[![:space:]]*}"}"
         fi
-        [ "${#entry}" -ge 4 ] || die2 "denylist line $n is shorter than 4 characters, so it would match half the tree"
+        if [ "${#entry}" -lt 4 ]; then
+            # Under --redact-entries the line is not named either: its number is the entry's.
+            [ -z "$redact_entries" ] \
+                || die2 "a denylist entry is shorter than 4 characters, so it would match half the tree"
+            die2 "denylist line $n is shorter than 4 characters, so it would match half the tree"
+        fi
         value_labels+=("$(value_label "denylist entry #$n")")
         value_literals+=("$entry")
         value_words+=("$word")
@@ -583,7 +588,8 @@ split_patch() {
             "+++ "*)
                 path="${line#"+++ "}"
                 path="${path%$'\t'}"
-                path="${path#b/}" ;;
+                unquote_path "$path"
+                path="${unquoted#b/}" ;;
             "@@ "*)
                 [[ "$line" =~ ^@@\ -[0-9]+(,([0-9]+))?\ \+([0-9]+)(,([0-9]+))?\ @@ ]] \
                     || die2 "--diffs: git log printed a hunk header this cannot read"
@@ -593,6 +599,47 @@ split_patch() {
                 [ "$old_left" -eq 0 ] && [ "$new_left" -eq 0 ] || in_hunk=1 ;;
         esac
     done <"$1"
+}
+
+# unquote_path <path as a patch header prints it> — the path itself, into $unquoted. git C-quotes a
+# header path holding a control character, a double quote or a backslash, whatever core.quotePath
+# says ("b/x\tname"), so a quoted path is read back here: a finding prints and redacts the real
+# name, and an exemption glob or a whole-word entry sees the byte git escaped (a tab is a word
+# boundary; the `t` of `\t` is not). An escape git does not write refuses the scan.
+unquote_path() {
+    local LC_ALL=C s="$1" c o out=""
+    case "$s" in
+        \"*\") s="${s:1:${#s}-2}" ;;
+        *) unquoted="$s"; return 0 ;;
+    esac
+    while [ -n "$s" ]; do
+        c="${s:0:1}"
+        s="${s:1}"
+        if [ "$c" != "\\" ]; then
+            out+="$c"
+            continue
+        fi
+        c="${s:0:1}"
+        s="${s:1}"
+        case "$c" in
+            a) out+=$'\a' ;;
+            b) out+=$'\b' ;;
+            t) out+=$'\t' ;;
+            n) out+=$'\n' ;;
+            v) out+=$'\v' ;;
+            f) out+=$'\f' ;;
+            r) out+=$'\r' ;;
+            '"' | '\\') out+="$c" ;;
+            [0-3])
+                o="$c${s:0:2}"
+                [[ "$o" =~ ^[0-3][0-7][0-7]$ ]] || die2 "--diffs: git printed a quoted path this cannot read"
+                s="${s:2}"
+                printf -v c "\\$o"
+                out+="$c" ;;
+            *) die2 "--diffs: git printed a quoted path this cannot read" ;;
+        esac
+    done
+    unquoted="$out"
 }
 
 # added_grep <git grep option>… — `git grep` over the added lines into $hits, as tree_grep does. In

@@ -23,7 +23,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -743,20 +743,33 @@ impl LandScan for HostLandScan {
     }
 }
 
-/// `jkb scrub …`. Exits the process with the scan's status when it is not 0.
+/// git's ref lines, whole: one byte past [`MAX_REFS_BYTES`] refuses, since a scan of the first
+/// lines alone would pass a push whose later refs nobody read.
 ///
 /// # Errors
-/// Reading git's ref lines failed.
-pub(crate) fn run(cmd: &ScrubCmd) -> Result<()> {
+/// The read failed, or there was more than [`MAX_REFS_BYTES`].
+pub(crate) fn read_refs(input: impl Read) -> Result<Vec<u8>> {
+    let mut refs = Vec::new();
+    input
+        .take(MAX_REFS_BYTES + 1)
+        .read_to_end(&mut refs)
+        .context("reading git's ref lines")?;
+    anyhow::ensure!(
+        refs.len() as u64 <= MAX_REFS_BYTES,
+        "git's ref lines run past {MAX_REFS_BYTES} bytes, so not every pushed ref could be read"
+    );
+    Ok(refs)
+}
+
+/// `jkb scrub …`. Exits the process with the scan's status when it is not 0: a failure to read
+/// git's ref lines is the scan's own exit 2, like any other reason it cannot run.
+pub(crate) fn run(cmd: &ScrubCmd) {
     match cmd {
         ScrubCmd::PrePush { remote, url } => {
-            let mut refs = Vec::new();
-            std::io::stdin()
-                .take(MAX_REFS_BYTES)
-                .read_to_end(&mut refs)
-                .context("reading git's ref lines")?;
-            let outcome = match Pusher::from_env() {
-                Ok(at) => pre_push(remote, url, &refs, &at),
+            let outcome = match read_refs(std::io::stdin().lock())
+                .and_then(|refs| Ok((refs, Pusher::from_env()?)))
+            {
+                Ok((refs, at)) => pre_push(remote, url, &refs, &at),
                 Err(e) => Outcome {
                     code: 2,
                     lines: vec![format!("jkb scrub: the push cannot be scanned: {e:#}")],
@@ -768,7 +781,6 @@ pub(crate) fn run(cmd: &ScrubCmd) -> Result<()> {
             if outcome.code != 0 {
                 std::process::exit(outcome.code);
             }
-            Ok(())
         }
     }
 }
