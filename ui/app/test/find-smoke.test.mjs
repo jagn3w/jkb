@@ -323,6 +323,82 @@ test("in an editor, Ctrl+F is CodeMirror's own search, and the bar hands its que
   await panel.waitFor({ state: "detached" });
 });
 
+/** Open the Ask dialog from a word selected in the Design document, and type `question` into it. */
+async function openAsk(question) {
+  await open("design");
+  const pane = page.locator("#pane-design");
+  await pane.locator(".cm-content").first().waitFor();
+  await pane.locator(".cm-line", { hasText: "A long paragraph" }).first().dblclick();
+  await pane.locator('.cm-selection-actions button[data-action="ask"]').click();
+  const dialog = page.getByRole("dialog", { name: "Ask a session" });
+  await dialog.waitFor();
+  const box = dialog.locator("textarea");
+  await box.click();
+  await page.keyboard.type(question);
+  assert.equal(await box.inputValue(), question);
+  return { dialog, box };
+}
+
+/** Find in the dialog from its field, and close find with Escape: the dialog stays, its text with it. */
+async function findThenEscape(dialog, box, question) {
+  await page.keyboard.press("Control+f");
+  await bar().waitFor();
+  await page.waitForFunction(() => document.activeElement?.classList.contains("find-field") === true);
+  // The dialog is what find searches now: its own label is found.
+  await bar().locator(".find-field").fill("Your question");
+  await countIs("1 of 1");
+  await page.keyboard.press("Escape");
+  await bar().waitFor({ state: "detached" });
+  assert.equal(await dialog.isVisible(), true, "Escape closed find, and only find: the dialog is still open");
+  assert.equal(await box.inputValue(), question, "the question typed into it is kept");
+  assert.equal(await box.evaluate((el) => el === document.activeElement), true, "the focus is back in the question");
+}
+
+test("Escape in the bar closes find and leaves the dialog it searched open, before and after a tab switch", opts, async () => {
+  const question = "Why is this paragraph so long?";
+  const { dialog, box } = await openAsk(question);
+  try {
+    await findThenEscape(dialog, box, question);
+    // A tab switch while the dialog is open (Ctrl+1, then Ctrl+3 back to Design) must not change who
+    // gets Escape first.
+    await page.keyboard.press("Control+1");
+    await page.locator("#pane-sessions").waitFor({ state: "visible" });
+    await page.keyboard.press("Control+3");
+    await page.locator("#pane-design").waitFor({ state: "visible" });
+    await box.click();
+    await findThenEscape(dialog, box, question);
+    // Keys find does not act on reach the dialog: Enter is a new line of the question, and F3 with no
+    // query is no find key.
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("more");
+    assert.equal(await box.inputValue(), `${question}\nmore`, "Enter in the dialog's field is the field's");
+    await page.keyboard.press("F3");
+    assert.equal(await bar().count(), 0, "F3 with nothing to find opens nothing");
+  } finally {
+    // Escape with the focus in the dialog, and no bar open, is the dialog's: it closes.
+    await box.focus().catch(() => undefined);
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "detached" });
+  }
+});
+
+test("Ctrl+G and Enter outside the bar are never find's, so they reach what has the focus", opts, async () => {
+  await open("sessions");
+  await find("task");
+  await countIs(" of ");
+  const before = await count().innerText();
+  // The focus leaves the bar for the page: Enter there is the page's, not find's next.
+  await page.locator("#tab-sessions").focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await count().innerText(), before, "Enter outside the bar does not move find");
+  await page.keyboard.press("Control+g");
+  assert.equal(await count().innerText(), before, "Ctrl+G is not find's off the Mac");
+  await page.keyboard.press("F3");
+  await page.waitForFunction((was) => document.querySelector(".topbar .find-count")?.firstChild?.textContent !== was, before);
+  await closeBar();
+});
+
 test("the bar with matches, shot in both schemes", opts, async () => {
   await open("sessions");
   await find("task");

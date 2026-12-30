@@ -282,3 +282,15 @@ test("highlights are CSS ranges, never elements wrapped around the text", () => 
     assert.doesNotMatch(code, /createElement\(\s*["']mark["']|<mark\b|surroundContents|\.innerHTML\s*=/, `${file} edits the page's DOM to highlight`);
   }
 });
+
+test("find's key listener is registered once and stops a key it acts on before any dialog's listener", () => {
+  // A dialog's Escape listener is a capture listener on window too: only being added first, and
+  // stopImmediatePropagation, keep find's Escape from also closing the dialog it searched.
+  const provider = sources.find((s) => s.file === path.join("find", "FindProvider.tsx")).text;
+  const at = provider.indexOf('window.addEventListener("keydown", onKey, true)');
+  assert.ok(at > 0, "the provider listens on window, in the capture phase");
+  const effect = provider.slice(provider.lastIndexOf("useEffect(", at), provider.indexOf("]);", at) + 3);
+  assert.match(effect, /\}, \[\]\);$/, "registered once: no dependency can re-register it after a dialog's");
+  assert.match(effect, /e\.stopImmediatePropagation\(\)/, "a key find acts on reaches no later listener");
+  assert.doesNotMatch(effect, /e\.stopPropagation\(\)/);
+});

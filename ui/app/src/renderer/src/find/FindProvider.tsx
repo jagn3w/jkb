@@ -167,23 +167,34 @@ export function FindProvider({ children }: { readonly children: React.ReactNode 
     );
   }, [state.open, search]);
 
-  // The window's find keys, ahead of any field, terminal or editor that would take them (`keys.ts`).
+  // The window's find keys, ahead of any field, terminal, editor or dialog that would take them
+  // (`keys.ts`). The listener is registered ONCE, when the window's shell first mounts, so it is the
+  // first capture listener on `window`: every dialog's own Escape listener (AskDialog, OnboardDialog,
+  // AppearanceDialog, MoveConfirm, ConfirmEnd) is added later, when the dialog opens, and listeners on
+  // one target run in the order they were added. Re-registering it (on a tab switch, say) would put it
+  // after a dialog's, which then closed the dialog on the Escape that only meant to close find. A key
+  // find acts on stops there (`stopImmediatePropagation`), so no listener after it sees the key; a key
+  // it does not act on goes on untouched. What it calls is read through a ref, so nothing it depends
+  // on can re-register it. No dialog has to know find exists.
+  const actions = useRef({ openBar, move, close });
+  actions.current = { openBar, move, close };
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       const s = now.current;
       const action = findKey(e, { mac: IS_MAC, focus: focusOf(document.activeElement), hasQuery: s.open && s.query.trim() !== "" });
       if (action === undefined) return;
       e.preventDefault();
-      e.stopPropagation();
-      if (action === "open") openBar();
+      e.stopImmediatePropagation();
+      const act = actions.current;
+      if (action === "open") act.openBar();
       else if (action === "terminal-open") document.activeElement?.dispatchEvent(new CustomEvent(TERMINAL_FIND_EVENT, { bubbles: true }));
-      else if (action === "next") move(1);
-      else if (action === "prev") move(-1);
-      else close();
+      else if (action === "next") act.move(1);
+      else if (action === "prev") act.move(-1);
+      else act.close();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [openBar, move, close]);
+  }, []);
 
   // Highlights never outlive the provider.
   useEffect(() => () => unpaint(), []);
