@@ -247,6 +247,15 @@ pub enum AttestCmd {
     /// putting it on the command), register the session's inbox at its start, record a subagent's
     /// start, and hand the session the results of run requests it filed as context. Always exits 0; failures go to `~/.jkb/logs/attest-hook.log`.
     Hook,
+    /// The transcript sampler, for the Work floor: every 15 s, stat the live sessions' transcripts
+    /// (size and modification time only, never a line of them) and report those whose growing or
+    /// quiet state changed, with a heartbeat a minute while one grows. Runs where the transcripts
+    /// are, with the container credential; the dev container starts it.
+    Pulse {
+        /// Sample once and exit.
+        #[arg(long)]
+        once: bool,
+    },
 }
 
 /// The caller's own scratch directory, created: a subagent's under `agents/` of the shared `TMPDIR`
@@ -1650,7 +1659,19 @@ fn command_digest(command: &str) -> String {
 /// `jkb attest hook`. Never fails: every failure is logged, and the tool call proceeds without a
 /// ticket — which its `jkb` calls then refuse. Failing closed is the daemon's job, not the hook's.
 pub fn attest(cmd: &AttestCmd) {
-    let AttestCmd::Hook = cmd;
+    match cmd {
+        AttestCmd::Hook => hook(),
+        AttestCmd::Pulse { once } => {
+            if let Err(e) = crate::harness::claude_code::pulse::run_cli(*once) {
+                eprintln!("jkb attest pulse: {e:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+/// `jkb attest hook`.
+fn hook() {
     let mut raw = String::new();
     if let Err(e) = std::io::stdin().read_to_string(&mut raw) {
         log_failure(&format!("reading the payload: {e}"));

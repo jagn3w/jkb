@@ -6,6 +6,7 @@ pub mod events;
 pub mod feed;
 pub mod holder;
 pub mod liveness;
+pub mod pulse;
 pub mod workspace;
 
 use jkb_types::harness::{

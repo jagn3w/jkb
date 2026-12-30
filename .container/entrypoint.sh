@@ -117,10 +117,10 @@ kill "$PPID"
 STUB
     chmod +x "$t/bin/forward"
     export JKB_FWD_RECORD="$t/forwarded"
-    # Waits up to 5s for BOTH backgrounded loops (the forwarder's and the land runner's) to run the stub
-    # once each; prints what each ran, sorted, so the order the two loops happened to start in is not
-    # the assertion.
-    forwarded() { i=0; while [ "$(wc -l <"$t/forwarded" 2>/dev/null || echo 0)" -lt 2 ] && [ "$i" -lt 50 ]; do
+    # Waits up to 5s for ALL THREE backgrounded loops (the forwarder's, the land runner's and the
+    # transcript sampler's) to run the stub once each; prints what each ran, sorted, so the order the
+    # loops happened to start in is not the assertion.
+    forwarded() { i=0; while [ "$(wc -l <"$t/forwarded" 2>/dev/null || echo 0)" -lt 3 ] && [ "$i" -lt 50 ]; do
                       sleep 0.1; i=$((i+1)); done
                   sort "$t/forwarded" 2>/dev/null | tr '\n' ';'; }
     # Waits up to 5s for every loop the stub ran under to be gone; prints those still running.
@@ -162,14 +162,14 @@ STUB
        "$(tr '\n' ' ' <"$t/nsmarker" 2>/dev/null)" "pid=pid:[4026531836] mnt=mnt:[4026532999] "
     # THE RUN-REQUEST FORWARDER is started by a boot that reaches its handover, as the pinned binary's
     # `exec forward`, with its output in its own log rather than on the command's stdout.
-    eq "...and starts the forwarder's and the land runner's supervise loops, as \$JKB_HOOK_BIN" \
-       "$(forwarded)" "exec forward;exec land-runner;"
+    eq "...and starts the forwarder's, the land runner's and the sampler's loops, as \$JKB_HOOK_BIN" \
+       "$(forwarded)" "attest pulse;exec forward;exec land-runner;"
     eq "...the forwarder's output going to ~/.jkb/logs/exec-forward.log" \
        "$(grep -c FORWARDER-OUTPUT "$t/home/.jkb/logs/exec-forward.log" 2>/dev/null)" "1"
     # The land runner's output goes to the entrypoint's own stderr (`docker logs`), never to a file
     # under ~/.jkb: a shell append follows a symlink an agent plants there.
-    eq "...and the land runner's to the container's own log, not a file under ~/.jkb" \
-       "$(grep -c FORWARDER-OUTPUT "$t/err" 2>/dev/null) $(ls "$t/home/.jkb/logs/exec-land.log" 2>/dev/null | wc -l | tr -d ' ')" "1 0"
+    eq "...and the land runner's and the sampler's to the container's own log, not a file under ~/.jkb" \
+       "$(grep -c FORWARDER-OUTPUT "$t/err" 2>/dev/null) $(ls "$t/home/.jkb/logs/exec-land.log" 2>/dev/null | wc -l | tr -d ' ')" "2 0"
     eq "...and leaves no loop behind"               "$(loops_left)" ""
     rm -f "$t/forwarded"
     # Without JKB_HOOK_BIN the boot still hands over -- the forwarder is a convenience the hook path
@@ -409,6 +409,13 @@ fi
 # a shell append follows a symlink an agent plants there, and the runner's output carries
 # agent-chosen branch names into whatever file that names. Each landing's whole log is the land
 # gate's, in /var/lib/jkb-land/<repo>/logs, which no agent can write and `jkb exec status` names.
+#
+# THE TRANSCRIPT SAMPLER is the third loop (`jkb attest pulse`, crates/jkb-cli/src/harness/claude_code/pulse.rs):
+# the host daemon cannot see the transcripts in this container's state volume, so every 15 s it stats
+# the live sessions' transcripts -- size and modification time, never a line of them -- and reports
+# which are growing, the Work floor's liveness signal. Outside the sandbox for the credential, as the
+# pinned binary, with its output on this process's stderr like the land runner's. Not a boundary
+# either: without it the floor reads liveness from recorded steps only.
 if [ -n "${JKB_HOOK_BIN:-}" ]; then
     mkdir -p "$HOME/.jkb/logs" 2>/dev/null || true
     ( while :; do
@@ -417,6 +424,10 @@ if [ -n "${JKB_HOOK_BIN:-}" ]; then
       done ) </dev/null >>"$HOME/.jkb/logs/exec-forward.log" 2>&1 &
     ( while :; do
         [ -x "$JKB_HOOK_BIN" ] && "$JKB_HOOK_BIN" exec land-runner
+        sleep 10
+      done ) </dev/null 1>&2 &
+    ( while :; do
+        [ -x "$JKB_HOOK_BIN" ] && "$JKB_HOOK_BIN" attest pulse
         sleep 10
       done ) </dev/null 1>&2 &
 else
