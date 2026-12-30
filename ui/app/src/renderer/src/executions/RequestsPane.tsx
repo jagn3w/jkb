@@ -29,8 +29,8 @@ import {
 
 import type { ExecChainPreview, ExecLog, ExecPreview, ExecStarted, ExecStepPreview } from "../../../shared/bridge";
 import { useNavigation } from "../navigation";
-import { useJump } from "../sessions/jump";
-import type { Rail } from "../sessions/work";
+import { jumpMorph, useJump } from "../sessions/jump";
+import { openRow, railOpens, type Rail } from "../sessions/work";
 import { commandLine, dirTailShown, historyStatus, runDuration } from "./command";
 import { DiffPre, EscapedPre, Segments } from "./Escaped";
 import { Explained } from "../Explained";
@@ -141,8 +141,9 @@ export function Peek({ peek }: { readonly peek: ApprovalPeek }): React.JSX.Eleme
  * The needs-you rail beside a session's terminal (the Sessions tab design, "A session is a page of
  * sub-tabs, and a rail keeps what needs you beside the terminal"): only what needs the operator now,
  * in `railOf`'s order — each pending run request as two lines (its command, and where it runs) with
- * *Review & run* opening the full review over the terminal; each task waiting on the operator, which
- * opens in the Work sub-tab; and each failed run not yet opened, with its dot. Finished runs are read
+ * *Review & run* opening the full review over the terminal; each task waiting on the operator, a
+ * design to approve opening that design in its own tab (*Read & decide*) and anything else the task
+ * in the Work sub-tab (`railOpens`); and each failed run not yet opened, with its dot. Finished runs are read
  * in the History sub-tab. With nothing, it says "No pending requests" and keeps its width. A line at the
  * bottom counts requests waiting in other sessions.
  */
@@ -152,6 +153,7 @@ export function NeedsRail({
   onReview,
   onOutput,
   onTask,
+  onDesign,
   onSession,
   onMore,
 }: {
@@ -160,6 +162,8 @@ export function NeedsRail({
   readonly onReview: (id: string) => void;
   readonly onOutput: (id: string) => void;
   readonly onTask: (uid: string) => void;
+  /** A task's design waiting on the operator: opened in its own tab to read and decide on. */
+  readonly onDesign: (uid: string, title: string) => void;
   readonly onSession: (session: string) => void;
   /** *Show N more*: twenty more of the session's finished requests. */
   readonly onMore?: () => void;
@@ -189,14 +193,25 @@ export function NeedsRail({
       })}
       {rail.tasks.length > 0 && (
         <ul className="rail-tasks" aria-label="Tasks waiting on you">
-          {rail.tasks.map((t) => (
-            <li key={t.uid}>
-              <button type="button" className="link" onClick={() => onTask(t.uid)}>
-                {t.title}
-              </button>
-              {t.right.kind === "you" && <span className="needs-text">waiting on you: {t.right.what}</span>}
-            </li>
-          ))}
+          {rail.tasks.map((t) => {
+            const design = railOpens(t) === "design";
+            const open = (): void => openRow(t, { onDesign, onTask });
+            return (
+              <li key={t.uid}>
+                <button type="button" className="link" onClick={open} data-morph={t.uid}>
+                  {t.title}
+                </button>
+                {t.right.kind === "you" && <span className="needs-text">waiting on you: {t.right.what}</span>}
+                {design && (
+                  <span className="request-actions">
+                    <button type="button" className="bar-button primary" data-morph={t.uid} aria-description={EXPLAIN.sessions.decideDesign} onClick={open}>
+                      Read &amp; decide
+                    </button>
+                  </span>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
       {rail.failures.length > 0 && (
@@ -251,9 +266,9 @@ function RequestCard({ request, session, onReview }: { readonly request: ExecVie
   const [peeking, setPeeking] = useState(false);
   const view = requestView(request, Date.now());
   return (
-    <article className="request-card" aria-label={`Run request ${request.id}`} data-state={request.state}>
+    <article className="request-card" aria-label={`Run request ${request.id}`} data-state={request.state} data-morph={jumpMorph(summary?.jump)}>
       <p className="request-command">
-        <Explained as="code" text={EXPLAIN.full.command(view.argv.map((a) => a.text).join(" "))}>
+        <Explained as="code" text={EXPLAIN.full.command(view.argv.map((a) => a.text).join(" "))} data={{ "data-morph-box": "" }}>
           {commandLine(request.argv, summary)}
         </Explained>
       </p>
@@ -273,7 +288,7 @@ function RequestCard({ request, session, onReview }: { readonly request: ExecVie
             drop below the facts rather than squeezing them into run-together ellipses. */}
         <span className="request-actions">
           {summary?.peek !== undefined && (
-            <button type="button" className="bar-button" aria-expanded={peeking} onClick={() => setPeeking(!peeking)}>
+            <button type="button" className="bar-button" aria-expanded={peeking} onClick={() => setPeeking(!peeking)} data-morph="">
               Peek
             </button>
           )}
@@ -282,7 +297,8 @@ function RequestCard({ request, session, onReview }: { readonly request: ExecVie
               Jump
             </button>
           )}
-          <button type="button" className="bar-button primary" onClick={onReview}>
+          {/* Acts here, and goes nowhere: no morph from the card around it. */}
+          <button type="button" className="bar-button primary" onClick={onReview} data-morph="">
             Review &amp; run
           </button>
         </span>
@@ -303,7 +319,7 @@ function RunRow({ request, onOpen, unseen = false }: { readonly request: ExecVie
         <span className="history-mark" aria-hidden="true">
           {unseen && (
             <Explained text={EXPLAIN.requests.unseen} focusable={false} mark>
-              <span className="needs-dot" />
+              <span className="needs-dot" data-tone="failed" />
             </Explained>
           )}
         </span>
@@ -322,6 +338,14 @@ function RunRow({ request, onOpen, unseen = false }: { readonly request: ExecVie
           <Explained text={EXPLAIN.requests.status(request)} focusable={false}>
             {status.text}
           </Explained>
+          {request.repin_base !== undefined && (
+            <>
+              {" · "}
+              <Explained text={EXPLAIN.requests.repinned} focusable={false}>
+                re-pinned
+              </Explained>
+            </>
+          )}
         </span>
         {took !== undefined && (
           <span className="muted history-took">
@@ -1106,6 +1130,9 @@ export function ReviewRun({
         GATE.release(request.id);
         setBusy(false);
         setSaid(r.error);
+        // The tree moved between the preview and the click: nothing began and nothing was refused,
+        // and the preview computed again says what becomes of it.
+        if ("recheck" in r) void check();
       }
       requests.reload();
     })();
@@ -1150,7 +1177,13 @@ export function ReviewRun({
         )}
         <span className="spacer" />
         {summary?.jump !== undefined && (
-          <button type="button" className="link" data-leaves onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}>
+          <button
+            type="button"
+            className="link"
+            data-leaves
+            data-morph={jumpMorph(summary.jump)}
+            onClick={() => void jump(summary.jump as NonNullable<ArgvSummary["jump"]>)}
+          >
             Jump
           </button>
         )}
@@ -1326,6 +1359,15 @@ function Preview({
     <div className="request-preview">
       {verdict?.state === "changed" && <p className="request-verdict" role="alert">{escapeArg(verdict.message)}</p>}
       {verdict?.state === "no_repo" && <p className="muted">{NOT_IN_A_REPOSITORY}</p>}
+      {preview.repin !== undefined && (
+        <p className="request-repin" role="status">
+          <strong>
+            <Explained text={EXPLAIN.requests.repin}>Re-pinned.</Explained>
+          </strong>{" "}
+          Asked from the files at <code>{preview.repin.filedPin.head.slice(0, 12)}</code>; they are now an exact copy of the checked main-branch
+          commit <code>{preview.repin.base.slice(0, 12)}</code>, so nothing in them is unreviewed. Run runs it on these files.
+        </p>
+      )}
       {preview.problem !== undefined && verdict?.state !== "changed" && <p className="request-verdict" role="alert">{escapeArg(preview.problem)}</p>}
       {said !== undefined && (
         <p className={said.warn ? "request-unverified" : "muted"} role={said.warn ? "alert" : "status"}>

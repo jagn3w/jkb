@@ -7,9 +7,19 @@ import { useCallback } from "react";
 
 import { decodeTaskDetail, planOps, type ArgvJump } from "@jkb/core";
 
+import { morphKeys } from "../morph/plan";
 import { useNavigation } from "../navigation";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
+
+/**
+ * The `data-morph` keys of a Jump to `to` (the link morph): the passage's mark, falling back to its
+ * design's title; or the task's title.
+ */
+export function jumpMorph(to: ArgvJump | undefined): string | undefined {
+  if (to === undefined) return undefined;
+  return to.kind === "span" ? morphKeys(to.span, to.design) : morphKeys(to.task);
+}
 
 /** Where a task opens: its design's Tasks pane, or the timeline when no design holds it. */
 export type TaskTarget = { readonly kind: "design"; readonly design: string } | { readonly kind: "timeline" };

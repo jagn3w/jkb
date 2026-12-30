@@ -136,10 +136,10 @@ export const EXPLAIN = {
 
   // ---- the top bar -------------------------------------------------------------------------------
   app: {
-    /** The red dot on the Sessions tab. */
+    /** The needs-you mark on the Sessions tab. */
     tabDot: (n: number) =>
       `${count(n, "session needs", "sessions need")} you: a run request waiting for your review, Claude waiting for your answer or permission, or a failed run you have not opened.`,
-    /** The red dot on the Setup tab: the container needs the operator. */
+    /** The needs-you mark on the Setup tab: the container needs the operator. */
     setupDot: (need: ContainerNeed) =>
       need === "building"
         ? `The container is being built: ${CONTAINER_NEED[need]} Open Setup's Container section to follow it.`
@@ -232,9 +232,19 @@ export const EXPLAIN = {
     endSession: "Stops this session's Claude process, after asking.",
     endNoTerminal: "This app runs no terminal for this session, so it cannot end it.",
     endEnded: "Its program has already ended.",
+    /** A request tab's hover: a design's, or a run request's (`requestTab`). */
+    tabOf: (kind: string): string => (kind === "design" ? EXPLAIN.sessions.designTab : EXPLAIN.sessions.requestTab),
     requestTab:
       "A run request you opened, its review or its output. It stays here while you look at the other sub-tabs, and closes itself once the request has ended and you have seen how. A session keeps three; opening a fourth closes the oldest.",
     requestTabClose: "Closes this tab. The request itself is not touched: a waiting one stays in the list beside the terminal, and a finished one is in History.",
+    /** *Read & decide*, and the design tab's Approve and Reject. */
+    decideDesign: "Opens this task's design. Approving it moves the task to implement, so a builder can start. Rejecting sends it back to the designer with your note.",
+    approveDesign: "Approves the design as it is on screen: the task moves to implement, so a builder can start. If it changed since you opened it, nothing is approved and the new text is shown.",
+    rejectDesign: "Sends the design back to the designer with your note. If it changed since you opened it, nothing is sent and the new text is shown.",
+    /** A declared operator decision's chip, said in jkb's own clause for it. */
+    declaredKind: (describe: string) => `Only you may approve this design: ${describe}.`,
+    designTab:
+      "A task's design waiting on your approval, as you opened it from the list beside the terminal. It closes itself once the task is no longer waiting on that and you have seen it. A session keeps three such tabs, with its run requests.",
     /** The sub-tab badges: a count or a dot. */
     badge: (tab: SubTab, b: Badge) => badgeWords(tab, b),
     // The terminal area, for a session this app does not run.
@@ -564,7 +574,7 @@ export const EXPLAIN = {
         case "refused":
           switch (v.refuse_reason) {
             case "tree_changed":
-              return `This app stopped it before it ran: the files changed after the session asked, so what you would have reviewed is not what it asked to run. ${told} It can ask again.`;
+              return `This app stopped it before it ran: the files changed after the session asked, so what you would have reviewed is not what it asked to run. The one change a request survives is its folder becoming an exact copy of the main branch's checked commit, as after you pull it; this was not that. ${told} It can ask again.`;
             case "audit_refused":
               return `This app stopped it before it ran: the repository's git settings failed jkb's safety check. ${told}`;
             default:
@@ -652,6 +662,10 @@ export const EXPLAIN = {
     /** How a chain step's files are checked before it runs. */
     pinMode: (mode: string): string => (mode === "base" ? EXPLAIN.requests.pinBase : EXPLAIN.requests.pinFiled),
     notRun: "The chain stopped before this step's turn, so it never ran. The session that asked was told.",
+    repin:
+      "The files changed after the session asked, but the folder is now an exact copy of the main branch's checked commit, as after you pull it. Nothing in it is unreviewed, so Run runs the request on these files instead of refusing it, and records both the files it was asked from and the commit it ran on.",
+    repinned:
+      "Its files changed after the session asked, and it ran on an exact copy of the main branch's checked commit instead, as after you pull it. The session was told which commit it ran on.",
     baseCheck:
       "Some steps run only on the main branch's newest commit, so this app asks the remote which commit that is before Run. This is the one check Run waits on the network for: until the remote answers, Run stays off.",
     stopChain:
@@ -1172,6 +1186,33 @@ export const EXPLAIN = {
             : "Unknown: what the Sessions tab knows of this session could not be read, so whether it is working is not known.",
   },
 
+  // ---- Appearance: the app's own preferences (jkb ▸ Appearance…) ----------------------------------
+  appearance: {
+    scheme:
+      "The colours every window of this app draws in. System follows your computer's light or dark setting; Light and Dark keep one whatever it is set to.",
+    schemeChoice: (choice: "system" | "light" | "dark") =>
+      choice === "system"
+        ? "Follow your computer's light or dark setting, and change with it."
+        : choice === "light"
+          ? "Dark text on a paper-coloured ground, whatever your computer is set to."
+          : "Light text on a near-black ground, whatever your computer is set to.",
+    motion:
+      "Whether things move when they change. When a link opens a place showing the same task, design or session, a box carrying its words flies there and flashes once. Nothing ever waits for it: a click or a key ends it at once.",
+    motionChoice: (choice: "system" | "on" | "reduced" | "off", system: "on" | "reduced") =>
+      choice === "system"
+        ? `Follow your computer's reduce-motion setting: ${system === "reduced" ? "it asks for less motion, so this is Reduced now" : "it does not ask for less motion, so this is On now"}.`
+        : choice === "on"
+          ? "A link's box flies to where its words land, and flashes once there."
+          : choice === "reduced"
+            ? "Nothing moves: where a link lands flashes once in place, a change of colour only."
+            : "Nothing moves and nothing flashes: a link jumps at once.",
+    sound:
+      "Quiet sounds made by the app itself: a short chirp when a link's box lands, two notes when a landing succeeds, a low buzz when a run you ran fails, and two pulses when something starts needing you. With the window in the background only the last two play.",
+    volume: "How loud every sound is. It never plays on a keystroke, a hover or a scroll.",
+    sample: "Plays the link sound, then the needs-you sound, at the volume set here.",
+    stored: "Kept on this computer for this app only, and shared by all of its windows. They are not kept in jkb.",
+  },
+
   // ---- Onboard a repository ------------------------------------------------------------------------------
   onboard: {
     action:
@@ -1190,7 +1231,7 @@ export const EXPLAIN = {
 
   // ---- Container ------------------------------------------------------------------------------------------
   container: {
-    /** The red dot on Setup's Container section. */
+    /** The needs-you mark on Setup's Container section. */
     sectionDot: (need: ContainerNeed) => (need === "building" ? `The container is being built: ${CONTAINER_NEED[need]}` : `The container needs you: ${CONTAINER_NEED[need]}`),
     stamped: "When the image was built, as the kit's build recorded it. Not stamped: the image was built some other way.",
     imageId: (id: string) => `The image's own id, shortened here; in full, ${id}. Two images with the same id are the same image.`,

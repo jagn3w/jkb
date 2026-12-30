@@ -182,6 +182,14 @@ pub struct ExecView {
     /// the verified base commit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_mode: Option<String>,
+    /// The pin it was filed with, when the runner re-pinned it at Run onto a clean checkout of the
+    /// verified base (`repin_base`): `pin` is then the pin it ran on. Absent otherwise, and from an
+    /// older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filed_pin: Option<Pin>,
+    /// The verified base commit it was re-pinned onto at Run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repin_base: Option<String>,
 }
 
 fn run_kind() -> String {
@@ -404,6 +412,8 @@ pub fn view(conn: &rusqlite::Connection, row: ExecRow) -> Result<ExecView, ApiEr
         chain: row.chain.map(|l| jkb_core::exec::chain::wire_id(l.id)),
         chain_pos: row.chain.map(|l| l.pos),
         pin_mode: row.chain.map(|l| l.pin_mode.as_str().to_owned()),
+        filed_pin: row.filed_pin.map(Pin::from),
+        repin_base: row.repin_base,
     })
 }
 

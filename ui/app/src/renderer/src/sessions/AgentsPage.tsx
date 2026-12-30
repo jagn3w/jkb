@@ -39,7 +39,7 @@ export function AgentsPage({ card, onTask }: { readonly card: SessionCard | unde
             {a.agent_id === null ? "the whole session" : "not on a task"}
           </Explained>
         ) : (
-          <button type="button" className="link task-link" onClick={() => onTask(a.task as string)}>
+          <button type="button" className="link task-link" onClick={() => onTask(a.task as string)} data-morph={a.task as string}>
             {a.task_title ?? a.task}
           </button>
         )}

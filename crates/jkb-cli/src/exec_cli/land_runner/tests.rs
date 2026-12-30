@@ -442,6 +442,8 @@ impl E2e {
             },
             in_flight: InFlight::default(),
             refuse_all: None,
+            // Short, so a landing's check-ins are seen in a test's time.
+            check_in_every: std::time::Duration::from_millis(20),
         };
         let mut e = Self {
             _t: t,
@@ -583,6 +585,24 @@ impl E2e {
         (n, log)
     }
 
+    /// One sweep, as [`E2e::run`], through a [`Watched`] daemon that runs `on_claim` after each
+    /// claim the daemon granted: how many landings ran, and every `exec.land.due` call's `(max,
+    /// starting)` in order.
+    fn run_watched(&self, on_claim: &(dyn Fn() + Sync)) -> (usize, Vec<(usize, bool)>) {
+        let mut log = Vec::new();
+        let admitted = Admitted::default();
+        jkb_land_host::install_admissions_for_this_thread(admitted.lookup());
+        let api = ApiDaemon::new(&self.runner, admitted);
+        let daemon = Watched {
+            inner: &api,
+            due: std::sync::Mutex::default(),
+            on_claim,
+        };
+        let n = jkb_land::sweep(&daemon, &self.cfg, true, &mut log).unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&log));
+        (n, daemon.due.into_inner().unwrap())
+    }
+
     /// The order log's lines.
     fn order(&self) -> Vec<String> {
         std::fs::read_to_string(&self.order)
@@ -636,6 +656,54 @@ impl E2e {
     }
 }
 
+/// The daemon, every call delegated to `inner`, each `exec.land.due` recorded as `(max, starting)`,
+/// and `on_claim` run after each claim the daemon granted.
+struct Watched<'a> {
+    inner: &'a ApiDaemon<'a>,
+    due: std::sync::Mutex<Vec<(usize, bool)>>,
+    on_claim: &'a (dyn Fn() + Sync),
+}
+
+impl jkb_land::Daemon for Watched<'_> {
+    fn land_due(
+        &self,
+        instance: &str,
+        max: usize,
+        starting: bool,
+    ) -> Result<Vec<String>, jkb_land::DaemonError> {
+        self.due.lock().unwrap().push((max, starting));
+        self.inner.land_due(instance, max, starting)
+    }
+
+    fn land_claim(
+        &self,
+        id: &str,
+        instance: &str,
+    ) -> Result<jkb_land::Claimed, jkb_land::DaemonError> {
+        let claimed = self.inner.land_claim(id, instance)?;
+        (self.on_claim)();
+        Ok(claimed)
+    }
+
+    fn output(&self, id: &str, runner: &str, chunk: &[u8]) -> Result<(), jkb_land::DaemonError> {
+        self.inner.output(id, runner, chunk)
+    }
+
+    fn finish(&self, finish: &jkb_land::Finish) -> Result<(), jkb_land::DaemonError> {
+        self.inner.finish(finish)
+    }
+
+    fn land_lease(&self, repo: &str) -> Result<jkb_land::Lease<'_>, String> {
+        self.inner.land_lease(repo)
+    }
+}
+
+/// A test script that sleeps `secs` before it passes: a gate step that takes longer than several
+/// check-in intervals.
+fn slow_step(secs: &str) -> String {
+    format!("#!/bin/sh\nsleep {secs}\nexit 0\n")
+}
+
 #[test]
 fn a_green_landing_lands_moves_the_staging_branch_and_closes_the_task() {
     let e = E2e::new(|r| std::fs::write(r.join("f"), "base\nwork\n").unwrap());
@@ -672,6 +740,8 @@ fn a_green_landing_lands_moves_the_staging_branch_and_closes_the_task() {
     );
     assert!(Path::new(&log).is_file());
     assert!(!e.area(&format!("run/{}.sh", s.id)).exists());
+    // The pack it indexed is not kept.
+    assert!(!e.area("incoming.pack").exists());
     // The repository's slot is free again.
     assert_eq!(e.db.read(|c| land::holder(c, "t")).unwrap(), None);
 }
@@ -1078,6 +1148,52 @@ fn a_pack_index_pack_rejects_is_reported_by_its_own_error_not_a_broken_pipe() {
     // The pack that failed is kept, whole, for the operator to inspect.
     let kept = e.area("incoming.pack");
     assert_eq!(std::fs::metadata(&kept).unwrap().len(), 1 << 20);
+}
+
+/// The runner's side of the same failure, over a real pipe as its feeder writes one: 4 MiB of junk is
+/// far more than a pipe holds, and index-pack refuses the signature in its first few KiB, so a gate
+/// that wrote into index-pack as it read met `Broken pipe` with megabytes left, every time. The gate
+/// drains the whole pipe before git runs, so the feeder's write succeeds and the outcome is git's.
+#[test]
+fn a_pack_index_pack_rejects_early_drains_the_runner_s_pipe_and_reports_git_s_reason() {
+    use std::io::Write as _;
+    const JUNK: usize = 4 << 20;
+    let e = E2e::new(|r| std::fs::write(r.join("f"), "base\nwork\n").unwrap());
+    let cfg = gate_config(&e);
+    for _ in 0..100 {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let mut input = gate_header(&e, "exec-1").into_bytes();
+        input.push(b'\n');
+        let feeder = std::thread::spawn(move || {
+            writer.write_all(&input)?;
+            writer.write_all(&b"JUNK".repeat(JUNK / 4))
+        });
+        let mut out = Vec::new();
+        let o = jkb_land::gate::run(&cfg, reader, &mut out).unwrap();
+        let fed = feeder.join().unwrap();
+        if o.verdict == Verdict::Requeue {
+            // The lock was held for an instant (see `gate_pack`): the gate read nothing. Again.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            continue;
+        }
+        assert_eq!(o.verdict, Verdict::Error, "{}", o.detail);
+        assert!(!o.detail.contains("Broken pipe"), "{}", o.detail);
+        assert!(o.detail.contains("did not index"), "{}", o.detail);
+        assert!(o.detail.contains("fatal: pack signature"), "{}", o.detail);
+        assert!(
+            o.detail.contains(&format!("({JUNK} bytes)")),
+            "{}",
+            o.detail
+        );
+        fed.expect("the gate drained the runner's whole pack before git ran");
+        // Kept whole for the operator, until the next landing begins.
+        assert_eq!(
+            std::fs::metadata(e.area("incoming.pack")).unwrap().len(),
+            JUNK as u64
+        );
+        return;
+    }
+    panic!("the repository's gate lock stayed held for two seconds");
 }
 
 /// Git checks for bytes after a pack only when its stdin is a regular file, so on a pipe this was a
@@ -2197,6 +2313,7 @@ impl Rehearsal {
             },
             in_flight: InFlight::default(),
             refuse_all: None,
+            check_in_every: jkb_land::POLL_EVERY,
         };
         Self {
             _t: t,
@@ -2885,4 +3002,109 @@ fn the_runner_stays_checked_in_with_its_daemon_while_work_runs() {
     let last = seen();
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(seen(), last, "a check-in ran after the work returned");
+}
+
+/// The latest check-in any runner made, from `land_runner_polls`.
+fn latest_check_in(db: &Db) -> Option<i64> {
+    db.read(|c| {
+        Ok(
+            c.query_row("SELECT max(seen_at) FROM land_runner_polls", [], |r| {
+                r.get(0)
+            })?,
+        )
+    })
+    .unwrap()
+}
+
+/// A landing checks in while it runs, not only at the poll before its claim: the latest check-in is
+/// later than the landing's start. Measured without the sweep's `checked_in`: the only check-in was
+/// the sweep's own poll, before the claim, and this failed. The landing lands rather than ending
+/// `interrupted`, so no check-in recovered the landing it ran beside (`starting` is never sent).
+#[test]
+fn a_landing_keeps_the_runner_checked_in_while_it_runs() {
+    let e = E2e::with(
+        |r| write_exec(&r.join("scripts/test.sh"), &slow_step("0.3")),
+        |r| std::fs::write(r.join("f"), "base\nwork\n").unwrap(),
+    );
+    let s = e.land();
+    let out = E2e::output(&s);
+    assert_eq!(s.outcome.as_deref(), Some("exited"), "{out}");
+    assert_eq!(
+        s.land.as_ref().and_then(|l| l.verdict),
+        Some(Verdict::Landed),
+        "{out}"
+    );
+    let (started, ended) = (s.started_at.unwrap(), s.ended_at.unwrap());
+    let seen = latest_check_in(&e.db).expect("the runner never checked in");
+    assert!(
+        seen > started,
+        "the latest check-in, at {seen}, was made before the landing started at {started}"
+    );
+    // At the finish, the runner is alive by a check-in, not only by a running landing.
+    assert!(
+        matches!(
+            e.db.read(move |c| land::runner_alive(c, ended)).unwrap(),
+            land::RunnerSeen::Polled { .. }
+        ),
+        "the runner is not alive by a check-in at the landing's end"
+    );
+}
+
+/// What the operator saw: right after a landing that outlasted `RUNNER_LIVE_MS` finished, the next
+/// `staging.land` was refused, "no land runner has checked in since <the landing's length> ago",
+/// until the loop's next poll. The landing is made that long by moving the runner's check-ins back
+/// past `RUNNER_LIVE_MS` the moment it is claimed: only a check-in made while it runs keeps the
+/// runner alive once it is no longer `running`.
+#[test]
+fn staging_land_is_admitted_the_moment_a_landing_finishes() {
+    let e = E2e::with(
+        |r| write_exec(&r.join("scripts/test.sh"), &slow_step("0.3")),
+        |r| std::fs::write(r.join("f"), "base\nwork\n").unwrap(),
+    );
+    e.branch("next", |r| std::fs::write(r.join("g"), "next\n").unwrap());
+    let v = e.file();
+    let db = e.db.clone();
+    let outlasted = move || {
+        let back = jkb_core::mq::now_ms() - land::RUNNER_LIVE_MS - 1;
+        db.write_txn("t", move |c, _| {
+            c.execute("UPDATE land_runner_polls SET seen_at = ?1", [back])?;
+            Ok(())
+        })
+        .unwrap();
+    };
+    let (ran, _) = e.run_watched(&outlasted);
+    assert_eq!(ran, 1);
+    let s = e.status(&v.id);
+    assert_eq!(
+        s.land.as_ref().and_then(|l| l.verdict),
+        Some(Verdict::Landed),
+        "{}",
+        E2e::output(&s)
+    );
+    // Refused before the fix; `file_branch` panics on a refusal.
+    let next = e.file_branch("next");
+    assert_eq!(next.state, "pending");
+}
+
+/// An idle sweep checks in once, its own poll, and starts no check-ins; a sweep that runs a landing
+/// checks in again while it runs, every one of those a `max` 1 poll that recovers nothing.
+#[test]
+fn an_idle_sweep_checks_in_once() {
+    let e = E2e::with(
+        |r| write_exec(&r.join("scripts/test.sh"), &slow_step("0.2")),
+        |r| std::fs::write(r.join("f"), "base\nwork\n").unwrap(),
+    );
+    let (ran, due) = e.run_watched(&|| {});
+    assert_eq!(ran, 0);
+    assert_eq!(due.len(), 1, "an idle sweep: {due:?}");
+    assert!(due[0].1, "the sweep's own poll starts: {due:?}");
+    e.file();
+    let (ran, due) = e.run_watched(&|| {});
+    assert_eq!(ran, 1);
+    assert!(due[0].1, "the sweep's own poll starts: {due:?}");
+    assert!(due.len() >= 2, "no check-in while the landing ran: {due:?}");
+    assert!(
+        due[1..].iter().all(|&c| c == (1, false)),
+        "a check-in claimed more than one or recovered: {due:?}"
+    );
 }

@@ -3,7 +3,8 @@ import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent }
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { useNavigation } from "../navigation";
-import { inProgress, useContainerNeeds } from "../setup/containerNeeds";
+import { useContainerNeeds } from "../setup/containerNeeds";
+import { NeedDot } from "../setup/NeedDot";
 import { DEFAULT_SETUP_SECTION, SETUP_SECTIONS, sectionForKey, type SetupSection } from "../tabs";
 import { ContainerTab } from "./ContainerTab";
 import { WorkflowsTab } from "./WorkflowsTab";
@@ -74,12 +75,7 @@ export function SetupTab(): React.JSX.Element {
               {s.label}
               {dotted && (
                 <Explained text={EXPLAIN.container.sectionDot(need)} focusable={false} mark>
-                  <span
-                    id={DOT_ID}
-                    className={inProgress(need) ? "needs-dot needs-dot-progress" : "needs-dot"}
-                    aria-hidden="true"
-                    aria-label={inProgress(need) ? "The container is being built" : "The container needs you"}
-                  />
+                  <NeedDot id={DOT_ID} need={need} />
                 </Explained>
               )}
             </button>

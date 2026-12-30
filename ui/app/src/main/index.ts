@@ -49,9 +49,10 @@ import {
 } from "electron";
 import type * as NodePty from "node-pty";
 
-import { BRIDGE_CHANNELS, type AppInfo } from "../shared/bridge";
+import { BRIDGE_CHANNELS, type AppInfo, type Appearance } from "../shared/bridge";
 import { DROPS_IN_HOME } from "../shared/drops";
 import type { TerminalEnd, TerminalResult, TerminalRoots } from "../shared/terminal";
+import { APPEARANCE_FILE, AppearanceStore } from "./appearance";
 import type { CloseQuestion } from "./closeGuard";
 import { TerminalExits, viewMenu } from "./sessionEnds";
 import { ContainerKit, machineKit } from "./container";
@@ -96,6 +97,23 @@ const refusal =
 /** The dev server's page, when that is where the page comes from. */
 const DEV_RENDERER_URL = rendererFrom.kind === "dev" ? rendererFrom.url : undefined;
 const RENDERER_FILE = join(__dirname, "../renderer/index.html");
+
+/**
+ * The app's own preferences (*jkb ▸ Appearance…*, `appearance.ts`), per machine in userData. A change
+ * sets the scheme for every window at once (`nativeTheme.themeSource`, which `prefers-color-scheme`
+ * and `shouldUseDarkColors` follow) and is told to each of them.
+ */
+const appearance = new AppearanceStore(join(app.getPath("userData"), APPEARANCE_FILE), (value) => {
+  applyScheme(value);
+  for (const w of BrowserWindow.getAllWindows()) {
+    if (!w.webContents.isDestroyed()) w.webContents.send(BRIDGE_CHANNELS.appearanceChanged, value);
+  }
+});
+
+/** Set the colour scheme every window draws in. */
+function applyScheme(value: Appearance): void {
+  nativeTheme.themeSource = value.scheme;
+}
 
 const url = daemonUrl(process.env[REMOTE_VAR]);
 const tokenFile = process.env[TOKEN_FILE_VAR]?.trim() || tokenPath(homedir(), portOf(url));
@@ -611,6 +629,17 @@ function registerBridge(): void {
     assertTrusted(event);
     return branchReads.read(dir, branches, refresh);
   });
+
+  // The app's own preferences: read by every window, changed from the Appearance dialog. The patch
+  // is validated field by field (`appearance.ts`): what it gets wrong changes nothing.
+  ipcMain.handle(BRIDGE_CHANNELS.appearanceGet, (event): Appearance => {
+    assertTrusted(event);
+    return appearance.get();
+  });
+  ipcMain.handle(BRIDGE_CHANNELS.appearanceSet, (event, patch: unknown): Appearance => {
+    assertTrusted(event);
+    return appearance.set(patch);
+  });
 }
 
 function createWindow(): void {
@@ -621,8 +650,9 @@ function createWindow(): void {
     minHeight: 480,
     show: false,
     title: "Code Factory",
-    // The page's own --bg, so the first frame does not flash the other theme.
-    backgroundColor: nativeTheme.shouldUseDarkColors ? "#191919" : "#ffffff",
+    // The page's own --bg (tokens.css), so the first frame does not flash the other theme. The
+    // layout smoke holds these two to the page's computed ground in each scheme.
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#0c0c12" : "#f3f1ea",
     webPreferences: {
       preload: join(__dirname, "../preload/index.js"),
       contextIsolation: true,
@@ -630,6 +660,8 @@ function createWindow(): void {
       sandbox: true,
       webviewTag: false,
       spellcheck: false,
+      // An alert's sound (sound/sfx.ts, off unless chosen) may play before the window's first click.
+      autoplayPolicy: "no-user-gesture-required",
     },
   });
   const id = win.webContents.id;
@@ -793,13 +825,21 @@ async function notePendingInstall(): Promise<void> {
   if (declined) updater.dismissPending(pending);
 }
 
-/** The application menu: the platform's standard menus, plus *jkb* with *Update from main…*. */
+/** Open the Appearance dialog in the focused window (else the first). */
+function openAppearance(): void {
+  const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+  if (win !== undefined && !win.webContents.isDestroyed()) win.webContents.send(BRIDGE_CHANNELS.appearanceOpen);
+}
+
+/** The application menu: the platform's standard menus, plus *jkb* with *Update from main…* and *Appearance…*. */
 function installMenu(): void {
   const mac = process.platform === "darwin";
   const jkb: MenuItemConstructorOptions = {
     label: "jkb",
     submenu: [
       { label: "Update from main…", click: () => void updateFromMain() },
+      // The app's own preferences: colour scheme, motion and sound, in a dialog of the window in front.
+      { label: "Appearance…", accelerator: "CmdOrCtrl+,", click: () => openAppearance() },
       // On macOS Quit is in the app menu; elsewhere this is the first menu, and it goes here.
       ...(mac ? [] : [{ type: "separator" as const }, { role: "quit" as const }]),
     ],
@@ -824,6 +864,8 @@ if (refusal !== undefined) {
   app.exit(1);
 } else {
   void app.whenReady().then(() => {
+    // The scheme before the first window: its first frame's backgroundColor follows it.
+    applyScheme(appearance.get());
     installMenu();
     registerBridge();
     createWindow();

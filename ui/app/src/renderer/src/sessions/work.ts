@@ -14,7 +14,8 @@
 //! - **the sub-tab each session remembers**, and which sub-tab a jump opens;
 //! - **the request tabs** ("A run request opened for review is a sub-tab of its own"): *Review & run*
 //!   and *Output* open a temporary sub-tab after Settings, at most three per session, each
-//!   closing itself once its request has ended and that has been seen.
+//!   closing itself once its request has ended and that has been seen; *Read & decide* opens a
+//!   task's design waiting on you in one too, closing itself once the task has left design review.
 //
 // Nothing here decides a phase, a role or a strategy: `session.summary` carries them (Rust's). What is
 // decided here is presentation: order, grouping, wording.
@@ -100,11 +101,25 @@ export type RequestTab = ReviewOverlay & { readonly seen: boolean };
 /** The most request tabs a session keeps open; opening one more closes the oldest. */
 export const MAX_REQUEST_TABS = 3;
 
-/** What a sub-tab is called on the row: its label, or a request tab's "exec-312 · review". */
+/** How much of a task's title a design tab's label keeps. */
+export const DESIGN_TAB_TITLE = 24;
+
+/**
+ * What a sub-tab is called on the row: its label, a request tab's "exec-312 · review", or a design
+ * tab's "<title, cut to 24> · design".
+ */
 export function subTabLabel(sub: SubTab, tabs: readonly RequestTab[] = []): string {
   const id = requestIdOf(sub);
   if (id === undefined) return SUB_TAB_LABEL[sub as FixedSubTab];
-  return `${id} · ${tabs.find((t) => t.id === id)?.kind ?? "request"}`;
+  const tab = tabs.find((t) => t.id === id);
+  if (tab?.kind === "design") return `${cutTitle(tab.title ?? id, DESIGN_TAB_TITLE)} · design`;
+  return `${id} · ${tab?.kind ?? "request"}`;
+}
+
+/** `title` held to `max` characters, ending "…" when cut. */
+function cutTitle(title: string, max: number): string {
+  const chars = [...title];
+  return chars.length <= max ? title : `${chars.slice(0, max - 1).join("").trimEnd()}…`;
 }
 
 /** The sub-tab `session` shows: the one it was left on in this window, else the Terminal. */
@@ -196,13 +211,13 @@ function leftClosed(v: PageView, session: string, id: string): PageView {
 export function settleRequestTabs(
   v: PageView,
   onScreen: { readonly session: string; readonly sub: SubTab } | undefined,
-  ended: (id: string) => boolean,
+  ended: (id: string, tab: RequestTab, session: string) => boolean,
 ): PageView {
   let out = v;
   for (const [session, tabs] of v.reqs) {
     for (const t of tabs) {
       const shown = onScreen !== undefined && onScreen.session === session && onScreen.sub === requestKey(t.id);
-      const over = ended(t.id);
+      const over = ended(t.id, t, session);
       if (t.seen !== (t.seen ? over : shown && over)) {
         // Seen once ended and on screen; unseen again the moment it is no longer ended, so a read that
         // missed a request between its lists (pending to running) never closes a live run's tab.
@@ -248,8 +263,11 @@ export interface SessionAsk {
   readonly sub?: SubTab;
   readonly task?: string;
   readonly timeline?: { readonly scope: string; readonly id: string };
-  /** A request's review or output to open in its tab (*Review & run*, *Output*); its tab is shown. */
-  readonly request?: { readonly kind: "review" | "output"; readonly id: string };
+  /**
+   * A request's review or output to open in its tab (*Review & run*, *Output*), or a task's design to
+   * decide on (*Read & decide*); its tab is shown.
+   */
+  readonly request?: ReviewOverlay;
 }
 
 /**
@@ -260,7 +278,7 @@ export interface SessionAsk {
  * History shows the session's own history.
  */
 export function afterSessionAsk(v: PageView, req: SessionAsk): PageView {
-  const opened = req.request === undefined ? v : withRequestTab(v, req.session, { kind: req.request.kind, id: req.request.id });
+  const opened = req.request === undefined ? v : withRequestTab(v, req.session, req.request);
   const sub = req.request === undefined ? req.sub : requestKey(req.request.id);
   const shown = sub === undefined ? opened : showSubTab(opened, req.session, sub);
   return {
@@ -478,26 +496,56 @@ export function rowPhaseWords(hold: Pick<Hold, "phase" | "status" | "strategy">,
 /** A task at `implement` nobody is building: its design is approved, and it waits to be scheduled. */
 export const NOT_STARTED = "design approved, waiting to be scheduled";
 
-/** Which decision a step asks of the operator. */
+/** Which decision a step asks of the operator: its key (what the rail branches on) and its words. */
 const DECISIONS: readonly { readonly phase: string; readonly key: DecisionKey; readonly what: string }[] = [
   { phase: "design_review", key: "approve_design", what: "approve its design" },
   { phase: "landable", key: "land", what: "land it" },
 ];
 
 /**
- * "waiting on you: <what>", or `undefined`: only when the task's current step needs a decision no
- * role but the operator's can make (its toggle names the operator alone) — approving its design, or
- * landing it. The same facts *Must ask you* reads. A task whose strategy cannot be read waits on
- * nobody here: that is never guessed.
+ * The decision the task's current step waits on the operator for, or `undefined`: only when it needs
+ * a decision no role but the operator's can make (its toggle names the operator alone) — approving its
+ * design, or landing it. The same facts *Must ask you* reads. A task whose strategy cannot be read
+ * waits on nobody here: that is never guessed.
  */
-export function waitingOnYou(hold: Pick<Hold, "phase" | "strategy"> & Partial<Pick<Hold, "grant">>): string | undefined {
+export function decisionOf(hold: Pick<Hold, "phase" | "strategy"> & Partial<Pick<Hold, "grant">>): { readonly key: DecisionKey; readonly what: string } | undefined {
   if (hold.strategy === null || hold.phase === null) return undefined;
   const d = DECISIONS.find((x) => x.phase === hold.phase);
   if (d === undefined) return undefined;
   // Where the session's strategy applies, the toggles in effect are the task's own widened by it
   // (jkb's per-task answer): a task the session may now approve or land waits on nobody else.
   const toggles = hold.grant?.applies === true ? hold.grant.toggles : hold.strategy.toggles;
-  return onlyYou(toggles, d.key) ? d.what : undefined;
+  return onlyYou(toggles, d.key) ? { key: d.key, what: d.what } : undefined;
+}
+
+/** "waiting on you: <what>", or `undefined` (`decisionOf`'s words). */
+export function waitingOnYou(hold: Pick<Hold, "phase" | "strategy"> & Partial<Pick<Hold, "grant">>): string | undefined {
+  return decisionOf(hold)?.what;
+}
+
+/**
+ * Where a rail row waiting on you opens: a design to approve opens the design itself, in its own tab
+ * (`design`); anything else (a landing) the task, in the Work sub-tab (`task`). Branched on the
+ * decision's key, never its words.
+ */
+export function railOpens(row: Pick<TaskRow, "right">): "design" | "task" {
+  return row.right.kind === "you" && row.right.key === "approve_design" ? "design" : "task";
+}
+
+/** Where a row's title can open: its design, in its own tab, or the task, in the Work sub-tab. */
+export interface RowOpeners {
+  readonly onDesign: (uid: string, title: string) => void;
+  readonly onTask: (uid: string) => void;
+}
+
+/**
+ * Open the row a title was clicked on, where `railOpens` says: every row outside the Work page that
+ * opens a task (the rail's, the terminal area's open work) goes through this one call, so none has to
+ * remember that a design waiting on you opens the design.
+ */
+export function openRow(row: Pick<TaskRow, "uid" | "title" | "right">, to: RowOpeners): void {
+  if (railOpens(row) === "design") to.onDesign(row.uid, row.title);
+  else to.onTask(row.uid);
 }
 
 /**
@@ -642,7 +690,7 @@ export function builderOn(hold: Pick<Hold, "uid"> & Partial<Pick<Hold, "group_ag
  * once the session has ended, that resuming the session picks it up.
  */
 export type RowRight =
-  | { readonly kind: "you"; readonly what: string }
+  | { readonly kind: "you"; readonly what: string; readonly key: DecisionKey }
   | { readonly kind: "agent"; readonly name: string; readonly live: boolean }
   | { readonly kind: "resume" }
   | { readonly kind: "none" };
@@ -738,7 +786,7 @@ export function rowTimeWords(t: RowTime): string {
  * session claims whose main agent has ended, a resume of this session picks it up; else nothing.
  */
 export function taskRow(hold: Hold, agents: readonly AgentFacts[], groupBuilding = false, now = Date.now()): TaskRow {
-  const you = waitingOnYou(hold);
+  const you = decisionOf(hold);
   const agent = you === undefined ? actorOf(hold, agents) : undefined;
   // A task of a group takes the group's state: the second task of a group built on the lead's branch
   // is being built when the lead is.
@@ -760,7 +808,7 @@ export function taskRow(hold: Hold, agents: readonly AgentFacts[], groupBuilding
     strategy: hold.strategy?.name ?? null,
     right:
       you !== undefined
-        ? { kind: "you", what: you }
+        ? { kind: "you", what: you.what, key: you.key }
         : agent !== undefined
           ? { kind: "agent", name: agentName(agent), live: agent.live }
           : resume

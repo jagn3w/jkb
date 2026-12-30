@@ -22,6 +22,7 @@ import {
 
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
+import { morphKeys } from "../morph/plan";
 import { PrLabel } from "../PrLabel";
 import { useNavigation } from "../navigation";
 
@@ -159,7 +160,7 @@ export function TaskPane({
   return (
     <section className="task-pane">
       <header className="pane-bar">
-        <h2>{task.title}</h2>
+        <h2 data-morph-land={task.uid}>{task.title}</h2>
         <span className="spacer" />
         <button type="button" className="link" data-leaves onClick={() => nav.openTimeline("task", task.uid)} aria-description={EXPLAIN.design.timeline}>
           Timeline
@@ -212,7 +213,7 @@ export function TaskPane({
               <span key={t.uid}>
                 {i > 0 ? ", " : ""}
                 {listed(t.uid) ? (
-                  <button type="button" className="link" onClick={() => onSelect(t.uid)}>
+                  <button type="button" className="link" onClick={() => onSelect(t.uid)} data-morph={t.uid}>
                     {t.title}
                   </button>
                 ) : (
@@ -371,7 +372,7 @@ function ReviewFindings({
           <ul>
             {g.findings.map((f) => (
               <li key={f.uid}>
-                <button type="button" className="plan-task" onClick={() => onOpen(f)}>
+                <button type="button" className="plan-task" onClick={() => onOpen(f)} data-morph={morphKeys(f.uid, f.design)}>
                   <span className="task-status" data-status={f.status ?? "unknown"}>
                     {f.status ?? "?"}
                   </span>
@@ -380,7 +381,9 @@ function ReviewFindings({
                       <span className="finding-must-fix">must-fix</span>
                     </Explained>
                   )}
-                  <span className="task-title">{f.title}</span>
+                  <span className="task-title" data-morph-box>
+                    {f.title}
+                  </span>
                   {(f.step_title ?? f.step) !== null && <span className="finding-step muted">{f.step_title ?? f.step}</span>}
                 </button>
               </li>

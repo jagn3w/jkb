@@ -40,7 +40,7 @@
 
 .container-findings li {
   padding: var(--space-1) var(--space-2);
-  border-left: 2px solid var(--hairline-strong);
+  border-left: var(--line-width) solid var(--line);
   margin-bottom: var(--space-1);
 }
 
@@ -62,7 +62,6 @@
 .container-grid h2 {
   margin: 0 0 var(--space-2);
   font-size: var(--text-md);
-  font-weight: 600;
 }
 
 .container-grid h3 {

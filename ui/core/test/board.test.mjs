@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import test from "node:test";
 
-import { boardOps, decodeBoard, decodeWorkflowMove, laneKey, sameLane } from "../dist/index.js";
+import { boardOps, decodeBoard, decodeGoverningDesign, decodeWorkflowMove, decodeWorkflowShown, laneKey, sameLane } from "../dist/index.js";
 
 const wire = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "fixtures", "board-wire.json"), "utf8"));
 const ok = (value) => ({ ok: true, value });
@@ -77,6 +77,59 @@ test("the requests: filters as the op's fields, and every fire names its phase",
     from: "systemic_review",
     reason: "why",
   });
+  // A digest only when given: the CLI's and the board's fires name none.
+  assert.equal("design_digest" in boardOps.fire("task:a", "approve_design", "design_review"), false);
+  assert.equal("design_digest" in boardOps.fire("task:a", "approve_design", "design_review", undefined), false);
+  assert.deepEqual(boardOps.fire("task:a", "approve_design", "design_review", undefined, "d1"), {
+    op: "workflow.fire",
+    uid: "task:a",
+    event: "approve_design",
+    from: "design_review",
+    design_digest: "d1",
+  });
+  assert.deepEqual(boardOps.fire("task:a", "reject_design", "design_review", "split it", "d1"), {
+    op: "workflow.fire",
+    uid: "task:a",
+    event: "reject_design",
+    from: "design_review",
+    reason: "split it",
+    design_digest: "d1",
+  });
+  assert.deepEqual(boardOps.show("task:a"), { op: "workflow.show", uid: "task:a" });
+});
+
+test("a task's workflow decodes with its governing design, as jkb serves it", () => {
+  const got = decodeWorkflowShown(ok(wire.workflow));
+  assert.equal(got.ok, true, JSON.stringify(got));
+  const w = got.value;
+  assert.equal(w.phase, "design_review");
+  assert.deepEqual(w.may_fire, ["approve_design", "reject_design"]);
+  assert.deepEqual(w.operator_only.map((k) => k.kind), ["flagged"]);
+  assert.equal(w.design.summary, "read it once.");
+  assert.match(w.design.text, /^Design \(revised; split\):/);
+  assert.match(w.design.decisions_text, /^Operator decisions:/);
+  assert.match(w.design.digest, /^[0-9a-f]{64}$/);
+  assert.deepEqual(w.design.earlier, ["Design: first"]);
+  // Any other phase: no design, and an older daemon's answer has no field.
+  const other = structuredClone(wire.workflow);
+  delete other.workflow.design;
+  delete other.workflow.operator_only;
+  assert.equal(decodeWorkflowShown(ok(other)).value.design, null);
+  assert.deepEqual(decodeWorkflowShown(ok(other)).value.operator_only, []);
+});
+
+test("a governing design is accepted only whole", () => {
+  const good = wire.workflow.workflow.design;
+  assert.deepEqual(decodeGoverningDesign(good).earlier, ["Design: first"]);
+  assert.deepEqual(decodeGoverningDesign({ ...good, earlier: undefined }).earlier, [], "from an older daemon");
+  assert.equal(decodeGoverningDesign({ ...good, decisions_text: null }).decisions_text, null);
+  for (const bad of [null, "x", { ...good, digest: 7 }, { ...good, text: undefined }, { ...good, summary: null }, { ...good, decisions_text: 3 }, { ...good, earlier: [1] }]) {
+    assert.equal(decodeGoverningDesign(bad), undefined, JSON.stringify(bad));
+  }
+  const malformed = structuredClone(wire.workflow);
+  malformed.workflow.design.digest = 7;
+  assert.equal(decodeWorkflowShown(ok(malformed)).ok, false, "never half-read");
+  assert.equal(decodeWorkflowShown(ok({ result: "workflow_moved" })).ok, false);
 });
 
 test("each card carries its lane and work state; the board its lane counts and every plan's steps", () => {

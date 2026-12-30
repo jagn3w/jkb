@@ -211,6 +211,9 @@ pub struct Config {
     /// Why every landing is refused, when a check at start failed (no `bwrap`, no nested user
     /// namespace): nothing runs unjailed, and no candidate is ejected for the runner's fault.
     pub refuse_all: Option<String>,
+    /// How often a sweep with landings checks in with the daemon while they run ([`checked_in`]):
+    /// [`POLL_EVERY`] in the image.
+    pub check_in_every: Duration,
 }
 
 impl Config {
@@ -1360,14 +1363,15 @@ fn move_in(
     r
 }
 
-/// One sweep: the due landings, each claimed and run in turn. `starting` first ends what an earlier
-/// runner of this container left running. Returns how many ran. A sweep on its own, with no loop
+/// One sweep: the due landings, each claimed and run in turn, the runner checked in with the daemon
+/// while they run ([`checked_in`], every [`Config::check_in_every`]). `starting` first ends what an
+/// earlier runner of this container left running. Returns how many ran. A sweep on its own, with no loop
 /// state: a failed raise in it is not healed ([`poll`] is the loop's, [`run_once`] the one-shot's).
 ///
 /// # Errors
 /// A refusal of `exec.land.due` other than a lost claim.
 pub fn sweep(
-    daemon: &dyn Daemon,
+    daemon: &(dyn Daemon + Sync),
     cfg: &Config,
     starting: bool,
     log: &mut dyn Write,
@@ -1381,7 +1385,7 @@ pub fn sweep(
 /// # Errors
 /// As [`sweep`].
 pub fn poll(
-    daemon: &dyn Daemon,
+    daemon: &(dyn Daemon + Sync),
     cfg: &Config,
     egress: &mut Egress,
     starting: bool,
@@ -1400,7 +1404,7 @@ pub fn poll(
 /// # Errors
 /// As [`sweep`].
 pub fn run_once(
-    daemon: &dyn Daemon,
+    daemon: &(dyn Daemon + Sync),
     cfg: &Config,
     starting: bool,
     log: &mut dyn Write,
@@ -1448,25 +1452,34 @@ pub const LEFT_DOWN: &str = "egress is left DENIED for the whole container: the 
      `sudo -n /usr/local/bin/init-firewall.sh`";
 
 fn sweep_in(
-    daemon: &dyn Daemon,
+    daemon: &(dyn Daemon + Sync),
     cfg: &Config,
     starting: bool,
     egress: &mut Egress,
     log: &mut dyn Write,
 ) -> Result<usize, DaemonError> {
     let ids = daemon.land_due(&cfg.boot, MAX_DUE, starting)?;
-    let mut ran = 0;
-    for id in ids {
-        let view = match daemon.land_claim(&id, &cfg.boot) {
-            Ok(view) => view,
-            // Declined, expired or claimed elsewhere since the read: not this runner's.
-            Err(e) if matches!(e.kind, ErrorKind::Stale | ErrorKind::NotFound) => continue,
-            Err(e) => return Err(e),
-        };
-        run_job(daemon, cfg, &view, egress, log);
-        ran += 1;
+    if ids.is_empty() {
+        return Ok(0);
     }
-    Ok(ran)
+    // Checked in with the daemon while the landings run, their finishes included: a gate can run far
+    // past `RUNNER_LIVE_MS`, and once a landing is no longer `running` only a check-in keeps the
+    // runner alive, so without these the poll made before the claim is the latest until the loop's
+    // next, and every `staging.land` meanwhile is refused saying no runner has checked in.
+    checked_in(daemon, &cfg.boot, cfg.check_in_every, || {
+        let mut ran = 0;
+        for id in ids {
+            let view = match daemon.land_claim(&id, &cfg.boot) {
+                Ok(view) => view,
+                // Declined, expired or claimed elsewhere since the read: not this runner's.
+                Err(e) if matches!(e.kind, ErrorKind::Stale | ErrorKind::NotFound) => continue,
+                Err(e) => return Err(e),
+            };
+            run_job(daemon, cfg, &view, egress, log);
+            ran += 1;
+        }
+        Ok(ran)
+    })
 }
 
 fn stamped(log: &mut dyn Write, line: &str) {
@@ -1516,7 +1529,8 @@ fn start_check(launcher: &Launcher) -> Option<String> {
 pub enum Mode {
     /// Run landings until a re-pin replaces the binary, after one [`Rehearsal`] whose result is
     /// logged: a runner starts at every container start and after every re-pin, so the rehearsal
-    /// runs then, the runner checked in with the daemon throughout ([`checked_in`]).
+    /// runs then. The runner is checked in with the daemon throughout the rehearsal and each sweep's
+    /// landings ([`checked_in`]).
     Loop,
     /// One sweep, then exit (`--once`).
     Once,
@@ -1556,7 +1570,8 @@ pub fn lock_held(mode: Mode, lock: &Path, err: &mut dyn Write) -> Result<()> {
 /// until it returns: an `exec.land.due` that claims nothing it returns and recovers nothing
 /// (`starting` false), so the daemon's `land_runner_polls` keeps this runner alive and a landing
 /// admitted meanwhile waits, pending, for the loop's next poll. A refused check-in is the loop's to
-/// report; this one says nothing.
+/// report; this one says nothing. It covers the start-up rehearsal and every sweep's landings, so a
+/// landing that finishes leaves a check-in at most `every` old behind it.
 pub fn checked_in<R>(
     daemon: &(dyn Daemon + Sync),
     boot: &str,
@@ -1647,6 +1662,7 @@ pub fn run(
         raise_timing: RaiseTiming::IMAGE,
         in_flight: InFlight::default(),
         refuse_all,
+        check_in_every: POLL_EVERY,
     };
     if let Some(why) = &cfg.refuse_all {
         stamped(&mut err, &format!("every landing will be refused: {why}"));

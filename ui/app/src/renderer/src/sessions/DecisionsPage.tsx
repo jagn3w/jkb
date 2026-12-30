@@ -140,7 +140,7 @@ function OtherRules({
           const grant = grantWords(h);
           return (
             <li key={h.uid} data-grant={h.grant === null ? undefined : h.grant.applies ? "applies" : (h.grant.why ?? "no")}>
-              <button type="button" className="link task-link" onClick={() => onTask(h.uid)}>
+              <button type="button" className="link task-link" onClick={() => onTask(h.uid)} data-morph={h.uid}>
                 {h.title}
               </button>
               {grant !== undefined && (
@@ -322,7 +322,7 @@ export function DecisionsPage({
           ))}
           {unreadable.map((h) => (
             <p key={h.uid} className="rules-unreadable">
-              <button type="button" className="link task-link" onClick={() => onTask(h.uid)}>
+              <button type="button" className="link task-link" onClick={() => onTask(h.uid)} data-morph={h.uid}>
                 {h.title}
               </button>
               <span className="muted">: {h.unreadable === null ? "no strategy recorded" : `its strategy cannot be read: ${h.unreadable}`}</span>

@@ -33,6 +33,7 @@ const w = await load(path.join(renderer, "sessions", "work.ts"));
 const nav = await load(path.join(renderer, "navigation.ts"));
 const ex = await load(path.join(renderer, "explain.ts"));
 const places = await load(path.join(renderer, "sessions", "places.ts"));
+const review = await load(path.join(renderer, "executions", "review.ts"));
 const read = (...p) => fs.readFileSync(path.join(renderer, ...p), "utf8");
 
 const PHASES = ["design", "design_review", "implement", "review", "landable", "landed"];
@@ -143,6 +144,74 @@ test("a task the session's strategy applies to waits on you only where the widen
   assert.equal(w.grantWords(hold("a", { grant: null })), undefined, "no strategy on the session: no line");
 });
 
+test("a rail row waiting on your design approval opens the design; one waiting on a landing opens the task", () => {
+  const design = w.taskRow(hold("a", { phase: "design_review" }), [MAIN]);
+  assert.deepEqual(design.right, { kind: "you", what: "approve its design", key: "approve_design" });
+  assert.equal(w.railOpens(design), "design");
+  const land = w.taskRow(hold("b", { phase: "landable" }), [MAIN]);
+  assert.equal(w.railOpens(land), "task", "a landing keeps the Work sub-tab");
+  assert.equal(w.railOpens(w.taskRow(hold("c", { phase: "implement" }), [MAIN])), "task");
+  // The key decides, never the words: a row whose words changed still opens the design.
+  assert.equal(w.railOpens({ right: { kind: "you", what: "something else", key: "approve_design" } }), "design");
+  assert.equal(w.railOpens({ right: { kind: "you", what: "approve its design", key: "land" } }), "task");
+  assert.deepEqual(w.decisionOf(hold("a", { phase: "design_review" })), { key: "approve_design", what: "approve its design" });
+  // The rail branches on railOpens, and its design rows carry *Read & decide*.
+  const pane = fs.readFileSync(path.join(renderer, "executions", "RequestsPane.tsx"), "utf8");
+  assert.match(pane, /const design = railOpens\(t\) === "design";\s*const open = \(\): void => openRow\(t, \{ onDesign, onTask \}\);/);
+  assert.match(pane, /aria-description=\{EXPLAIN\.sessions\.decideDesign\} onClick=\{open\}>\s*Read &amp; decide/);
+  const tab = read("tabs", "SessionsTab.tsx");
+  assert.match(tab, /onDesign=\{openDesign\}/);
+  assert.match(tab, /nav\.openSession\(row\.session, \{ request: \{ kind: "design", id: uid, title \} \}\)/, "opening a design is a jump through navigation.ts");
+  assert.match(read("sessions", "WorkPage.tsx"), /hold\.phase === "design_review" && onDecide !== undefined/, "the Work page links to the same tab");
+  assert.equal(
+    ex.EXPLAIN.sessions.decideDesign,
+    "Opens this task's design. Approving it moves the task to implement, so a builder can start. Rejecting sends it back to the designer with your note.",
+  );
+});
+
+test("openRow opens a design waiting on you in its tab and anything else in Work; the rail and the terminal area's open work both go through it", async () => {
+  const design = w.taskRow(hold("a", { phase: "design_review" }), [MAIN]);
+  const land = w.taskRow(hold("b", { phase: "landable" }), [MAIN]);
+  const opened = [];
+  const to = { onDesign: (uid, title) => opened.push(["design", uid, title]), onTask: (uid) => opened.push(["task", uid]) };
+  w.openRow(design, to);
+  w.openRow(land, to);
+  assert.deepEqual(opened, [["design", "a", "Task a"], ["task", "b"]]);
+
+  // The terminal area's open work, drawn by OpenAndFinished: an approve_design row's title opens the
+  // design, a land row's the task, and so do a finished row and a task a row names.
+  const outfile = path.join(work, "TaskRows.tsx.cjs");
+  await esbuild.build({ entryPoints: [path.join(renderer, "sessions", "TaskRows.tsx")], bundle: true, format: "cjs", platform: "node", jsx: "automatic", outfile, logLevel: "silent" });
+  const rows = require(outfile);
+  const clicked = [];
+  const tree = rows.OpenAndFinished({
+    work: { open: [design, land], finished: [{ uid: "f", title: "Task f", end: "landed" }] },
+    onDesign: (uid, title) => clicked.push(["design", uid, title]),
+    onTask: (uid) => clicked.push(["task", uid]),
+  });
+  const found = (el, type, out = []) => {
+    if (Array.isArray(el)) for (const c of el) found(c, type, out);
+    else if (el !== null && typeof el === "object" && "props" in el) {
+      if (el.type === type) out.push(el);
+      found(el.props.children, type, out);
+    }
+    return out;
+  };
+  const open = found(tree, rows.TaskRowView);
+  assert.deepEqual(open.map((r) => r.props.row.uid), ["a", "b"]);
+  for (const r of open) r.props.onOpen(r.props.row.uid);
+  assert.deepEqual(clicked, [["design", "a", "Task a"], ["task", "b"]], "the terminal area's design row opens the design; its land row opens Work");
+  clicked.length = 0;
+  open[0].props.onGo("held");
+  const [finished] = found(tree, rows.FinishedRows);
+  finished.props.onOpen("f");
+  assert.deepEqual(clicked, [["task", "held"], ["task", "f"]], "a task the row names, and a finished row, open the task");
+
+  const area = read("sessions", "TerminalArea.tsx");
+  assert.equal((area.match(/<OpenAndFinished work=\{work\} onTask=\{onTask\} onDesign=\{onDesign\} \/>/g) ?? []).length, 2, "both of the terminal area's states pass the design opener");
+  assert.match(read("tabs", "SessionsTab.tsx"), /<TerminalArea(?:(?!\/>)[\s\S])*?onDesign=\{openDesign\}/);
+});
+
 test("a row's right slot: waiting on you first, else the agent on it with ← in a tool call, else the main agent when claimed", () => {
   const impl = agent({ agent_id: "x", agent_type: "implementer", role: "implementer", role_from: "agent_type", task: "a", live: true });
   const r = w.taskRow(hold("a"), [MAIN, impl]);
@@ -152,7 +221,7 @@ test("a row's right slot: waiting on you first, else the agent on it with ← in
   const bound = w.taskRow(hold("b", { claimed: false }), [MAIN]);
   assert.equal(bound.glyph, "○");
   assert.deepEqual(bound.right, { kind: "none" }, "bound-only with nobody on it: nothing said");
-  assert.deepEqual(w.taskRow(hold("a", { phase: "landable" }), [MAIN, impl]).right, { kind: "you", what: "land it" }, "waiting on you wins over the agent");
+  assert.deepEqual(w.taskRow(hold("a", { phase: "landable" }), [MAIN, impl]).right, { kind: "you", what: "land it", key: "land" }, "waiting on you wins over the agent");
 });
 
 test("rows are ordered waiting on you, live, claimed, bound-only — and otherwise as held", () => {
@@ -292,7 +361,7 @@ test("an ended agent is on nothing; a claimed open task of an ended session is a
   assert.equal(w.agentOn({ uid: "a", claimed: true }, [ended, endedSub]), undefined, "nor does an ended subagent");
   assert.deepEqual(w.taskRow(hold("a"), [ended]).right, { kind: "resume" }, "the session claims it and has ended");
   assert.deepEqual(w.taskRow(hold("a"), [agent({ ended_ms: null })]).right, { kind: "agent", name: "main agent", live: false }, "live: the main agent, as before");
-  assert.deepEqual(w.taskRow(hold("a", { phase: "landable" }), [ended]).right, { kind: "you", what: "land it" }, "waiting on you outranks resume");
+  assert.deepEqual(w.taskRow(hold("a", { phase: "landable" }), [ended]).right, { kind: "you", what: "land it", key: "land" }, "waiting on you outranks resume");
   assert.deepEqual(w.taskRow(hold("b", { claimed: false }), [ended]).right, { kind: "none" }, "not claimed: not a resume's work");
   const live = agent({ agent_id: "x", role: "implementer", task: "a", live: true });
   assert.deepEqual(w.taskRow(hold("a"), [ended, live]).right, { kind: "agent", name: "implementer", live: true }, "a running subagent is on it");
@@ -546,6 +615,11 @@ function sessionsWindow() {
       h.jump("sessions", "sessions", nav.opensSubTab({ request: { kind, id } }));
       sessionAsk({ session: selected, request: { kind, id } });
     },
+    /** Any tab the rail opens, as `nav.openSession` with the request (a design's included). */
+    openRequestAsk: (request) => {
+      h.jump("sessions", "sessions", nav.opensSubTab({ request }));
+      sessionAsk({ session: selected, request });
+    },
     /** A click on the sub-tab row: `showSub`, recorded for nothing. */
     click: (tab) => {
       view = w.showSubTab(view, selected, tab);
@@ -720,6 +794,52 @@ test("a request tab closes itself once its request has ended and that was seen, 
   v = w.EMPTY_VIEW;
   assert.equal(w.settleRequestTabs(v, undefined, () => true), v, "nothing to settle: the same view");
 });
+
+test("a design opens as a request tab: named by its title, held to the three-tab cap, closed once it left design review and was seen", () => {
+  const win = sessionsWindow();
+  win.openSession("S");
+  win.openRequest("review", "exec-1");
+  const ask = { kind: "design", id: "task:a", title: "Approve rows say where to go and more" };
+  h_open(win, ask);
+  assert.equal(win.sub(), "request:task:a", "its tab is shown");
+  assert.deepEqual(win.row().slice(6), ["exec-1 · review", "Approve rows say where… · design"], "the title cut to 24");
+  assert.ok([..."Approve rows say where…"].length <= w.DESIGN_TAB_TITLE, "at most 24, the … counted, no space before it");
+  assert.equal(w.subTabLabel("request:task:b", [{ kind: "design", id: "task:b", seen: false }]), "task:b · design", "no title: its uid");
+  assert.equal(w.subTabLabel("request:task:b", [{ kind: "design", id: "task:b", title: "Short", seen: false }]), "Short · design");
+  // Opening it again keeps one tab, in place.
+  h_open(win, ask);
+  assert.deepEqual(win.tabs().map((t) => `${t.id}:${t.kind}`), ["exec-1:review", "task:a:design"]);
+  // The cap counts design tabs with request tabs.
+  win.openRequest("review", "exec-2");
+  win.openRequest("review", "exec-3");
+  assert.deepEqual(win.tabs().map((t) => t.id), ["task:a", "exec-2", "exec-3"], "the oldest closed first");
+  // Ended once the session's card no longer holds it in design review.
+  const holds = (phase) => ({ holds: [{ uid: "task:a", phase }] });
+  const { requestTabEnded } = review;
+  assert.equal(requestTabEnded("task:a", [], [], false, holds("design_review")), false, "still waiting on you");
+  assert.equal(requestTabEnded("task:a", [], [], false, holds("implement")), true, "approved");
+  assert.equal(requestTabEnded("task:a", [], [], false, { holds: [] }), true, "no longer held");
+  assert.equal(requestTabEnded("task:a", [], [], false, { holds: undefined }), false, "the card not read yet");
+  let phase = "design_review";
+  const ended = (id, tab, session) => (tab.kind === "design" ? requestTabEnded(id, [], [], false, session === "S" ? holds(phase) : { holds: undefined }) : false);
+  win.click("request:task:a");
+  win.settle(ended);
+  assert.equal(win.tabs()[0].seen, false, "waiting on you: not over");
+  phase = "implement";
+  win.settle(ended);
+  assert.equal(win.tabs()[0].seen, true, "approved while on screen: seen, never closed under the operator's eyes");
+  assert.deepEqual(win.tabs().map((t) => t.id), ["task:a", "exec-2", "exec-3"]);
+  win.click("terminal");
+  win.settle(ended);
+  assert.deepEqual(win.tabs().map((t) => t.id), ["exec-2", "exec-3"], "off screen: it closed itself");
+  // The tab's effect hands each tab and its session to the rule.
+  assert.match(read("tabs", "SessionsTab.tsx"), /tab\.kind === "design" \? \{ holds: cards\.get\(session\)\?\.holds \} : undefined/);
+});
+
+/** *Read & decide* in the window: `openDesign`, which is `nav.openSession` with the design. */
+function h_open(win, ask) {
+  win.openRequestAsk(ask);
+}
 
 test("a request tab's × closes it, and the Terminal is shown when it was the one shown", () => {
   const win = sessionsWindow();

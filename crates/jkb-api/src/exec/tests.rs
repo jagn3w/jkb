@@ -288,6 +288,62 @@ fn the_operator_runs_a_request_and_the_session_reads_how_it_ended() {
 }
 
 #[test]
+fn a_begin_re_pins_onto_the_verified_base_it_names_and_the_view_carries_both_pins() {
+    let kb = Kb::new();
+    let s1 = kb.ticket("s1", None, "t1");
+    let (r, _) = requested(ok(&s1, &ask(&["jkb", "workflow", "fire"])));
+    let base = "c8".repeat(20);
+    let onto = json!({ "head": base, "changes": "09".repeat(32) });
+    // A session may not re-pin its own request: `exec.begin` is the operator's runner's.
+    assert_eq!(
+        code(
+            &s1,
+            &json!({ "op": "exec.begin", "id": r.id, "runner": "me", "recomputed_pin": onto,
+                     "repin_base": base })
+        ),
+        ErrorCode::Forbidden
+    );
+    // A re-pin onto a pin not labelled with the base is a runner's bug: refused, consuming nothing.
+    assert_eq!(
+        code(
+            &kb.op,
+            &json!({ "op": "exec.begin", "id": r.id, "runner": "app:1",
+                     "recomputed_pin": { "head": "ab".repeat(20), "changes": "00".repeat(32) },
+                     "repin_base": base })
+        ),
+        ErrorCode::Invalid
+    );
+    match ok(
+        &kb.op,
+        &json!({ "op": "exec.begin", "id": r.id, "runner": "app:1", "recomputed_pin": onto,
+                 "repin_base": base }),
+    ) {
+        Response::ExecBegun { begun, request } => {
+            assert_eq!(begun, "running");
+            assert_eq!(request.repin_base.as_deref(), Some(base.as_str()));
+            assert_eq!(
+                request.filed_pin,
+                Some(crate::exec::Pin {
+                    head: "ab".repeat(20),
+                    changes: "cd".repeat(32)
+                })
+            );
+            assert_eq!(request.pin.map(|p| p.head), Some(base.clone()));
+        }
+        other => panic!("{other:?}"),
+    }
+    // The session reads both pins, and a request never re-pinned carries neither.
+    let seen = view(ok(&s1, &json!({ "op": "exec.status", "id": r.id })));
+    assert_eq!(seen.repin_base.as_deref(), Some(base.as_str()));
+    let (other, _) = requested(ok(&s1, &ask(&["ls"])));
+    let json = serde_json::to_value(&other).unwrap();
+    assert!(
+        json.get("filed_pin").is_none() && json.get("repin_base").is_none(),
+        "{json}"
+    );
+}
+
+#[test]
 fn a_begin_with_another_pin_refuses_and_a_decline_carries_its_note() {
     let kb = Kb::new();
     let s1 = kb.ticket("s1", None, "t1");

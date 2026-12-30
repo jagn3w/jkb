@@ -384,6 +384,92 @@ pub fn sections(body: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The most characters [`Governing::summary`] holds, its "…" included.
+pub const SUMMARY_CHARS: usize = 160;
+
+/// The design that governs a task: its last Design section ([`sections`]), as the operator reads it
+/// before approving, with what is said of it in one place — its summary line, its "Operator
+/// decisions:" paragraph, and the digest an approval names to say it read exactly this text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Governing {
+    /// The section, from its heading line to the next one or the end, trimmed at its end.
+    pub text: String,
+    /// One line of it ([`summary_of`]); empty when the section holds nothing but its heading.
+    pub summary: String,
+    /// Its "Operator decisions:" paragraph ([`operator_decisions`]): shown, never enforced.
+    pub decisions_text: Option<String>,
+    /// blake3 of `text`, in hex ([`digest_of`]).
+    pub digest: String,
+    /// The Design sections before it, oldest first: replaced by it, kept to be read.
+    pub earlier: Vec<String>,
+}
+
+/// The design governing a task whose body is `body`: its last Design section, or `None` when it has
+/// none.
+#[must_use]
+pub fn governing(body: &str) -> Option<Governing> {
+    let found = sections(body);
+    let (last, earlier) = found.split_last()?;
+    Some(Governing {
+        text: (*last).to_owned(),
+        summary: summary_of(last),
+        decisions_text: operator_decisions(last),
+        digest: digest_of(last),
+        earlier: earlier.iter().map(|s| (*s).to_owned()).collect(),
+    })
+}
+
+/// The digest an approval names of the design it read: blake3 of the section's text, in hex. The
+/// one rule: [`governing`] says it, and `workflow.fire` compares against it.
+#[must_use]
+pub fn digest_of(section: &str) -> String {
+    blake3::hash(section.as_bytes()).to_hex().to_string()
+}
+
+/// A Design section's one-line summary: its first `Summary:` line (without the word) when the text
+/// after the heading opens with one, else the text on the heading line itself (`Design: …`), else
+/// the first non-blank line after the heading. Cut to [`SUMMARY_CHARS`] at a word boundary, ending
+/// "…".
+#[must_use]
+pub fn summary_of(section: &str) -> String {
+    let mut lines = section.lines();
+    let heading = lines.next().unwrap_or_default();
+    let first = lines.map(str::trim).find(|l| !l.is_empty());
+    let line = match first.and_then(|l| l.strip_prefix("Summary:")) {
+        Some(s) => s.trim(),
+        None => Some(heading_text(heading))
+            .filter(|h| !h.is_empty())
+            .or(first)
+            .unwrap_or_default(),
+    };
+    cut_words(line, SUMMARY_CHARS)
+}
+
+/// The text a Design heading line carries after its heading: `Design: <text>`, or
+/// `Design (revised; …): <text>`.
+fn heading_text(line: &str) -> &str {
+    let rest = if let Some(r) = line.strip_prefix("Design:") {
+        r
+    } else {
+        line.find("):").map_or("", |at| &line[at + 2..])
+    };
+    rest.trim()
+}
+
+/// `text` held to `max` characters: whole when it fits, else cut at the last word boundary before
+/// the limit (mid-word only for a word longer than it) and ended with "…", the "…" counted.
+fn cut_words(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(max - 1).collect();
+    let cut = match head.rfind(char::is_whitespace) {
+        Some(at) if !head[..at].trim_end().is_empty() => head[..at].trim_end(),
+        _ => head.trim_end(),
+    };
+    format!("{cut}…")
+}
+
 /// A design's "Operator decisions:" paragraph, to the end of the section, or `None` when it has none.
 #[must_use]
 pub fn operator_decisions(design: &str) -> Option<String> {

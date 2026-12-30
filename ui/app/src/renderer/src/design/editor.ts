@@ -309,6 +309,15 @@ export const MARKS: Record<SpanState, { inSpan: Decoration; free: Decoration }> 
   ]),
 ) as Record<SpanState, { inSpan: Decoration; free: Decoration }>;
 
+/**
+ * A span's run, carrying the span's uid as its `data-morph-land`: where a Jump to the passage lands
+ * (the link morph). The same look as `MARKS[state].inSpan`.
+ */
+function spanMark(state: SpanState, span: string): Decoration {
+  const spec = MARKS[state].inSpan.spec as { class: string; attributes: Record<string, string> };
+  return Decoration.mark({ class: spec.class, attributes: { ...spec.attributes, "data-morph-land": span }, state });
+}
+
 class RemovedWords extends WidgetType {
   constructor(readonly text: string) {
     super();
@@ -338,7 +347,7 @@ function draw(map: StateMap, length: number): Drawn {
     const to = Math.min(run.to, length);
     if (to <= run.from) continue;
     const kind = MARKS[run.state];
-    marks.add(run.from, to, run.span === undefined ? kind.free : kind.inSpan);
+    marks.add(run.from, to, run.span === undefined ? kind.free : spanMark(run.state, run.span));
   }
   const removed = new RangeSetBuilder<Decoration>();
   for (const r of map.removed) {

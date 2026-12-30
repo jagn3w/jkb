@@ -147,7 +147,6 @@
 .journal-head h2 {
   margin: 0;
   font-size: var(--text-lg);
-  font-weight: 600;
 }
 
 .journal-head .spacer {
@@ -177,11 +176,12 @@
   appearance: none;
   font: inherit;
   font-size: var(--text-sm);
-  padding: 1px var(--space-2);
-  color: var(--ink-muted);
-  background: var(--bg);
-  border: var(--hairline-width) solid var(--hairline-strong);
-  border-radius: 999px;
+  padding: 0 var(--space-2);
+  color: var(--ink);
+  background: var(--surface);
+  border: var(--look-button-frame);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
   cursor: pointer;
 }
 
@@ -195,14 +195,17 @@
   vertical-align: middle;
 }
 
+/* A chosen filter is pressed in: an ink block with no shadow. */
 .journal-chip[aria-pressed="true"] {
-  color: var(--ink);
-  background: var(--surface-active);
-  border-color: var(--ink-faint);
+  color: var(--bg);
+  background: var(--ink);
+  box-shadow: none;
+  transform: translate(2px, 2px);
 }
 
 .journal-chip[data-chip="problems"][aria-pressed="true"] {
-  color: var(--alert);
+  color: var(--on-neon);
+  background: var(--state-failed);
 }
 
 .journal {
@@ -214,10 +217,10 @@
 .journal-day {
   margin: var(--space-3) 0 var(--space-1);
   font-size: var(--text-xs);
-  font-weight: 600;
+  font-weight: 700;
   color: var(--ink-muted);
   text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: var(--label-tracking);
 }
 
 .journal-day:first-child {
@@ -245,9 +248,9 @@
   font: inherit;
   font-size: var(--text-xs);
   line-height: 16px;
-  color: var(--ink-muted);
-  background: var(--bg);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  color: var(--ink);
+  background: var(--surface);
+  border: var(--look-button-frame);
   border-radius: var(--radius);
   cursor: pointer;
 }
@@ -359,8 +362,8 @@ button.lanes-label {
   font: inherit;
   font-size: var(--text-sm);
   color: var(--ink);
-  background: var(--bg);
-  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--surface);
+  border: var(--look-button-frame);
   border-radius: var(--radius);
   cursor: pointer;
 }
@@ -535,10 +538,10 @@ button.lanes-label:disabled {
 .requests-history-title {
   margin: var(--space-3) 0 var(--space-1);
   font-size: var(--text-xs);
-  font-weight: 600;
+  font-weight: 700;
   color: var(--ink-muted);
   text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: var(--label-tracking);
 }
 
 /* A card is two lines: the command, and where it runs. */
@@ -683,11 +686,14 @@ button.lanes-label:disabled {
   max-height: none;
 }
 
+/* A run request is a panel: the 2px frame on the surface, with the large shadow. */
 .request-card {
-  border: var(--hairline-width) solid var(--hairline-strong);
+  background: var(--surface);
+  border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
+  box-shadow: var(--shadow-lg);
   padding: var(--space-2) var(--space-3);
-  margin-bottom: var(--space-3);
+  margin: 0 var(--space-1) var(--space-3) 0;
 }
 
 .request-facts {
@@ -722,7 +728,7 @@ button.lanes-label:disabled {
 .esc {
   background: var(--ink);
   color: var(--bg);
-  border-radius: 2px;
+  border-radius: 0;
   padding: 0 1px;
 }
 

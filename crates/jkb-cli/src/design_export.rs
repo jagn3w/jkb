@@ -223,12 +223,18 @@ fn export(
     let mut done = Vec::new();
     for e in &list {
         let changed = write(&root, e)?;
-        // Written whatever its size: an approval is never blocked by it. `--check` is what fails.
+        // Written whatever its size or shape: an approval is never blocked by either. `--check` is
+        // what fails.
+        let mut structure = Vec::new();
         if let (Some(target), Generated::File { body, .. }) =
             (e.doc_target.as_deref(), gen::parse(&e.text))
         {
             if let Some(over) = gen::budget_problem(target, body) {
                 eprintln!("warning: {over}");
+            }
+            structure = gen::structure_problems(target, body);
+            for p in &structure {
+                eprintln!("warning: {p}");
             }
         }
         done.push(serde_json::json!({
@@ -236,6 +242,7 @@ fn export(
             "doc_target": e.doc_target,
             "version": e.version,
             "changed": changed,
+            "structure": structure,
         }));
         if !ops.json {
             let how = if changed { "wrote" } else { "unchanged" };
@@ -343,12 +350,19 @@ fn tampered(rel: &str, text: Option<&str>) -> Option<String> {
 }
 
 /// What is wrong with one generated file on its own, with no database: [`tampered`], or else a body
-/// over its word budget (`gen::budget_problem`).
-fn file_problem(rel: &str, text: Option<&str>) -> Option<String> {
-    tampered(rel, text).or_else(|| match text.map(gen::parse) {
-        Some(Generated::File { body, .. }) => gen::budget_problem(rel, body),
-        _ => None,
-    })
+/// over its word budget (`gen::budget_problem`) and each page out of shape
+/// (`gen::structure_problems`).
+fn file_problems(rel: &str, text: Option<&str>) -> Vec<String> {
+    if let Some(t) = tampered(rel, text) {
+        return vec![t];
+    }
+    match text.map(gen::parse) {
+        Some(Generated::File { body, .. }) => gen::budget_problem(rel, body)
+            .into_iter()
+            .chain(gen::structure_problems(rel, body))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Report a check's problems and fail when there are any.
@@ -375,8 +389,9 @@ fn report(json: bool, what: &str, checked: &[String], problems: &[String]) -> Re
 }
 
 /// `jkb design export --check`: every `docs/` file carrying the generated header must still be the
-/// body that header hashed, and within its word budget (`gen::word_budget`). Opens no database and reaches no daemon (dispatched in `main` before
-/// either), so it is the same gate in `scripts/check.sh`, CI and a fresh clone.
+/// body that header hashed, within its word budget (`gen::word_budget`), and every page of it in
+/// the page shape (`gen::structure_problems`). Opens no database and reaches no daemon (dispatched
+/// in `main` before either), so it is the same gate in `scripts/check.sh`, CI and a fresh clone.
 ///
 /// What it cannot see, by construction: whether a design moved on since its export, and a design
 /// whose doc target has no file at all — both are facts about the database. `--against-db` asks
@@ -384,7 +399,7 @@ fn report(json: bool, what: &str, checked: &[String], problems: &[String]) -> Re
 ///
 /// # Errors
 /// Not inside a git checkout, an unreadable file, `--repo` (which names designs, and so a
-/// database), or a tampered or over-budget generated file.
+/// database), or a tampered, over-budget or misshapen generated file.
 pub(crate) fn check_files(repo: Option<&str>, json: bool) -> Result<()> {
     if repo.is_some() {
         bail!(
@@ -396,12 +411,12 @@ pub(crate) fn check_files(repo: Option<&str>, json: bool) -> Result<()> {
     let files = generated_files(&root)?;
     let problems: Vec<String> = files
         .iter()
-        .filter_map(|(rel, text)| file_problem(rel, text.as_deref()))
+        .flat_map(|(rel, text)| file_problems(rel, text.as_deref()))
         .collect();
     let checked: Vec<String> = files.into_iter().map(|(rel, _)| rel).collect();
     report(
         json,
-        "match the bodies their headers hash, within their word budgets",
+        "match the bodies their headers hash, within their word budgets and page shape",
         &checked,
         &problems,
     )
@@ -466,7 +481,7 @@ fn check_against_db(ops: &Ops<'_>, repo: Option<String>) -> Result<()> {
         if let Some(p) = tampered(rel, text.as_deref()) {
             problems.push(p);
         } else if let Some(text) = text {
-            problems.extend(file_problem(rel, Some(text)));
+            problems.extend(file_problems(rel, Some(text)));
             let Some(uid) = gen::generated_from(text) else {
                 continue;
             };

@@ -400,7 +400,8 @@ test("the Milestones view reads each milestone's progress and each sprint's size
     const cards = view.locator(".plan-card");
     await cards.nth(1).waitFor();
     assert.match(await view.locator("h2").first().innerText(), /^Milestones/);
-    assert.match(await page.locator("#view-plans").innerText(), /^Milestones/, "the view's tab");
+    // The tab's words, not their uppercase look (the label style is CSS).
+    assert.match(await page.locator("#view-plans").textContent(), /^Milestones/, "the view's tab");
     const one = await cards.nth(0).innerText();
     assert.match(one, /0 of 3 tasks done/, "one sprint: its tasks, not \"0 of 1\"");
     assert.doesNotMatch(one, /sprint 1\./, "a lone sprint has no ordinal");

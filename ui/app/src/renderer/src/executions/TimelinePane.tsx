@@ -445,6 +445,9 @@ const CHIP_CHARS = 60;
 const LINK_WORDS: Readonly<Record<RowLink["kind"], string>> = { task: "Task", run: "Output", review: "Task", prompt: "Design" };
 /** A link that leaves this tab ends in ↗: a task, a round and a prompt open in the Design tab. */
 const LEAVES_TAB: Readonly<Record<RowLink["kind"], boolean>> = { task: true, run: false, review: true, prompt: true };
+/** Where a row's link lands, for the link morph: the task's title, or the design's. A run opens an overlay. */
+const linkMorph = (link: RowLink): string | undefined =>
+  link.kind === "task" ? link.uid : link.kind === "review" ? link.task : link.kind === "prompt" ? link.design : undefined;
 
 /**
  * One session's history: its header (name, state, branch, as of, *Refresh*), the strip of tasks it
@@ -701,7 +704,13 @@ export function Journal({
                 <Sentence parts={r.parts} />
               )}
               {r.link !== null && (
-                <button type="button" className="link journal-link" data-leaves={LEAVES_TAB[r.link.kind] || undefined} onClick={() => onOpen(r.link as RowLink)}>
+                <button
+                  type="button"
+                  data-morph={linkMorph(r.link)}
+                  className="link journal-link"
+                  data-leaves={LEAVES_TAB[r.link.kind] || undefined}
+                  onClick={() => onOpen(r.link as RowLink)}
+                >
                   {LINK_WORDS[r.link.kind]}
                 </button>
               )}

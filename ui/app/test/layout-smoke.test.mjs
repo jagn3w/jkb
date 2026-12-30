@@ -6,7 +6,9 @@
 //! code in the mono font and no band behind a span, and finished text with no mark in the text or the
 //! margin while the sidebar row shows only what is left; its prose is held to the reading measure, headings
 //! in the body text's pixels, while code and tables run wider, and an empty thread margin collapses. Each view is then saved as a PNG (electron-harness.mjs's `shoot`, when JKB_SMOKE_SHOTS names a
-//! directory) for a person to read against the design. Two self-tests prove the helpers can fire.
+//! directory) for a person to read against the design, in the light scheme and in the dark one (the
+//! look design). The window's first frame is the page's own ground in each scheme. Two self-tests
+//! prove the helpers can fire.
 //
 // The app talks to the stand-in `jkb serve` (standin-daemon.mjs) answering from fixtures/layout/,
 // in a HOME of its own; anything else is refused, which every tab survives. The window is the
@@ -20,8 +22,10 @@ import test, { after, before } from "node:test";
 
 import { countOnce, launch, mainEntry, quit, shoot, SMOKE_TEST_MS, smokeSkip } from "./electron-harness.mjs";
 import { LANES_IN_DAY } from "./fixtures/history-lanes.mjs";
+import { DECIDE_TITLE } from "./fixtures/layout/decide.mjs";
 import {
   answer,
+  DECIDE,
   FINISHED,
   LONG_CODE,
   LONG_PARAGRAPH,
@@ -36,6 +40,7 @@ import { WORK_BRANCHES } from "./fixtures/layout/work-frame.mjs";
 import { fills, noOverlap, oneLine, oneRow, unclipped, uncovered } from "./layout.mjs";
 import { startStandin, unknownOps } from "./standin-daemon.mjs";
 import * as fs from "node:fs";
+import * as path from "node:path";
 
 const skip = smokeSkip();
 // Every test's options: a stall fails as that test, by name, within the bound (electron-harness.mjs).
@@ -87,9 +92,26 @@ async function frame(id) {
 }
 
 /**
- * Run `body`, then save the page as `name` whether it passed or not, so a failing view leaves its
- * picture in the artifact (the Lanes view's did not, 2026-12-20). A failed screenshot never hides the
- * body's own failure.
+ * Save the page as `<name>-light` and `<name>-dark`, each scheme emulated in turn, then hand the
+ * scheme back to the system's, so the merge queue's artifact shows a view in both. Nothing (and no
+ * emulation) when no screenshots are asked for.
+ */
+async function shootSchemes(name) {
+  if (!process.env.JKB_SMOKE_SHOTS) return;
+  try {
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      await shoot(page, `${name}-${colorScheme}`);
+    }
+  } finally {
+    await page.emulateMedia({ colorScheme: null });
+  }
+}
+
+/**
+ * Run `body`, then save the page as `name` (in both schemes) whether it passed or not, so a failing
+ * view leaves its picture in the artifact (the Lanes view's did not, 2026-12-20). A failed screenshot
+ * never hides the body's own failure.
  */
 async function pictured(name, body) {
   let failed = false;
@@ -100,12 +122,32 @@ async function pictured(name, body) {
     throw e;
   } finally {
     try {
-      await shoot(page, failed ? `${name}-failed` : name);
+      await shootSchemes(failed ? `${name}-failed` : name);
     } catch (e) {
       if (!failed) throw e;
     }
   }
 }
+
+/** `#rrggbb` as the `rgb(r, g, b)` a computed style reads. */
+const rgb = (hex) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(", ")})`;
+
+test("the window's first frame is the page's own ground, in the light scheme and in the dark one", opts, async () => {
+  // createWindow picks the first frame's colour by nativeTheme before the page has a stylesheet; a
+  // frame of the other colour flashes. Held here to the ground the page then computes.
+  const main = fs.readFileSync(path.join(import.meta.dirname, "..", "src", "main", "index.ts"), "utf8");
+  const literal = /backgroundColor: nativeTheme\.shouldUseDarkColors \? "(#[0-9a-f]{6})" : "(#[0-9a-f]{6})"/i.exec(main);
+  assert.ok(literal, "createWindow picks its backgroundColor by nativeTheme");
+  try {
+    for (const [colorScheme, hex] of [["dark", literal[1]], ["light", literal[2]]]) {
+      await page.emulateMedia({ colorScheme });
+      const ground = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+      assert.equal(ground, rgb(hex), `${colorScheme}: the body's ground is createWindow's ${hex}`);
+    }
+  } finally {
+    await page.emulateMedia({ colorScheme: null });
+  }
+});
 
 for (const id of TABS) {
   test(`${id}: the tab strip is uncovered and one row, and the pane fills its frame`, opts, async () => {
@@ -269,10 +311,59 @@ test("Sessions, Work: an open frame draws its branches, buckets, pending items, 
         // Two pictures: the stranded work, the offer and the history at the foot, then the open
         // branch at the head (the picture `pictured` takes).
         await pane.locator(".work-history").scrollIntoViewIfNeeded();
-        await shoot(page, "sessions-work-history");
+        await shootSchemes("sessions-work-history");
         await next.evaluate((el) => el.scrollIntoView({ block: "start" }));
       } finally {
         WORK.on = false;
+      }
+    }),
+  ));
+
+/**
+ * A design waiting on you (fixtures/layout/decide.mjs): the rail's row offers *Read & decide*, which
+ * opens the design in a sub-tab of its own, named by the task; its head, summary, declared decisions
+ * and foot are uncovered, the head and the buttons each one row, and the design scrolls between them.
+ */
+test("Sessions, a design waiting on you: Read & decide opens it in its own tab, with Approve and Reject", opts, () =>
+  restoring(() =>
+    pictured("sessions-design-decision", async () => {
+      DECIDE.on = true;
+      try {
+        await open("sessions");
+        const pane = page.locator("#pane-sessions");
+        await pane.getByRole("button", { name: "Refresh", exact: true }).click();
+        await pane.locator(".session-chip").first().click();
+        await pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: /^Terminal/ }).click();
+        const decide = pane.locator(".needs-rail").getByRole("button", { name: "Read & decide", exact: true });
+        await decide.waitFor();
+        await shootSchemes("sessions-design-rail");
+        const tab = pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: /· design$/ });
+        // The terminal area's open-work row opens the same tab the rail's does.
+        await pane.locator(".session-work .task-title", { hasText: DECIDE_TITLE }).click();
+        await tab.waitFor();
+        await pane.locator(".design-decision .overlay-head").getByRole("button", { name: "Close the design" }).click();
+        await tab.waitFor({ state: "detached" });
+        await pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: /^Terminal/ }).click();
+        await decide.click();
+        await tab.waitFor();
+        assert.match(await tab.textContent(), /^Approve its design rows… · design/, say("the tab is named by the task, cut to 24", DECIDE_TITLE));
+        const view = pane.locator(".design-decision");
+        await view.locator(".design-decision-text").first().waitFor();
+        for (const part of [".overlay-head", ".review-summary", ".design-decision-kinds", ".overlay-foot"]) {
+          const u = await uncovered(view.locator(part).first());
+          assert.ok(u.ok, say(`${part} is uncovered`, u));
+        }
+        const close = await uncovered(view.locator(".overlay-head").getByRole("button", { name: "Close the design" }));
+        assert.ok(close.ok, say("the head's × is uncovered", close));
+        const buttons = await oneRow(view.locator(".overlay-foot > button"));
+        assert.ok(buttons.ok, say("Approve and Reject are one row", buttons));
+        assert.equal(await view.getByRole("button", { name: "Reject", exact: true }).isDisabled(), true, "Reject waits for a note");
+        assert.equal(await view.getByRole("button", { name: "Approve", exact: true }).isDisabled(), false);
+        await view.locator(".design-decision-note textarea").fill("Split the second step: the digest check is its own change.");
+        assert.equal(await view.getByRole("button", { name: "Reject", exact: true }).isDisabled(), false, "a note lets Reject through");
+        await view.locator(".design-decision-earlier > summary").click();
+      } finally {
+        DECIDE.on = false;
       }
     }),
   ));

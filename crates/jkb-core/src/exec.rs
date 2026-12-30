@@ -15,7 +15,7 @@
 //! |---|---|
 //! | (new) → `pending` | [`request`]; an identical pending request from the same session folds into the existing one |
 //! | `pending` → `expired` (`superseded`) | [`request`], when it wrote a new row: the same session's pending request of the same command with another pin or timeout |
-//! | `pending` → `running` | [`begin`], which refuses the row (`tree_changed`) instead when the pin differs |
+//! | `pending` → `running` | [`begin`], which refuses the row (`tree_changed`) instead when the pin differs — unless the runner re-pins it onto a clean checkout of the verified base, keeping the filed pin beside it |
 //! | `pending` → `declined` | [`decline`]; [`decline_approved`] once the span a `jkb design approve` request names is approved (in its own transaction, after the operator's approval) |
 //! | `pending` → `refused` | [`refuse`] |
 //! | `pending` → `expired` | every function here, lazily, once `expires_at` has passed (`unanswered`); [`expire_session`] when the requester's session ended (`session_ended`); [`withdraw`], by the session that asked (`withdrawn`) |
@@ -44,7 +44,10 @@
 //!
 //! **Audit.** `exec_requests` is changelogged; `jkb undo` refuses every entry of it by name
 //! ([`crate::changelog`]'s `InsertInverse::Irreversible`, and no `update` inverse): undo cannot
-//! un-run a command or un-ask a request. `exec_output` is not changelogged, like `blobs`.
+//! un-run a command or un-ask a request. `exec_output` is not changelogged, like `blobs`. A run's
+//! re-pin ([`begin`]) is kept on its `exec_output` row (the extension's own V1: `exec_requests` is
+//! named by pinned cross-layer reads, so no migration may alter it), and is audited by the request's
+//! update entry, which carries the filed pin before and the base's pin after.
 
 use base64::Engine as _;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -56,6 +59,13 @@ use crate::mq::{self, Draft, QueueError, TopicSpec};
 use crate::{Result, WriteMeta};
 use jkb_types::ItemId;
 
+// The exec extension's own migration sequence, recorded in its own history table. It is
+// machine-generated, so the pedantic lints are relaxed for just this module (as `migrate.rs` does).
+#[allow(clippy::pedantic)]
+mod embedded {
+    refinery::embed_migrations!("src/exec/migrations");
+}
+
 /// Run requests as an extension: requests, chains, delivery and output, the land runner's polls,
 /// and task assignments (written by [`crate::assignments`], which reads exec delivery).
 pub static EXTENSION: crate::extension::Extension = crate::extension::Extension {
@@ -66,7 +76,9 @@ pub static EXTENSION: crate::extension::Extension = crate::extension::Extension 
         &crate::task::EXTENSION,
         &crate::claude_session::EXTENSION,
     ],
-    migrations: None,
+    migrations: Some(crate::extension::Migrations {
+        runner: embedded::migrations::runner,
+    }),
     tables: &[
         crate::extension::TableSpec::new("exec_requests"),
         crate::extension::TableSpec::new("exec_chains"),
@@ -490,6 +502,11 @@ pub struct ExecRow {
     pub land: Option<land::Landing>,
     /// Its chain, for a chain step.
     pub chain: Option<ChainLink>,
+    /// The pin it was filed with, when [`begin`] re-pinned it: `ask.pin` is then the pin it ran on.
+    pub filed_pin: Option<TreePin>,
+    /// The verified base commit [`begin`] re-pinned it onto: its directory was a clean checkout of
+    /// exactly that commit when it began.
+    pub repin_base: Option<String>,
 }
 
 impl ExecRow {
@@ -736,7 +753,10 @@ const COLUMNS: &str =
                        dir_side, argv, reason, pin_head, pin_changes, timeout_ms, state, \
                        refuse_reason, note, runner, started_at, ended_at, exit_status, outcome, \
                        (SELECT d.agent_id FROM exec_delivery d WHERE d.request_id = exec_requests.id), \
-                       kind, land, expire_reason, chain_id, chain_pos, pin_mode";
+                       kind, land, expire_reason, chain_id, chain_pos, pin_mode, \
+                       (SELECT o.filed_pin_head FROM exec_output o WHERE o.request_id = exec_requests.id), \
+                       (SELECT o.filed_pin_changes FROM exec_output o WHERE o.request_id = exec_requests.id), \
+                       (SELECT o.repin_base FROM exec_output o WHERE o.request_id = exec_requests.id)";
 
 fn corrupt(id: i64, what: &str, value: &str) -> crate::Error {
     QueueError::Corrupt(format!(
@@ -777,6 +797,9 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
         chain_id: r.get(27)?,
         chain_pos: r.get(28)?,
         pin_mode: r.get(29)?,
+        filed_pin_head: r.get(30)?,
+        filed_pin_changes: r.get(31)?,
+        repin_base: r.get(32)?,
     })
 }
 
@@ -812,6 +835,9 @@ struct RawRow {
     chain_id: Option<i64>,
     chain_pos: Option<i64>,
     pin_mode: Option<String>,
+    filed_pin_head: Option<String>,
+    filed_pin_changes: Option<String>,
+    repin_base: Option<String>,
 }
 
 impl RawRow {
@@ -859,6 +885,10 @@ impl RawRow {
             (Some(head), Some(changes)) => Some(TreePin { head, changes }),
             _ => None,
         };
+        let filed_pin = match (self.filed_pin_head, self.filed_pin_changes) {
+            (Some(head), Some(changes)) => Some(TreePin { head, changes }),
+            _ => None,
+        };
         Ok(ExecRow {
             id,
             created_at: self.created_at,
@@ -891,6 +921,8 @@ impl RawRow {
             kind,
             land,
             chain,
+            filed_pin,
+            repin_base: self.repin_base,
         })
     }
 }
@@ -1402,14 +1434,26 @@ fn not_pending(row: &ExecRow, verb: &str) -> crate::Error {
 /// is the pin the request was made with. A different pin refuses the request instead
 /// (`tree_changed`), in this transaction; an expiry that came due expires it.
 ///
+/// **A re-pin.** `repin_base` is the runner's word that the directory is now exactly a clean checkout
+/// of that verified base commit (`pin` is `jkb exec pin --commit <repin_base>`'s answer, which the
+/// operator's review showed): a standalone request filed with a pin then begins on `pin` instead of
+/// being refused, in the same compare-and-set — on the filed pin still being the stored one — and
+/// keeps its filed pin beside the new one ([`ExecRow::filed_pin`], [`ExecRow::repin_base`]). A clean
+/// checkout of a verified commit holds no container-written byte the pin covers, so this is the one
+/// tree change a request survives.
+///
 /// # Errors
 /// [`crate::Error::Stale`] for a request that is not pending (it ran, or was answered, already);
-/// not found; a validation error for a malformed runner or pin; a database error.
+/// not found; a validation error for a malformed runner, pin or base — and, consuming nothing, for a
+/// `repin_base` that cannot be a re-pin: given with the request's own pin, for a chain step, for a
+/// request filed with no pin, with no pin to re-pin onto, or onto a pin whose `HEAD` label is not
+/// the base; a database error.
 pub fn begin(
     conn: &Connection,
     meta: &WriteMeta,
     id: i64,
     pin: Option<&TreePin>,
+    repin_base: Option<&str>,
     runner: &str,
     now: i64,
 ) -> Result<Begun> {
@@ -1417,6 +1461,9 @@ pub fn begin(
     if let Some(p) = pin {
         check_hex("pin head", &p.head, &[40, 64])?;
         check_hex("pin changes", &p.changes, &[64])?;
+    }
+    if let Some(sha) = repin_base {
+        check_hex("repin base", sha, &[40, 64])?;
     }
     let expired = settle(conn, meta, now)?;
     let row = must_get(conn, id)?;
@@ -1431,36 +1478,115 @@ pub fn begin(
     if row.state != ExecState::Pending {
         return Err(not_pending(&row, "begin"));
     }
+    // A re-pin the request cannot take is a runner's bug, not a tree change: refused as an error
+    // before anything moves, so it consumes nothing.
+    let repin = match repin_base {
+        Some(sha) => Some(repin_onto(&row, pin, sha)?),
+        None => None,
+    };
     // A chain step begins only in its turn: its chain approved, it the lowest step still pending,
     // the step before it exited 0. Refused as an error, before the pin is compared, so a runner
     // asking out of order consumes nothing.
     chain::check_turn(conn, &row, "begin")?;
-    if row.ask.pin.as_ref() != pin {
-        let refused = moved(
+    let running = if let Some((filed, onto, sha)) = repin {
+        // The re-pin is recorded first, on the run's output row, for exactly the pin the request
+        // was filed with: the move onto the new pin is held to it (V1's `exec_repin_pin`), and a
+        // compare-and-set that finds the request moved fails this whole transaction, the record
+        // with it. The audit is the request's own update entry: the filed pin before, the base's
+        // after.
+        conn.prepare_cached(
+            "INSERT INTO exec_output (request_id, filed_pin_head, filed_pin_changes, repin_base) \
+             VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![id, filed.head, filed.changes, sha])?;
+        moved(
             conn,
             meta,
             id,
-            "UPDATE exec_requests SET state = 'refused', refuse_reason = 'tree_changed', \
-                 ended_at = ?2 WHERE id = ?1 AND state = 'pending'",
-            &[&id, &now],
+            "UPDATE exec_requests SET state = 'running', runner = ?2, started_at = ?3, \
+                 pin_head = ?4, pin_changes = ?5 \
+             WHERE id = ?1 AND state = 'pending' AND chain_id IS NULL \
+               AND pin_head = ?6 AND pin_changes = ?7",
+            &[
+                &id,
+                &runner,
+                &now,
+                &onto.head,
+                &onto.changes,
+                &filed.head,
+                &filed.changes,
+            ],
             now,
         )?
-        .ok_or_else(|| not_pending(&row, "refuse"))?;
-        return Ok(Begun::Refused(refused));
-    }
-    let running = moved(
-        conn,
-        meta,
-        id,
-        "UPDATE exec_requests SET state = 'running', runner = ?2, started_at = ?3 \
-         WHERE id = ?1 AND state = 'pending'",
-        &[&id, &runner, &now],
-        now,
-    )?
-    .ok_or_else(|| not_pending(&row, "begin"))?;
+        .ok_or_else(|| not_pending(&row, "begin"))?
+    } else {
+        if row.ask.pin.as_ref() != pin {
+            let refused = moved(
+                conn,
+                meta,
+                id,
+                "UPDATE exec_requests SET state = 'refused', refuse_reason = 'tree_changed', \
+                     ended_at = ?2 WHERE id = ?1 AND state = 'pending'",
+                &[&id, &now],
+                now,
+            )?
+            .ok_or_else(|| not_pending(&row, "refuse"))?;
+            return Ok(Begun::Refused(refused));
+        }
+        moved(
+            conn,
+            meta,
+            id,
+            "UPDATE exec_requests SET state = 'running', runner = ?2, started_at = ?3 \
+             WHERE id = ?1 AND state = 'pending'",
+            &[&id, &runner, &now],
+            now,
+        )?
+        .ok_or_else(|| not_pending(&row, "begin"))?
+    };
     conn.prepare_cached("INSERT OR IGNORE INTO exec_output (request_id) VALUES (?1)")?
         .execute([id])?;
     Ok(Begun::Running(running))
+}
+
+/// The re-pin [`begin`] was asked for, held to what a re-pin is: the filed pin, the pin it begins
+/// on, and the base. A validation error for anything else.
+fn repin_onto<'p>(
+    row: &ExecRow,
+    pin: Option<&'p TreePin>,
+    sha: &'p str,
+) -> Result<(TreePin, &'p TreePin, &'p str)> {
+    let refuse = |why: &str| {
+        validation(format!(
+            "{} cannot be re-pinned onto {sha}: {why}",
+            row.wire_id()
+        ))
+    };
+    if row.chain.is_some() {
+        return Err(refuse(
+            "it is a chain step, and a chain step is never re-pinned",
+        ));
+    }
+    let Some(filed) = row.ask.pin.clone() else {
+        return Err(refuse(
+            "it was filed with no pin, so there is nothing to re-pin",
+        ));
+    };
+    let Some(onto) = pin else {
+        return Err(refuse("no pin was given to re-pin it onto"));
+    };
+    if *onto == filed {
+        return Err(refuse(
+            "the pin given is the one it was filed with, so it needs no re-pin",
+        ));
+    }
+    if onto.head != sha {
+        return Err(refuse(&format!(
+            "the pin given is labelled {}, and a clean checkout of the base is labelled with the base",
+            onto.head
+        )));
+    }
+    Ok((filed, onto, sha))
 }
 
 /// Decline `id` with a note for the session saying what to ask for instead.
@@ -2108,6 +2234,7 @@ pub use guard::{
 
 pub use text::{
     chain_delivery_text, delivery_text, escape, DELIVERY_TEXT_MAX_BYTES, NOT_AN_INSTRUCTION,
+    TREE_CHANGED_WORDS,
 };
 
 #[cfg(test)]

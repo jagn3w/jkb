@@ -494,7 +494,12 @@ function QueueRow({
         <Explained text={EXPLAIN.queue.kind(e.kind)}>{e.kind === "plan" ? "milestone" : e.kind}</Explained>
       </span>
       {e.here && e.design !== null ? (
-        <button type="button" className="link queue-title" onClick={() => nav.openDesign(e.design ?? "", e.kind === "task" ? { task: e.uid } : undefined)}>
+        <button
+          type="button"
+          className="link queue-title"
+          onClick={() => nav.openDesign(e.design ?? "", e.kind === "task" ? { task: e.uid } : undefined)}
+          data-morph={e.kind === "task" ? e.uid : (e.design ?? undefined)}
+        >
           {e.title}
         </button>
       ) : (

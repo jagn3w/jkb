@@ -233,7 +233,7 @@ fn a_running_request_is_left_to_finish() {
     let (d, a, _) = two_spans(&db);
     let id = ask(&db, &approve_cmd(&a, &token(&db, &d)));
     db.write_txn("operator", move |c, m| {
-        exec::begin(c, m, id, None, "app", T0 + 1)
+        exec::begin(c, m, id, None, None, "app", T0 + 1)
     })
     .unwrap();
     approve_now(&db, &d, &a);

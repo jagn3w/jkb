@@ -7126,6 +7126,116 @@ fn an_export_over_budget_fails_check_naming_its_words() {
     assert!(!nowhere.exists(), "no database was created");
 }
 
+/// A generated page out of the page shape fails `--check`, which names the file and the page —
+/// with no database anywhere, like the hash and budget checks — and a page in shape passes.
+#[test]
+fn export_check_reports_structure_without_a_database() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f.repo.join("docs")).unwrap();
+    let generated = |body: &str| {
+        let hash = jkb_core::design::export::body_hash(body);
+        format!(
+            "<!-- generated from jkb design design:x-1, edit there (version 1.AA, blake3 {hash}) -->\n{body}"
+        )
+    };
+    let nowhere = f.home.path().join("no-such-dir");
+    let run = |json: bool| {
+        let mut cmd = jkb(None);
+        cmd.current_dir(&f.repo)
+            .env("JKB_DB", nowhere.join("jkb.db"))
+            .env("JKB_REMOTE", "127.0.0.1:9");
+        if json {
+            cmd.arg("--json");
+        }
+        cmd.args(["design", "export", "--check"]);
+        cmd.assert()
+    };
+    let good = "# Rec\n\nWhat it covers.\n\n## Page\n\nWhat it is.\n\n### A rule\n\nThe rule.\n";
+    std::fs::write(f.repo.join("docs/shape.md"), generated(good)).unwrap();
+    run(false).success();
+    let bad = "# Rec\n\nWhat it covers.\n\n## Bad page\n\n### A rule\n\nNo lead.\n\n### Open questions\n\n- Q1.\n";
+    std::fs::write(f.repo.join("docs/shape.md"), generated(bad)).unwrap();
+    run(false)
+        .failure()
+        .stderr(predicate::str::contains(
+            "docs/shape.md › Bad page: has no lead",
+        ))
+        .stderr(predicate::str::contains(
+            "docs/shape.md › Bad page: `### Open questions` is a tech spec's section",
+        ));
+    let out = run(true).failure().get_output().stdout.clone();
+    let report: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert!(
+        report["drift"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p.as_str().unwrap().contains("› Bad page: has no lead")),
+        "{report}"
+    );
+    assert!(!nowhere.exists(), "no database was created");
+}
+
+/// An export writes a page out of shape anyway — an approval is never blocked by shape — warns of
+/// each problem, and lists them under the file's `structure` in `--json`; `--check` then fails.
+#[test]
+fn an_export_out_of_shape_is_written_with_warnings() {
+    let f = Fixture::new();
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = f.jkb().arg("--json").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    f.jkb()
+        .args(["mount", "create", "repos/proj", f.repo.to_str().unwrap()])
+        .assert()
+        .success();
+    let body = "# Rec\n\nWhat it covers.\n\n## Bad page\n\n### A rule\n\nNo lead.\n";
+    let uid = json(&["design", "create", "Rec", "--repo", "proj", "--body", body])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let version = || {
+        json(&["design", "cat", &uid])["version"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let span = json(&["design", "span", &uid, "--base", &version(), "--find", body])["span"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.jkb()
+        .args(["design", "approve", &span, "--base", &version()])
+        .assert()
+        .success();
+    f.jkb()
+        .args(["design", "export", &uid, "--to", "docs/rec.md"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "warning: docs/rec.md › Bad page: has no lead",
+        ));
+    assert!(std::fs::read_to_string(f.repo.join("docs/rec.md"))
+        .unwrap()
+        .contains("No lead."));
+    let done = json(&["design", "export", &uid]);
+    let structure = done[0]["structure"].as_array().unwrap();
+    assert_eq!(structure.len(), 1, "{done}");
+    assert!(
+        structure[0]
+            .as_str()
+            .unwrap()
+            .contains("› Bad page: has no lead"),
+        "{done}"
+    );
+    f.jkb()
+        .args(["design", "export", "--check"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("› Bad page: has no lead"));
+}
+
 /// Sources (D55.5): each recorded, repo-relative, with the blake3 of its content, in the design's
 /// listing.
 #[test]

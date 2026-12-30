@@ -30,6 +30,7 @@ import { useNavigation } from "../navigation";
 import { ConfirmEnd } from "../ConfirmEnd";
 import { AgentsPage } from "../sessions/AgentsPage";
 import { DecisionsPage, SECTION_APPROVED, SECTION_OTHER_RULES } from "../sessions/DecisionsPage";
+import { DesignDecision } from "../sessions/DesignDecision";
 import { SettingsPage } from "../sessions/SettingsPage";
 import { unseenCount, useSeen } from "../sessions/approvalsSeen";
 import { activityWords, endConfirm, withAppEnded, type AppEnded } from "../sessions/end";
@@ -134,7 +135,7 @@ const clock = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour
 /**
  * The Sessions tab: the session workspace (the Sessions tab design; the Executions tab folded in here
  * on 2026-12-09). A one-row **strip** of chips picks the session, live ones in start order, each
- * named by its work, with the red dot when it needs the operator; *More sessions* floats over the
+ * named by its work, with the needs-you mark when it needs the operator; *More sessions* floats over the
  * terminal with every other session, ended ones of the last 7 days grouped by day.
  *
  * A selected session is a **page of sub-tabs** ("A session is a page of sub-tabs, and a rail keeps
@@ -535,9 +536,11 @@ export function SessionsTab(): React.JSX.Element {
   const onScreenSub = shown && shownSession !== undefined ? sub : undefined;
   useEffect(() => {
     if (openRequests === undefined) return;
-    const ended = (id: string): boolean => requestTabEnded(id, openRequests, endedRequests, openCut);
+    // A design tab is over once its session's card no longer holds the task in design review.
+    const ended = (id: string, tab: RequestTab, session: string): boolean =>
+      requestTabEnded(id, openRequests, endedRequests, openCut, tab.kind === "design" ? { holds: cards.get(session)?.holds } : undefined);
     setView((v) => settleRequestTabs(v, shownSession === undefined || onScreenSub === undefined ? undefined : { session: shownSession, sub: onScreenSub }, ended));
-  }, [openRequests, endedRequests, openCut, shownSession, onScreenSub]);
+  }, [openRequests, endedRequests, openCut, shownSession, onScreenSub, cards]);
 
   // Bumped by Refresh: the Work tab reads its staging branches again, past main's cache.
   const [branchRefresh, setBranchRefresh] = useState(0);
@@ -573,6 +576,10 @@ export function SessionsTab(): React.JSX.Element {
       if (found.ok) nav.openSession(found.session, { request: { kind, id } });
       else setRequestNotice(found.why);
     });
+  };
+  /** *Read & decide*: a task's design waiting on you opens in its own tab of the session shown, a jump recorded for *Back*. */
+  const openDesign = (uid: string, title: string): void => {
+    if (row !== undefined) nav.openSession(row.session, { request: { kind: "design", id: uid, title } });
   };
   const onHistoryJump = (link: RowLink): void => (link.kind === "run" ? openRequest("output", link.id) : historyJump(link));
   // The session's checkout, as main read it from git's files: where *Shell here* opens.
@@ -643,6 +650,7 @@ export function SessionsTab(): React.JSX.Element {
               selected={r.session === row?.session}
               ink={inkOf(r, cards.get(r.session), now)}
               dot={needOf(r.notify, pendingOf(r.session)) !== undefined || requests.unseenSessions.has(r.session)}
+              failed={needOf(r.notify, pendingOf(r.session)) === undefined && requests.unseenSessions.has(r.session)}
               onPick={() => pick(r.session)}
               onDrop={r.live ? undefined : () => setPinned((p) => p.filter((s) => s !== r.session))}
             />
@@ -819,6 +827,7 @@ export function SessionsTab(): React.JSX.Element {
                 shown={shown}
                 name={nameFor(row)}
                 onTask={openWorkTask}
+                onDesign={openDesign}
                 onCheckAgain={() => checkSession(row.session)}
               />
             )}
@@ -834,6 +843,7 @@ export function SessionsTab(): React.JSX.Element {
                 onReview={(id) => openRequest("review", id)}
                 onOutput={(id) => openRequest("output", id)}
                 onTask={openWorkTask}
+                onDesign={openDesign}
                 onSession={(s) => {
                   pick(s);
                   setPinned((p) => (p.includes(s) ? p : [...p, s]));
@@ -854,6 +864,7 @@ export function SessionsTab(): React.JSX.Element {
                   selected={workTask}
                   onSelect={openWorkTask}
                   onDesign={(uid) => void openTask(uid)}
+                  onDecide={openDesign}
                   onTimeline={(uid) => nav.openTimeline("task", uid)}
                   landings={requests.open ?? []}
                 />
@@ -930,6 +941,7 @@ export function SessionsTab(): React.JSX.Element {
                 // the Code tab, say) re-checks its preview before Run is enabled again.
                 hidden={page !== requestKey(tab.id) || !shown}
                 open={requests.open}
+                version={designVersion(card, tab.id, branchRefresh)}
                 onClose={() => setView((v) => closeRequestTab(v, row.session, tab.id))}
                 onShows={(shows) => setView((v) => withRequestTab(v, row.session, shows))}
               />
@@ -980,7 +992,7 @@ export function SubTabRow({
             onClick={() => onPick(t)}
           >
             {id !== undefined ? (
-              <Explained text={EXPLAIN.sessions.requestTab} focusable={false}>
+              <Explained text={EXPLAIN.sessions.tabOf(tabs.find((x) => x.id === id)?.kind ?? "request")} focusable={false}>
                 {label}
               </Explained>
             ) : EXPLAIN.sessions.subTab[t] !== undefined ? (
@@ -997,7 +1009,7 @@ export function SubTabRow({
                     {b.n}
                   </span>
                 ) : (
-                  <span className="needs-dot" aria-label="something new" />
+                  <span className="needs-dot" data-tone={t === "settings" ? undefined : "failed"} aria-label="something new" />
                 )}
               </Explained>
             )}
@@ -1025,6 +1037,15 @@ export function SubTabRow({
 }
 
 /**
+ * What re-reads a design tab's design: the session card's facts of the task (its phase and its last
+ * change) and the page's Refresh — every change of the feed the Work page listens to.
+ */
+export function designVersion(card: SessionCard | undefined, uid: string, refresh: number): string {
+  const hold = card?.holds.find((h) => h.uid === uid);
+  return `${hold?.phase ?? ""}:${hold?.touched_ms ?? ""}:${refresh}`;
+}
+
+/**
  * A request tab's page (the Sessions tab design, "A run request opened for review is a sub-tab of its
  * own"): the request's review, or its run's output — keyed by the request, so another request's
  * review starts from nothing (`reviewKey`). Run takes the nonce of the preview on screen, as before:
@@ -1035,16 +1056,26 @@ export function RequestPage({
   tab,
   hidden,
   open,
+  version = "",
   onClose,
   onShows,
 }: {
   readonly tab: RequestTab;
   readonly hidden: boolean;
   readonly open: readonly ExecView[] | undefined;
+  /** For a design tab: what re-reads the design (`designVersion`). */
+  readonly version?: string;
   readonly onClose: () => void;
   readonly onShows: (shows: ReviewOverlay) => void;
 }): React.JSX.Element {
   const key = requestKey(tab.id);
+  if (tab.kind === "design") {
+    return (
+      <div className="subtab-page request-page" role="tabpanel" id={`session-sub-${key}`} aria-label={subTabLabel(key, [tab])} hidden={hidden}>
+        <DesignDecision uid={tab.id} title={tab.title ?? tab.id} version={version} onClose={onClose} />
+      </div>
+    );
+  }
   const chain = execChainId(tab.id);
   // A chain's id names no request, so it has no target here: its tab is the chain's own review.
   const reviewed = tab.kind === "review" ? reviewTarget(open, tab) : undefined;
@@ -1174,7 +1205,7 @@ export function SessionHeader({
     <header className="session-header">
       <div className="session-header-line">
         {draft === null ? (
-          <h2>
+          <h2 data-morph-land={`session:${row.session}`}>
             {card === undefined ? (
               <span className="session-name">{name}</span>
             ) : (
@@ -1202,7 +1233,7 @@ export function SessionHeader({
             }}
           />
         )}
-        {renameError !== undefined && draft !== null && <span className="needs-text">{renameError}</span>}
+        {renameError !== undefined && draft !== null && <span className="alert-text">{renameError}</span>}
         <span className="sep">·</span>
         <button type="button" className="link" aria-description={EXPLAIN.sessions.role} onClick={onRole}>
           {card === undefined ? (
@@ -1422,13 +1453,17 @@ function launchedRow(e: TerminalEntry): SessionRow | undefined {
   return { session, live: true, holders: [], cwd: e.spec.cwd, startedAt: null, seenAt: null, endedAt: null, endReason: null, notify: null, needsInput: false, prompt: null };
 }
 
-/** One chip: the session's name and, when it needs the operator, the red dot; its state as ink weight. */
+/**
+ * One chip: the session's name and, when it needs the operator, the waiting-for-you mark (red when all
+ * it marks is a failed run not yet opened); its state as ink weight.
+ */
 export function Chip({
   row,
   name,
   selected,
   ink,
   dot,
+  failed,
   onPick,
   onDrop,
 }: {
@@ -1437,6 +1472,8 @@ export function Chip({
   readonly selected: boolean;
   readonly ink: ReturnType<typeof inkOf>;
   readonly dot: boolean;
+  /** The mark is for a failed run not yet opened, and nothing waits on the operator. */
+  readonly failed?: boolean;
   readonly onPick: () => void;
   /** An ended chip's ×: drops the chip, and does nothing to its session. */
   readonly onDrop: (() => void) | undefined;
@@ -1446,10 +1483,10 @@ export function Chip({
       <button type="button" role="tab" aria-selected={selected} className="chip-pick" onClick={onPick}>
         {dot && (
           <Explained text={EXPLAIN.sessions.chipDot} focusable={false} mark>
-            <span className="needs-dot" aria-label="needs you" />
+            <span className="needs-dot" data-tone={failed ? "failed" : undefined} aria-label="needs you" />
           </Explained>
         )}
-        <Explained text={EXPLAIN.full.name(name)} focusable={false} className="chip-name">
+        <Explained text={EXPLAIN.full.name(name)} focusable={false} className="chip-name" data={{ "data-morph-land": `session:${row.session}` }}>
           {name}
         </Explained>
         {ink.kind === "stalled" && (

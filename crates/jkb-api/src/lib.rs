@@ -872,6 +872,12 @@ pub enum Request {
         /// The pin the runner computed at Run; absent for a directory outside any repository.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recomputed_pin: Option<exec::Pin>,
+        /// The verified base commit the runner re-pins the request onto: its directory is now
+        /// exactly a clean checkout of it, and `recomputed_pin` is that checkout's pin, as the
+        /// operator's review showed it (`jkb_core::exec::begin`'s re-pin). Absent: any difference
+        /// from the stored pin refuses the request, as ever.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repin_base: Option<String>,
         /// Who runs it.
         runner: String,
     },
@@ -1479,6 +1485,11 @@ pub enum Request {
         /// request when absent, like `from`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decisions: Option<Vec<String>>,
+        /// The digest of the governing design the caller read (`workflow.show`'s `design.digest`):
+        /// an `approve_design` or `reject_design` naming one is refused, as stale, once the design
+        /// has changed ([`rbac::fire`]). Left out of the request when absent, like `from`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        design_digest: Option<String>,
     },
     /// Take the one reconciliation that applies ([`rbac::observe`]).
     #[serde(rename = "workflow.observe")]
@@ -7038,18 +7049,27 @@ impl LocalBackend {
             Request::ExecBegin {
                 id,
                 recomputed_pin,
+                repin_base,
                 runner,
             } => {
                 let n = exec::id(&id)?;
                 let pin = recomputed_pin.map(jkb_core::exec::TreePin::from);
                 db.write_txn_with(actor, move |c, m| {
-                    let (begun, row) =
-                        match jkb_core::exec::begin(c, m, n, pin.as_ref(), &runner, now)? {
-                            jkb_core::exec::Begun::Running(r) => ("running", r),
-                            jkb_core::exec::Begun::Refused(r) => ("refused", r),
-                            jkb_core::exec::Begun::Expired(r) => ("expired", r),
-                            jkb_core::exec::Begun::NotRun(r) => ("not_run", r),
-                        };
+                    let begun = jkb_core::exec::begin(
+                        c,
+                        m,
+                        n,
+                        pin.as_ref(),
+                        repin_base.as_deref(),
+                        &runner,
+                        now,
+                    )?;
+                    let (begun, row) = match begun {
+                        jkb_core::exec::Begun::Running(r) => ("running", r),
+                        jkb_core::exec::Begun::Refused(r) => ("refused", r),
+                        jkb_core::exec::Begun::Expired(r) => ("expired", r),
+                        jkb_core::exec::Begun::NotRun(r) => ("not_run", r),
+                    };
                     Ok::<_, ApiError>(Response::ExecBegun {
                         begun: begun.to_owned(),
                         request: exec::view(c, row)?,
@@ -7763,6 +7783,7 @@ impl LocalBackend {
                 to,
                 from,
                 decisions,
+                design_digest,
             } => {
                 let p = principal.clone();
                 let roots = self.file_roots.clone();
@@ -7780,6 +7801,7 @@ impl LocalBackend {
                                 to: to.as_deref(),
                                 from: from.as_deref(),
                                 decisions: decisions.as_deref(),
+                                design_digest: design_digest.as_deref(),
                             },
                         )
                     })?,

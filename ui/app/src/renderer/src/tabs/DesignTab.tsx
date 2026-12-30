@@ -327,7 +327,7 @@ function DesignView({
     <div className="design-view">
       <header className="design-head">
         <div className="design-title-row">
-          <h2>{design.title}</h2>
+          <h2 data-morph-land={design.uid}>{design.title}</h2>
           <span className="spacer" />
           <ul className="state-legend" aria-label="Span states">
             {MARKED_STATES.map((s) => (

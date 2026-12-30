@@ -170,7 +170,13 @@ export function InFlightNotice({
         <div className="in-flight-actions">
           {v.sessions.map((s) => (
             <span key={s.session} className="in-flight-session">
-              <button type="button" className="bar-button" onClick={() => nav.openSession(s.session)} aria-description={EXPLAIN.execute.openSession(s.name)}>
+              <button
+                type="button"
+                className="bar-button"
+                onClick={() => nav.openSession(s.session)}
+                aria-description={EXPLAIN.execute.openSession(s.name)}
+                data-morph={`session:${s.session}`}
+              >
                 Open session '{s.name}'
               </button>
               {sendTo !== undefined && (

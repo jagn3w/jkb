@@ -508,6 +508,7 @@ pub(crate) fn samples() -> Vec<Request> {
             to: None,
             from: None,
             decisions: None,
+            design_digest: None,
         },
         Request::WorkflowObserve {
             uid: "task:x".into(),
@@ -1006,6 +1007,7 @@ pub(crate) fn samples() -> Vec<Request> {
         Request::ExecBegin {
             id: "exec-1".into(),
             recomputed_pin: None,
+            repin_base: None,
             runner: "r".into(),
         },
         Request::ExecDecline {

@@ -47,7 +47,7 @@ export interface SessionAt {
    * A run request's review or output to open in its own sub-tab, which is shown (*Review & run*,
    * *Output*). A place restores the tab by `sub` alone: a tab that has closed is a place that is gone.
    */
-  readonly request?: { readonly kind: "review" | "output"; readonly id: string };
+  readonly request?: { readonly kind: "review" | "output"; readonly id: string } | { readonly kind: "design"; readonly id: string; readonly title?: string };
 }
 
 /**

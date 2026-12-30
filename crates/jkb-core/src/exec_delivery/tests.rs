@@ -49,7 +49,7 @@ fn request(db: &Db, agent: Option<&str>, argv: &str, now: i64) -> exec::Requeste
 fn finished(db: &Db, agent: Option<&str>, argv: &str, ended: i64) -> i64 {
     let id = request(db, agent, argv, T0).row.id;
     db.write_txn("t", move |c, m| {
-        exec::begin(c, m, id, None, "app", T0 + 1)?;
+        exec::begin(c, m, id, None, None, "app", T0 + 1)?;
         exec::finish(
             c,
             m,
@@ -387,8 +387,10 @@ fn a_provisional_interrupt_is_not_due_until_the_runner_can_no_longer_report() {
     let db = Db::open_in_memory().unwrap();
     start_inbox(&db, "1", T0);
     let id = request(&db, None, "a", T0).row.id;
-    db.write_txn("t", move |c, m| exec::begin(c, m, id, None, "app", T0))
-        .unwrap();
+    db.write_txn("t", move |c, m| {
+        exec::begin(c, m, id, None, None, "app", T0)
+    })
+    .unwrap();
     let late = T0 + exec::DEFAULT_TIMEOUT_MS + RUN_GRACE_MS;
     let r = db
         .write_txn("t", move |c, m| exec::status(c, m, id, late))
@@ -492,8 +494,10 @@ fn a_provisional_interrupt_is_delivered_once_its_hold_lifts() {
     // The hook: nothing is handed over while the hold stands, and the row once it lifts.
     let db = Db::open_in_memory().unwrap();
     let id = request(&db, None, "a", T0).row.id;
-    db.write_txn("t", move |c, m| exec::begin(c, m, id, None, "app", T0))
-        .unwrap();
+    db.write_txn("t", move |c, m| {
+        exec::begin(c, m, id, None, None, "app", T0)
+    })
+    .unwrap();
     let late = T0 + exec::DEFAULT_TIMEOUT_MS + RUN_GRACE_MS;
     db.write_txn("t", move |c, m| exec::status(c, m, id, late))
         .unwrap();
@@ -509,8 +513,10 @@ fn a_provisional_interrupt_is_delivered_once_its_hold_lifts() {
     let db = Db::open_in_memory().unwrap();
     start_inbox(&db, "1", T0);
     let id = request(&db, None, "a", T0).row.id;
-    db.write_txn("t", move |c, m| exec::begin(c, m, id, None, "app", T0))
-        .unwrap();
+    db.write_txn("t", move |c, m| {
+        exec::begin(c, m, id, None, None, "app", T0)
+    })
+    .unwrap();
     db.write_txn("t", move |c, m| exec::status(c, m, id, late))
         .unwrap();
     assert!(
@@ -548,7 +554,7 @@ fn open_lists_the_sessions_pending_and_running_requests() {
     let db = Db::open_in_memory().unwrap();
     let p = request(&db, None, "p", T0).row.id;
     let r = request(&db, None, "r", T0).row.id;
-    db.write_txn("t", move |c, m| exec::begin(c, m, r, None, "app", T0))
+    db.write_txn("t", move |c, m| exec::begin(c, m, r, None, None, "app", T0))
         .unwrap();
     finished(&db, None, "f", T0 + 10);
     let ids: Vec<i64> = db
@@ -674,7 +680,7 @@ fn a_results_text_never_carries_the_operator_request_header() {
         .row
         .id;
     db.write_txn("t", move |c, m| {
-        exec::begin(c, m, id, None, "app", T0 + 1)?;
+        exec::begin(c, m, id, None, None, "app", T0 + 1)?;
         exec::finish(
             c,
             m,

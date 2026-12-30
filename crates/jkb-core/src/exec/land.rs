@@ -140,7 +140,8 @@ pub fn holder(conn: &Connection, repo: &str) -> Result<Option<i64>> {
 pub enum RunnerSeen {
     /// A runner of boot `boot` polled at `at`, within [`RUNNER_LIVE_MS`]: alive.
     Polled { boot: String, at: i64 },
-    /// Landing `0` is running: its runner is busy in a gate, not polling, and alive.
+    /// Landing `0` is running, which also counts as alive: its runner checks in while it runs one,
+    /// but an older runner binary does not, nor does one whose check-ins are failing.
     Running(i64),
     /// No land runner has ever polled, and none is running a landing.
     Never,
@@ -158,8 +159,9 @@ impl RunnerSeen {
 }
 
 /// Whether a land runner is alive at `now`: one polled within [`RUNNER_LIVE_MS`] (the latest poll of
-/// any host), or a landing is running (its runner is in a gate, which can take up to
-/// [`MAX_TIMEOUT_MS`], and polls again after it).
+/// any host), or a landing is running. A runner checks in while it runs a landing, whose gate can take
+/// up to [`MAX_TIMEOUT_MS`]; a running landing counts too, for an older runner binary that does not and
+/// for one whose check-ins are failing while the landing proceeds.
 ///
 /// # Errors
 /// A database error.

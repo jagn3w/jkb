@@ -5,7 +5,7 @@
 //! nor an embedder.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -2570,4 +2570,332 @@ fn a_document_mount_leaves_the_files_a_retired_mount_still_holds() {
     assert_eq!(plan_before.items, 2, "{plan_before:?}");
     assert_eq!(plan_before.mounts.len(), 1, "{plan_before:?}");
     assert_eq!(plan_before.mounts[0].files, 2, "{plan_before:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The two data-loss cases the file-sync record names for a directory of `document` files: a
+// sibling deleted on disk, and `jkb ns mv` on a file's namespace. Each asserts the bytes on disk,
+// its own file's and its sibling's, and the KB side, not only the outcome counts.
+// ---------------------------------------------------------------------------------------------
+
+/// The outcome the report gives `path`.
+fn outcome_of(report: &jkb_sync::SyncReport, path: &Path) -> Outcome {
+    report
+        .results
+        .iter()
+        .find(|r| r.path == path)
+        .unwrap_or_else(|| panic!("{} is not in the report: {report:?}", path.display()))
+        .outcome
+}
+
+/// The sorted names in `dir`, so a test can assert no file appeared or vanished.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The namespace path of the primary placement of the item bound to `uri`.
+fn primary_home(db: &Db, uri: &str) -> Option<String> {
+    let uri = uri.to_owned();
+    db.read(move |conn| {
+        Ok(conn
+            .query_row(
+                "SELECT n.path FROM placements p
+                   JOIN bindings b ON b.item_id = p.item_id
+                   JOIN namespaces n ON n.id = p.namespace_id
+                  WHERE b.uri = ?1 AND p.role = 'primary'",
+                [uri],
+                |r| r.get(0),
+            )
+            .optional()?)
+    })
+    .unwrap()
+}
+
+/// Two files in one directory; one is deleted on disk. The survivor's bytes, item, binding and
+/// journal row are exactly as they were, and the deleted file's item follows the rule for a file
+/// that is gone: a missing file is never read as a delete in the KB. Its item keeps its content
+/// and its binding on every mount mode, and a mount that exports writes the file back from it
+/// (the record's `missing_file` route, `export_or_skip` here); an import-only mount leaves the
+/// file absent and reports it skipped.
+///
+/// Pins the guard in `reconcile_sides` that turns an absent file into no disk document
+/// (`disk_bytes: None` → `export_or_skip`) rather than an empty one. Mutated to
+/// `disk_bytes.or_else(|| Some(Vec::new()))`, the absent file parses as an empty document and reads
+/// as a disk edit: a mount that imports empties the deleted file's item, and no mode writes the
+/// file back. The survivor half has no single guard to remove on a `document` mount: each file is
+/// reconciled alone, against its own binding and journal row.
+#[test]
+fn deleting_one_of_two_files_leaves_the_survivor_byte_identical() {
+    for mode in [SyncMode::Import, SyncMode::Export, SyncMode::Bidirectional] {
+        let dir = real_tempdir();
+        let survivor = dir.path().join("keep.md");
+        let deleted = dir.path().join("drop.md");
+        fs::write(&survivor, "the survivor\nsecond line\n").unwrap();
+        fs::write(&deleted, "the deleted file\n").unwrap();
+        let (survivor_uri, deleted_uri) = (uri_for(&survivor), uri_for(&deleted));
+
+        let db = Db::open_in_memory().unwrap();
+        // Imported bidirectionally first, as a real export-only mount comes to hold anything, and
+        // then switched to the mode under test.
+        mount_docs(&db, dir.path(), ConflictPolicy::Manual);
+        assert_eq!(
+            sync(&db, "docs/repo").unwrap().count(Outcome::Created),
+            2,
+            "{mode:?}: setup imports both files"
+        );
+        mount_dir(
+            &db,
+            "docs/repo",
+            dir.path(),
+            mode,
+            "document",
+            Some("**/*.md"),
+            None,
+            ConflictPolicy::Manual,
+        );
+
+        let survivor_bytes = fs::read(&survivor).unwrap();
+        let survivor_item = {
+            let uri = survivor_uri.clone();
+            db.read(move |conn| binding::item_for_uri(conn, &uri))
+                .unwrap()
+        };
+        let deleted_item = {
+            let uri = deleted_uri.clone();
+            db.read(move |conn| binding::item_for_uri(conn, &uri))
+                .unwrap()
+        };
+        let survivor_journal = journal_row(&db, &survivor_uri);
+        let survivor_hash = last_hash(&db, &survivor_uri);
+        let survivor_home = primary_home(&db, &survivor_uri);
+        assert!(survivor_item.is_some() && deleted_item.is_some());
+
+        fs::remove_file(&deleted).unwrap();
+        let report = sync(&db, "docs/repo").unwrap();
+        assert!(
+            report.failed().is_empty() && report.refused().is_empty(),
+            "{mode:?}: {report:?}"
+        );
+
+        // The survivor: untouched on disk and in the KB.
+        assert_eq!(
+            fs::read(&survivor).unwrap(),
+            survivor_bytes,
+            "{mode:?}: deleting a sibling rewrote the survivor"
+        );
+        assert_eq!(
+            outcome_of(&report, &survivor),
+            Outcome::UpToDate,
+            "{mode:?}"
+        );
+        let uri = survivor_uri.clone();
+        assert_eq!(
+            db.read(move |conn| binding::item_for_uri(conn, &uri))
+                .unwrap(),
+            survivor_item,
+            "{mode:?}: the survivor's binding moved"
+        );
+        assert_eq!(
+            content_for(&db, &survivor_uri).as_deref(),
+            Some("the survivor\nsecond line\n"),
+            "{mode:?}"
+        );
+        assert_eq!(
+            journal_row(&db, &survivor_uri),
+            survivor_journal,
+            "{mode:?}"
+        );
+        assert_eq!(last_hash(&db, &survivor_uri), survivor_hash, "{mode:?}");
+        assert_eq!(primary_home(&db, &survivor_uri), survivor_home, "{mode:?}");
+
+        // The deleted file's item: still there, still bound, its text intact.
+        let uri = deleted_uri.clone();
+        assert_eq!(
+            db.read(move |conn| binding::item_for_uri(conn, &uri))
+                .unwrap(),
+            deleted_item,
+            "{mode:?}: deleting the file unbound its item"
+        );
+        assert_eq!(
+            content_for(&db, &deleted_uri).as_deref(),
+            Some("the deleted file\n"),
+            "{mode:?}: deleting the file emptied its item"
+        );
+        if matches!(mode, SyncMode::Import) {
+            assert_eq!(outcome_of(&report, &deleted), Outcome::Skipped, "{mode:?}");
+            assert!(!deleted.exists(), "an import-only mount wrote a file");
+            assert_eq!(names_in(dir.path()), ["keep.md"], "{mode:?}");
+        } else {
+            assert_eq!(outcome_of(&report, &deleted), Outcome::Exported, "{mode:?}");
+            assert_eq!(
+                fs::read_to_string(&deleted).unwrap(),
+                "the deleted file\n",
+                "{mode:?}: the file is written back from its item"
+            );
+            assert_eq!(names_in(dir.path()), ["drop.md", "keep.md"], "{mode:?}");
+        }
+
+        // And it settles: the next pass writes nothing.
+        let again = sync(&db, "docs/repo").unwrap();
+        assert_eq!(fs::read(&survivor).unwrap(), survivor_bytes, "{mode:?}");
+        assert_eq!(outcome_of(&again, &survivor), Outcome::UpToDate, "{mode:?}");
+        let settled = if matches!(mode, SyncMode::Import) {
+            Outcome::Skipped
+        } else {
+            Outcome::UpToDate
+        };
+        assert_eq!(outcome_of(&again, &deleted), settled, "{mode:?}: {again:?}");
+    }
+}
+
+/// A mount over `a.md` and `b.md`, both synced, then `jkb ns mv` of `a.md`'s namespace to
+/// `target`. Returns the directory, the database, and the two files' paths.
+fn synced_pair_with_a_moved_namespace(target: &str) -> (tempfile::TempDir, Db, PathBuf, PathBuf) {
+    let dir = real_tempdir();
+    let file = dir.path().join("a.md");
+    let sibling = dir.path().join("b.md");
+    fs::write(&file, "file a\n").unwrap();
+    fs::write(&sibling, "file b\n").unwrap();
+    let uri = uri_for(&file);
+
+    let db = Db::open_in_memory().unwrap();
+    mount_docs(&db, dir.path(), ConflictPolicy::Manual);
+    assert_eq!(sync(&db, "docs/repo").unwrap().count(Outcome::Created), 2);
+    assert_eq!(primary_home(&db, &uri).as_deref(), Some("docs/repo/a.md"));
+
+    let to = target.to_owned();
+    let moved = db
+        .write_txn("cli", move |conn, meta| {
+            ns::move_subtree(conn, meta, "docs/repo/a.md", &to)
+        })
+        .unwrap();
+    assert_eq!(moved, 1, "{target}");
+    assert_eq!(primary_home(&db, &uri).as_deref(), Some(target));
+    (dir, db, file, sibling)
+}
+
+/// `jkb ns mv` on the namespace a synced file's item lives in, to a namespace inside the mount and
+/// to one outside it. The next sync writes nothing at all: both files keep their bytes, no file
+/// appears or vanishes, the file is reported settled, and the item stays where the move put it;
+/// so does the sync after that. The next disk edit imports, and the import re-derives the item's
+/// home from the file's path (`namespace_for`), undoing the move.
+///
+/// Pinned with [`a_kb_edit_after_a_namespace_move_is_exported_to_its_own_file`]; see there for
+/// the guard.
+#[test]
+fn moving_a_synced_file_s_namespace_writes_nothing_destructive() {
+    for target in ["docs/repo/renamed.md", "archive/a.md"] {
+        let (dir, db, file, sibling) = synced_pair_with_a_moved_namespace(target);
+        let uri = uri_for(&file);
+        let names = names_in(dir.path());
+        assert_eq!(names, ["a.md", "b.md"]);
+
+        for pass in ["first", "second"] {
+            let report = sync(&db, "docs/repo").unwrap();
+            assert_eq!(
+                fs::read_to_string(&file).unwrap(),
+                "file a\n",
+                "{target}, {pass} pass: the move rewrote the file"
+            );
+            assert_eq!(
+                fs::read_to_string(&sibling).unwrap(),
+                "file b\n",
+                "{target}, {pass} pass: the move rewrote the sibling"
+            );
+            assert_eq!(names_in(dir.path()), names, "{target}, {pass} pass");
+            assert_eq!(
+                outcome_of(&report, &file),
+                Outcome::UpToDate,
+                "{target}, {pass} pass: {report:?}"
+            );
+            assert_eq!(outcome_of(&report, &sibling), Outcome::UpToDate, "{target}");
+            assert_eq!(
+                primary_home(&db, &uri).as_deref(),
+                Some(target),
+                "{target}, {pass} pass: a sync with no disk edit moved the item back"
+            );
+            assert_eq!(content_for(&db, &uri).as_deref(), Some("file a\n"));
+        }
+
+        fs::write(&file, "edited on disk\n").unwrap();
+        let report = sync(&db, "docs/repo").unwrap();
+        assert_eq!(
+            outcome_of(&report, &file),
+            Outcome::Imported,
+            "{target}: {report:?}"
+        );
+        assert_eq!(content_for(&db, &uri).as_deref(), Some("edited on disk\n"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "edited on disk\n");
+        assert_eq!(
+            fs::read_to_string(&sibling).unwrap(),
+            "file b\n",
+            "{target}"
+        );
+        assert_eq!(primary_home(&db, &uri).as_deref(), Some("docs/repo/a.md"));
+        assert_eq!(names_in(dir.path()), names, "{target}");
+        assert_eq!(
+            sync(&db, "docs/repo").unwrap().count(Outcome::UpToDate),
+            2,
+            "{target}: settled"
+        );
+    }
+}
+
+/// A KB edit made after `jkb ns mv` of the file's namespace, before any sync, is exported to that
+/// file and to no other, and the KB keeps it.
+///
+/// Pins the guard that the KB side of a file is the item **bound** to it (`assemble_kb_doc` via
+/// `binding::item_for_uri`), never whatever sits at the namespace `namespace_for` derives from
+/// the file's path. Mutated to read it through that namespace, the move hides the item, the KB
+/// side assembles empty, `wholesale_loss` reads the disk as the good copy and re-imports it: the
+/// file keeps its old text and the KB edit is overwritten by it. In the case above the same
+/// mutation re-imports instead of reporting the file settled, and moves the item back.
+#[test]
+fn a_kb_edit_after_a_namespace_move_is_exported_to_its_own_file() {
+    for target in ["docs/repo/renamed.md", "archive/a.md"] {
+        let (dir, db, file, sibling) = synced_pair_with_a_moved_namespace(target);
+        let (uri, sibling_uri) = (uri_for(&file), uri_for(&sibling));
+        let names = names_in(dir.path());
+
+        kb_edit(&db, &uri, "edited in the kb\n");
+        let report = sync(&db, "docs/repo").unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "edited in the kb\n",
+            "{target}: a KB edit made after the move was not exported: {report:?}"
+        );
+        assert_eq!(
+            content_for(&db, &uri).as_deref(),
+            Some("edited in the kb\n"),
+            "{target}: the KB edit was lost"
+        );
+        assert_eq!(
+            outcome_of(&report, &file),
+            Outcome::Exported,
+            "{target}: {report:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&sibling).unwrap(),
+            "file b\n",
+            "{target}"
+        );
+        assert_eq!(content_for(&db, &sibling_uri).as_deref(), Some("file b\n"));
+        assert_eq!(outcome_of(&report, &sibling), Outcome::UpToDate, "{target}");
+        assert_eq!(names_in(dir.path()), names, "{target}");
+        assert_eq!(
+            primary_home(&db, &uri).as_deref(),
+            Some(target),
+            "{target}: an export moved the item"
+        );
+        assert_eq!(
+            sync(&db, "docs/repo").unwrap().count(Outcome::UpToDate),
+            2,
+            "{target}: settled"
+        );
+    }
 }

@@ -245,5 +245,38 @@
       "revoked": 0
     },
     "result": "workflow_moved"
+  },
+  "workflow": {
+    "result": "workflow",
+    "workflow": {
+      "caller_acts_next": true,
+      "design": {
+        "decisions_text": "Operator decisions:\n- flagged: a new screen",
+        "digest": "6f0b1f6fafbc49d3ad503204fcd11493e7a8972d2f68f863090124feb4b80382",
+        "earlier": [
+          "Design: first"
+        ],
+        "summary": "read it once.",
+        "text": "Design (revised; split):\n\nSummary: read it once.\n\nOperator decisions:\n- flagged: a new screen"
+      },
+      "history": [],
+      "matrix": "",
+      "may_fire": [
+        "approve_design",
+        "reject_design"
+      ],
+      "next_role": "operator",
+      "next_step": "approve or reject the design of task:a-1",
+      "operator_only": [
+        {
+          "describe": "it is flagged for the operator",
+          "kind": "flagged"
+        }
+      ],
+      "phase": "design_review",
+      "source": "default:design-reviewed",
+      "spec": {},
+      "uid": "task:a-1"
+    }
   }
 }

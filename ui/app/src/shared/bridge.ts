@@ -98,7 +98,45 @@ export const BRIDGE_CHANNELS = {
   codeChanges: "jkb:code:changes",
   codeFile: "jkb:code:file",
   codeBranches: "jkb:code:branches",
+  appearanceGet: "jkb:appearance:get",
+  appearanceSet: "jkb:appearance:set",
+  /** main → renderer: the preferences changed (in any window). */
+  appearanceChanged: "jkb:appearance:changed",
+  /** main → renderer: *jkb ▸ Appearance…* was chosen with this window focused. */
+  appearanceOpen: "jkb:appearance:open",
 } as const;
+
+/**
+ * The app's own preferences (*jkb ▸ Appearance…*), kept per machine by main (main/appearance.ts):
+ * the colour scheme, the Motion setting (System follows the OS's reduce-motion setting) and sound.
+ */
+export interface Appearance {
+  readonly scheme: "system" | "light" | "dark";
+  readonly motion: "system" | "on" | "reduced" | "off";
+  /** `volume` is clamped to [0, 1]. */
+  readonly sound: { readonly on: boolean; readonly volume: number };
+}
+
+/** The preferences before any are chosen: follow the system, and no sound. */
+export const DEFAULT_APPEARANCE: Appearance = { scheme: "system", motion: "system", sound: { on: false, volume: 0.5 } };
+
+/** A change to the preferences: only the fields named change. */
+export interface AppearancePatch {
+  readonly scheme?: Appearance["scheme"];
+  readonly motion?: Appearance["motion"];
+  readonly sound?: Partial<Appearance["sound"]>;
+}
+
+/** `window.jkb.appearance`: the app's own preferences, which every window shares. */
+export interface AppearanceBridge {
+  get(): Promise<Appearance>;
+  /** Change them; answers them as main now holds them. Every window hears `onChange`. */
+  set(patch: AppearancePatch): Promise<Appearance>;
+  /** Hear every change, from any window. Returns the unsubscribe. */
+  onChange(listener: (value: Appearance) => void): () => void;
+  /** Hear *jkb ▸ Appearance…* chosen for this window. Returns the unsubscribe. */
+  onOpen(listener: () => void): () => void;
+}
 
 /** What the renderer may know about where it runs. Nothing secret: no token, no token path. */
 export interface AppInfo {
@@ -303,6 +341,14 @@ export interface ExecPreview {
   /** Why Run would not start now, when it would not. Run is disabled while there is one. */
   readonly problem?: string;
   /**
+   * The tree changed since the request, and is now exactly a clean checkout of the verified base
+   * (`jkb exec pin --commit <base>` pins to it): Run re-pins the request onto `pin` and runs it there,
+   * keeping `filedPin`, the pin it was filed with. A clean checkout of a verified commit holds nothing
+   * unreviewed, so this is the one tree change a request survives (as after a pull of the default
+   * branch). The verdict and the diff are of that tree. Absent for every other preview.
+   */
+  readonly repin?: ExecRepin;
+  /**
    * This preview, as Run must name it: main runs a request only for its latest preview, so a click
    * cannot act on another request's preview, or on one *Check again* has replaced.
    */
@@ -314,6 +360,17 @@ export interface ExecPreview {
   readonly checkedAt?: number;
   /** When its base, diff and program file were computed in full; `checkedAt` when it was not re-checked since. */
   readonly computedAt?: number;
+}
+
+/** A preview's re-pin (`ExecPreview.repin`): the verified base, where it was verified, the filed pin and the pin Run begins on. */
+export interface ExecRepin {
+  /** The verified base commit: the directory is a clean checkout of it. */
+  readonly base: string;
+  /** `ls-remote` (the remote itself answered) or `clone` (the host's clean clone of it). */
+  readonly source: string;
+  readonly filedPin: ExecPin;
+  /** The pin of the tree now — a clean checkout of `base` — which Run begins on. */
+  readonly pin: ExecPin;
 }
 
 /**
@@ -444,6 +501,13 @@ export type ExecFeedEvent =
  * What Run started. Main runs it headless: no window opens a terminal for it, and its status and
  * output are read from the request (`exec.status`, `exec.follow`).
  */
+/**
+ * What Run answered: what started, or why nothing did. `recheck`: the tree changed between the
+ * preview and the click, so nothing began and nothing was refused, and the window checks it again —
+ * the new preview says whether it will run (a re-pin) or is refused.
+ */
+export type ExecRunResult = TerminalResult<ExecStarted> | { readonly ok: false; readonly error: string; readonly recheck: true };
+
 export interface ExecStarted {
   readonly id: string;
   /** The chain it is the first step of, when Run approved a chain. */
@@ -493,7 +557,7 @@ export interface ExecBridge {
    * `preview` is that preview's `nonce`: anything but the request's latest is answered with an error
    * and nothing runs.
    */
-  run(id: string, shown: { readonly hostDir: string; readonly program?: string; readonly preview: string }): Promise<TerminalResult<ExecStarted>>;
+  run(id: string, shown: { readonly hostDir: string; readonly program?: string; readonly preview: string }): Promise<ExecRunResult>;
   /** Request `id`'s whole log (its last 8 MiB), read by main from the path main names: *Open full log*. */
   log(id: string): Promise<TerminalResult<ExecLog>>;
   /** What Run would do for chain `id` now: every step. Changes nothing. */
@@ -552,6 +616,8 @@ export interface JkbBridge {
   readonly exec: ExecBridge;
   /** The Code tab's reads. */
   readonly code: CodeBridge;
+  /** The app's own preferences. */
+  readonly appearance: AppearanceBridge;
 }
 
 /** A directory entry, as the file tree shows it. A link says where it leads, and is never listed through. */

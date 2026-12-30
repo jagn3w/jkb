@@ -156,6 +156,13 @@ export interface ExecView {
   readonly chain_pos?: number;
   /** How a chain step's tree is pinned: `filed` (when the chain was filed) or `base` (at Run, to the verified base). */
   readonly pin_mode?: string;
+  /**
+   * The pin it was filed with, when Run re-pinned it onto a clean checkout of the verified base
+   * (`repin_base`): `pin` is then the pin it ran on. Absent otherwise, and from an older daemon.
+   */
+  readonly filed_pin?: ExecPin;
+  /** The verified base commit Run re-pinned it onto: its tree changed after it was filed, and it ran on a clean checkout of that commit. */
+  readonly repin_base?: string;
 }
 
 /** Whether `v` is a landing: the dev container's land runner runs it, never the operator's Run. */
@@ -220,6 +227,8 @@ export function decodeExecView(value: unknown): Outcome<ExecView> {
     return bad("a chain step's chain_pos is not a position");
   }
   if (v["pin_mode"] !== undefined && v["pin_mode"] !== null && typeof v["pin_mode"] !== "string") return bad("pin_mode is not a string");
+  if (v["filed_pin"] !== undefined && v["filed_pin"] !== null && !isPin(v["filed_pin"])) return bad("filed_pin is malformed");
+  if (v["repin_base"] !== undefined && v["repin_base"] !== null && typeof v["repin_base"] !== "string") return bad("repin_base is not a string");
   if (v["kind"] === "land") {
     const l = v["land"] as Record<string, unknown> | null | undefined;
     if (typeof l !== "object" || l === null || Array.isArray(l)) return bad("a landing's land is not an object");

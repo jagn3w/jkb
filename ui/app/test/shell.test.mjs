@@ -114,7 +114,7 @@ test("the container needs you when it does not run, or its last Verify failed; n
 });
 
 test("a container being built is in progress, not broken; a Build that failed is a need of its own", async () => {
-  const { inProgress } = await load(path.join(src, "setup", "containerNeeds.ts"));
+  const { inProgress, failedRun } = await load(path.join(src, "setup", "containerNeeds.ts"));
   const build = (over) => verify({ action: "build", label: "Build", ...over });
   const building = build({ endedAt: null, exitCode: null });
   const none = { docker: "reachable", container: null };
@@ -125,6 +125,9 @@ test("a container being built is in progress, not broken; a Build that failed is
   assert.equal(containerNeed({ docker: "unreachable", container: null }, [building]), "docker", "no Docker, no build");
   assert.equal(inProgress("building"), true);
   for (const need of ["docker", "build", "missing", "stopped", "verify", undefined]) assert.equal(inProgress(need), false, `${need} is drawn as a fault`);
+  // A run that failed is red; the rest wait on the operator (yellow) or are under way (cyan).
+  for (const need of ["build", "verify"]) assert.equal(failedRun(need), true, `a failed ${need} is a failure`);
+  for (const need of ["docker", "building", "missing", "stopped", undefined]) assert.equal(failedRun(need), false, `${need} is not a failed run`);
   assert.equal(containerNeed(none, [build({ exitCode: 1 })]), "build", "a failed Build is said, not only the container it left missing");
   assert.equal(containerNeed(none, [build({ id: 2 }), build({ id: 1, exitCode: 1 })]), "missing", "a later Build passed");
   assert.equal(containerNeed(none, [build({ stopped: true, exitCode: null, signal: 15 })]), "missing", "a Build you stopped failed nothing");
@@ -159,17 +162,24 @@ test("Setup draws its two sections in a row, Workflows shown, with the Container
     assert.match(stopped, /id="setup-tab-container"[^>]*aria-describedby="setup-container-needs"[^>]*>Container<span class="explained explained-mark"[^>]*><span id="setup-container-needs" class="needs-dot"/);
     assert.match(stopped, /The container needs you: it is not running/, "the dot explains itself");
     assert.doesNotMatch(stopped, /id="setup-tab-workflows"[^>]*aria-describedby/);
+    // A wait on the operator is the waiting-for-you yellow; a failed run is red, as every failure is.
+    for (const need of ["docker", "missing", "stopped", "building"]) {
+      assert.doesNotMatch(render(need), /<span id="setup-container-needs"[^>]*data-tone/, `${need} is not a failure`);
+    }
+    for (const need of ["build", "verify"]) {
+      assert.match(render(need), /<span id="setup-container-needs" class="needs-dot" data-tone="failed"/, `a failed ${need} is red`);
+    }
   } finally {
     delete globalThis.window;
   }
 });
 
 test("the Setup tab carries a dot when the container needs you, and Sessions keeps its own", async () => {
-  const { render, hasDot } = await load(
+  const { render, hasDot, tabDots } = await load(
     path.join(src, "tabdot-entry.tsx"),
     `import { renderToString } from "react-dom/server";
-     import { TabDot, hasDot } from "./App";
-     export { hasDot };
+     import { TabDot, hasDot, tabDots } from "./App";
+     export { hasDot, tabDots };
      export const render = (tab, dots) => renderToString(<TabDot tab={tab} dots={dots} />);`,
   );
   const none = { dotted: new Set(), need: undefined };
@@ -178,12 +188,30 @@ test("the Setup tab carries a dot when the container needs you, and Sessions kee
   assert.equal(render("setup", none), "", "nothing needs you: no dot");
   assert.equal(hasDot("setup", none), false);
   assert.equal(hasDot("setup", verifyFailed), true);
-  assert.match(render("setup", verifyFailed), /<span id="tab-setup-needs" class="needs-dot" aria-hidden="true" aria-label="The container needs you">/);
+  assert.match(render("setup", verifyFailed), /<span id="tab-setup-needs" class="needs-dot" data-tone="failed" aria-hidden="true" aria-label="The container needs you">/, "a failed Verify is red");
+  assert.match(render("setup", { dotted: new Set(), need: "build" }), /<span id="tab-setup-needs" class="needs-dot" data-tone="failed"/, "a failed Build is red");
+  for (const need of ["docker", "missing", "stopped", "building"]) {
+    assert.doesNotMatch(render("setup", { dotted: new Set(), need }), /data-tone/, `${need} waits on the operator, or is under way: not red`);
+  }
   assert.match(render("setup", verifyFailed), /The container needs you: the last Verify failed\./, "explained on hover");
   assert.equal(render("sessions", verifyFailed), "", "the container's need is Setup's dot, not Sessions'");
   assert.equal(render("setup", twoSessions), "", "and a session's is Sessions', not Setup's");
   assert.match(render("sessions", twoSessions), /aria-label="2 sessions need you"/);
+  assert.doesNotMatch(render("sessions", twoSessions), /data-tone/, "sessions waiting on the operator: yellow");
+  assert.match(render("sessions", { ...twoSessions, failedOnly: true }), /class="needs-dot" data-tone="failed"/, "only failures not yet opened: red");
   assert.equal(hasDot("design", { dotted: new Set(["a"]), need: "stopped" }), false);
+  // What the shell reads into those marks: a session dotted only by a failed run not yet opened
+  // marks the tab red; one that waits on the operator (a notification, a run request) keeps it yellow.
+  const unseenOnly = tabDots([], new Map(), new Set(["s1"]), undefined);
+  assert.deepEqual([...unseenOnly.dotted], ["s1"]);
+  assert.equal(unseenOnly.failedOnly, true);
+  assert.match(render("sessions", unseenOnly), /aria-label="1 session needs you"/);
+  assert.match(render("sessions", unseenOnly), /class="needs-dot" data-tone="failed"/, "the only dotted session is an unseen failure: red");
+  const awaiting = tabDots([{ session: "s2", state: "awaiting_user" }], new Map(), new Set(["s1"]), undefined);
+  assert.equal(awaiting.failedOnly, false, "one session waits on you: not only failures");
+  assert.doesNotMatch(render("sessions", awaiting), /data-tone/);
+  assert.equal(tabDots([], new Map([["s3", 1]]), new Set(), undefined).failedOnly, false, "a waiting run request is a wait");
+  assert.equal(tabDots([], new Map(), new Set(), "verify").failedOnly, false, "nothing dotted: no Sessions mark at all");
 });
 
 test("the shell renders every tab and pane, with only the active pane shown", async () => {
@@ -600,6 +628,7 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
      import { NeedsRail, ReviewRun } from "./executions/RequestsPane";
      export const render = (f) => ({
        chip: renderToString(<Chip row={f.row} name="Write the parser" selected ink={{ kind: "stalled", text: "stalled 40m" }} dot onPick={() => {}} onDrop={undefined} />),
+       failedChip: renderToString(<Chip row={f.row} name="Write the parser" selected={false} ink={{ kind: "idle" }} dot failed onPick={() => {}} onDrop={undefined} />),
        ended: renderToString(<Chip row={{ ...f.row, live: false }} name="Old" selected={false} ink={{ kind: "ended" }} dot={false} onPick={() => {}} onDrop={() => {}} />),
        header: renderToString(<SessionHeader row={f.row} card={f.card} name="Write the parser" need={{ kind: "input" }} count={2} onRole={() => {}} />),
        unread: renderToString(<SessionHeader row={f.row} card={{ ...f.card, branch: null }} name="Write the parser" need={undefined} count={0} onRole={() => {}} />),
@@ -692,13 +721,17 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
         .trim();
     const chipButton = /<button[^>]*class="chip-pick"[^>]*>([\s\S]*?)<\/button>/.exec(out.chip)[1];
     assert.equal(nameOf(chipButton), "Write the parserstalled 40m", "the chip says its name and state, not the explanations");
-    assert.match(chipButton, /<span class="explained chip-name" aria-describedby="[^"]+">Write the parser<span id/, "the name cuts itself: it is the explained element");
+    assert.match(chipButton, /<span class="explained chip-name"(?: data-[\w-]+="[^"]*")* aria-describedby="[^"]+">Write the parser<span id/, "the name cuts itself: it is the explained element");
+    assert.match(chipButton, /class="explained chip-name" data-morph-land="session:[^"]+"/, "and it is where a link to the session lands");
     const subtabs = nameOf(out.subtabs);
     assert.doesNotMatch(subtabs, /wait on you|you have not opened/, "a sub-tab's name leaves its badge's explanation out");
     assert.match(out.chip, /<span class="explained explained-mark" aria-describedby="[^"]+"><span class="needs-dot" aria-label="needs you"><\/span><span id="[^"]+" class="explain-text" hidden="">This session needs you/, "the dot, explained");
+    assert.doesNotMatch(out.chip, /data-tone/, "a chip that waits on you: the yellow mark, not the red one");
+    assert.match(out.failedChip, /<span class="needs-dot" data-tone="failed" aria-label="needs you">/, "a chip whose only mark is a failed run not yet opened: red");
     assert.match(out.chip, /data-ink="stalled"/);
     assert.match(out.chip, /<span class="explained" aria-describedby="[^"]+"><span class="chip-stalled">stalled 40m<\/span><span id="[^"]+" class="explain-text"/, "stalled, explained");
-    assert.doesNotMatch(out.chip, / title=|0f8fad5b/, "no native tooltip, and no uuid");
+    // The link morph's landing key is the one place the uuid may be: an attribute, never shown.
+    assert.doesNotMatch(out.chip.replace(/ data-morph-land="session:[0-9a-f-]+"/, ""), / title=|0f8fad5b/, "no native tooltip, and no uuid");
     assert.doesNotMatch(out.chip, /chip-drop/, "a live chip has no ×");
     assert.match(out.ended, /aria-label="Drop Old from the strip"/, "an ended chip's × drops the chip");
     // The header: one line — name · role summary · branch · "N need you" — then the ⋯ menu. No task
@@ -715,8 +748,9 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
     assert.match(out.header, /aria-label="Session menu">⋯<\/button>/);
     assert.doesNotMatch(out.header, /session-holds|History/);
     // The name says where it came from, on hover; the uuid is only in that card and under Copy id.
-    assert.match(out.header, /<h2><span class="explained session-name" tabindex="0" aria-describedby="[^"]+">Write the parser<span id="[^"]+" class="explain-text" hidden="">Write the parser\. Named after the task it claims, with 2 more/, "the full name, then where it came from");
-    assert.doesNotMatch(out.header, new RegExp(S), "the uuid is under Copy id, not on the page");
+    // The h2 carries the session's key for the link morph (an attribute, never shown).
+    assert.match(out.header, /<h2 data-morph-land="session:[0-9a-f-]+"><span class="explained session-name" tabindex="0" aria-describedby="[^"]+">Write the parser<span id="[^"]+" class="explain-text" hidden="">Write the parser\. Named after the task it claims, with 2 more/, "the full name, then where it came from");
+    assert.doesNotMatch(out.header.replace(/ data-morph-land="session:[0-9a-f-]+"/, ""), new RegExp(S), "the uuid is under Copy id, not on the page");
     assert.match(out.named, /The name you gave this session/);
     assert.doesNotMatch(out.named, /Named after/);
     // Without a reading of the checkout, never one task's branch: how many its claimed tasks are on.
@@ -727,7 +761,7 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
     assert.match(out.subtabs, /role="tablist" aria-label="Session"/);
     assert.match(out.subtabs, /Terminal<span class="explained" aria-describedby="[^"]+"><span class="subtab-count" data-alert="true">2<\/span><span id="[^"]+" class="explain-text" hidden="">2 things wait on you/, "a count explains itself");
     assert.match(out.subtabs, /aria-selected="true"[^>]*>Work</);
-    assert.match(out.subtabs, /History<span class="explained explained-mark" aria-describedby="[^"]+"><span class="needs-dot"/);
+    assert.match(out.subtabs, /History<span class="explained explained-mark" aria-describedby="[^"]+"><span class="needs-dot" data-tone="failed"/, "a failed run not yet opened: red");
     // Decisions, Agents and Settings, each explained on its tab.
     for (const label of ["Decisions", "Agents", "Settings"]) {
       assert.match(out.subtabs, new RegExp(`<span class="explained" aria-describedby="[^"]+">${label}<span id="[^"]+" class="explain-text" hidden="">[^<]+</span></span></button>`), label);
