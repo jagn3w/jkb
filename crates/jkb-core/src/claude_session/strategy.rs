@@ -312,6 +312,11 @@ pub fn set(
         ));
     }
     check_session(session)?;
+    // What the session ran before, as its notice says it: the choice and its scope.
+    let old = row(conn, session)?.map(|r| {
+        let repos = r.grant.map(|g| g.repos).unwrap_or_default();
+        (r.strategy, repos)
+    });
     let Some(name) = strategy.map(str::trim).filter(|s| !s.is_empty()) else {
         if repos.iter().any(|r| !r.trim().is_empty()) {
             return Err(invalid(
@@ -319,6 +324,7 @@ pub fn set(
             ));
         }
         record(conn, meta, session, None)?;
+        told(conn, meta, session, actor, old, None)?;
         return Ok(Vec::new());
     };
     let (source, spec) = wf::resolve_strategy(conn, name)?;
@@ -334,6 +340,14 @@ pub fn set(
             scope: &json!({ "repos": repos }).to_string(),
         }),
     )?;
+    told(
+        conn,
+        meta,
+        session,
+        actor,
+        old,
+        Some((name.to_owned(), repos.clone())),
+    )?;
     widened(
         &crate::Conn::of(conn, meta),
         &SessionGrant {
@@ -344,6 +358,30 @@ pub fn set(
             set_at: set_at.unwrap_or_default(),
         },
     )
+}
+
+/// The session hears that the operator changed its strategy, `old` -> `new`, in the set's own
+/// transaction.
+fn told(
+    conn: &Connection,
+    meta: &WriteMeta,
+    session: &str,
+    actor: &Actor,
+    old: Option<(String, Vec<String>)>,
+    new: Option<(String, Vec<String>)>,
+) -> Result<()> {
+    crate::workflow::notice::post(
+        conn,
+        meta,
+        crate::mq::now_ms(),
+        &actor.principal,
+        &crate::workflow::notice::Change::SessionStrategy {
+            session: session.to_owned(),
+            old,
+            new,
+        },
+    )?;
+    Ok(())
 }
 
 /// What a set writes.

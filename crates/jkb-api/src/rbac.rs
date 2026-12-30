@@ -3339,12 +3339,27 @@ pub fn whoami(conn: &Connection, principal: &Principal) -> Result<WhoAmI, ApiErr
 pub fn map(
     conn: &Connection,
     meta: &WriteMeta,
+    principal: &Principal,
     agent_type: &str,
     role: Option<&str>,
 ) -> Result<(), ApiError> {
     let role = role.map(Role::parse).transpose().map_err(ApiError::from)?;
+    let old = roles::role_for_agent_type(conn, agent_type)?;
     // `roles::map_agent_type` refuses `operator` itself, as a validation error (`Invalid`).
-    Ok(roles::map_agent_type(conn, meta, agent_type, role)?)
+    roles::map_agent_type(conn, meta, agent_type, role)?;
+    // Every live session hears it: which of them run an agent of this type cannot be told.
+    jkb_core::workflow::notice::post(
+        conn,
+        meta,
+        jkb_core::mq::now_ms(),
+        &principal.label,
+        &jkb_core::workflow::notice::Change::RoleMap {
+            agent_type: agent_type.to_owned(),
+            old,
+            new: role,
+        },
+    )?;
+    Ok(())
 }
 
 /// A task's workflow, as `workflow.show` reports it.

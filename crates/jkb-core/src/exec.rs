@@ -88,6 +88,7 @@ pub static EXTENSION: crate::extension::Extension = crate::extension::Extension 
         crate::extension::TableSpec::new("task_assignments"),
         crate::extension::TableSpec::new("claude_session_autonomy"),
         crate::extension::TableSpec::new("autonomy_nudges"),
+        crate::extension::TableSpec::new("operator_notices"),
     ],
     entities: &[
         &EXEC_REQUESTS_SPEC,
@@ -106,6 +107,10 @@ pub static EXTENSION: crate::extension::Extension = crate::extension::Extension 
             &(&Provider as &dyn crate::claim::ClaimObserver),
         ),
         crate::extension::Provide::new(&SESSION_EXEC, &(&Provider as &dyn SessionExec)),
+        crate::extension::Provide::new(
+            &crate::workflow::notice::OPERATOR_CHANGES,
+            &(&Provider as &dyn crate::workflow::notice::OperatorChanges),
+        ),
     ],
 };
 
@@ -121,6 +126,19 @@ impl crate::claim::ClaimObserver for Provider {
         owner: &str,
     ) -> Result<()> {
         crate::assignments::on_claim(conn, meta, task, owner)
+    }
+}
+
+impl crate::workflow::notice::OperatorChanges for Provider {
+    fn changed(
+        &self,
+        conn: &crate::Conn<'_>,
+        _meta: &WriteMeta,
+        now: i64,
+        principal: &str,
+        change: &crate::workflow::notice::Change,
+    ) -> Result<usize> {
+        crate::operator_notice::changed(conn, now, principal, change)
     }
 }
 

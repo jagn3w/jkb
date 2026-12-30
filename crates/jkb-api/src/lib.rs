@@ -7919,8 +7919,9 @@ impl LocalBackend {
                 }
             }
             Request::RoleMap { agent_type, role } => {
+                let p = principal.clone();
                 db.write_txn_with(actor, move |c, m| {
-                    rbac::map(c, m, &agent_type, role.as_deref())
+                    rbac::map(c, m, &p, &agent_type, role.as_deref())
                 })?;
                 Response::Applied {}
             }
@@ -8099,15 +8100,19 @@ impl LocalBackend {
                 as_name,
                 edit,
             } => Response::WorkflowAgent {
-                agent: Box::new(db.write_txn_with(actor, move |c, m| {
-                    workflows::copy(c, m, &from, packaged, as_name.as_deref(), edit)
-                })?),
+                agent: Box::new({
+                    let p = principal.label.clone();
+                    db.write_txn_with(actor, move |c, m| {
+                        workflows::copy(c, m, &p, &from, packaged, as_name.as_deref(), edit)
+                    })?
+                }),
                 rendered: None,
                 wrote: true,
             },
             Request::WorkflowAgentSet { name, edit } => {
+                let p = principal.label.clone();
                 let (agent, wrote) =
-                    db.write_txn_with(actor, move |c, m| workflows::set(c, m, &name, edit))?;
+                    db.write_txn_with(actor, move |c, m| workflows::set(c, m, &p, &name, edit))?;
                 Response::WorkflowAgent {
                     agent: Box::new(agent),
                     rendered: None,

@@ -18,6 +18,7 @@
 pub mod agents;
 pub mod approvals;
 pub mod decisions;
+pub mod notice;
 pub mod store;
 pub mod strategy;
 

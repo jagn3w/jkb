@@ -191,6 +191,21 @@ pub fn set(
         }
     }
     let before = row_of(conn, session)?;
+    let facts = |s: &Settings| crate::workflow::notice::AutonomyFacts {
+        repo: s.repo.clone(),
+        idle_after_ms: s.idle_after_ms,
+    };
+    crate::workflow::notice::post(
+        conn,
+        meta,
+        now,
+        &actor.principal,
+        &crate::workflow::notice::Change::SessionAutonomy {
+            session: session.to_owned(),
+            old: before.as_ref().map(|(_, t)| facts(&t.settings)),
+            new: settings.as_ref().map(facts),
+        },
+    )?;
     let row = |t: &Toggle| {
         json!({
             "session": session,
@@ -787,8 +802,10 @@ fn reachable(conn: &Connection, session: &str) -> Result<(bool, bool)> {
         .query_row([session], |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
-/// The results and operator requests of `session` still on their way to it at `now`: terminal,
-/// within the delivery window, not delivered, and not out of socket attempts.
+/// The results, operator requests and operator notices of `session` still on their way to it at
+/// `now`: terminal, within the delivery window (a notice's is [`exec_delivery::NOTICE_TTL_MS`]), not
+/// delivered, and not out of socket attempts. A *delivered* notice is not counted anywhere here, nor
+/// in [`DELIVERED_SQL`]: it hands the session no work, so it does not reset the idle clock.
 fn undelivered(conn: &Connection, session: &str, now: i64) -> Result<Vec<String>> {
     let rows: Vec<(String, i64)> = conn
         .prepare_cached(
@@ -806,14 +823,19 @@ fn undelivered(conn: &Connection, session: &str, now: i64) -> Result<Vec<String>
               WHERE d.kind = 'operator_request' AND d.session = ?1 AND d.state <> 'delivered' \
                 AND d.created_at > ?2 - ?3 AND NOT (d.state = 'failed' AND d.attempts >= ?4) \
                 AND EXISTS (SELECT 1 FROM task_assignments a \
-                            WHERE a.delivery_id = d.id AND a.state = 'sent')",
+                            WHERE a.delivery_id = d.id AND a.state = 'sent') \
+             UNION ALL \
+             SELECT 'notice', d.id FROM operator_notices d \
+              WHERE d.session = ?1 AND d.state <> 'delivered' \
+                AND d.created_at > ?2 - ?5 AND NOT (d.state = 'failed' AND d.attempts >= ?4)",
         )?
         .query_map(
             params![
                 session,
                 now,
                 exec_delivery::WINDOW_MS,
-                exec_delivery::MAX_ATTEMPTS
+                exec_delivery::MAX_ATTEMPTS,
+                exec_delivery::NOTICE_TTL_MS
             ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?
@@ -823,6 +845,7 @@ fn undelivered(conn: &Connection, session: &str, now: i64) -> Result<Vec<String>
         .map(|(kind, id)| match kind.as_str() {
             "exec" => Ref::Result(id).wire_id(),
             "chain" => Ref::Chain(id).wire_id(),
+            "notice" => Ref::Notice(id).wire_id(),
             _ => Ref::Request(id).wire_id(),
         })
         .collect())

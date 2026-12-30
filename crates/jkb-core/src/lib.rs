@@ -50,6 +50,7 @@ pub mod notify;
 pub mod ns;
 pub mod nstype;
 pub mod onboard;
+pub mod operator_notice;
 pub mod placement;
 pub mod plan;
 #[cfg(test)]

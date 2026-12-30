@@ -75,6 +75,11 @@ pub fn set(
     if before.as_ref().is_some_and(|(g, _)| g == gate.as_str()) {
         return Ok(gate);
     }
+    // What the session ran before: no row is `local`, as [`get`] reads it.
+    let old = match &before {
+        None => SessionGate::Local,
+        Some((g, _)) => SessionGate::parse(g).unwrap_or(SessionGate::Local),
+    };
     let (id, at): (i64, String) = conn
         .prepare_cached(
             "INSERT INTO session_gates (session, gate, set_at)
@@ -93,6 +98,17 @@ pub fn set(
         &id.to_string(),
         before.as_ref(),
         Some(&json!({ "gate": gate.as_str(), "set_at": at })),
+    )?;
+    crate::workflow::notice::post(
+        conn,
+        meta,
+        crate::mq::now_ms(),
+        &actor.principal,
+        &crate::workflow::notice::Change::SessionGate {
+            session: session.to_owned(),
+            old,
+            new: gate,
+        },
     )?;
     Ok(gate)
 }

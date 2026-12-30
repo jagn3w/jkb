@@ -232,15 +232,55 @@ pub fn show(
 pub fn copy(
     conn: &Connection,
     meta: &WriteMeta,
+    principal: &str,
     from: &str,
     packaged: bool,
     as_name: Option<&str>,
     edit: Option<AgentEdit>,
 ) -> Result<AgentView, ApiError> {
     let edit = edit.map(AgentEdit::into_core).transpose()?;
+    let old_version = newest_version(conn, as_name.unwrap_or(from))?;
     let agent = agents::copy(conn, meta, from, packaged, as_name, edit)?;
+    told(
+        conn,
+        meta,
+        principal,
+        &agent.name,
+        old_version,
+        agent.version,
+    )?;
     let name = agent.name.clone();
     Ok(show(conn, &name, false, Some(agent.version), None)?.0)
+}
+
+/// The newest operator copy of `name`'s version, or `None` when the packaged template (or nothing)
+/// is in effect.
+fn newest_version(conn: &Connection, name: &str) -> Result<Option<i64>, ApiError> {
+    Ok(agents::versions(conn, name)?.last().map(|a| a.version))
+}
+
+/// Every live session hears that the operator changed template `name`, `old_version` ->
+/// `new_version`, in the write's own transaction: which of them use it cannot be told.
+fn told(
+    conn: &Connection,
+    meta: &WriteMeta,
+    principal: &str,
+    name: &str,
+    old_version: Option<i64>,
+    new_version: i64,
+) -> Result<(), ApiError> {
+    jkb_core::workflow::notice::post(
+        conn,
+        meta,
+        jkb_core::mq::now_ms(),
+        principal,
+        &jkb_core::workflow::notice::Change::AgentTemplate {
+            name: name.to_owned(),
+            old_version,
+            new_version,
+        },
+    )?;
+    Ok(())
 }
 
 /// What `workflow.agent_set` changes.
@@ -284,10 +324,15 @@ impl AgentEdit {
 pub fn set(
     conn: &Connection,
     meta: &WriteMeta,
+    principal: &str,
     name: &str,
     edit: AgentEdit,
 ) -> Result<(AgentView, bool), ApiError> {
+    let old_version = newest_version(conn, name)?;
     let (agent, wrote) = agents::set(conn, meta, name, edit.into_core()?)?;
+    if wrote {
+        told(conn, meta, principal, name, old_version, agent.version)?;
+    }
     Ok((show(conn, name, false, Some(agent.version), None)?.0, wrote))
 }
 

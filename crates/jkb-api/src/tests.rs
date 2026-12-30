@@ -5800,3 +5800,259 @@ fn the_api_answers_are_the_wire_the_app_decodes() {
         file.display()
     );
 }
+
+/// Whether an op tells the sessions it affects when the operator runs it
+/// ([`jkb_core::workflow::notice`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoticeClass {
+    /// Its callee posts an operator notice of what it changed.
+    Posts,
+    /// It changes nothing a running session works by, or is left out on purpose
+    /// (`workflow.define`: a redefinition changes no running task or session grant).
+    Silent,
+}
+
+/// Every op's [`NoticeClass`]. An exhaustive `match` with no wildcard, so a new op does not compile
+/// in the test build until someone classifies it.
+#[allow(clippy::too_many_lines)] // one arm per op
+pub(crate) const fn notice_class(request: &Request) -> NoticeClass {
+    match request {
+        Request::SessionStrategy { .. }
+        | Request::SessionAutonomy { .. }
+        | Request::SessionGateSet { .. }
+        | Request::RoleMap { .. }
+        | Request::WorkflowFire { .. }
+        | Request::WorkflowRevisit { .. }
+        | Request::WorkflowSet { .. }
+        | Request::WorkflowAgentCopy { .. }
+        | Request::WorkflowAgentSet { .. } => NoticeClass::Posts,
+        Request::MqTopicCreate { .. }
+        | Request::MqSend { .. }
+        | Request::MqGroupCreate { .. }
+        | Request::MqPoll { .. }
+        | Request::MqAck { .. }
+        | Request::MqGroupDelete { .. }
+        | Request::MqCompact { .. }
+        | Request::MqInspect {}
+        | Request::MqTail { .. }
+        | Request::NotifyEvent { .. }
+        | Request::NotifyOpenSessions {}
+        | Request::NotifyGone { .. }
+        | Request::SessionStarted { .. }
+        | Request::SessionEnded { .. }
+        | Request::SessionGone { .. }
+        | Request::SessionGoneMany { .. }
+        | Request::SessionObserve { .. }
+        | Request::SessionRename { .. }
+        | Request::SessionSend(_)
+        | Request::SessionGateGet { .. }
+        | Request::SessionRole { .. }
+        | Request::SessionList { .. }
+        | Request::KbAmbient { .. }
+        | Request::KbQuery { .. }
+        | Request::KbLs { .. }
+        | Request::KbTree { .. }
+        | Request::KbCat { .. }
+        | Request::KbGrep { .. }
+        | Request::KbSearch { .. }
+        | Request::TaskReady { .. }
+        | Request::TaskShow { .. }
+        | Request::TaskSubtasks { .. }
+        | Request::TaskWhy { .. }
+        | Request::TaskAdd(_)
+        | Request::TaskSet { .. }
+        | Request::TaskEdit { .. }
+        | Request::TaskTag { .. }
+        | Request::TaskDepend { .. }
+        | Request::TaskUndepend { .. }
+        | Request::TaskPlace { .. }
+        | Request::TaskMove { .. }
+        | Request::TaskMoveMany { .. }
+        | Request::TaskSuggestStep { .. }
+        | Request::TaskUnplace { .. }
+        | Request::TaskBind { .. }
+        | Request::TaskClaim { .. }
+        | Request::TaskRelease { .. }
+        | Request::TaskDecline { .. }
+        | Request::IngestText(_)
+        | Request::TaskFacts { .. }
+        | Request::TaskByBranch { .. }
+        | Request::TaskStart(_)
+        | Request::TaskLandTarget { .. }
+        | Request::TaskTake(_)
+        | Request::TaskLocate { .. }
+        | Request::TaskAbandon { .. }
+        | Request::RepoGate { .. }
+        | Request::RepoScrub { .. }
+        | Request::StagingRetire(_)
+        | Request::StagingHistory(_)
+        | Request::SessionPulse { .. }
+        | Request::WorkflowWaiting {}
+        | Request::WorkFloor(_)
+        | Request::SessionState { .. }
+        | Request::RemovalAdd { .. }
+        | Request::RemovalList { .. }
+        | Request::RemovalArchived { .. }
+        | Request::RemovalCancel { .. }
+        | Request::RemovalCancelTask { .. }
+        | Request::RemovalDrop { .. }
+        | Request::LeaseGet { .. }
+        | Request::LeaseTake { .. }
+        | Request::LeaseRelease { .. }
+        | Request::LeaseBreak { .. }
+        | Request::TaskLand { .. }
+        | Request::TaskLandCheck { .. }
+        | Request::TaskLanded { .. }
+        | Request::TaskReviewFindings { .. }
+        | Request::TaskReviewFile(_)
+        | Request::TaskReviewRecord(_)
+        | Request::TaskReviewWaive { .. }
+        | Request::TaskRanOnHost { .. }
+        | Request::RoleGrant { .. }
+        | Request::RoleRevoke { .. }
+        | Request::RoleList { .. }
+        | Request::RoleWhoami {}
+        | Request::RoleBind { .. }
+        | Request::BoardPost { .. }
+        | Request::BoardRead { .. }
+        | Request::BoardTopics { .. }
+        | Request::BoardCheck { .. }
+        | Request::RoleRotateContainer { .. }
+        | Request::WorkflowShow { .. }
+        | Request::WorkflowObserve { .. }
+        | Request::WorkflowDeclare { .. }
+        | Request::WorkflowApprovals { .. }
+        | Request::WorkflowDefine { .. }
+        | Request::WorkflowStrategies {}
+        | Request::WorkflowGraph { .. }
+        | Request::WorkflowRoles { .. }
+        | Request::WorkflowAgents {}
+        | Request::WorkflowAgent { .. }
+        | Request::DesignList { .. }
+        | Request::DesignCreate { .. }
+        | Request::DesignMove { .. }
+        | Request::DesignSplit { .. }
+        | Request::DesignCat { .. }
+        | Request::DesignExport { .. }
+        | Request::DesignTarget { .. }
+        | Request::DesignHistory { .. }
+        | Request::DesignSources { .. }
+        | Request::DesignState { .. }
+        | Request::DesignSpans { .. }
+        | Request::DesignThreads { .. }
+        | Request::DesignThreadStart { .. }
+        | Request::DesignThreadReply { .. }
+        | Request::DesignThreadResolve { .. }
+        | Request::DesignApproveSelection { .. }
+        | Request::DesignApply { .. }
+        | Request::DesignEdit { .. }
+        | Request::DesignSpan { .. }
+        | Request::DesignApprove { .. }
+        | Request::DesignApproveChange { .. }
+        | Request::DesignApproveChanges { .. }
+        | Request::DesignSendBack { .. }
+        | Request::DesignRequestChanges { .. }
+        | Request::DesignUndoChange { .. }
+        | Request::DesignStage { .. }
+        | Request::DesignPlanCreate { .. }
+        | Request::DesignPlanStep { .. }
+        | Request::DesignPlanSplitStep { .. }
+        | Request::DesignPlan { .. }
+        | Request::DesignPlans { .. }
+        | Request::DesignPrompt { .. }
+        | Request::DesignPromptRecord { .. }
+        | Request::DesignPrompts { .. }
+        | Request::DesignPromptOf { .. }
+        | Request::TimelineSessions {}
+        | Request::TimelineSession { .. }
+        | Request::TimelineTask { .. }
+        | Request::TimelinePlan { .. }
+        | Request::TraceTask { .. }
+        | Request::TraceSession { .. }
+        | Request::TraceReport { .. }
+        | Request::TraceStatus {}
+        | Request::SessionSummary { .. }
+        | Request::DesignCompact { .. }
+        | Request::DesignRetire { .. }
+        | Request::DesignRestore { .. }
+        | Request::AttestMint { .. }
+        | Request::AttestPark { .. }
+        | Request::AttestRelease { .. }
+        | Request::AttestActive { .. }
+        | Request::AttestMayEdit { .. }
+        | Request::TaskClaims { .. }
+        | Request::TaskReclaim { .. }
+        | Request::KbHealth {}
+        | Request::TaskStaging { .. }
+        | Request::TaskUnplanned { .. }
+        | Request::TaskBoard { .. }
+        | Request::QueueShow { .. }
+        | Request::QueuePrompt { .. }
+        | Request::QueuePropose { .. }
+        | Request::QueueAccept { .. }
+        | Request::QueueReject { .. }
+        | Request::QueuePin { .. }
+        | Request::QueueUnpin { .. }
+        | Request::QueueMove { .. }
+        | Request::OnboardStatus { .. }
+        | Request::ItemShow { .. }
+        | Request::ItemRm { .. }
+        | Request::KbRelated { .. }
+        | Request::KbBlobs { .. }
+        | Request::KbBlob { .. }
+        | Request::InvRead(_)
+        | Request::InvWrite(_)
+        | Request::KbHistory { .. }
+        | Request::NsList { .. }
+        | Request::NsMv { .. }
+        | Request::NsStep { .. }
+        | Request::KbContext { .. }
+        | Request::ViewList {}
+        | Request::ViewRun { .. }
+        | Request::TaskPrFacts { .. }
+        | Request::TaskOpenInRepo { .. }
+        | Request::TaskPrRecord { .. }
+        | Request::TaskPrAbsent { .. }
+        | Request::TaskCloseMerged { .. }
+        | Request::ExecRequest(_)
+        | Request::ExecStatus { .. }
+        | Request::ExecList { .. }
+        | Request::ExecDescribe { .. }
+        | Request::ExecFollow { .. }
+        | Request::ExecInboxTake { .. }
+        | Request::ExecInboxAck { .. }
+        | Request::ExecInboxDue { .. }
+        | Request::ExecInboxClaim { .. }
+        | Request::ExecInboxReport { .. }
+        | Request::ExecBegin { .. }
+        | Request::ExecDecline { .. }
+        | Request::ExecWithdraw { .. }
+        | Request::ExecChainRequest(_)
+        | Request::ExecChainStatus { .. }
+        | Request::ExecChainList { .. }
+        | Request::ExecChainApprove { .. }
+        | Request::ExecChainDecline { .. }
+        | Request::ExecChainWithdraw { .. }
+        | Request::ExecChainStop { .. }
+        | Request::ExecRefuse { .. }
+        | Request::ExecFinish { .. }
+        | Request::ExecOutput { .. }
+        | Request::StagingLand(_)
+        | Request::StagingCiState { .. }
+        | Request::StagingCiPoll { .. }
+        | Request::CiWatch { .. }
+        | Request::CiState { .. }
+        | Request::ExecLandDue { .. }
+        | Request::ExecLandClaim { .. }
+        | Request::RepoProtect { .. }
+        | Request::RepoLandProfile { .. }
+        | Request::RepoForge { .. }
+        | Request::RepoForgeShow { .. }
+        | Request::CheckRecord(_)
+        | Request::CheckBegin(_)
+        | Request::CheckFinish(_)
+        | Request::CheckShow { .. }
+        | Request::CheckReuse { .. }
+        | Request::CheckWaive { .. } => NoticeClass::Silent,
+    }
+}

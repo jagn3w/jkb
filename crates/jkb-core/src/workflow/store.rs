@@ -1379,7 +1379,7 @@ pub fn fire(
     let mut facts = observe_facts(conn, task, &current)?;
     facts.stated = stated;
     let outcome = current.spec.graph.machine().apply(&facts, event);
-    settle(
+    let moved = settle(
         conn,
         meta,
         task,
@@ -1390,7 +1390,27 @@ pub fn fire(
         &facts,
         declared,
         via.as_ref(),
-    )
+    )?;
+    if let Moved::To {
+        from, event, to, ..
+    } = &moved
+    {
+        // The sessions acting on the task hear what the operator did to it, in this transaction.
+        super::notice::post(
+            conn,
+            meta,
+            crate::mq::now_ms(),
+            &actor.principal,
+            &super::notice::Change::Workflow {
+                task,
+                event: *event,
+                from: *from,
+                to: *to,
+                reason: reason.map(str::to_owned),
+            },
+        )?;
+    }
+    Ok(moved)
 }
 
 /// `refusal`, followed by why the caller's session grant did not admit it, when the caller's session
@@ -1545,20 +1565,31 @@ pub fn set_strategy(
         ));
     }
     let (source, spec) = resolve_strategy(conn, name)?;
-    let phase = current(conn, task)?.phase;
+    let was = current(conn, task)?;
     append(
         conn,
         meta,
         task,
         SET_STRATEGY_EVENT,
-        Some(phase),
-        phase,
+        Some(was.phase),
+        was.phase,
         actor,
         Some(&source),
         Some(&spec.to_json()?),
         None,
         None,
         None,
+    )?;
+    super::notice::post(
+        conn,
+        meta,
+        crate::mq::now_ms(),
+        &actor.principal,
+        &super::notice::Change::TaskStrategy {
+            task,
+            old: Some(was.source),
+            new: source,
+        },
     )?;
     Ok(spec)
 }

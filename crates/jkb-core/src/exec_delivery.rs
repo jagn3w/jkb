@@ -60,6 +60,21 @@
 //! socket only: the hook never takes one, so it never lands in the operator's next prompt. On the
 //! wire it is `nudge-<n>` ([`Ref::Nudge`]), framed by [`frame_nudge`].
 //!
+//! **An operator notice** is a fifth kind, in its own table, `operator_notices` (exec's V2): what
+//! tells a running session that the operator changed something it depends on — a workflow fire on a
+//! task it acts on, its strategy, autonomy or landing gate, the agent-type map or an agent template
+//! ([`crate::operator_notice`], which fills [`crate::workflow::notice::OPERATOR_CHANGES`]). Made by
+//! [`create_notice`] in the operator's write's own transaction, it rides this machine — the same
+//! states, leases, attempt limit and functions — but not this table: `exec_delivery` is named by
+//! pinned cross-layer reads (layering's T6), so no migration may rebuild it to widen its kind CHECK,
+//! and those reads join it on a request, which a notice does not have. Each function here has one
+//! more statement for it, against `operator_notices`, under the same constants. A notice is due at
+//! once, for the main agent only, by socket or hook (the change is the operator's own, so finding it
+//! in the operator's next prompt is harmless), within [`NOTICE_TTL_MS`]; [`due`] prunes it once it
+//! is older than that. On the wire it is `notice-<n>` ([`Ref::Notice`]), framed by
+//! [`frame_notice`], whose header — like a nudge's — has no defusing privilege: a notice reports a
+//! fact jkb's gates already enforce, and grants nothing.
+//!
 //! Like `exec_output` and `claude_sessions`, this is observation: not changelogged, and `jkb undo`
 //! never reaches it.
 
@@ -115,6 +130,30 @@ pub const NUDGE_PREFIX: &str = "nudge-";
 /// instruction, so a forged one can only make a session read its frontier again.
 pub const AUTONOMY_MARK: &str = "[jkb autonomy nudge";
 
+/// The wire prefix of an operator notice's delivery id.
+pub const NOTICE_PREFIX: &str = "notice-";
+
+/// What opens every operator notice as jkb hands it over: `[jkb operator notice notice-<n>]`
+/// ([`frame_notice`]). Like [`AUTONOMY_MARK`] it has no defusing privilege: a notice reports a change
+/// jkb's gates already enforce, so a forged one buys nothing.
+pub const NOTICE_MARK: &str = "[jkb operator notice";
+
+/// How long after it was made an operator notice may still be handed over: 24 hours. Past it, it is
+/// never handed over (`jkb workflow show` and the session's history still hold the fact), and the
+/// next [`due`] deletes it.
+pub const NOTICE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Operator notice `id`'s message as a session reads it: `[jkb operator notice notice-<n>]` then its
+/// `body`, [`defuse`]d. The one place the header is written.
+#[must_use]
+pub fn frame_notice(id: i64, body: &str) -> String {
+    format!(
+        "{NOTICE_MARK} {}] {}",
+        Ref::Notice(id).wire_id(),
+        defuse(body)
+    )
+}
+
 /// Autonomy nudge `id`'s message as a session reads it: `[jkb autonomy nudge nudge-<n>]` then its
 /// `body`, [`defuse`]d. The one place the header is written.
 #[must_use]
@@ -168,10 +207,12 @@ pub enum Ref {
     Chain(i64),
     /// An autonomy nudge: its delivery row's id.
     Nudge(i64),
+    /// An operator notice: its `operator_notices` row's id.
+    Notice(i64),
 }
 
 impl Ref {
-    /// The wire id: `exec-<n>`, `send-<n>`, `exec-chain-<n>` or `nudge-<n>`.
+    /// The wire id: `exec-<n>`, `send-<n>`, `exec-chain-<n>`, `nudge-<n>` or `notice-<n>`.
     #[must_use]
     pub fn wire_id(self) -> String {
         match self {
@@ -179,17 +220,26 @@ impl Ref {
             Self::Request(id) => format!("{REQUEST_PREFIX}{id}"),
             Self::Chain(id) => chain::wire_id(id),
             Self::Nudge(id) => format!("{NUDGE_PREFIX}{id}"),
+            Self::Notice(id) => format!("{NOTICE_PREFIX}{id}"),
         }
     }
 
-    /// The delivery a wire id names: `send-<n>`, `exec-chain-<n>`, `nudge-<n>`, else a run
-    /// request's (`exec-<n>` or a bare number).
+    /// The delivery a wire id names: `send-<n>`, `exec-chain-<n>`, `nudge-<n>`, `notice-<n>`, else a
+    /// run request's (`exec-<n>` or a bare number).
     ///
     /// # Errors
     /// A validation error for anything else.
     pub fn parse(s: &str) -> Result<Self> {
         if chain::is_chain_id(s) {
             return chain::parse_id(s).map(Self::Chain);
+        }
+        if let Some(digits) = s.strip_prefix(NOTICE_PREFIX) {
+            return positive(digits).map(Self::Notice).ok_or_else(|| {
+                jkb_types::Error::Validation(format!(
+                    "{s:?} is not an operator notice id (`{NOTICE_PREFIX}<n>`)"
+                ))
+                .into()
+            });
         }
         if let Some(digits) = s.strip_prefix(NUDGE_PREFIX) {
             return digits
@@ -219,6 +269,14 @@ impl Ref {
             None => exec::parse_id(s).map(Self::Result),
         }
     }
+}
+
+/// `digits` as a positive id: ASCII digits only, no sign.
+fn positive(digits: &str) -> Option<i64> {
+    digits
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0 && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
 macro_rules! words {
@@ -463,6 +521,11 @@ const NUDGE_DELIVERABLE: &str = "d.kind = 'autonomy_nudge' AND d.created_at > ?1
                  WHERE t.session = d.session AND t.since <= d.created_at) \
      AND d.state <> 'delivered' AND NOT (d.state = 'sending' AND d.lease_until > ?1)";
 
+/// The condition, over `d` (`operator_notices`), that operator notice `d` can be delivered at `?1`:
+/// made within [`NOTICE_TTL_MS`] (`?2`), not yet delivered and not under a live lease.
+const NOTICE_DELIVERABLE: &str = "d.created_at > ?1 - ?2 \
+     AND d.state <> 'delivered' AND NOT (d.state = 'sending' AND d.lease_until > ?1)";
+
 /// The condition that session `{session}` has a live process with an inbox in the forwarder's boot
 /// `?7`, and that a failed row (`d`) has had fewer than `?6` attempts and the inbox was registered
 /// after the last one (it was resumed): both kinds' socket rule, over whichever column names the
@@ -493,7 +556,7 @@ const SOCKET_DUE: &str = concat!(
 const REQUEST_SOCKET_DUE: &str = inbox_due!("d.session");
 
 /// The deliveries due at `now` for the socket of the forwarder of container boot `host_boot`, results
-/// then requests, oldest first, at most `max` (capped at [`MAX_DUE`]). What the forwarder sweeps: no
+/// then chains, requests, notices and nudges, oldest first, at most `max` (capped at [`MAX_DUE`]). What the forwarder sweeps: no
 /// token, no text. Settles expiries first, as every exec function taking `meta` does, so an expired
 /// request is due without waiting for another exec op.
 ///
@@ -565,6 +628,24 @@ pub fn due(
             .query_map(
                 params![now, WINDOW_MS, left, 0, 0, MAX_ATTEMPTS, host_boot],
                 |r| r.get(0).map(Ref::Request),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+    }
+    // Notices are bounded here, by the sweep that hands them over: one past its time to live is
+    // never handed over again, so it is gone, delivered or not.
+    conn.prepare_cached("DELETE FROM operator_notices WHERE created_at <= ?1 - ?2")?
+        .execute(params![now, NOTICE_TTL_MS])?;
+    let left = max - i64::try_from(out.len()).unwrap_or(max);
+    if left > 0 {
+        out.extend(
+            conn.prepare_cached(&format!(
+                "SELECT d.id FROM operator_notices d \
+                 WHERE {NOTICE_DELIVERABLE} AND {REQUEST_SOCKET_DUE} ORDER BY d.id LIMIT ?3"
+            ))?
+            .query_map(
+                params![now, NOTICE_TTL_MS, left, 0, 0, MAX_ATTEMPTS, host_boot],
+                |r| r.get(0).map(Ref::Notice),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?,
         );
@@ -711,6 +792,7 @@ pub fn claim_for_socket(
                 _ => 0,
             }
         }
+        Ref::Notice(n) => claim_notice(conn, n, host_boot, lease_ms, now)?,
     };
     if changed == 0 {
         return Ok(None);
@@ -718,6 +800,32 @@ pub fn claim_for_socket(
     let handed = handed(conn, id)?;
     let targets = claude_session::inbox_targets(conn, handed.session(), host_boot)?;
     Ok(Some(Claim { handed, targets }))
+}
+
+/// [`claim_for_socket`]'s compare-and-set for operator notice `n`: how many rows it moved.
+fn claim_notice(
+    conn: &Connection,
+    n: i64,
+    host_boot: &str,
+    lease_ms: i64,
+    now: i64,
+) -> Result<usize> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "UPDATE operator_notices SET state = 'sending', lease_until = ?4 \
+             WHERE id = ?3 AND id IN ( \
+                 SELECT d.id FROM operator_notices d \
+                 WHERE d.id = ?3 AND {NOTICE_DELIVERABLE} AND {REQUEST_SOCKET_DUE})"
+        ))?
+        .execute(params![
+            now,
+            NOTICE_TTL_MS,
+            n,
+            now.saturating_add(lease_ms),
+            0,
+            MAX_ATTEMPTS,
+            host_boot
+        ])?)
 }
 
 /// Report how the socket post of claimed `id` went: `Ok` delivers it (via `socket`), `Err` records the
@@ -734,16 +842,25 @@ pub fn report(
     outcome: std::result::Result<(), &str>,
     now: i64,
 ) -> Result<bool> {
-    let (key, n) = match id {
-        Ref::Result(n) => ("request_id = ?1 AND kind = 'exec_result'", n),
-        Ref::Request(n) => ("id = ?1 AND kind = 'operator_request'", n),
-        Ref::Chain(n) => ("chain_id = ?1 AND kind = 'exec_chain_result'", n),
-        Ref::Nudge(n) => ("id = ?1 AND kind = 'autonomy_nudge'", n),
+    let (table, key, n) = match id {
+        Ref::Result(n) => (
+            "exec_delivery",
+            "request_id = ?1 AND kind = 'exec_result'",
+            n,
+        ),
+        Ref::Request(n) => ("exec_delivery", "id = ?1 AND kind = 'operator_request'", n),
+        Ref::Chain(n) => (
+            "exec_delivery",
+            "chain_id = ?1 AND kind = 'exec_chain_result'",
+            n,
+        ),
+        Ref::Nudge(n) => ("exec_delivery", "id = ?1 AND kind = 'autonomy_nudge'", n),
+        Ref::Notice(n) => ("operator_notices", "id = ?1", n),
     };
     let changed = match outcome {
         Ok(()) => conn
             .prepare_cached(&format!(
-                "UPDATE exec_delivery SET state = 'delivered', via = 'socket', delivered_at = ?2, \
+                "UPDATE {table} SET state = 'delivered', via = 'socket', delivered_at = ?2, \
                      lease_until = NULL \
                  WHERE {key} AND state = 'sending'"
             ))?
@@ -756,7 +873,7 @@ pub fn report(
                 .collect();
             let changed = conn
                 .prepare_cached(&format!(
-                    "UPDATE exec_delivery SET state = 'failed', lease_until = NULL, last_error = ?3, \
+                    "UPDATE {table} SET state = 'failed', lease_until = NULL, last_error = ?3, \
                          attempts = attempts + 1, last_attempt_at = ?2 \
                      WHERE {key} AND state = 'sending'"
                 ))?
@@ -855,7 +972,18 @@ pub fn any_for_hook(
         )?;
     Ok(chains > 0
         || gap_stop_for_hook(conn, session, agent_id, now)?
-        || (agent_id.is_none() && requests_for_hook(conn, session, now)?))
+        || (agent_id.is_none()
+            && (requests_for_hook(conn, session, now)? || notices_for_hook(conn, session, now)?)))
+}
+
+/// Whether `session` has an operator notice the hook could take at `now`: for the main agent only.
+fn notices_for_hook(conn: &Connection, session: &str, now: i64) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT EXISTS (SELECT 1 FROM operator_notices d \
+             WHERE d.session = ?3 AND {NOTICE_DELIVERABLE})"
+        ))?
+        .query_row(params![now, NOTICE_TTL_MS, session], |r| r.get(0))?)
 }
 
 /// Whether one of `session`'s approved chains, undelivered and the hook's for `agent_id`, has missed
@@ -907,10 +1035,10 @@ fn requests_for_hook(conn: &Connection, session: &str, now: i64) -> Result<bool>
 }
 
 /// Hand the hook everything of `session` due for `agent_id` (the main agent for `None`: its own
-/// results, those of subagents that are gone, those past [`SUBAGENT_GRACE_MS`], and the session's
-/// operator requests): each moves to `sending` under a [`HOOK_LEASE_MS`] lease in this one transaction,
-/// and is returned, requests then results, oldest first (so a request's header opens the hook's
-/// message) — a result with its row, its output and its
+/// results, those of subagents that are gone, those past [`SUBAGENT_GRACE_MS`], the session's
+/// operator requests and its operator notices): each moves to `sending` under a [`HOOK_LEASE_MS`]
+/// lease in this one transaction, and is returned, requests, then notices, then results, oldest first
+/// (so a request's header opens the hook's message) — a result with its row, its output and its
 /// delivery, what [`crate::exec::delivery_text`] composes the message from. Delivered only by the
 /// hook's [`ack_hook`] once it has printed them; unacknowledged, they are taken again when the lease
 /// lapses. Settles expiries first, so a result is never held back for want of an exec op. A row under
@@ -990,6 +1118,26 @@ pub fn take_for_hook(
             .collect::<rusqlite::Result<_>>()?;
         requests.sort_unstable();
         refs.extend(requests.into_iter().map(Ref::Request));
+        // After the requests, so a `REQUEST_MARK` still opens the hook's message.
+        let mut notices: Vec<i64> = conn
+            .prepare_cached(&format!(
+                "UPDATE operator_notices SET state = 'sending', lease_until = ?4 \
+                 WHERE id IN (SELECT d.id FROM operator_notices d \
+                              WHERE d.session = ?3 AND {NOTICE_DELIVERABLE}) \
+                 RETURNING id"
+            ))?
+            .query_map(
+                params![
+                    now,
+                    NOTICE_TTL_MS,
+                    session,
+                    now.saturating_add(HOOK_LEASE_MS)
+                ],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        notices.sort_unstable();
+        refs.extend(notices.into_iter().map(Ref::Notice));
     }
     refs.extend(ids.into_iter().map(Ref::Result));
     refs.extend(chains.into_iter().map(Ref::Chain));
@@ -1032,6 +1180,13 @@ pub fn ack_hook(conn: &Connection, session: &str, ids: &[Ref], now: i64) -> Resu
                 .execute(params![id, session, now])?,
             // The hook never takes a nudge, so it has none to acknowledge.
             Ref::Nudge(_) => 0,
+            Ref::Notice(id) => conn
+                .prepare_cached(
+                    "UPDATE operator_notices SET state = 'delivered', via = 'hook', \
+                         delivered_at = ?3, lease_until = NULL \
+                     WHERE id = ?1 AND state = 'sending' AND session = ?2",
+                )?
+                .execute(params![id, session, now])?,
         };
     }
     Ok(n)
@@ -1097,6 +1252,8 @@ pub enum Handed {
     Chain(Box<ChainTaken>),
     /// An autonomy nudge: its delivery row's id is [`Request::id`]. Only the socket carries one.
     Nudge(Request),
+    /// An operator notice: its `operator_notices` row's id is [`Request::id`].
+    Notice(Request),
 }
 
 impl Handed {
@@ -1108,6 +1265,7 @@ impl Handed {
             Self::Request(r) => frame_request(r.id, &r.body),
             Self::Chain(c) => defuse(&c.text()),
             Self::Nudge(r) => frame_nudge(r.id, &r.body),
+            Self::Notice(r) => frame_notice(r.id, &r.body),
         }
     }
 
@@ -1119,6 +1277,7 @@ impl Handed {
             Self::Request(r) => Ref::Request(r.id),
             Self::Chain(c) => Ref::Chain(c.chain.id),
             Self::Nudge(r) => Ref::Nudge(r.id),
+            Self::Notice(r) => Ref::Notice(r.id),
         }
     }
 
@@ -1127,7 +1286,7 @@ impl Handed {
     pub fn session(&self) -> &str {
         match self {
             Self::Result(t) => &t.row.requester.session,
-            Self::Request(r) | Self::Nudge(r) => &r.session,
+            Self::Request(r) | Self::Nudge(r) | Self::Notice(r) => &r.session,
             Self::Chain(c) => &c.chain.requester.session,
         }
     }
@@ -1137,7 +1296,7 @@ impl Handed {
     pub fn result(&self) -> Option<&Taken> {
         match self {
             Self::Result(t) => Some(t),
-            Self::Request(_) | Self::Chain(_) | Self::Nudge(_) => None,
+            Self::Request(_) | Self::Chain(_) | Self::Nudge(_) | Self::Notice(_) => None,
         }
     }
 }
@@ -1148,6 +1307,7 @@ fn handed(conn: &Connection, id: Ref) -> Result<Handed> {
         Ref::Chain(n) => return chain_taken(conn, n).map(|t| Handed::Chain(Box::new(t))),
         Ref::Request(n) => (n, "operator_request", "operator request"),
         Ref::Nudge(n) => (n, "autonomy_nudge", "autonomy nudge"),
+        Ref::Notice(n) => return notice(conn, n).map(Handed::Notice),
     };
     let (session, body) = conn
         .prepare_cached("SELECT session, body FROM exec_delivery WHERE id = ?1 AND kind = ?2")?
@@ -1168,6 +1328,20 @@ fn handed(conn: &Connection, id: Ref) -> Result<Handed> {
         Ref::Nudge(_) => Handed::Nudge(r),
         _ => Handed::Request(r),
     })
+}
+
+fn notice(conn: &Connection, id: i64) -> Result<Request> {
+    let (session, body) = conn
+        .prepare_cached("SELECT session, body FROM operator_notices WHERE id = ?1")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .ok_or_else(|| {
+            crate::Error::from(jkb_types::Error::NotFound(format!(
+                "no operator notice {}",
+                Ref::Notice(id).wire_id()
+            )))
+        })?;
+    Ok(Request { id, session, body })
 }
 
 fn taken(conn: &Connection, id: i64) -> Result<Taken> {
@@ -1247,6 +1421,50 @@ pub(crate) fn create_nudge(conn: &Connection, session: &str, body: &str, now: i6
              VALUES ('autonomy_nudge', ?1, ?2, ?3, 'waiting') RETURNING id",
         )?
         .query_row(params![session, body, now], |r| r.get(0))?)
+}
+
+/// Make the row of an operator notice to `session`, `waiting`, of `change` (the `change` column's
+/// value, [`crate::workflow::notice::Change::label`]): only [`crate::operator_notice`] calls this, in
+/// the operator's write's own transaction. Returns its id.
+///
+/// # Errors
+/// A database error.
+pub(crate) fn create_notice(
+    conn: &Connection,
+    session: &str,
+    change: &str,
+    body: &str,
+    now: i64,
+) -> Result<i64> {
+    Ok(conn
+        .prepare_cached(
+            "INSERT INTO operator_notices (session, change, body, created_at, state) \
+             VALUES (?1, ?2, ?3, ?4, 'waiting') RETURNING id",
+        )?
+        .query_row(params![session, change, body, now], |r| r.get(0))?)
+}
+
+/// Operator notice `id`'s row: its session, where it stands, and how it was delivered.
+///
+/// # Errors
+/// A database error, or a row this jkb cannot read.
+pub fn notice_state(
+    conn: &Connection,
+    id: i64,
+) -> Result<Option<(String, DeliveryState, Option<Via>)>> {
+    let raw: Option<(String, String, Option<String>)> = conn
+        .prepare_cached("SELECT session, state, via FROM operator_notices WHERE id = ?1")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    raw.map(|(session, state, via)| {
+        let state = DeliveryState::parse(&state).ok_or_else(|| corrupt(id, "state", &state))?;
+        let via = via
+            .as_deref()
+            .map(|v| Via::parse(v).ok_or_else(|| corrupt(id, "via", v)))
+            .transpose()?;
+        Ok((session, state, via))
+    })
+    .transpose()
 }
 
 /// Where operator request `id` stands, and why its last socket attempt failed, if it did.
