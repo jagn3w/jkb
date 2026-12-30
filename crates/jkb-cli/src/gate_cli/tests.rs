@@ -93,6 +93,75 @@ fn answering(answer: crate::ci_poll::Answer) -> OneAnswer {
     }
 }
 
+/// The pin's `gh` login when a test has none: `gh` is never run by a test.
+fn no_gh() -> crate::ci_poll::GhLogin {
+    crate::ci_poll::GhLogin::NotInstalled
+}
+
+/// A fake forge answering 200 for `GET /repos/O/private` only when the bearer is `token`, 404
+/// otherwise; every request with the token it carried.
+struct PrivateRepo {
+    token: &'static str,
+    asked: std::sync::Mutex<Vec<(String, Option<String>)>>,
+}
+
+impl crate::ci_poll::Forge for PrivateRepo {
+    fn get(
+        &self,
+        url: &str,
+        owner: &str,
+        token: Option<&str>,
+    ) -> anyhow::Result<crate::ci_poll::Answer> {
+        let sent = crate::ci_poll::auth_for(url, owner, token);
+        self.asked.lock().unwrap().push((url.to_owned(), sent));
+        Ok(if token == Some(self.token) {
+            crate::ci_poll::Answer::of(200, r#"{"id": 77, "full_name": "O/private"}"#)
+        } else {
+            crate::ci_poll::Answer::of(404, "{}")
+        })
+    }
+}
+
+/// With no token file, a private repository pins with the host's `gh` login, sent only to its
+/// `repos/<owner>/` URL; with `gh` unable to answer, the 404 says to log it in.
+#[test]
+fn set_pins_a_private_repo_with_gh_s_login_when_there_is_no_token_file() {
+    const GH: &str = "gho_fake_gh_login_token";
+    let dir = tempfile::tempdir().unwrap();
+    // Canonical: a token file is read only on a path with no link in it (macOS's `/var`).
+    let home = std::fs::canonicalize(dir.path()).unwrap();
+    let forge = PrivateRepo {
+        token: GH,
+        asked: std::sync::Mutex::default(),
+    };
+    let asked_gh = std::sync::atomic::AtomicUsize::new(0);
+    let login = || {
+        asked_gh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        crate::ci_poll::GhLogin::Token(GH.to_owned())
+    };
+    let ask = super::pin_ask(&forge, &home, "github:O/private", &login).unwrap();
+    assert_eq!(ask.repo_id, 77);
+    assert_eq!(asked_gh.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        *forge.asked.lock().unwrap(),
+        [(
+            "https://api.github.com/repos/O/private".to_owned(),
+            Some(format!("Bearer {GH}"))
+        )]
+    );
+    let failed = || crate::ci_poll::GhLogin::Failed;
+    let e = super::pin_ask(&forge, &home, "github:O/private", &failed)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("`gh auth login`"), "{e}");
+    let wrong = || crate::ci_poll::GhLogin::Token("gho_another_login".to_owned());
+    let e = super::pin_ask(&forge, &home, "github:O/private", &wrong)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("not visible to gh's login"), "{e}");
+    assert!(!e.contains("gho_another_login"), "{e}");
+}
+
 /// `--set` makes one `GET /repos/<o>/<n>`, with the owner's token, and stores GitHub's numeric id;
 /// a rate-limited, a 404 and a 301 answer each refuse, naming no token, and nothing is pinned.
 #[test]
@@ -108,7 +177,7 @@ fn set_stores_the_repo_id_and_a_refused_lookup_stores_nothing() {
         200,
         r#"{"id": 4242, "full_name": "O/r"}"#,
     ));
-    let ask = super::pin_ask(&forge, &home, "github:O/r").unwrap();
+    let ask = super::pin_ask(&forge, &home, "github:O/r", &no_gh).unwrap();
     assert_eq!((ask.forge.as_str(), ask.repo_id), ("github:O/r", 4242));
     assert_eq!(
         *forge.asked.lock().unwrap(),
@@ -160,26 +229,27 @@ fn set_stores_the_repo_id_and_a_refused_lookup_stores_nothing() {
             "moved to https://api.github.com/repositories/4242: pin the new name",
         ),
     ] {
-        let e = super::pin_ask(&answering(answer), &home, "github:O/other")
+        let e = super::pin_ask(&answering(answer), &home, "github:O/other", &no_gh)
             .unwrap_err()
             .to_string();
         assert!(e.contains(says), "{e}");
         assert!(!e.contains("ghp_owner_secret"), "{e}");
     }
-    // Without a token the 404 says to install one.
+    // Without a token the 404 says to log gh in, or install one.
     let bare = tempfile::tempdir().unwrap();
     let e = super::pin_ask(
         &answering(crate::ci_poll::Answer::of(404, "{}")),
         bare.path(),
         "github:O/other",
+        &no_gh,
     )
     .unwrap_err()
     .to_string();
     assert!(
-        e.contains("private or missing: install ~/.jkb/github-tokens/o"),
+        e.contains("private or missing: log gh in on the host (`gh auth login`) or install ~/.jkb/github-tokens/o"),
         "{e}"
     );
-    assert!(super::pin_ask(&forge, &home, "github:o/r.git").is_err());
+    assert!(super::pin_ask(&forge, &home, "github:o/r.git", &no_gh).is_err());
     // Nothing more was pinned.
     let pin = db.read(|c| jkb_core::repo_forge::get(c, "other")).unwrap();
     assert_eq!(pin, None);

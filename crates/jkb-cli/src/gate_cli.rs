@@ -301,7 +301,8 @@ pub(crate) fn staging_ci_fetch(ops: &Ops<'_>, branch: &str) -> Result<()> {
 }
 
 /// What `jkb repo forge --set` sends: `repo.forge`'s pin, with GitHub's id for the repository
-/// looked up by `forge` with the owner's host token from `jkb_home` (unauthenticated without one).
+/// looked up by `forge` with the owner's host token from `jkb_home`, else the host's `gh` login
+/// from `login` ([`crate::ci_poll::owner_token`]), unauthenticated without either.
 ///
 /// # Errors
 /// A malformed forge id, or the lookup's refusal (a rate limit, a 404, a 301): nothing is pinned.
@@ -309,15 +310,16 @@ pub(crate) fn pin_ask(
     forge: &dyn crate::ci_poll::Forge,
     jkb_home: &Path,
     text: &str,
+    login: &crate::ci_poll::LoginReader<'_>,
 ) -> Result<jkb_api::ci_poll::ForgePinAsk> {
     let id = jkb_types::forge::ForgeId::parse(text).map_err(anyhow::Error::msg)?;
-    let token = crate::ci_poll::owner_token(jkb_home, id.owner());
+    let token = crate::ci_poll::owner_token(jkb_home, id.owner(), login);
     if let Some(w) = &token.warning {
         eprintln!("jkb: {w}");
     }
     let now = u64::try_from(jkb_core::mq::now_ms()).unwrap_or(0);
-    let repo_id = crate::ci_poll::lookup_repo_id(forge, &id, &token.token, now)
-        .map_err(anyhow::Error::msg)?;
+    let repo_id =
+        crate::ci_poll::lookup_repo_id(forge, &id, &token, now).map_err(anyhow::Error::msg)?;
     Ok(jkb_api::ci_poll::ForgePinAsk {
         forge: id.to_string(),
         repo_id,
@@ -353,7 +355,11 @@ pub(crate) fn repo_forge(
             }
             let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_owned()))
                 .join(".jkb");
-            let mut ask = pin_ask(&crate::ci_poll::Http::new(), &home, text)?;
+            let login = {
+                let home = home.clone();
+                move || crate::ci_poll::gh_login(&home)
+            };
+            let mut ask = pin_ask(&crate::ci_poll::Http::new(), &home, text, &login)?;
             ask.moved = moved;
             Request::RepoForge {
                 repo,

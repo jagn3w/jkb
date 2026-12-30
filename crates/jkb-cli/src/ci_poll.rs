@@ -36,9 +36,13 @@
 //! `retry-after`) marks the anonymous budget, or the owner's, limited until its reset, and reads as
 //! unknown.
 //!
-//! **The token** for owner `o` is `~/.jkb/github-tokens/<o>` ([`owner_token`]), read at each use, sent
-//! as `Authorization: Bearer` to `api.github.com/repos/<o>/…` only ([`auth_for`]), never on a redirect,
-//! and never in a log line, an answer or an error. API redirects are never followed: a 301 closes the
+//! **The token** for owner `o` is `~/.jkb/github-tokens/<o>` ([`owner_token`]); with no file for
+//! `o`, the shared `~/.jkb/github-token`; with neither, the host's `gh` login (`gh auth token`,
+//! [`gh_login`]), the operator's own, which lives on the host only and is never handed to the
+//! container. Each is read at each use, sent as `Authorization: Bearer` to
+//! `api.github.com/repos/<o>/…` only ([`auth_for`]), never on a redirect, and never in a log line, an
+//! answer or an error. A token file that is present always wins: an empty one keeps the owner
+//! anonymous, a refused one means no token, and neither falls through to `gh`. API redirects are never followed: a 301 closes the
 //! watch as moved. A job log's 302 is followed by hand, once, without `Authorization`, only to an
 //! `https` host in [`LOG_HOSTS`]. Every URL is built from the pin and numeric ids; a response's
 //! `jobs_url`, `html_url` and `url` are not read.
@@ -293,10 +297,13 @@ enum Failure {
 }
 
 impl Failure {
-    fn status(status: u16, path: &str, owner: &str, token: &Token) -> Self {
-        let hint = match (status, token) {
+    fn status(status: u16, path: &str, owner: &str, token: &OwnerToken) -> Self {
+        let hint = match (status, &token.token) {
             (404, _) => format!("; {}", not_found_hint(owner, token)),
             (401 | 403, Token::Refused) => format!("; {}", refused_hint()),
+            (401 | 403, Token::Read(_)) if token.source == TokenSource::GhLogin => {
+                "; gh's login was refused".to_owned()
+            }
             (401 | 403, Token::Read(_)) => format!("; {owner}'s token was refused"),
             _ => String::new(),
         };
@@ -350,19 +357,6 @@ pub(crate) enum Token {
 }
 
 impl Token {
-    /// The token at `path`, read now ([`jkb_core::nofollow::read_private`]).
-    fn at(path: &std::path::Path) -> Self {
-        match jkb_core::nofollow::read_private(path) {
-            Ok(None) => Self::Absent,
-            Err(_) => Self::Refused,
-            Ok(Some(bytes)) => match String::from_utf8(bytes) {
-                Err(_) => Self::Refused,
-                Ok(t) if t.trim().is_empty() => Self::Absent,
-                Ok(t) => Self::Read(t.trim().to_owned()),
-            },
-        }
-    }
-
     /// The token to send, when there is one.
     fn bearer(&self) -> Option<&str> {
         match self {
@@ -375,51 +369,245 @@ impl Token {
 /// Under the jkb home: one token file per forge owner, named for the owner in lower case.
 pub(crate) const OWNER_TOKENS_DIR: &str = "github-tokens";
 
+/// Where an [`OwnerToken`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TokenSource {
+    /// `~/.jkb/github-tokens/<owner>`: chosen for this owner.
+    OwnerFile,
+    /// The shared `~/.jkb/github-token`, used because the owner has no file at all.
+    SharedFile,
+    /// The host's `gh` login, used because neither file exists.
+    GhLogin,
+    /// No token.
+    None,
+}
+
 /// The token for one owner's repositories, as [`owner_token`] chose it.
 #[derive(Debug)]
 pub(crate) struct OwnerToken {
     /// What was read.
     pub(crate) token: Token,
-    /// Whether it is the fallback `~/.jkb/github-token`, used because the owner has no file at all.
-    pub(crate) fallback: bool,
-    /// That a token file was not used, said even when a request succeeds unauthenticated.
+    /// Where it came from. Anything but [`TokenSource::OwnerFile`] was not chosen for this owner, so
+    /// a 401 or 404 with it is retried once without it ([`Ask::answer`]).
+    pub(crate) source: TokenSource,
+    /// That a token was not used, said even when a request succeeds unauthenticated.
     pub(crate) warning: Option<String>,
 }
 
-/// The token for `owner`'s repositories: `<home>/github-tokens/<owner lowercased>`, read now under
-/// [`jkb_core::nofollow::read_private`]'s rule. The fallback `<home>/github-token` is read **only
-/// when the owner has no file at all**: an owner file that fails the rule, or is empty, means no
-/// token for that owner (and a warning for a refused one), never the fallback.
-pub(crate) fn owner_token(home: &std::path::Path, owner: &str) -> OwnerToken {
-    let file = home.join(OWNER_TOKENS_DIR).join(owner.to_ascii_lowercase());
-    let named = format!("~/.jkb/{OWNER_TOKENS_DIR}/{}", owner.to_ascii_lowercase());
-    let (token, fallback) = match jkb_core::nofollow::read_private(&file) {
-        Ok(None) => (Token::at(&home.join(TOKEN_FILE)), true),
-        Err(_) => (Token::Refused, false),
-        Ok(Some(bytes)) => (
-            match String::from_utf8(bytes) {
-                Err(_) => Token::Refused,
-                Ok(t) if t.trim().is_empty() => Token::Absent,
-                Ok(t) => Token::Read(t.trim().to_owned()),
-            },
-            false,
-        ),
-    };
-    let warning = matches!(token, Token::Refused).then(|| {
-        if fallback {
-            token_warning()
-        } else {
-            format!(
+/// A token file read under [`jkb_core::nofollow::read_private`]'s rule: `None` when there is no
+/// file at all, [`Token::Absent`] for an empty one.
+fn token_file(path: &std::path::Path) -> Option<Token> {
+    match jkb_core::nofollow::read_private(path) {
+        Ok(None) => None,
+        Err(_) => Some(Token::Refused),
+        Ok(Some(bytes)) => Some(match String::from_utf8(bytes) {
+            Err(_) => Token::Refused,
+            Ok(t) if t.trim().is_empty() => Token::Absent,
+            Ok(t) => Token::Read(t.trim().to_owned()),
+        }),
+    }
+}
+
+/// What reads the host's `gh` login for [`owner_token`]: [`gh_login`] on the host, a canned answer in
+/// tests.
+pub(crate) type LoginReader<'a> = dyn Fn() -> GhLogin + Send + Sync + 'a;
+
+/// The token for `owner`'s repositories, read now: `<home>/github-tokens/<owner lowercased>` under
+/// [`jkb_core::nofollow::read_private`]'s rule; **only when the owner has no file at all**, the
+/// shared `<home>/github-token`; and only when neither file exists, `login` (the host's `gh`
+/// login). A file that is present decides: an empty one means no token (the way to keep an owner
+/// anonymous), a refused one no token and a warning, and neither falls through. `gh` is never asked
+/// when a file applies.
+pub(crate) fn owner_token(
+    home: &std::path::Path,
+    owner: &str,
+    login: &LoginReader<'_>,
+) -> OwnerToken {
+    let lower = owner.to_ascii_lowercase();
+    let named = format!("~/.jkb/{OWNER_TOKENS_DIR}/{lower}");
+    let (token, source, warning) = match token_file(&home.join(OWNER_TOKENS_DIR).join(&lower)) {
+        Some(Token::Read(t)) => (Token::Read(t), TokenSource::OwnerFile, None),
+        Some(Token::Absent) => (Token::Absent, TokenSource::None, None),
+        Some(Token::Refused) => (
+            Token::Refused,
+            TokenSource::None,
+            Some(format!(
                 "the token at {named} was not used: it must be a regular file this user owns, \
                  mode 600 or stricter, with no symbolic link on its path; {owner}'s CI is read \
                  unauthenticated"
-            )
-        }
-    });
+            )),
+        ),
+        None => match token_file(&home.join(TOKEN_FILE)) {
+            Some(Token::Read(t)) => (Token::Read(t), TokenSource::SharedFile, None),
+            Some(Token::Absent) => (Token::Absent, TokenSource::None, None),
+            Some(Token::Refused) => (Token::Refused, TokenSource::None, Some(token_warning())),
+            None => match login() {
+                GhLogin::Token(t) => (Token::Read(t), TokenSource::GhLogin, None),
+                unused => (
+                    Token::Absent,
+                    TokenSource::None,
+                    Some(format!(
+                        "no token for {owner}: {}, and there is no ~/.jkb/{OWNER_TOKENS_DIR}/{lower} \
+                         or ~/.jkb/{TOKEN_FILE}; check `gh auth status` on the host; CI is read \
+                         unauthenticated",
+                        unused.why()
+                    )),
+                ),
+            },
+        },
+    };
     OwnerToken {
         token,
-        fallback,
+        source,
         warning,
+    }
+}
+
+/// Where `gh` may be on the host, in the order looked: Homebrew's on Apple silicon, then on Intel
+/// and `/usr/local` installs, then a distribution's. `PATH` is never searched: the `jkb serve`
+/// launchd agent has none worth the name, and a fixed list means no directory on a `PATH` can plant
+/// a `gh`.
+pub(crate) const GH_PROGRAMS: &[&str] =
+    &["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"];
+
+/// What `gh auth token` is run with and without: `gh`'s own host and repository selection, the
+/// enterprise tokens (which would point it at another host), and `GH_DEBUG`, which would have it
+/// print request detail. `GH_TOKEN`/`GITHUB_TOKEN` stay: they are the operator's own way to choose
+/// `gh`'s login.
+pub(crate) const GH_REMOVED_ENV: &[&str] = &[
+    "GH_HOST",
+    "GH_REPO",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GH_DEBUG",
+];
+
+/// How long `gh auth token` may take before it is stopped: a keychain prompt nobody answers must
+/// not stall a poll cycle.
+const GH_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The longest token taken from `gh`.
+const MAX_GH_TOKEN_BYTES: usize = 255;
+
+/// What asking the host's `gh` for its login gave. Its `Debug` never shows the token, and nothing
+/// `gh` printed is kept in any other variant.
+pub(crate) enum GhLogin {
+    /// No `gh` at any of [`GH_PROGRAMS`].
+    NotInstalled,
+    /// `gh` would not run, exited non-zero (not logged in), or ran past its deadline.
+    Failed,
+    /// `gh` printed something that is not a token.
+    Unusable,
+    /// The token.
+    Token(String),
+}
+
+impl GhLogin {
+    /// Why this is no token, for a warning: names no byte `gh` printed.
+    const fn why(&self) -> &'static str {
+        match self {
+            Self::NotInstalled => "gh is not installed on the host",
+            Self::Failed => "gh's login could not be read (not logged in, or it did not answer)",
+            Self::Unusable => "gh printed something that is not a token",
+            Self::Token(_) => "gh's login was read",
+        }
+    }
+}
+
+impl std::fmt::Debug for GhLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotInstalled => "NotInstalled",
+            Self::Failed => "Failed",
+            Self::Unusable => "Unusable",
+            Self::Token(_) => "Token(..)",
+        })
+    }
+}
+
+/// `gh auth token`'s output as a token: one trimmed line of at most [`MAX_GH_TOKEN_BYTES`] bytes
+/// of `[A-Za-z0-9_]`, else [`GhLogin::Unusable`].
+pub(crate) fn parse_login(bytes: &[u8]) -> GhLogin {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return GhLogin::Unusable;
+    };
+    let t = text.trim();
+    if t.is_empty()
+        || t.len() > MAX_GH_TOKEN_BYTES
+        || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return GhLogin::Unusable;
+    }
+    GhLogin::Token(t.to_owned())
+}
+
+/// The `gh auth token --hostname github.com` invocation, with `program` (an absolute path), run in
+/// the jkb home `jkb_home` (never a repository, so no repository config is read), with
+/// [`GH_REMOVED_ENV`] and the caller's repository selection
+/// ([`crate::gitrepo::scrub_repo_selection`]) removed, stdin null, stdout piped and stderr
+/// discarded. `gh` finds a repository through git, so an exported `GIT_DIR` would otherwise
+/// outrank the cwd here as it does for git.
+pub(crate) fn gh_cmd(program: &str, jkb_home: &std::path::Path) -> std::process::Command {
+    use std::process::Stdio;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(["auth", "token", "--hostname", "github.com"])
+        .current_dir(jkb_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::gitrepo::scrub_repo_selection(&mut cmd);
+    for var in GH_REMOVED_ENV {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+/// The host's `gh` login, asked now ([`gh_cmd`]) and given [`GH_DEADLINE`]; the child is killed
+/// and reaped past it. Read at each use, like the token files, so a `gh auth logout` takes effect at
+/// the next poll.
+pub(crate) fn gh_login(jkb_home: &std::path::Path) -> GhLogin {
+    let Some(program) = GH_PROGRAMS
+        .iter()
+        .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()))
+    else {
+        return GhLogin::NotInstalled;
+    };
+    let Ok(mut child) = gh_cmd(program, jkb_home).spawn() else {
+        return GhLogin::Failed;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return GhLogin::Failed;
+    };
+    // Read on a thread of its own, capped, so a full pipe cannot hold the child past the deadline.
+    let reader = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        let cap = u64::try_from(MAX_GH_TOKEN_BYTES).unwrap_or(u64::MAX) + 2;
+        let _ = (&mut stdout).take(cap).read_to_end(&mut buf);
+        buf
+    });
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = reader.join().unwrap_or_default();
+                return if status.success() {
+                    parse_login(&out)
+                } else {
+                    GhLogin::Failed
+                };
+            }
+            Ok(None) if started.elapsed() < GH_DEADLINE => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return GhLogin::Failed;
+            }
+        }
     }
 }
 
@@ -456,11 +644,12 @@ impl Ask<'_> {
     }
 
     /// One `GET`, charged to `bucket` when it goes without a token, and checked for a rate limit and
-    /// a 301 (never followed). The fallback token refused with 401 or 404 is retried once without
-    /// one, charged to the finishing bucket, and not at all when that bucket is spent.
+    /// a 301 (never followed). A token not chosen for this owner (the shared file's, or `gh`'s
+    /// login) refused with 401 or 404 is retried once without one, charged to the finishing bucket,
+    /// and not at all when that bucket is spent.
     fn answer(&self, url: &str, bucket: Bucket) -> std::result::Result<Answer, Failure> {
         let mut answer = self.once(url, bucket, self.token.token.bearer())?;
-        if self.token.fallback
+        if self.token.source != TokenSource::OwnerFile
             && !self.anonymous()
             && matches!(answer.status, 401 | 404)
             && self
@@ -520,7 +709,7 @@ impl Ask<'_> {
                 a.status,
                 path_of(url),
                 self.owner(),
-                &self.token.token,
+                self.token,
             ))
         }
     }
@@ -767,12 +956,7 @@ fn log_of(ask: &Ask<'_>, job: u64) -> std::result::Result<Option<String>, Failur
                 _ => Ok(None),
             }
         }
-        s @ 500..=599 => Err(Failure::status(
-            s,
-            path_of(&url),
-            ask.owner(),
-            &ask.token.token,
-        )),
+        s @ 500..=599 => Err(Failure::status(s, path_of(&url), ask.owner(), ask.token)),
         _ => Ok(None),
     }
 }
@@ -1124,12 +1308,14 @@ pub(crate) fn rate_limited(answer: &Answer, now_ms: u64) -> Option<u64> {
 }
 
 /// A 404's hint (§2): with a token, it may not cover the repository; without one, a private
-/// repository needs one.
-fn not_found_hint(owner: &str, token: &Token) -> String {
-    match token.bearer() {
-        Some(_) => format!("not found, or not covered by {owner}'s token"),
-        None => format!(
-            "private or missing: install ~/.jkb/{OWNER_TOKENS_DIR}/{}",
+/// repository needs `gh` logged in on the host, or a token file.
+fn not_found_hint(owner: &str, token: &OwnerToken) -> String {
+    match (token.token.bearer(), token.source) {
+        (Some(_), TokenSource::GhLogin) => "not found, or not visible to gh's login".to_owned(),
+        (Some(_), _) => format!("not found, or not covered by {owner}'s token"),
+        (None, _) => format!(
+            "private or missing: log gh in on the host (`gh auth login`) or install \
+             ~/.jkb/{OWNER_TOKENS_DIR}/{}",
             owner.to_ascii_lowercase()
         ),
     }
@@ -1144,7 +1330,7 @@ fn not_found_hint(owner: &str, token: &Token) -> String {
 pub(crate) fn lookup_repo_id(
     forge: &dyn Forge,
     id: &jkb_types::forge::ForgeId,
-    token: &Token,
+    token: &OwnerToken,
     now_ms: u64,
 ) -> std::result::Result<u64, String> {
     #[derive(Deserialize)]
@@ -1153,7 +1339,7 @@ pub(crate) fn lookup_repo_id(
     }
     let url = format!("{API}repos/{}/{}", id.owner(), id.name());
     let answer = forge
-        .get(&url, id.owner(), token.bearer())
+        .get(&url, id.owner(), token.token.bearer())
         .map_err(|_| format!("could not reach api.github.com to look up {id}"))?;
     if let Some(reset) = rate_limited(&answer, now_ms) {
         return Err(format!(
@@ -1277,6 +1463,8 @@ pub(crate) struct Poller {
     forge: Box<dyn Forge>,
     /// The jkb home: the token files are under it.
     home: PathBuf,
+    /// The host's `gh` login, asked when no token file applies ([`owner_token`]).
+    login: Box<LoginReader<'static>>,
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
     origin: OriginReader,
     clear: Clearer,
@@ -1286,7 +1474,8 @@ pub(crate) struct Poller {
 
 impl Poller {
     /// A poller asking `forge`, with the token files under the jkb home `home`, at the times `clock`
-    /// (ms) gives, reading origins from checkouts under `$HOME/repos`.
+    /// (ms) gives, reading origins from checkouts under `$HOME/repos`, and never `gh` (its login is
+    /// [`GhLogin::NotInstalled`]; [`Poller::host`] installs the host's).
     pub(crate) fn new(
         forge: Box<dyn Forge>,
         home: PathBuf,
@@ -1297,12 +1486,19 @@ impl Poller {
         Self {
             forge,
             home,
+            login: Box::new(|| GhLogin::NotInstalled),
             clock,
             origin: Box::new(move |db, repo| host_origin(db, repo, &repos)),
             clear: Box::new(clear_settle),
             memory: Mutex::new(Memory::default()),
             wake: Condvar::new(),
         }
+    }
+
+    /// The same poller, reading the `gh` login with `login`.
+    pub(crate) fn with_login(mut self, login: Box<LoginReader<'static>>) -> Self {
+        self.login = login;
+        self
     }
 
     /// The same poller, reading origins with `origin`.
@@ -1319,13 +1515,16 @@ impl Poller {
         self
     }
 
-    /// The host's: GitHub over HTTP, the token files under `jkb_home`, the wall clock.
+    /// The host's: GitHub over HTTP, the token files under `jkb_home` and then the host's `gh`
+    /// login ([`gh_login`]), the wall clock.
     pub(crate) fn host(jkb_home: &std::path::Path) -> Self {
+        let home = jkb_home.to_path_buf();
         Self::new(
             Box::new(Http::new()),
             jkb_home.to_path_buf(),
             Box::new(|| u64::try_from(jkb_core::mq::now_ms()).unwrap_or(0)),
         )
+        .with_login(Box::new(move || gh_login(&home)))
     }
 
     fn memory(&self) -> std::sync::MutexGuard<'_, Memory> {
@@ -1451,7 +1650,7 @@ impl Poller {
         }
         let origin = (self.origin)(db, &ask.repo)?;
         jkb_core::repo_forge::check_origin(&pin, origin.as_deref())?;
-        let token = owner_token(&self.home, pin.id().owner());
+        let token = owner_token(&self.home, pin.id().owner(), &*self.login);
         let anonymous = token.token.bearer().is_none();
         let key: Key = (ask.repo.clone(), commit.clone());
         let now = self.now();
@@ -1747,7 +1946,7 @@ impl Poller {
             self.close(key, generation, started, no_pin(repo));
             return Ok(());
         };
-        let token = owner_token(&self.home, pin.id().owner());
+        let token = owner_token(&self.home, pin.id().owner(), &*self.login);
         {
             let mut m = self.memory();
             if let Some(w) = m.watches.get_mut(key) {

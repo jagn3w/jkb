@@ -480,7 +480,7 @@ fn the_trunk_rules_say_whether_main_requires_ci() {
         forge.answer(RULES, status, rules);
         let (p, _) = poller(&forge, &dir, false);
         let pin = pin();
-        let token = super::owner_token(&home(&dir), "o");
+        let token = super::owner_token(&home(&dir), "o", &no_gh);
         let ask = Ask {
             poller: &p,
             pin: &pin,
@@ -624,8 +624,8 @@ fn live_a_real_run_is_read() {
         .unwrap()
         .expect("an origin");
     let id = jkb_types::forge::github_slug(&origin).expect("origin is on GitHub");
-    let token = super::owner_token(&home, id.owner());
-    let repo_id = super::lookup_repo_id(p.forge.as_ref(), &id, &token.token, now_ms()).unwrap();
+    let token = super::owner_token(&home, id.owner(), &|| super::gh_login(&home));
+    let repo_id = super::lookup_repo_id(p.forge.as_ref(), &id, &token, now_ms()).unwrap();
     let db = Db::open_in_memory().unwrap();
     let pinned = id.clone();
     let pin = db
@@ -843,7 +843,7 @@ fn a_sentinel_token_appears_in_no_output_on_any_path() {
             ("state answer", state.clone()),
             (
                 "poller",
-                format!("{:?}", super::owner_token(&home(&dir), "o")),
+                format!("{:?}", super::owner_token(&home(&dir), "o", &no_gh)),
             ),
             ("watch", format!("{:?}", p.watch_view("r", POST))),
             ("database", every_stored_text(&db)),
@@ -999,9 +999,10 @@ fn the_host_origin_is_read_only_from_a_mount_under_repos() {
     assert!(e.contains("no mount"), "{e}");
 }
 
-/// No token file is not a refused one: the poll is unauthenticated, and no warning says otherwise.
+/// No token file and no usable `gh` login: the poll is unauthenticated, and its warning names `gh
+/// auth status` on the host, not a refused file.
 #[test]
-fn no_token_file_gives_no_token_warning() {
+fn no_token_file_and_no_gh_login_warns_to_check_gh() {
     let dir = tempfile::tempdir().unwrap();
     let forge = Arc::new(Canned::default());
     forge.answer(RUNS, 200, &runs(&[]));
@@ -1009,7 +1010,294 @@ fn no_token_file_gives_no_token_warning() {
     let (p, clock) = poller(&forge, &dir, false);
     watch(&p, &db, POST, "coord").unwrap();
     tick(&p, &db, &clock, 1);
+    let warning = p.status("r", BR).token_warning.unwrap_or_default();
+    assert!(
+        warning.contains("`gh auth status` on the host") && warning.contains("unauthenticated"),
+        "{warning}"
+    );
+    assert!(!warning.contains("was not used"), "{warning}");
+    assert!(forge.asked.lock().unwrap().iter().all(|(_, t)| t.is_none()));
+}
+
+/// The pin's and the poller's `gh` login when a test has none: `gh` is never run by a test.
+fn no_gh() -> super::GhLogin {
+    super::GhLogin::NotInstalled
+}
+
+/// `gh` asked through a counter: how many times `owner_token` consulted it.
+fn counting_login(
+    login: fn() -> super::GhLogin,
+) -> (Arc<AtomicU64>, Box<super::LoginReader<'static>>) {
+    let n = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&n);
+    (
+        n,
+        Box::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            login()
+        }),
+    )
+}
+
+/// Write `contents` (no newline added) at `path`, mode `mode`.
+fn write_mode(path: &std::path::Path, contents: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, contents).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A token file as an [`owner_token`](super::owner_token) case lays it out.
+#[derive(Clone, Copy)]
+enum TokenFileIs {
+    Valid,
+    Refused,
+    Empty,
+    Absent,
+}
+
+/// One case of the token sources: the owner's file, the shared file, what `gh` answers, and the
+/// expected bearer, source and number of times `gh` is asked.
+struct SourceCase {
+    owner: TokenFileIs,
+    shared: TokenFileIs,
+    login: fn() -> super::GhLogin,
+    bearer: Option<&'static str>,
+    source: super::TokenSource,
+    asked: u64,
+}
+
+const GH_LOGIN_TOKEN: &str = "gho_from_gh";
+
+/// Lay `file` out at `path` holding `token`: mode 600, a refused mode 644, empty, or nothing.
+fn lay_out(file: TokenFileIs, path: &std::path::Path, token: &str) {
+    match file {
+        TokenFileIs::Valid => write_mode(path, &format!("{token}\n"), 0o600),
+        TokenFileIs::Refused => write_mode(path, &format!("{token}\n"), 0o644),
+        TokenFileIs::Empty => write_mode(path, "", 0o600),
+        TokenFileIs::Absent => {}
+    }
+}
+
+/// Run one [`SourceCase`] in a fresh home.
+fn check_source_case(i: usize, case: &SourceCase) {
+    let dir = tempfile::tempdir().unwrap();
+    let h = home(&dir);
+    lay_out(
+        case.owner,
+        &h.join(super::OWNER_TOKENS_DIR).join("o"),
+        "owner_t",
+    );
+    lay_out(case.shared, &h.join(super::TOKEN_FILE), "shared_t");
+    let (n, reader) = counting_login(case.login);
+    let got = super::owner_token(&h, "o", &*reader);
+    assert_eq!(got.token.bearer(), case.bearer, "case {i}");
+    assert_eq!(got.source, case.source, "case {i}");
+    assert_eq!(
+        n.load(Ordering::SeqCst),
+        case.asked,
+        "case {i}: gh consulted"
+    );
+    let refused = matches!(case.owner, TokenFileIs::Refused)
+        || matches!(
+            (case.owner, case.shared),
+            (TokenFileIs::Absent, TokenFileIs::Refused)
+        );
+    assert_eq!(
+        matches!(got.token, super::Token::Refused),
+        refused,
+        "case {i}"
+    );
+    assert!(!format!("{got:?}").contains(GH_LOGIN_TOKEN), "case {i}");
+}
+
+/// The order of sources: the owner's file (valid, refused or empty) decides, else the shared file,
+/// else `gh`'s login; `gh` is never asked while a file applies, and never falls in for a refused or
+/// empty one.
+#[test]
+fn owner_token_reads_the_files_first_and_gh_only_when_neither_exists() {
+    use super::{GhLogin, TokenSource};
+    use TokenFileIs::{Absent, Empty, Refused, Valid};
+    let gh = || GhLogin::Token(GH_LOGIN_TOKEN.to_owned());
+    let failed = || GhLogin::Failed;
+    let case = |owner, shared, login: fn() -> GhLogin, bearer, source, asked| SourceCase {
+        owner,
+        shared,
+        login,
+        bearer,
+        source,
+        asked,
+    };
+    let cases = [
+        case(Valid, Valid, gh, Some("owner_t"), TokenSource::OwnerFile, 0),
+        case(
+            Valid,
+            Absent,
+            gh,
+            Some("owner_t"),
+            TokenSource::OwnerFile,
+            0,
+        ),
+        case(Refused, Valid, gh, None, TokenSource::None, 0),
+        case(Refused, Absent, gh, None, TokenSource::None, 0),
+        case(Empty, Valid, gh, None, TokenSource::None, 0),
+        case(Empty, Absent, gh, None, TokenSource::None, 0),
+        case(
+            Absent,
+            Valid,
+            gh,
+            Some("shared_t"),
+            TokenSource::SharedFile,
+            0,
+        ),
+        case(Absent, Refused, gh, None, TokenSource::None, 0),
+        case(Absent, Empty, gh, None, TokenSource::None, 0),
+        case(
+            Absent,
+            Absent,
+            gh,
+            Some(GH_LOGIN_TOKEN),
+            TokenSource::GhLogin,
+            1,
+        ),
+        case(Absent, Absent, failed, None, TokenSource::None, 1),
+        case(Absent, Absent, no_gh, None, TokenSource::None, 1),
+    ];
+    for (i, c) in cases.iter().enumerate() {
+        check_source_case(i, c);
+    }
+}
+
+/// `gh auth token`'s output is a token only as one short line of `[A-Za-z0-9_]`; anything else is
+/// unusable, and no part of it shows in the answer's `Debug`.
+#[test]
+fn gh_s_output_is_a_token_only_as_one_short_word() {
+    use super::{parse_login, GhLogin};
+    assert!(matches!(parse_login(b"gho_abc123\n"), GhLogin::Token(t) if t == "gho_abc123"));
+    let long = "a".repeat(256);
+    for bad in [
+        &b"gho_abc\nsecond"[..],
+        b"gho abc",
+        long.as_bytes(),
+        b"",
+        b"  \n",
+        b"\xff\xfegho",
+        b"gho-abc",
+    ] {
+        let got = parse_login(bad);
+        assert!(matches!(got, GhLogin::Unusable), "{bad:?}: {got:?}");
+        assert_eq!(format!("{got:?}"), "Unusable");
+    }
+    assert_eq!(
+        format!("{:?}", GhLogin::Token("gho_secret_value".into())),
+        "Token(..)"
+    );
+}
+
+/// `gh auth token` runs by absolute path, in the jkb home, with gh's selection, the enterprise
+/// tokens and its debug output removed, and stderr discarded.
+#[test]
+fn gh_is_run_by_absolute_path_with_its_selection_removed() {
+    let home = std::path::Path::new("/jkb-home");
+    for program in super::GH_PROGRAMS {
+        assert!(program.starts_with('/'), "{program}");
+    }
+    let cmd = super::gh_cmd(super::GH_PROGRAMS[0], home);
+    assert_eq!(cmd.get_program(), "/opt/homebrew/bin/gh");
+    assert_eq!(
+        cmd.get_args().collect::<Vec<_>>(),
+        ["auth", "token", "--hostname", "github.com"]
+    );
+    assert_eq!(cmd.get_current_dir(), Some(home));
+    let mut removed: Vec<String> = cmd
+        .get_envs()
+        .filter(|(_, v)| v.is_none())
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .collect();
+    removed.sort();
+    let mut expected: Vec<String> = super::GH_REMOVED_ENV
+        .iter()
+        .chain(crate::gitrepo::REPO_SELECTION_VARS)
+        .map(|v| (*v).to_owned())
+        .collect();
+    expected.sort();
+    expected.dedup();
+    assert_eq!(removed, expected);
+    for var in [
+        "GH_DEBUG",
+        "GH_ENTERPRISE_TOKEN",
+        "GH_HOST",
+        "GH_REPO",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+    ] {
+        assert!(removed.iter().any(|r| r == var), "{var} is removed");
+    }
+    for keep in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        assert!(
+            !removed.iter().any(|r| r == keep),
+            "{keep} stays: it is the operator's way to choose gh's login"
+        );
+    }
+    let debug = format!("{cmd:?}");
+    assert!(debug.contains("auth") && debug.contains("token"), "{debug}");
+}
+
+/// A poll with `gh`'s login sends it only to `api.github.com/repos/<owner>/` URLs, and a 404 with it
+/// is retried once without it, as the shared file's is: it was not chosen for this owner.
+#[test]
+fn a_gh_login_goes_only_to_the_owner_s_api_urls_and_is_retried_anonymously() {
+    let dir = tempfile::tempdir().unwrap();
+    let forge = Arc::new(Canned {
+        refuse_tokens: true,
+        ..Canned::default()
+    });
+    forge.answer(RUNS, 200, &runs(&[]));
+    let db = landed_db(POST);
+    let (p, clock) = poller(&forge, &dir, false);
+    let (n, reader) = counting_login(|| super::GhLogin::Token(TOKEN.to_owned()));
+    let p = p.with_login(reader);
+    watch(&p, &db, POST, "coord").unwrap();
+    tick(&p, &db, &clock, 1);
+    let asked = forge.asked.lock().unwrap().clone();
+    assert!(n.load(Ordering::SeqCst) >= 1, "gh was asked");
+    assert!(
+        asked.iter().any(|(_, t)| t.as_deref() == Some(TOKEN)),
+        "{asked:?}"
+    );
+    for (url, t) in &asked {
+        if t.is_some() {
+            assert!(url.starts_with("https://api.github.com/repos/o/"), "{url}");
+        }
+    }
+    let runs_asked: Vec<_> = asked.iter().filter(|(u, _)| u == RUNS).cloned().collect();
+    assert_eq!(
+        runs_asked,
+        [
+            (RUNS.to_owned(), Some(TOKEN.to_owned())),
+            (RUNS.to_owned(), None)
+        ],
+        "one retry without gh's login"
+    );
     assert_eq!(p.status("r", BR).token_warning, None);
+}
+
+/// Live, on the host: with `gh` logged in, a private repository of the operator's pins with its
+/// login. Needs the network and `gh auth login`; name the repository in `JKB_LIVE_PRIVATE_REPO`
+/// (`github:<owner>/<name>`).
+#[test]
+#[ignore = "needs api.github.com and a logged-in gh on the host"]
+fn live_a_private_repo_pins_with_gh_s_login() {
+    let home = PathBuf::from(std::env::var("HOME").unwrap()).join(".jkb");
+    let repo = std::env::var("JKB_LIVE_PRIVATE_REPO").expect("JKB_LIVE_PRIVATE_REPO");
+    let login = {
+        let home = home.clone();
+        move || super::gh_login(&home)
+    };
+    let ask = crate::gate_cli::pin_ask(&super::Http::new(), &home, &repo, &login).unwrap();
+    assert!(ask.repo_id > 0);
 }
 
 /// The 40-digit commit numbered `n`.

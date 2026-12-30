@@ -5251,6 +5251,7 @@ mod tests {
         ("src/gitrepo.rs", "git_in"), // every_git_call_drops_the_callers_repository_selection
         ("src/gitrepo.rs", "fixture_git"), // the_test_fixtures_do_not_reach_another_repository
         ("src/pr.rs", "gh_cmd"),      // the_gh_spawn_does_not_inherit_a_repository_selection
+        ("src/ci_poll.rs", "gh_cmd"), // gh_is_run_by_absolute_path_with_its_selection_removed
         ("src/session.rs", "gate_cmd"), // the_gate_spawn_does_not_inherit_a_repository_selection
         ("src/check_cli.rs", "check_command"), // the_check_spawn_does_not_inherit_a_repository_selection
         ("src/archive.rs", "fixture_git"), // the_archive_fixture_does_not_reach_another_repository
