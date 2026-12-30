@@ -27,7 +27,7 @@ await esbuild.build({
   outfile: bundle,
   logLevel: "silent",
 });
-const { DaemonClient, readToken } = await import(bundle);
+const { DaemonClient, readToken, BUSY_RETRY_MS } = await import(bundle);
 
 /**
  * A stand-in `jkb serve`: answers with `handler`'s `[status, body]`, accepting only `token()`,
@@ -139,6 +139,69 @@ test("another error is not retried", async () => {
   const out = await client.op({ op: "mq.inspect", nope: 1 });
   assert.deepEqual(out, { ok: false, error: { code: "bad_request", message: "unknown field" } });
   assert.equal(d.seen.length, 1);
+});
+
+/** A daemon answering each request in turn from `answers`, the last one for the rest. */
+async function scripted(answers) {
+  let i = 0;
+  return daemon(() => answers[Math.min(i++, answers.length - 1)]);
+}
+
+const BUSY = [503, { code: "busy", message: "the daemon is at its read limit; retry" }];
+
+/** A sleep that waits for nothing and records what it was asked to wait. */
+function recordingSleep() {
+  const waits = [];
+  return { waits, sleep: async (ms) => void waits.push(ms) };
+}
+
+test("a busy answer is resent on the back-off schedule until it is answered", async () => {
+  const d = await scripted([BUSY, BUSY, [200, { result: "topics", topics: [] }]]);
+  const { waits, sleep } = recordingSleep();
+  const client = new DaemonClient({ url: d.url, tokenFile: tokenFile("tok"), sleep });
+  const out = await client.op({ op: "mq.inspect" });
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.equal(d.seen.length, 3);
+  assert.equal(waits.length, 2);
+  waits.forEach((w, i) => {
+    assert.ok(w >= BUSY_RETRY_MS[i] * 0.8 && w <= BUSY_RETRY_MS[i] * 1.2, `${w} near ${BUSY_RETRY_MS[i]}`);
+  });
+  assert.deepEqual([...BUSY_RETRY_MS], [250, 500, 1000, 2000]);
+});
+
+test("a busy that outlasts every resend is the answer, after four resends", async () => {
+  const d = await scripted([BUSY]);
+  const { waits, sleep } = recordingSleep();
+  const client = new DaemonClient({ url: d.url, tokenFile: tokenFile("tok"), sleep });
+  const out = await client.op({ op: "mq.inspect" });
+  assert.equal(out.ok, false);
+  assert.equal(out.error.code, "busy");
+  assert.equal(d.seen.length, 5);
+  assert.equal(waits.length, 4);
+});
+
+test("a busy is never resent past the call's own timeout", async () => {
+  const d = await scripted([BUSY]);
+  const { waits, sleep } = recordingSleep();
+  const client = new DaemonClient({ url: d.url, tokenFile: tokenFile("tok"), sleep, timeoutMs: 600 });
+  const out = await client.op({ op: "mq.inspect" });
+  assert.equal(out.error.code, "busy");
+  assert.ok(waits.reduce((a, b) => a + b, 0) < 600, `${waits}`);
+  assert.ok(d.seen.length < 5, `${d.seen.length} fetches`);
+});
+
+test("a long-poll and any other refusal are sent once", async () => {
+  const busy = await scripted([BUSY]);
+  const { waits, sleep } = recordingSleep();
+  const client = new DaemonClient({ url: busy.url, tokenFile: tokenFile("tok"), sleep });
+  const polled = await client.op({ op: "mq.poll", topic: "t", group: "g", max: 1 }, { waitMs: 10 });
+  assert.equal(polled.error.code, "busy");
+  assert.equal(busy.seen.length, 1, "a long-poll's feed loop re-polls; the client does not");
+  const late = await scripted([[503, { code: "read_timeout", message: "stopped" }]]);
+  const other = new DaemonClient({ url: late.url, tokenFile: tokenFile("tok"), sleep });
+  assert.equal((await other.op({ op: "mq.inspect" })).error.code, "read_timeout");
+  assert.equal(late.seen.length, 1);
+  assert.equal(waits.length, 0);
 });
 
 test("an oversized body is refused before it is sent", async () => {

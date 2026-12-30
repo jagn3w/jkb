@@ -71,8 +71,9 @@ pub struct ServeConfig {
     /// on the reader connection, so a burst of them otherwise held every op permit while queued and a
     /// hook's write was refused `busy`.
     pub max_reads: usize,
-    /// Concurrent reads on EACH heavy lane (`Request::read_lane` is `Summary`, `Board` or `History`:
-    /// `session.summary`, `task.board`, `timeline.*` and `trace.*`) — each lane's own budget, in place
+    /// Concurrent reads on EACH heavy lane (`Request::read_lane` is `Summary`, `Board`, `History` or
+    /// `Designs`: `session.summary`, `task.board`, `timeline.*` and `trace.*`, and `design.list` with
+    /// `review`) — each lane's own budget, in place
     /// of a read permit. A lane's reads run one at a time on its connection, so a burst of a polling
     /// client's summaries is refused `busy` past this rather than using up the agent reads' permits or
     /// another heavy lane's: with one budget shared, four queued summaries refused the board.
@@ -239,6 +240,8 @@ pub struct ReadLanes {
     pub board: Db,
     /// The history lane's (`jkb_api::ReadLane::History`).
     pub history: Db,
+    /// The designs lane's (`jkb_api::ReadLane::Designs`).
+    pub designs: Db,
     /// Admission's: the grants, a token's principal, the schema version.
     pub control: Db,
 }
@@ -314,6 +317,7 @@ impl Handle {
                 summary: backend.lane(ReadLane::Summary).clone(),
                 board: backend.lane(ReadLane::Board).clone(),
                 history: backend.lane(ReadLane::History).clone(),
+                designs: backend.lane(ReadLane::Designs).clone(),
                 control: backend.control().clone(),
             }),
             Serving::Failed { .. } => None,
@@ -365,8 +369,8 @@ struct State {
     polls: Arc<Semaphore>,
     reads: Arc<Semaphore>,
     /// Each heavy lane's permits ([`ServeConfig::max_lane_reads`]), in [`ReadLane`]'s order past the
-    /// agent's: summary, board, history.
-    lane_reads: [Arc<Semaphore>; 3],
+    /// agent's: summary, board, history, designs.
+    lane_reads: [Arc<Semaphore>; 4],
     /// Each read lane's time budget, for a backend built on a re-open.
     time_budgets: jkb_api::TimeBudgets,
     ingests: Arc<Semaphore>,
@@ -504,8 +508,8 @@ fn backend_for(
     if let Some(hook) = &hooks.land_scan {
         backend = backend.with_land_scan(hook.clone());
     }
-    // Five read-only connections, each with its own thread: the agent reads, one per heavy kind of
-    // whole-picture read (`ReadLane::Summary`, `Board`, `History`), and the daemon's own admission
+    // Six read-only connections, each with its own thread: the agent reads, one per heavy kind of
+    // whole-picture read (`ReadLane::Summary`, `Board`, `History`, `Designs`), and the daemon's own admission
     // reads (the grants, a token's principal, the schema version), so no read queues behind a long one
     // of another kind. Measured 2026-12-24 (`serve-ops.log`): with one reader, `session.summary` held
     // it 9-28 s under a land run's load, and every fresh role token's first call timed out behind it in
@@ -695,7 +699,7 @@ fn start(source: Source, cfg: &ServeConfig) -> Result<Handle, ServeError> {
         ops: Arc::new(Semaphore::new(cfg.max_ops)),
         polls: Arc::new(Semaphore::new(cfg.max_polls)),
         reads: Arc::clone(&reads),
-        lane_reads: [(); 3].map(|()| Arc::new(Semaphore::new(cfg.max_lane_reads))),
+        lane_reads: [(); 4].map(|()| Arc::new(Semaphore::new(cfg.max_lane_reads))),
         time_budgets: cfg.time_budgets,
         ingests: Arc::clone(&ingests),
         read_budget_bytes: cfg.read_budget_bytes,
@@ -855,7 +859,7 @@ fn spawn_watchdog(state: Weak<State>, after: Duration, every: Duration) {
 fn lane_threads<'a>(
     backend: &'a LocalBackend,
     db: &'a Db,
-) -> [(crate::telemetry::Thread, &'a Db); 6] {
+) -> [(crate::telemetry::Thread, &'a Db); 7] {
     use crate::telemetry::Thread;
     Thread::ALL.map(|thread| {
         let lane = match thread {
@@ -864,6 +868,7 @@ fn lane_threads<'a>(
             Thread::Summary => backend.lane(ReadLane::Summary),
             Thread::Board => backend.lane(ReadLane::Board),
             Thread::History => backend.lane(ReadLane::History),
+            Thread::Designs => backend.lane(ReadLane::Designs),
             Thread::Control => backend.control(),
         };
         (thread, lane)
@@ -871,14 +876,15 @@ fn lane_threads<'a>(
 }
 
 /// What each of the daemon's database threads is doing — the writer, the agent reader, the
-/// summary, board and history readers and the control connection, in [`Thread::ALL`]'s order — each
+/// summary, board, history and designs readers and the control connection, in [`Thread::ALL`]'s
+/// order — each
 /// read once: a lane whose connection would not open is served on another's thread
 /// ([`backend_for`]), so it has no snapshot of its own and no watchdog of its own.
 ///
 /// [`Thread::ALL`]: crate::telemetry::Thread::ALL
-fn lane_snapshots(backend: &LocalBackend, db: &Db) -> [Option<jkb_core::activity::Snapshot>; 6] {
+fn lane_snapshots(backend: &LocalBackend, db: &Db) -> [Option<jkb_core::activity::Snapshot>; 7] {
     let lanes = lane_threads(backend, db);
-    let mut out = [None; 6];
+    let mut out = [None; 7];
     for (i, (_, lane)) in lanes.iter().enumerate() {
         let shared = lanes[..i]
             .iter()
@@ -2098,6 +2104,7 @@ fn permit_for<'s>(
             let (permits, what) = match request.read_lane() {
                 Some(ReadLane::Summary) => (&state.lane_reads[0], "session.summary"),
                 Some(ReadLane::Board) => (&state.lane_reads[1], "task.board"),
+                Some(ReadLane::Designs) => (&state.lane_reads[3], "design.list review"),
                 _ => (&state.lane_reads[2], "timeline.*, trace.*"),
             };
             let Ok(lane_permit) = Arc::clone(permits).try_acquire_owned() else {

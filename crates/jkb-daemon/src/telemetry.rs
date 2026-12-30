@@ -271,18 +271,21 @@ pub(crate) enum Thread {
     Board,
     /// The history lane's (`timeline.*`, `trace.*`).
     History,
+    /// The designs lane's (`design.list` with `review`).
+    Designs,
     /// The daemon's own admission reads (the grants, a token's principal, the schema version).
     Control,
 }
 
 impl Thread {
     /// Every thread a watchdog watches, in the order [`crate::server`] snapshots them.
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Writer,
         Self::Reader,
         Self::Summary,
         Self::Board,
         Self::History,
+        Self::Designs,
         Self::Control,
     ];
 
@@ -293,6 +296,7 @@ impl Thread {
             Self::Summary => "summary",
             Self::Board => "board",
             Self::History => "history",
+            Self::Designs => "designs",
             Self::Control => "control",
         }
     }
@@ -534,6 +538,7 @@ mod tests {
             (Thread::Summary, "summary"),
             (Thread::Board, "board"),
             (Thread::History, "history"),
+            (Thread::Designs, "designs"),
         ] {
             let mut w = Watchdog::new(thread, Duration::from_secs(5));
             let lines = w.observe(snap(1, Some(6), "task.board", 0), Instant::now());

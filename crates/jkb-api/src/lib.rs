@@ -3042,11 +3042,20 @@ pub enum ReadLane {
     Board,
     /// `timeline.*` and `trace.*`, opened from the same overlay, sharing one connection.
     History,
+    /// `design.list` with `review`, the Design tab's sidebar review bars, which read every design's
+    /// document: on its own connection. The plain listing stays on [`ReadLane::Agent`].
+    Designs,
 }
 
 impl ReadLane {
     /// Every lane, the agent's first.
-    pub const ALL: [Self; 4] = [Self::Agent, Self::Summary, Self::Board, Self::History];
+    pub const ALL: [Self; 5] = [
+        Self::Agent,
+        Self::Summary,
+        Self::Board,
+        Self::History,
+        Self::Designs,
+    ];
 
     /// The lane's name, as `jkb serve`'s op log and its busy and stall messages say it.
     #[must_use]
@@ -3056,6 +3065,7 @@ impl ReadLane {
             Self::Summary => "summary",
             Self::Board => "board",
             Self::History => "history",
+            Self::Designs => "designs",
         }
     }
 
@@ -3075,7 +3085,7 @@ impl ReadLane {
     pub const fn time_budget(self) -> Duration {
         match self {
             Self::Agent => Duration::from_secs(25),
-            Self::Summary | Self::Board | Self::History => Duration::from_secs(15),
+            Self::Summary | Self::Board | Self::History | Self::Designs => Duration::from_secs(15),
         }
     }
 }
@@ -3091,6 +3101,8 @@ pub struct TimeBudgets {
     pub board: Duration,
     /// [`ReadLane::History`]'s.
     pub history: Duration,
+    /// [`ReadLane::Designs`]'s.
+    pub designs: Duration,
 }
 
 impl TimeBudgets {
@@ -3100,6 +3112,7 @@ impl TimeBudgets {
         summary: ReadLane::Summary.time_budget(),
         board: ReadLane::Board.time_budget(),
         history: ReadLane::History.time_budget(),
+        designs: ReadLane::Designs.time_budget(),
     };
 
     /// `lane`'s budget.
@@ -3110,6 +3123,7 @@ impl TimeBudgets {
             ReadLane::Summary => self.summary,
             ReadLane::Board => self.board,
             ReadLane::History => self.history,
+            ReadLane::Designs => self.designs,
         }
     }
 }
@@ -3622,8 +3636,9 @@ impl Request {
         self.read_lane().is_some()
     }
 
-    /// Which read lane serves this op: [`ReadLane::Summary`], [`ReadLane::Board`] or
-    /// [`ReadLane::History`] for the polling clients' whole-picture reads, one lane per heavy kind,
+    /// Which read lane serves this op: [`ReadLane::Summary`], [`ReadLane::Board`],
+    /// [`ReadLane::History`] or [`ReadLane::Designs`] for the polling clients' whole-picture reads,
+    /// one lane per heavy kind (`design.list` by its `review` flag),
     /// [`ReadLane::Agent`] for the rest of the agent read set ([`Request::is_agent_read`]), `None` for
     /// an op served on the writer — the one place that says so. [`LocalBackend`] serves each lane on its
     /// own connection under its own time budget, and `jkb serve` gives each its own permits.
@@ -3644,6 +3659,8 @@ impl Request {
             Self::DesignPrompt { ask } if ask.takes_over() => None,
             Self::SessionSummary { .. } => Some(ReadLane::Summary),
             Self::TaskBoard { .. } => Some(ReadLane::Board),
+            // The sidebar's review bars read every design's document; the plain listing does not.
+            Self::DesignList { review: true, .. } => Some(ReadLane::Designs),
             Self::TimelineSessions {}
             | Self::TimelineSession { .. }
             | Self::TimelineTask { .. }
@@ -5680,11 +5697,13 @@ pub struct LocalBackend {
     /// Where the read set (`kb.*`, `task.ready`/`show`/`subtasks`) is served: `db` unless
     /// [`LocalBackend::with_reader`] gave it a connection of its own.
     reads: Db,
-    /// Where the heavy lanes ([`ReadLane::Summary`], [`ReadLane::Board`], [`ReadLane::History`]) are
-    /// served: each on `reads` unless [`LocalBackend::with_lane`] gave it a connection of its own.
+    /// Where the heavy lanes ([`ReadLane::Summary`], [`ReadLane::Board`], [`ReadLane::History`],
+    /// [`ReadLane::Designs`]) are served: each on `reads` unless [`LocalBackend::with_lane`] gave it
+    /// a connection of its own.
     summary: Option<Db>,
     board: Option<Db>,
     history: Option<Db>,
+    designs: Option<Db>,
     /// How long one op on each lane may run before its read is stopped ([`TimeBudgets`]); unlimited
     /// unless [`LocalBackend::with_time_budgets`] set them.
     time_budgets: Option<TimeBudgets>,
@@ -5752,6 +5771,7 @@ impl LocalBackend {
             summary: None,
             board: None,
             history: None,
+            designs: None,
             time_budgets: None,
             control: None,
             db,
@@ -5934,6 +5954,7 @@ impl LocalBackend {
             ReadLane::Summary => self.summary = Some(reader),
             ReadLane::Board => self.board = Some(reader),
             ReadLane::History => self.history = Some(reader),
+            ReadLane::Designs => self.designs = Some(reader),
         }
         self
     }
@@ -5947,6 +5968,7 @@ impl LocalBackend {
             ReadLane::Summary => self.summary.as_ref(),
             ReadLane::Board => self.board.as_ref(),
             ReadLane::History => self.history.as_ref(),
+            ReadLane::Designs => self.designs.as_ref(),
         };
         own.unwrap_or(&self.reads)
     }

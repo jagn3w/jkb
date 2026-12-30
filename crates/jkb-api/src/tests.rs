@@ -2621,10 +2621,25 @@ const HEAVY: [(crate::ReadLane, &[&str]); 3] = [
     (crate::ReadLane::History, HISTORY),
 ];
 
+/// The lane `request` is stated to be served on: [`crate::ReadLane::Designs`] for `design.list`
+/// with `review` (classed by its flag, not its name), else its op's [`HEAVY`] lane, else the agent
+/// lane for the read set.
+fn stated_lane(request: &Request) -> Option<crate::ReadLane> {
+    if matches!(request, Request::DesignList { review: true, .. }) {
+        return Some(crate::ReadLane::Designs);
+    }
+    let op = request.op();
+    HEAVY
+        .iter()
+        .find(|(_, ops)| ops.contains(&op))
+        .map(|(lane, _)| *lane)
+        .or_else(|| READS.contains(&op).then_some(crate::ReadLane::Agent))
+}
+
 /// A backend with every read lane on a connection of its own.
 fn laned(db: &Db) -> LocalBackend {
     let mut b = LocalBackend::new(db.clone()).with_reader(db.reader().unwrap());
-    for (lane, _) in HEAVY {
+    for lane in crate::ReadLane::ALL.into_iter().filter(|l| l.is_heavy()) {
         b = b.with_lane(lane, db.reader().unwrap());
     }
     b.with_control(db.reader().unwrap())
@@ -2638,7 +2653,7 @@ fn every_op_is_served_on_the_connection_its_class_names() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(dir.path().join("jkb.db")).unwrap();
     let b = laned(&db);
-    let heavy = |op: &str| HEAVY.iter().any(|(_, ops)| ops.contains(&op));
+    let heavy = |r: &Request| stated_lane(r).is_some_and(crate::ReadLane::is_heavy);
     for (lane, ops) in HEAVY {
         assert!(
             ops.iter().all(|op| READS.contains(op)),
@@ -2666,14 +2681,9 @@ fn every_op_is_served_on_the_connection_its_class_names() {
             READS.contains(&op),
             "{op} is classed wrongly"
         );
-        let stated = HEAVY
-            .iter()
-            .find(|(_, ops)| ops.contains(&op))
-            .map(|(lane, _)| *lane)
-            .or_else(|| READS.contains(&op).then_some(crate::ReadLane::Agent));
         assert_eq!(
             request.read_lane(),
-            stated,
+            stated_lane(&request),
             "{op} is in the wrong read lane"
         );
     }
@@ -2690,7 +2700,7 @@ fn every_op_is_served_on_the_connection_its_class_names() {
     // So does every heavy read: the agent reader is not its lane.
     for request in samples()
         .into_iter()
-        .filter(|r| !READS.contains(&r.op()) || heavy(r.op()))
+        .filter(|r| !READS.contains(&r.op()) || heavy(r))
     {
         let op = request.op();
         let reader = Held::hold(&b.reads);
@@ -2700,8 +2710,11 @@ fn every_op_is_served_on_the_connection_its_class_names() {
 
     // And with each heavy lane held — a summary under load — every op outside that lane, on the
     // writer, the agent reader or another heavy lane, still answers before it is let go.
-    for (lane, ops) in HEAVY {
-        for request in samples().into_iter().filter(|r| !ops.contains(&r.op())) {
+    for lane in crate::ReadLane::ALL.into_iter().filter(|l| l.is_heavy()) {
+        for request in samples()
+            .into_iter()
+            .filter(|r| stated_lane(r) != Some(lane))
+        {
             let op = request.op();
             let held = Held::hold(b.lane(lane));
             let _ = b.call(request);
@@ -2758,6 +2771,23 @@ fn a_stopped_read_maps_to_read_timeout() {
         serde_json::to_value(ErrorCode::ReadTimeout).unwrap(),
         json!("read_timeout")
     );
+}
+
+/// `design.list` is classed by its `review` flag: the review bars read every design's document, so
+/// they go on a lane of their own, and the plain listing stays an agent read. Every lane's name
+/// round-trips through `ReadLane::ALL`.
+#[test]
+fn design_list_with_review_is_served_on_the_designs_lane() {
+    let list = |review: bool| Request::DesignList {
+        repo: None,
+        review,
+        retired: false,
+    };
+    assert_eq!(list(true).read_lane(), Some(crate::ReadLane::Designs));
+    assert_eq!(list(false).read_lane(), Some(crate::ReadLane::Agent));
+    assert!(crate::ReadLane::Designs.is_heavy());
+    let names: Vec<&str> = crate::ReadLane::ALL.iter().map(|l| l.name()).collect();
+    assert_eq!(names, ["agent", "summary", "board", "history", "designs"]);
 }
 
 /// Each lane's serve budget sits under the clients' own 30 s, so a client hears the typed error

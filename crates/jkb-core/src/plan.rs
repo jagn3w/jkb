@@ -1520,6 +1520,46 @@ pub fn open_tasks_of_step(conn: &Connection, step: ItemId) -> Result<usize> {
     Ok(usize::try_from(n).unwrap_or(0))
 }
 
+/// How many non-terminal tasks design `design` holds: its one-offs and the tasks under its plans'
+/// steps, subtasks included, depth first through tasks as [`list`] lists them, and never a nested
+/// child design's. [`Plans::open_tasks`] in one `COUNT`, without building a plan view: what the
+/// design list's review bars read per design. Archived plans are counted too; they hold only
+/// terminal tasks, so the number is the one `list(design, false)` gives.
+///
+/// # Errors
+/// A database error.
+pub fn open_task_count(conn: &Connection, design: ItemId) -> Result<u64> {
+    let n: i64 = conn
+        .prepare_cached(concat!(
+            "WITH RECURSIVE
+               roots(id) AS (
+                 SELECT c.child_item_id FROM containment c
+                   JOIN items t ON t.id = c.child_item_id AND t.kind = 'task'
+                  WHERE c.parent_item_id = ?1
+                 UNION
+                 SELECT c3.child_item_id FROM containment c1
+                   JOIN items p ON p.id = c1.child_item_id AND p.kind = ?2
+                   JOIN containment c2 ON c2.parent_item_id = p.id
+                   JOIN items s ON s.id = c2.child_item_id AND s.kind = ?3
+                   JOIN containment c3 ON c3.parent_item_id = s.id
+                   JOIN items t ON t.id = c3.child_item_id AND t.kind = 'task'
+                  WHERE c1.parent_item_id = ?1
+               ),
+               below(id, depth) AS (
+                 SELECT id, 0 FROM roots
+                 UNION
+                 SELECT c.child_item_id, b.depth + 1 FROM containment c
+                   JOIN below b ON c.parent_item_id = b.id
+                   JOIN items t ON t.id = c.child_item_id AND t.kind = 'task'
+                  WHERE b.depth < 64
+               )
+             SELECT COUNT(DISTINCT b.id) FROM below b JOIN items i ON i.id = b.id WHERE ",
+            jkb_types::sql_not_terminal!("i.status")
+        ))?
+        .query_row(params![design.get(), PLAN_KIND, STEP_KIND], |r| r.get(0))?;
+    Ok(u64::try_from(n).unwrap_or(0))
+}
+
 /// **The one rule** of the step cap, behind `task::create` and `task::move_under`: may a task be
 /// filed directly under `parent`? Only a plan step is judged — a task parent makes a subtask, and a
 /// repo's triage step ([`is_triage_step_uid`]) is the operator's to empty — and only once it holds

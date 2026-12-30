@@ -5431,3 +5431,190 @@ fn without_work_a_staged_span_reads_approved_and_no_namespace_maps_into_a_design
     })
     .unwrap();
 }
+
+// ---- the design list's review counts -----------------------------------------------------------
+
+/// `review_counts` is `read(..).state_counts()` without the rest of `read`.
+fn counts_agree(db: &Db, uid: &str) {
+    let u = uid.to_owned();
+    let cheap = db.read(move |c| review_counts(c, &u)).unwrap();
+    assert_eq!(cheap, cat(db, uid).state_counts(), "{uid}");
+}
+
+/// The cheap counts agree with the full read's for a design with no spans.
+#[test]
+fn review_counts_agree_with_the_full_read_with_no_spans() {
+    let db = db();
+    let bare = create(&db, "Loose text only, no spans.");
+    counts_agree(&db, &bare);
+}
+
+/// The cheap counts agree with the full read's over uncovered text, approved, staged, implemented,
+/// a demoted span and a pending change of added and removed words.
+#[test]
+fn review_counts_agree_with_the_full_read_in_every_state() {
+    let db = db();
+
+    let uid = create(
+        &db,
+        "Alpha one. Beta two. Gamma three. Delta four. Epsilon five.",
+    );
+    let alpha = span(&db, &uid, "Alpha one.", Reviewer::Operator).unwrap();
+    let beta = span(&db, &uid, "Beta two.", Reviewer::Operator).unwrap();
+    let gamma = span(&db, &uid, "Gamma three.", Reviewer::Operator).unwrap();
+    let delta = span(&db, &uid, "Delta four.", Reviewer::Operator).unwrap();
+    for s in [&alpha, &beta, &gamma, &delta] {
+        approve_as(&db, s, Approver::Operator).unwrap();
+    }
+    counts_agree(&db, &uid);
+    let plan = new_plan(&db, &uid, &["stage", "build"]).unwrap();
+    stage_into(&db, &beta, &plan.steps[0].uid).unwrap();
+    stage_into(&db, &gamma, &plan.steps[1].uid).unwrap();
+    let open = task_under(&db, step_id(&db, &plan.steps[0].uid), "task:open");
+    let built = task_under(&db, step_id(&db, &plan.steps[1].uid), "task:built");
+    set_status(&db, built, TaskStatus::Done);
+    let _ = open;
+    assert_eq!(view_of(&db, &uid, &gamma).state, SpanState::Implemented);
+    counts_agree(&db, &uid);
+    // Demoted: its anchors moved off its approved words, onto the uncovered "Epsilon".
+    let written = reanchor(&db, &uid, &delta, 46, 53).unwrap();
+    assert_eq!(written.demoted, vec![delta.clone()]);
+    counts_agree(&db, &uid);
+    // A pending change: removed and added words inside an approved span.
+    edit_at(&db, &uid, &token(&db, &uid), replace("one", "uno")).unwrap();
+    assert!(!changes_of(&db, &uid, &alpha).is_empty());
+    counts_agree(&db, &uid);
+}
+
+/// The cheap counts agree with the full read's over a move between two approved spans, and an
+/// approved span emptied (its pending removal).
+#[test]
+fn review_counts_agree_with_the_full_read_over_a_move_and_an_emptied_span() {
+    let db = db();
+    let moved = create(&db, "Alpha beta. Gamma delta.");
+    let x = span(&db, &moved, "Alpha beta.", Reviewer::Operator).unwrap();
+    let y = span(&db, &moved, "Gamma delta.", Reviewer::Operator).unwrap();
+    approve_as(&db, &x, Approver::Operator).unwrap();
+    approve_as(&db, &y, Approver::Operator).unwrap();
+    let peer = peer_of(&db, &moved);
+    let ((), u) = peer
+        .change(|txn, body, _| {
+            body.remove_range(txn, 5, 5);
+            body.insert(txn, 12, " beta");
+            Ok(())
+        })
+        .unwrap();
+    apply_bytes(&db, &moved, u.unwrap()).unwrap();
+    assert!(one_change(&db, &moved, &x).moved.is_some());
+    counts_agree(&db, &moved);
+
+    // An approved span emptied: its pending removal.
+    let emptied = create(&db, "Keep. Drop this. End.");
+    let s = span(&db, &emptied, "Drop this.", Reviewer::Operator).unwrap();
+    approve_as(&db, &s, Approver::Operator).unwrap();
+    edit_at(
+        &db,
+        &emptied,
+        &token(&db, &emptied),
+        replace("Drop this. ", ""),
+    )
+    .unwrap();
+    assert_eq!(
+        view_of(&db, &emptied, &s).start,
+        view_of(&db, &emptied, &s).end
+    );
+    counts_agree(&db, &emptied);
+}
+
+/// `open_task_count` is `plan::list(.., false).open_tasks()` in one query: one-offs and their
+/// subtasks, planned tasks and theirs, an archived plan, a cancelled task, and never a nested child
+/// design's tasks.
+#[test]
+fn open_task_count_agrees_with_the_plan_listing() {
+    let db = db();
+    let parent = create_in(&db, "jkb", "Parent", "Parent text.");
+    let child = create_in(&db, "jkb", "Child", "Child text.");
+    nest_under(&db, &child, &parent).unwrap();
+    let agree = |uid: &str| {
+        let u = uid.to_owned();
+        let (cheap, full) = db
+            .read(move |c| {
+                let id = design_id(c, &u)?;
+                Ok((
+                    plan::open_task_count(c, id)?,
+                    plan::list(c, &u, false)?.open_tasks(),
+                ))
+            })
+            .unwrap();
+        assert_eq!(cheap, full, "{uid}");
+        cheap
+    };
+    assert_eq!(agree(&parent), 0);
+
+    let design = step_id(&db, &parent);
+    let one_off = task_under(&db, design, "task:one-off");
+    task_under(&db, one_off, "task:one-off-sub");
+    let p = new_plan(&db, &parent, &["first", "second"]).unwrap();
+    let first = task_under(&db, step_id(&db, &p.steps[0].uid), "task:first");
+    task_under(&db, first, "task:first-sub");
+    let gone = task_under(&db, step_id(&db, &p.steps[1].uid), "task:gone");
+    set_status(&db, gone, TaskStatus::Cancelled);
+    let done = task_under(&db, step_id(&db, &p.steps[1].uid), "task:done");
+    set_status(&db, done, TaskStatus::Done);
+    // An archived plan: every task under it terminal.
+    let old = new_plan(&db, &parent, &["old"]).unwrap();
+    let finished = task_under(&db, step_id(&db, &old.steps[0].uid), "task:finished");
+    set_status(&db, finished, TaskStatus::Done);
+    assert_eq!(
+        plans_of(&db, &parent, false).hidden,
+        1,
+        "the old plan is archived"
+    );
+    // The nested child's tasks are its own.
+    let cp = new_plan(&db, &child, &["child step"]).unwrap();
+    task_under(&db, step_id(&db, &cp.steps[0].uid), "task:child-own");
+    task_under(&db, step_id(&db, &child), "task:child-one-off");
+
+    assert_eq!(
+        agree(&parent),
+        4,
+        "one-off, its subtask, first, its subtask"
+    );
+    assert_eq!(agree(&child), 2);
+}
+
+/// The design list's review bars cost one document load per design and never the pending-change
+/// derivation: the full `read` they once built per design loaded it three times over.
+#[test]
+fn review_counts_load_each_document_once_and_skip_the_pending_derivation() {
+    let db = db();
+    let uids: Vec<String> = (0..3)
+        .map(|i| {
+            let uid = create_in(&db, "jkb", &format!("D{i}"), "Some words. More words.");
+            let s = span(&db, &uid, "Some words.", Reviewer::Operator).unwrap();
+            approve_as(&db, &s, Approver::Operator).unwrap();
+            new_plan(&db, &uid, &["build"]).unwrap();
+            uid
+        })
+        .collect();
+    let (cheap, full) = db
+        .read(move |c| {
+            cost::take();
+            for uid in &uids {
+                review_counts(c, uid)?;
+                plan::open_task_count(c, design_id(c, uid)?)?;
+            }
+            let cheap = cost::take();
+            for uid in &uids {
+                read(c, uid)?;
+                plan::list(c, uid, false)?;
+            }
+            Ok((cheap, cost::take()))
+        })
+        .unwrap();
+    assert_eq!(cheap, (3, 0), "one load per design, no pending derivation");
+    assert!(
+        full.0 > 3 && full.1 >= 3,
+        "the counters see the full read: {full:?}"
+    );
+}

@@ -529,13 +529,16 @@ pub fn list(
     let mut out = Vec::new();
     for row in design::list(conn, repo, retired)? {
         let mut d = Design::from(row);
-        d.self_approved =
-            design::self_approval::mark_count(conn, design::design_id(conn, &d.uid)?)?;
-        // Opt-in: it reads every design's document and derives every span's state, and reads
-        // every design's plans for its open-task count.
+        let id = design::design_id(conn, &d.uid)?;
+        d.self_approved = design::self_approval::mark_count(conn, id)?;
+        // Opt-in: it loads every design's document and derives every span's state, and counts
+        // every design's open tasks. One load and one analysis per design (`review_counts`) and one
+        // count query (`open_task_count`): the full `design::read` and plan views it once built
+        // here ran 19-27 s over 128 designs and held every agent read behind it (op log,
+        // 2026-12-30).
         if review {
-            d.open_tasks = Some(jkb_core::plan::list(conn, &d.uid, false)?.open_tasks());
-            let c = design::read(conn, &d.uid)?.state_counts();
+            d.open_tasks = Some(jkb_core::plan::open_task_count(conn, id)?);
+            let c = design::review_counts(conn, &d.uid)?;
             d.review = Some(ReviewCounts {
                 proposed: c.proposed,
                 approved: c.approved,

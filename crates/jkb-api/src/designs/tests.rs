@@ -2473,3 +2473,95 @@ fn a_send_to_a_session_with_no_holds_is_refused_and_no_caller_repo_is_trusted() 
         e.message
     );
 }
+
+/// `design.list` with `review` costs one document load and one span analysis per design plus one
+/// count query, not the full `design::read` and every plan view it once built per design (19-27 s
+/// over 128 designs on the operator's database, op log 2026-12-30). Timed against that old
+/// composition in the same process, each the fastest of three runs: a ratio holds under machine
+/// load where an absolute bound would flake.
+#[test]
+fn the_review_listing_is_far_cheaper_than_the_full_read_per_design() {
+    use jkb_core::design::{self, Approver, Author, Reviewer};
+    // 30, not the 128 of the operator's database: the ratio is per design, and the setup is most of
+    // the test's time (100 designs took 164 s in a debug build).
+    const DESIGNS: usize = 30;
+    const SPANS: usize = 30;
+    let db = Db::open_in_memory().unwrap();
+    db.write_txn("t", |c, m| {
+        for d in 0..DESIGNS {
+            let body: Vec<String> = (0..SPANS)
+                .map(|s| format!("Sentence {s} of design {d} says a little."))
+                .collect();
+            let uid = design::create(
+                c,
+                m,
+                "jkb",
+                &format!("D{d}"),
+                &body.join(" "),
+                &Author::operator(),
+            )?
+            .uid;
+            let plan = jkb_core::plan::create(
+                c,
+                m,
+                &uid,
+                "Ship it",
+                &["first".to_owned(), "second".to_owned()],
+            )?;
+            let mut token = design::read(&jkb_core::Conn::of(c, m), &uid)?
+                .version
+                .token();
+            for (s, sentence) in body.iter().enumerate() {
+                let w = design::add_span(
+                    c,
+                    m,
+                    &uid,
+                    &token,
+                    sentence,
+                    None,
+                    Reviewer::Operator,
+                    &Author::operator(),
+                )?;
+                token = w.version.token();
+                let span = w.span.unwrap_or_default();
+                // Two in three approved, and of those every other staged.
+                if s % 3 != 2 {
+                    design::approve(c, m, &span, &token, &Approver::Operator)?;
+                    if s % 2 == 0 {
+                        jkb_core::plan::stage(c, m, &span, &plan.steps[s % 2].uid)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let fastest = |f: fn(&jkb_core::Conn<'_>)| {
+        (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                db.read(move |c| {
+                    f(c);
+                    Ok(())
+                })
+                .unwrap();
+                started.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let new = fastest(|c| {
+        let listed = super::list(c, None, true, false).unwrap();
+        assert_eq!(listed.len(), DESIGNS);
+    });
+    let old = fastest(|c| {
+        for row in design::list(c, None, false).unwrap() {
+            let _ = jkb_core::plan::list(c, &row.uid, false)
+                .unwrap()
+                .open_tasks();
+            let _ = design::read(c, &row.uid).unwrap().state_counts();
+        }
+    });
+    println!("design.list review over {DESIGNS} designs x {SPANS} spans: new {new:?}, old {old:?}");
+    assert!(new <= old / 4, "new {new:?} against old {old:?}");
+}

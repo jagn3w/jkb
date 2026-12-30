@@ -501,6 +501,56 @@ fn a_held_summary_lane_does_not_hold_up_the_board_or_the_timeline() {
     );
 }
 
+/// A held designs lane (the Design tab's review bars, which read every design's document) does not
+/// hold up an agent read: one such listing once ran 19 s on the agent reader and every read queued
+/// behind it (op log, 2026-12-30).
+#[test]
+fn a_held_designs_lane_does_not_hold_up_an_agent_read() {
+    let f = Fixture::with(|_| {});
+    let lanes = f.handle.as_ref().unwrap().read_lanes().unwrap();
+    let root = f.root_token();
+    let hold = Duration::from_secs(3);
+    let holder = hold_lane(&lanes.designs, "design.list", hold);
+    std::thread::scope(|scope| {
+        let waiting = {
+            let (f, root) = (&f, &root);
+            scope.spawn(move || {
+                f.post(
+                    root,
+                    &json!({ "op": "design.list", "review": true }).to_string(),
+                )
+            })
+        };
+        wait_until("the review listing queues on its lane", || {
+            lanes.designs.activity().snapshot().queued > 0
+        });
+        assert_eq!(
+            f.post(&root, &json!({ "op": "design.list" }).to_string()),
+            200
+        );
+        assert_eq!(
+            f.post(&root, &json!({ "op": "workflow.strategies" }).to_string()),
+            200
+        );
+        assert!(
+            !holder.is_finished(),
+            "the agent reads answered only after the designs lane was let go"
+        );
+        assert_eq!(waiting.join().unwrap(), 200);
+    });
+    holder.join().unwrap();
+    let hold_ms = u32::try_from(hold.as_millis()).unwrap();
+    let line = newest_line(&f, "workflow.strategies", 0);
+    assert!(
+        line.contains(" op workflow.strategies ok lane agent "),
+        "{line}"
+    );
+    assert!(
+        field(&line, "reader_wait_ms") < f64::from(hold_ms) / 2.0,
+        "{line}"
+    );
+}
+
 /// A read past its lane's budget is stopped and answered `read_timeout` (503), its op line says so
 /// with its lane, and the lane's connection is free afterwards.
 #[test]
