@@ -3,7 +3,7 @@
 #
 #   source "$(dirname "$0")/cargo-env.sh" "$@"
 #
-# It does four things, so no wrapper has to remember any of them (and defines jkb_doctests, below,
+# It does five things, so no wrapper has to remember any of them (and defines jkb_doctests, below,
 # for the two that run doctests):
 #
 # 1. THE TOOLCHAIN. rustup writes `~/.cargo/env` into the interactive shell rc files only, so in a
@@ -145,6 +145,33 @@
 #    naming it (or, unguarded, empties the pool first). A reader of a build's output after the build (`<pool>/debug/jkb`) asks
 #    `jkb_pool_lookup` for this checkout's pool. How many checkouts build at once is the
 #    coordinator's to keep at or under the pool count; where each builds is this file's.
+#
+# 5. PRIORITY, in the container only: a build into a pool runs at niceness 10 and in the idle IO
+#    class, so interactive work in the container (the agents' CLIs, jkb clients, rust-analyzer, a
+#    terminal) wins when it competes with three pools' builds; at a load average of 15-27 even an
+#    indexed `jkb` point lookup took 450-900 ms. `jkb_lower_priority`, called once right after the
+#    guard has chosen the pool, renices and ionices this wrapper's own shell (`$$`), so everything it
+#    starts afterwards inherits both: cargo, rustc, the linker, the test binaries, jkb_doctests'
+#    subshell, check.sh's steps (ui-gate.sh, pnpm, node and Electron included) and any step added
+#    later. No call site carries a `nice` prefix. All four must hold, else it does nothing:
+#      1. this is the container (`_jkb_in_container`);
+#      2. the target directory cargo will use is a pool (`~/.cargo/target` or `target-pool-<n>`);
+#      3. no ancestor process runs `scripts/merge-queue.sh` (walked through /proc from $PPID to pid
+#         1): a landing keeps normal priority and wins over the pool builds it competes with
+#         (land > review > build). The land gate's jail builds into `/var/lib/jkb-land/jkb/target`,
+#         not a pool, so condition 2 leaves it alone too; merge-queue.sh and jkb-land-trust are
+#         unchanged;
+#      4. `JKB_BUILD_PRIORITY` is `low` (the default). `normal` leaves the priority unchanged, for an
+#         A/B measurement or if idle IO ever starves a build; any other value refuses the build.
+#    It NEVER RAISES a priority: util-linux 2.39's `renice -n` sets an absolute value, and lowering
+#    a niceness is refused ("Permission denied", measured in the container setting 5, then 3), so it
+#    renices only a shell below 10; one at 15 stays at 15, and a child wrapper already at 10 (check.sh
+#    starting build.sh) does nothing. It never fails a build: a missing or refusing renice/ionice is
+#    skipped. Silent; `ps -o ni,pid,cmd` and `ionice -p <pid>` show the state.
+#    WHAT IT CANNOT DO: `jkb serve` runs on the host, and nice/ionice reorder work inside Docker's VM
+#    only. Niced builds still keep every vCPU busy when nothing in the VM wants them, so the host sees
+#    the same VM load, and the idle IO class is honoured only against other IO from inside the guest.
+#    The lever that frees host CPU is fewer build jobs, not this.
 
 if [ -f "$HOME/.cargo/env" ]; then
     # shellcheck disable=SC1091
@@ -271,4 +298,5 @@ EOF
 # build.
 jkb_trace_begin "$@" || true
 jkb_target_guard "$@" || exit 2
+jkb_lower_priority "$@" || exit 2
 jkb_trace_mark || true

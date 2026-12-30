@@ -801,6 +801,65 @@ jkb_pool_report() {
     return 0
 }
 
+# _jkb_under_merge_queue — whether an ANCESTOR of this shell (from $PPID up to pid 1) runs
+# `merge-queue.sh`: an argument of its /proc/<pid>/cmdline whose basename is that name. The parent is
+# read from /proc/<pid>/stat's fourth field, after the last `)` (the command name may hold spaces or
+# parentheses). Returns 1 where /proc cannot be read: priority is housekeeping, not a guard.
+_jkb_under_merge_queue() {
+    local pid="${PPID:-}" stat rest arg n=0
+    while _jkb_is_count "$pid" && [ "$pid" -gt 1 ] && [ "$n" -lt 256 ]; do
+        n=$((n + 1))
+        while IFS= read -r -d '' arg; do
+            [ "${arg##*/}" = merge-queue.sh ] && return 0
+        done <"/proc/$pid/cmdline" 2>/dev/null || true
+        stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || return 1
+        rest="${stat##*) }"
+        # <state> <ppid> …
+        rest="${rest#* }"
+        pid="${rest%% *}"
+    done
+    return 1
+}
+
+# jkb_lower_priority [cargo args…] — PRIORITY (cargo-env.sh's header, item 5): in the container, for
+# a build into a pool, not under merge-queue.sh, with JKB_BUILD_PRIORITY `low` (the default), lower
+# this shell to niceness 10 and the idle IO class, so everything it starts inherits both. Never
+# raises a niceness (util-linux `renice -n` sets an absolute value, and lowering it is refused), and
+# never fails a build: a missing or refusing renice/ionice is skipped. Returns 2, saying why, only for
+# an unknown JKB_BUILD_PRIORITY. Silent when it acts.
+jkb_lower_priority() {
+    _jkb_in_container || return 0
+    case "${JKB_BUILD_PRIORITY:-low}" in
+        low) ;;
+        normal) return 0 ;;
+        *)
+            echo "refusing to build: JKB_BUILD_PRIORITY is '${JKB_BUILD_PRIORITY}': it is low (the default: nice 10, idle IO) or normal (unchanged)" >&2
+            return 2 ;;
+    esac
+    local dir real p pool="" cur
+    dir="$(_jkb_target_dir "$@" 2>/dev/null)" || return 0
+    real="$(_jkb_physical "$dir" 2>/dev/null)" || return 0
+    while IFS= read -r p; do
+        [ -n "$p" ] && [ "$real" = "$p" ] && pool="$p"
+    done <<EOF
+$(_jkb_pools)
+EOF
+    [ -n "$pool" ] || return 0
+    _jkb_under_merge_queue && return 0
+    if command -v renice >/dev/null 2>&1; then
+        cur="$(nice 2>/dev/null)" || cur=""
+        # A negative niceness is below 10 too.
+        case "$cur" in -[0-9]*) cur=0 ;; esac
+        if _jkb_is_count "$cur" && [ "$cur" -lt 10 ]; then
+            renice -n 10 -p "$$" >/dev/null 2>&1 || true
+        fi
+    fi
+    if command -v ionice >/dev/null 2>&1; then
+        ionice -c3 -p "$$" >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
 # --- AGENT TRACING: the dev scripts' build records (docs/daemon-and-messaging.md, "Agent tracing") ---
 #
 # Every cargo wrapper sources cargo-env.sh, which calls jkb_trace_begin BEFORE the pool's guard (so the

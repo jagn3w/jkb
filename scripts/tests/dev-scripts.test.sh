@@ -3973,9 +3973,111 @@ case34() {
         || fail "heredoc in \$( ): bash 3.2" "cat the heredoc from its own function and capture that:$bad"
 }
 
+# --- 35. pool builds run at low CPU and IO priority -------------------------------------------
+# cargo-env.sh's item 5: in the container, a build into a pool renices and ionices the wrapper's own
+# shell (nice 10, idle IO), so cargo and everything else it starts inherit both; never under
+# merge-queue.sh, never for a private target directory or outside the container, never raising a
+# niceness, never failing a build. A stub `cargo` records `nice` and `ionice -p $$` as it runs.
+#
+# Each run first sets its own IO class back to best-effort (allowed unprivileged), so the case means
+# the same when this suite itself runs under a niced check.sh. Its niceness cannot be lowered, so the
+# niceness half of "unchanged" is checked against the niceness the run started with.
+_prio_run() {
+    local script="$1"; shift
+    local envs=() a
+    while [ "$#" -gt 0 ]; do
+        a="$1"; shift
+        [ "$a" = -- ] && break
+        envs+=("$a")
+    done
+    rm -f "$work/prio.log"
+    (
+        _pool_env
+        export JKB_TRACE=0 PATH="$work/prio-bin:$PATH" PRIO_LOG="$work/prio.log"
+        [ "${#envs[@]}" -eq 0 ] || export "${envs[@]}"
+        ionice -c2 -n4 -p "$BASHPID" >/dev/null 2>&1 || true
+        cd "$repo_root" && "$@" "$script"
+    ) >"$work/prio.out" 2>&1
+}
+
+case35() {
+    local h="$work/pool-home" p1 bad="" rc base log io want s
+    if ! command -v renice >/dev/null 2>&1 || ! command -v ionice >/dev/null 2>&1 \
+        || [ ! -r "/proc/$$/stat" ]; then
+        skip "pool builds' priority: needs renice, ionice and /proc"
+        return
+    fi
+    io="$(command -v ionice)"
+    p1="$h/.cargo/target-pool-1"
+    mkdir -p "$p1" "$h/.cargo/target-agent7" "$work/pool-bin" "$work/prio-bin" "$work/prio-fail" "$work/prio-mq"
+    : >"$work/pool-marker"
+    echo 1048576 >"$work/pool-du.kb"
+    _pool_stubs 209715200
+    _pool_reset
+    cat >"$work/prio-bin/cargo" <<STUB
+#!/bin/sh
+printf '%s %s\n' "\$(nice)" "\$("$io" -p \$\$ 2>/dev/null | cut -d: -f1)" >>"\$PRIO_LOG"
+exit 0
+STUB
+    printf '%s\n' '#!/bin/sh' 'exit 1' >"$work/prio-fail/renice"
+    printf '%s\n' '#!/bin/sh' 'exit 1' >"$work/prio-fail/ionice"
+    # A merge queue that runs the build through a subshell, a shell that does not exec its command,
+    # and an `env` exec: merge-queue.sh is the build's great-grandparent, not its parent.
+    printf '%s\n' '#!/usr/bin/env bash' '( sh -c '"'"'"$@"; rc=$?; exit "$rc"'"'"' sh env "$@" )' >"$work/prio-mq/merge-queue.sh"
+    chmod +x "$work/prio-bin/cargo" "$work/prio-fail/renice" "$work/prio-fail/ionice" "$work/prio-mq/merge-queue.sh"
+    base="$(ionice -c2 -n4 -p "$BASHPID" >/dev/null 2>&1; nice)"
+    want=10; [ "$base" -le 10 ] || want="$base"
+
+    # (a) build.sh, test.sh with no arguments (both cargo runs, the doctests' subshell included) and
+    # clippy.sh, each into a pool: niceness 10, idle IO, on every cargo call.
+    for s in build.sh test.sh clippy.sh; do
+        _prio_run "scripts/$s" CARGO_TARGET_DIR="$p1" --; rc=$?
+        log="$(sort -u "$work/prio.log" 2>/dev/null | tr '\n' '|')"
+        [ "$rc" = 0 ] && [ "$log" = "$want idle|" ] || bad="$bad [(a) $s: exit $rc, saw '$log': $(head -c 300 "$work/prio.out")]"
+    done
+    [ "$(wc -l <"$work/prio.log" 2>/dev/null | tr -d ' ')" = 1 ] || bad="$bad [(a) clippy.sh ran cargo $(wc -l <"$work/prio.log") times]"
+    _prio_run scripts/test.sh CARGO_TARGET_DIR="$p1" --
+    [ "$(wc -l <"$work/prio.log" 2>/dev/null | tr -d ' ')" = 2 ] || bad="$bad [(a) test.sh reached $(wc -l <"$work/prio.log" 2>/dev/null) cargo runs, not 2]"
+
+    # (b) JKB_BUILD_PRIORITY=normal, (c) a private target directory, (d) outside the container:
+    # unchanged.
+    for s in "JKB_BUILD_PRIORITY=normal CARGO_TARGET_DIR=$p1" \
+        "JKB_ALLOW_PRIVATE_TARGET=1 CARGO_TARGET_DIR=$h/.cargo/target-agent7" \
+        "JKB_CONTAINER_MARKER=$work/no-marker CARGO_TARGET_DIR=$p1"; do
+        # shellcheck disable=SC2086
+        _prio_run scripts/build.sh $s --; rc=$?
+        log="$(cat "$work/prio.log" 2>/dev/null)"
+        [ "$rc" = 0 ] && [ "$log" = "$base best-effort" ] || bad="$bad [($s): exit $rc, saw '$log', wanted '$base best-effort': $(head -c 300 "$work/prio.out")]"
+    done
+
+    # (e) under merge-queue.sh, an ancestor but not the parent: unchanged.
+    _prio_run scripts/build.sh CARGO_TARGET_DIR="$p1" -- "$work/prio-mq/merge-queue.sh"; rc=$?
+    log="$(cat "$work/prio.log" 2>/dev/null)"
+    [ "$rc" = 0 ] && [ "$log" = "$base best-effort" ] || bad="$bad [(e) under merge-queue.sh: exit $rc, saw '$log': $(head -c 300 "$work/prio.out")]"
+
+    # (f) started at niceness 15 (or higher): never raised.
+    if [ "$base" -le 15 ]; then
+        _prio_run scripts/build.sh CARGO_TARGET_DIR="$p1" -- nice -n "$((15 - base))"; rc=$?
+        log="$(cat "$work/prio.log" 2>/dev/null)"
+        [ "$rc" = 0 ] && [ "$log" = "15 idle" ] || bad="$bad [(f) from nice 15: exit $rc, saw '$log']"
+    fi
+
+    # (g) an unknown JKB_BUILD_PRIORITY refuses, naming both values, and cargo never runs.
+    _prio_run scripts/build.sh JKB_BUILD_PRIORITY=bogus CARGO_TARGET_DIR="$p1" --; rc=$?
+    { [ "$rc" = 2 ] && grep -q "JKB_BUILD_PRIORITY is 'bogus'.*low.*normal" "$work/prio.out" && [ ! -e "$work/prio.log" ]; } \
+        || bad="$bad [(g) bogus: exit $rc, ran cargo: $([ -e "$work/prio.log" ] && echo yes || echo no): $(head -c 300 "$work/prio.out")]"
+
+    # (h) a renice and an ionice that refuse never fail the build.
+    _prio_run scripts/build.sh CARGO_TARGET_DIR="$p1" PATH="$work/prio-fail:$work/prio-bin:$work/pool-bin:$PATH" --; rc=$?
+    { [ "$rc" = 0 ] && [ -s "$work/prio.log" ]; } || bad="$bad [(h) refusing renice/ionice: exit $rc: $(head -c 300 "$work/prio.out")]"
+
+    [ -z "$bad" ] && ok "pool builds run at nice 10 and idle IO; not under merge-queue.sh, privately, outside the container, or with JKB_BUILD_PRIORITY=normal; never raised, never fatal" \
+        || fail "pool builds' priority" "$bad"
+}
+
 run_cases case0 case1 case2 case3 case4 case5 case6 case7 case8 case9 case10 case11 case12 case13 case13_budget \
     case13_disks case13_report case13_affinity case13_unguarded case13_manifest case14 \
     case15 case16 case17 case18 case19 case20 case21 case22 case23 case24 case25 case26 case27 case28 case29 \
-    case30 case31 case32 case33 case34
+    case30 case31 case32 case33 case34 case35
 
 finish
