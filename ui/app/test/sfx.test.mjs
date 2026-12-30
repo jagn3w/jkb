@@ -162,7 +162,7 @@ test("cuesForEnds: a landing that ended 0 is landed, a run that ended non-zero i
 
 test("a run that ends between the running read and the all read sounds once, not again at the next read", () => {
   // Read 1: exec-7 runs. Read 2: the running list still has it, but `all` already shows its exit.
-  const first = sfx.openAfter({ pending: [], running: [{ id: "exec-7" }], all: [{ id: "exec-7" }] });
+  const first = sfx.openAfter({ pending: [], running: [{ id: "exec-7" }], all: [{ id: "exec-7", state: "running" }] });
   assert.deepEqual([...first], ["exec-7"], "running, no exit yet: carried to the next read");
   const ended = [{ id: "exec-7", kind: "land", exit_status: 0, state: "finished" }];
   assert.deepEqual(sfx.cuesForEnds(first, ended), ["landed"], "it sounds at the read that sees it end");
@@ -199,6 +199,25 @@ test("a read overtaken and dropped does not lose a run's end", () => {
   assert.deepEqual(b.cues, ["failed"], "it sounds although no kept read saw it running");
   assert.deepEqual([...b.open], [], "listed running but shown ended: not carried");
   assert.deepEqual(step(b.open, { pending: [], running: [], all: ended }).cues, [], "once per end");
+});
+
+test("a run only `all` saw open, its pending and running lists answered after it left them, sounds once", () => {
+  // Read 1's pending and running lists came back after exec-6 had left them; its `all` came back
+  // before the end, and shows it running with no exit. Read 2's `all` shows it exited 2.
+  const r1 = step(new Set(), { pending: [], running: [], all: [{ id: "exec-6", kind: "run", state: "running" }] });
+  assert.deepEqual([...r1.open], ["exec-6"], "an open row of `all` is carried");
+  const failedRow = { id: "exec-6", kind: "run", exit_status: 2, state: "finished" };
+  const r2 = step(r1.open, { pending: [], running: [], all: [failedRow] });
+  assert.deepEqual(r2.cues, ["failed"], "it sounds at the read that shows it ended");
+  assert.deepEqual([...r2.open], [], "ended: not carried");
+  assert.deepEqual(step(r2.open, { pending: [], running: [], all: [failedRow] }).cues, [], "the next read is quiet");
+});
+
+test("a row `all` shows ended is never carried, whatever the other lists say", () => {
+  for (const state of ["finished", "declined", "refused", "expired", "not_run"]) {
+    const open = sfx.openAfter({ pending: [{ id: "exec-1" }], running: [{ id: "exec-1" }], all: [{ id: "exec-1", state }] });
+    assert.deepEqual([...open], [], state);
+  }
 });
 
 test("a request that leaves pending without running is quiet", () => {

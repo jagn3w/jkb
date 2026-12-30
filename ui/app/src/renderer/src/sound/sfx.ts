@@ -6,6 +6,8 @@
 //! Never on a keystroke, a hover or a scroll. A cue repeats at most once per 2 s (`jump`) or 10 s
 //! (the rest). With the window not focused only the alerts (`failed`, `needs-you`) play.
 
+import { EXEC_ENDED_STATES } from "@jkb/core";
+
 /** The cues, and when each plays. */
 export type Cue = "jump" | "landed" | "failed" | "needs-you";
 
@@ -178,20 +180,24 @@ export function cuesForEnds(
 }
 
 /**
- * The ids open at a read, for the next read's `cuesForEnds`: the pending and the running, less any
- * `all` already shows ended (with an exit).
+ * The ids open at a read, for the next read's `cuesForEnds`: the pending, the running, and any `all`
+ * shows still open, less any `all` shows ended (in an ended state, or with an exit).
  *
- * Pending ones are carried too, not only running ones: a read can be overtaken by a newer one and
- * dropped, and the running list can be answered after the run ended, so a run that fails at once may
- * never be seen running. Carried while pending, its end still sounds at the read that shows it.
- * And the reads are made side by side, so a request that ends between them is listed both as open
- * and as ended: its cue plays at this read, and must not play again at the next.
+ * Every list is a witness, not only the running one: a read can be overtaken by a newer one and
+ * dropped, and the three lists are answered at different moments, so a run that fails at once may
+ * never be seen running. It may be seen only pending, or only as an open row of `all` whose pending
+ * and running lists were answered after it left them. Carried from whichever list saw it open, its
+ * end still sounds at the read that shows it. And a request that ends between the reads is listed
+ * both as open and as ended: its cue plays at this read, and must not play again at the next.
  */
 export function openAfter(read: {
   readonly pending: readonly { readonly id: string }[];
   readonly running: readonly { readonly id: string }[];
-  readonly all: readonly { readonly id: string; readonly exit_status?: number }[];
+  readonly all: readonly { readonly id: string; readonly state: string; readonly exit_status?: number }[];
 }): ReadonlySet<string> {
-  const ended = new Set(read.all.filter((v) => v.exit_status !== undefined).map((v) => v.id));
-  return new Set([...read.pending, ...read.running].map((v) => v.id).filter((id) => !ended.has(id)));
+  const isEnded = (v: { readonly state: string; readonly exit_status?: number }): boolean =>
+    v.exit_status !== undefined || EXEC_ENDED_STATES.includes(v.state);
+  const ended = new Set(read.all.filter(isEnded).map((v) => v.id));
+  const open = [...read.pending, ...read.running, ...read.all.filter((v) => !isEnded(v))].map((v) => v.id);
+  return new Set(open.filter((id) => !ended.has(id)));
 }
