@@ -91,14 +91,46 @@ const approval = (row, over = {}) => ({
   ...over,
 });
 
-test("the sub-block: each entry with its Revisit wording, the new mark, the folds; the empty state; no Revisit for a cancelled task", async () => {
-  const { render } = await load(
-    path.join(src, "approved-entry.tsx"),
-    `import { renderToString } from "react-dom/server";
-     import { ApprovedWithoutYou } from "./sessions/ApprovedWithoutYou";
-     export const render = (approvals, fresh) =>
-       renderToString(<ApprovedWithoutYou approvals={approvals} error={undefined} fresh={(a) => fresh.includes(a.row)} now={${T}} onTask={() => {}} onRevisit={() => {}} busy={false} notice={undefined} />).replaceAll("<!-- -->", "");`,
+test("what needs you: a new approval, or one sent back to you; every other one is already made, in jkb's order", () => {
+  const rows = [
+    approval(9, { phase: "implement" }),
+    approval(8, { phase: "design_review" }),
+    approval(7, { phase: "landed" }),
+    approval(6, { phase: "cancelled" }),
+    approval(5, { phase: "implement" }),
+    approval(4, { phase: "design_review" }),
+  ];
+  const { attention, decided } = seen.splitApprovals(rows, (a) => a.row === 9 || a.row === 7);
+  assert.deepEqual(
+    attention.map((a) => a.row),
+    [9, 8, 7, 4],
+    "fresh, whatever its phase, and returned even when seen; newest first",
   );
+  assert.deepEqual(
+    decided.map((a) => a.row),
+    [6, 5],
+    "seen and cancelled, seen and building",
+  );
+  assert.deepEqual(seen.splitApprovals([], () => true), { attention: [], decided: [] });
+});
+
+/** The sub-block, rendered: `fresh` lists the rows new to you. */
+const renderBlock = async () =>
+  (
+    await load(
+      path.join(src, "approved-entry.tsx"),
+      `import { renderToString } from "react-dom/server";
+     import { ApprovedWithoutYou } from "./sessions/ApprovedWithoutYou";
+     import { splitApprovals } from "./sessions/approvalsSeen";
+     export const render = (approvals, fresh) => {
+       const isFresh = (a) => fresh.includes(a.row);
+       return renderToString(<ApprovedWithoutYou split={splitApprovals(approvals, isFresh)} error={undefined} fresh={isFresh} now={${T}} onTask={() => {}} onRevisit={() => {}} busy={false} notice={undefined} />).replaceAll("<!-- -->", "");
+     };`,
+    )
+  ).render;
+
+test("the sub-block: each entry with its Revisit wording, the new mark, the folds; the empty state; no Revisit for a cancelled task", async () => {
+  const render = await renderBlock();
   const html = render(
     [
       approval(3),
@@ -121,7 +153,7 @@ test("the sub-block: each entry with its Revisit wording, the new mark, the fold
   assert.deepEqual(
     entries.map((e) => e.row),
     ["3", "2", "1"],
-    "newest first, as jkb answered",
+    "newest first, as jkb answered: the new one, then the two already made",
   );
   const [returned, change, cancelled] = entries;
   assert.match(returned.attrs, /data-new="true"/);
@@ -133,7 +165,10 @@ test("the sub-block: each entry with its Revisit wording, the new mark, the fold
   assert.match(returned.body, /Send back to you: nothing is built yet, so the task waits for your approval/);
   assert.match(returned.body, /<span class="diff-line diff-removed">- Read it once\.\n<\/span>/);
   assert.match(returned.body, /<span class="diff-line diff-added">\+ Read it twice\.\n<\/span>/);
-  assert.match(returned.body, /Operator decisions:\n- none/);
+  // Its decisions, as prose: the heading, then each line its own.
+  assert.match(returned.body, /<div class="approved-decisions"><div class="design-prose"><h4 class="design-heading"><span>Operator decisions<\/span><\/h4><p class="design-line design-item"[^>]*><span class="design-marker">- <\/span><span>none<\/span><\/p>/);
+  assert.doesNotMatch(returned.body, /<pre class="approved-(decisions|design)"/, "neither the decisions nor the design is a mono box");
+  assert.match(returned.body, /<div class="approved-design">[\s\S]*?Read it twice\./, "the design, through DesignText");
   assert.match(change.body, /File a change: building began 5m ago; it carries on, and the change comes to you/);
   assert.match(change.body, /The first design for this task/);
   assert.match(change.body, /This design did not say which of your decisions it touches/);
@@ -141,6 +176,45 @@ test("the sub-block: each entry with its Revisit wording, the new mark, the fold
   for (const e of [returned, change]) assert.match(e.body, /Revisit…/);
   assert.doesNotMatch(cancelled.body, /Revisit|approved-revisit/, "no Revisit for a cancelled task");
   assert.match(render([], []), /No design approved without you in this session\./);
+});
+
+test("Decided: what needs you open and on top, the rest folded under Decided (N), closed; Nothing here needs you", async () => {
+  const render = await renderBlock();
+  const html = render([approval(5, { phase: "design_review" }), approval(4), approval(3), approval(2, { phase: "landed" }), approval(1, { phase: "cancelled" })], [4]);
+  const decided = /<details class="approved-decided"( open="")?>([\s\S]*)<\/details><\/div>$/.exec(html);
+  assert.ok(decided !== null, "a Decided fold");
+  assert.equal(decided[1], undefined, "closed by default");
+  assert.match(decided[2], /^<summary>[\s\S]*?Decided \(3\)[\s\S]*?<\/summary>/, "its count");
+  const top = html.slice(0, decided.index);
+  const rows = (h) => [...h.matchAll(/<li class="approved-entry" data-row="(\d+)"[^>]*><details class="approved-entry-fold"( open="")?>/g)].map((m) => [m[1], m[2] !== undefined]);
+  assert.deepEqual(
+    rows(top),
+    [
+      ["5", true],
+      ["4", true],
+    ],
+    "returned, then new: both open",
+  );
+  assert.deepEqual(
+    rows(decided[2]),
+    [
+      ["3", false],
+      ["2", false],
+      ["1", false],
+    ],
+    "each decided entry's body is folded",
+  );
+  // Every entry's head line is its fold's summary: title, approved by, and what it is doing now.
+  assert.match(decided[2], /<summary class="approved-head">[\s\S]*?Design 3[\s\S]*?approved 12m ago[\s\S]*?Now: <strong>implementing<\/strong><\/span><\/summary>/);
+  assert.doesNotMatch(top, /Nothing here needs you/);
+  // Nothing needs you: said above the fold.
+  const quiet = render([approval(2), approval(1)], []);
+  assert.match(quiet, /data-approved="nothing-needs-you">Nothing here needs you<\/p>[\s\S]*Decided \(2\)/);
+  assert.doesNotMatch(quiet, /<ul class="approved-list"><li[^>]*><details class="approved-entry-fold" open/);
+  // Nothing at all: no fold.
+  assert.doesNotMatch(render([], []), /approved-decided|Nothing here needs you/);
+  // All new: no fold either.
+  assert.doesNotMatch(render([approval(1)], [1]), /approved-decided/);
 });
 
 test("the header counts unseen approvals and opens Decisions at them; none, no count", async () => {
@@ -185,7 +259,9 @@ test("the header counts unseen approvals and opens Decisions at them; none, no c
   // Opening the page marks what it read seen; the rows new at opening keep their mark.
   const rules = read("sessions", "DecisionsPage.tsx");
   assert.match(rules, /markSeen\(s, newest\.row\)/);
-  assert.match(rules, /fresh=\{\(a\) => unseen\(seenAtOpen, session, a\)\}/);
+  assert.match(rules, /const fresh = \(a: Approval\): boolean => unseen\(seenAtOpen, session, a\);/);
+  assert.match(rules, /split=\{approvals === undefined \? undefined : splitApprovals\(approvals, fresh\)\}/, "the split reads the same unseen as the mark and the count");
+  assert.match(rules, /fresh=\{fresh\}/);
 });
 
 test("Decisions: the exception waits for you only where the role may approve designs, and its hover lists jkb's kinds", async () => {

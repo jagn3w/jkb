@@ -21,7 +21,7 @@ import {
 
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
-import { markSeen, unseen, useSeen, type Seen } from "./approvalsSeen";
+import { markSeen, splitApprovals, unseen, useSeen, type Seen } from "./approvalsSeen";
 import { ApprovedWithoutYou, SECTION_APPROVED } from "./ApprovedWithoutYou";
 import { useStrategies } from "./pageData";
 import { grantWords, rulesLine, rulesOf, selfApprovalWords, type RulesBlock } from "./work";
@@ -165,8 +165,9 @@ function OtherRules({
  *    asking and what waits for the operator, computed by `decisionsFor` from the session's OWN
  *    strategy (never mixed with other tasks' rules), and a line to *Tasks on other rules* when some
  *    differ; then **Approved without you**, the designs it approved because its strategy let it
- *    (`workflow.approvals`), with Revisit. Opening the page marks them seen (`approvalsSeen`), and the
- *    ones new at opening keep their mark until it closes;
+ *    (`workflow.approvals`), with Revisit: the ones that need you (new at opening, or sent back to
+ *    you) open, the rest folded under "Decided (N)" (`splitApprovals`). Opening the page marks them
+ *    seen (`approvalsSeen`), and the ones new at opening keep their mark until it closes;
  * 2. **Tasks on other rules**: each other strategy and version its open tasks run, with what differs.
  * Nothing here is editable but Revisit: the session's settings are the Settings page's.
  */
@@ -225,6 +226,8 @@ export function DecisionsPage({
     }
   };
   const now = Date.now();
+  // New to you as the page opened: the "new" mark, and one half of what needs you.
+  const fresh = (a: Approval): boolean => unseen(seenAtOpen, session, a);
   const main = mainAgent(card.agents);
   const role = main?.role ?? null;
   const defaultName = listing === undefined ? undefined : strategyName(listing.default);
@@ -289,9 +292,9 @@ export function DecisionsPage({
           </div>
         </div>
         <ApprovedWithoutYou
-          approvals={approvals}
+          split={approvals === undefined ? undefined : splitApprovals(approvals, fresh)}
           error={approvalsError}
-          fresh={(a) => unseen(seenAtOpen, session, a)}
+          fresh={fresh}
           now={now}
           onTask={onTask}
           onRevisit={(a, note) => void revisit(a, note)}

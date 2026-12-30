@@ -104,20 +104,134 @@ test("an answer is drawn in place: what happened, or the refusal's own words", (
 });
 
 test("the tab draws what the design lists, keeps the note across a re-read, and fires through one gate", () => {
-  // Top to bottom: title, summary, declared kinds, the decisions paragraph, the text, the earlier fold, the note, the buttons.
-  const order = ["design-decision-title", "Summary: {design.summary}", "decision-kind", "design-decision-declared", "design-decision-text", "Earlier Design sections", "<textarea", ">\n          Approve", ">\n          Reject"];
+  // Top to bottom: title, the measure picker, the changed mark, the card, the folded design, the earlier fold, the note, the buttons.
+  const order = ["design-decision-title", "<MeasurePicker", "design-decision-changed", "<DesignCard", "<DesignFolds", "Earlier Design sections", "<textarea", ">\n          Approve", ">\n          Reject"];
+  const tab = source.slice(source.indexOf("export function DesignDecision("));
   let at = -1;
   for (const mark of order) {
-    const next = source.indexOf(mark, at + 1);
+    const next = tab.indexOf(mark, at + 1);
     assert.ok(next > at, `${mark} comes after the one before it`);
     at = next;
   }
-  assert.match(source, /design\.earlier\.length > 0 &&/, "the fold only when there are earlier sections");
+  assert.match(source, /earlier\.length > 0 &&/, "the fold only when there are earlier sections");
   assert.match(source, /the designer declared nothing, so it counts as touching all of them/);
-  assert.match(source, /<EscapedPre text=\{design\.text\}/, "the design is escaped, never rendered");
+  assert.doesNotMatch(source, /EscapedPre|<pre/, "the design is drawn by DesignText, escaped, never as a mono box");
+  assert.match(source, /designOutline\(design\.text, design\.decisions_text\)/, "the outline is the whole text's, with jkb's decisions cut");
   assert.match(source, /if \(design === null \|\| !GATE\.take\(uid\)\) return;/, "both buttons go through one gate");
   assert.match(source, /GATE\.release\(uid\)/);
-  assert.match(source, /decisionOp\(uid, event, note, design\.digest\)/, "the digest on screen");
+  assert.match(source, /decisionOp\(uid, event, note, design\.digest\)/, "the digest on screen: the whole text's, whatever is folded");
   assert.match(source, /if \(r\.value\.moved\) setNote\(""\);/, "only a decision that went through clears it");
   assert.match(source, /\}, \[uid, version, reads\]\);/, "read again on every feed change and after a decision");
+  assert.doesNotMatch(source, /op\(\{|setInterval|setTimeout/, "no new read and no polling");
+});
+
+const { render } = await (async () => {
+  const outfile = path.join(work, "design-card-entry.cjs");
+  await esbuild.build({
+    stdin: {
+      contents: `import { renderToString } from "react-dom/server";
+        import { designOutline } from "@jkb/core";
+        import { DesignCard, DesignFolds } from "./sessions/DesignDecision";
+        export const render = (design, operatorOnly, open) => {
+          const outline = designOutline(design.text, design.decisions_text);
+          const folds = outline.parts.flatMap((p, n) => (p === outline.decisions || p === outline.questions ? [] : [n]));
+          const card = renderToString(<DesignCard design={design} operatorOnly={operatorOnly} outline={outline} onGoTo={() => {}} />).replaceAll("<!-- -->", "");
+          const parts = renderToString(<DesignFolds outline={outline} folds={folds} open={new Set(open)} onOpen={() => {}} />).replaceAll("<!-- -->", "");
+          return { card, parts, outline, folds };
+        };`,
+      resolveDir: renderer,
+      loader: "tsx",
+    },
+    bundle: true,
+    format: "cjs",
+    platform: "node",
+    jsx: "automatic",
+    outfile,
+    logLevel: "silent",
+  });
+  return require(outfile);
+})();
+
+const LONG = [
+  "Design (revised; after a note):",
+  "",
+  "Summary: the card first, the design folded under it.",
+  "",
+  "1. THE CARD",
+  "- the summary, `bold`;",
+  "- the chips.",
+  "",
+  "## The \u202efolds",
+  "Each part its own fold.",
+  "",
+  "OPEN QUESTIONS (each with the answer assumed)",
+  "1. Gate Approve on reading? Assumed no.",
+  "",
+  "Rejected",
+  "- A Markdown renderer: it reflows `te\u200bxt`.",
+  "",
+  "Operator decisions:",
+  "- flagged: the Decisions page.",
+].join("\n");
+const longDesign = { text: LONG, summary: "the card first, the design folded under it.", decisions_text: LONG.slice(LONG.indexOf("Operator decisions:")), digest: "d9", earlier: [] };
+
+test("the card: summary, chips, your decisions, the open questions, and contents; the decisions drawn once", () => {
+  const { card, parts } = render(longDesign, [{ kind: "flagged", describe: "it changes a flagged surface" }], []);
+  assert.match(card, /class="review-summary design-card-summary">the card first, the design folded under it\.</);
+  assert.match(card, /data-kind="flagged"/);
+  const decisions = /data-card="decisions">([\s\S]*?)<\/div><div class="design-card-block" data-card="questions">/.exec(card)?.[1] ?? "";
+  assert.match(decisions, /Your decisions/);
+  assert.match(decisions, /flagged: the Decisions page\./);
+  assert.doesNotMatch(decisions, /Operator decisions/, "the card names it; the label line is not drawn again");
+  const questions = /data-card="questions">([\s\S]*?)<\/div><nav/.exec(card)?.[1] ?? "";
+  assert.match(questions, /\(each with the answer assumed\)/);
+  assert.match(questions, /Gate Approve on reading\? Assumed no\./);
+  // Contents: every part, with its line count; a click opens it (the smoke presses one).
+  const contents = [...card.matchAll(/data-goto="(\d+)">([\s\S]*?)<\/button><span class="muted"> (\d+)<\/span>/g)].map((m) => [m[1], m[2].replace(/<[^>]+>/g, ""), m[3]]);
+  assert.deepEqual(
+    contents.map(([n, , lines]) => [n, lines]),
+    [
+      ["0", "4"],
+      ["1", "3"],
+      ["2", "3"],
+      ["3", "3"],
+      ["4", "2"],
+    ],
+  );
+  assert.match(contents[1][1], /^The /);
+  // The decisions paragraph is drawn once: in the card, never again under it.
+  assert.equal((card + parts).match(/flagged: the Decisions page\./g)?.length, 1);
+  assert.equal((card + parts).match(/Gate Approve on reading/g)?.length, 1, "nor the questions");
+  // Nothing in the card or the folds is a mono box.
+  assert.doesNotMatch(card + parts, /<pre/);
+});
+
+test("the card says so when there are no decisions and no questions", () => {
+  const plain = { text: "Design:\n\nSummary: x\n\nApproach\nDo it.", summary: "x", decisions_text: null, digest: "d1", earlier: [] };
+  const { card } = render(plain, [], []);
+  assert.match(card, /This design names none of your decisions/);
+  assert.match(card, /It lists no open questions/);
+  assert.doesNotMatch(card, /design-decision-kinds/, "no chips when none was declared");
+});
+
+test("the design under the card: the lead open, every other part a closed fold; Open all; escapes drawn apart", () => {
+  const { parts, folds } = render(longDesign, [], []);
+  assert.deepEqual(folds, [0, 1, 3], "every part but the questions and the decisions");
+  assert.match(parts, /Summary: the card first, the design folded under it\./, "the lead, open");
+  const details = [...parts.matchAll(/<details class="design-part" data-part="(\d+)"( open="")?>/g)].map((m) => [m[1], m[2] !== undefined]);
+  assert.deepEqual(details, [
+    ["0", false],
+    ["1", false],
+    ["3", false],
+  ]);
+  assert.match(parts, /data-open-all="open"[^>]*>Open all</);
+  const opened = render(longDesign, [], [0, 1, 3]).parts;
+  assert.equal(opened.match(/<details class="design-part" data-part="\d+" open="">/g)?.length, 3);
+  assert.match(opened, /data-open-all="close"[^>]*>Close all</, "once every part is open, it closes them");
+  // A code span is mono, and an escape inside a heading or a code span is still drawn apart.
+  assert.match(parts, /<code class="design-code-span"><span>bold<\/span><\/code>/);
+  assert.match(parts, /<summary><span class="design-heading-words"><span>The <\/span>[\s\S]*?class="esc"/);
+  assert.match(parts, /<code class="design-code-span"><span>te<\/span>[\s\S]*?class="esc"[\s\S]*?<\/code>/);
+  // Lines are never joined: each item is its own line.
+  assert.match(parts, /design-item[^>]*><span class="design-marker">- <\/span><span>the summary, <\/span>/);
 });

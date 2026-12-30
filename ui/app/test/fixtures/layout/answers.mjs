@@ -7,7 +7,7 @@ import * as Y from "yjs";
 
 import { feedAnswer, FEED_OPS } from "../../standin-daemon.mjs";
 import { lanesFixture } from "../history-lanes.mjs";
-import { decideCard, decideShown } from "./decide.mjs";
+import { decideApprovals, decideCard, decideShown } from "./decide.mjs";
 import { workCard, workRequests } from "./work-frame.mjs";
 
 /**
@@ -163,9 +163,10 @@ export const WORK = { on: false };
 
 /**
  * Whether the session answers as one holding a task whose design waits on the operator (decide.mjs):
- * switched on by the smoke for the design tab's own test, and off after it.
+ * switched on by the smoke for the design tab's own tests, and off after them. With `long`, the design
+ * is the long one and `workflow.approvals` answers (decide.mjs's `decideApprovals`).
  */
-export const DECIDE = { on: false };
+export const DECIDE = { on: false, long: false };
 
 /** Every op the stand-in answers. */
 export const SERVED = [
@@ -185,6 +186,7 @@ export const SERVED = [
   "role.whoami",
   "task.unplanned",
   "workflow.show",
+  "workflow.approvals",
   ...FEED_OPS,
 ];
 
@@ -223,7 +225,9 @@ export function answer(req) {
     case "task.unplanned":
       return { result: "unplanned", count: 0, repos: [] };
     case "workflow.show":
-      return decideShown(req.uid);
+      return decideShown(req.uid, DECIDE.long);
+    case "workflow.approvals":
+      return DECIDE.long ? decideApprovals(DRAWN_AT) : undefined;
     default:
       return feedAnswer(req);
   }

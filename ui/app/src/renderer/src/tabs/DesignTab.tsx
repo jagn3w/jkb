@@ -39,7 +39,8 @@ import { UnplannedView } from "../design/UnplannedView";
 import { useUnplanned } from "../design/useUnplanned";
 import { ThreadMargin } from "../design/ThreadMargin";
 import { useSidebarWidth } from "../design/useSidebarWidth";
-import { MEASURES, measureLength, type Measure } from "../design/measure";
+import { measureLength } from "../design/measure";
+import { MeasurePicker } from "../design/MeasurePicker";
 import { useMeasure } from "../design/useMeasure";
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
@@ -68,7 +69,6 @@ interface Reveal {
   readonly task?: string;
 }
 const VIEW_LABEL: Record<View, string> = { design: "Design", plans: "Milestones", tasks: "Tasks", prompts: "Prompts" };
-const MEASURE_LABEL: Record<Measure, string> = { narrow: "Narrow", wide: "Wide", full: "Full" };
 
 function rememberedView(uid: string): View {
   try {
@@ -442,23 +442,7 @@ function DesignView({
               reviewing={reviewing}
               onReviewChanges={() => setReviewing((r) => !r)}
               trailing={
-                <div className="segmented measure-picker" role="radiogroup" aria-label="Reading width">
-                  {MEASURES.map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      role="radio"
-                      aria-checked={measure === m}
-                      className="bar-button"
-                      data-measure={m}
-                      data-active={measure === m ? "true" : undefined}
-                      aria-description={EXPLAIN.design.measure[m]}
-                      onClick={() => setMeasure(m)}
-                    >
-                      {MEASURE_LABEL[m]}
-                    </button>
-                  ))}
-                </div>
+                <MeasurePicker measure={measure} onPick={setMeasure} />
               }
             />
             {reviewing && (

@@ -741,10 +741,7 @@
 
 /* ---- Decisions, Agents and Settings, the full pages ----------------------------------------------- */
 
-.agents-rules {
-  max-width: 900px;
-}
-
+/* No max-width: each section's box fills the sub-tab, on all three pages alike. */
 .agents-rules h3 {
   margin: var(--space-3) 0 var(--space-1);
   font-size: var(--text-xs);
@@ -825,12 +822,39 @@
 }
 
 .approved-entry {
-  padding: var(--space-2) 0;
+  padding: var(--space-1) 0;
   border-top: var(--hairline-width) solid var(--hairline);
 }
 
 .approved-entry p {
   margin: 0 0 var(--space-1);
+}
+
+/* One head line per approval, the fold's summary; its body opens under it. */
+.approved-entry-fold > summary {
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.approved-entry-fold[open] > summary {
+  margin-bottom: var(--space-1);
+}
+
+.approved-entry-fold > :not(summary) {
+  margin-left: var(--space-4);
+}
+
+/* What is already made, folded: closed on each visit. */
+.approved-decided {
+  margin-top: var(--space-2);
+  border-top: var(--hairline-width) solid var(--hairline);
+}
+
+.approved-decided > summary {
+  cursor: pointer;
+  padding: var(--space-1) 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
 }
 
 .approved-new {
@@ -839,7 +863,11 @@
 }
 
 .approved-decisions,
-.approved-design,
+.approved-design {
+  margin: 0 0 var(--space-1);
+}
+
+/* A diff stays mono: it is line for line. */
 .approved-diff {
   margin: 0 0 var(--space-1);
   font-family: var(--font-mono);
@@ -868,9 +896,11 @@
 }
 
 /*
- * A design waiting on you, in its own tab: the summary, the decisions it declared as chips, its
- * text, and Approve and Reject under a note. Laid out as a review is (`.review-run`): the head and
- * the foot stay put while the design scrolls.
+ * A design waiting on you, in its own tab: a card (the summary, the decisions it declared as chips,
+ * your decisions, its open questions, its contents), then the design folded part by part, and
+ * Approve and Reject under a note. Laid out as a review is (`.review-run`): the head and the foot
+ * stay put while the design scrolls. Every block fills the pane; only prose lines are held to the
+ * reading measure.
  */
 .design-decision-title {
   min-width: 0;
@@ -896,26 +926,180 @@
   font-weight: 600;
 }
 
-.design-decision-declared,
-.design-decision-text {
+.design-decision-changed {
   margin: 0 0 var(--space-2);
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  font-weight: 600;
 }
 
-.design-decision-text {
-  max-width: 100ch;
-  padding: var(--space-2) var(--space-3);
+/* The card: what the operator reads first, never folded. */
+.design-card {
+  margin: 0 var(--space-1) var(--space-4) 0;
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface);
+  border: var(--line-width) solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-lg);
+}
+
+.design-card .design-card-summary {
+  margin: 0 0 var(--space-2);
+  max-width: var(--design-line-max);
+  font-size: var(--text-lg);
+  font-weight: 600;
+  line-height: 1.4;
+  --design-line-max: var(--design-measure, 100ch);
+}
+
+.design-card-block {
+  margin-top: var(--space-3);
+}
+
+.design-card-label {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  color: var(--ink-muted);
+  text-transform: uppercase;
+  letter-spacing: var(--label-tracking);
+}
+
+.design-card-block > .muted {
+  margin: 0;
+}
+
+/* Contents: the parts as a wrapped row of links, each with its line count. */
+.design-contents ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.design-contents li {
+  font-size: var(--text-sm);
+}
+
+.design-contents .muted {
+  font-size: var(--text-xs);
+}
+
+/* The design under the card: the lead open, each other part a fold, full width. */
+.design-parts {
+  margin: 0 0 var(--space-4);
+}
+
+.design-parts-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  margin-bottom: var(--space-1);
+}
+
+.design-parts-head .design-card-label {
+  margin: 0;
+}
+
+.design-part {
+  margin-top: var(--space-2);
   background: var(--surface);
   border: var(--line-width) solid var(--line);
   border-radius: var(--radius);
 }
 
-.design-decision-changed {
-  margin: 0 0 var(--space-1);
-  font-weight: 600;
+.design-part > summary {
+  cursor: pointer;
+  padding: var(--space-2) var(--space-3);
+  font-family: var(--font-display);
+  font-size: var(--text-md);
+  font-weight: 800;
+}
+
+.design-part[open] > summary {
+  border-bottom: var(--hairline-width) solid var(--hairline);
+}
+
+.design-part > .design-prose {
+  padding: var(--space-1) var(--space-3) var(--space-3);
+}
+
+.design-earlier {
+  margin: var(--space-2) 0;
+  padding: var(--space-2) var(--space-3);
+  border: var(--hairline-width) solid var(--hairline);
+}
+
+/* A design's text as prose (DesignText): the UI font, each source line its own line, held to the
+ * reading measure. `--design-line-max` is registered (design.css), so its `ch` is resolved here, at
+ * the prose font, and a heading inherits it as pixels rather than resolving it in its own font. */
+.design-prose {
+  --design-line-max: var(--design-measure, 100ch);
+  font-family: var(--font-ui);
+  font-size: var(--text-lg);
+  line-height: 1.6;
+  color: var(--ink);
+}
+
+.design-prose .design-line {
+  margin: 0;
+  max-width: var(--design-line-max);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.design-prose .design-blank {
+  height: 0.6em;
+}
+
+.design-prose .design-heading {
+  margin: var(--space-4) 0 var(--space-1);
+  max-width: var(--design-line-max);
+  font-family: var(--font-display);
+  font-size: var(--text-lg);
+  font-weight: 800;
+}
+
+.design-prose > .design-heading:first-child {
+  margin-top: var(--space-2);
+}
+
+.design-code-span {
+  padding: 0 3px;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  background: var(--surface);
+  border: var(--hairline-width) solid var(--hairline);
+}
+
+/* A fenced block: never held to the measure. */
+.design-codeblock {
+  margin: var(--space-1) 0;
+  padding: var(--space-2) var(--space-3);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--surface);
+  border: var(--line-width) solid var(--line);
+}
+
+/* Inside an approval the prose is a step smaller, and its headings a label's size: the page holds many. */
+.approved-decisions .design-prose,
+.approved-design .design-prose {
+  font-size: var(--text-md);
+  line-height: 1.55;
+}
+
+.approved-decisions .design-prose .design-heading,
+.approved-design .design-prose .design-heading {
+  margin: var(--space-2) 0 0;
+  font-size: var(--text-md);
+}
+
+.approved-decisions .design-prose > .design-heading:first-child {
+  margin-top: 0;
 }
 
 .design-decision-earlier {

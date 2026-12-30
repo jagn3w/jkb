@@ -2,7 +2,13 @@
 //! under the default strategy (only the operator approves), so the rail offers *Read & decide*, and
 //! `workflow.show`'s answer for it, with a governing design that replaced an earlier one.
 //! `session.summary` and `workflow.show` answer from it while the smoke draws the tab (`DECIDE` in
-//! answers.mjs).
+//! answers.mjs). With `DECIDE.long` the design is LONG_DESIGN, a real long one, and
+//! `workflow.approvals` answers with one approval new to the operator, one sent back to them, and
+//! three already made.
+
+import * as fs from "node:fs";
+import { createRequire } from "node:module";
+import * as path from "node:path";
 
 /** The task waiting on the operator's approval. */
 export const DECIDE_TASK = "task:d-approve";
@@ -70,8 +76,87 @@ const TEXT = [
   "- not security: who may approve is unchanged.",
 ].join("\n");
 
-/** `workflow.show`'s answer for the task, as `jkb_api::Response` serializes it. */
-export function decideShown(uid) {
+/**
+ * A real long design: the governing Design section of the repository-scrub task (215 lines, 23 KB),
+ * as `workflow.show` served it. Shared with @jkb/core's outline tests; it passes scripts/scrub-scan.sh.
+ */
+export const LONG_DESIGN = fs.readFileSync(
+  // @jkb/core's own directory, found as the app finds the package (its `main` is dist/index.js).
+  path.join(path.dirname(path.dirname(createRequire(import.meta.url).resolve("@jkb/core"))), "test", "fixtures", "long-design.txt"),
+  "utf8",
+);
+
+/** jkb's `approvals::operator_decisions`: from the first line starting "Operator decisions:", trimmed at its end. */
+function decisionsOf(text) {
+  let offset = 0;
+  for (const line of text.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+    if (line.trimStart().startsWith("Operator decisions:")) return text.slice(offset).trimEnd();
+    offset += line.length;
+  }
+  return null;
+}
+
+/** The long design as `workflow.show` serves it. */
+const LONG_GOVERNING = {
+  text: LONG_DESIGN,
+  summary: "the push is the only trust boundary: the pre-push hook scans exactly what git and the server say is being published.",
+  decisions_text: decisionsOf(LONG_DESIGN),
+  digest: "1".repeat(64),
+  earlier: ["Design:\n\nScan the range the caller names.\n\nRejected\n- A hashed denylist."],
+};
+
+/** An approval as `workflow.approvals` serializes it. */
+function approvalRow(row, title, phase, at) {
+  return {
+    row,
+    at,
+    task: { uid: `task:approved-${row}`, title },
+    actor: "session:sess-layout",
+    session: "sess-layout",
+    session_name: null,
+    role: "coordinator",
+    strategy: { name: "coordinated", version: null },
+    design: "Design:\n\nSummary: read it again.\n\nApproach\n- one step;\n- another.\n\nOperator decisions:\n- none: it moves nothing.",
+    earlier: null,
+    diff: [],
+    operator_decisions: "Operator decisions:\n- none: it moves nothing.",
+    phase,
+    building: phase !== "design_review",
+    building_since: null,
+    revisit: phase === "cancelled" ? { allowed: false, outcome: null, refusal: "the task is cancelled: there is nothing to revisit" } : { allowed: true, outcome: "change_task", refusal: null },
+  };
+}
+
+/**
+ * `workflow.approvals`' answer, newest first: one made now (new to the operator, whose record of what
+ * it has seen began when the app started), one sent back to the operator, and three made before the
+ * app started (seen): building, landed, cancelled. Read at answer time, so "now" is after the record began.
+ */
+export function decideApprovals(drawnAt) {
+  const hour = 3_600_000;
+  return {
+    result: "approvals",
+    approvals: [
+      approvalRow(15, "A design approved a moment ago", "implement", new Date().toISOString()),
+      approvalRow(14, "A design sent back to you", "design_review", new Date(drawnAt - 2 * hour).toISOString()),
+      approvalRow(13, "Built from an earlier approval", "implement", new Date(drawnAt - 3 * hour).toISOString()),
+      approvalRow(12, "Landed from an earlier approval", "landed", new Date(drawnAt - 4 * hour).toISOString()),
+      approvalRow(11, "Cancelled after its approval", "cancelled", new Date(drawnAt - 5 * hour).toISOString()),
+    ],
+  };
+}
+
+/** The short design as `workflow.show` serves it. */
+const SHORT_GOVERNING = {
+  text: TEXT,
+  summary: "a rail row waiting on you to approve a design opens that design in a sub-tab of the session, with Approve and Reject beside it.",
+  decisions_text: TEXT.slice(TEXT.indexOf("Operator decisions:")),
+  digest: "0".repeat(64),
+  earlier: ["Design:\n\nOpen the task in the Work sub-tab."],
+};
+
+/** `workflow.show`'s answer for the task, as `jkb_api::Response` serializes it; the long design when `long`. */
+export function decideShown(uid, long = false) {
   if (uid !== DECIDE_TASK) return undefined;
   return {
     result: "workflow",
@@ -87,13 +172,7 @@ export function decideShown(uid) {
       matrix: "",
       history: [],
       operator_only: [{ kind: "flagged", describe: "it changes a surface the operator has flagged (the Work tab, Workflows, or Agents & rules)" }],
-      design: {
-        text: TEXT,
-        summary: "a rail row waiting on you to approve a design opens that design in a sub-tab of the session, with Approve and Reject beside it.",
-        decisions_text: TEXT.slice(TEXT.indexOf("Operator decisions:")),
-        digest: "0".repeat(64),
-        earlier: ["Design:\n\nOpen the task in the Work sub-tab."],
-      },
+      design: long ? LONG_GOVERNING : SHORT_GOVERNING,
     },
   };
 }

@@ -106,6 +106,29 @@ export async function fills(child, frame, tol = 1) {
   return { ok, child: c, frame: f };
 }
 
+/**
+ * Whether `child` spans `frame`'s content box from side to side: its margin box's left and right edges
+ * are the frame's inner edges (inside its border, padding and scroll bar), within `tol` px. A margin
+ * kept for a drop shadow counts as spanned.
+ */
+export async function spans(child, frame, tol = 1) {
+  const [c, f] = await Promise.all([
+    child.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return { left: r.left - Number.parseFloat(s.marginLeft), right: r.right + Number.parseFloat(s.marginRight) };
+    }),
+    frame.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      const left = r.left + el.clientLeft + Number.parseFloat(s.paddingLeft);
+      return { left, right: r.left + el.clientLeft + el.clientWidth - Number.parseFloat(s.paddingRight) };
+    }),
+  ]);
+  const ok = Math.abs(c.left - f.left) <= tol && Math.abs(c.right - f.right) <= tol;
+  return { ok, child: c, frame: f };
+}
+
 /** The boxes of every element `locator` matches, with an `id` each (its index). */
 async function boxes(locator) {
   const all = await locator.evaluateAll((els) => els.map((el, i) => ({ id: i, ...((r) => ({ x: r.x, y: r.y, w: r.width, h: r.height }))(el.getBoundingClientRect()) })));

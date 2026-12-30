@@ -447,6 +447,8 @@ export const EXPLAIN = {
     approvedWithoutYou:
       "Designs this session approved on its own, because its strategy lets it. Nothing waited on you. Read them when you like; Revisit sends one back to you, or files a change if building has begun.",
     approvedNew: "You have not seen this approval before: it was made since you last opened this page.",
+    approvedDecided:
+      "Approvals you have already seen, and none sent back to you: nothing here waits on you. They stay folded so what needs you is on top; open it to read them or to Revisit one.",
     whyWithoutYou: "The strategy this task follows lets this role approve designs, so the approval did not wait for you.",
     revisit:
       "Revisit asks to see this design again. While nothing is built it goes back to design review for you, and only you can approve it. Once building has begun, a change task is filed instead and the work carries on.",
