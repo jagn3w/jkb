@@ -67,10 +67,11 @@ const floor = () => ({
         }),
         lane("repo-a", "fleet/next", { onto_lane: { repo: "repo-a", branch: "fleet/deps" }, stages: stages({ design: [card("t3", "design")] }), newest_ms: NOW - 60 * M }),
       ],
+      retired: [],
       unbranched: [card("t4", "waiting")],
       released: [card("t5", "building", [worker("abandoned", { basis: "claim", agent_id: null, role: null, agent_type: null })])],
     },
-    { repo: "repo-b", lanes: [lane("repo-b", "fleet/deps", { stages: stages({ ready: [card("t6", "ready")] }) })], unbranched: [], released: [] },
+    { repo: "repo-b", lanes: [lane("repo-b", "fleet/deps", { stages: stages({ ready: [card("t6", "ready")] }) })], retired: [], unbranched: [], released: [] },
   ],
 });
 const text = (html) => html.replaceAll("<!-- -->", "").replace(/<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span>/g, "");
@@ -102,6 +103,20 @@ test("the loose sections: not on a branch yet, and released without finishing", 
   const html = text(renderFloor(floor()));
   assert.match(html, /aria-label="Not on a branch yet"[\s\S]*?data-task="t4"/);
   assert.match(html, /aria-label="Released without finishing"[\s\S]*?data-task="t5"/);
+});
+
+test("a branch that shares no history with trunk is retired: folded, named with its open work, never a lane", () => {
+  const f = floor();
+  f.repos[0].retired = [{ branch: "fleet/overnight", read_at_ms: NOW - 5 * M, open: [{ uid: "t7", title: "Old build" }, { uid: "t8", title: "Old review" }] }];
+  const html = text(renderFloor(f));
+  assert.doesNotMatch(html, /aria-label="Lane fleet\/overnight"/, "never drawn as a lane");
+  assert.doesNotMatch(html, /data-task="t7"|data-task="t8"/, "its open work is never a card");
+  assert.match(html, /<details class="floor-loose floor-retired" aria-label="Retired branches"><summary[^>]*>[\s\S]*?Retired branches[\s\S]*?1</);
+  assert.doesNotMatch(html, /<details class="floor-loose floor-retired"[^>]* open/, "folded: the count first");
+  assert.match(html, /fleet\/overnight<\/span>[\s\S]*?2 open tasks still land on it/);
+  // A floor whose only work is on retired branches is not empty: it says what is stranded there.
+  const only = { seq: "x", now_ms: NOW, repos: [{ repo: "repo-a", lanes: [], retired: f.repos[0].retired, unbranched: [], released: [] }] };
+  assert.doesNotMatch(renderFloor(only), /EMPTY/);
 });
 
 test("an empty floor says so", () => {

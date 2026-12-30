@@ -791,6 +791,11 @@ pub(crate) fn samples() -> Vec<Request> {
             apply: false,
             unrelated: vec!["fleet/old".into()],
         }),
+        Request::StagingHistory(crate::staging::HistoryAsk {
+            repo: "r".into(),
+            trunk: "main".into(),
+            branches: Vec::new(),
+        }),
         Request::DesignCompact {
             uid: "design:x".into(),
         },
@@ -5167,6 +5172,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("session.summary", "timelines"),
     ("work.floor", "timelines"),
     ("staging.retire", "retire a staging branch"),
+    ("staging.history", "staging branches share history"),
     ("exec.status", "run requests"),
     ("exec.list", "run requests"),
     ("exec.describe", "run requests"),

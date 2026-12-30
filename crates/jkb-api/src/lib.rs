@@ -2151,6 +2151,11 @@ pub enum Request {
     /// and reopen them. Dry-run unless `apply`.
     #[serde(rename = "staging.retire")]
     StagingRetire(staging::RetireAsk),
+    /// Record whether each of a repository's staging branches shares history with trunk, as the
+    /// caller's git read it ([`staging::record_history`]): the fact `work.floor` files a lane under
+    /// the repository's retired branches by. Written only where the answer changed.
+    #[serde(rename = "staging.history")]
+    StagingHistory(staging::HistoryAsk),
     /// The Work floor: the open work landing on each repository's staging branches, who is on each
     /// card and whether they are moving, and what landed in the last day as a count
     /// ([`jkb_core::work_floor::floor`]). Every session's, or one session's; answered `unchanged` when
@@ -3288,6 +3293,7 @@ impl Request {
         "trace.status",
         "session.summary",
         "staging.retire",
+        "staging.history",
         "work.floor",
         "design.compact",
         "attest.mint",
@@ -3490,6 +3496,7 @@ impl Request {
             Self::SessionSummary { .. } => "session.summary",
             Self::WorkFloor(_) => "work.floor",
             Self::StagingRetire(_) => "staging.retire",
+            Self::StagingHistory(_) => "staging.history",
             Self::DesignCompact { .. } => "design.compact",
             Self::DesignRetire { .. } => "design.retire",
             Self::DesignRestore { .. } => "design.restore",
@@ -3748,6 +3755,7 @@ impl Request {
             | Self::TaskLandTarget { .. }
             // Its dry run too: one function plans and applies, so the two cannot disagree.
             | Self::StagingRetire(_)
+            | Self::StagingHistory(_)
             | Self::TaskTake(_)
             | Self::TaskLocate { .. }
             | Self::TaskAbandon { .. }
@@ -4902,6 +4910,11 @@ pub enum Response {
         /// What was done, or would be.
         retired: staging::Retired,
     },
+    /// A `staging.history`.
+    StagingHistoryRecorded {
+        /// How many branches' answers changed, and so were written.
+        changed: usize,
+    },
     /// A `work.floor`.
     WorkFloor {
         /// The floor, or that it is unchanged.
@@ -5055,6 +5068,7 @@ impl Response {
             | Self::BranchTasks { .. }
             | Self::LandTargetSet(_)
             | Self::StagingRetired { .. }
+            | Self::StagingHistoryRecorded { .. }
             | Self::Pulsed { .. }
             | Self::Taken { .. }
             | Self::Abandoned { .. }
@@ -5281,6 +5295,7 @@ impl Response {
             | Self::BranchTasks { .. }
             | Self::LandTargetSet(_)
             | Self::StagingRetired { .. }
+            | Self::StagingHistoryRecorded { .. }
             | Self::Pulsed { .. }
             | Self::Taken { .. }
             | Self::Abandoned { .. }
@@ -8496,6 +8511,14 @@ impl LocalBackend {
                     db.read_with(move |c| staging::retire(c, None, &ask))?
                 };
                 Response::StagingRetired { retired }
+            }
+            Request::StagingHistory(ask) => {
+                let now = mq::now_ms();
+                Response::StagingHistoryRecorded {
+                    changed: db.write_txn_with(actor, move |c, m| {
+                        staging::record_history(c, m, &ask, now)
+                    })?,
+                }
             }
             Request::WorkFloor(ask) => {
                 let live = match &self.tickets {

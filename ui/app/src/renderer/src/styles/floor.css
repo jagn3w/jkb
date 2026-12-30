@@ -140,6 +140,27 @@
   font-weight: 500;
 }
 
+/* Retired branches: folded, muted, never a lane. */
+.floor-retired {
+  margin-top: var(--space-3);
+  color: var(--ink-muted);
+}
+
+.floor-retired > summary {
+  cursor: pointer;
+}
+
+.floor-retired-list {
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-4);
+  font-size: var(--text-sm);
+}
+
+.floor-retired-name {
+  font-family: var(--font-mono);
+  text-decoration: line-through;
+}
+
 .work-view-switch {
   display: flex;
   justify-content: flex-end;

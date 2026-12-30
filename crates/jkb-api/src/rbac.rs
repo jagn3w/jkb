@@ -171,8 +171,9 @@ impl OpPermission {
                  write investigations."
             }
             Self::TaskStatus => {
-                "Set a task's status directly, past its workflow, and retire a staging branch that \
-                 shares no history with trunk, reopening its unfinished tasks."
+                "Set a task's status directly, past its workflow; retire a staging branch that \
+                 shares no history with trunk, reopening its unfinished tasks; and record which \
+                 staging branches share history with trunk."
             }
             Self::TaskClaim => {
                 "Claim, start, take, abandon, decline or release work; choose where a task's work \
@@ -486,7 +487,10 @@ impl Request {
             }
             // It reopens tasks and releases claims of ended sessions: setting statuses past their
             // workflow, which is the coordinator's and the operator's alone.
-            | Self::StagingRetire(_) => OpPermission::TaskStatus,
+            | Self::StagingRetire(_)
+            // Its unrelated answer files a lane's open work under the retired branches: the same
+            // reading `staging.retire` trusts, vouched for by the same roles.
+            | Self::StagingHistory(_) => OpPermission::TaskStatus,
             Self::TaskAdd(_)
             | Self::TaskSet { .. }
             | Self::TaskEdit { .. }
@@ -799,6 +803,7 @@ impl Request {
             | Self::TaskStart(_)
             | Self::TaskLandTarget { .. }
             | Self::StagingRetire(_)
+            | Self::StagingHistory(_)
             | Self::TaskTake(_)
             | Self::TaskAbandon { .. }
             | Self::LeaseTake { .. }
@@ -1089,7 +1094,9 @@ impl Request {
             // held to one (`land::requester`).
             | Self::StagingLand(_)
             // Every unfinished task on a branch: no one task's.
-            | Self::StagingRetire(_) => Target::Shared,
+            | Self::StagingRetire(_)
+            // A repository's branches: no one task's.
+            | Self::StagingHistory(_) => Target::Shared,
             // An approval is held to the reviewer the span names by the engine (`design::approve`),
             // and is how a mapped `reviewer` subagent — attested, so held to one task for shared
             // writes — signs off a span naming `claude` (D53.5). Shared, it could never run.

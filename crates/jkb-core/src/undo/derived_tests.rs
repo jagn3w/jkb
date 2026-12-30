@@ -187,6 +187,13 @@ const LEGACY: &[&str] = &[
     "ci_commits release - work",
     "ci_commits reclaim - work",
     "ci_commits undo - work",
+    "branch_history insert - work",
+    "branch_history update - work",
+    "branch_history delete - work",
+    "branch_history claim - work",
+    "branch_history release - work",
+    "branch_history reclaim - work",
+    "branch_history undo - work",
     "session_gates insert DeleteRow work",
     "session_gates update Columns work",
     "session_gates delete - work",
@@ -240,6 +247,7 @@ const LEGACY: &[&str] = &[
     "check_runs insert_inverse Never",
     "ci_runs insert_inverse Irreversible",
     "ci_commits insert_inverse Irreversible",
+    "branch_history insert_inverse Irreversible",
     "session_gates insert_inverse DeleteRow",
     "task_assignments insert_inverse DeleteRow",
     "changelog insert_inverse Never",
@@ -247,6 +255,7 @@ const LEGACY: &[&str] = &[
     "exec_chains passed_over",
     "ci_runs passed_over",
     "ci_commits passed_over",
+    "branch_history passed_over",
 ];
 
 /// The table names the in-tree registry lists entities for, and `no_such_table`.
@@ -306,7 +315,7 @@ fn the_derived_undo_policy_equals_the_legacy_lists() {
 }
 
 /// The registry lists exactly the 28 tables the legacy entity list named — none lost in the move
-/// to per-extension specs, none gained.
+/// to per-extension specs, none gained — and the one entity added since (`branch_history`).
 #[test]
 fn the_registry_lists_exactly_the_legacy_entities() {
     let registry = crate::in_tree_registry().unwrap();
@@ -320,5 +329,5 @@ fn the_registry_lists_exactly_the_legacy_entities() {
         .collect();
     legacy.sort_unstable();
     assert_eq!(listed, legacy);
-    assert_eq!(listed.len(), 28);
+    assert_eq!(listed.len(), 29);
 }

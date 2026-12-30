@@ -114,6 +114,7 @@ const PLACED: &[(&str, Layer, Build)] = &[
     ("board", Sessions, Production),
     ("queue", Sessions, Production),
     ("staging", Sessions, Production),
+    ("branch_history", Sessions, Production),
     ("trace", Sessions, Production),
     ("plan_audit", Sessions, TestOnly),
     // L6 exec

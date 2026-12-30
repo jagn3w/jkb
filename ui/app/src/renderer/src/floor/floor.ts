@@ -64,7 +64,7 @@ export function drawnStages(lane: FloorLane): readonly FloorStage[] {
 
 /** Whether the floor has nothing open at all. */
 export function floorEmpty(floor: Pick<Floor, "repos">): boolean {
-  return floor.repos.every((r) => r.unbranched.length === 0 && r.released.length === 0 && r.lanes.every((l) => laneSize(l) === 0 && l.landed_24h === 0 && l.cancelled_24h === 0));
+  return floor.repos.every((r) => r.unbranched.length === 0 && r.released.length === 0 && r.retired.length === 0 && r.lanes.every((l) => laneSize(l) === 0 && l.landed_24h === 0 && l.cancelled_24h === 0));
 }
 
 /** The worker a card shows first: the one most in need of a look (stuck, waiting, abandoned) first. */

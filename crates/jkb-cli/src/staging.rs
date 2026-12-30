@@ -294,7 +294,47 @@ pub(crate) fn collect(kb: &Kb<'_>, ctx: &RepoCtx, include_merged: bool) -> Resul
             tasks: staged,
         });
     }
+    record_history(kb, ctx, &out)?;
     Ok(out)
+}
+
+/// Tell the daemon, which runs no git, what this listing's git said of each staging branch's
+/// history against trunk (`staging.history`), so `work.floor` files a branch that shares none
+/// under its repository's retired branches instead of drawing it as a live lane. The store writes
+/// only an answer that changed, so a listing redrawn on every write adds nothing.
+///
+/// A caller whose role may not vouch for the reading (`staging.history` is `staging.retire`'s
+/// permission) simply does not record it: the listing is what it asked for.
+fn record_history(kb: &Kb<'_>, ctx: &RepoCtx, listed: &[Staging]) -> Result<()> {
+    let Some(trunk) = &ctx.trunk else {
+        return Ok(());
+    };
+    let branches: Vec<jkb_api::staging::BranchHistoryFact> = listed
+        .iter()
+        .take(jkb_api::staging::MAX_HISTORY_BRANCHES)
+        .map(|s| jkb_api::staging::BranchHistoryFact {
+            branch: s.branch.clone(),
+            history: if s.ahead.is_unrelated() {
+                jkb_core::branch_history::History::Unrelated
+            } else {
+                jkb_core::branch_history::History::Shared
+            },
+        })
+        .collect();
+    if branches.is_empty() {
+        return Ok(());
+    }
+    let ask = jkb_api::staging::HistoryAsk {
+        repo: ctx.key.clone(),
+        trunk: trunk.clone(),
+        branches,
+    };
+    match kb.try_call(jkb_api::Request::StagingHistory(ask)) {
+        Ok(jkb_api::Response::StagingHistoryRecorded { .. }) => Ok(()),
+        Ok(other) => anyhow::bail!("staging.history answered {other:?}"),
+        Err(e) if e.code == jkb_api::ErrorCode::Forbidden => Ok(()),
+        Err(e) => Err(anyhow::anyhow!("staging.history: {}", e.message)),
+    }
 }
 
 /// Per-`collect` memo for the two answers that are **per branch and per review**, not per

@@ -657,3 +657,95 @@ fn a_pulse_marks_growth_only_when_the_transcript_moved() {
         .write_txn("t", move |c, m| pulse(c, m, &[bad], T0))
         .is_err());
 }
+
+// ---- retired branches -----------------------------------------------------------------------------
+
+/// A staging branch recorded as sharing no history with trunk is never a live lane, whatever is open
+/// on it: its tasks are named under the repository's retired branches, and a namesake in another
+/// repository, or a branch whose history was never read, stays a lane.
+#[test]
+fn an_unrelated_history_branch_never_draws_as_a_live_lane() {
+    use crate::branch_history::{record, History};
+    let db = db();
+    task(
+        &db,
+        "task:old-build",
+        "repo-a",
+        Some("fleet/old"),
+        "in_progress",
+    );
+    task(
+        &db,
+        "task:old-review",
+        "repo-a",
+        Some("fleet/old"),
+        "needs_review",
+    );
+    task(&db, "task:new", "repo-a", Some("fleet/next"), "in_progress");
+    task(
+        &db,
+        "task:other",
+        "repo-b",
+        Some("fleet/old"),
+        "in_progress",
+    );
+    task(
+        &db,
+        "task:unread",
+        "repo-a",
+        Some("fleet/unread"),
+        "in_progress",
+    );
+    db.write_txn("t", |c, m| {
+        record(
+            c,
+            m,
+            "repo-a",
+            "fleet/old",
+            "main",
+            History::Unrelated,
+            T0 - 5,
+        )?;
+        record(
+            c,
+            m,
+            "repo-a",
+            "fleet/next",
+            "main",
+            History::Shared,
+            T0 - 5,
+        )
+    })
+    .unwrap();
+    let f = read(&db, FloorAsk::default(), vec![], T0);
+    let a = f.repos.iter().find(|r| r.repo == "repo-a").unwrap();
+    let live: Vec<&str> = a.lanes.iter().map(|l| l.branch.as_str()).collect();
+    assert!(!live.contains(&"fleet/old"), "{live:?}");
+    assert!(
+        live.contains(&"fleet/next") && live.contains(&"fleet/unread"),
+        "{live:?}"
+    );
+    assert_eq!(a.retired.len(), 1, "{:?}", a.retired);
+    assert_eq!(a.retired[0].branch, "fleet/old");
+    assert_eq!(a.retired[0].read_at_ms, T0 - 5);
+    let open: Vec<&str> = a.retired[0].open.iter().map(|t| t.uid.as_str()).collect();
+    assert_eq!(open, ["task:old-build", "task:old-review"]);
+    let b = f.repos.iter().find(|r| r.repo == "repo-b").unwrap();
+    assert_eq!(b.lanes.len(), 1);
+    assert!(b.retired.is_empty());
+    // Recording the fact is a write, so a floor read before it is not current after it.
+    let before = db.read(|c| seq(c, &[], T0)).unwrap();
+    db.write_txn("t", |c, m| {
+        record(
+            c,
+            m,
+            "repo-a",
+            "fleet/unread",
+            "main",
+            History::Unrelated,
+            T0,
+        )
+    })
+    .unwrap();
+    assert_ne!(db.read(|c| seq(c, &[], T0)).unwrap(), before);
+}

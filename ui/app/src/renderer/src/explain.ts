@@ -446,6 +446,10 @@ export const EXPLAIN = {
       "Not on a branch yet: open tasks of this repository that record no staging branch to land on. They have no lane until a session starts them onto one.",
     released:
       "Released without finishing: tasks this session worked on that it no longer holds and no agent of it is on, still open. Someone else may take them up; nothing here releases or changes them.",
+    retired:
+      "Retired branches: staging branches that share no history with trunk. They were cut before trunk's history was rewritten, so nothing on them can land, and they are never drawn as lanes. Their open tasks are listed here; retiring a branch (jkb staging retire) puts them back to open.",
+    retiredBranch: (branch: string, readAt: string) =>
+      `${branch} shares no history with trunk, as git said when the staging branches were last listed (${readAt}). Open it to list the tasks still landing on it; a title opens that task.`,
     why: (why: "held" | "bound" | "launched") =>
       why === "held"
         ? "This session holds this task's claim."

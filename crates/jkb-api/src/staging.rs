@@ -128,6 +128,67 @@ pub struct RetireAsk {
     pub unrelated: Vec<String>,
 }
 
+/// The most branches one `staging.history` may record.
+pub const MAX_HISTORY_BRANCHES: usize = 256;
+
+/// One branch's history against trunk, as the caller's git read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchHistoryFact {
+    /// The staging branch.
+    pub branch: String,
+    /// Whether it shares history with trunk.
+    pub history: jkb_core::branch_history::History,
+}
+
+/// `staging.history`'s ask: what the caller's git said of `repo`'s staging branches against
+/// `trunk`. A branch whose history could not be read is left out, never sent as either answer.
+///
+/// Like [`RetireAsk::unrelated`], a git fact this daemon cannot read: the caller reads it (every
+/// `jkb staging ls`, through `staging::collect`) and vouches for it. Held to the same permission
+/// as `staging.retire` ([`crate::rbac`]), since an unrelated answer files a lane's open work under
+/// the retired branches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryAsk {
+    /// The repository key (`repo=`).
+    pub repo: String,
+    /// The trunk the answers were measured against.
+    pub trunk: String,
+    /// Each branch's answer.
+    pub branches: Vec<BranchHistoryFact>,
+}
+
+/// `staging.history`: record each of `ask.branches` ([`jkb_core::branch_history::record`]),
+/// writing only those whose answer changed. Answers how many did.
+///
+/// # Errors
+/// [`crate::ErrorCode::Invalid`] for a malformed repository key, branch or trunk, or more than
+/// [`MAX_HISTORY_BRANCHES`] branches; a database error.
+pub fn record_history(
+    conn: &Connection,
+    meta: &jkb_core::WriteMeta,
+    ask: &HistoryAsk,
+    now_ms: i64,
+) -> Result<usize, ApiError> {
+    check_name("repo key", &ask.repo)?;
+    check_name("trunk", &ask.trunk)?;
+    if ask.branches.len() > MAX_HISTORY_BRANCHES {
+        return Err(crate::ApiError::with_code(
+            crate::ErrorCode::Invalid,
+            format!("at most {MAX_HISTORY_BRANCHES} branches a history"),
+        ));
+    }
+    let mut changed = 0;
+    for b in &ask.branches {
+        check_name("branch", &b.branch)?;
+        if jkb_core::branch_history::record(
+            conn, meta, &ask.repo, &b.branch, &ask.trunk, b.history, now_ms,
+        )? {
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
 /// What retiring did, or would do, to one task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetiredTask {

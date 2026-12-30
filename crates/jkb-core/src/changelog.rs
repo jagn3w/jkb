@@ -755,6 +755,7 @@ mod tests {
         crate::check_run::CHECK_RUNS,
         crate::ci_ledger::CI_RUNS,
         crate::ci_ledger::CI_COMMITS,
+        crate::branch_history::BRANCH_HISTORY,
         crate::claude_session::strategy::CLAUDE_SESSION_STRATEGIES,
         crate::session_gate::SESSION_GATES,
         crate::exec::EXEC_REQUESTS,

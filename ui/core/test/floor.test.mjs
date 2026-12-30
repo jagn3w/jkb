@@ -83,3 +83,19 @@ test("an unknown stage, verdict or why is malformed, never drawn as another", ()
   i.repos[0].lanes[0].landed_24h = -1;
   assert.equal(decodeFloorAnswer(i), undefined);
 });
+
+test("a retired branch decodes apart from the lanes, and a malformed one is refused", () => {
+  const f = floor();
+  f.repos[0].retired = [{ branch: "fleet/old", read_at_ms: 5, open: [{ uid: "t9", title: "old work" }] }];
+  const a = decodeFloorAnswer(f);
+  assert.deepEqual(a.floor.repos[0].retired, [{ branch: "fleet/old", read_at_ms: 5, open: [{ uid: "t9", title: "old work" }] }]);
+  assert.deepEqual(
+    a.floor.repos[0].lanes.map((l) => l.branch),
+    ["fleet/deps"],
+  );
+  // An older daemon sends none.
+  assert.deepEqual(decodeFloorAnswer(floor()).floor.repos[0].retired, []);
+  const g = floor();
+  g.repos[0].retired = [{ branch: "fleet/old", open: [] }];
+  assert.equal(decodeFloorAnswer(g), undefined);
+});

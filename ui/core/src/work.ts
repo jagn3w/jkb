@@ -241,10 +241,21 @@ export interface FloorLane {
   readonly newest_ms: number | null;
 }
 
+/**
+ * `jkb_core::work_floor::RetiredLane`: a staging branch git last said shares no history with trunk,
+ * with the open tasks still landing on it. Never a lane.
+ */
+export interface RetiredLane {
+  readonly branch: string;
+  readonly read_at_ms: number;
+  readonly open: readonly FloorFinished[];
+}
+
 /** `jkb_core::work_floor::RepoFloor`. */
 export interface RepoFloor {
   readonly repo: string;
   readonly lanes: readonly FloorLane[];
+  readonly retired: readonly RetiredLane[];
   readonly unbranched: readonly FloorCard[];
   readonly released: readonly FloorCard[];
 }
@@ -323,20 +334,32 @@ function decodeLane(v: unknown): FloorLane | undefined {
     if (cards === undefined) return undefined;
     stages[s] = cards;
   }
-  const landed_recent = every(v["landed_recent"] ?? [], (x) => (isObject(x) && isStr(x["uid"]) && isStr(x["title"]) ? { uid: x["uid"], title: x["title"] } : undefined));
+  const landed_recent = every(v["landed_recent"] ?? [], decodeFinished);
   const sessions = every(v["sessions"] ?? [], (x) => (isStr(x) ? x : undefined));
   const newest_ms = optNum(v["newest_ms"]);
   if (landed_recent === undefined || sessions === undefined || newest_ms === undefined) return undefined;
   return { repo: v["repo"], branch: v["branch"], onto_lane, stages, landed_24h: v["landed_24h"], cancelled_24h: v["cancelled_24h"], landed_recent, sessions, newest_ms };
 }
 
+function decodeFinished(x: unknown): FloorFinished | undefined {
+  return isObject(x) && isStr(x["uid"]) && isStr(x["title"]) ? { uid: x["uid"], title: x["title"] } : undefined;
+}
+
+function decodeRetired(v: unknown): RetiredLane | undefined {
+  if (!isObject(v) || !isStr(v["branch"]) || typeof v["read_at_ms"] !== "number") return undefined;
+  const open = every(v["open"] ?? [], decodeFinished);
+  if (open === undefined) return undefined;
+  return { branch: v["branch"], read_at_ms: v["read_at_ms"], open };
+}
+
 function decodeRepoFloor(v: unknown): RepoFloor | undefined {
   if (!isObject(v) || !isStr(v["repo"])) return undefined;
   const lanes = every(v["lanes"] ?? [], decodeLane);
+  const retired = every(v["retired"] ?? [], decodeRetired);
   const unbranched = every(v["unbranched"] ?? [], decodeCard);
   const released = every(v["released"] ?? [], decodeCard);
-  if (lanes === undefined || unbranched === undefined || released === undefined) return undefined;
-  return { repo: v["repo"], lanes, unbranched, released };
+  if (lanes === undefined || retired === undefined || unbranched === undefined || released === undefined) return undefined;
+  return { repo: v["repo"], lanes, retired, unbranched, released };
 }
 
 /**

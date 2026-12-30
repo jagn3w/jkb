@@ -4,7 +4,7 @@
 
 import { useEffect, useState } from "react";
 
-import type { Floor, FloorAsk, FloorCard } from "@jkb/core";
+import type { Floor, FloorAsk, FloorCard, RepoFloor } from "@jkb/core";
 
 import { EXPLAIN } from "../explain";
 import { Explained } from "../Explained";
@@ -74,6 +74,46 @@ function Loose({ label, kind, cards, now, onOpen }: { readonly label: string; re
   );
 }
 
+/**
+ * A repository's retired branches: staging branches git said share no history with trunk. Folded
+ * by default, each named with how many open tasks still land on it, never drawn as a lane.
+ */
+function Retired({ retired, onOpen }: { readonly retired: RepoFloor["retired"]; readonly onOpen: (uid: string) => void }): React.JSX.Element | null {
+  if (retired.length === 0) return null;
+  return (
+    <details className="floor-loose floor-retired" aria-label="Retired branches">
+      <summary className="floor-loose-head">
+        <Explained text={EXPLAIN.floor.retired}>Retired branches</Explained> <span className="muted">{retired.length}</span>
+      </summary>
+      <ul className="floor-retired-list">
+        {retired.map((b) => (
+          <li key={b.branch}>
+            <details>
+              <summary>
+                <Explained text={EXPLAIN.floor.retiredBranch(b.branch, new Date(b.read_at_ms).toLocaleString())}>
+                  <span className="floor-retired-name">{b.branch}</span>
+                </Explained>{" "}
+                <span className="muted">
+                  · {b.open.length} open {b.open.length === 1 ? "task" : "tasks"} still {b.open.length === 1 ? "lands" : "land"} on it
+                </span>
+              </summary>
+              <ul className="floor-landed-list">
+                {b.open.map((t) => (
+                  <li key={t.uid}>
+                    <button type="button" className="link" onClick={() => onOpen(t.uid)}>
+                      {t.title}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 /** The floor itself, from a reading: one section per repository, its trunk strip, then its lanes. */
 export function FloorView({ floor, onOpen, emptyText }: { readonly floor: Floor; readonly onOpen: (uid: string) => void; readonly emptyText: string }): React.JSX.Element {
   const now = floor.now_ms;
@@ -98,6 +138,7 @@ export function FloorView({ floor, onOpen, emptyText }: { readonly floor: Floor;
           ))}
           <Loose label="Not on a branch yet" kind="unbranched" cards={r.unbranched} now={now} onOpen={onOpen} />
           <Loose label="Released without finishing" kind="released" cards={r.released} now={now} onOpen={onOpen} />
+          <Retired retired={r.retired} onOpen={onOpen} />
         </section>
       ))}
     </div>

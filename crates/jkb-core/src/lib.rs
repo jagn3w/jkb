@@ -18,6 +18,7 @@ pub mod autonomy;
 pub mod binding;
 pub mod blob;
 pub mod board;
+pub mod branch_history;
 pub mod check_run;
 pub mod ci_ledger;
 pub mod claim;

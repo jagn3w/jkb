@@ -1622,6 +1622,62 @@ fn staging_ls_groups_tasks_under_the_branch_they_land_on() {
     assert!(f.staging(&[]).as_array().unwrap().is_empty());
 }
 
+/// A staging branch that shares no history with trunk is told to the daemon by the listing, which
+/// is where git runs, so the Work floor files it under the repository's retired branches and never
+/// draws it as a live lane; recut from trunk under the same name, the next listing makes it a lane
+/// again.
+#[test]
+fn staging_ls_retires_a_branch_with_no_history_on_the_work_floor() {
+    let f = Fixture::new();
+    let a = f.add_task("work on a rewritten-away branch");
+    let onto = f.work(&a)["onto"].as_str().unwrap().to_owned();
+    let floor = |db: &Path| {
+        let db = jkb_core::Db::open(db).unwrap();
+        let ask = jkb_core::work_floor::FloorAsk::default();
+        match db
+            .read(move |c| jkb_core::work_floor::floor(c, &ask, &[], 0))
+            .unwrap()
+        {
+            jkb_core::work_floor::FloorAnswer::Floor(f) => *f,
+            jkb_core::work_floor::FloorAnswer::Unchanged { .. } => {
+                unreachable!("asked with no seq")
+            }
+        }
+    };
+    let lanes = |f: &jkb_core::work_floor::Floor| -> (Vec<String>, Vec<String>) {
+        (
+            f.repos
+                .iter()
+                .flat_map(|r| r.lanes.iter().map(|l| l.branch.clone()))
+                .collect(),
+            f.repos
+                .iter()
+                .flat_map(|r| r.retired.iter().map(|l| l.branch.clone()))
+                .collect(),
+        )
+    };
+    f.staging(&[]);
+    assert_eq!(lanes(&floor(&f.db)), (vec![onto.clone()], vec![]));
+
+    // The branch's name now holds a commit of another root, as after trunk's history was rewritten.
+    let tree = git(&f.repo, &["mktree"]);
+    let alone = git(&f.repo, &["commit-tree", tree.trim(), "-m", "another root"]);
+    git(&f.repo, &["branch", "-f", &onto, alone.trim()]);
+    f.staging(&[]);
+    let retired = floor(&f.db);
+    assert_eq!(lanes(&retired), (vec![], vec![onto.clone()]));
+    let open: Vec<&str> = retired.repos[0].retired[0]
+        .open
+        .iter()
+        .map(|t| t.uid.as_str())
+        .collect();
+    assert_eq!(open, [a.as_str()]);
+
+    git(&f.repo, &["branch", "-f", &onto, "main"]);
+    f.staging(&[]);
+    assert_eq!(lanes(&floor(&f.db)), (vec![onto], vec![]));
+}
+
 /// Recording a review tags the task and moves it into `needs_review` — the only author of
 /// that transition (design D38.4/D38.6).
 #[test]

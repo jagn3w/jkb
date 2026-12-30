@@ -62,7 +62,7 @@
             "name": "task_write"
           },
           {
-            "describe": "Set a task's status directly, past its workflow, and retire a staging branch that shares no history with trunk, reopening its unfinished tasks.",
+            "describe": "Set a task's status directly, past its workflow; retire a staging branch that shares no history with trunk, reopening its unfinished tasks; and record which staging branches share history with trunk.",
             "name": "task_status"
           },
           {
@@ -175,7 +175,7 @@
             "name": "task_write"
           },
           {
-            "describe": "Set a task's status directly, past its workflow, and retire a staging branch that shares no history with trunk, reopening its unfinished tasks.",
+            "describe": "Set a task's status directly, past its workflow; retire a staging branch that shares no history with trunk, reopening its unfinished tasks; and record which staging branches share history with trunk.",
             "name": "task_status"
           },
           {
@@ -638,7 +638,7 @@
             "name": "task_write"
           },
           {
-            "describe": "Set a task's status directly, past its workflow, and retire a staging branch that shares no history with trunk, reopening its unfinished tasks.",
+            "describe": "Set a task's status directly, past its workflow; retire a staging branch that shares no history with trunk, reopening its unfinished tasks; and record which staging branches share history with trunk.",
             "name": "task_status"
           },
           {
@@ -753,7 +753,7 @@
             "name": "task_write"
           },
           {
-            "describe": "Set a task's status directly, past its workflow, and retire a staging branch that shares no history with trunk, reopening its unfinished tasks.",
+            "describe": "Set a task's status directly, past its workflow; retire a staging branch that shares no history with trunk, reopening its unfinished tasks; and record which staging branches share history with trunk.",
             "name": "task_status"
           },
           {
@@ -1213,7 +1213,7 @@
             "name": "task_write"
           },
           {
-            "describe": "Set a task's status directly, past its workflow, and retire a staging branch that shares no history with trunk, reopening its unfinished tasks.",
+            "describe": "Set a task's status directly, past its workflow; retire a staging branch that shares no history with trunk, reopening its unfinished tasks; and record which staging branches share history with trunk.",
             "name": "task_status"
           },
           {
@@ -1324,7 +1324,7 @@
             "name": "task_write"
           },
           {
-            "describe": "Set a task's status directly, past its workflow, and retire a staging branch that shares no history with trunk, reopening its unfinished tasks.",
+            "describe": "Set a task's status directly, past its workflow; retire a staging branch that shares no history with trunk, reopening its unfinished tasks; and record which staging branches share history with trunk.",
             "name": "task_status"
           },
           {

@@ -250,6 +250,7 @@ export const SERVED_OPS = [
   "trace.status",
   "session.summary",
   "staging.retire",
+  "staging.history",
   "work.floor",
   "design.compact",
   "attest.mint",

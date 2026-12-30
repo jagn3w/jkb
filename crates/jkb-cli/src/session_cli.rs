@@ -72,6 +72,11 @@ impl<'a> Kb<'a> {
             .map_err(|e| op_error(e, self.remote, op))
     }
 
+    /// [`Kb::call`], answering the op's own error, so the caller can tell a refusal from a failure.
+    pub(crate) fn try_call(&self, request: Request) -> Result<Response, jkb_api::ApiError> {
+        self.backend.call(request)
+    }
+
     /// The owner to claim as when none was named: the one `jkb serve` holds this call's claims to when
     /// an attestation ticket vouches for it (its Claude session's, `role.whoami`), else this process's
     /// own ([`owner::preferred_owner`]). In-process there is no ticket, so nothing is asked.

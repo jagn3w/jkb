@@ -7,7 +7,9 @@
 //! cancelled on a lane in the last 24 hours is a **count**, never rows: finished work is history,
 //! read only when the operator opens it. The open tasks a session holds with no land target are its
 //! repository's "not on a branch yet"; the ones it held earlier and let go unfinished are
-//! "released without finishing".
+//! "released without finishing". A staging branch git last said shares no history with trunk
+//! ([`crate::branch_history`], recorded by the CLI's staging listing, since the daemon runs no git)
+//! is never a lane: its open tasks are named under the repository's retired branches.
 //!
 //! **One verdict per worker, from four signals** ([`verdict`]): an agent's recorded end (A), a live
 //! harness ticket (B), its transcript's growth (C, sampled as size and modification time only, never
@@ -35,7 +37,7 @@ use crate::notify::NotifState;
 use crate::timeline::{self, LiveAgent};
 use crate::work_state::{self, WorkState};
 use crate::workflow::store as wf;
-use crate::{item, tag, transition, Result};
+use crate::{branch_history, item, tag, transition, Result};
 
 /// How recently a transcript must have grown for its agent to read as working (rule 3): 90 s. A model
 /// turn with no tool call writes its transcript as it streams, so this covers the long thinking a
@@ -346,6 +348,18 @@ pub struct Lane {
     pub newest_ms: Option<i64>,
 }
 
+/// A staging branch open tasks still land on that shares no history with trunk, as git last said
+/// ([`crate::branch_history`]): retired, never a live lane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredLane {
+    /// The staging branch.
+    pub branch: String,
+    /// When the read that found it unrelated ran (Unix ms).
+    pub read_at_ms: i64,
+    /// The open tasks still landing on it, by uid.
+    pub open: Vec<Finished>,
+}
+
 /// One repository's floor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoFloor {
@@ -353,6 +367,9 @@ pub struct RepoFloor {
     pub repo: String,
     /// Its lanes, the newest activity first.
     pub lanes: Vec<Lane>,
+    /// Its staging branches that share no history with trunk, by name: what still lands on each,
+    /// never drawn as a lane.
+    pub retired: Vec<RetiredLane>,
     /// Open tasks held (or bound, or launched for) with no land target recorded yet.
     pub unbranched: Vec<Card>,
     /// Open tasks the asking session's agents worked earlier and let go unfinished: no claim of the
@@ -1037,8 +1054,39 @@ fn build(conn: &crate::Conn<'_>, ask: &FloorAsk, live: &[LiveAgent], now_ms: i64
         }
     }
 
+    // A branch git last said shares no history with trunk is retired, whatever is still open on
+    // it: the cards are named under the repository's retired branches, never drawn as a lane.
+    let unrelated = branch_history::unrelated(conn)?;
     for ((repo, branch), mut lane) in lanes {
         if lane.stages.is_empty() {
+            continue;
+        }
+        if let Some(read_at_ms) = unrelated.get(&(repo.clone(), branch.clone())) {
+            let mut open: Vec<Finished> = [
+                lane.stages.design,
+                lane.stages.waiting,
+                lane.stages.building,
+                lane.stages.review,
+                lane.stages.ready,
+                lane.stages.landing,
+            ]
+            .into_iter()
+            .flatten()
+            .map(|c| Finished {
+                uid: c.uid,
+                title: c.title,
+            })
+            .collect();
+            open.sort_by(|a, b| a.uid.cmp(&b.uid));
+            repos
+                .entry(repo.clone())
+                .or_insert_with(|| empty_repo(&repo))
+                .retired
+                .push(RetiredLane {
+                    branch,
+                    read_at_ms: *read_at_ms,
+                    open,
+                });
             continue;
         }
         lane.onto_lane = branch_onto
@@ -1065,9 +1113,15 @@ fn build(conn: &crate::Conn<'_>, ask: &FloorAsk, live: &[LiveAgent], now_ms: i64
     }
     let mut out: Vec<RepoFloor> = repos
         .into_values()
-        .filter(|r| !(r.lanes.is_empty() && r.unbranched.is_empty() && r.released.is_empty()))
+        .filter(|r| {
+            !(r.lanes.is_empty()
+                && r.retired.is_empty()
+                && r.unbranched.is_empty()
+                && r.released.is_empty())
+        })
         .collect();
     for r in &mut out {
+        r.retired.sort_by(|a, b| a.branch.cmp(&b.branch));
         r.lanes.sort_by(|a, b| {
             b.newest_ms
                 .cmp(&a.newest_ms)
@@ -1085,6 +1139,7 @@ fn empty_repo(repo: &str) -> RepoFloor {
     RepoFloor {
         repo: repo.to_owned(),
         lanes: Vec::new(),
+        retired: Vec::new(),
         unbranched: Vec::new(),
         released: Vec::new(),
     }
