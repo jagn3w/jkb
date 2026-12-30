@@ -156,17 +156,53 @@ test("cuesForEnds: a landing that ended 0 is landed, a run that ended non-zero i
   assert.deepEqual(sfx.cuesForEnds(new Set(["exec-1", "exec-2", "exec-3", "exec-4", "exec-5"]), ended), ["landed", "failed"]);
   assert.deepEqual(sfx.cuesForEnds(new Set(["exec-4"]), ended), [], "a run that succeeded is quiet");
   assert.deepEqual(sfx.cuesForEnds(new Set(["exec-5"]), ended), [], "a landing that failed is not the operator's run");
-  assert.deepEqual(sfx.cuesForEnds(new Set(["exec-9"]), ended), [], "only what was running at the last read");
+  assert.deepEqual(sfx.cuesForEnds(new Set(["exec-9"]), ended), [], "only what was open at the last read");
   assert.deepEqual(sfx.cuesForEnds(new Set(["exec-2"]), [{ id: "exec-2", state: "running" }]), [], "no exit yet: nothing");
 });
 
 test("a run that ends between the running read and the all read sounds once, not again at the next read", () => {
   // Read 1: exec-7 runs. Read 2: the running list still has it, but `all` already shows its exit.
-  const first = sfx.runningAfter([{ id: "exec-7" }], [{ id: "exec-7" }]);
+  const first = sfx.openAfter({ pending: [], running: [{ id: "exec-7" }], all: [{ id: "exec-7" }] });
   assert.deepEqual([...first], ["exec-7"], "running, no exit yet: carried to the next read");
   const ended = [{ id: "exec-7", kind: "land", exit_status: 0, state: "finished" }];
   assert.deepEqual(sfx.cuesForEnds(first, ended), ["landed"], "it sounds at the read that sees it end");
-  const second = sfx.runningAfter([{ id: "exec-7" }, { id: "exec-8" }], ended);
+  const second = sfx.openAfter({ pending: [], running: [{ id: "exec-7" }, { id: "exec-8" }], all: ended });
   assert.deepEqual([...second], ["exec-8"], "an id `all` shows ended is not carried, though `running` still lists it");
   assert.deepEqual(sfx.cuesForEnds(second, ended), [], "the next read is quiet");
+});
+
+/** The provider's step over one read (RequestsProvider's reload): the cues it plays, and what it carries. */
+function step(was, read) {
+  return { cues: sfx.cuesForEnds(was, read.all), open: sfx.openAfter(read) };
+}
+
+test("a run seen only pending that has ended by the next read sounds once", () => {
+  // Read 1: exec-3 is waiting on the operator. Read 2: it ran and failed at once, so no read saw it running.
+  const r1 = step(undefined, { pending: [{ id: "exec-3" }], running: [], all: [{ id: "exec-3", state: "pending" }] });
+  assert.deepEqual(r1.cues, [], "the first read says nothing");
+  assert.deepEqual([...r1.open], ["exec-3"], "a pending request is carried");
+  const failedRow = { id: "exec-3", kind: "run", exit_status: 2, state: "finished" };
+  const r2 = step(r1.open, { pending: [], running: [], all: [failedRow] });
+  assert.deepEqual(r2.cues, ["failed"], "it sounds at the read that shows it ended");
+  assert.deepEqual([...r2.open], [], "ended: not carried");
+  const r3 = step(r2.open, { pending: [], running: [], all: [failedRow] });
+  assert.deepEqual(r3.cues, [], "the next read is quiet");
+});
+
+test("a read overtaken and dropped does not lose a run's end", () => {
+  // Read 1 sees exec-4 pending. Read A (pending -> running) is overtaken by read B (running -> ended),
+  // so the provider drops A and B is judged against read 1.
+  const r1 = step(new Set(), { pending: [{ id: "exec-4" }], running: [], all: [{ id: "exec-4", state: "pending" }] });
+  const ended = [{ id: "exec-4", kind: "run", exit_status: 1, state: "finished" }];
+  // B's running list was answered before the run ended, its `all` after.
+  const b = step(r1.open, { pending: [], running: [{ id: "exec-4" }], all: ended });
+  assert.deepEqual(b.cues, ["failed"], "it sounds although no kept read saw it running");
+  assert.deepEqual([...b.open], [], "listed running but shown ended: not carried");
+  assert.deepEqual(step(b.open, { pending: [], running: [], all: ended }).cues, [], "once per end");
+});
+
+test("a request that leaves pending without running is quiet", () => {
+  // Declined, refused and expired requests never ran: they have no exit status.
+  const r1 = step(new Set(), { pending: [{ id: "exec-5" }], running: [], all: [{ id: "exec-5", state: "pending" }] });
+  assert.deepEqual(step(r1.open, { pending: [], running: [], all: [{ id: "exec-5", kind: "run", state: "declined" }] }).cues, []);
 });

@@ -161,15 +161,15 @@ export const sfx = new Sfx(
   () => typeof document !== "undefined" && document.hasFocus(),
 );
 
-/** What a requests read says to play, against the ids running at the read before (`undefined`: the first read). */
+/** What a requests read says to play, against the ids open at the read before (`undefined`: the first read). */
 export function cuesForEnds(
-  wasRunning: ReadonlySet<string> | undefined,
+  wasOpen: ReadonlySet<string> | undefined,
   ended: readonly { readonly id: string; readonly kind?: string; readonly exit_status?: number; readonly state: string }[],
 ): Cue[] {
-  if (wasRunning === undefined) return [];
+  if (wasOpen === undefined) return [];
   const out: Cue[] = [];
   for (const v of ended) {
-    if (!wasRunning.has(v.id) || v.exit_status === undefined) continue;
+    if (!wasOpen.has(v.id) || v.exit_status === undefined) continue;
     if (v.kind === "land") {
       if (v.exit_status === 0 && !out.includes("landed")) out.push("landed");
     } else if (v.exit_status !== 0 && !out.includes("failed")) out.push("failed");
@@ -178,14 +178,20 @@ export function cuesForEnds(
 }
 
 /**
- * The ids running at a read, for the next read's `cuesForEnds`: `running`'s, less any `all` already
- * shows ended (with an exit). The reads are made side by side, so a request that ends between them
- * is listed by both: its cue plays at this read, and must not play again at the next.
+ * The ids open at a read, for the next read's `cuesForEnds`: the pending and the running, less any
+ * `all` already shows ended (with an exit).
+ *
+ * Pending ones are carried too, not only running ones: a read can be overtaken by a newer one and
+ * dropped, and the running list can be answered after the run ended, so a run that fails at once may
+ * never be seen running. Carried while pending, its end still sounds at the read that shows it.
+ * And the reads are made side by side, so a request that ends between them is listed both as open
+ * and as ended: its cue plays at this read, and must not play again at the next.
  */
-export function runningAfter(
-  running: readonly { readonly id: string }[],
-  all: readonly { readonly id: string; readonly exit_status?: number }[],
-): ReadonlySet<string> {
-  const ended = new Set(all.filter((v) => v.exit_status !== undefined).map((v) => v.id));
-  return new Set(running.map((v) => v.id).filter((id) => !ended.has(id)));
+export function openAfter(read: {
+  readonly pending: readonly { readonly id: string }[];
+  readonly running: readonly { readonly id: string }[];
+  readonly all: readonly { readonly id: string; readonly exit_status?: number }[];
+}): ReadonlySet<string> {
+  const ended = new Set(read.all.filter((v) => v.exit_status !== undefined).map((v) => v.id));
+  return new Set([...read.pending, ...read.running].map((v) => v.id).filter((id) => !ended.has(id)));
 }
