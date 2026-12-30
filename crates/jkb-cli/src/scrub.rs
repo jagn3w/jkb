@@ -45,10 +45,6 @@ const DENYLIST: &str = ".jkb/scrub-denylist";
 /// The exemptions file, read as a blob of the commit being published.
 const ALLOW_PATH: &str = "scripts/scrub-scan.allow";
 
-/// The graft file the scanner's git reads: under a file, so nothing can create it (as
-/// `gitrepo::git_cmd_unreplaced` names its own).
-const NO_GRAFT_FILE: &str = "/dev/null/jkb-no-grafts";
-
 /// The most ref-line bytes `jkb scrub pre-push` reads from git.
 const MAX_REFS_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -330,9 +326,11 @@ impl Drop for View {
 }
 
 /// The scanner's spawn: `/bin/bash <view>/scan.sh <args>` in the view, never a `bash` found on PATH,
-/// with the caller's repository selection scrubbed, replace objects and lazy fetches off, no graft
-/// file, and the denylist forced to `denylist` over any inherited `JKB_SCRUB_DENYLIST`. The global
-/// git config is kept, so the operator's `user.name` and `user.email` stay value rules.
+/// with the caller's repository selection scrubbed and the denylist forced to `denylist` over any
+/// inherited `JKB_SCRUB_DENYLIST`. The global git config is kept, so the operator's `user.name` and
+/// `user.email` stay value rules; the scanner reads those (and `safe.directory`) once and runs
+/// every git of its own under settings it pins, with replace objects, grafts and lazy fetches off,
+/// so nothing else here needs setting for its git.
 fn scanner_cmd(view: &Path, args: &[&str], denylist: &Path, host: &Host) -> Command {
     let mut cmd = Command::new("/bin/bash");
     cmd.arg(view.join("scan.sh")).args(args).current_dir(view);
@@ -345,9 +343,6 @@ fn scanner_cmd(view: &Path, args: &[&str], denylist: &Path, host: &Host) -> Comm
         cmd.env("HOME", h);
     }
     cmd.env("JKB_SCRUB_DENYLIST", denylist)
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_GRAFT_FILE", NO_GRAFT_FILE)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
     cmd

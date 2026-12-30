@@ -693,10 +693,119 @@ case_short_entry_redacted() {
         || fail "short entry redacted" "$bad"
 }
 
+# The caller's git settings cannot change a finding. Each setting below, set otherwise, turned a scan
+# that should fail into exit 0 or 2, or changed what it printed (measured on git 2.51.1 before the
+# scanner pinned its own settings: color.ui=always dropped every --diffs line finding,
+# log.showRoot=false the root commit's, diff.submodule=log refused the submodule commit). They are
+# placed where a machine can hold them, one place at a time: the global file (named by
+# GIT_CONFIG_GLOBAL, and ~/.gitconfig), the repository's own config, and the environment
+# (GIT_CONFIG_COUNT, GIT_CONFIG_PARAMETERS and the diff and pager variables). Each must print exactly what the clean run prints, for --tree (a rev and the working
+# tree), --messages and --diffs, over history that starts at a root commit holding values and
+# includes a submodule.
+hostile_settings=(
+    color.ui=always color.diff=always color.grep=always log.showRoot=false diff.submodule=log
+    core.quotePath=true diff.relative=true diff.interHunkContext=10 grep.column=true
+    grep.fullName=true grep.patternType=fixed grep.lineNumber=false submodule.recurse=true
+    core.bigFileThreshold=1 diff.noprefix=true diff.mnemonicPrefix=true log.decorate=full
+    i18n.logOutputEncoding=ISO-8859-1 diff.external=/bin/false core.pager=/bin/false
+    log.showSignature=true diff.renames=copies
+)
+# Set only where the scanner reads no settings at all (the global file and the environment):
+# core.abbrev is not pinned, since in the repository's own config it changes how long a printed id
+# is and never a finding, so it shows whether those two places are read at all.
+hostile_unread=(core.abbrev=40)
+case_hostile_git_config() {
+    local bad="" list kv i want_out want_rc
+    mkrepo hostile
+    printf 'root by %s at %s\n' "$s_user" "$s_email" >"$r/root.txt"
+    git_q -C "$r" add -A && git_q -C "$r" commit -qm "root, from $s_user"
+    printf 'one\ntwo %s\nthree\nfour\nfive %s/x\n' "$s_user" "$s_home" >"$r/later.txt"
+    git_q -C "$r" update-index --add --cacheinfo "160000,$(printf '1%.0s' {1..40}),sub"
+    git_q -C "$r" add later.txt && git_q -C "$r" commit -qm "a submodule, and $s_host"
+    printf '~%s\n' "$s_user" >"$work/deny-hostile"
+    list="$work/hostile-commits"
+    git -C "$r" rev-list HEAD >"$list"
+
+    # hostile_scans — every mode, each run's exit and output appended to $got.
+    hostile_scans() {
+        local m
+        got=""
+        for m in "--tree HEAD" "--tree" "--messages @$list" "--diffs @$list" "--diffs HEAD" \
+            "--tree HEAD --messages @$list --diffs @$list"; do
+            # shellcheck disable=SC2086
+            JKB_SCRUB_DENYLIST="$work/deny-hostile" scan $m --redact-entries
+            got="$got[$m] exit $rc"$'\n'"$out"$'\n'
+        done
+    }
+    hostile_scans
+    want_out="$got"
+    for want_rc in "root.txt:1: email" "root.txt:1: a denylist entry" \
+        "later.txt:2: a denylist entry" "later.txt:5: home-path"; do
+        grep -q "^commit [0-9a-f]* $want_rc$" <<<"$want_out" \
+            || bad="$bad [the clean --diffs run misses '$want_rc', so the case proves nothing]"
+    done
+    grep -q '^commit [0-9a-f]*: mac-hostname$' <<<"$want_out" \
+        || bad="$bad [the clean --messages run misses the submodule commit's finding]"
+
+    printf '[%s]\n' core >"$work/hostile-global"
+    for kv in "${hostile_settings[@]}" "${hostile_unread[@]}"; do
+        git config -f "$work/hostile-global" "${kv%%=*}" "${kv#*=}"
+    done
+    GIT_CONFIG_GLOBAL="$work/hostile-global" hostile_scans
+    [ "$got" = "$want_out" ] || bad="$bad [GIT_CONFIG_GLOBAL changed the scan: $(diff <(printf '%s' "$want_out") <(printf '%s' "$got") | tr '\n' '|')]"
+    mkdir -p "$work/hostile-home"
+    cp "$work/hostile-global" "$work/hostile-home/.gitconfig"
+    HOME="$work/hostile-home" hostile_scans
+    [ "$got" = "$want_out" ] || bad="$bad [~/.gitconfig changed the scan: $(diff <(printf '%s' "$want_out") <(printf '%s' "$got") | tr '\n' '|')]"
+
+    i=0
+    local -a envs=()
+    for kv in "${hostile_settings[@]}" "${hostile_unread[@]}"; do
+        envs+=("GIT_CONFIG_KEY_$i=${kv%%=*}" "GIT_CONFIG_VALUE_$i=${kv#*=}")
+        i=$((i + 1))
+    done
+    for kv in "${envs[@]}"; do export "${kv?}"; done
+    export GIT_CONFIG_COUNT="$i" GIT_CONFIG_PARAMETERS="'color.ui'='always'" \
+        GIT_EXTERNAL_DIFF=/bin/false GIT_DIFF_OPTS=--unified=5 GIT_PAGER=/bin/false \
+        GIT_NOTES_REF=refs/notes/hostile
+    hostile_scans
+    for kv in "${envs[@]}"; do unset "${kv%%=*}"; done
+    unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_EXTERNAL_DIFF GIT_DIFF_OPTS GIT_PAGER GIT_NOTES_REF
+    [ "$got" = "$want_out" ] || bad="$bad [the environment changed the scan: $(diff <(printf '%s' "$want_out") <(printf '%s' "$got") | tr '\n' '|')]"
+
+    for kv in "${hostile_settings[@]}"; do
+        git -C "$r" config "${kv%%=*}" "${kv#*=}"
+    done
+    hostile_scans
+    [ "$got" = "$want_out" ] || bad="$bad [the repository's own config changed the scan: $(diff <(printf '%s' "$want_out") <(printf '%s' "$got") | tr '\n' '|')]"
+    [ -z "$bad" ] && ok "git settings in the global file, the repository or the environment change no finding" \
+        || fail "hostile git config" "$bad"
+}
+
+# Every git call in the scanner goes through gitp, the wrapper that pins its settings; only
+# caller_config, which reads the caller's identity and safe.directory, calls git bare. Read from the
+# source, so a new call that forgets the wrapper fails here rather than in a hostile machine's push.
+# A die2 message names git in prose, so the text after `die2` is not read, nor is a comment; a
+# quoted `git` counts only when quoted alone (`"git" log`), not inside a label (`"git user.name"`).
+case_every_git_call_is_pinned() {
+    local bare
+    bare="$(awk '
+        /^(gitp|caller_config)\(\) \{/ { skip = 1 }
+        skip { if ($0 ~ /^}/) skip = 0; next }
+        { line = $0; sub(/die2 .*/, "", line); sub(/^[ \t]*#.*/, "", line); sub(/[ \t]#.*/, "", line) }
+        line ~ /(^|[^-_.A-Za-z0-9\/"'"'"'])\\?git[ \t]+[^] \t]/ || line ~ /["'"'"']git["'"'"'][ \t]+[^] \t]/ {
+            print NR ": " $0
+        }
+    ' "$repo_root/scripts/scrub-scan.sh")"
+    [ -z "$bare" ] && ok "every git call in the scanner goes through its pinned wrapper" \
+        || fail "a bare git call" "$bare"
+}
+
 run_cases case_audit_kinds_caught case_placeholders_pass case_output_never_prints_value \
     case_denylist_hygiene case_messages case_allow_file case_case_insensitive case_git_identity \
     case_host_inside_allowed_match case_url_login case_path_redacted case_whole_word case_whole_word_locales case_usage \
     case_diffs case_commit_list case_allow_file_flag case_require_denylist case_attribute_neutrality \
-    case_tree_diffs_parity case_redact_entries case_quoted_diff_paths case_short_entry_redacted
+    case_tree_diffs_parity case_redact_entries case_quoted_diff_paths case_short_entry_redacted \
+    case_hostile_git_config case_every_git_call_is_pinned
 
 finish

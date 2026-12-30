@@ -11,7 +11,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{landing_scan, pre_push, scanner_cmd, Host, Outcome, Pusher, LAND_SCAN_BOUND};
+use super::{
+    landing_scan, pre_push, scanner_cmd, Host, Outcome, Pusher, LAND_SCAN_BOUND, SCRUB_SCAN_SCRIPT,
+};
 use jkb_api::scrub::ScanVerdict;
 
 /// The made-up denylist value. Not a structural rule's shape, so this file scans clean.
@@ -68,7 +70,27 @@ fn the_scanner_spawn_does_not_inherit_a_repository_selection() {
         )),
         "{set:?}"
     );
-    assert!(set.contains(&("GIT_NO_REPLACE_OBJECTS".to_owned(), "1".to_owned())));
+}
+
+/// The scanner's own git is what reads objects with replace refs, grafts and lazy fetches off: they
+/// moved from the spawn into its `gitp`, the one wrapper every git call there goes through
+/// (scripts/tests/scrub-scan.test.sh holds that to every call).
+#[test]
+fn the_scanners_git_wrapper_turns_off_replace_refs_grafts_and_lazy_fetch() {
+    let start = SCRUB_SCAN_SCRIPT
+        .find("\ngitp() {")
+        .expect("the scanner defines gitp");
+    let body = &SCRUB_SCAN_SCRIPT[start..];
+    let body = &body[..body.find("\n}\n").expect("gitp ends")];
+    for pin in [
+        "GIT_NO_REPLACE_OBJECTS=1",
+        "GIT_NO_LAZY_FETCH=1",
+        "GIT_GRAFT_FILE=/dev/null/jkb-no-grafts",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_CONFIG_NOSYSTEM=1",
+    ] {
+        assert!(body.contains(pin), "gitp does not set {pin}");
+    }
 }
 
 fn ok(at: &Path, args: &[&str]) -> String {

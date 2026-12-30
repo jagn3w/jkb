@@ -69,6 +69,18 @@
 # Exit codes: 0 clean; 1 findings (their count goes to stderr); 2 a usage error, a revision or range
 # git cannot read, a malformed allow file, or a denylist that cannot be read or holds a short entry.
 #
+# ITS OWN GIT SETTINGS, NEVER THE CALLER'S. A finding must not become exit 0 because of how the
+# machine running the scan is set up: `color.ui=always` coloured `git grep`'s path and line fields,
+# so --tree printed escape codes and --diffs matched no added line to its file and lost every
+# finding; `log.showRoot=false` skipped a root commit's diff; `diff.submodule=log` printed a
+# submodule's change as a summary the patch reader refused (each measured on git 2.51.1, against
+# the scanner before it pinned them). So every git
+# call goes through `gitp`, which reads no global or system file, no settings from the environment
+# and no external diff or pager, and pins on its command line, where it outranks the repository's
+# own config, every setting that changes what a read prints. The caller's settings are read once,
+# by `caller_config`, for the three it may supply: user.name and user.email (values to scan for)
+# and safe.directory (which repositories git may open, passed back on the command line).
+#
 # Self-contained: it sources nothing and needs only bash, git and coreutils, so the merge
 # queue can run a candidate's copy inside its gate jail.
 set -uo pipefail
@@ -77,6 +89,52 @@ set -uo pipefail
 # below and scan some other tree.
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR \
       GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+
+# caller_config — the only reads of the caller's own git settings, before any of them is dropped:
+# user.name and user.email into git_name and git_email, and every safe.directory from a scope git
+# honours it in (system, global, command line) into caller_safe as `-c` pairs, in order, so an
+# entry that resets the list still resets it. A repository git will not open (another owner) is
+# read as no repository, so its own user.name is not taken, as git itself would not take it.
+git_name=""
+git_email=""
+caller_safe=()
+caller_config() {
+    local scope value
+    git_name="$(git config --get user.name 2>/dev/null)" || git_name=""
+    git_email="$(git config --get user.email 2>/dev/null)" || git_email=""
+    while IFS= read -r -d '' scope && IFS= read -r -d '' value; do
+        case "$scope" in
+            system | global | command) caller_safe+=(-c "safe.directory=$value") ;;
+        esac
+    done < <(git config -z --show-scope --get-all safe.directory 2>/dev/null)
+}
+caller_config
+# Every variable that feeds git settings, by its prefix (GIT_CONFIG, _PARAMETERS, _COUNT, _KEY_<n>,
+# _VALUE_<n>, _GLOBAL, _SYSTEM, _NOSYSTEM), then those that run a program or change what is shown.
+for v in ${!GIT_CONFIG@}; do unset "$v"; done
+unset GIT_EXTERNAL_DIFF GIT_DIFF_OPTS GIT_PAGER PAGER GIT_NOTES_REF GIT_NOTES_DISPLAY_REF \
+      GIT_ATTR_SOURCE GIT_REPLACE_REF_BASE GIT_SHALLOW_FILE
+
+# gitp … — git under the scan's own settings: every git call below goes through it. No global or
+# system file; no replace refs, grafts or lazy fetch (which would let a ref, a file or a promisor
+# remote change what an object id reads as); no system attributes file; the caller's safe.directory
+# entries; then the pins, which outrank the repository's own config. Each pin is a setting that,
+# set otherwise, changes what a read prints: colour codes before `+`, a root commit or a submodule
+# shown otherwise, a quoted path, a signature or a column number in the output, context lines
+# between hunks, a file read as binary for its size, a grep that walks into submodules, a message
+# re-encoded, and a monitor program run on index reads. The per-call flags stay as well.
+gitp() {
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 \
+        GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_GRAFT_FILE=/dev/null/jkb-no-grafts \
+        GIT_TERMINAL_PROMPT=0 \
+        git ${caller_safe[@]+"${caller_safe[@]}"} \
+        -c color.ui=never -c color.diff=never -c color.grep=never \
+        -c log.showRoot=true -c log.showSignature=false -c diff.submodule=short \
+        -c core.quotePath=false -c diff.relative=false -c diff.interHunkContext=0 \
+        -c grep.column=false -c grep.fullName=false -c submodule.recurse=false \
+        -c core.bigFileThreshold=512m -c core.fsmonitor=false \
+        -c i18n.logOutputEncoding=UTF-8 "$@"
+}
 
 usage() {
     cat <<'USAGE'
@@ -141,21 +199,20 @@ if [ -z "$want_tree" ] && [ -z "$want_msgs" ] && [ -z "$want_diffs" ]; then
     die2 "nothing to scan: pass --tree, --messages and/or --diffs"
 fi
 
-top="$(git rev-parse --show-toplevel 2>/dev/null)" || die2 "not inside a git work tree"
+top="$(gitp rev-parse --show-toplevel 2>/dev/null)" || die2 "not inside a git work tree"
 # The empty tree, in this repository's hash: the attribute source every read below names, so no
 # `.gitattributes` (committed or in the work tree) and no `core.attributesFile` takes part.
-empty_tree="$(git -C "$top" hash-object -t tree /dev/null 2>/dev/null)" \
+empty_tree="$(gitp -C "$top" hash-object -t tree /dev/null 2>/dev/null)" \
     || die2 "git could not name the empty tree"
 # gitn … — git in the scanned repository, reading no attributes. Every read of file content goes
 # through it.
 gitn() {
-    git --attr-source="$empty_tree" -c core.attributesFile=/dev/null -c core.quotePath=false \
-        -C "$top" "$@"
+    gitp --attr-source="$empty_tree" -c core.attributesFile=/dev/null -C "$top" "$@"
 }
 gitn rev-parse --git-dir >/dev/null 2>&1 \
     || die2 "this git cannot ignore attributes (\`--attr-source\` needs git 2.40 or later)"
 if [ -n "$tree_rev" ]; then
-    git -C "$top" rev-parse --verify --quiet "$tree_rev^{tree}" >/dev/null \
+    gitp -C "$top" rev-parse --verify --quiet "$tree_rev^{tree}" >/dev/null \
         || die2 "--tree: '$tree_rev' names no tree"
 fi
 
@@ -167,11 +224,11 @@ check_commits() {
             file="${2#@}"
             [ -f "$file" ] && [ -r "$file" ] || die2 "$1: cannot read the commit list $file"
             [ -s "$file" ] || return 0
-            git -C "$top" rev-list --no-walk --stdin -- <"$file" >/dev/null 2>&1 \
+            gitp -C "$top" rev-list --no-walk --stdin -- <"$file" >/dev/null 2>&1 \
                 || die2 "$1: git cannot read every commit in $file"
             ;;
         *)
-            git -C "$top" rev-list "$2" -- >/dev/null 2>&1 \
+            gitp -C "$top" rev-list "$2" -- >/dev/null 2>&1 \
                 || die2 "$1: git cannot read the range '$2'"
             ;;
     esac
@@ -376,13 +433,11 @@ else
     [ -z "$require_denylist" ] || [ "${#value_literals[@]}" -gt 0 ] \
         || die2 "the denylist holds no entry, and --require-denylist was given"
 fi
-git_name="$(git -C "$top" config --get user.name 2>/dev/null)" || git_name=""
 if [ "${#git_name}" -ge 4 ] && ! [[ "$git_name" =~ $PLACEHOLDER_RE ]]; then
     value_labels+=("$(value_label "git user.name")")
     value_literals+=("$git_name")
     value_words+=("")
 fi
-git_email="$(git -C "$top" config --get user.email 2>/dev/null)" || git_email=""
 if [ "${#git_email}" -ge 4 ] && ! email_allowed "$git_email"; then
     value_labels+=("$(value_label "git user.email")")
     value_literals+=("$git_email")
@@ -400,7 +455,7 @@ trap 'rm -f "$found" "$hits"; [ -z "$diff_dir" ] || rm -rf "$diff_dir"' EXIT
 # takes it off). A file rather than a pipe, so a failing git grep stops the scan here.
 tree_grep() {
     local status
-    gitn grep -z -n -I "$@" ${tree_rev:+"$tree_rev"} -- >"$hits"
+    gitn grep --no-color -z -n -I "$@" ${tree_rev:+"$tree_rev"} -- >"$hits"
     status=$?
     # git grep exits 1 for no match; anything above that is an error.
     [ "$status" -le 1 ] || die2 "git grep failed (exit $status)"
@@ -494,16 +549,16 @@ shown_path() {
         shown="$1"
         [[ "$1" != *[[:cntrl:]]* ]] || escaped_path "$1"
     else
-        shown="[redacted path $(printf '%s' "$1" | git hash-object --stdin | cut -c1-12)]"
+        shown="[redacted path $(printf '%s' "$1" | gitp hash-object --stdin | cut -c1-12)]"
     fi
 }
 
 # tree_paths — every tracked path in the scanned tree, NUL-separated, into $hits.
 tree_paths() {
     if [ -n "$tree_rev" ]; then
-        git -C "$top" ls-tree -r -z --name-only "$tree_rev" >"$hits"
+        gitp -C "$top" ls-tree -r -z --name-only "$tree_rev" >"$hits"
     else
-        git -C "$top" ls-files -z >"$hits"
+        gitp -C "$top" ls-files -z >"$hits"
     fi || die2 "could not list the tracked files"
 }
 
@@ -594,7 +649,7 @@ diff_line=()
 raw_commit=()
 raw_path=()
 # The options both passes take, so they list the same pairs in the same order.
-diff_pairs=(--no-relative --diff-merges=first-parent)
+diff_pairs=(--root --no-relative --diff-merges=first-parent)
 
 # read_raw <raw> — `git log -z --raw --no-abbrev --format=%x01%H` into raw_commit/raw_path.
 read_raw() {
@@ -679,8 +734,8 @@ split_patch() {
 # and inside one it is what keeps an enclosing work tree's `.gitattributes` out.
 added_grep() {
     local status
-    git --attr-source="$diff_empty" -c core.attributesFile=/dev/null -C "$diff_dir/r" \
-        grep --no-index -z -n -I "$@" -- added >"$hits"
+    gitp --attr-source="$diff_empty" -c core.attributesFile=/dev/null -C "$diff_dir/r" \
+        grep --no-color --no-index -z -n -I "$@" -- added >"$hits"
     status=$?
     [ "$status" -le 1 ] || die2 "git grep failed on the added lines (exit $status)"
 }
@@ -695,19 +750,19 @@ scan_diffs() {
     local patch kind p l m i k sha="" tok
     diff_dir="$(mktemp -d)" || die2 "mktemp failed"
     patch="$diff_dir/patch"
-    if ! commits_log "$diff_range" -p -U0 --no-color --no-ext-diff --no-textconv \
+    if ! commits_log "$diff_range" -p -U0 --no-color --no-ext-diff --no-textconv --submodule=short \
         --src-prefix=a/ --dst-prefix=b/ "${diff_pairs[@]}" --format='%x01%H %h' >"$patch"; then
         rm -rf "$diff_dir"
         die2 "--diffs: git log failed for '$diff_range'"
     fi
-    if ! commits_log "$diff_range" -z --raw --no-abbrev "${diff_pairs[@]}" \
+    if ! commits_log "$diff_range" -z --raw --no-abbrev --no-color "${diff_pairs[@]}" \
         --format='%x01%H' >"$diff_dir/raw"; then
         rm -rf "$diff_dir"
         die2 "--diffs: git log --raw failed for '$diff_range'"
     fi
     read_raw "$diff_dir/raw"
-    git init -q --template= "$diff_dir/r" >/dev/null 2>&1 || die2 "--diffs: git init failed"
-    diff_empty="$(git -C "$diff_dir/r" hash-object -t tree /dev/null)" \
+    gitp init -q --template= "$diff_dir/r" >/dev/null 2>&1 || die2 "--diffs: git init failed"
+    diff_empty="$(gitp -C "$diff_dir/r" hash-object -t tree /dev/null)" \
         || die2 "--diffs: git could not name the empty tree"
     split_patch "$patch" >"$diff_dir/r/added"
     for kind in email home-path mac-hostname; do
@@ -727,7 +782,7 @@ scan_diffs() {
     done
     # The paths each commit adds, renames or copies: a file named after a value publishes it as
     # surely as a line does. NUL-separated, so no path is quoted or split.
-    if ! commits_log "$diff_range" -z --no-relative --diff-merges=first-parent --name-only \
+    if ! commits_log "$diff_range" -z "${diff_pairs[@]}" --name-only \
         --diff-filter=ACR --format='%x01%h' >"$hits"; then
         rm -rf "$diff_dir"
         die2 "--diffs: git log failed to list the paths of '$diff_range'"
