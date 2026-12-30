@@ -211,3 +211,37 @@
     animation: none;
   }
 }
+
+/* A lane's state line, and the repository's trunk strip under its lanes. */
+.floor-lane-state {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.floor-state-part[data-ci="red"] {
+  color: var(--alert);
+  font-weight: 600;
+}
+
+.floor-trunk-strip {
+  margin: var(--space-2) 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 2px solid var(--ink);
+  border-left-width: 6px;
+  font-size: var(--text-sm);
+}
+
+.floor-trunk-head {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.floor-trunk-line {
+  margin: var(--space-1) 0 0;
+}
+
+.floor-trunk-pr[data-state="open"] code {
+  font-weight: 600;
+}

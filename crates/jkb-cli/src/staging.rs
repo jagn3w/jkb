@@ -294,7 +294,10 @@ pub(crate) fn collect(kb: &Kb<'_>, ctx: &RepoCtx, include_merged: bool) -> Resul
             tasks: staged,
         });
     }
-    record_history(kb, ctx, &out)?;
+    // Best effort: the listing is what the caller asked for, and the record only feeds the floor.
+    if let Some(note) = record_history(kb, ctx, &out) {
+        eprintln!("jkb: {note}");
+    }
     Ok(out)
 }
 
@@ -303,12 +306,14 @@ pub(crate) fn collect(kb: &Kb<'_>, ctx: &RepoCtx, include_merged: bool) -> Resul
 /// under its repository's retired branches instead of drawing it as a live lane. The store writes
 /// only an answer that changed, so a listing redrawn on every write adds nothing.
 ///
-/// A caller whose role may not vouch for the reading (`staging.history` is `staging.retire`'s
-/// permission) simply does not record it: the listing is what it asked for.
-fn record_history(kb: &Kb<'_>, ctx: &RepoCtx, listed: &[Staging]) -> Result<()> {
-    let Some(trunk) = &ctx.trunk else {
-        return Ok(());
-    };
+/// **Never fails the listing**: answers the one note to print when the record was not made, and
+/// `None` when it was, or when nothing needed saying. A caller whose role may not vouch for the
+/// reading (`staging.history` is `staging.retire`'s permission) is silent: that is its role, not a
+/// fault. A daemon older than this client (it does not know the op — normal when a container's
+/// client is newer than the host's `jkb serve`), a busy or unreachable daemon, or any other refusal
+/// is one note, and the floor keeps the last answer recorded.
+fn record_history(kb: &Kb<'_>, ctx: &RepoCtx, listed: &[Staging]) -> Option<String> {
+    let trunk = ctx.trunk.as_ref()?;
     let branches: Vec<jkb_api::staging::BranchHistoryFact> = listed
         .iter()
         .take(jkb_api::staging::MAX_HISTORY_BRANCHES)
@@ -322,18 +327,35 @@ fn record_history(kb: &Kb<'_>, ctx: &RepoCtx, listed: &[Staging]) -> Result<()> 
         })
         .collect();
     if branches.is_empty() {
-        return Ok(());
+        return None;
     }
     let ask = jkb_api::staging::HistoryAsk {
         repo: ctx.key.clone(),
         trunk: trunk.clone(),
         branches,
     };
+    let op = "staging.history";
     match kb.try_call(jkb_api::Request::StagingHistory(ask)) {
-        Ok(jkb_api::Response::StagingHistoryRecorded { .. }) => Ok(()),
-        Ok(other) => anyhow::bail!("staging.history answered {other:?}"),
-        Err(e) if e.code == jkb_api::ErrorCode::Forbidden => Ok(()),
-        Err(e) => Err(anyhow::anyhow!("staging.history: {}", e.message)),
+        Ok(jkb_api::Response::StagingHistoryRecorded { .. }) => None,
+        Ok(_) => Some(format!(
+            "{op} gave an answer this client does not read, so the Work floor keeps its last \
+             reading of which staging branches share history with trunk"
+        )),
+        Err(e) if e.code == jkb_api::ErrorCode::Forbidden => None,
+        Err(e)
+            if e.code == jkb_api::ErrorCode::BadRequest
+                && e.message.starts_with(&format!("unknown variant `{op}`")) =>
+        {
+            Some(format!(
+                "the daemon does not know `{op}` (its jkb is older than this client), so the Work \
+                 floor cannot be told which staging branches share history with trunk"
+            ))
+        }
+        Err(e) => Some(format!(
+            "{op} was not recorded ({}), so the Work floor keeps its last reading of which staging \
+             branches share history with trunk",
+            e.message
+        )),
     }
 }
 
@@ -1388,5 +1410,78 @@ mod tests {
             },
         }));
         assert_eq!(answered, read(&[], 2, &["task:x", "task:y"]));
+    }
+}
+
+/// The history record never fails the listing: a daemon older than this client, a busy or a
+/// down one, and a role that may not record it each leave `collect` its rows, with at most one note.
+#[cfg(test)]
+mod history_tests {
+    use super::{record_history, Staging};
+    use crate::repo::RepoCtx;
+    use crate::session_cli::Kb;
+    use jkb_api::{ApiError, Backend, ErrorCode, LocalBackend, Request, Response};
+
+    /// Answers every op but `staging.history` from a real store, and refuses that one with `refusal`.
+    struct Refusing(LocalBackend, ApiError);
+    impl Backend for Refusing {
+        fn call(&self, request: Request) -> Result<Response, ApiError> {
+            if matches!(request, Request::StagingHistory(_)) {
+                return Err(self.1.clone());
+            }
+            self.0.call(request)
+        }
+    }
+
+    fn ctx() -> RepoCtx {
+        RepoCtx {
+            root: std::path::PathBuf::from("/nowhere"),
+            key: "repo-a".into(),
+            trunk: Some("main".into()),
+        }
+    }
+
+    fn listed() -> Vec<Staging> {
+        vec![Staging {
+            branch: "fleet/old".into(),
+            merged: false,
+            ahead: crate::gitrepo::Ahead::Unrelated,
+            checkout: None,
+            tasks: Vec::new(),
+        }]
+    }
+
+    fn local() -> LocalBackend {
+        LocalBackend::new(jkb_core::Db::open_in_memory().unwrap())
+    }
+
+    #[test]
+    fn a_daemon_that_cannot_record_leaves_the_listing_with_one_note() {
+        let older = Refusing(
+            local(),
+            ApiError::with_code(
+                ErrorCode::BadRequest,
+                "unknown variant `staging.history`, expected one of `mq.topic_create`, …",
+            ),
+        );
+        let note = record_history(&Kb::new(&older), &ctx(), &listed()).expect("a note");
+        assert!(note.contains("older than this client"), "{note}");
+        for code in [
+            ErrorCode::Busy,
+            ErrorCode::Unavailable,
+            ErrorCode::ReadTimeout,
+        ] {
+            let down = Refusing(local(), ApiError::with_code(code, "no answer"));
+            let note = record_history(&Kb::new(&down), &ctx(), &listed()).expect("a note");
+            assert!(note.contains("not recorded (no answer)"), "{note}");
+        }
+        // A role that may not vouch for the reading is silent: that is its role, not a fault.
+        let reviewer = Refusing(
+            local(),
+            ApiError::with_code(ErrorCode::Forbidden, "not yours"),
+        );
+        assert_eq!(record_history(&Kb::new(&reviewer), &ctx(), &listed()), None);
+        // And one that records it says nothing.
+        assert_eq!(record_history(&Kb::new(&local()), &ctx(), &listed()), None);
     }
 }

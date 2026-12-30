@@ -346,6 +346,31 @@ pub struct Lane {
     pub sessions: Vec<String>,
     /// Its newest activity (Unix ms), for ordering lanes.
     pub newest_ms: Option<i64>,
+    /// What CI has said of its landings ([`crate::staging::ci_state`]); `None` with none recorded.
+    pub ci: Option<LaneCi>,
+}
+
+/// A lane's CI, in brief: how many landings it has had, the newest CI verified, and whether it is red.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneCi {
+    /// Its landings.
+    pub landings: u32,
+    /// The newest landing CI has verified green, numbered from 1.
+    pub verified_through: Option<u32>,
+    /// When it is red: the failing jobs (or red runs) on the landing that broke it.
+    pub red: Option<Vec<String>>,
+}
+
+/// What landed onto one branch in the last 24 hours: every destination of the repository, a lane's or
+/// not, so the app can name what reached the repository's trunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandedOnto {
+    /// The branch landed onto.
+    pub onto: String,
+    /// How many tasks landed onto it.
+    pub count: usize,
+    /// The newest of them, at most [`MAX_LANDED_TITLES`].
+    pub recent: Vec<Finished>,
 }
 
 /// A staging branch open tasks still land on that shares no history with trunk, as git last said
@@ -370,6 +395,8 @@ pub struct RepoFloor {
     /// Its staging branches that share no history with trunk, by name: what still lands on each,
     /// never drawn as a lane.
     pub retired: Vec<RetiredLane>,
+    /// What landed in the last 24 hours, by destination, every destination of the repository.
+    pub landed_onto: Vec<LandedOnto>,
     /// Open tasks held (or bound, or launched for) with no land target recorded yet.
     pub unbranched: Vec<Card>,
     /// Open tasks the asking session's agents worked earlier and let go unfinished: no claim of the
@@ -1019,6 +1046,7 @@ fn build(conn: &crate::Conn<'_>, ask: &FloorAsk, live: &[LiveAgent], now_ms: i64
     // What finished in the last day, counted on the lanes it landed on. Only lanes already on the
     // floor are counted: a lane with nothing open is history, which the operator opens on demand.
     let recent = finished_recently(conn, now_ms)?;
+    let mut landed_onto: BTreeMap<String, BTreeMap<String, LandedOnto>> = BTreeMap::new();
     let recent_ids: Vec<ItemId> = recent.iter().map(|r| r.0).collect();
     let recent_targets = transition::land_target_many(conn, &recent_ids)?;
     let recent_tags = tag::applications_for(conn, &recent_ids)?;
@@ -1037,6 +1065,24 @@ fn build(conn: &crate::Conn<'_>, ask: &FloorAsk, live: &[LiveAgent], now_ms: i64
         };
         if !TaskStatus::is_terminal_str(meta.status.as_deref()) {
             continue;
+        }
+        if *end == "landed" {
+            let to = landed_onto
+                .entry(repo.clone())
+                .or_default()
+                .entry(onto.clone())
+                .or_insert_with(|| LandedOnto {
+                    onto: onto.clone(),
+                    count: 0,
+                    recent: Vec::new(),
+                });
+            to.count += 1;
+            if to.recent.len() < MAX_LANDED_TITLES {
+                to.recent.push(Finished {
+                    uid: meta.uid.clone(),
+                    title: item::title_of(meta),
+                });
+            }
         }
         let Some(lane) = lanes.get_mut(&(repo, onto.clone())) else {
             continue;
@@ -1089,6 +1135,9 @@ fn build(conn: &crate::Conn<'_>, ask: &FloorAsk, live: &[LiveAgent], now_ms: i64
                 });
             continue;
         }
+        if !repo.is_empty() {
+            lane.ci = lane_ci(conn, &repo, &branch)?;
+        }
         lane.onto_lane = branch_onto
             .get(&(repo.clone(), branch.clone()))
             .map(|onto| LaneRef {
@@ -1110,6 +1159,11 @@ fn build(conn: &crate::Conn<'_>, ask: &FloorAsk, live: &[LiveAgent], now_ms: i64
             .or_insert_with(|| empty_repo(&repo))
             .lanes
             .push(lane);
+    }
+    for (repo, by_onto) in landed_onto {
+        if let Some(r) = repos.get_mut(&repo) {
+            r.landed_onto = by_onto.into_values().collect();
+        }
     }
     let mut out: Vec<RepoFloor> = repos
         .into_values()
@@ -1135,11 +1189,31 @@ fn build(conn: &crate::Conn<'_>, ask: &FloorAsk, live: &[LiveAgent], now_ms: i64
     })
 }
 
+/// A lane's CI in brief, from the staging CI ledger; `None` when nothing has landed on it.
+fn lane_ci(conn: &Connection, repo: &str, branch: &str) -> Result<Option<LaneCi>> {
+    let state = crate::staging::ci_state(conn, repo, branch)?;
+    if state.landings.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(LaneCi {
+        landings: u32::try_from(state.landings.len()).unwrap_or(u32::MAX),
+        verified_through: state.verified_through,
+        red: state.red.map(|r| {
+            r.failing
+                .iter()
+                .map(|c| c.report.command.clone())
+                .chain(r.failed_runs)
+                .collect()
+        }),
+    }))
+}
+
 fn empty_repo(repo: &str) -> RepoFloor {
     RepoFloor {
         repo: repo.to_owned(),
         lanes: Vec::new(),
         retired: Vec::new(),
+        landed_onto: Vec::new(),
         unbranched: Vec::new(),
         released: Vec::new(),
     }
@@ -1156,6 +1230,7 @@ fn empty_lane(repo: &str, branch: &str) -> Lane {
         landed_recent: Vec::new(),
         sessions: Vec::new(),
         newest_ms: None,
+        ci: None,
     }
 }
 

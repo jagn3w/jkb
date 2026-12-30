@@ -239,6 +239,24 @@ export interface FloorLane {
   readonly landed_recent: readonly FloorFinished[];
   readonly sessions: readonly string[];
   readonly newest_ms: number | null;
+  /** What CI has said of its landings; `null` when nothing has landed on it. */
+  readonly ci: LaneCi | null;
+}
+
+/** `jkb_core::work_floor::LaneCi`: a lane's CI in brief. */
+export interface LaneCi {
+  readonly landings: number;
+  /** The newest landing CI verified green, numbered from 1. */
+  readonly verified_through: number | null;
+  /** When red: the failing jobs (or red runs) on the landing that broke it. */
+  readonly red: readonly string[] | null;
+}
+
+/** `jkb_core::work_floor::LandedOnto`: what landed onto one branch in the last 24 hours. */
+export interface LandedOnto {
+  readonly onto: string;
+  readonly count: number;
+  readonly recent: readonly FloorFinished[];
 }
 
 /**
@@ -256,6 +274,8 @@ export interface RepoFloor {
   readonly repo: string;
   readonly lanes: readonly FloorLane[];
   readonly retired: readonly RetiredLane[];
+  /** What landed in the last 24 hours, by destination (a lane's or not). */
+  readonly landed_onto: readonly LandedOnto[];
   readonly unbranched: readonly FloorCard[];
   readonly released: readonly FloorCard[];
 }
@@ -318,6 +338,23 @@ function decodeCard(v: unknown): FloorCard | undefined {
   return { uid: v["uid"], title: v["title"], stage: v["stage"], stage_since_ms, why_here, group: v["group"], branch, status: v["status"], workers };
 }
 
+function decodeLaneCi(v: unknown): LaneCi | null | undefined {
+  if (v === null || v === undefined) return null;
+  if (!isObject(v) || !isCount(v["landings"])) return undefined;
+  const verified_through = optNum(v["verified_through"]);
+  const r = v["red"];
+  const red = r === null || r === undefined ? null : every(r, (x) => (isStr(x) ? x : undefined));
+  if (verified_through === undefined || red === undefined) return undefined;
+  return { landings: v["landings"], verified_through, red };
+}
+
+function decodeLandedOnto(v: unknown): LandedOnto | undefined {
+  if (!isObject(v) || !isStr(v["onto"]) || !isCount(v["count"])) return undefined;
+  const recent = every(v["recent"] ?? [], decodeFinished);
+  if (recent === undefined) return undefined;
+  return { onto: v["onto"], count: v["count"], recent };
+}
+
 function decodeLane(v: unknown): FloorLane | undefined {
   if (!isObject(v) || !isStr(v["repo"]) || !isStr(v["branch"]) || !isObject(v["stages"])) return undefined;
   if (!isCount(v["landed_24h"]) || !isCount(v["cancelled_24h"])) return undefined;
@@ -337,8 +374,9 @@ function decodeLane(v: unknown): FloorLane | undefined {
   const landed_recent = every(v["landed_recent"] ?? [], decodeFinished);
   const sessions = every(v["sessions"] ?? [], (x) => (isStr(x) ? x : undefined));
   const newest_ms = optNum(v["newest_ms"]);
-  if (landed_recent === undefined || sessions === undefined || newest_ms === undefined) return undefined;
-  return { repo: v["repo"], branch: v["branch"], onto_lane, stages, landed_24h: v["landed_24h"], cancelled_24h: v["cancelled_24h"], landed_recent, sessions, newest_ms };
+  const ci = decodeLaneCi(v["ci"]);
+  if (landed_recent === undefined || sessions === undefined || newest_ms === undefined || ci === undefined) return undefined;
+  return { repo: v["repo"], branch: v["branch"], onto_lane, stages, landed_24h: v["landed_24h"], cancelled_24h: v["cancelled_24h"], landed_recent, sessions, newest_ms, ci };
 }
 
 function decodeFinished(x: unknown): FloorFinished | undefined {
@@ -356,10 +394,11 @@ function decodeRepoFloor(v: unknown): RepoFloor | undefined {
   if (!isObject(v) || !isStr(v["repo"])) return undefined;
   const lanes = every(v["lanes"] ?? [], decodeLane);
   const retired = every(v["retired"] ?? [], decodeRetired);
+  const landed_onto = every(v["landed_onto"] ?? [], decodeLandedOnto);
   const unbranched = every(v["unbranched"] ?? [], decodeCard);
   const released = every(v["released"] ?? [], decodeCard);
-  if (lanes === undefined || retired === undefined || unbranched === undefined || released === undefined) return undefined;
-  return { repo: v["repo"], lanes, retired, unbranched, released };
+  if (lanes === undefined || retired === undefined || landed_onto === undefined || unbranched === undefined || released === undefined) return undefined;
+  return { repo: v["repo"], lanes, retired, landed_onto, unbranched, released };
 }
 
 /**

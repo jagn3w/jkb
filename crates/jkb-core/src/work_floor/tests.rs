@@ -367,6 +367,44 @@ fn finished_work_is_a_count_never_a_card() {
     assert_eq!(all, vec!["task:open"], "finished rows are never returned");
 }
 
+/// What landed in the day is also named by destination, a lane's or not, so the app can say what
+/// reached trunk: a task landed straight onto `main` counts there though `main` is no lane.
+#[test]
+fn landings_are_named_by_destination_lane_or_not() {
+    let db = db();
+    task(&db, "task:open", "repo-a", Some("fleet/x"), "in_progress");
+    let on_lane = task(&db, "task:lane", "repo-a", Some("fleet/x"), "done");
+    let on_trunk = task(&db, "task:trunk", "repo-a", Some("main"), "done");
+    with(&db, move |c| {
+        for id in [on_lane, on_trunk] {
+            c.execute(
+                &format!(
+                    "INSERT INTO task_transitions (txn_id, item_id, at, event, from_status, to_status)
+                     VALUES ('x', ?2, {ISO}, 'land', 'in_progress', 'done')"
+                ),
+                params![T0 - 60_000, id.get()],
+            )
+            .unwrap();
+        }
+    });
+    let f = read(&db, FloorAsk::default(), vec![], T0);
+    let r = &f.repos[0];
+    let lanes: Vec<&str> = r.lanes.iter().map(|l| l.branch.as_str()).collect();
+    assert_eq!(
+        lanes,
+        ["fleet/x"],
+        "main holds nothing open, so it is no lane"
+    );
+    let by: Vec<(&str, usize, &str)> = r
+        .landed_onto
+        .iter()
+        .map(|l| (l.onto.as_str(), l.count, l.recent[0].uid.as_str()))
+        .collect();
+    assert_eq!(by, [("fleet/x", 1, "task:lane"), ("main", 1, "task:trunk")]);
+    // No landing has been recorded on the lane, so CI has nothing to say of it.
+    assert_eq!(r.lanes[0].ci, None);
+}
+
 /// A legacy task whose status is ahead of its phase sits where its status says: `needs_review` in
 /// design is in review, `in_progress` in design is being built. A task at landable is ready.
 #[test]

@@ -8,6 +8,16 @@ import { Explained } from "../Explained";
 import { Sprite } from "./Sprite";
 import { verdictSprite } from "./sprites";
 import { drawnStages, finishedWords, ontoWords, stageAge, STAGE_WORDS, workerWords, workersInOrder } from "./floor";
+import { laneState, type RepoRead, type StatePart } from "./trunk";
+
+/** One part of a lane's state line, with its explanation. */
+function StateWords({ part }: { readonly part: StatePart }): React.JSX.Element {
+  return (
+    <span className="floor-state-part" data-kind={part.kind} data-ci={part.kind === "ci" ? part.ci : undefined}>
+      <Explained text={EXPLAIN.floor.statePart(part)}>{part.words}</Explained>
+    </span>
+  );
+}
 
 /** One agent on a card: who it is and what it is doing, explained. */
 export function WorkerChip({ worker, now }: { readonly worker: FloorWorker; readonly now: number }): React.JSX.Element {
@@ -49,15 +59,23 @@ export function CardView({ card, now, onOpen }: { readonly card: FloorCard; read
   );
 }
 
-/** A lane: its branch and where it lands, then a column per stage that holds work. */
-export function Lane({ lane, now, onOpen }: { readonly lane: FloorLane; readonly now: number; readonly onOpen: (uid: string) => void }): React.JSX.Element {
+/**
+ * A lane: `<repo> · <branch>` and where it lands, its state line (ahead of trunk, not pushed, its pull
+ * request, CI), then a column per stage that holds work.
+ */
+export function Lane({ lane, read, now, onOpen }: { readonly lane: FloorLane; readonly read?: RepoRead | undefined; readonly now: number; readonly onOpen: (uid: string) => void }): React.JSX.Element {
   const finished = finishedWords(lane);
-  const onto = ontoWords(lane);
+  const trunk = read?.kind === "read" ? read.trunk : null;
+  const onto = lane.onto_lane === null && trunk !== null ? trunk : ontoWords(lane);
+  const state = laneState(lane, read);
+  const name = lane.repo === "" ? lane.branch : `${lane.repo} · ${lane.branch}`;
   return (
-    <section className="floor-lane" aria-label={`Lane ${lane.branch}`}>
+    <section className="floor-lane" aria-label={`Lane ${name}`}>
       <h4 className="floor-lane-head">
-        <Explained text={EXPLAIN.floor.lane(lane.branch, onto)} as="code">
-          {lane.branch}
+        <Explained text={EXPLAIN.floor.lane(name, onto)}>
+          {lane.repo !== "" && <span className="floor-repo-name">{lane.repo}</span>}
+          {lane.repo !== "" && " · "}
+          <code>{lane.branch}</code>
         </Explained>{" "}
         <span className="muted">
           →{" "}
@@ -68,6 +86,16 @@ export function Lane({ lane, now, onOpen }: { readonly lane: FloorLane; readonly
           )}
         </span>
       </h4>
+      {state.length > 0 && (
+        <p className="floor-lane-state">
+          {state.map((p, i) => (
+            <span key={p.kind}>
+              {i > 0 && " · "}
+              <StateWords part={p} />
+            </span>
+          ))}
+        </p>
+      )}
       <div className="floor-stages">
         {drawnStages(lane).map((s) => (
           <div key={s} className="floor-stage" data-stage={s} role="group" aria-label={STAGE_WORDS[s]}>

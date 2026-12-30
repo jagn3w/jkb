@@ -11,6 +11,7 @@ import { Explained } from "../Explained";
 import { floorEmpty, lanesInOrder } from "./floor";
 import { CardView, Lane } from "./Lane";
 import { Sprite } from "./Sprite";
+import { branchesToRead, repoDir, trunkStrip, type RepoRead } from "./trunk";
 
 /** What the floor's reading stands at: none yet, the floor (perhaps with a busy note), or a failure. */
 export type FloorRead =
@@ -55,6 +56,116 @@ export function useFloor(ask: FloorAsk): FloorRead {
     };
   }, [bridge, askKey]);
   return read;
+}
+
+/** Where main says the repos folder is, asked once per window. */
+let reposFolder: Promise<string | undefined> | undefined;
+function hostRepos(): Promise<string | undefined> {
+  reposFolder ??= window.jkb.info().then(
+    (info) => info.terminal.hostRepos,
+    () => undefined,
+  );
+  return reposFolder;
+}
+
+/**
+ * What each repository's git says of the floor's lanes, read by main through the host jkb for the
+ * repository's main checkout under the repos folder: asked again whenever the floor moves (main
+ * answers from its cache unless a ref moved). `undefined` with no window to read through.
+ */
+export function useRepoReads(floor: Floor | undefined): ReadonlyMap<string, RepoRead> | undefined {
+  const bridge = typeof window === "undefined" ? undefined : window.jkb?.code;
+  const asks = floor === undefined ? [] : floor.repos.map((r) => [r.repo, branchesToRead(r)] as const);
+  const key = JSON.stringify(asks);
+  const [reads, setReads] = useState<{ readonly key: string; readonly reads: ReadonlyMap<string, RepoRead> }>({ key: "", reads: new Map() });
+  const seq = floor?.seq;
+  useEffect(() => {
+    if (bridge === undefined) return undefined;
+    let live = true;
+    const parsed = JSON.parse(key) as [string, string[]][];
+    void hostRepos().then((home) => {
+      for (const [repo, names] of parsed) {
+        const dir = home === undefined ? undefined : repoDir(home, repo);
+        const put = (read: RepoRead): void => {
+          if (live) setReads((r) => ({ key, reads: new Map(r.key === key ? r.reads : []).set(repo, read) }));
+        };
+        if (dir === undefined) {
+          put({ kind: "unread", why: repo === "" ? "These tasks record no repository." : "Where the repos folder is could not be read." });
+          continue;
+        }
+        if (names.length === 0) continue;
+        void bridge.branches(dir, names, false).then((r) => {
+          if (!r.ok) put({ kind: "unread", why: r.error });
+          else if (r.value.state === "read") put({ kind: "read", trunk: r.value.trunk?.name ?? null, facts: new Map(r.value.branches.map((b) => [b.name, b])) });
+          else put({ kind: "unread", why: r.value.state === "error" ? r.value.message : `${repo} is not a checkout in the repos folder` });
+        });
+      }
+    });
+    return () => {
+      live = false;
+    };
+    // The floor's seq is a dependency on purpose: a moved floor asks again, answered from main's
+    // cache unless a ref moved.
+  }, [bridge, key, seq]);
+  if (bridge === undefined) return undefined;
+  const out = new Map<string, RepoRead>(reads.key === key ? reads.reads : []);
+  for (const [repo] of asks) if (!out.has(repo)) out.set(repo, { kind: "reading" });
+  return out;
+}
+
+/** A repository's trunk strip, under its lanes: pull requests into trunk, and what reached it in 24 h. */
+function TrunkStripView({ repo, read, onOpen }: { readonly repo: RepoFloor; readonly read: RepoRead | undefined; readonly onOpen: (uid: string) => void }): React.JSX.Element | null {
+  const strip = trunkStrip(repo, read);
+  if (read === undefined) return null;
+  const trunk = strip.trunk ?? "trunk";
+  return (
+    <section className="floor-trunk-strip" aria-label={`Trunk of ${repo.repo}`}>
+      <h4 className="floor-trunk-head">
+        <Explained text={EXPLAIN.floor.trunkStrip(repo.repo, trunk)}>
+          <span className="floor-repo-name">{repo.repo}</span> · <code>{trunk}</code>
+        </Explained>
+      </h4>
+      {strip.unread !== null ? (
+        <p className="muted floor-trunk-line">
+          <Explained text={EXPLAIN.floor.unread(strip.unread)}>{read.kind === "reading" ? "reading its branches…" : "its branches could not be read"}</Explained>
+        </p>
+      ) : (
+        <>
+          <p className="floor-trunk-line">
+            <Explained text={EXPLAIN.floor.prsInto(trunk)}>{`Pull requests into ${trunk}`}</Explained>
+            {": "}
+            {strip.prs.length === 0 ? (
+              <span className="muted">none open from these staging branches</span>
+            ) : (
+              strip.prs.map((p, i) => (
+                <span key={p.branch} className="floor-trunk-pr" data-state={p.state}>
+                  {i > 0 && " · "}
+                  <code>{p.branch}</code>{" "}
+                  <Explained text={EXPLAIN.work.prState(p.state)}>{`PR #${p.number}${p.state === "unknown" ? "" : ` ${p.state}`}`}</Explained>
+                </span>
+              ))
+            )}
+          </p>
+          <details className="floor-trunk-line floor-trunk-reached">
+            <summary>
+              <Explained text={EXPLAIN.floor.reached(trunk)}>{`Reached ${trunk} in 24 h: ${strip.reached?.count ?? 0}`}</Explained>
+            </summary>
+            {strip.reached !== null && (
+              <ul className="floor-landed-list">
+                {strip.reached.recent.map((t) => (
+                  <li key={t.uid}>
+                    <button type="button" className="link" onClick={() => onOpen(t.uid)}>
+                      {t.title}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </details>
+        </>
+      )}
+    </section>
+  );
 }
 
 /** A section of cards outside every lane: not on a branch yet, or released without finishing. */
@@ -115,7 +226,18 @@ function Retired({ retired, onOpen }: { readonly retired: RepoFloor["retired"]; 
 }
 
 /** The floor itself, from a reading: one section per repository, its trunk strip, then its lanes. */
-export function FloorView({ floor, onOpen, emptyText }: { readonly floor: Floor; readonly onOpen: (uid: string) => void; readonly emptyText: string }): React.JSX.Element {
+export function FloorView({
+  floor,
+  reads,
+  onOpen,
+  emptyText,
+}: {
+  readonly floor: Floor;
+  /** What each repository's git says of its lanes; `undefined` draws no git facts (no window). */
+  readonly reads?: ReadonlyMap<string, RepoRead> | undefined;
+  readonly onOpen: (uid: string) => void;
+  readonly emptyText: string;
+}): React.JSX.Element {
   const now = floor.now_ms;
   if (floorEmpty(floor))
     return (
@@ -130,12 +252,13 @@ export function FloorView({ floor, onOpen, emptyText }: { readonly floor: Floor;
         <section key={r.repo} className="floor-repo" aria-label={`Repository ${r.repo}`}>
           <h3 className="floor-trunk">
             <Explained text={EXPLAIN.floor.trunk(r.repo)}>
-              <span className="floor-repo-name">{r.repo}</span> <span className="muted">· trunk</span>
+              <span className="floor-repo-name">{r.repo === "" ? "no repository" : r.repo}</span>
             </Explained>
           </h3>
           {lanesInOrder(r).map((l) => (
-            <Lane key={l.branch} lane={l} now={now} onOpen={onOpen} />
+            <Lane key={l.branch} lane={l} read={reads?.get(r.repo)} now={now} onOpen={onOpen} />
           ))}
+          {r.lanes.length > 0 && <TrunkStripView repo={r} read={reads?.get(r.repo)} onOpen={onOpen} />}
           <Loose label="Not on a branch yet" kind="unbranched" cards={r.unbranched} now={now} onOpen={onOpen} />
           <Loose label="Released without finishing" kind="released" cards={r.released} now={now} onOpen={onOpen} />
           <Retired retired={r.retired} onOpen={onOpen} />
@@ -152,6 +275,7 @@ export function FloorView({ floor, onOpen, emptyText }: { readonly floor: Floor;
 export function WorkFloor({ ask, given, onOpen, emptyText }: { readonly ask: FloorAsk; readonly given?: Floor; readonly onOpen: (uid: string) => void; readonly emptyText: string }): React.JSX.Element {
   const live = useFloor(ask);
   const read: FloorRead = given === undefined ? live : { kind: "read", floor: given };
+  const reads = useRepoReads(read.kind === "read" ? read.floor : undefined);
   const busy = read.kind === "read" || read.kind === "failed" ? read.busy : undefined;
   return (
     <div className="floor-pane">
@@ -167,7 +291,7 @@ export function WorkFloor({ ask, given, onOpen, emptyText }: { readonly ask: Flo
       ) : read.kind === "failed" ? (
         <p className="muted plan-hint">Cannot read the floor: {read.message}</p>
       ) : (
-        <FloorView floor={read.floor} onOpen={onOpen} emptyText={emptyText} />
+        <FloorView floor={read.floor} reads={reads} onOpen={onOpen} emptyText={emptyText} />
       )}
     </div>
   );

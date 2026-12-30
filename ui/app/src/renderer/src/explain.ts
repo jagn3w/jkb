@@ -424,9 +424,9 @@ export const EXPLAIN = {
   floor: {
     intro:
       "What is happening now: each repository's staging branches as lanes, their open tasks in the stage they are at, and who is on each. Finished work is a count, never a row. It reads again every few seconds while it is on screen.",
-    lane: (branch: string, onto: string) =>
-      `The staging branch ${branch}: work started onto it lands here first, and it lands on ${onto} in its turn. Its open tasks are in the column of the stage each is at.`,
-    trunk: (repo: string) => `${repo}'s trunk: what every lane of it lands on in the end. A lane that lands on another lane says which.`,
+    lane: (name: string, onto: string) =>
+      `The repository and staging branch ${name}: work started onto it lands here first, and it lands on ${onto} in its turn. The line under it says how far it is ahead of ${onto}, what is not pushed, its pull request and its CI; its open tasks are in the column of the stage each is at.`,
+    trunk: (repo: string) => `The repository ${repo}: its lanes, one per staging branch, then its trunk strip, where every lane lands in the end.`,
     landsOn: "The lane this one lands on, when it is not the repository's trunk: its work goes on from there.",
     stage: (stage: string) =>
       stage === "design"
@@ -446,6 +446,33 @@ export const EXPLAIN = {
       "Not on a branch yet: open tasks of this repository that record no staging branch to land on. They have no lane until a session starts them onto one.",
     released:
       "Released without finishing: tasks this session worked on that it no longer holds and no agent of it is on, still open. Someone else may take them up; nothing here releases or changes them.",
+    trunkStrip: (repo: string, trunk: string) =>
+      `${repo}'s trunk, ${trunk}: where every lane of it lands in the end. It names the pull requests open from its staging branches into ${trunk}, and how many tasks landed straight onto ${trunk} in the last 24 hours.`,
+    prsInto: (trunk: string) =>
+      `The pull request on GitHub from each staging branch above into ${trunk}, and its state: open ones first. Merging one is what brings that branch's work into ${trunk}.`,
+    reached: (trunk: string) => `Tasks whose landing onto ${trunk} itself finished in the last 24 hours. Open it to list them; a title opens that task.`,
+    ci: (ci: "green" | "red" | "pending") =>
+      ci === "green"
+        ? "CI on GitHub ran green on every landing on this branch."
+        : ci === "red"
+          ? "CI on GitHub failed on a landing on this branch, and nothing waives it: the failing jobs are named. Land nothing more onto it until it is fixed."
+          : "CI on GitHub has not yet verified every landing on this branch: a run may still be going, or not have started.",
+    unread: (why: string) => `This repository's own git could not say this: ${why.replace(/[.\s]+$/, "")}.`,
+    /** One part of a lane's state line (`floor/trunk.ts`'s `StatePart`). */
+    statePart: (p: { readonly kind: string; readonly state?: string; readonly why?: string; readonly ci?: "green" | "red" | "pending" }): string =>
+      p.kind === "ahead"
+        ? EXPLAIN.work.ahead
+        : p.kind === "unpushed"
+          ? EXPLAIN.work.unpushed
+          : p.kind === "pr"
+            ? EXPLAIN.work.prState(p.state ?? "unknown")
+            : p.kind === "no_pr"
+              ? EXPLAIN.work.noPr
+              : p.kind === "pr_unknown"
+                ? EXPLAIN.work.prUnknown(p.why ?? "GitHub did not say")
+                : p.kind === "ci"
+                  ? EXPLAIN.floor.ci(p.ci ?? "pending")
+                  : EXPLAIN.floor.unread(p.why ?? "it did not answer"),
     retired:
       "Retired branches: staging branches that share no history with trunk. They were cut before trunk's history was rewritten, so nothing on them can land, and they are never drawn as lanes. Their open tasks are listed here; retiring a branch (jkb staging retire) puts them back to open.",
     retiredBranch: (branch: string, readAt: string) =>

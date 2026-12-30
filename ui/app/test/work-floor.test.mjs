@@ -37,8 +37,9 @@ const { renderFloor } = await bundle(
   "floor-view",
   `import { renderToString } from "react-dom/server";
    import { FloorView } from "./floor/WorkFloor";
-   export const renderFloor = (floor) => renderToString(<FloorView floor={floor} onOpen={() => {}} emptyText="EMPTY" />);`,
+   export const renderFloor = (floor, reads) => renderToString(<FloorView floor={floor} reads={reads} onOpen={() => {}} emptyText="EMPTY" />);`,
 );
+const tr = await load(path.join(renderer, "floor", "trunk.ts"));
 const { renderPage } = await bundle(
   "work-page-floor",
   `import { renderToString } from "react-dom/server";
@@ -51,7 +52,7 @@ const M = 60_000;
 const worker = (verdict, over = {}) => ({ session: "s", session_name: "Coordinator", agent_id: "a1", agent_type: "implementer", role: "implementer", verdict, basis: "transcript", since_ms: NOW - 3 * M, ...over });
 const card = (uid, stage, workers = [], over = {}) => ({ uid, title: `Task ${uid}`, stage, stage_since_ms: NOW - 20 * M, why_here: null, group: "g", branch: null, status: "open", workers, ...over });
 const stages = (over = {}) => ({ design: [], waiting: [], building: [], review: [], ready: [], landing: [], ...over });
-const lane = (repo, branch, over = {}) => ({ repo, branch, onto_lane: null, stages: stages(), landed_24h: 0, cancelled_24h: 0, landed_recent: [], sessions: [], newest_ms: NOW, ...over });
+const lane = (repo, branch, over = {}) => ({ repo, branch, onto_lane: null, stages: stages(), landed_24h: 0, cancelled_24h: 0, landed_recent: [], sessions: [], newest_ms: NOW, ci: null, ...over });
 const floor = () => ({
   seq: "c1.p1.t0.b1",
   now_ms: NOW,
@@ -68,10 +69,11 @@ const floor = () => ({
         lane("repo-a", "fleet/next", { onto_lane: { repo: "repo-a", branch: "fleet/deps" }, stages: stages({ design: [card("t3", "design")] }), newest_ms: NOW - 60 * M }),
       ],
       retired: [],
+      landed_onto: [{ onto: "main", count: 2, recent: [{ uid: "t10", title: "Straight to trunk" }, { uid: "t11", title: "Another" }] }],
       unbranched: [card("t4", "waiting")],
       released: [card("t5", "building", [worker("abandoned", { basis: "claim", agent_id: null, role: null, agent_type: null })])],
     },
-    { repo: "repo-b", lanes: [lane("repo-b", "fleet/deps", { stages: stages({ ready: [card("t6", "ready")] }) })], retired: [], unbranched: [], released: [] },
+    { repo: "repo-b", lanes: [lane("repo-b", "fleet/deps", { stages: stages({ ready: [card("t6", "ready")] }) })], retired: [], landed_onto: [], unbranched: [], released: [] },
   ],
 });
 const text = (html) => html.replaceAll("<!-- -->", "").replace(/<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span>/g, "");
@@ -80,8 +82,9 @@ test("a lane per repository and staging branch, its columns only the stages that
   const html = text(renderFloor(floor()));
   assert.match(html, /aria-label="Repository repo-a"/);
   assert.match(html, /aria-label="Repository repo-b"/);
-  assert.equal((html.match(/aria-label="Lane fleet\/deps"/g) ?? []).length, 2, "one fleet/deps lane in each repository");
-  const deps = html.slice(html.indexOf('aria-label="Lane fleet/deps"'), html.indexOf('aria-label="Lane fleet/next"'));
+  assert.match(html, /aria-label="Lane repo-a · fleet\/deps"/);
+  assert.match(html, /aria-label="Lane repo-b · fleet\/deps"/, "one fleet/deps lane in each repository, each naming its repository");
+  const deps = html.slice(html.indexOf('aria-label="Lane repo-a · fleet/deps"'), html.indexOf('aria-label="Lane repo-a · fleet/next"'));
   assert.match(deps, /aria-label="Building"/);
   assert.match(deps, /aria-label="Review"/);
   assert.doesNotMatch(deps, /aria-label="Design"|aria-label="Landing"/, "an empty stage draws no column");
@@ -109,7 +112,7 @@ test("a branch that shares no history with trunk is retired: folded, named with 
   const f = floor();
   f.repos[0].retired = [{ branch: "fleet/overnight", read_at_ms: NOW - 5 * M, open: [{ uid: "t7", title: "Old build" }, { uid: "t8", title: "Old review" }] }];
   const html = text(renderFloor(f));
-  assert.doesNotMatch(html, /aria-label="Lane fleet\/overnight"/, "never drawn as a lane");
+  assert.doesNotMatch(html, /aria-label="Lane repo-a · fleet\/overnight"/, "never drawn as a lane");
   assert.doesNotMatch(html, /data-task="t7"|data-task="t8"/, "its open work is never a card");
   assert.match(html, /<details class="floor-loose floor-retired" aria-label="Retired branches"><summary[^>]*>[\s\S]*?Retired branches[\s\S]*?1</);
   assert.doesNotMatch(html, /<details class="floor-loose floor-retired"[^>]* open/, "folded: the count first");
@@ -117,6 +120,81 @@ test("a branch that shares no history with trunk is retired: folded, named with 
   // A floor whose only work is on retired branches is not empty: it says what is stranded there.
   const only = { seq: "x", now_ms: NOW, repos: [{ repo: "repo-a", lanes: [], retired: f.repos[0].retired, unbranched: [], released: [] }] };
   assert.doesNotMatch(renderFloor(only), /EMPTY/);
+});
+
+const facts = (name, over = {}) => ({
+  name,
+  local: name,
+  remote: `origin/${name}`,
+  exists: "both",
+  ahead: 3,
+  history: "shared",
+  unpushed: 0,
+  merged: { evidence: "none", commit: null, pr: null, reason: null },
+  pr: null,
+  ...over,
+});
+const reads = () =>
+  new Map([
+    [
+      "repo-a",
+      {
+        kind: "read",
+        trunk: "main",
+        facts: new Map([
+          ["fleet/deps", facts("fleet/deps", { unpushed: 2, pr: { number: 41, state: "open", reason: null } })],
+          ["fleet/next", facts("fleet/next", { ahead: 0, pr: { number: 39, state: "merged", reason: null } })],
+        ]),
+      },
+    ],
+    ["repo-b", { kind: "unread", why: "repo-b is not a checkout in the repos folder" }],
+  ]);
+
+test("each lane's head is its repository and branch, and its state line says ahead, not pushed, its PR and CI", () => {
+  const f = floor();
+  f.repos[0].lanes[0].ci = { landings: 4, verified_through: 3, red: null };
+  const html = text(renderFloor(f, reads()));
+  assert.match(html, /floor-lane-head[^>]*>[\s\S]*?repo-a<\/span> · <code>fleet\/deps<\/code>/);
+  assert.match(html, /fleet\/deps<\/code>[\s\S]*?→ main/, "lands on the trunk the repository names");
+  const deps = html.slice(html.indexOf('aria-label="Lane repo-a · fleet/deps"'), html.indexOf('aria-label="Lane repo-a · fleet/next"'));
+  assert.match(deps, /3 commits not in main yet[\s\S]*?2 not pushed[\s\S]*?PR #41 open[\s\S]*?CI green through landing 3 of 4/);
+  const next = html.slice(html.indexOf('aria-label="Lane repo-a · fleet/next"'));
+  assert.match(next, /nothing to bring into main[\s\S]*?PR #39 merged/);
+  assert.doesNotMatch(next.slice(0, next.indexOf("floor-stages")), /not pushed/, "nothing unpushed says nothing");
+  // A repository its git could not read says so on each lane, never a guessed count.
+  const b = html.slice(html.indexOf('aria-label="Repository repo-b"'));
+  assert.match(b, /branch not read/);
+  // A red lane names the failing jobs.
+  f.repos[0].lanes[0].ci = { landings: 4, verified_through: 2, red: ["CI/test"] };
+  assert.match(text(renderFloor(f, reads())), /data-ci="red"[\s\S]*?CI red: CI\/test/);
+});
+
+test("each repository's trunk strip names the pull requests into trunk and what reached it in 24 h", () => {
+  const html = text(renderFloor(floor(), reads()));
+  const strip = html.slice(html.indexOf('aria-label="Trunk of repo-a"'));
+  assert.match(strip, /repo-a<\/span> · <code>main<\/code>/);
+  assert.match(strip, /Pull requests into main[\s\S]*?fleet\/deps<\/code> [\s\S]*?PR #41 open[\s\S]*?fleet\/next<\/code> [\s\S]*?PR #39 merged/, "the open one first");
+  assert.match(strip, /<details class="floor-trunk-line floor-trunk-reached"><summary>[\s\S]*?Reached main in 24 h: 2/);
+  assert.match(strip, /Straight to trunk/);
+  assert.match(html.slice(html.indexOf('aria-label="Trunk of repo-b"')), /its branches could not be read/);
+  // With no window to read through, no git facts are drawn at all: no strip, no state line.
+  const bare = text(renderFloor(floor()));
+  assert.doesNotMatch(bare, /Trunk of|floor-lane-state/);
+});
+
+test("the strip and state line are pure over the read", () => {
+  const r = reads().get("repo-a");
+  assert.deepEqual(tr.branchesToRead({ lanes: [{ branch: "b" }, { branch: "a" }], retired: [{ branch: "a" }] }), ["a", "b"]);
+  assert.equal(tr.repoDir("/r/", "repo-a"), "/r/repo-a");
+  assert.equal(tr.repoDir("/r", ""), undefined);
+  assert.equal(tr.repoDir("/r", "../x"), undefined);
+  assert.deepEqual(
+    tr.laneState({ branch: "fleet/old", ci: null }, { kind: "read", trunk: "main", facts: new Map([["fleet/old", facts("fleet/old", { history: "unrelated", ahead: null })]]) }).map((p) => p.kind),
+    ["no_pr"],
+    "an unrelated branch's ahead count is never shown",
+  );
+  assert.deepEqual(tr.laneState({ branch: "x", ci: null }, undefined), []);
+  assert.equal(tr.trunkStrip({ lanes: [], landed_onto: [] }, r).reached, null);
 });
 
 test("an empty floor says so", () => {
@@ -145,7 +223,7 @@ test("the session's Work sub-tab shows its floor, with Everything as a list besi
   const html = text(renderPage(sessionCard, floor()));
   assert.match(html, /aria-pressed="true"[^>]*>Floor</);
   assert.match(html, /aria-pressed="false"[^>]*>Everything as a list</);
-  assert.match(html, /aria-label="Lane fleet\/deps"/);
+  assert.match(html, /aria-label="Lane repo-a · fleet\/deps"/);
 });
 
 // ---- the sprites ------------------------------------------------------------------------------------
