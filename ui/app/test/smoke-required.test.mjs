@@ -22,6 +22,7 @@ const SMOKES = [
   "layout-smoke.test.mjs",
   "morph-smoke.test.mjs",
   "find-smoke.test.mjs",
+  "decision-smoke.test.mjs",
 ];
 
 const empty = fs.mkdtempSync(path.join(os.tmpdir(), "jkb-no-electron-"));

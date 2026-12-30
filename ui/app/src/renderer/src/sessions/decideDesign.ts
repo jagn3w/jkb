@@ -1,5 +1,7 @@
 //! A design waiting on the operator, decided in its own tab (the Sessions tab design, "A design waiting
-//! on you opens as a sub-tab too"): kept apart from React so its rules are tested without a window.
+//! on you opens as a sub-tab too") and at the top of the Tasks pane wherever a task opens (the Code
+//! Factory design, "The Tasks pane is `task.show` and `task.edit`"), both through `DecisionBar`: kept
+//! apart from React so its rules are tested without a window.
 //
 // - Approve and Reject are offered only when jkb says the operator may fire them from here
 //   (`workflow.show`'s `may_fire`), and only while the task is still in design review with a design
@@ -59,6 +61,18 @@ function blockedWhy(shown: WorkflowShown | undefined): string | undefined {
 }
 
 /**
+ * Whether a pane that opens any task (the Design tab's Tasks pane) draws the decision: once a read
+ * says the task waits in design review, with a design to read, on a decision jkb lets the operator
+ * make from here (`may_fire` offers Approve or Reject), and from then on in that pane, so the answer
+ * and the "no longer waiting" line stay after the decision. `seenWaiting`: it was true before.
+ */
+export function decisionShown(shown: WorkflowShown | undefined, seenWaiting: boolean): boolean {
+  if (seenWaiting) return true;
+  if (shown === undefined) return false;
+  return shown.phase === DESIGN_REVIEW && shown.design !== null && (shown.may_fire.includes("approve_design") || shown.may_fire.includes("reject_design"));
+}
+
+/**
  * Whether the design on screen is not the one the tab first showed: its digest `now` differs from
  * the digest it had when it was `opened`. `false` until both are known.
  */
@@ -86,4 +100,20 @@ export function answerWords(event: DesignDecisionEvent, move: WorkflowMove): { r
 /** Whether a failed decision was refused because the design changed since it was read: read it again. */
 export function isDesignChanged(code: string): boolean {
   return code === "stale";
+}
+
+/**
+ * Where the design a task is approved on starts in its text: the offsets of the last line that opens
+ * a Design section (`Design:` or `Design (`, jkb's own heading rule in
+ * `jkb_core::workflow::approvals::starts_design`), its heading line's end second; `undefined` when
+ * the text has none. Where *Read the design* scrolls the task's text to.
+ */
+export function lastDesignAt(text: string): { readonly from: number; readonly to: number } | undefined {
+  let found: { from: number; to: number } | undefined;
+  let at = 0;
+  for (const line of text.split("\n")) {
+    if (line.startsWith("Design:") || line.startsWith("Design (")) found = { from: at, to: at + line.length };
+    at += line.length + 1;
+  }
+  return found;
 }

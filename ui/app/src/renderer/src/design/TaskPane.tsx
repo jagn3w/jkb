@@ -25,6 +25,8 @@ import { EXPLAIN } from "../explain";
 import { morphKeys } from "../morph/plan";
 import { PrLabel } from "../PrLabel";
 import { useNavigation } from "../navigation";
+import { DecisionBar } from "../sessions/DecisionBar";
+import { lastDesignAt } from "../sessions/decideDesign";
 
 type Detail =
   | { readonly kind: "loading" }
@@ -43,6 +45,11 @@ const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(reque
  * appended meanwhile (the Play session's Claude, `jkb task edit --append`) makes jkb refuse the Save
  * as `stale` instead of erasing the note. The draft is kept, the task's text as it now is is shown
  * beside it, and the operator discards the draft or keeps it over the new text knowingly.
+ *
+ * A task waiting on the operator's design approval shows the decision at the top of the pane
+ * (`DecisionBar`, the same one a session's design sub-tab draws), so every place that opens a task
+ * here can decide its design: the rule is the pane's, never each row's. Its text below is the
+ * design's, which *Read the design* scrolls to.
  */
 export function TaskPane({
   task,
@@ -82,11 +89,15 @@ export function TaskPane({
   const [conflict, setConflict] = useState<string | undefined>(undefined);
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
+  // Bumped on every read of the task: the design decision reads its workflow again with it.
+  const [version, setVersion] = useState(0);
+  const textArea = useRef<HTMLTextAreaElement>(null);
 
   const load = useCallback(async () => {
     if (task === undefined) return;
     const answer = decodeTaskDetail(await op(planOps.show(task.uid)));
     setDetail(answer.ok ? { kind: "loaded", detail: answer.value } : { kind: "failed", message: answer.error.message });
+    setVersion((v) => v + 1);
   }, [task]);
 
   useEffect(() => {
@@ -156,6 +167,22 @@ export function TaskPane({
     else if (f.design !== undefined && f.design !== null) nav.openDesign(f.design);
   };
   const repin = playPins([task], pick).length > 0;
+  /** *Read the design*: the text scrolled to its last Design heading, which is selected. */
+  const readDesign = (): void => {
+    const area = textArea.current;
+    const at = area === null ? undefined : lastDesignAt(area.value);
+    if (area === null) return;
+    area.scrollIntoView({ block: "nearest" });
+    if (at === undefined) return;
+    // The heading's height in the text as drawn, wrapped lines included: the text up to it, measured.
+    const whole = area.value;
+    area.value = whole.slice(0, at.from);
+    const above = area.scrollHeight;
+    area.value = whole;
+    area.scrollTop = Math.max(0, above - area.clientHeight / 4);
+    area.focus({ preventScroll: true });
+    area.setSelectionRange(at.from, at.to);
+  };
 
   return (
     <section className="task-pane">
@@ -176,6 +203,16 @@ export function TaskPane({
         </button>
       </header>
       <div className="pane-body">
+        <DecisionBar
+          uid={task.uid}
+          version={version}
+          mode="when-waiting"
+          onDecided={() => {
+            void load();
+            onChanged();
+          }}
+          onReadDesign={readDesign}
+        />
         <dl className="task-facts">
           <dt>Task</dt>
           <dd>
@@ -238,6 +275,7 @@ export function TaskPane({
         <label className="task-notes">
           <span>Text and notes</span>
           <textarea
+            ref={textArea}
             value={text}
             rows={8}
             disabled={loaded === undefined || saving}

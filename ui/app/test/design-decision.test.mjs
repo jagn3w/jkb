@@ -2,7 +2,10 @@
 //! waiting on you opens as a sub-tab too"), without a window: which of Approve and Reject can be
 //! pressed for what jkb said the operator may fire, that Reject needs a note, that every fire names
 //! the digest on screen, the "changed since you opened it" flag, and the words of an answer. Then
-//! source checks that the tab draws what the design lists and fires through one gate.
+//! source checks that the tab draws what the design lists and fires through one gate. And the same
+//! decision wherever a task opens: when the Tasks pane draws it (`decisionShown`), where *Read the
+//! design* scrolls to (`lastDesignAt`), and that the pane and the sub-tab share one `DecisionBar`
+//! while the Tasks tab's rows know nothing of it.
 //
 // Bundled with esbuild, as in session-page.test.mjs.
 
@@ -28,7 +31,9 @@ async function load(entry) {
 
 const renderer = path.join(here, "..", "src", "renderer", "src");
 const d = await load(path.join(renderer, "sessions", "decideDesign.ts"));
-const source = fs.readFileSync(path.join(renderer, "sessions", "DesignDecision.tsx"), "utf8");
+const read = (...p) => fs.readFileSync(path.join(renderer, ...p), "utf8");
+const bar = read("sessions", "DecisionBar.tsx");
+const subTab = read("sessions", "DesignDecision.tsx");
 
 const design = { text: "Design:\nRead it once.", summary: "Read it once.", decisions_text: null, digest: "d1", earlier: [] };
 const shown = (over = {}) => ({ uid: "task:a", phase: "design_review", may_fire: ["approve_design", "reject_design", "cancel"], operator_only: [], design, ...over });
@@ -104,25 +109,43 @@ test("an answer is drawn in place: what happened, or the refusal's own words", (
 });
 
 test("the tab draws what the design lists, keeps the note across a re-read, and fires through one gate", () => {
-  // Top to bottom: title, the measure picker, the changed mark, the card, the folded design, the earlier fold, the note, the buttons.
-  const order = ["design-decision-title", "<MeasurePicker", "design-decision-changed", "<DesignCard", "<DesignFolds", "Earlier Design sections", "<textarea", ">\n          Approve", ">\n          Reject"];
-  const tab = source.slice(source.indexOf("export function DesignDecision("));
-  let at = -1;
-  for (const mark of order) {
-    const next = tab.indexOf(mark, at + 1);
-    assert.ok(next > at, `${mark} comes after the one before it`);
-    at = next;
-  }
-  assert.match(source, /earlier\.length > 0 &&/, "the fold only when there are earlier sections");
-  assert.match(source, /the designer declared nothing, so it counts as touching all of them/);
-  assert.doesNotMatch(source, /EscapedPre|<pre/, "the design is drawn by DesignText, escaped, never as a mono box");
-  assert.match(source, /designOutline\(design\.text, design\.decisions_text\)/, "the outline is the whole text's, with jkb's decisions cut");
-  assert.match(source, /if \(design === null \|\| !GATE\.take\(uid\)\) return;/, "both buttons go through one gate");
-  assert.match(source, /GATE\.release\(uid\)/);
-  assert.match(source, /decisionOp\(uid, event, note, design\.digest\)/, "the digest on screen: the whole text's, whatever is folded");
-  assert.match(source, /if \(r\.value\.moved\) setNote\(""\);/, "only a decision that went through clears it");
-  assert.match(source, /\}, \[uid, version, reads\]\);/, "read again on every feed change and after a decision");
-  assert.doesNotMatch(source, /op\(\{|setInterval|setTimeout/, "no new read and no polling");
+  const inOrder = (source, order) => {
+    let at = -1;
+    for (const mark of order) {
+      const next = source.indexOf(mark, at + 1);
+      assert.ok(next > at, `${mark} comes after the one before it`);
+      at = next;
+    }
+  };
+  // The sub-tab, top to bottom: the card, the folded design, the earlier fold (its DesignBody); then
+  // its chrome: the title, the measure picker, and the bar, whose child is that DesignBody.
+  inOrder(subTab.slice(subTab.indexOf("function DesignBody(")), [
+    "<DesignCard",
+    "<DesignFolds",
+    "Earlier Design sections",
+    "export function DesignDecision(",
+    "design-decision-title",
+    "<MeasurePicker",
+    "<DecisionBar",
+    'mode="always"',
+    "<DesignBody",
+  ]);
+  // The bar: the changed mark; the Tasks pane's marks (summary, declared kinds, the decisions
+  // paragraph, the changed mark); the note and the buttons; then the sub-tab's body: the changed
+  // mark, the sub-tab's design (its children), the answer, and the note and buttons in the foot.
+  inOrder(bar, ["changed since you opened it", "Summary: {d.summary}", "decision-kind", "design-decision-declared", "{changedMark}", "<textarea", ">\n        Approve", ">\n        Reject"]);
+  inOrder(bar, ['if (mode === "always")', "{changedMark}", "{design !== null && children?.(design, shown?.operator_only ?? [])}", "{said}", '<footer className="overlay-foot design-decision-foot">{controls}</footer>']);
+  assert.match(subTab, /earlier\.length > 0 &&/, "the fold only when there are earlier sections");
+  assert.match(subTab, /the designer declared nothing, so it counts as touching all of them/);
+  assert.match(bar, /the designer declared nothing, so it counts as touching all of them/);
+  assert.doesNotMatch(subTab, /EscapedPre|<pre/, "the design is drawn by DesignText, escaped, never as a mono box");
+  assert.match(subTab, /designOutline\(design\.text, design\.decisions_text\)/, "the outline is the whole text's, with jkb's decisions cut");
+  assert.match(bar, /if \(design === null \|\| !GATE\.take\(uid\)\) return;/, "both buttons go through one gate");
+  assert.match(bar, /GATE\.release\(uid\)/);
+  assert.match(bar, /decisionOp\(uid, event, note, design\.digest\)/, "the digest on screen: the whole text's, whatever is folded");
+  assert.match(bar, /if \(r\.value\.moved\) setNote\(""\);/, "only a decision that went through clears it");
+  assert.match(bar, /\}, \[uid, version, reads\]\);/, "read again on every feed change and after a decision");
+  for (const source of [subTab, bar]) assert.doesNotMatch(source, /op\(\{|setInterval|setTimeout/, "no new read and no polling");
 });
 
 const { render } = await (async () => {
@@ -234,4 +257,40 @@ test("the design under the card: the lead open, every other part a closed fold; 
   assert.match(parts, /<code class="design-code-span"><span>te<\/span>[\s\S]*?class="esc"[\s\S]*?<\/code>/);
   // Lines are never joined: each item is its own line.
   assert.match(parts, /design-item[^>]*><span class="design-marker">- <\/span><span>the summary, <\/span>/);
+});
+
+test("the Tasks pane draws the decision only once jkb says the task waits on the operator's design approval, and keeps it", () => {
+  assert.equal(d.decisionShown(undefined, false), false, "nothing read yet");
+  assert.equal(d.decisionShown(shown(), false), true, "in design review, with a design, Approve offered");
+  assert.equal(d.decisionShown(shown({ may_fire: ["reject_design"] }), false), true, "Reject alone is a decision too");
+  assert.equal(d.decisionShown(shown({ phase: "implement", may_fire: ["submit_work"], design: null }), false), false, "a task being built");
+  assert.equal(d.decisionShown(shown({ design: null }), false), false, "no Design section");
+  assert.equal(d.decisionShown(shown({ may_fire: ["cancel"] }), false), false, "its strategy lets the coordinator decide: not the operator's");
+  // Once seen it stays, so the answer and the "no longer waiting" line are drawn after the decision.
+  assert.equal(d.decisionShown(shown({ phase: "implement", may_fire: [], design: null }), true), true);
+  assert.equal(d.decisionShown(undefined, true), true);
+});
+
+test("Read the design goes to the last Design heading, as jkb finds the design it governs by", () => {
+  const text = "Title\n\nDesign: first try\nold\n\nDesign (revised; split): second\nnew text\n";
+  const at = d.lastDesignAt(text);
+  assert.deepEqual(at, { from: text.indexOf("Design (revised"), to: text.indexOf("\nnew text") });
+  assert.deepEqual(d.lastDesignAt("Design: only\nbody"), { from: 0, to: "Design: only".length });
+  assert.equal(d.lastDesignAt("No design here.\n  Design: indented is not a heading"), undefined);
+  assert.equal(d.lastDesignAt("Designs: not one"), undefined);
+});
+
+test("one DecisionBar: the Tasks pane mounts it when waiting, the sub-tab wraps it, and the rows know nothing of it", () => {
+  const pane = read("design", "TaskPane.tsx");
+  assert.match(pane, /<DecisionBar\s+uid=\{task\.uid\}\s+version=\{version\}\s+mode="when-waiting"/);
+  assert.match(pane, /setVersion\(\(v\) => v \+ 1\)/, "each read of the task bumps the version the bar re-reads on");
+  assert.match(pane, /onDecided=\{\(\) => \{\s+void load\(\);\s+onChanged\(\);/, "a decision re-reads the pane and the plans");
+  assert.match(subTab, /import \{ DecisionBar \} from "\.\/DecisionBar";/);
+  // One implementation, one gate: the sub-tab neither fires nor gates on its own.
+  assert.doesNotMatch(subTab, /ClickGate|decisionOp|boardOps|decodeWorkflow|decideDesign/);
+  assert.equal((bar.match(/new ClickGate\(\)/g) ?? []).length, 1);
+  assert.match(bar, /if \(!decisionShown\(shown, seenWaiting\)\) return null;/, "when-waiting draws nothing until it waits");
+  // The rows that open a task stay ignorant: the rule is the pane's.
+  const rows = [path.join("tabs", "TasksTab.tsx"), ...fs.readdirSync(path.join(renderer, "queue")).map((f) => path.join("queue", f))];
+  for (const f of rows) assert.doesNotMatch(read(f), /decideDesign|DecisionBar/, `${f} decides nothing`);
 });
