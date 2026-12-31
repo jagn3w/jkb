@@ -703,6 +703,12 @@ fn a_pending_run_records_only_its_failures() {
 
 /// Every text value in every table of `db`: the changelog, the check runs, everything a poll wrote.
 fn every_stored_text(db: &Db) -> String {
+    // Whole by design: jkb-core's plan audit allows this label's scans (its `plan_audit::suite`).
+    jkb_core::activity::labelled("test.table_dump", || every_stored_text_now(db)).0
+}
+
+/// [`every_stored_text`], read now.
+fn every_stored_text_now(db: &Db) -> String {
     db.read(|c| {
         let tables: Vec<String> = c
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?

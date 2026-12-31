@@ -20,10 +20,31 @@
 //!
 //! A finding is allowed only by an [`Allowed`] entry naming its op, its rule, its table and a
 //! fragment of its statement, with why: an exception granted for one op never excuses another.
+//!
+//! **Suite-wide, two of the rules run on every statement every test runs** ([`audit`], through each
+//! `Db` connection's [`crate::tracer`]): [`Rule::Scan`] and [`Rule::RegistryScan`], allowed only by
+//! [`suite::SUITE`]. The plan of each distinct text is read once per test process. A plan read on a
+//! test's small database is the plan at any size, because jkb never runs `ANALYZE`: with no
+//! statistics `SQLite`'s planner does not look at table sizes. The other three rules judge hot polled
+//! paths and stay in the per-op tests.
+//!
+//! Compiled for jkb-core's own tests and under its `plan-audit` feature, which every crate that tests
+//! the store turns on in its `[dev-dependencies]` (and only there, so no installed build has it).
 
+pub(crate) mod suite;
+#[cfg(test)]
+mod suite_tests;
+
+#[cfg(test)]
 use std::collections::BTreeSet;
+use std::collections::HashSet;
+#[cfg(test)]
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
+use std::sync::{LazyLock, PoisonError, RwLock};
 
 use rusqlite::Connection;
 
@@ -62,7 +83,8 @@ pub(crate) enum Rule {
     KindRange,
     /// Any scan of a [`REGISTRY`] table.
     RegistryScan,
-    /// A statement whose work grows with history ([`growth`]).
+    /// A statement whose work grows with history ([`growth`]): a per-op test's rule alone.
+    #[cfg_attr(not(test), allow(dead_code))]
     Grows,
 }
 
@@ -79,15 +101,15 @@ pub(crate) struct Finding {
     pub sql: String,
 }
 
-/// A finding allowed on purpose: in `op`, a statement containing `fragment` may break `rule` on
-/// `table`, because `why`.
+/// A finding allowed on purpose: in `op` (`"*"`: in any op), a statement containing `fragment` may
+/// break `rule` on `table`, because `why`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Allowed {
-    /// The op whose test grants it.
+    /// The op whose test grants it, or `"*"` for every op (the suite list's entries).
     pub op: &'static str,
     /// A fragment of the statement's text.
     pub fragment: &'static str,
-    /// The table.
+    /// The table, or `"*"` for any (a test's whole-table dump, which reads every table).
     pub table: &'static str,
     /// The rule.
     pub rule: Rule,
@@ -98,6 +120,7 @@ pub(crate) struct Allowed {
 
 /// Run `f` on its own connection to the database at `path`, and every statement it ran, in order,
 /// with the connection (for a caller that asks it about them after).
+#[cfg(test)]
 pub(crate) fn traced(path: &Path, f: impl FnOnce(&crate::Conn<'_>)) -> (Connection, Vec<String>) {
     use rusqlite::trace::{TraceEvent, TraceEventCodes};
     let mut conn = crate::db::open(path, &crate::in_tree_registry().unwrap()).unwrap();
@@ -123,6 +146,7 @@ pub(crate) fn traced(path: &Path, f: impl FnOnce(&crate::Conn<'_>)) -> (Connecti
 /// PLAN` on `conn`. The traced text is the statement as prepared; its parameters are bound NULL for
 /// the plan, which `SQLite` makes without their values. A statement that is not a query (`BEGIN`,
 /// `COMMIT`, a `PRAGMA`) has no plan worth reading and is left out.
+#[cfg(test)]
 pub(crate) fn plans_of(conn: &Connection, ran: Vec<String>) -> Vec<(String, Vec<String>)> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -158,6 +182,7 @@ pub(crate) fn plans_of(conn: &Connection, ran: Vec<String>) -> Vec<(String, Vec<
 
 /// [`traced`] then [`plans_of`]: every distinct statement `f` ran on the database at `path`, with
 /// its plan.
+#[cfg(test)]
 pub(crate) fn plans(path: &Path, f: impl FnOnce(&crate::Conn<'_>)) -> Vec<(String, Vec<String>)> {
     let (conn, ran) = traced(path, f);
     plans_of(&conn, ran)
@@ -257,9 +282,152 @@ pub(crate) fn findings(
 
 /// Whether `allow` grants `op` the finding of `rule` on `table` in `sql`.
 fn allowed(op: &str, rule: Rule, table: &str, sql: &str, allow: &[Allowed]) -> bool {
-    allow
-        .iter()
-        .any(|a| a.op == op && a.rule == rule && a.table == table && sql.contains(a.fragment))
+    allow.iter().any(|a| {
+        (a.op == "*" || a.op == op)
+            && a.rule == rule
+            && (a.table == "*" || a.table == table)
+            && sql.contains(a.fragment)
+    })
+}
+
+/// The statement heads the suite audit reads no plan for: a transaction's control, a pragma, schema
+/// changes (no query to plan), and an `EXPLAIN` (the audit's own, or a test's).
+const NOT_PLANNED: [&str; 10] = [
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "RELEASE",
+    "PRAGMA",
+    "CREATE",
+    "DROP",
+    "ALTER",
+    "EXPLAIN",
+];
+
+/// The statement texts this process has audited, by hash: each is planned once, whichever `Db` ran it.
+/// A read lock first: nearly every statement a test runs is a text the process has seen, and the
+/// suite's parallel tests would otherwise queue on one lock for each of them.
+static AUDITED: LazyLock<RwLock<HashSet<u64>>> = LazyLock::new(RwLock::default);
+
+/// Whether the text `sql` (hashed `hash`) is one the suite audit plans and the process has not seen
+/// before, marking it seen.
+pub(crate) fn first_sight(hash: u64, sql: &str) -> bool {
+    let head = sql.trim_start();
+    if NOT_PLANNED.iter().any(|k| {
+        head.get(..k.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(k))
+    }) {
+        return false;
+    }
+    if AUDITED
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&hash)
+    {
+        return false;
+    }
+    AUDITED
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(hash)
+}
+
+/// How many times the suite audit planned each text (for the test that it plans each once).
+#[cfg(test)]
+static EXPLAINED: LazyLock<Mutex<std::collections::HashMap<String, usize>>> =
+    LazyLock::new(Mutex::default);
+
+/// How many times the suite audit planned `sql` in this process.
+#[cfg(test)]
+pub(crate) fn times_explained(sql: &str) -> usize {
+    EXPLAINED.lock().unwrap().get(sql).copied().unwrap_or(0)
+}
+
+/// Where `JKB_PLAN_AUDIT_RECORD` asks the suite audit to append its findings, one JSON line each,
+/// instead of failing the test that ran them: how a baseline is taken.
+static RECORD: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| {
+    std::env::var_os("JKB_PLAN_AUDIT_RECORD")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+});
+
+/// The suite audit of `texts`, statements a job labelled `label` ran on `conn`: each one's plan, read
+/// by [`crate::tracer::plan_lines`] (a text whose plan cannot be read, say of a temporary table its
+/// job dropped, is skipped), judged by [`Rule::Scan`] and [`Rule::RegistryScan`] under
+/// [`suite::SUITE`]. Under `JKB_PLAN_AUDIT_RECORD` the findings are appended to that file and none is
+/// returned.
+pub(crate) fn audit(conn: &Connection, label: &'static str, texts: Vec<String>) -> Vec<Finding> {
+    let mut plans = Vec::new();
+    for sql in texts {
+        #[cfg(test)]
+        {
+            *EXPLAINED.lock().unwrap().entry(sql.clone()).or_default() += 1;
+        }
+        if let Some(lines) = crate::tracer::plan_lines(conn, &sql) {
+            plans.push((sql, lines));
+        }
+    }
+    let found: Vec<Finding> = findings(label, &plans, suite::SUITE)
+        .into_iter()
+        .filter(|f| matches!(f.rule, Rule::Scan | Rule::RegistryScan))
+        .collect();
+    if found.is_empty() {
+        return found;
+    }
+    if let Some(path) = RECORD.as_ref() {
+        if record(path, &found).is_ok() {
+            return Vec::new();
+        }
+    }
+    found
+}
+
+/// Append each of `found` to `path` as one JSON line.
+fn record(path: &std::path::Path, found: &[Finding]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut out = String::new();
+    for f in found {
+        out.push_str(
+            &serde_json::json!({
+                "rule": format!("{:?}", f.rule),
+                "table": f.table,
+                "line": f.line,
+                "sql": f.sql,
+            })
+            .to_string(),
+        );
+        out.push('\n');
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(out.as_bytes())
+}
+
+/// What a test whose statements broke the suite audit panics with: each finding, and the remedy.
+pub(crate) fn failure(found: &[Finding]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from(
+        "the plan audit found a statement reading more of a large table than it needs:\n",
+    );
+    for f in found {
+        let _ = writeln!(
+            out,
+            "  {:?} on {}: plan line `{}`\n    in: {}",
+            f.rule,
+            f.table,
+            f.line,
+            f.sql.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
+    }
+    out.push_str(
+        "Remedy: add an index the statement can use, or, if the scan is deliberate (a one-shot \
+         sweep, never on a poll path), an allowance with its why in \
+         crates/jkb-core/src/plan_audit/suite.rs.",
+    );
+    out
 }
 
 /// Run `f` on its own connection to the database at `path`, and the virtual-machine steps each
@@ -270,6 +438,7 @@ fn allowed(op: &str, rule: Rule, table: &str, sql: &str, allow: &[Allowed]) -> b
 /// Each run is measured from its start (`SQLITE_TRACE_STMT`) to its end (`SQLITE_TRACE_PROFILE`) as
 /// the difference of the statement's `SQLITE_STMTSTATUS_VM_STEP` counter, which accumulates over
 /// the life of a prepared statement: so a statement cached and run again is counted once a run.
+#[cfg(test)]
 pub(crate) fn steps(
     path: &Path,
     f: impl FnOnce(&crate::Conn<'_>),
@@ -313,6 +482,7 @@ pub(crate) fn steps(
 
 /// The work a statement may grow by from `base` to a fixture four times its size and still count
 /// as bounded: one more b-tree level, never anything linear in history.
+#[cfg(test)]
 fn grown_past(base: i64, grown: i64) -> bool {
     grown > base * 5 / 4 + 200
 }
@@ -322,6 +492,7 @@ fn grown_past(base: i64, grown: i64) -> bool {
 /// grants `op`. A statement `base` never ran is measured from nothing. Its finding's `line` is
 /// `vm steps <base> -> <grown>`, and its `table` the first [`LARGE`] or [`REGISTRY`] table the
 /// statement names.
+#[cfg(test)]
 pub(crate) fn growth(
     op: &str,
     base: &std::collections::BTreeMap<String, i64>,
@@ -348,6 +519,7 @@ pub(crate) fn growth(
 }
 
 /// The first [`LARGE`] or [`REGISTRY`] table `sql` names, by where it is named; `""` for none.
+#[cfg(test)]
 fn first_table(sql: &str) -> &'static str {
     let lower = sql.to_ascii_lowercase();
     let ident = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -369,6 +541,7 @@ fn first_table(sql: &str) -> &'static str {
 
 /// Assert `plans` saw a statement containing `witness` (else the trace is blind) and that the rules
 /// find nothing `allow` does not grant `op`.
+#[cfg(test)]
 pub(crate) fn assert_clean(
     op: &str,
     plans: &[(String, Vec<String>)],

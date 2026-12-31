@@ -20,6 +20,7 @@ use rusqlite::Connection;
 
 use crate::activity::{self, Activity, Deadline};
 use crate::extension::{Conn, Extension, Registry};
+use crate::tracer::{SlowStatement, Tracer};
 use crate::{db, Error, Result};
 
 /// If `path` looks like it lives inside a known cloud-sync folder (see the marker
@@ -134,6 +135,8 @@ pub struct Db {
     activity: Arc<Activity>,
     /// The extensions this database was opened with ([`Db::registry`]).
     registry: Arc<Registry>,
+    /// Its connection's trace slot ([`crate::tracer`]).
+    pub(crate) tracer: Tracer,
 }
 
 impl Db {
@@ -218,7 +221,12 @@ impl Db {
         let (tx, rx) = mpsc::channel::<Job>();
         let activity = Arc::new(Activity::new(deadline.is_some()));
         let watched = Arc::clone(&activity);
+        let tracer = Tracer::default();
+        let on_thread = tracer.clone();
         thread::spawn(move || {
+            // Before the first job, after the migrations `db::open` ran: they are never traced. A
+            // slot that will not take the tracer leaves the connection untraced, not unserved.
+            let _ = on_thread.install(&mut conn);
             // Runs until every sender (every `Db` clone) is dropped.
             while let Ok(job) = rx.recv() {
                 watched.begin(job.label);
@@ -228,10 +236,14 @@ impl Db {
                     d.arm(job.deadline.map(|(at, _)| at));
                 }
                 let reply = (job.run)(&mut conn, job.submitted.elapsed(), deadline.as_deref());
+                // Before the answer, so the caller can raise what the audit found.
+                on_thread.after_job(&conn, job.label);
                 // Idle before the caller hears, never after: answered first, a caller that read
                 // the activity at once could find its own finished job still running.
                 watched.end();
                 reply();
+                // After it: no caller waits on a slow statement's plan.
+                on_thread.after_reply(&conn, job.label);
             }
         });
         Self {
@@ -239,6 +251,7 @@ impl Db {
             path,
             activity,
             registry,
+            tracer,
         }
     }
 
@@ -279,37 +292,30 @@ impl Db {
     }
 
     /// Tell `observer` of every statement on this handle's connection that runs for `threshold` or
-    /// longer: the label of the job it ran in ([`activity::labelled`], an op's name), the
-    /// statement's prepared text and how long it ran. The text is the statement as prepared, with its
-    /// `?N` placeholders, never the values bound to them, so no stored content reaches the observer.
+    /// longer ([`SlowStatement`]): the label of the job it ran in ([`activity::labelled`], an op's
+    /// name), the statement's prepared text, how long it ran, the virtual-machine and full-scan steps
+    /// of that run, and its query plan. The text is the statement as prepared, with its `?N`
+    /// placeholders, never the values bound to them, so no stored content reaches the observer.
     ///
-    /// Through `SQLite`'s per-statement profile callback (`sqlite3_trace_v2`), which only measures:
-    /// it changes no statement and no answer. Its clock is the VFS's whole milliseconds (the bundled
+    /// Through `SQLite`'s per-statement trace callback (`sqlite3_trace_v2`), which only measures: it
+    /// changes no statement and no answer. Its clock is the VFS's whole milliseconds (the bundled
     /// `invokeProfileCallback` times by `sqlite3OsCurrentTimeInt64`), so a statement under a
-    /// millisecond reports as zero, and a zero threshold reports every one. A connection has one such callback, so a second call
-    /// (or a [`Db::reader`] that is this handle, in memory) replaces the first. A caller supplies the
-    /// observer; core owns the connection it is installed on (design D15).
+    /// millisecond reports as zero, and a zero threshold reports every one. The observer is called on
+    /// the connection's thread once the job's caller has its answer, after the plan is read (once per
+    /// text while cached), so no caller waits on either. The callback is the connection's
+    /// [`crate::tracer`]'s, which this fills a slot of: a second call (or one on a [`Db::reader`] that
+    /// is this handle, in memory) replaces the first observer, and the test build's plan audit stays
+    /// on. A caller supplies the observer; core owns the connection it is installed on (design D15).
     ///
     /// # Errors
     /// [`Error::WriterClosed`] if the connection thread has stopped; a `SQLite` error installing it.
     pub fn on_slow_statement<F>(&self, threshold: Duration, observer: F) -> Result<()>
     where
-        F: Fn(&'static str, &str, Duration) + Send + 'static,
+        F: Fn(&SlowStatement<'_>) + Send + 'static,
     {
-        let activity = Arc::clone(&self.activity);
-        self.submit(move |conn| {
-            conn.trace_v2(
-                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_PROFILE,
-                Some(move |event: rusqlite::trace::TraceEvent<'_>| {
-                    if let rusqlite::trace::TraceEvent::Profile(stmt, took) = event {
-                        if took >= threshold {
-                            observer(activity.label(), &stmt.sql(), took);
-                        }
-                    }
-                }),
-            )
-        })?
-        .map_err(Error::from)
+        let tracer = self.tracer.clone();
+        self.submit(move |conn| tracer.set_slow(conn, threshold, Box::new(observer)))?
+            .map_err(Error::from)
     }
 
     /// Hand `f` to the writer thread and block until it returns.
@@ -349,6 +355,13 @@ impl Db {
         }
         let (out, waited, fired) = result_rx.recv().map_err(|_| Error::WriterClosed)?;
         activity::add_wait(self.activity.is_reader(), waited);
+        // In the caller's thread, never the connection's: a panic there would stop the connection
+        // and surface as an unrelated `WriterClosed`. The connection serves the next job either way.
+        #[cfg(any(test, feature = "plan-audit"))]
+        {
+            let found = self.tracer.take_findings();
+            assert!(found.is_empty(), "{}", crate::plan_audit::failure(&found));
+        }
         Ok((out, fired))
     }
 
@@ -607,52 +620,164 @@ mod tests {
     use super::Db;
     use crate::item::{upsert, NewItem};
 
+    /// What a slow-statement observer was told of one statement.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        label: &'static str,
+        sql: String,
+        vm_steps: i64,
+        fullscan_steps: i64,
+        plan: Vec<String>,
+    }
+
+    /// An observer recording every statement it is told of, and what it recorded.
+    fn recording() -> (
+        std::sync::Arc<std::sync::Mutex<Vec<Seen>>>,
+        impl Fn(&crate::SlowStatement<'_>) + Send + 'static,
+    ) {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<Seen>>> = std::sync::Arc::default();
+        let sink = std::sync::Arc::clone(&seen);
+        (seen, move |s: &crate::SlowStatement<'_>| {
+            sink.lock().unwrap().push(Seen {
+                label: s.label,
+                sql: s.sql.to_owned(),
+                vm_steps: s.vm_steps,
+                fullscan_steps: s.fullscan_steps,
+                plan: s.plan.to_vec(),
+            });
+        })
+    }
+
+    /// A job after every job before it, so an observer those jobs called (after their replies) has
+    /// run.
+    fn settled(db: &Db) {
+        db.read(|_| Ok(())).unwrap();
+    }
+
     /// A slow statement is reported under its job's label, as prepared — its placeholder, never the
-    /// value bound to it — and a statement under the threshold is not; the answer is the same.
+    /// value bound to it — with its plan and the steps of that run (a second run of the cached
+    /// statement reports its own, not the sum), and a statement under the threshold is not; the
+    /// answer is the same.
     #[test]
     fn a_slow_statement_is_reported_by_label_without_its_values() {
-        use std::sync::{Arc, Mutex};
         use std::time::Duration;
         const SQL: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
                            WHERE i < 20000) SELECT count(*), ?1 FROM n";
         let db = Db::open_in_memory().unwrap();
-        let seen: Arc<Mutex<Vec<(&'static str, String)>>> = Arc::default();
-        let sink = Arc::clone(&seen);
-        db.on_slow_statement(Duration::ZERO, move |label, sql, _| {
-            sink.lock().unwrap().push((label, sql.to_owned()));
-        })
-        .unwrap();
-        let (answer, _) = crate::activity::labelled("test.slow", || {
-            db.read(|c| {
-                Ok(c.query_row(SQL, ["secret-value"], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-                })?)
+        let (seen, observer) = recording();
+        db.on_slow_statement(Duration::ZERO, observer).unwrap();
+        let run = || {
+            crate::activity::labelled("test.slow", || {
+                db.read(|c| {
+                    Ok(c.prepare_cached(SQL)?.query_row(["secret-value"], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    })?)
+                })
+                .unwrap()
             })
-            .unwrap()
-        });
-        assert_eq!(answer, (20000, "secret-value".to_owned()));
+            .0
+        };
+        assert_eq!(run(), (20000, "secret-value".to_owned()));
+        assert_eq!(run(), (20000, "secret-value".to_owned()));
+        settled(&db);
         let seen = seen.lock().unwrap().clone();
-        let hit = seen
+        let hits: Vec<&Seen> = seen
             .iter()
-            .find(|(_, sql)| sql.contains("WITH RECURSIVE n(i)"))
-            .unwrap_or_else(|| panic!("the statement was not reported: {seen:?}"));
-        assert_eq!(hit.0, "test.slow");
-        assert!(hit.1.contains("?1"), "{hit:?}");
+            .filter(|s| s.sql.contains("WITH RECURSIVE n(i)"))
+            .collect();
+        assert_eq!(hits.len(), 2, "each run is reported: {seen:#?}");
+        let hit = hits[0];
+        assert_eq!(hit.label, "test.slow");
+        assert!(hit.sql.contains("?1"), "{hit:?}");
+        assert!(!hit.plan.is_empty(), "the plan is read: {hit:?}");
+        assert!(hit.vm_steps > 20000, "{hit:?}");
+        assert!(hit.fullscan_steps >= 0, "{hit:?}");
+        // Its own run's work, not the cached statement's lifetime count.
+        let second = hits[1];
         assert!(
-            !seen.iter().any(|(_, s)| s.contains("secret-value")),
+            second.vm_steps > 0 && second.vm_steps <= hit.vm_steps * 3 / 2,
+            "the second run's steps are its own: {hits:#?}"
+        );
+        assert!(
+            !seen.iter().any(|s| s.sql.contains("secret-value")
+                || s.plan.iter().any(|l| l.contains("secret-value"))),
             "{seen:?}"
         );
 
         // Under the threshold, nothing is reported.
-        let quiet: Arc<Mutex<usize>> = Arc::default();
-        let count = Arc::clone(&quiet);
-        db.on_slow_statement(Duration::from_hours(1), move |_, _, _| {
-            *count.lock().unwrap() += 1;
-        })
-        .unwrap();
+        let (quiet, observer) = recording();
+        db.on_slow_statement(Duration::from_hours(1), observer)
+            .unwrap();
         db.read(|c| Ok(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?))
             .unwrap();
-        assert_eq!(*quiet.lock().unwrap(), 0);
+        settled(&db);
+        assert!(quiet.lock().unwrap().is_empty());
+    }
+
+    /// The observer is told after the job's caller has its answer: a caller never waits on it.
+    #[test]
+    fn the_slow_observer_runs_after_the_reply() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+        let db = Db::open_in_memory().unwrap();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&done);
+        db.on_slow_statement(Duration::ZERO, move |_| {
+            let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            finished.store(true, Ordering::SeqCst);
+        })
+        .unwrap();
+        let started = std::time::Instant::now();
+        let one = db
+            .read(|c| Ok(c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?))
+            .unwrap();
+        assert_eq!(one, 1);
+        assert!(
+            !done.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(20),
+            "the answer waited on the observer"
+        );
+        // Released for each statement it may still be told of.
+        for _ in 0..64 {
+            let _ = release.send(());
+        }
+        settled(&db);
+        assert!(done.load(Ordering::SeqCst));
+    }
+
+    /// Installing the slow observer leaves the plan audit on: they share the connection's one trace
+    /// slot through its tracer, rather than each taking it.
+    #[test]
+    fn on_slow_statement_and_the_audit_share_the_trace_slot() {
+        use std::time::Duration;
+        const SCAN: &str = "SELECT id FROM changelog WHERE actor = ?1 AND entity_id = entity_id";
+        let db = Db::open_in_memory().unwrap();
+        let (seen, observer) = recording();
+        db.on_slow_statement(Duration::ZERO, observer).unwrap();
+        let reader = db.clone();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            reader
+                .read(|c| {
+                    let n = c
+                        .prepare_cached(SCAN)?
+                        .query_map(["x"], |r| r.get::<_, i64>(0))?
+                        .count();
+                    Ok(n)
+                })
+                .unwrap()
+        }));
+        let message = caught
+            .expect_err("the audit is still on")
+            .downcast::<String>()
+            .unwrap();
+        assert!(message.contains("Scan on changelog"), "{message}");
+        settled(&db);
+        assert!(
+            seen.lock().unwrap().iter().any(|s| s.sql == SCAN),
+            "the observer is still on"
+        );
     }
 
     /// A reader of a fresh file database, with its writer kept open beside it.

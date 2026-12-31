@@ -39,6 +39,8 @@ thiserror = { workspace = true }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "net", "macros", "time", "sync", "signal"] }
 
 [dev-dependencies]
+# Every statement these tests run is plan-audited (jkb-core `src/plan_audit`): tests only.
+jkb-core = { version = "0.1.0", path = "../jkb-core", features = ["plan-audit"] }
 tempfile = "3.27.0"
 # `test-util` for a paused clock in the write-deadline test; a feature of the tokio already locked.
 tokio = { version = "1.52.3", features = ["test-util"] }

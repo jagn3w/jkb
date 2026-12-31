@@ -58,6 +58,8 @@ ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
 walkdir = "2"
 
 [dev-dependencies]
+# Every statement these tests run is plan-audited (jkb-core `src/plan_audit`): tests only.
+jkb-core = { version = "0.1.0", path = "../jkb-core", features = ["plan-audit"] }
 # The land runner's end-to-end tests: each jail's program without `bwrap`, the gate on a thread.
 jkb-land = { version = "0.1.0", path = "../jkb-land", features = ["testing"] }
 jkb-land-host = { version = "0.1.0", path = "../jkb-land-host", features = ["testing"] }

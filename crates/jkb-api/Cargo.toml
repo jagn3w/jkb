@@ -27,6 +27,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# Every statement these tests run is plan-audited (jkb-core `src/plan_audit`): tests only.
+jkb-core = { version = "0.1.0", path = "../jkb-core", features = ["plan-audit"] }
 tempfile = "3.27.0"
 # A peer editor in the design tests, writing updates as the app's `yjs` does.
 yrs = "0.28.0"

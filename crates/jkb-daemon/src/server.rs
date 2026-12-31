@@ -1673,6 +1673,7 @@ async fn handle(
         Err(e) => return Ok(refuse(&ApiError::bad_request(e.to_string()))),
     };
     trace.op(request.op());
+    trace.budget(request.budget());
     trace.lane(request.read_lane());
     let op = Op {
         state: Arc::clone(&state),

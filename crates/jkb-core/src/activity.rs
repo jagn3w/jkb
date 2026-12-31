@@ -277,11 +277,6 @@ impl Activity {
         self.queued.fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// The running job's label (the last one's, when idle).
-    pub(crate) fn label(&self) -> &'static str {
-        self.label.lock().map_or(UNLABELLED, |l| *l)
-    }
-
     /// The thread finished its job.
     pub(crate) fn end(&self) {
         self.busy_since.store(0, Ordering::Release);

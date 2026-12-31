@@ -11,6 +11,7 @@ mod error;
 mod migrate;
 mod shared_fs;
 mod store;
+mod tracer;
 
 pub mod activity;
 pub mod assignments;
@@ -53,7 +54,7 @@ pub mod onboard;
 pub mod operator_notice;
 pub mod placement;
 pub mod plan;
-#[cfg(test)]
+#[cfg(any(test, feature = "plan-audit"))]
 pub(crate) mod plan_audit;
 pub mod protected;
 pub mod query;
@@ -85,6 +86,7 @@ pub use migrate::{
     supported_version as supported_schema_version,
 };
 pub use store::{cloud_sync_warning, Db, ExtensionRegistrar, WriteMeta};
+pub use tracer::SlowStatement;
 
 /// Every in-tree extension, listed once. [`Db::open`] and [`Db::open_in_memory`] open with these;
 /// a caller of [`Db::open_with`] passes this list beside its `SQLite` registrars. Naming an

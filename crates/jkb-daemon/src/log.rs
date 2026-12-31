@@ -121,6 +121,16 @@ impl LogFile {
         self.base.join(&self.rel)
     }
 
+    /// The log's bytes and those of its one older generation (`<name>.1`), oldest first, each read
+    /// through no link like every write ([`spool::Root::read`]); `None` for a generation not there.
+    ///
+    /// # Errors
+    /// A link on the way or at either file, anything but a regular file there, or an I/O failure.
+    pub fn read_generations(&self) -> std::io::Result<[Option<Vec<u8>>; 2]> {
+        let (root, name) = self.root()?;
+        Ok([root.read(&rolled(&name))?, root.read(&name)?])
+    }
+
     /// The log's directory, reached without a link, and the file's name in it.
     fn root(&self) -> std::io::Result<(spool::Root, PathBuf)> {
         let (Some(dir), Some(name)) = (self.rel.parent(), self.rel.file_name()) else {

@@ -3636,6 +3636,23 @@ impl Request {
         self.read_lane().is_some()
     }
 
+    /// How long this op may run before `jkb serve`'s op log says it ran over (`over_budget_ms`, and
+    /// `jkb doctor`'s serve-load report): a soft budget, which stops nothing (a read's hard stop is
+    /// its lane's [`ReadLane::time_budget`]). 1 s on the writer and the agent lane, 5 s on the heavy
+    /// lanes (`session.summary`'s median ran 4.3 s on 2026-12-25), and none for `mq.poll`, which may
+    /// be a long-poll whose time is waiting (whether it waits is the request's header, not its body).
+    /// A per-op override is an arm here, added when an op proves it needs one.
+    #[must_use]
+    pub const fn budget(&self) -> Option<Duration> {
+        match self {
+            Self::MqPoll { .. } => None,
+            _ => match self.read_lane() {
+                Some(lane) if lane.is_heavy() => Some(Duration::from_secs(5)),
+                _ => Some(Duration::from_secs(1)),
+            },
+        }
+    }
+
     /// Which read lane serves this op: [`ReadLane::Summary`], [`ReadLane::Board`],
     /// [`ReadLane::History`] or [`ReadLane::Designs`] for the polling clients' whole-picture reads,
     /// one lane per heavy kind (`design.list` by its `review` flag),

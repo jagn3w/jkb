@@ -640,6 +640,22 @@ fn a_slow_statement_is_named_under_its_op_without_its_values() {
         slow.iter().any(|l| l.contains(" sql ") && l.contains('?')),
         "a statement is named with its placeholders: {slow:#?}"
     );
+    // Each line carries the run's work and its plan, before its text.
+    assert!(
+        slow.iter().all(|l| {
+            l.contains(" steps ")
+                && l.contains(" fullscan ")
+                && l.find(" plan ")
+                    .is_some_and(|p| l.find(" sql ").is_some_and(|q| p < q))
+        }),
+        "every slow_sql line has its steps, fullscan steps and plan: {slow:#?}"
+    );
+    assert!(
+        slow.iter().any(|l| l
+            .split_once(" plan ")
+            .is_some_and(|(_, r)| !r.starts_with("(unavailable)"))),
+        "a statement's plan was read: {slow:#?}"
+    );
     assert!(
         !said.iter().any(|l| l.contains(TEXT)),
         "a bound value reached the log: {said:#?}"

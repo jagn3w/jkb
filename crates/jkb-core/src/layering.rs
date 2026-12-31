@@ -77,6 +77,7 @@ const PLACED: &[(&str, Layer, Build)] = &[
     ("shared_fs", Kernel, Production),
     ("sql", Kernel, Production),
     ("store", Kernel, Production),
+    ("tracer", Kernel, Production),
     ("sync_state", Kernel, Production),
     ("tag", Kernel, Production),
     ("undo", Kernel, Production),
@@ -117,6 +118,7 @@ const PLACED: &[(&str, Layer, Build)] = &[
     ("staging", Sessions, Production),
     ("branch_history", Sessions, Production),
     ("trace", Sessions, Production),
+    // Compiled for tests and under the `plan-audit` feature alone: test code (`drop_test_items`).
     ("plan_audit", Sessions, TestOnly),
     // L6 exec
     ("exec", Exec, Production),
@@ -347,13 +349,14 @@ impl Source {
         source
     }
 
-    /// Blank every `#[cfg(test)]` item (and drop its strings): test code is out of scope.
+    /// Blank every `#[cfg(test)]` item (and drop its strings): test code is out of scope. So is an
+    /// item compiled only for tests or under the `plan-audit` feature, which only the
+    /// `[dev-dependencies]` of the crates that test the store turn on (`crate::plan_audit`).
     fn drop_test_items(&mut self) {
         let mut cut: Vec<(usize, usize)> = Vec::new();
         let mut from = 0;
-        while let Some(at) = self.code[from..].find("#[cfg(test)]") {
-            let start = from + at;
-            let mut i = start + "#[cfg(test)]".len();
+        while let Some((start, len)) = self.next_test_marker(from) {
+            let mut i = start + len;
             // Further attributes.
             loop {
                 i = skip_ws(&self.code, i);
@@ -382,6 +385,41 @@ impl Source {
         }
         self.strings
             .retain(|(at, _)| !cut.iter().any(|(s, e)| (*s..*e).contains(at)));
+    }
+
+    /// The next attribute at or after `from` that compiles its item for tests alone — `#[cfg(test)]`,
+    /// or `#[cfg(any(test, feature = "plan-audit"))]` (its string literal blanked in `code`, so read
+    /// back from `strings`) — as its offset and length.
+    fn next_test_marker(&self, from: usize) -> Option<(usize, usize)> {
+        const TEST: &str = "#[cfg(test)]";
+        const AUDIT_HEAD: &str = "#[cfg(any(test, feature = ";
+        const AUDIT_TAIL: &str = "))]";
+        let test = self.code[from..]
+            .find(TEST)
+            .map(|at| (from + at, TEST.len()));
+        let mut at = from;
+        let audit = loop {
+            let Some(n) = self.code[at..].find(AUDIT_HEAD) else {
+                break None;
+            };
+            let head = at + n;
+            let value_at = head + AUDIT_HEAD.len();
+            let feature = self
+                .strings
+                .iter()
+                .find(|(s, _)| *s == value_at)
+                .filter(|(_, v)| v == "plan-audit");
+            // The literal's quotes and text, blanked in `code`.
+            let tail = value_at + "\"plan-audit\"".len();
+            if feature.is_some() && self.code[tail..].starts_with(AUDIT_TAIL) {
+                break Some((head, tail + AUDIT_TAIL.len() - head));
+            }
+            at = value_at;
+        };
+        match (test, audit) {
+            (Some(t), Some(a)) => Some(t.min(a)),
+            (t, a) => t.or(a),
+        }
     }
 
     fn line_of(&self, offset: usize) -> usize {

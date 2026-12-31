@@ -3720,20 +3720,24 @@ mod tests {
     /// without anybody remembering to extend it — which is the failure mode a hand-written list of
     /// expected fields has, and the one this family keeps producing.
     fn dump(db: &Db, table: &'static str) -> Vec<Vec<String>> {
-        db.read(move |c| {
-            let mut stmt = c.prepare(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"))?;
-            let width = stmt.column_count();
-            let rows = stmt.query_map([], |r| {
-                (0..width)
-                    .map(|i| {
-                        r.get::<_, rusqlite::types::Value>(i)
-                            .map(|v| format!("{v:?}"))
-                    })
-                    .collect::<std::result::Result<Vec<_>, _>>()
-            })?;
-            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        // Whole by design: the suite audit allows this label's scans (`plan_audit::suite`).
+        crate::activity::labelled(crate::plan_audit::suite::TABLE_DUMP, || {
+            db.read(move |c| {
+                let mut stmt = c.prepare(&format!("SELECT * FROM \"{table}\" ORDER BY rowid"))?;
+                let width = stmt.column_count();
+                let rows = stmt.query_map([], |r| {
+                    (0..width)
+                        .map(|i| {
+                            r.get::<_, rusqlite::types::Value>(i)
+                                .map(|v| format!("{v:?}"))
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                })?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            })
+            .unwrap()
         })
-        .unwrap()
+        .0
     }
 
     /// Run `delete` and undo it, asserting `table` comes back **byte for byte**.
@@ -3858,26 +3862,31 @@ mod tests {
     /// column added later is compared without anybody listing it. An `INTEGER PRIMARY KEY` is a
     /// column and is compared (`edges.id`); a hidden rowid is not.
     fn dump_rows(db: &Db, table: &'static str) -> Vec<Vec<String>> {
-        db.read(move |c| {
-            let columns: Vec<String> = super::table_columns(c, table)?
-                .into_iter()
-                .map(|col| format!("\"{col}\""))
-                .collect();
-            let mut stmt = c.prepare(&format!("SELECT {} FROM \"{table}\"", columns.join(", ")))?;
-            let width = stmt.column_count();
-            let rows = stmt.query_map([], |r| {
-                (0..width)
-                    .map(|i| {
-                        r.get::<_, rusqlite::types::Value>(i)
-                            .map(|v| format!("{v:?}"))
-                    })
-                    .collect::<std::result::Result<Vec<_>, _>>()
-            })?;
-            let mut rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
-            rows.sort();
-            Ok(rows)
+        // Whole by design: the suite audit allows this label's scans (`plan_audit::suite`).
+        crate::activity::labelled(crate::plan_audit::suite::TABLE_DUMP, || {
+            db.read(move |c| {
+                let columns: Vec<String> = super::table_columns(c, table)?
+                    .into_iter()
+                    .map(|col| format!("\"{col}\""))
+                    .collect();
+                let mut stmt =
+                    c.prepare(&format!("SELECT {} FROM \"{table}\"", columns.join(", ")))?;
+                let width = stmt.column_count();
+                let rows = stmt.query_map([], |r| {
+                    (0..width)
+                        .map(|i| {
+                            r.get::<_, rusqlite::types::Value>(i)
+                                .map(|v| format!("{v:?}"))
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                })?;
+                let mut rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+                rows.sort();
+                Ok(rows)
+            })
+            .unwrap()
         })
-        .unwrap()
+        .0
     }
 
     /// Every table with an `ON DELETE CASCADE` onto `items` is listed in [`CASCADE_RESTORED`] or
