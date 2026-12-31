@@ -360,21 +360,36 @@ fn phase_and_unplanned_parse_and_evaluate_through_the_registry() {
     );
 }
 
-/// A view saved with `phase:` on the real database fails loudly when the database is opened
-/// kernel-only: never an empty answer.
+/// A view saved with `phase:` fails loudly when the database is opened kernel-only: never an empty
+/// answer. A database `work` migrated is refused a kernel-only open outright, by its history; the
+/// view is therefore written as a build knowing `work` writes it into a kernel-only database, so
+/// that the read, not the open, is what refuses.
 #[test]
 fn a_saved_phase_view_fails_loudly_on_a_kernel_only_database() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("jkb.db");
-    // Built with `work` alone: an extension with a migration sequence of its own (`sessions`)
-    // leaves its history behind, which refuses the kernel-only open this test needs.
-    let db = crate::open_knowing(&path, &[&crate::task::EXTENSION]).unwrap();
+    let migrated = dir.path().join("work.db");
+    let db = crate::open_knowing(&migrated, &[&crate::task::EXTENSION]).unwrap();
     db.write_txn("t", |c, m| {
         view::save(c, m, "by-phase", "kind:task phase:design")
     })
     .unwrap();
     drop(db);
+    assert!(
+        crate::open_knowing(&migrated, &[]).is_err(),
+        "a database work migrated opened kernel-only"
+    );
+    let path = dir.path().join("jkb.db");
     let kernel = crate::open_knowing(&path, &[]).unwrap();
+    kernel
+        .write_txn("t", |c, _| {
+            c.execute(
+                "INSERT INTO items (uid, kind, content)
+                 VALUES ('view:by-phase', 'view', 'kind:task phase:design')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let e = kernel
         .read(|c| view::run(c, "by-phase"))
         .unwrap_err()

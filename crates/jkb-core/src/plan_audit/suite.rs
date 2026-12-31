@@ -444,14 +444,6 @@ pub(crate) const SUITE: &[Allowed] = &[
         why: "the session listing's first page: an index walk in order, bounded by LIMIT ?; resumed pages are range seeks (the listing's plan test pins both)",
     },
     // Found when the audit began and not yet reviewed: each is a scan on a path that may be hot, and a task to fix.
-    // jkb-core/src/claim.rs:341
-    Allowed {
-        op: "*",
-        fragment: "SELECT id, uid, claimant_id, claimed_at FROM items",
-        table: "items",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
     // jkb-core/src/exec.rs:1161
     Allowed {
         op: "*",
@@ -492,36 +484,12 @@ pub(crate) const SUITE: &[Allowed] = &[
         rule: Rule::Scan,
         why: "baseline, unreviewed",
     },
-    // jkb-core/src/staging.rs:456
-    Allowed {
-        op: "*",
-        fragment: "WHERE onto = ?1 AND event IN ('land', 'observed_landed') ORDER BY id",
-        table: "task_transitions",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
     // jkb-core/src/exec/land.rs:185
     Allowed {
         op: "*",
         fragment: "SELECT id FROM exec_requests WHERE kind = 'land' AND state = 'running'",
         table: "exec_requests",
         rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/trace/fold.rs:427
-    Allowed {
-        op: "*",
-        fragment: "SELECT session, agent_id, agent_type FROM claude_subagent_activity", // harness-leak: the session registry the allowance names
-        table: "claude_subagent_activity", // harness-leak: the session registry the allowance names
-        rule: Rule::RegistryScan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/trace/report.rs:205
-    Allowed {
-        op: "*",
-        fragment: "SELECT b.session, b.agent_id, i.uid FROM agent_bindings b JOIN items i ON i.id = b.item_id",
-        table: "agent_bindings",
-        rule: Rule::RegistryScan,
         why: "baseline, unreviewed",
     },
     // jkb-core/src/timeline.rs:1027

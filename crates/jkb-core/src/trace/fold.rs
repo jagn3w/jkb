@@ -418,21 +418,79 @@ pub struct AgentTrace {
     pub breakdown: Breakdown,
 }
 
-/// Every subagent's type jkb heard from the attest hook (`claude_subagent_activity`), by agent.
+/// Agent keys as the JSON array of `[session, agent_id]` pairs the per-agent reads below take.
+fn pairs_json<'a>(keys: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    serde_json::Value::Array(
+        keys.into_iter()
+            .map(|(s, a)| serde_json::json!([s, a]))
+            .collect(),
+    )
+    .to_string()
+}
+
+/// The types of the subagents named by `?1` (a JSON array of `[session, agent_id]` pairs): a
+/// primary-key search per pair, so the read grows with the agents asked about, never with the
+/// registry. It read every row of the activity table once, the type of every subagent ever seen,
+/// for a trace or report that names a window's few. `CROSS JOIN` keeps the pairs the outer
+/// loop.
+pub(crate) const AGENT_TYPES_SQL: &str = "SELECT a.session, a.agent_id, a.agent_type
+       FROM json_each(?1) k CROSS JOIN claude_subagent_activity a
+         ON a.session = k.value ->> 0 AND a.agent_id = k.value ->> 1
+      WHERE a.agent_type IS NOT NULL";
+
+/// The type jkb heard from the attest hook (`claude_subagent_activity`) of each subagent that
+/// speaks in `records`, by agent. A subagent it never heard has none.
 ///
 /// # Errors
 /// A database error.
-pub fn known_agent_types(conn: &Connection) -> Result<HashMap<AgentKey, String>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT session, agent_id, agent_type FROM claude_subagent_activity
-          WHERE agent_type IS NOT NULL",
-    )?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                (r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?)),
-                r.get::<_, String>(2)?,
-            ))
+pub fn known_agent_types(
+    conn: &Connection,
+    records: &[Record],
+) -> Result<HashMap<AgentKey, String>> {
+    let keys: std::collections::BTreeSet<(String, String)> = records
+        .iter()
+        .filter_map(agent_of)
+        .filter_map(|(s, a)| Some((s, a?)))
+        .collect();
+    let rows = conn
+        .prepare_cached(AGENT_TYPES_SQL)?
+        .query_map(
+            [pairs_json(
+                keys.iter().map(|(s, a)| (s.as_str(), a.as_str())),
+            )],
+            |r| {
+                Ok((
+                    (r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?)),
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    Ok(rows)
+}
+
+/// The tasks bound to the subagents named by `?1` (a JSON array of `[session, agent_id]` pairs), by
+/// uid: a primary-key search of `agent_bindings` per pair. It joined every binding ever made, the
+/// whole registry, for the few agents a report or the running-agents view names. `CROSS JOIN` keeps
+/// the pairs the outer loop.
+pub(crate) const BOUND_TASKS_SQL: &str = "SELECT b.session, b.agent_id, i.uid
+       FROM json_each(?1) k CROSS JOIN agent_bindings b
+         ON b.session = k.value ->> 0 AND b.agent_id = k.value ->> 1
+       JOIN items i ON i.id = b.item_id";
+
+/// The task each of `keys` (session, subagent) is bound to, by uid; a subagent bound to none is
+/// absent.
+///
+/// # Errors
+/// A database error.
+pub fn bound_tasks<'a>(
+    conn: &Connection,
+    keys: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<HashMap<(String, String), String>> {
+    let rows = conn
+        .prepare_cached(BOUND_TASKS_SQL)?
+        .query_map([pairs_json(keys)], |r| {
+            Ok(((r.get(0)?, r.get(1)?), r.get(2)?))
         })?
         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
     Ok(rows)
@@ -673,7 +731,7 @@ pub fn task_trace(
     let (phases, first, landed) = phases_of(conn, &meta.uid)?;
     let speakers = timeline::task_agents(conn, &meta.uid)?;
     let runs = run_requests(conn, RunFilter::Task(id.get()))?;
-    let types = known_agent_types(conn)?;
+    let types = known_agent_types(conn, records)?;
     let mut attributed = attribute(records);
     let window_end = landed.unwrap_or(now);
     let inputs = AgentInputs {
@@ -732,7 +790,7 @@ pub fn session_trace(
     now: i64,
 ) -> Result<Trace> {
     let runs = run_requests(conn, RunFilter::Session(session))?;
-    let types = known_agent_types(conn)?;
+    let types = known_agent_types(conn, records)?;
     let mut attributed = attribute(records);
     let inputs = AgentInputs {
         attributed: &attributed,

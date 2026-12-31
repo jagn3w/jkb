@@ -25,12 +25,21 @@ use crate::query::Query;
 use crate::store::WriteMeta;
 use crate::{binding, changelog, edge, item, ns, placement, tag, Error, Result};
 
+// The work extension's own migration sequence, recorded in its own history table. It is
+// machine-generated, so the pedantic lints are relaxed for just this module (as `migrate.rs` does).
+#[allow(clippy::pedantic)]
+mod embedded {
+    refinery::embed_migrations!("src/task/migrations");
+}
+
 /// Work as an extension: tasks' transitions, reviews, roles, workflows, check runs and the CI
 /// ledger, and the message board.
 pub static EXTENSION: crate::extension::Extension = crate::extension::Extension {
     name: "work",
     requires: &[&crate::mq::EXTENSION, &crate::design::EXTENSION],
-    migrations: None,
+    migrations: Some(crate::extension::Migrations {
+        runner: embedded::migrations::runner,
+    }),
     tables: &[
         crate::extension::TableSpec::new("task_transitions"),
         crate::extension::TableSpec::new("reviews"),

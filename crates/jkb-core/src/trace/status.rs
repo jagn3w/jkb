@@ -57,16 +57,6 @@ pub struct AgentsNow {
     pub skipped: u64,
 }
 
-fn bound_tasks(conn: &Connection) -> Result<HashMap<(String, String), String>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT b.session, b.agent_id, i.uid FROM agent_bindings b JOIN items i ON i.id = b.item_id",
-    )?;
-    let rows = stmt
-        .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?
-        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-    Ok(rows)
-}
-
 fn branch_of(conn: &Connection, uid: &str) -> Result<Option<String>> {
     let Some(id) = crate::item::id_for_uid(conn, uid)? else {
         return Ok(None);
@@ -102,7 +92,6 @@ pub fn agents_now(
         let e = sessions.entry(row.session).or_insert(start);
         *e = (*e).min(start);
     }
-    let tasks = bound_tasks(conn)?;
     let mut keys: Vec<AgentKeyRow> = Vec::new();
     let mut ids: Vec<&String> = sessions.keys().collect();
     ids.sort();
@@ -128,6 +117,11 @@ pub fn agents_now(
             ));
         }
     }
+    let tasks = fold::bound_tasks(
+        conn,
+        keys.iter()
+            .filter_map(|k| Some((k.0.as_str(), k.1.as_deref()?))),
+    )?;
     let mut out = Vec::new();
     for (session, agent_id, agent_type, started_ms, mark) in keys {
         let mut a = RunningAgent {

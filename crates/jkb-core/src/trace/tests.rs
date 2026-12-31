@@ -769,3 +769,86 @@ fn run_requests_filter_by_task_and_pending() {
     assert_eq!(by_task.len(), 2);
     assert_eq!(pending.len(), 1);
 }
+
+/// `sql`'s plan, its first line (the scan of the pairs, whose index number is the JSON extension's
+/// own) checked and dropped.
+fn plan_of(db: &Db, sql: &'static str) -> Vec<String> {
+    let mut plan = db
+        .read(move |c| {
+            let rows: Vec<String> = c
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map(["[]"], |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert!(
+        plan.first()
+            .is_some_and(|l| l.starts_with("SCAN k VIRTUAL TABLE")),
+        "the pairs are not the outer loop: {plan:#?}"
+    );
+    plan.remove(0);
+    plan
+}
+
+/// The agent-type and bound-task reads answer only for the agents asked about, by a primary-key
+/// search per agent, never reading the registry's every row: a subagent the records do not name is
+/// absent, however much the registry holds.
+#[test]
+fn the_type_and_binding_reads_search_only_the_agents_asked_about() {
+    let (db, id) = fixture_db();
+    db.write_txn("test", move |c, _| {
+        let activity = "claude_subagent_activity"; // harness-leak: the session registry's table the fixture seeds
+        c.execute(
+            &format!(
+                "INSERT INTO {activity} (session, agent_id, agent_type, started_at, last_active)
+                 VALUES (?1, 'gone', 'jkb-reviewer', ?2, ?2), (?1, 'r1', NULL, ?2, ?2)"
+            ),
+            params![S1, T0],
+        )?;
+        c.execute(
+            "INSERT INTO agent_bindings (session, agent_id, item_id, bound_at) VALUES (?1, 'gone', ?2, 'x')",
+            params![S1, id.get()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let records = fixture_spool();
+    let types = db
+        .read(move |c| fold::known_agent_types(c, &records))
+        .unwrap();
+    assert_eq!(
+        types,
+        [(
+            (S1.to_owned(), Some("a1".to_owned())),
+            "jkb-implementer".to_owned()
+        )]
+        .into()
+    );
+    let tasks = db
+        .read(|c| fold::bound_tasks(c, [(S1, "a1"), (S1, "r1"), (S1, "zz")]))
+        .unwrap();
+    assert_eq!(
+        tasks,
+        [
+            ((S1.to_owned(), "a1".to_owned()), "task:t".to_owned()),
+            ((S1.to_owned(), "r1".to_owned()), "task:t".to_owned()),
+        ]
+        .into()
+    );
+    assert!(db
+        .read(|c| fold::bound_tasks(c, std::iter::empty()))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        plan_of(&db, fold::AGENT_TYPES_SQL),
+        ["SEARCH a USING PRIMARY KEY (session=? AND agent_id=?)"]
+    );
+    assert_eq!(
+        plan_of(&db, fold::BOUND_TASKS_SQL),
+        [
+            "SEARCH b USING INDEX sqlite_autoindex_agent_bindings_1 (session=? AND agent_id=?)",
+            "SEARCH i USING INTEGER PRIMARY KEY (rowid=?)"
+        ]
+    );
+}

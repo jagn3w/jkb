@@ -328,7 +328,16 @@ pub fn holder(conn: &Connection, item: ItemId) -> Result<Option<String>> {
     Ok(read_before(conn, item)?.and_then(|b| b.claimant_id))
 }
 
-/// Every task that currently holds a claim (`claimant_id IS NOT NULL`).
+/// Every claimed item, by the partial index `idx_items_claimed` (V055): only the claimed rows are
+/// read. With an `ORDER BY id` the planner preferred walking the table in rowid order to sorting the
+/// few claimed rows, so it planned as `SCAN items` and walked every item's content overflow chain to
+/// reach `claimant_id`. `INDEXED BY` makes a dropped index an error, never a silent scan again, and
+/// [`claimed`] restores the order.
+pub(crate) const CLAIMED_SQL: &str =
+    "SELECT id, uid, claimant_id, claimed_at FROM items INDEXED BY idx_items_claimed
+      WHERE claimant_id IS NOT NULL";
+
+/// Every task that currently holds a claim (`claimant_id IS NOT NULL`), in id order.
 ///
 /// Used by `doctor` and the coordinator's reclaim scan to enumerate holders before
 /// probing owner liveness.
@@ -336,12 +345,8 @@ pub fn holder(conn: &Connection, item: ItemId) -> Result<Option<String>> {
 /// # Errors
 /// Returns a database error if the query fails.
 pub fn claimed(conn: &Connection) -> Result<Vec<ClaimInfo>> {
-    let rows = conn
-        .prepare_cached(
-            "SELECT id, uid, claimant_id, claimed_at FROM items
-              WHERE claimant_id IS NOT NULL
-              ORDER BY id",
-        )?
+    let mut rows = conn
+        .prepare_cached(CLAIMED_SQL)?
         .query_map([], |row| {
             Ok(ClaimInfo {
                 id: ItemId::new(row.get(0)?),
@@ -351,6 +356,7 @@ pub fn claimed(conn: &Connection) -> Result<Vec<ClaimInfo>> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.sort_by_key(|c: &ClaimInfo| c.id);
     Ok(rows)
 }
 
@@ -553,6 +559,41 @@ mod tests {
         })
         .unwrap();
         assert_eq!(changelog_count(&db, "reclaim"), 1);
+    }
+
+    /// The claims read searches the partial index for the claimed rows, never scanning every item,
+    /// and still returns them in id order though the index holds them in owner order.
+    #[test]
+    fn the_claimed_read_uses_its_index_and_keeps_id_order() {
+        let db = Db::open_in_memory().unwrap();
+        let a = make_task(&db, "task:a");
+        let b = make_task(&db, "task:b");
+        let c = make_task(&db, "task:c");
+        db.write_txn("t", move |conn, meta| {
+            claim(conn, meta, a, "host:z")?;
+            claim(conn, meta, c, "host:a")
+        })
+        .unwrap();
+        let held = db.read(|conn| claimed(conn)).unwrap();
+        let got: Vec<_> = held.iter().map(|h| (h.id, h.owner.as_str())).collect();
+        assert_eq!(got, [(a, "host:z"), (c, "host:a")]);
+        assert!(held.iter().all(|h| h.id != b && h.claimed_at.is_some()));
+        let plan = db
+            .read(|conn| {
+                let rows: Vec<String> = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {}", super::CLAIMED_SQL))?
+                    .query_map([], |r| r.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            })
+            .unwrap();
+        assert!(
+            !plan.is_empty()
+                && plan
+                    .iter()
+                    .all(|d| d.starts_with("SEARCH items USING INDEX idx_items_claimed")),
+            "the claims read scans every item: {plan:#?}"
+        );
     }
 
     // ---- proptest: the CAS invariant under an arbitrary claim/release interleaving ----

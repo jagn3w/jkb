@@ -809,3 +809,46 @@ fn undo_passes_over_the_ci_ledger_and_refuses_it_by_name() {
         .unwrap_err();
     assert!(e.to_string().contains("ci_runs"), "{e}");
 }
+
+/// The landings read takes every `land` and `observed_landed` onto the branch, oldest first, and
+/// nothing else: not another event onto it, nor a landing onto another branch. It searches the
+/// partial index of landings, never scanning the transition log.
+#[test]
+fn the_landings_read_takes_only_landings_onto_the_branch_through_its_index() {
+    let db = db();
+    let a = task(&db, "task:a", "jkb");
+    let b = task(&db, "task:b", "jkb");
+    landed(&db, a, 1, Some(1001), Some("fast"));
+    db.write_txn("t", move |c, m| {
+        for (event, onto, head) in [
+            ("start", BR, 2),
+            ("land", "fleet/other", 3),
+            ("land", BR, 4),
+        ] {
+            c.execute(
+                "INSERT INTO task_transitions (txn_id, item_id, at, event, from_status, to_status,
+                     branch, onto, ref_commit, post, gate, gate_secs)
+                 VALUES (?1, ?2, ?3, ?4, 'open', 'in_progress', 'w', ?5, ?6, NULL, NULL, NULL)",
+                params![m.txn_id, b.get(), AT, event, onto, sha(head)],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let heads: Vec<Option<String>> = state(&db).landings.into_iter().map(|l| l.head).collect();
+    assert_eq!(heads, [Some(sha(1)), Some(sha(4))]);
+    let plan = db
+        .read(|c| {
+            let rows: Vec<String> = c
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", super::LANDINGS_ONTO_SQL))?
+                .query_map([BR], |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(
+        plan,
+        ["SEARCH task_transitions USING INDEX idx_task_transitions_landings (onto=?)"],
+        "the landings read no longer searches its index"
+    );
+}

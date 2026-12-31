@@ -1127,12 +1127,14 @@ mod edges_namespaces_autoincrement_tests {
             .map(|(name, _)| name)
             .collect();
         names.sort();
-        // The history read's index, and V058's for each actor's newest event (a read V058 added).
+        // The history read's index, V058's for each actor's newest event (a read V058 added), and
+        // work's V1 for a branch's landings (`staging::ci_state`).
         assert_eq!(
             names,
             vec![
                 "idx_task_transitions_agent_at".to_owned(),
-                "idx_task_transitions_item".to_owned()
+                "idx_task_transitions_item".to_owned(),
+                "idx_task_transitions_landings".to_owned()
             ],
             "task_transitions should keep only the indexes its reads use"
         );

@@ -439,6 +439,14 @@ impl CiState {
     }
 }
 
+/// Every landing onto `?1`, oldest first, through the partial index of landings (work's V1): its
+/// predicate repeats the index's word for word, and `INDEXED BY` makes a dropped index an error. With
+/// no index on `onto` it scanned every transition ever logged.
+pub(crate) const LANDINGS_ONTO_SQL: &str =
+    "SELECT id, item_id, ref_commit, post, gate, gate_secs, at, branch
+       FROM task_transitions INDEXED BY idx_task_transitions_landings
+      WHERE onto = ?1 AND event IN ('land', 'observed_landed') ORDER BY id";
+
 /// `branch`'s CI state in `repo`, as the module docs describe: derived from the landing transitions
 /// onto it of the repo's tasks and the `ci` check-run rows of their `post` commits.
 ///
@@ -450,11 +458,8 @@ pub fn ci_state(conn: &Connection, repo: &str, branch: &str) -> Result<CiState> 
         .into_iter()
         .collect();
     // Every graft onto `branch` — moved or held on a guard, whichever recorded it — oldest first.
-    let rows: Vec<GraftRow> =
-        conn.prepare_cached(
-            "SELECT id, item_id, ref_commit, post, gate, gate_secs, at, branch FROM task_transitions
-              WHERE onto = ?1 AND event IN ('land', 'observed_landed') ORDER BY id",
-        )?
+    let rows: Vec<GraftRow> = conn
+        .prepare_cached(LANDINGS_ONTO_SQL)?
         .query_map(params![branch], |r| {
             Ok((
                 r.get(0)?,
