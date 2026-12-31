@@ -149,9 +149,17 @@
 
 /* A flag on a card whose bookkeeping drifted, with the action that settles it. */
 .floor-card-flag {
-  margin: 0;
+  margin: 2px 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
   font-size: var(--text-xs);
   color: var(--alert);
+}
+
+.floor-card-flag .bar-button {
+  font-size: var(--text-xs);
 }
 
 .floor-earlier {

@@ -340,7 +340,7 @@ function RepoSection({
       {split.live.lanes.map((l) => (
         <Lane key={l.branch} lane={l} read={read} now={now} onOpen={onOpen} compact={compact} />
       ))}
-      {lanes.length > 0 && <TrunkStripView repo={{ ...repo, lanes }} read={read} onOpen={onOpen} />}
+      {split.live.lanes.length > 0 && <TrunkStripView repo={{ ...repo, lanes }} read={read} onOpen={onOpen} />}
       <Loose label="Not on a branch yet" kind="unbranched" cards={split.live.unbranched} ctx={ctx} />
       <Loose label="Released without finishing" kind="released" cards={split.live.released} ctx={ctx} fold selected={selected} />
       {olderCount > 0 && (
@@ -351,6 +351,8 @@ function RepoSection({
           {older.lanes.map((l) => (
             <Lane key={l.branch} lane={l} read={read} now={now} onOpen={onOpen} compact={compact} />
           ))}
+          {/* With no live lane the trunk strip says nothing current: it goes with the history. */}
+          {split.live.lanes.length === 0 && older.lanes.length > 0 && <TrunkStripView repo={{ ...repo, lanes }} read={read} onOpen={onOpen} />}
           <Loose label="Not on a branch yet" kind="unbranched" cards={older.unbranched} ctx={ctx} />
           <Loose label="Released without finishing" kind="released" cards={older.released} ctx={ctx} />
         </details>

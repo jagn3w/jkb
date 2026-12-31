@@ -131,7 +131,7 @@ export function CardView({
           {!compact && earlier.length > 0 && (
             <li className="floor-earlier">
               <button type="button" className="link" aria-expanded={open} aria-description={EXPLAIN.floor.earlier} onClick={() => setOpen((o) => !o)}>
-                {`+${earlier.length} earlier`}
+                {open ? `hide ${earlier.length} earlier` : `+${earlier.length} earlier`}
               </button>
             </li>
           )}
