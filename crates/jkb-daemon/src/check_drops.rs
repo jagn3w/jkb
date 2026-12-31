@@ -21,7 +21,9 @@
 //! (60 s in `jkb serve`) rescans for what an event missed, runs the abandon sweep
 //! ([`jkb_core::check_run::abandon_expired`]) and deletes any entry older than a day. A directory that
 //! is missing is created (mode 0700) at start and at every tick until it exists; `jkb serve` starts
-//! whether or not it can.
+//! whether or not it can. The watch drops read-only accesses ([`jkb_sync::is_read_only`]): the scan's
+//! own open of the directory raises one on Linux, and counted it woke the next scan at once, so an
+//! idle daemon spun a core. Unlinking a collected drop still wakes one more, empty, scan.
 
 use std::collections::HashSet;
 use std::ffi::CStr;
@@ -387,11 +389,19 @@ pub(crate) fn spawn(mut collector: Collector, tick: Duration, daemon: impl Daemo
     }
 }
 
-/// A watch on `dir` that wakes `tx` on any event, or `None` when it cannot be had (the tick still
-/// scans).
+/// A watch on `dir` that wakes `tx` on any event but a read-only access, or `None` when it cannot be
+/// had (the tick still scans).
+///
+/// A read-only access is dropped ([`jkb_sync::is_read_only`]) because the scan makes one: Linux's
+/// inotify reports the open of the watched directory that listing it needs, so each scan woke the
+/// next and an idle daemon scanned about 1,260 times a second. A create, a rename in, a write, a
+/// remove, an error and a rescan signal all still wake it.
 fn watch(dir: &Path, tx: mpsc::Sender<()>) -> Option<notify::RecommendedWatcher> {
     use notify::Watcher as _;
-    let mut w = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
+    let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if res.as_ref().is_ok_and(|e| jkb_sync::is_read_only(e.kind)) {
+            return;
+        }
         let _ = tx.send(());
     })
     .ok()?;

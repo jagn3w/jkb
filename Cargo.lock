@@ -2054,6 +2054,7 @@ dependencies = [
  "hyper-util",
  "jkb-api",
  "jkb-core",
+ "jkb-sync",
  "jkb-types",
  "notify",
  "reqwest 0.13.4",
