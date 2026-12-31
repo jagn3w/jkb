@@ -331,7 +331,7 @@ pub struct WaitingDesign {
     pub submitted_at: String,
     /// Who submitted it: that row's principal.
     pub submitted_by: String,
-    /// The Claude Code session that principal speaks for, when it is exactly one (a session, or an
+    /// The session that principal speaks for, when it is exactly one (a session, or an
     /// attested subagent bound in one; [`store::SessionFacts::principal_sessions`]); `None`
     /// otherwise, and when no sessions module answers.
     pub session: Option<String>,

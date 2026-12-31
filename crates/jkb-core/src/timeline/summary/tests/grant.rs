@@ -3,7 +3,7 @@
 
 use rusqlite::params;
 
-use super::{bind, claim, hint, one, with, MIN, S1, S2, T0};
+use super::{bind, claim, hint, one, registry, with, MIN, S1, S2, T0};
 use crate::claude_session::strategy as session_strategy;
 use crate::roles::Role;
 use crate::task::{create, NewTask, Under};
@@ -167,13 +167,7 @@ fn a_hold_carries_why_only_the_operator_may_decide_its_design() {
     let undeclared = task(&db, "task:undeclared", "jkb");
     with(&db, move |c, m| {
         // A process started long before the fixture's writes, which the real clock stamps.
-        c.execute(
-            "INSERT INTO claude_sessions (session, pid, instance, cwd, started_at, start_source,
-                                          seen_at, process_started_at)
-             VALUES (?1, '7', 'h', '/w', 1000000000000, 'startup', 1000000000000, 1000000000000)",
-            params![S1],
-        )
-        .unwrap();
+        registry(c, S1, 1_000_000_000_000);
         session_strategy::set(
             c,
             m,
