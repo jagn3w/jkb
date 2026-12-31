@@ -249,7 +249,11 @@ impl Query {
 
         self.push_column_clauses(&mut clauses, &mut params);
         self.push_tag_clauses(&mut clauses, &mut params);
-        self.push_scope_clause(conn, &mut clauses, &mut params)?;
+        if !self.push_scope_clause(conn, &mut clauses, &mut params)? {
+            // A scope that resolves to no namespaces matches nothing, and a `1 = 0` in the
+            // statement would not stop `SQLite` scanning every item: no statement runs.
+            return Ok(Vec::new());
+        }
         self.push_graph_clauses(&mut clauses, &mut params);
         self.push_predicate_clauses(&mut clauses, &mut params);
         if let Some(term) = &self.fts {
@@ -379,27 +383,26 @@ impl Query {
         }
     }
 
-    /// The namespace-scope predicate (via any placement).
+    /// The namespace-scope predicate (via any placement). `false` when the scope resolves to no
+    /// namespaces, so the query matches nothing and pushes no clause.
     fn push_scope_clause(
         &self,
         conn: &Connection,
         clauses: &mut Vec<String>,
         params: &mut Vec<Value>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if let Some(ids) = resolve_scope(conn, &self.scope)? {
             if ids.is_empty() {
-                // A scope that resolves to no namespaces matches nothing.
-                clauses.push("1 = 0".to_owned());
-            } else {
-                clauses.push(
-                    "i.id IN (SELECT item_id FROM placements
-                              WHERE namespace_id IN (SELECT value FROM json_each(?)))"
-                        .to_owned(),
-                );
-                params.push(Value::Text(crate::sql::json_ids(ids)));
+                return Ok(false);
             }
+            clauses.push(
+                "i.id IN (SELECT item_id FROM placements
+                          WHERE namespace_id IN (SELECT value FROM json_each(?)))"
+                    .to_owned(),
+            );
+            params.push(Value::Text(crate::sql::json_ids(ids)));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Predicates over the edge graph and claim state: `is:ready`, `is:frontier`,
@@ -529,3 +532,6 @@ fn resolve_scope(conn: &Connection, scope: &Scope) -> Result<Option<Vec<i64>>> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

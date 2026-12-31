@@ -170,7 +170,7 @@ const CROSS_READS: &[CrossRead] = &[
     },
     CrossRead {
         file: "timeline.rs",
-        item: "exec_rows",
+        item: "exec_sql",
         tables: &["exec_requests"],
         indexes: &[],
         why: "the timeline's Exec source, a windowed statement per source by design",
@@ -1267,9 +1267,7 @@ fn an_extension_altering_a_pinned_table_is_refused_naming_the_read() {
     let sql = "ALTER TABLE exec_requests ADD COLUMN note TEXT;";
     let problems = migration_problems("exec", "exec/V001__x.sql", sql, &registry, CROSS_READS);
     assert!(
-        problems
-            .iter()
-            .any(|p| p.contains("timeline.rs::exec_rows")),
+        problems.iter().any(|p| p.contains("timeline.rs::exec_sql")),
         "{problems:?}"
     );
     let unpinned: Vec<CrossRead> = CROSS_READS

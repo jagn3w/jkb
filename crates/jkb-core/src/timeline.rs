@@ -1015,20 +1015,27 @@ fn session_page(
     Ok(finish_page(merged, bound, PAGE_CAP))
 }
 
-/// A session's run requests as events, newest first ([`Rows::Newest`] only): each at the time it was
-/// asked — a key that never moves, so a page's cursor holds while a run is waiting or running — with
-/// its state as the event and how it ended as its outcome and exit.
-fn exec_rows(conn: &Connection, rows: Rows<'_>) -> Result<Vec<Event>> {
-    debug_assert!(matches!(rows, Rows::Newest { .. }));
-    let sql = format!(
+/// The statement [`exec_rows`] runs. It searches `exec_requests_session` by the session and sorts
+/// what it finds; a backward walk of `idx_exec_requests_created` (exec migration V4) would give the
+/// order unsorted but read every session's requests to find this one's, so a plan pin holds it to
+/// the session index.
+fn exec_sql(rows: Rows<'_>) -> String {
+    format!(
         "SELECT e.id, e.created_at, i.uid, e.state, e.session, e.agent_type, e.role, e.reason,
                 e.target, e.dir, e.argv, e.outcome, e.refuse_reason, e.exit_status, e.note,
                 e.ended_at - e.started_at
            FROM exec_requests e LEFT JOIN items i ON i.id = e.task_id
          {window}",
         window = rows.window("e.created_at", "e.id", "e.task_id", "e.session = ?1")
-    );
-    let mut stmt = conn.prepare_cached(&sql)?;
+    )
+}
+
+/// A session's run requests as events, newest first ([`Rows::Newest`] only): each at the time it was
+/// asked — a key that never moves, so a page's cursor holds while a run is waiting or running — with
+/// its state as the event and how it ended as its outcome and exit.
+fn exec_rows(conn: &Connection, rows: Rows<'_>) -> Result<Vec<Event>> {
+    debug_assert!(matches!(rows, Rows::Newest { .. }));
+    let mut stmt = conn.prepare_cached(&exec_sql(rows))?;
     let read = stmt
         .query_map(rusqlite::params_from_iter(rows.bind(Source::Exec)), |r| {
             let mut e = Event::bare(r.get(1)?, Source::Exec, r.get(0)?, r.get::<_, String>(3)?);
