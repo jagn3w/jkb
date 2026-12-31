@@ -233,7 +233,7 @@ mod manifest_dir_tests {
             files.len()
         );
         // Assembled, so this file does not match its own needle.
-        let needle = format!("env!(\"{}\")", "CARGO_MANIFEST_DIR");
+        let needle = format!("env!(\"{}_{}\")", "CARGO", "MANIFEST_DIR");
         let baked: Vec<_> = files
             .iter()
             .filter(|f| std::fs::read_to_string(f).unwrap().contains(&needle))

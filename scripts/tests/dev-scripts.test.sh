@@ -3662,6 +3662,9 @@ case22() {
         "$probe/crates/y" "$refuse/scripts"
     : >"$probe/CLAUDE.md"
     printf '[package]\nname = "%s"\n' jkb-y >"$probe/crates/y/Cargo.toml"
+    # An include! of the crate's own source from its tests/ is no read and no refusal.
+    mkdir -p "$probe/crates/x/tests"
+    printf 'include!("../src/x.rs");\n' >"$probe/crates/x/tests/it.rs"
     _plant22 "$probe" x lib.rs <<'RS'
 const A: &str = include_str!("../../../docs/x.md");
 pub(crate) fn manifest_dir() -> std::path::PathBuf {
@@ -3712,7 +3715,8 @@ read:x:CLAUDE.md read:x:crates/y/src/lib.rs read:x:docs/x.md read:x:ui/fixture.j
     # with `..` and with `.parent()`), and `.parent()` climbing from it (B); p04-p05 its root helper
     # defined in one file and called from another (C). p17 is no refusal: a relative `../` path
     # `cargo test` resolves against the crate is a read, which must then be declared.
-    for p in p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17; do
+    for p in p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 \
+        p23 p24 p25 p26 p27; do
         printf 'pub(crate) fn manifest_dir() -> std::path::PathBuf {\n    std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("set"))\n}\n' \
             | _plant22 "$refuse" "$p" lib.rs
     done
@@ -3776,11 +3780,51 @@ RS
     cat >>"$refuse/crates/p17/src/lib.rs" <<'RS'
 fn t() { read(std::fs::read_to_string("../../scripts/merge-queue.sh")); }
 RS
+    # Review's round-2 forms: a helper renamed or passed as a value (p18-p21), include! and an
+    # include_str! of a concat! (p22-p23, reads a change to scripts/ must reach), and what climbs
+    # above the repository root (p24-p25), a CARGO_MANIFEST_DIR name held in a constant (p26), and an
+    # include of something no literal names (p27).
+    cat >>"$refuse/crates/p18/src/lib.rs" <<'RS'
+use crate::repo_file as rf;
+fn t() { read(rf("scripts/merge-queue.sh")); }
+RS
+    cat >>"$refuse/crates/p19/src/lib.rs" <<'RS'
+fn t() { let f = repo_file; read(f("scripts/merge-queue.sh")); }
+RS
+    cat >>"$refuse/crates/p20/src/lib.rs" <<'RS'
+fn t() { let v: Vec<_> = NAMES.iter().copied().map(repo_file).collect(); }
+RS
+    cat >>"$refuse/crates/p21/src/lib.rs" <<'RS'
+use crate::git_checkout as gc;
+fn t() { git(&gc()); }
+RS
+    cat >>"$refuse/crates/p22/src/lib.rs" <<'RS'
+include!("../../../scripts/x.rs");
+RS
+    cat >>"$refuse/crates/p23/src/lib.rs" <<'RS'
+const S: &str = include_str!(concat!("../../../", "scripts/x"));
+RS
+    cat >>"$refuse/crates/p24/src/lib.rs" <<'RS'
+const S: &str = include_str!("../../../../../etc/passwd");
+RS
+    cat >>"$refuse/crates/p25/src/lib.rs" <<'RS'
+fn t() { read(std::fs::read_to_string("../../../etc/passwd")); }
+RS
+    cat >>"$refuse/crates/p26/src/lib.rs" <<'RS'
+const K: &str = "CARGO_MANIFEST_DIR";
+fn t() { read(std::path::PathBuf::from(std::env::var_os(K).unwrap()).join("x")); }
+RS
+    cat >>"$refuse/crates/p27/src/lib.rs" <<'RS'
+include!(FILE);
+RS
     _crate_reads "$refuse" "p06 p16" "" >"$found"
-    for p in p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16; do
+    for p in p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p18 p19 p20 p21 p24 p25 \
+        p26 p27; do
         grep -q "^refused"$'\t'"$p"$'\t' "$found" || bad="$bad $p"
     done
-    grep -qx "read"$'\t'"p17"$'\t'"scripts/merge-queue.sh" "$found" || bad="$bad p17"
+    for want in "p17 scripts/merge-queue.sh" "p22 scripts/x.rs" "p23 scripts/x"; do
+        grep -qx "read"$'\t'"${want/ /$'\t'}" "$found" || bad="$bad [${want%% *} read]"
+    done
     if [ -n "$bad" ]; then
         fail "crate reads: refused forms" "these planted ways to reach the root drew no finding:$bad \
 (crate-reads.py said: $(tr '\t\n' ': ' <"$found"))"

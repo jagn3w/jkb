@@ -11,7 +11,8 @@ Prints one line per finding, tab-separated:
 dev-scripts.test.sh case22 runs it: every `read` must be declared in crates/fast-tier-inputs, and
 any `refused` fails the case. A crate reaches a file outside its directory in exactly these forms:
 
-  include_str!/include_bytes! of a `../` literal   resolved against the file's directory
+  include!/include_str!/include_bytes! of a `../`  resolved against the file's directory (a
+  literal, or a concat! of literals)
   repo_file("<path>")                              <path> relative to the repository root
   crates_scan()                                    crates/ itself, in a crate that scans every
                                                    crate (lib.sh's _GATE_SCANS_EVERY_CRATE)
@@ -19,16 +20,22 @@ any `refused` fails the case. A crate reaches a file outside its directory in ex
 
 each helper defined in its one canonical body (`fn repo_file(path: &str) -> PathBuf {
 manifest_dir().join("../..").join(path) }` and so on), and `manifest_dir()` defined only as the
-run-time CARGO_MANIFEST_DIR. Refused anywhere else: a `..` literal building a path (`.join("..")`,
-`.join("../x")`, `Path::new("..")`, ...), a `..` constant, `.parent()` or `.ancestors()` in a
-statement that names one of the helpers or CARGO_MANIFEST_DIR, a bare `manifest_dir()` that is not
-joined, a CARGO_MANIFEST_DIR read outside `manifest_dir()`, a helper defined any other way, and
-`repo_file` called with anything but a literal. Any other `../` literal is data, and is still
-counted as a read of each path it names from any directory between its file and the root.
+run-time CARGO_MANIFEST_DIR. Refused anywhere else: a helper's name used other than in its
+canonical definition or a direct call `name(` (an alias, a `use … as`, a function value); a `..`
+literal building a path (`.join("..")`, `.join("../x")`, `Path::new("..")`, ...) or bound to a
+`const`/`static`/`let`; `.parent()`, `.ancestors()`, `.pop()` or `ParentDir` in a statement that
+names a helper or CARGO_MANIFEST_DIR; a bare `manifest_dir()` that is not joined to a literal; a
+`"CARGO_MANIFEST_DIR"` string literal anywhere outside `fn manifest_dir()`; a helper defined any
+other way; `repo_file` called with anything but a literal; an include*! of anything but a literal
+or a concat! of literals; and any `../` literal that climbs above the repository root. A line whose
+`//` comment carries `fast-tier-inputs: <reason>` may build a `..` path from a base that is no
+crate's, never on a line naming a helper. Any other `../` literal is data, and is counted as a read
+of the path it names from the crate's directory, which `cargo test` makes the working directory.
 
 What this cannot see, and so does not claim: a path built from `std::env::current_dir()` (the
-crate's directory under `cargo test`) or `file!()`, and a `.parent()` taken in a later statement
-of a value an earlier one bound.
+crate's directory under `cargo test`), from `file!()`, or from `git rev-parse --show-toplevel`; an
+environment variable name built up at run time (`format!("{}_{}", "CARGO", "MANIFEST_DIR")`); and a
+climb taken in a later statement on a value an earlier one bound.
 
 An exempt crate (operator-gated Rust that is not edited here) is read the older way: each `../`
 literal against its manifest directory (include_* against its file), and every literal naming a
@@ -249,11 +256,39 @@ def scan_file(crate, path, code, lits, raw):
             used.add(int(g))
         code = code[: m.start()] + re.sub(r"[^\n]", " ", code[m.start():end]) + code[end:]
 
-    # Compile-time reads: include_str!/include_bytes!, and a module's #[path], against the file.
-    for m in re.finditer(r"(?:\binclude_(?:str|bytes)!\s*\(|#\[\s*path\s*=)\s*" + LIT, code):
-        k = int(m.group(1))
-        used.add(k)
-        crate.add_read(norm(fdir + "/" + lits[k]))
+    # A helper's name is followed by a direct call, or it is an alias or a function value whose
+    # use this cannot follow. (The canonical definitions are blanked above.)
+    for m in re.finditer(r"\b(manifest_dir|repo_file|crates_scan|git_checkout)\b", code):
+        if not re.match(r"\s*\(", code[m.end():m.end() + 20]):
+            crate.refuse(rel, "names %s other than in a direct call `%s(`: an alias or a function "
+                              "value hides what it reaches" % (m.group(1), m.group(1)))
+
+    # No CARGO_MANIFEST_DIR literal outside fn manifest_dir(): a const or a variable holding the
+    # name would read the crate directory out of sight.
+    for k, v in enumerate(lits):
+        if v.strip() == "CARGO_MANIFEST_DIR" and k not in used:
+            crate.refuse(rel, "names CARGO_MANIFEST_DIR outside fn manifest_dir()")
+
+    # Compile-time reads: include!/include_str!/include_bytes! (a literal, or a concat! of
+    # literals) and a module's #[path], against the file.
+    for m in re.finditer(r"\binclude(?:_str|_bytes)?!\s*\(\s*|#\[\s*path\s*=\s*", code):
+        rest = code[m.end():]
+        one = re.match(LIT, rest)
+        cat = re.match(r"concat!\s*\(\s*((?:" + LIT + r"\s*,?\s*)+)\)", rest)
+        if one:
+            ks = [int(one.group(1))]
+        elif cat:
+            ks = [int(g) for g in re.findall(LIT, cat.group(1))]
+        else:
+            crate.refuse(rel, "includes something other than a literal or a concat! of literals")
+            continue
+        used.update(ks)
+        v = "".join(lits[k] for k in ks)
+        p = norm(fdir + "/" + v)
+        if p is None:
+            crate.refuse(rel, "includes %r, which climbs above the repository root" % v)
+            continue
+        crate.add_read(p)
 
     for m in re.finditer(r"\brepo_file\s*\(\s*(" + LIT + r")?", code):
         if not m.group(1):
@@ -299,8 +334,13 @@ def scan_file(crate, path, code, lits, raw):
             crate.refuse(rel, "binds the literal %r, which can build a path out of sight" % v)
             continue
         # Data, or a path read relative to the working directory, which `cargo test` sets to the
-        # crate's: a read of what it names from there.
-        crate.add_read(norm(crate.dir + "/" + v))
+        # crate's: a read of what it names from there. One that climbs above the root is no path
+        # in the repository, and nothing a change can name: refused rather than dropped.
+        p = norm(crate.dir + "/" + v)
+        if p is None:
+            crate.refuse(rel, "the literal %r climbs above the repository root" % v)
+            continue
+        crate.add_read(p)
 
 
 def scan_exempt(crate, path, code, lits):
