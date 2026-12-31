@@ -143,7 +143,7 @@ fn every_op_that_posts_writes_a_notice_when_the_operator_runs_it() {
         json!({ "op": "role.map", "agent_type": "notice-test-agent", "role": "reviewer" }),
         json!({ "op": "session.autonomy", "session": SESSION, "on": true, "repo": REPO }),
         json!({ "op": "session.strategy", "session": SESSION, "strategy": "coordinated",
-                "repos": [REPO], "preview": true }),
+                "repos": [REPO] }),
     ] {
         assert!(as_operator(&s, r.clone()).is_empty(), "{r}");
     }

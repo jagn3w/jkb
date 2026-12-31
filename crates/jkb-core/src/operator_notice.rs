@@ -114,7 +114,10 @@ pub fn addressees(conn: &Connection, change: &Change) -> Result<Vec<String>> {
 /// The sessions that speak for an actor of `task`, by timeline attribution: its current claim's, a
 /// non-operator workflow actor's, and every session with a subagent bound to it. At most
 /// [`MAX_TASK_SESSIONS`].
+///
+/// The claimant's sessions come first, so the cap never drops them for the others.
 fn task_sessions(conn: &Connection, task: ItemId) -> Result<Vec<String>> {
+    let mut first: BTreeSet<String> = BTreeSet::new();
     let mut out: BTreeSet<String> = BTreeSet::new();
     let claimant: Option<String> = conn
         .prepare_cached("SELECT claimant_id FROM items WHERE id = ?1")?
@@ -122,7 +125,7 @@ fn task_sessions(conn: &Connection, task: ItemId) -> Result<Vec<String>> {
         .optional()?
         .flatten();
     if let Some(owner) = claimant {
-        out.extend(timeline::claimant_sessions(conn, &owner)?);
+        first.extend(timeline::claimant_sessions(conn, &owner)?);
     }
     let actors: Vec<String> = conn
         .prepare_cached(
@@ -142,7 +145,14 @@ fn task_sessions(conn: &Connection, task: ItemId) -> Result<Vec<String>> {
         .query_map([task.get()], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     out.extend(bound);
-    Ok(out.into_iter().take(MAX_TASK_SESSIONS).collect())
+    let rest = out.into_iter().filter(|s| !first.contains(s));
+    Ok(first
+        .iter()
+        .cloned()
+        .chain(rest)
+        .filter(|s| is_session_id(s))
+        .take(MAX_TASK_SESSIONS)
+        .collect())
 }
 
 /// The session registry's table.
@@ -167,11 +177,24 @@ fn line(s: &str) -> String {
         .collect()
 }
 
+/// `s` on one line and between double quotes, its own `"` and `\` escaped, so a quoted text
+/// can never close its quotes and seem to say more: the one way a notice quotes anything.
+fn quoted(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in line(s).chars() {
+        if matches!(c, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
 /// A task as a notice names it: `task:<uid> "<title>"`, or its id when it is gone.
 fn task_name(conn: &Connection, task: ItemId) -> Result<(String, String)> {
     if let Some(meta) = item::get(conn, task)? {
-        let title = line(&item::title_of(&meta));
-        let name = format!("{} \"{title}\"", meta.uid);
+        let name = format!("{} {}", meta.uid, quoted(&item::title_of(&meta)));
         return Ok((meta.uid, name));
     }
     let id = format!("task {}", task.get());
@@ -246,7 +269,7 @@ pub fn text(conn: &Connection, change: &Change) -> Result<String> {
                 .as_deref()
                 .map(str::trim)
                 .filter(|r| !r.is_empty())
-                .map(|r| format!(" operator's note: \"{}\".", line(r)))
+                .map(|r| format!(" operator's note: {}.", quoted(r)))
                 .unwrap_or_default();
             format!(
                 "The operator {} {name}: {}.{note} Read it with `jkb task show {uid}`.",
