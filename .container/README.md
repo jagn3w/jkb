@@ -1889,6 +1889,16 @@ concrete names so that the firewall, which skips wildcards, allows them too. On 
 Once installed, host sessions can reach RubyGems as well. That is intended: it is a package
 registry, like `registry.npmjs.org` and `crates.io` beside it.
 
+**Four documentation hosts, by exact name.** `caprover.com`, `docs.aws.amazon.com`, `opentofu.org`
+and `tailscale.com` are in the same posture list. They are read-only documentation sites the
+operator approved on 2026-12-30, and they are concrete names so that the firewall resolves and pins
+them; `check-config.sh` fails if one is missing or a wildcard in the list covers one. Being in the
+shared posture, they reach the Mac's sessions too once `./scripts/auto-mode.sh install` is re-run
+there. They take effect in the container only after a recreate, never a restart: the firewall
+snapshots the workspace posture at create, and the sandbox list comes from the kit. So land the
+change in `~/repos/jkb`, run `./.container/run.sh --install-kit`, then the kit's `run.sh --rm` and
+the kit's `run.sh`. Until then the raise prints its "differs from the snapshot" NOTE.
+
 **Postgres is per user, and the agent cannot reach yours.** Nothing here can start a system
 service, so you run a cluster yourself with `initdb` + `pg_ctl`. The agent's Bash runs each command
 in its **own network namespace**, whose only live interface is its own `lo`. Its seccomp filter

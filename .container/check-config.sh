@@ -2027,6 +2027,30 @@ else
     bad "scripts/auto-mode-posture.json's allowedDomains does not name $fw_host — jkb run from Bash in the nested sandbox could not reach the host daemon"
 fi
 
+# 3a. The documentation hosts the operator approved on 2026-12-30, as exact names. Both layers read
+#     this one posture entry (the proxy by name, the firewall by resolving each concrete name), so
+#     the posture naming each host is the proof that both carry it. A wildcard covering one is
+#     refused: the firewall skips wildcards, and the proxy would widen to every subdomain.
+docs_hosts="caprover.com docs.aws.amazon.com opentofu.org tailscale.com"
+posture_domains="$(jq -r '.require.sandbox.network.allowedDomains[]?' "$repo_top/scripts/auto-mode-posture.json" 2>/dev/null)"
+docs_ok=1
+for h in $docs_hosts; do
+    grep -qxF "$h" <<<"$posture_domains" \
+        || { bad "scripts/auto-mode-posture.json's allowedDomains does not name $h (operator-approved docs host, 2026-12-30)"; docs_ok=0; }
+    while IFS= read -r d; do
+        case "$d" in
+            '*.'*)
+                suffix="${d#\*.}"
+                if [ "$h" = "$suffix" ] || [ "${h%".$suffix"}" != "$h" ]; then
+                    bad "scripts/auto-mode-posture.json's allowedDomains has the wildcard '$d', which covers the docs host $h — name the docs hosts exactly, never by a wildcard"
+                    docs_ok=0
+                fi
+                ;;
+        esac
+    done <<<"$posture_domains"
+done
+[ "$docs_ok" -eq 1 ] && ok "the posture names the four docs hosts as exact names"
+
 # 3b. A Linux engine resolves that name only through --add-host, so the pinned flag must name the
 #     host the firewall looks up; a rename on one side leaves CI's raise `unresolved` with every
 #     static gate green.
