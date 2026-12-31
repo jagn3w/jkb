@@ -10,7 +10,7 @@ import { Explained } from "../Explained";
 import { RecordLanded } from "./RecordLanded";
 import { Sprite } from "./Sprite";
 import { verdictSprite } from "./sprites";
-import { cardFlags, drawnChips, drawnStages, finishedWords, ontoWords, shownWorkers, stageAge, STAGE_WORDS, workerWords, type CardFlag } from "./floor";
+import { cardFlags, drawnChips, releaseWords, drawnStages, finishedWords, ontoWords, shownWorkers, stageAge, STAGE_WORDS, workerWords, type CardFlag } from "./floor";
 import { laneState, type RepoRead, type StatePart } from "./trunk";
 
 /** One part of a lane's state line, with its explanation. */
@@ -37,8 +37,8 @@ function LetGo({ uid, owner }: { readonly uid: string; readonly owner: string })
   const [state, setState] = useState<{ readonly asking: boolean; readonly busy: boolean; readonly said?: string }>({ asking: false, busy: false });
   const release = async (): Promise<void> => {
     setState({ asking: false, busy: true });
-    const r = await window.jkb.op({ op: "task.release", uid, owner });
-    setState({ asking: false, busy: false, ...(r.ok ? {} : { said: r.error.message }) });
+    const said = releaseWords(await window.jkb.op({ op: "task.release", uid, owner }));
+    setState({ asking: false, busy: false, ...(said === undefined ? {} : { said }) });
   };
   return (
     <>
@@ -68,6 +68,8 @@ function FlagLine({ uid, flag }: { readonly uid: string; readonly flag: CardFlag
   return (
     <p className="floor-card-flag" data-flag={flag.kind}>
       {flag.kind === "stale_claim" ? (
+        // The claim's chip above already says it is held with nobody on it: the flag adds only how
+        // long nothing moved, and the action.
         <>
           <Explained text={EXPLAIN.floor.staleClaim}>{flag.words}</Explained>
           {flag.owner !== null && <LetGo uid={uid} owner={flag.owner} />}

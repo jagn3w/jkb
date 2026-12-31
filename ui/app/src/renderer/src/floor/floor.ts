@@ -236,21 +236,33 @@ export type CardFlag =
 const BUILT: ReadonlySet<FloorStage> = new Set<FloorStage>(["review", "ready", "landing"]);
 
 /**
- * A card's flags: a claim with nobody on it for over 24 h (its chip is the claim's), and built work
- * whose own branch git says is already in trunk (`merge_commit` or `content`). `facts` is what the
- * repository said of the card's branch; `trunk` names trunk.
+ * A card's flags: a claim nobody has moved for over 24 h (its chip is the claim's, and nothing on the
+ * card moved since: its activity, never the claim's own age, so a claim an agent let go of ten minutes
+ * ago is not stale), and built work whose own branch git says is already in trunk (`merge_commit` or
+ * `content`), never while an agent is on it. `facts` is what the repository said of the card's branch;
+ * `trunk` names trunk.
  */
 export function cardFlags(card: FloorCard, now: number, facts: BranchFacts | undefined, trunk: string | null = null): readonly CardFlag[] {
   const flags: CardFlag[] = [];
   const shown = shownWorkers(card).shown;
-  if (shown !== undefined && (shown.verdict === "held_idle" || shown.verdict === "abandoned") && shown.since_ms !== null && now - shown.since_ms > STALE_CLAIM_MS)
-    flags.push({ kind: "stale_claim", words: `held ${shortSpan(now - shown.since_ms)}, nobody on it`, owner: card.claimant });
+  const moved = cardActivity(card);
+  if (shown !== undefined && (shown.verdict === "held_idle" || shown.verdict === "abandoned") && moved !== null && now - moved > STALE_CLAIM_MS)
+    flags.push({ kind: "stale_claim", words: `idle ${shortSpan(now - moved)}`, owner: card.claimant });
   const ev = facts?.merged.evidence;
-  if (facts !== undefined && (ev === "merge_commit" || ev === "content") && BUILT.has(card.stage)) {
+  if (facts !== undefined && (ev === "merge_commit" || ev === "content") && BUILT.has(card.stage) && !cardLive(card)) {
     const forgePr = facts.pr?.state === "merged" ? facts.pr.number : null;
     flags.push({ kind: "merged", words: `its work is already in ${trunk ?? "main"}`, pr: facts.merged.pr ?? forgePr, commit: facts.merged.commit });
   }
   return flags;
+}
+
+/**
+ * What "Let it go" says once `task.release` answered: the failure's message, that the claim had
+ * already moved (the owner no longer held it, so nothing was released), or nothing when it was released.
+ */
+export function releaseWords(r: { readonly ok: true; readonly value: { readonly [field: string]: unknown } } | { readonly ok: false; readonly error: { readonly message: string } }): string | undefined {
+  if (!r.ok) return r.error.message;
+  return r.value["released"] === false ? "The claim had already moved: this session no longer held it, so nothing was released." : undefined;
 }
 
 /** A card's age line: how long it has been at its stage. */
@@ -261,4 +273,20 @@ export function stageAge(card: Pick<FloorCard, "stage_since_ms">, now: number): 
 /** The uids of a lane's cards. */
 export function laneCardUids(lane: FloorLane): readonly string[] {
   return laneCards(lane).map((c) => c.uid);
+}
+
+/** A fold's state: whether it is open, and whether the selected task was in it when last drawn. */
+export interface FoldState {
+  readonly open: boolean;
+  readonly revealed: boolean;
+}
+
+/**
+ * A fold's state once the selected task is (`reveal`) or is not in it: a selection moving into it
+ * opens it; a selection leaving it changes nothing, so a fold the operator opened stays open and one
+ * they closed stays closed. The same state back when nothing changed.
+ */
+export function foldFollows(state: FoldState, reveal: boolean): FoldState {
+  if (reveal === state.revealed) return state;
+  return { open: reveal ? true : state.open, revealed: reveal };
 }

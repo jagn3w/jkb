@@ -9,7 +9,7 @@ import type { ExecView, Floor, FloorAsk, FloorCard, RepoFloor } from "@jkb/core"
 import { EXPLAIN } from "../explain";
 import { Explained } from "../Explained";
 import { useCompact } from "./compact";
-import { floorEmpty, laneCardUids, nowItems, olderWords, pendingBranches, reposInOrder, requestWords, splitOlder, workerWords, type NowItem } from "./floor";
+import { floorEmpty, foldFollows, laneCardUids, nowItems, olderWords, pendingBranches, reposInOrder, requestWords, splitOlder, workerWords, type FoldState, type NowItem } from "./floor";
 import { CardView, Lane } from "./Lane";
 import { Sprite } from "./Sprite";
 import { branchesToRead, repoDir, retiredByRead, trunkStrip, type RepoRead } from "./trunk";
@@ -169,6 +169,26 @@ function TrunkStripView({ repo, read, onOpen }: { readonly repo: RepoFloor; read
   );
 }
 
+/**
+ * A fold, closed by default: opened when it comes to hold the selected task (`reveal`), and otherwise
+ * left as the operator set it — a selection moving elsewhere never closes a fold they opened.
+ */
+function Fold({ className, label, reveal, summary, children }: { readonly className: string; readonly label: string; readonly reveal: boolean; readonly summary: React.ReactNode; readonly children: React.ReactNode }): React.JSX.Element {
+  const [kept, setKept] = useState<FoldState>({ open: reveal, revealed: reveal });
+  // Adjusted while rendering, so no frame draws it closed once the selection moved into it.
+  const state = foldFollows(kept, reveal);
+  if (state !== kept) setKept(state);
+  return (
+    <details className={className} aria-label={label} open={state.open} onToggle={(e) => {
+      const open = e.currentTarget.open;
+      setKept((k) => (k.open === open ? k : { ...k, open }));
+    }}>
+      <summary className="floor-loose-head">{summary}</summary>
+      {children}
+    </details>
+  );
+}
+
 /** What a loose section shares: the time, how to open a card, the repository's read, and compactness. */
 interface CardsCtx {
   readonly now: number;
@@ -198,10 +218,9 @@ function Loose({ label, kind, cards, ctx, fold = false, selected }: { readonly l
   );
   if (fold)
     return (
-      <details className="floor-loose floor-fold" aria-label={label} open={(selected !== undefined && cards.some((c) => c.uid === selected)) || undefined}>
-        <summary className="floor-loose-head">{head}</summary>
+      <Fold className="floor-loose floor-fold" label={label} reveal={selected !== undefined && cards.some((c) => c.uid === selected)} summary={head}>
         {list}
-      </details>
+      </Fold>
     );
   return (
     <section className="floor-loose" aria-label={label}>
@@ -324,7 +343,7 @@ function RepoSection({
   readonly pending: ReadonlySet<string>;
   readonly selected: string | undefined;
 }): React.JSX.Element {
-  const { lanes, retired } = retiredByRead(repo, read, now);
+  const { lanes, retired } = retiredByRead(repo, read, now, pending);
   const split = splitOlder({ lanes, unbranched: repo.unbranched, released: repo.released }, now, pending);
   const older = split.older;
   const olderCount = older.lanes.length + older.unbranched.length + older.released.length;
@@ -344,10 +363,16 @@ function RepoSection({
       <Loose label="Not on a branch yet" kind="unbranched" cards={split.live.unbranched} ctx={ctx} />
       <Loose label="Released without finishing" kind="released" cards={split.live.released} ctx={ctx} fold selected={selected} />
       {olderCount > 0 && (
-        <details className="floor-loose floor-fold floor-older" aria-label="Older than 3 days" open={olderHolds || undefined}>
-          <summary className="floor-loose-head">
-            <Explained text={EXPLAIN.floor.older}>Older than 3 days</Explained> <span className="muted">{olderWords(older)}</span>
-          </summary>
+        <Fold
+          className="floor-loose floor-fold floor-older"
+          label="Older than 3 days"
+          reveal={olderHolds}
+          summary={
+            <>
+              <Explained text={EXPLAIN.floor.older}>Older than 3 days</Explained> <span className="muted">{olderWords(older)}</span>
+            </>
+          }
+        >
           {older.lanes.map((l) => (
             <Lane key={l.branch} lane={l} read={read} now={now} onOpen={onOpen} compact={compact} />
           ))}
@@ -355,7 +380,7 @@ function RepoSection({
           {split.live.lanes.length === 0 && older.lanes.length > 0 && <TrunkStripView repo={{ ...repo, lanes }} read={read} onOpen={onOpen} />}
           <Loose label="Not on a branch yet" kind="unbranched" cards={older.unbranched} ctx={ctx} />
           <Loose label="Released without finishing" kind="released" cards={older.released} ctx={ctx} />
-        </details>
+        </Fold>
       )}
       <Retired retired={retired} onOpen={onOpen} />
     </section>

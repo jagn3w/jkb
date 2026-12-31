@@ -5,13 +5,16 @@
 //! jkb (`window.jkb.code.branches`, `jkb code branches --prs`), answered from main's cache unless a ref
 //! moved: no new git read. Pure here; `useRepoReads` in `WorkFloor.tsx` asks.
 
-import { laneCards, type BranchFacts, type FloorCard, type FloorLane, type FloorStage, type LandedOnto, type RepoFloor, type RetiredLane } from "@jkb/core";
+import { laneCards, type BranchFacts, type FloorCard, type FloorLane, type FloorStage, type FloorVerdict, type LandedOnto, type RepoFloor, type RetiredLane } from "@jkb/core";
 
 /** What the repository said of the floor's lanes: their facts and its trunk, or why it could not. */
 export type RepoRead = { readonly kind: "reading" } | { readonly kind: "read"; readonly trunk: string | null; readonly facts: ReadonlyMap<string, BranchFacts> } | { readonly kind: "unread"; readonly why: string };
 
 /** The most branches one read names (`jkb code branches`' own bound, `branchReads.ts`). */
 export const MAX_READ_BRANCHES = 64;
+
+/** The verdicts of an agent moving its task now (`floor.ts`'s `isLive`). */
+const LIVE_VERDICTS: readonly FloorVerdict[] = ["working", "quiet", "waiting_on_you", "stuck"];
 
 /** The stages of built work: a card here whose own branch is in trunk is flagged (`cardFlags`). */
 const BUILT: readonly FloorStage[] = ["review", "ready", "landing"];
@@ -32,14 +35,21 @@ export function branchesToRead(repo: Pick<RepoFloor, "lanes" | "retired"> & Part
 /**
  * `repo`'s lanes and retired branches as its read tells them: a lane whose branch git says shares no
  * history with trunk is retired, with its open cards, as the daemon's own list would have it once the
- * staging listing records it. `now` stands for when git said so.
+ * staging listing records it — unless an agent is on one of its cards or a run request waits on it:
+ * that lane stays drawn, its state line saying it shares no history with trunk (`laneState`). `now`
+ * stands for when git said so; `pending` names the branches a request waits on.
  */
-export function retiredByRead(repo: Pick<RepoFloor, "lanes" | "retired">, read: RepoRead | undefined, now: number): { readonly lanes: readonly FloorLane[]; readonly retired: readonly RetiredLane[] } {
+export function retiredByRead(
+  repo: Pick<RepoFloor, "lanes" | "retired">,
+  read: RepoRead | undefined,
+  now: number,
+  pending: ReadonlySet<string> = new Set(),
+): { readonly lanes: readonly FloorLane[]; readonly retired: readonly RetiredLane[] } {
   if (read === undefined || read.kind !== "read") return { lanes: repo.lanes, retired: repo.retired };
-  const unrelated = (l: FloorLane): boolean => read.facts.get(l.branch)?.history === "unrelated";
+  const retire = (l: FloorLane): boolean => read.facts.get(l.branch)?.history === "unrelated" && !pending.has(l.branch) && !laneCards(l).some((c) => c.workers.some((w) => LIVE_VERDICTS.includes(w.verdict)));
   const known = new Set(repo.retired.map((r) => r.branch));
-  const moved = repo.lanes.filter((l) => unrelated(l) && !known.has(l.branch)).map((l): RetiredLane => ({ branch: l.branch, read_at_ms: now, open: laneCards(l).map((c) => ({ uid: c.uid, title: c.title })) }));
-  return { lanes: repo.lanes.filter((l) => !unrelated(l)), retired: [...repo.retired, ...moved] };
+  const moved = repo.lanes.filter((l) => retire(l) && !known.has(l.branch)).map((l): RetiredLane => ({ branch: l.branch, read_at_ms: now, open: laneCards(l).map((c) => ({ uid: c.uid, title: c.title })) }));
+  return { lanes: repo.lanes.filter((l) => !retire(l)), retired: [...repo.retired, ...moved] };
 }
 
 /** The checkout a repository's branches are read in: its main checkout under the repos folder. */
@@ -52,6 +62,7 @@ export function repoDir(hostRepos: string, repo: string): string | undefined {
 export type StatePart =
   | { readonly kind: "ahead"; readonly words: string }
   | { readonly kind: "in_trunk"; readonly words: string }
+  | { readonly kind: "unrelated"; readonly words: string }
   | { readonly kind: "unpushed"; readonly words: string }
   | { readonly kind: "pr"; readonly words: string; readonly state: "open" | "merged" | "closed" | "unknown" }
   | { readonly kind: "no_pr"; readonly words: string }
@@ -85,7 +96,8 @@ export function laneState(lane: Pick<FloorLane, "branch" | "ci">, read: RepoRead
       parts.push({ kind: "in_trunk", words: `everything here is in ${trunk}` });
       if (f.pr !== null && f.pr.number !== null) parts.push({ kind: "pr", words: `PR #${f.pr.number}${f.pr.state === "unknown" ? "" : ` ${f.pr.state}`}`, state: f.pr.state });
     } else {
-      if (f.history !== "unrelated") parts.push({ kind: "ahead", words: f.ahead === null ? `how far ahead of ${trunk} is not known` : `${plural(f.ahead, "commit", "commits")} not in ${trunk} yet` });
+      if (f.history === "unrelated") parts.push({ kind: "unrelated", words: `shares no history with ${trunk}` });
+      else parts.push({ kind: "ahead", words: f.ahead === null ? `how far ahead of ${trunk} is not known` : `${plural(f.ahead, "commit", "commits")} not in ${trunk} yet` });
       if (f.unpushed !== null && f.unpushed > 0) parts.push({ kind: "unpushed", words: `${f.unpushed} not pushed` });
       if (f.pr === null) parts.push({ kind: "no_pr", words: "no pull request yet" });
       else if (f.pr.number === null) parts.push({ kind: "pr_unknown", words: "pull request not known", why: f.pr.reason ?? "GitHub did not say" });

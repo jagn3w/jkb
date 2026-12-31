@@ -197,7 +197,7 @@ test("the strip and state line are pure over the read", () => {
   assert.equal(tr.repoDir("/r", "../x"), undefined);
   assert.deepEqual(
     tr.laneState({ branch: "fleet/old", ci: null }, { kind: "read", trunk: "main", facts: new Map([["fleet/old", facts("fleet/old", { history: "unrelated", ahead: null })]]) }).map((p) => p.kind),
-    ["no_pr"],
+    ["unrelated", "no_pr"],
     "an unrelated branch's ahead count is never shown",
   );
   assert.deepEqual(tr.laneState({ branch: "x", ci: null }, undefined), []);
@@ -414,6 +414,13 @@ test("(b) what nobody moved in three days folds under Older; a card with a live 
   const html = text(renderWith(f));
   assert.match(html, /<details class="floor-loose floor-fold floor-older" aria-label="Older than 3 days"><summary[^>]*>[\s\S]*?Older than 3 days[\s\S]*?22 tasks/);
   assert.doesNotMatch(html, /<details[^>]*aria-label="(Older than 3 days|Released without finishing)"[^>]* open/, "both folds closed");
+  // A fold follows the selection into it, and never closes behind it.
+  const closed = { open: false, revealed: false };
+  assert.equal(fl.foldFollows(closed, false), closed, "nothing changed: the same state");
+  assert.deepEqual(fl.foldFollows(closed, true), { open: true, revealed: true }, "the selection moved in: opened");
+  assert.deepEqual(fl.foldFollows({ open: true, revealed: true }, false), { open: true, revealed: false }, "the selection left: still open");
+  assert.deepEqual(fl.foldFollows({ open: true, revealed: false }, false), { open: true, revealed: false }, "opened by hand: kept open");
+  assert.deepEqual(fl.foldFollows({ open: false, revealed: true }, false), { open: false, revealed: false }, "closed by hand: kept closed");
   // A jump to a card inside a closed fold opens it.
   assert.match(text(renderWith(f, undefined, { selected: "d3" })), /<details class="floor-loose floor-fold floor-older" aria-label="Older than 3 days" open/);
   const recent = { seq: "x", now_ms: NOW, repos: [{ repo: "r", lanes: [], retired: [], landed_onto: [], unbranched: [], released: [card("rel", "design", [worker("stopped")])] }] };
@@ -484,33 +491,69 @@ test("(e) a branch with nothing to bring into trunk says only that, and an unrel
   );
   assert.deepEqual(moved.retired, [{ branch: "fleet/overnight", read_at_ms: NOW, open: [{ uid: "o1", title: "Task o1" }] }]);
   assert.equal(tr.retiredByRead(repoOf(shots(), "jkb"), undefined, NOW).lanes.length, 2, "with no read, nothing moves");
+  // An unrelated lane an agent works on, or a request waits on, stays drawn, saying it shares no history.
+  const busy = repoOf(shots(), "jkb");
+  busy.lanes[1].stages.review[0].workers = [worker("working")];
+  assert.deepEqual(
+    tr.retiredByRead(busy, read, NOW).lanes.map((l) => l.branch),
+    ["fleet/next", "fleet/overnight"],
+  );
+  assert.deepEqual(
+    tr.retiredByRead(repoOf(shots(), "jkb"), read, NOW, new Set(["fleet/overnight"])).lanes.map((l) => l.branch),
+    ["fleet/next", "fleet/overnight"],
+  );
+  assert.deepEqual(
+    tr.laneState({ branch: "fleet/overnight", ci: null }, read).map((p) => p.words),
+    ["shares no history with main", "no pull request yet"],
+  );
+  const busyFloor = shots();
+  repoOf(busyFloor, "jkb").lanes[1].stages.review[0].workers = [worker("working")];
+  assert.match(text(renderWith(busyFloor, shotReads())), /aria-label="Lane jkb · fleet\/overnight"[\s\S]*?shares no history with main/);
   const html = text(renderWith(shots(), shotReads()));
   assert.doesNotMatch(html, /aria-label="Lane jkb · fleet\/overnight"/);
   assert.match(html, /aria-label="Retired branches"[\s\S]*?fleet\/overnight<\/span>[\s\S]*?1 open task still lands on it/);
 });
 
 test("(f) drifted bookkeeping is flagged: a claim idle over 24 h, and built work already in trunk", () => {
-  const held = (age) => card("h", "building", [worker("held_idle", { basis: "claim", agent_id: null, since_ms: NOW - age })], { claimant: "claude-session:coord" });
-  assert.deepEqual(fl.cardFlags(held(25 * H), NOW, undefined), [{ kind: "stale_claim", words: "held 25h, nobody on it", owner: "claude-session:coord" }]);
+  const held = (age, workers = []) => card("h", "building", [worker("held_idle", { basis: "claim", agent_id: null, since_ms: NOW - age }), ...workers], { claimant: "claude-session:coord", stage_since_ms: NOW - age });
+  assert.deepEqual(fl.cardFlags(held(25 * H), NOW, undefined), [{ kind: "stale_claim", words: "idle 25h", owner: "claude-session:coord" }]);
   assert.deepEqual(fl.cardFlags(held(23 * H), NOW, undefined), []);
+  // Idleness, not the claim's age: a claim held 5 days whose agent stopped 10 minutes ago is not stale.
+  const recent = held(5 * D, [worker("stopped", { since_ms: NOW - 10 * M })]);
+  assert.equal(fl.shownWorkers(recent).shown.verdict, "held_idle", "the claim's chip is the one shown");
+  assert.deepEqual(fl.cardFlags(recent, NOW, undefined), [], "nothing is stale ten minutes after an agent stopped");
+  assert.deepEqual(fl.cardFlags({ ...recent, stage_since_ms: NOW - 2 * H, workers: [recent.workers[0]] }, NOW, undefined), [], "nor two hours after its stage moved");
+  // What Let it go says once task.release answered.
+  assert.equal(fl.releaseWords({ ok: true, value: { result: "released", released: true } }), undefined);
+  assert.match(fl.releaseWords({ ok: true, value: { result: "released", released: false } }), /^The claim had already moved/);
+  assert.equal(fl.releaseWords({ ok: false, error: { message: "forbidden" } }), "forbidden");
   const live = card("l", "building", [worker("working"), worker("held_idle", { basis: "claim", agent_id: null, since_ms: NOW - 5 * D })]);
   assert.deepEqual(fl.cardFlags(live, NOW, undefined), [], "an agent on it now: no flag");
   const inTrunk = facts("b", { merged: { evidence: "merge_commit", commit: "c0ffee", pr: 12, reason: null } });
   const built = (stage) => card("m", stage, [], { branch: "b" });
   for (const stage of ["review", "ready", "landing"]) assert.deepEqual(fl.cardFlags(built(stage), NOW, inTrunk, "main"), [{ kind: "merged", words: "its work is already in main", pr: 12, commit: "c0ffee" }], stage);
+  const working = card("w", "review", [worker("working")], { branch: "b" });
+  assert.deepEqual(fl.cardFlags(working, NOW, inTrunk), [], "never while an agent is on it");
   for (const stage of ["design", "waiting", "building"]) assert.deepEqual(fl.cardFlags(built(stage), NOW, inTrunk), [], `${stage} is not built`);
   for (const evidence of ["at_trunk", "none", "unknown"]) assert.deepEqual(fl.cardFlags(built("review"), NOW, facts("b", { merged: { evidence, commit: null, pr: null, reason: null } })), [], evidence);
   // Drawn: the stale claim with "Let it go" only when the owner is known, and Record as landed.
   const html = text(renderWith(shots(), shotReads()));
   const a1 = html.slice(html.indexOf('data-task="a1"'));
-  assert.match(a1, /data-flag="stale_claim"[\s\S]*?held 4d, nobody on it[\s\S]*?Let it go/);
+  assert.match(a1, /data-flag="stale_claim"[\s\S]*?idle 4d[\s\S]*?Let it go/);
   const i2 = html.slice(html.indexOf('data-task="i2"'));
-  assert.match(i2.slice(0, i2.indexOf("data-task=", 10)), /data-flag="merged"[\s\S]*?its work is already in main[\s\S]*?Record as landed/);
+  assert.doesNotMatch(i2.slice(0, i2.indexOf("data-task=", 10)), /data-flag="merged"/, "an agent works on it: no Record as landed");
+  const idle = shots();
+  const card2 = repoOf(idle, "jkb").lanes[0].stages.review[0];
+  card2.workers = card2.workers.filter((w) => w.verdict === "stopped");
+  const idleHtml = text(renderWith(idle, shotReads()));
+  const i2b = idleHtml.slice(idleHtml.indexOf('data-task="i2"'));
+  assert.match(i2b.slice(0, i2b.indexOf("data-task=", 10)), /data-flag="merged"[\s\S]*?its work is already in main[\s\S]*?Record as landed/);
   const anon = shots();
   repoOf(anon, "client-site").lanes[0].stages.building[0].claimant = null;
   const b = text(renderWith(anon));
   const a1b = b.slice(b.indexOf('data-task="a1"'), b.indexOf('data-task="a2"'));
-  assert.match(a1b, /held 4d, nobody on it/);
+  assert.match(a1b, /idle 4d/);
+  assert.equal([...a1b.matchAll(/held, nobody on it/g)].length, 1, "the chip says it once; the flag does not repeat it");
   assert.doesNotMatch(a1b, /Let it go/, "an older daemon names no owner: no button");
 });
 

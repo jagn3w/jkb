@@ -518,6 +518,8 @@ export const EXPLAIN = {
       "The repository's git says this task's own branch is already in trunk, but the task is still open as if it had not landed. Record as landed closes it as landed, with that proof.",
     inTrunk:
       "Every commit on this branch is already in trunk: nothing is left to bring in, so no pull request or CI run is still to come.",
+    unrelatedLane:
+      "Git says this branch shares no history with trunk: it was cut before trunk's history was rewritten, so nothing on it can land as it is. It is still drawn as a lane because an agent is working on it or a run request waits on it; otherwise it would be under Retired branches.",
     compact: "Draw each task on one line: its title, its age and the one agent on it.",
     trunkStrip: (repo: string, trunk: string) =>
       `${repo}'s trunk, ${trunk}: where every lane of it lands in the end. It names the pull requests open from its staging branches into ${trunk}, and how many tasks landed straight onto ${trunk} in the last 24 hours.`,
@@ -538,6 +540,8 @@ export const EXPLAIN = {
         ? EXPLAIN.work.ahead
         : p.kind === "in_trunk"
           ? EXPLAIN.floor.inTrunk
+          : p.kind === "unrelated"
+            ? EXPLAIN.floor.unrelatedLane
           : p.kind === "unpushed"
           ? EXPLAIN.work.unpushed
           : p.kind === "pr"

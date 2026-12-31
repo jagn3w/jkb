@@ -167,11 +167,16 @@
 }
 
 /* Compact: each card on one line, its title clamped to one. */
+/* Centred, not on the baseline: a chip's sprite sits on the baseline and lifts its words above the title's. */
 .floor-card[data-compact] {
   flex-direction: row;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: var(--space-1);
+}
+
+.floor-card[data-compact] .floor-card-flag {
+  margin: 0;
 }
 
 .floor-card[data-compact] .floor-card-title {
