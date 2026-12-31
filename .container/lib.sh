@@ -1300,11 +1300,13 @@ dc_apply_git_identity() { # dc_apply_git_identity <name> [docker] [kit file]
             IFS= read -r mode; IFS= read -r want_name; IFS= read -r want_email
             xdg="$1"; gc="$2"
             mkdir -p "$(dirname "$xdg")" || exit 1
+            # --replace-all: a key already holding two values makes a plain set exit 5, which would
+            # record applied=failed on every start with a config.lock remedy that is not the cause.
             if [ "$mode" = set ]; then
-                git config --file "$xdg" user.name "$want_name" || exit 1
-                git config --file "$xdg" user.email "$want_email" || exit 1
+                git config --file "$xdg" --replace-all user.name "$want_name" || exit 1
+                git config --file "$xdg" --replace-all user.email "$want_email" || exit 1
             fi
-            git config --file "$xdg" user.useConfigOnly true || exit 1
+            git config --file "$xdg" --replace-all user.useConfigOnly true || exit 1
             stripped=""
             if [ "$mode" = set ] && [ -f "$gc" ] && [ ! -L "$gc" ]; then
                 for k in user.name user.email author.name author.email committer.name committer.email; do

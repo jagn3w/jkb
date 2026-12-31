@@ -230,6 +230,38 @@ case7b_every_exec_names_its_program_and_pins_path() {
     fi
 }
 
+# A SYMLINKED ~/.gitconfig IS NEVER WRITTEN THROUGH. `git config --file <link> --unset-all` edits
+# the link's target (measured, git 2.51.1), which could be any file the container user can write.
+case7c_a_symlinked_gitconfig_is_not_written_through() {
+    make_stub; kit_file
+    mkdir -p "$ctrhome"
+    local target="$work/target-$RANDOM"
+    printf '[user]\n\temail = other@example.invalid\n[author]\n\temail = author@example.invalid\n' > "$target"
+    cp "$target" "$work/target-before"
+    ln -s "$target" "$gc"
+    step
+    if cmp -s "$target" "$work/target-before" && [ -L "$gc" ] && grep -qx 'stripped=-' "$rec" && grep -qx applied=ok "$rec"; then
+        ok "a ~/.gitconfig that is a symlink is left alone: its target is byte for byte untouched and nothing is recorded as stripped"
+    else
+        fail "a ~/.gitconfig that is a symlink is left alone: its target is byte for byte untouched and nothing is recorded as stripped" "target=$(tr '\n' ' ' < "$target") rec=$(tr '\n' ' ' < "$rec")"
+    fi
+}
+
+# A MULTI-VALUED XDG user.email (two `git config --add` runs, say) ends as the kit's single value,
+# rather than failing every start with git's exit 5.
+case7d_a_multi_valued_xdg_identity_ends_as_the_kits() {
+    make_stub; kit_file
+    mkdir -p "$(dirname "$xdg")"
+    printf '[user]\n\temail = one@example.invalid\n\temail = two@example.invalid\n\tname = A\n\tname = B\n' > "$xdg"
+    step
+    if [ "$(git config --file "$xdg" --get-all user.email)" = "$KIT_EMAIL" ] \
+       && [ "$(git config --file "$xdg" --get-all user.name)" = "$KIT_NAME" ] && grep -qx applied=ok "$rec"; then
+        ok "an XDG config holding two user.email and two user.name values ends with the kit's single value of each"
+    else
+        fail "an XDG config holding two user.email and two user.name values ends with the kit's single value of each" "xdg=$(tr '\n' ' ' < "$xdg") rec=$(tr '\n' ' ' < "$rec") out=$out"
+    fi
+}
+
 # Last: it reads what every case above printed.
 case8_no_output_carries_the_name_or_the_email() {
     if [ ! -s "$ALL_OUT" ]; then fail "no output from the step carries the kit's name or email" "no output was captured"; return; fi
@@ -270,6 +302,8 @@ run_cases case1_the_kit_identity_reaches_the_xdg_config \
           case6_a_leftover_lock_is_recorded_as_failed \
           case7_the_host_read_ignores_the_callers_repository \
           case7b_every_exec_names_its_program_and_pins_path \
+          case7c_a_symlinked_gitconfig_is_not_written_through \
+          case7d_a_multi_valued_xdg_identity_ends_as_the_kits \
           case8_no_output_carries_the_name_or_the_email \
           case10_git_precedence_the_design_rests_on
 finish
