@@ -39,12 +39,14 @@ import { UnplannedView } from "../design/UnplannedView";
 import { useUnplanned } from "../design/useUnplanned";
 import { ThreadMargin } from "../design/ThreadMargin";
 import { useSidebarWidth } from "../design/useSidebarWidth";
-import { MEASURES, measureLength, type Measure } from "../design/measure";
+import { measureLength } from "../design/measure";
+import { MeasurePicker } from "../design/MeasurePicker";
 import { useMeasure } from "../design/useMeasure";
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
 import { useThreads } from "../design/useThreads";
 import { usePlans } from "../design/usePlans";
+import { notListedNotice, revealedTask } from "../design/reveal";
 import type { DesignSession, SessionBridge, SyncStatus } from "../design/session";
 import { useNavigation } from "../navigation";
 import { useTerminals } from "../terminal/TerminalProvider";
@@ -68,7 +70,6 @@ interface Reveal {
   readonly task?: string;
 }
 const VIEW_LABEL: Record<View, string> = { design: "Design", plans: "Milestones", tasks: "Tasks", prompts: "Prompts" };
-const MEASURE_LABEL: Record<Measure, string> = { narrow: "Narrow", wide: "Wide", full: "Full" };
 
 function rememberedView(uid: string): View {
   try {
@@ -293,15 +294,32 @@ function DesignView({
     onRevealed();
   }, [revealFirst, passages, editorReady, onRevealed]);
 
-  // A jump from a session: the task in the Tasks view at once; the passage once the editor shows
-  // the text its span's offsets are into. Each jump is served once.
+  // A jump: the task in the Tasks view at once; the passage once the editor shows the text its
+  // span's offsets are into. Each jump is served once. A task the design's plans do not list, read
+  // again once in case it is newer than them, is said to be missing, never left as an empty pane.
   const revealed = useRef(0);
+  const opened = useRef(0);
+  const relisted = useRef(0);
+  const planTasks = plans.tasks;
+  const plansLoaded = plans.listing.kind === "loaded";
+  const reloadPlans = plans.load;
   useEffect(() => {
     if (reveal === undefined || reveal.seq === revealed.current) return;
     if (reveal.task !== undefined) {
+      if (opened.current !== reveal.seq) {
+        opened.current = reveal.seq;
+        setTask(reveal.task);
+        setView("tasks");
+      }
+      const found = revealedTask(planTasks, reveal.task, plansLoaded);
+      if (found.kind === "wait") return;
+      if (found.kind === "missing" && relisted.current !== reveal.seq) {
+        relisted.current = reveal.seq;
+        void reloadPlans();
+        return;
+      }
       revealed.current = reveal.seq;
-      setTask(reveal.task);
-      setView("tasks");
+      if (found.kind === "missing") onNotice(notListedNotice(reveal.task, design.title));
       return;
     }
     if (reveal.span === undefined) return;
@@ -315,7 +333,7 @@ function DesignView({
       return;
     }
     v.dispatch({ selection: { anchor: span.start, head: span.end }, effects: EditorView.scrollIntoView(span.start, { y: "center" }) });
-  }, [reveal, current, editorReady, design.title, onNotice]);
+  }, [reveal, current, editorReady, design.title, onNotice, planTasks, plansLoaded, reloadPlans]);
 
   const counts: Record<View, number | undefined> = {
     design: passages?.length,
@@ -442,23 +460,7 @@ function DesignView({
               reviewing={reviewing}
               onReviewChanges={() => setReviewing((r) => !r)}
               trailing={
-                <div className="segmented measure-picker" role="radiogroup" aria-label="Reading width">
-                  {MEASURES.map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      role="radio"
-                      aria-checked={measure === m}
-                      className="bar-button"
-                      data-measure={m}
-                      data-active={measure === m ? "true" : undefined}
-                      aria-description={EXPLAIN.design.measure[m]}
-                      onClick={() => setMeasure(m)}
-                    >
-                      {MEASURE_LABEL[m]}
-                    </button>
-                  ))}
-                </div>
+                <MeasurePicker measure={measure} onPick={setMeasure} />
               }
             />
             {reviewing && (

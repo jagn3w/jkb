@@ -1,5 +1,6 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -109,9 +110,15 @@ fn drop_bytes(id: i64, key: &str, tail: CheckRunTail) -> Vec<u8> {
     .unwrap()
 }
 
+/// Write `bytes` to `dir/name` the way `jkb check run` does: to a `.tmp-` file beside it, then renamed
+/// into place. A plain write is an open that truncates and then a write, and a live collector
+/// scanning between the two read an empty file, refused it as bad JSON and deleted it, so the drop
+/// was "collected" and its row never finished.
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, bytes).unwrap();
+    let tmp = dir.join(format!(".{name}.tmp-test"));
+    std::fs::write(&tmp, bytes).unwrap();
+    std::fs::rename(&tmp, &path).unwrap();
     path
 }
 
@@ -325,10 +332,24 @@ struct TestDaemon {
     db: Db,
     lines: Arc<Mutex<Vec<String>>>,
     alive: Arc<Mutex<bool>>,
+    /// How many turns the collector's loop has made: it asks `serving` once a turn.
+    turns: Arc<AtomicUsize>,
+}
+
+impl TestDaemon {
+    fn new(db: &Db) -> Self {
+        Self {
+            db: db.clone(),
+            lines: Arc::default(),
+            alive: Arc::new(Mutex::new(true)),
+            turns: Arc::default(),
+        }
+    }
 }
 
 impl Daemon for TestDaemon {
     fn serving(&self) -> Serving {
+        self.turns.fetch_add(1, Ordering::SeqCst);
         if *self.alive.lock().unwrap() {
             Serving::Up(self.db.clone())
         } else {
@@ -357,11 +378,7 @@ fn the_collector_creates_a_missing_directory_retries_a_failed_one_and_collects()
     // The root's place is a file: creating it fails until the file goes.
     let root = base.join("check-results");
     std::fs::write(&root, b"in the way").unwrap();
-    let daemon = TestDaemon {
-        db: db.clone(),
-        lines: Arc::default(),
-        alive: Arc::new(Mutex::new(true)),
-    };
+    let daemon = TestDaemon::new(&db);
     super::spawn(
         Collector::new(root.clone(), PORT),
         Duration::from_millis(50),
@@ -389,7 +406,12 @@ fn the_collector_creates_a_missing_directory_retries_a_failed_one_and_collects()
         &drop_bytes(id, &key, pass_tail()),
     );
     eventually("the drop is collected", || !path.exists());
-    assert_eq!(state_of(&db, id), RunState::Finished);
+    assert_eq!(
+        state_of(&db, id),
+        RunState::Finished,
+        "the collector logged: {:?}",
+        daemon.lines.lock().unwrap()
+    );
     assert_eq!(
         daemon
             .lines
@@ -401,5 +423,43 @@ fn the_collector_creates_a_missing_directory_retries_a_failed_one_and_collects()
         1,
         "the failure is logged once"
     );
+    *daemon.alive.lock().unwrap() = false;
+}
+
+/// An idle collector sleeps until its tick: the scan's own open of the watched directory, which Linux's
+/// inotify reports, must not wake it again. Without the filter in `watch` it turned about a thousand
+/// times a second here. A drop renamed into the directory still wakes it, well inside a 60 s tick.
+#[test]
+fn an_idle_collector_sleeps_and_a_renamed_drop_still_wakes_it() {
+    let db = Db::open_in_memory().unwrap();
+    let (_tmp, root, collector) = setup();
+    let dir = collector.dir();
+    let daemon = TestDaemon::new(&db);
+    super::spawn(
+        Collector::new(root, PORT),
+        Duration::from_mins(1),
+        daemon.clone(),
+    );
+    eventually("the first tick runs", || {
+        daemon.turns.load(Ordering::SeqCst) >= 1
+    });
+    // Past the first tick's scan, with the watch set.
+    std::thread::sleep(Duration::from_millis(300));
+    let before = daemon.turns.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_secs(1));
+    let idle = daemon.turns.load(Ordering::SeqCst) - before;
+    assert!(
+        idle <= 2,
+        "an idle collector turned {idle} times in a second: its own scans are waking it"
+    );
+
+    let (id, key) = alloc(&db, 0);
+    let path = write(
+        &dir,
+        &format!("{id}.json"),
+        &drop_bytes(id, &key, pass_tail()),
+    );
+    eventually("the renamed drop is collected", || !path.exists());
+    assert_eq!(state_of(&db, id), RunState::Finished);
     *daemon.alive.lock().unwrap() = false;
 }

@@ -152,6 +152,13 @@ test("every key the renderer asks explain.ts for exists", () => {
 /** Samples for the explanations that take facts; anything else is called with plain words. */
 const KINDS = [{ kind: "security", describe: "it touches security boundaries (credentials, the sandbox, the firewall, or who may land or publish branches)" }];
 const SAMPLES = {
+  "find.count": [[0, 0, false], [1, 0, false], [12, 3, false], [1, 1, false], [4, 4, false], [10000, 2, true]],
+  "find.field": [["⌘F", "Enter or ⌘G", "Shift+Enter or ⇧⌘G"], ["Ctrl+F", "Enter or F3", "Shift+Enter or Shift+F3"]],
+  "find.elsewhere": [[1, 0, "⌘F", "⌘F"], [0, 1, "Ctrl+F", "Ctrl+Shift+F"], [2, 3, "Ctrl+F", "Ctrl+Shift+F"]],
+  "find.terminalResult": [[true], [false]],
+  "find.prev": [["Shift+Enter or ⇧⌘G"]],
+  "find.next": [["Enter or F3"]],
+  "find.terminalField": [["Shift+Enter"]],
   "ask.suggested": [["design"], ["recent"]],
   "ask.state": [["working"], ["waiting"], ["idle"], ["unknown"]],
   "previews.group": [[null, null], ["jkb", null], ["jkb", "fix-parser"]],
@@ -293,6 +300,20 @@ const SAMPLES = {
   ],
   "work.time": [[{ step: 0, touched: 60_000, claimed: 0 }], [{ step: null, touched: 60_000, claimed: null }], [{ step: 0, touched: null, claimed: null }]],
   "work.lag": [["designing"]],
+  "work.onlyYou": [
+    [["security", "cost"], [{ kind: "security", describe: "it touches security boundaries" }, { kind: "cost", describe: "it adds cost or infrastructure" }]],
+    [["undeclared"], undefined],
+    [["revisit", "flagged"], undefined],
+  ],
+  "work.youWhy": [
+    [[], undefined],
+    [["security"], [{ kind: "security", describe: "it touches security boundaries" }]],
+  ],
+  "agents.waitingWhy": [
+    [[], undefined],
+    [["undeclared"], undefined],
+  ],
+  "agents.waitingFrom": [["from this session"], ["from another session"], ["from no running session"]],
   "work.adopted": [["worktree-agent-ac51ef3292f04cb2e", "fleet/next"], ["worktree-agent-ab", null]],
   "work.inTrunk": [[91], [null]],
   "work.landingReason": [

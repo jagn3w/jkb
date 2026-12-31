@@ -88,6 +88,13 @@
   /* A failure. */
   --alert: var(--neon-red-ink);
   --alert-soft: #ffd6dd;
+  /*
+   * Find's matches (find/, CodeMirror's search): every match a pale fill under the ink, and the
+   * current one a saturated fill with its own ink, so it differs from the rest by more than hue.
+   */
+  --find-match: #fff0a0;
+  --find-current: #a34800;
+  --find-current-ink: #ffffff;
 
   /* Type. Inter for UI and headings, JetBrains Mono for code and terminals; both bundled, never fetched. */
   --font-ui: "Inter Variable", Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -236,6 +243,9 @@
     --accent-implemented-soft: #0f3a2a;
     --alert: var(--neon-red-ink);
     --alert-soft: #44141f;
+    --find-match: #5c4a0a;
+    --find-current: #ff9f45;
+    --find-current-ink: #0c0c12;
 
     --terminal-bg: #0c0c12;
     --terminal-selection: #4a2f8a;

@@ -225,13 +225,14 @@ test("a card's place leaves out the plan the filter names, and its rules only wh
   assert.equal(rules.strategyMark(card("c", "implement", { hold: { strategy: { ...strategy(), name: "team", from: "operator" } } })), "team");
 });
 
-test("the view switch offers Queue, Milestones, Board and List, the one on screen pressed", () => {
+test("the view switch offers Queue, Milestones, Board, List and Floor, the one on screen pressed", () => {
   const html = views.switchHtml("board");
   assert.deepEqual([...html.matchAll(/aria-pressed="(\w+)"[^>]*>(\w+)</g)].map((m) => [m[2], m[1]]), [
     ["Queue", "false"],
     ["Milestones", "false"],
     ["Board", "true"],
     ["List", "false"],
+    ["Floor", "false"],
   ]);
   assert.doesNotMatch(html, /role="tab"/, "not tabs: the tab bar holds the tabs, and these are the views inside the Tasks tab");
 });

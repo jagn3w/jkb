@@ -21,4 +21,6 @@ thiserror.workspace = true
 walkdir = "2"
 
 [dev-dependencies]
+# Every statement these tests run is plan-audited (jkb-core `src/plan_audit`): tests only.
+jkb-core = { version = "0.1.0", path = "../jkb-core", features = ["plan-audit"] }
 tempfile = "3"

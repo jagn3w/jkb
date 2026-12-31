@@ -69,11 +69,28 @@ fn on(db: &Db, now: i64) {
         set(c, m, &Actor::operator(), S, Some(settings()), now)
     })
     .unwrap();
+    heard(db, now);
 }
 
 fn off(db: &Db, now: i64) {
     db.write_txn("t", move |c, m| set(c, m, &Actor::operator(), S, None, now))
         .unwrap();
+    heard(db, now);
+}
+
+/// The session heard the operator's notice of the switch at once, as a forwarder's next sweep hands
+/// it over: an undelivered one holds the nudge back
+/// ([`an_undelivered_operator_notice_holds_the_nudge_back`]), and these tests are about the rest.
+fn heard(db: &Db, now: i64) {
+    db.write_txn("t", move |c, _| {
+        c.execute(
+            "UPDATE operator_notices SET state = 'delivered', via = 'socket', delivered_at = ?1, \
+                 lease_until = NULL WHERE state <> 'delivered'",
+            [now],
+        )?;
+        Ok(())
+    })
+    .unwrap();
 }
 
 /// A forwarder sweep of [`BOOT`] at `now`: what is due.
@@ -525,6 +542,45 @@ fn each_busy_fact_alone_holds_the_nudge_back_with_its_reason() {
         assert!(!matches!(d, Decision::Nudge), "{want}: nudged nonetheless");
         assert_eq!(why(&d), want);
     }
+}
+
+/// The operator's notice of a change still on its way holds the nudge back, by its wire id, so the
+/// two never race in one sweep; once delivered it does not reset the idle clock.
+#[test]
+fn an_undelivered_operator_notice_holds_the_nudge_back() {
+    let at = T0 + 30 * MIN;
+    let db = db();
+    start(&db, T0);
+    ready(&db, "task:a", "A");
+    db.write_txn("t", move |c, m| {
+        set(c, m, &Actor::operator(), S, Some(settings()), T0)
+    })
+    .unwrap();
+    let n: i64 = db
+        .read(|c| Ok(c.query_row("SELECT id FROM operator_notices", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(
+        why(&decide_at(&db, at)),
+        format!("notice-{n} is on its way to the session")
+    );
+    // The sweep makes no nudge while the notice waits, and hands the notice over.
+    let swept = sweep(&db, at);
+    assert!(swept.contains(&Ref::Notice(n)), "{swept:?}");
+    assert!(
+        !swept.iter().any(|r| matches!(r, Ref::Nudge(_))),
+        "{swept:?}"
+    );
+    assert!(made(&db).is_empty());
+    db.write_txn("t", move |c, _| {
+        claim_for_socket(c, Ref::Notice(n), BOOT, LEASE, at).map(|_| ())
+    })
+    .unwrap();
+    db.write_txn("t", move |c, m| {
+        report(c, m, Ref::Notice(n), Ok(()), at + 1).map(|_| ())
+    })
+    .unwrap();
+    // Delivered at `at + 1`: still idle since well before it, so the nudge is due now.
+    assert_eq!(decide_at(&db, at + 2), Decision::Nudge);
 }
 
 /// A request waiting on the operator for over an hour, a quiet subagent and a claim nobody works

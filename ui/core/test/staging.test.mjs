@@ -56,3 +56,9 @@ test("a staging branch's CI line: red first, then what CI has not checked, and n
     "0 tasks · 7 commits · CI failed in CI/ui at 222222222222; fast landings paused",
   );
 });
+
+test("a task or branch that shares no history is said so, never counted", () => {
+  assert.equal(formatTaskSummary(staged({ commits: null, unrelated_history: true })), "review · no shared history · reviewed");
+  const branch = { branch: "fleet/old", merged: false, ahead: null, unrelated_history: true, checkout: null, tasks: [] };
+  assert.equal(formatBranchSummary(branch), "0 tasks · shares no history with trunk");
+});

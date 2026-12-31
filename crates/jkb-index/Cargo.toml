@@ -16,4 +16,5 @@ sqlite-vec = "0.1.9"
 thiserror = { workspace = true }
 
 [dev-dependencies]
-jkb-core = { version = "0.1.0", path = "../jkb-core" }
+# `plan-audit`: every statement these tests run is plan-audited (jkb-core `src/plan_audit`).
+jkb-core = { version = "0.1.0", path = "../jkb-core", features = ["plan-audit"] }

@@ -11,6 +11,7 @@ import {
   taskLandTargetOp,
   taskPrFactsOp,
   type ExecView,
+  type Floor,
   type Hold,
   type LandingReason,
   type SessionCard,
@@ -18,6 +19,7 @@ import {
 } from "@jkb/core";
 
 import { Explained } from "../Explained";
+import { WorkFloor } from "../floor/WorkFloor";
 import { EXPLAIN } from "../explain";
 import { useShowFinished } from "../finished";
 import { ShowFinishedButton } from "../ShowFinished";
@@ -582,6 +584,7 @@ export function WorkPage({
   onDecide,
   onTimeline,
   landings,
+  floor,
 }: {
   readonly card: SessionCard | undefined;
   /** What the repository said, given rather than read through main: a render with no window. */
@@ -606,8 +609,12 @@ export function WorkPage({
   readonly onTimeline: (uid: string) => void;
   /** Every open landing of the repository, any session's: who holds its one landing slot. */
   readonly landings?: readonly ExecView[];
+  /** The session's floor, given rather than read through main: a render with no window. */
+  readonly floor?: Floor;
 }): React.JSX.Element {
   const [show, setShow] = useShowFinished();
+  // The floor first, where the window can read it; "Everything as a list" keeps the tree as it was.
+  const [asList, setAsList] = useState<boolean>(floor === undefined && (typeof window === "undefined" || window.jkb?.floor === undefined));
   // A row a link went to, highlighted for a moment.
   const [flash, setFlash] = useState<string | undefined>(undefined);
   const tree = useRef<HTMLDivElement>(null);
@@ -658,9 +665,35 @@ export function WorkPage({
       ? undefined
       : (card.holds.find((h) => h.uid === selected) ?? card.holds.flatMap((h) => [...h.waits_on, ...(h.blocks ?? [])]).find((t) => t.uid === selected));
   const empty = frame.open.length === 0 && frame.stranded.length === 0 && frame.untargeted.groups.length === 0 && frame.untargeted.finished.length === 0 && frame.history.length === 0;
+  const viewSwitch = (
+    <p className="work-view-switch" role="group" aria-label="How to show this session's work">
+      <button type="button" className="bar-button" aria-pressed={!asList} data-active={!asList || undefined} onClick={() => setAsList(false)} aria-description={EXPLAIN.floor.floorView}>
+        Floor
+      </button>
+      <button type="button" className="bar-button" aria-pressed={asList} data-active={asList || undefined} onClick={() => setAsList(true)} aria-description={EXPLAIN.floor.list}>
+        Everything as a list
+      </button>
+    </p>
+  );
+  if (!asList)
+    return (
+      <div className="work-page" data-detail={held !== undefined || undefined}>
+        <div className="work-tree" ref={tree}>
+          {viewSwitch}
+          <WorkFloor
+            ask={{ session: card.summary.session }}
+            {...(floor === undefined ? {} : { given: floor })}
+            onOpen={onSelect}
+            emptyText="None of this session's work is open in a lane: it holds no task, and none of its agents is on one."
+          />
+        </div>
+        {held !== undefined && <TaskDetailView key={held.uid} hold={held} onDesign={onDesign} onDecide={onDecide} onTimeline={onTimeline} />}
+      </div>
+    );
   return (
     <div className="work-page" data-detail={held !== undefined || undefined}>
       <div className="work-tree" ref={tree}>
+        {(floor !== undefined || (typeof window !== "undefined" && window.jkb?.floor !== undefined)) && viewSwitch}
         {(finishedRows.length > 0 || show) && (
           <p className="work-finished-bar">
             <ShowFinishedButton

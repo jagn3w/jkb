@@ -84,6 +84,7 @@ fn results(refs: Vec<Ref>) -> Vec<i64> {
             Ref::Request(id) => panic!("no operator request is sent here, but send-{id} is due"),
             Ref::Chain(id) => panic!("no chain is filed here, but exec-chain-{id} is due"),
             Ref::Nudge(id) => panic!("no session is switched on here, but nudge-{id} is due"),
+            Ref::Notice(id) => panic!("the operator changed nothing here, but notice-{id} is due"),
         })
         .collect()
 }

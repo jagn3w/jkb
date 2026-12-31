@@ -360,6 +360,7 @@ pub fn latest_with_branch(conn: &Connection, task: ItemId) -> Result<Option<Tran
 pub fn land_target(conn: &Connection, task: ItemId) -> Result<Option<String>> {
     use jkb_fsm::Event as _;
     let abandoned = TaskEvent::Abandon.name();
+    let cleared = CLEAR_TARGET;
     let undone = undone_txns(conn, task)?;
     let mut out = None;
     for row in history(conn, task)?.into_iter().rev() {
@@ -371,7 +372,7 @@ pub fn land_target(conn: &Connection, task: ItemId) -> Result<Option<String>> {
         // again — and a staging branch is spent when nothing is landing on it, so leaving a
         // stale target kept an abandoned task rendering as live work on a batch long after it
         // was dropped (design D36.3). Re-working the task records a fresh target and recovers.
-        if row.event == abandoned {
+        if row.event == abandoned || row.event == cleared {
             break;
         }
         if let Some(onto) = row.labels.onto {
@@ -402,7 +403,8 @@ pub fn land_target_many(
         .query_map(
             params![
                 crate::sql::json_ids(tasks.iter().map(|t| t.get())),
-                TaskEvent::Abandon.name()
+                TaskEvent::Abandon.name(),
+                CLEAR_TARGET
             ],
             |r| Ok((ItemId::new(r.get(0)?), r.get::<_, Option<String>>(1)?)),
         )?
@@ -413,17 +415,18 @@ pub fn land_target_many(
         .collect())
 }
 
-/// [`land_target_many`]'s statement: `?1` the task ids as a JSON array, `?2` the abandon event.
+/// [`land_target_many`]'s statement: `?1` the task ids as a JSON array, `?2` the abandon event, `?3`
+/// [`CLEAR_TARGET`].
 ///
 /// `SQLite` takes a bare column of a `max()` aggregate from the row holding the maximum. A row whose
 /// transaction was undone does not answer ([`land_target`]); `session.summary` runs this on every
 /// read, so the undone test must stay an index lookup (`undo::undone_sql`).
 pub(crate) fn land_target_many_sql() -> String {
     format!(
-        "SELECT t.item_id, CASE WHEN t.event = ?2 THEN NULL ELSE t.onto END, max(t.id)
+        "SELECT t.item_id, CASE WHEN t.event IN (?2, ?3) THEN NULL ELSE t.onto END, max(t.id)
            FROM task_transitions t
           WHERE t.item_id IN (SELECT value FROM json_each(?1))
-            AND (t.event = ?2 OR t.onto IS NOT NULL)
+            AND (t.event IN (?2, ?3) OR t.onto IS NOT NULL)
             AND NOT {}
           GROUP BY t.item_id",
         // Qualified: `changelog` has a `txn_id` of its own, which a bare name inside the
@@ -509,6 +512,63 @@ pub fn set_land_target(
     };
     note(conn, meta, task, &facts, &labels)?;
     Ok(previous)
+}
+
+/// The event of [`clear_land_target`]'s row: like an abandon, it ends [`land_target`]'s answer, so the
+/// task lands nowhere until a new target is recorded.
+pub const CLEAR_TARGET: &str = "clear_target";
+
+/// Record that `task`'s work lands **nowhere** now: the inverse of [`set_land_target`], written as a
+/// bookkeeping row of its own event ([`CLEAR_TARGET`]) that ends [`land_target`]'s answer the way an
+/// abandon does. What `staging.retire` writes for a task on a branch that shares no history with
+/// trunk, where no landing can go. It changes no status and no claim. Answers the target recorded
+/// before, `None` when there was none (and then writes nothing).
+///
+/// **Undoable**, as [`set_land_target`] is: it logs the task's `updated_at`, and once that
+/// transaction is reverted [`land_target`] skips this row by its `txn_id`, so the earlier target
+/// answers again.
+///
+/// # Errors
+/// [`TypeError::NotFound`] for no such item; a database error.
+pub fn clear_land_target(
+    conn: &Connection,
+    meta: &WriteMeta,
+    task: ItemId,
+) -> Result<Option<String>> {
+    let Some(previous) = land_target(conn, task)? else {
+        return Ok(None);
+    };
+    let facts = crate::task::observe(&crate::Conn::of(conn, meta), task)?;
+    let before: String = conn
+        .prepare_cached("SELECT updated_at FROM items WHERE id = ?1")?
+        .query_row([task.get()], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| Error::Types(TypeError::NotFound(format!("item {task}"))))?;
+    let after: String = conn
+        .prepare_cached(
+            "UPDATE items SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+              WHERE id = ?1 RETURNING updated_at",
+        )?
+        .query_row([task.get()], |r| r.get(0))?;
+    crate::changelog::append(
+        conn,
+        meta,
+        crate::changelog::Op::Update,
+        crate::changelog::Entity::ITEMS,
+        &task.get().to_string(),
+        Some(&json!({ "updated_at": before })),
+        Some(&json!({ "updated_at": after })),
+    )?;
+    append(
+        conn,
+        meta,
+        task,
+        &facts,
+        CLEAR_TARGET,
+        &Labels::default(),
+        false,
+    )?;
+    Ok(Some(previous))
 }
 
 /// The newest pull request each of `tasks`' histories records ([`TransitionRow`]'s `pr_number`, on
@@ -1736,6 +1796,52 @@ mod tests {
         db.write_txn("test", crate::undo::undo_last)
             .expect("undo the first");
         assert_eq!(both(&db), (None, None));
+    }
+
+    /// A cleared land target answers none, in both readers, and `jkb undo` brings the earlier one
+    /// back. Clearing a task with none writes nothing.
+    #[test]
+    fn a_cleared_land_target_answers_none_and_is_undone() {
+        use super::{clear_land_target, land_target, land_target_many, set_land_target};
+        let db = db();
+        let id = a_task(&db);
+        let both = move |db: &Db| {
+            db.read(move |conn| {
+                Ok((
+                    land_target(conn, id)?,
+                    land_target_many(conn, &[id])?.remove(&id),
+                ))
+            })
+            .expect("read")
+        };
+        let none = db
+            .write_txn("test", move |conn, meta| clear_land_target(conn, meta, id))
+            .expect("clear nothing");
+        assert_eq!(none, None);
+        assert!(db
+            .read(move |conn| history(conn, id))
+            .expect("history")
+            .is_empty());
+        db.write_txn("test", move |conn, meta| {
+            set_land_target(conn, meta, id, "fleet/old")
+        })
+        .expect("pick");
+        let before = status_and_claim(&db, id);
+        let cleared = db
+            .write_txn("test", move |conn, meta| clear_land_target(conn, meta, id))
+            .expect("clear");
+        assert_eq!(cleared.as_deref(), Some("fleet/old"));
+        assert_eq!(both(&db), (None, None));
+        assert_eq!(
+            status_and_claim(&db, id),
+            before,
+            "no status or claim moved"
+        );
+        db.write_txn("test", crate::undo::undo_last).expect("undo");
+        assert_eq!(
+            both(&db),
+            (Some("fleet/old".to_owned()), Some("fleet/old".to_owned()))
+        );
     }
 
     /// A finished task takes no land target, and a malformed name is refused before anything is

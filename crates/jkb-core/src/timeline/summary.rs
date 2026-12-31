@@ -330,6 +330,13 @@ pub struct Hold {
     /// How many review rounds are recorded for it. Absent when none, and from an older daemon.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub review_rounds: usize,
+    /// Why only the operator may approve or send back its design, while it waits in `design_review`
+    /// ([`wf::Current::operator_only`]: declared kinds, `undeclared`, a derived `reversal`, `revisit`):
+    /// the kind names, in [`crate::workflow::decisions::Reason`] order (security, cost, reversal, flagged,
+    /// revisit, undeclared). Empty in any other phase, when the strategy decides alone, and from an
+    /// older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_only: Vec<String>,
     /// The group the Work view draws it in, decided here once ([`group_key`]): `lead:<uid>` from its
     /// one `swarm-lead=` facet, else `branch:<branch>` from its one `branch=` facet, else
     /// `task:<uid>`. Empty from an older daemon, whose client derives it the same way.
@@ -1329,6 +1336,15 @@ fn hold_and_current(
             _ => None,
         }
     };
+    // Read from the history `current` already holds: no statement of its own.
+    let operator_only = match &current {
+        Some(cur) if cur.phase == crate::workflow::Phase::DesignReview => cur
+            .operator_only()
+            .iter()
+            .map(|r| r.as_str().to_owned())
+            .collect(),
+        _ => Vec::new(),
+    };
     let hold = Hold {
         group: group_key(&meta.uid, lead.as_deref(), branch.as_deref()),
         group_agents,
@@ -1357,6 +1373,7 @@ fn hold_and_current(
         waits_on,
         waits_since_ms,
         review_rounds,
+        operator_only,
         work: None,
         grant: None,
     };

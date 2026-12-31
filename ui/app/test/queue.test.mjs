@@ -491,7 +491,10 @@ test("one Show finished button, in the Tasks header for every view; the filter b
   assert.match(tab, /<ShowFinishedButton view=\{mode\} shown=\{showFinished\}/);
   // The same place in all four views: straight after the Repository picker, before anything drawn
   // only in some views (review r1: after the Queue's own pickers, it moved between views).
-  const header = tab.slice(tab.indexOf('<header className="design-bar queue-bar">'), tab.indexOf("<ShowFinishedButton"));
+  // The Floor view alone draws no button: it shows finished work as counts, never as rows to show.
+  const header = tab
+    .slice(tab.indexOf('<header className="design-bar queue-bar">'), tab.indexOf("<ShowFinishedButton"))
+    .replace(/\{mode !== "floor" && $/, "");
   assert.match(header, /<ViewSwitch[^\n]*\/>\s*<label className="picker">[\s\S]*aria-label="Repository"[\s\S]*<\/select>\s*<\/label>\s*(\{\/\*[\s\S]*?\*\/\}\s*)?$/, "straight after the Repository picker");
   assert.doesNotMatch(header, /mode ===|mode !==/, "nothing before it is drawn in only some views");
   const bar = read("queue", "FilterBar.tsx");

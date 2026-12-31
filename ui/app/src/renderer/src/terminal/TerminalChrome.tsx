@@ -1,9 +1,14 @@
 //! The small pieces the Shells tab and the Sessions pane share: where a terminal runs (fixed when it
-//! opens, D53.10), how it stands, and its Restart.
+//! opens, D53.10), how it stands, its Restart, and its find row.
+
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { targetLabel, type TerminalTarget } from "../../../shared/terminal";
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
+import { FindBar } from "../find/FindBar";
+import { TERMINAL_FIND_EVENT } from "../find/FindProvider";
+import type { TerminalSession } from "./session";
 import { mayBeLive, statusLabel, type TerminalEntry } from "./state";
 import { useTerminals } from "./TerminalProvider";
 
@@ -75,5 +80,84 @@ export function TerminalFacts({ entry }: { readonly entry: TerminalEntry }): Rea
         </button>
       )}
     </span>
+  );
+}
+
+/**
+ * A terminal's find row (the shell design, "Find is one bar in the top bar, over what the tab shows"):
+ * the find bar in its terminal mode, searching the terminal's output and scrollback. Opened by the
+ * find key while the terminal has the focus (⌘F on macOS, Ctrl+Shift+F elsewhere, so Ctrl+F stays the
+ * shell's), which the window's find sends here as an event. Drawn over the terminal's top right, never
+ * as a row that would resize it: a resize resizes the program's terminal and reflows its screen.
+ */
+export function TerminalFind({ session, frame }: { readonly session: TerminalSession; readonly frame: React.RefObject<HTMLDivElement | null> }): React.JSX.Element | null {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [matchCase, setMatchCase] = useState(false);
+  const [found, setFound] = useState<boolean | undefined>(undefined);
+  const field = useRef<HTMLInputElement>(null);
+  /** How many times the row was opened: each one focuses its field, once the row has rendered. */
+  const [opened, setOpened] = useState(0);
+
+  useEffect(() => {
+    if (opened === 0) return;
+    field.current?.focus();
+    field.current?.select();
+  }, [opened]);
+
+  useEffect(() => {
+    const el = frame.current;
+    if (el === null) return undefined;
+    const onFind = (): void => {
+      setOpen(true);
+      setOpened((n) => n + 1);
+    };
+    el.addEventListener(TERMINAL_FIND_EVENT, onFind);
+    return () => el.removeEventListener(TERMINAL_FIND_EVENT, onFind);
+  }, [frame]);
+
+  const find = useCallback(
+    (dir: 1 | -1): void => {
+      setFound(query === "" ? undefined : session.find(query, { caseSensitive: matchCase, dir }));
+    },
+    [session, query, matchCase],
+  );
+
+  // Typing finds as it goes, growing the match in place; Enter and the buttons move on.
+  useEffect(() => {
+    if (open) setFound(query === "" ? undefined : session.find(query, { caseSensitive: matchCase, dir: 1, incremental: true }));
+  }, [open, query, matchCase, session]);
+
+  const close = (): void => {
+    setOpen(false);
+    setFound(undefined);
+    session.endFind();
+    session.focus();
+  };
+
+  if (!open) return null;
+  return (
+    <div className="terminal-find">
+      <FindBar
+        result={{ mode: "terminal", found }}
+        query={query}
+        onQuery={setQuery}
+        matchCase={matchCase}
+        onMatchCase={setMatchCase}
+        onPrev={() => find(-1)}
+        onNext={() => find(1)}
+        onClose={close}
+        fieldRef={field}
+        onFieldKey={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            find(e.shiftKey ? -1 : 1);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            close();
+          }
+        }}
+      />
+    </div>
   );
 }

@@ -62,6 +62,7 @@ import { DaemonClient } from "./daemon";
 import { DesignFeeds } from "./designFeeds";
 import { DropSweeper, dropInto } from "./drops";
 import { ExecFeed } from "./execFeed";
+import { FloorFeed, floorAsk } from "./floorFeed";
 import { PreviewPrefetcher } from "./execPrefetch";
 import { ExecRunner, bootId, machineBase, machineDiff, machineFindProgram, machinePin, machinePinCommit, readFullLog, readProgramFile } from "./execRun";
 import { SessionSweeper } from "./sessionSweep";
@@ -342,8 +343,19 @@ const execFeed = new ExecFeed(
   { log: (message) => process.stderr.write(`code-factory: ${message}\n`) },
 );
 
+/** The Work floor: one fetcher for each window, at most one read each 5 s for each distinct ask. */
+const floorFeed = new FloorFeed(
+  (request, options) => daemon.op(request, options),
+  (owner, event) => {
+    const contents = webContents.fromId(owner);
+    if (contents !== undefined && !contents.isDestroyed()) contents.send(BRIDGE_CHANNELS.floorEvent, event);
+  },
+  { log: (message) => process.stderr.write(`code-factory: ${message}\n`) },
+);
+
 /** Every feed a window can hold, ended together when it closes or reloads. */
 function closeFeeds(owner?: number): void {
+  floorFeed.closeAll(owner);
   designFeeds.closeAll(owner);
   notifyFeed.closeAll(owner);
   execFeed.closeAll(owner);
@@ -519,6 +531,18 @@ function registerBridge(): void {
   });
   ipcMain.on(BRIDGE_CHANNELS.notifyUnsubscribe, (event) => {
     if (isTrusted(event)) notifyFeed.leave(event.sender.id);
+  });
+  // The Work floor: a window watches an ask (which repositories, which session) and says whether it
+  // is on screen; main's one fetcher for it does the reading.
+  ipcMain.handle(BRIDGE_CHANNELS.floorWatch, (event, ask: unknown) => {
+    assertTrusted(event);
+    return floorFeed.watch(event.sender.id, floorAsk(ask));
+  });
+  ipcMain.on(BRIDGE_CHANNELS.floorUnwatch, (event, key: unknown) => {
+    if (isTrusted(event) && typeof key === "string") floorFeed.unwatch(event.sender.id, key);
+  });
+  ipcMain.on(BRIDGE_CHANNELS.floorVisible, (event, visible: unknown) => {
+    if (isTrusted(event) && typeof visible === "boolean") floorFeed.visible(event.sender.id, visible);
   });
   ipcMain.handle(BRIDGE_CHANNELS.sessionsPlace, (event, cwd: unknown) => {
     assertTrusted(event);

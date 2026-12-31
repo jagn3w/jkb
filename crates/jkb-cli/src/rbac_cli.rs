@@ -169,6 +169,9 @@ pub enum WorkflowCmd {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Every design waiting on you, in any session or none, newest submission first: when it was
+    /// submitted, the task, why only you may decide it, and the session it came from.
+    Waiting,
     /// Revisit the newest design approval of a task approved without you (operator): before anything
     /// is built it goes back to design review for you; after, a change task is filed against it.
     Revisit {
@@ -247,6 +250,15 @@ pub enum AttestCmd {
     /// putting it on the command), register the session's inbox at its start, record a subagent's
     /// start, and hand the session the results of run requests it filed as context. Always exits 0; failures go to `~/.jkb/logs/attest-hook.log`.
     Hook,
+    /// The transcript sampler, for the Work floor: every 15 s, stat the live sessions' transcripts
+    /// (size and modification time only, never a line of them) and report those whose growing or
+    /// quiet state changed, with a heartbeat a minute while one grows. Runs where the transcripts
+    /// are, with the container credential; the dev container starts it.
+    Pulse {
+        /// Sample once and exit.
+        #[arg(long)]
+        once: bool,
+    },
 }
 
 /// The caller's own scratch directory, created: a subagent's under `agents/` of the shared `TMPDIR`
@@ -636,6 +648,21 @@ pub fn workflow(b: &dyn Backend, cmd: WorkflowCmd, json_out: bool) -> Result<()>
             });
             Ok(())
         }
+        WorkflowCmd::Waiting => {
+            let designs = match call(b, Request::WorkflowWaiting {})? {
+                Response::Waiting { designs } => designs,
+                other => return unexpected("workflow.waiting", &other),
+            };
+            print(json_out, &json!({ "designs": designs }), || {
+                if designs.is_empty() {
+                    println!("No designs are waiting for you.");
+                }
+                for d in &designs {
+                    println!("{}", waiting_line(d));
+                }
+            });
+            Ok(())
+        }
         WorkflowCmd::Revisit { uid, note } => {
             let newest = approvals(b, None, Some(uid.clone()), Some(1))?;
             let Some(a) = newest.first() else {
@@ -915,6 +942,19 @@ fn approvals(
         Response::Approvals { approvals } => Ok(approvals),
         other => unexpected("workflow.approvals", &other),
     }
+}
+
+/// One design waiting on you as `jkb workflow waiting` prints it:
+/// `<submitted_at>  <uid>  <title>  [<kinds>]  session <id|->`.
+fn waiting_line(d: &jkb_core::workflow::approvals::WaitingDesign) -> String {
+    format!(
+        "{}  {}  {}  [{}]  session {}",
+        d.submitted_at,
+        d.task.uid,
+        d.task.title,
+        d.operator_only.join(","),
+        d.session.as_deref().unwrap_or("-")
+    )
 }
 
 /// Unchanged runs longer than this fold to one line in a printed diff.
@@ -1650,7 +1690,23 @@ fn command_digest(command: &str) -> String {
 /// `jkb attest hook`. Never fails: every failure is logged, and the tool call proceeds without a
 /// ticket — which its `jkb` calls then refuse. Failing closed is the daemon's job, not the hook's.
 pub fn attest(cmd: &AttestCmd) {
-    let AttestCmd::Hook = cmd;
+    match cmd {
+        AttestCmd::Hook => hook(),
+        AttestCmd::Pulse { once } => pulse(*once),
+    }
+}
+
+/// `jkb attest pulse`: the transcript sampler, run where the harness's transcripts are.
+fn pulse(once: bool) {
+    use crate::harness::claude_code::pulse::run_cli; // harness-leak: the sampler is this harness's
+    if let Err(e) = run_cli(once) {
+        eprintln!("jkb attest pulse: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+/// `jkb attest hook`.
+fn hook() {
     let mut raw = String::new();
     if let Err(e) = std::io::stdin().read_to_string(&mut raw) {
         log_failure(&format!("reading the payload: {e}"));

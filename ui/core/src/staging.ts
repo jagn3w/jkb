@@ -32,8 +32,16 @@ export interface StagedTask {
    * string, so `if (t.dirty)` reads `"no"` as dirty.
    */
   readonly dirty: Fact;
-  /** Commits the session branch has that the staging branch does not. */
-  readonly commits: number;
+  /**
+   * Commits the session branch has that the staging branch does not; `null` when the two share no
+   * history ({@link StagedTask.unrelated_history}), where a count would be the branch's whole old history.
+   */
+  readonly commits: number | null;
+  /**
+   * The task's branch shares no history with the staging branch: it was cut before the history was
+   * rewritten, and nothing on it can land. Absent from a CLI that predates it.
+   */
+  readonly unrelated_history?: boolean;
   /** The branch HEAD a review ran against. */
   readonly reviewed: string | null;
   /**
@@ -92,8 +100,10 @@ export interface StagingCi {
 export interface StagingBranch {
   readonly branch: string;
   readonly merged: boolean;
-  /** Commits it has that trunk does not. */
-  readonly ahead: number;
+  /** Commits it has that trunk does not; `null` when it shares no history with trunk. */
+  readonly ahead: number | null;
+  /** It shares no history with trunk. Absent from a CLI that predates it. */
+  readonly unrelated_history?: boolean;
   readonly checkout: string | null;
   readonly tasks: readonly StagedTask[];
   readonly ci?: StagingCi | null;
@@ -116,7 +126,7 @@ export function formatBranchCi(b: StagingBranch): string | null {
 
 /** The dim text beside a staging branch: `3 tasks · 7 commits · merged`. */
 export function formatBranchSummary(b: StagingBranch): string {
-  const parts = [plural(b.tasks.length, "task"), plural(b.ahead, "commit")];
+  const parts = [plural(b.tasks.length, "task"), b.ahead === null ? "shares no history with trunk" : plural(b.ahead, "commit")];
   if (b.merged) parts.push("merged");
   const ci = formatBranchCi(b);
   if (ci !== null) parts.push(ci);
@@ -132,7 +142,8 @@ export function formatBranchSummary(b: StagingBranch): string {
  */
 export function formatTaskSummary(t: StagedTask): string {
   const parts: string[] = [t.state];
-  if (t.commits > 0) parts.push(plural(t.commits, "commit"));
+  if (t.commits === null) parts.push("no shared history");
+  else if (t.commits > 0) parts.push(plural(t.commits, "commit"));
   if (t.dirty === "yes") parts.push("uncommitted");
   else if (t.dirty === "unknown") parts.push("unreadable checkout");
   if (t.open_must_fix > 0) parts.push(`${t.open_must_fix} must-fix open`);

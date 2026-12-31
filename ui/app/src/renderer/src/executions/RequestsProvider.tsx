@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 
 import type { ExecView } from "@jkb/core";
 
-import { cuesForEnds, runningAfter, sfx } from "../sound/sfx";
+import { cuesForEnds, openAfter, sfx } from "../sound/sfx";
 import { OPENED_KEY, parseOpened, unseenFailure, withOpened, type Opened } from "./opened";
 import { history, historyFull, listAll } from "./queue";
 import { enoughFinished, pendingBySession } from "./shown";
@@ -83,9 +83,9 @@ export function RequestsProvider({ children }: { readonly children: React.ReactN
   // Read in an effect: the bridge and storage are never reached during render.
   const [opened, setOpened] = useState<Opened>({ since: Number.POSITIVE_INFINITY, ids: [] });
   const reads = useRef(0);
-  // The ids running at the last read (`undefined` before the first): a request among them that has
-  // ended since is a run that just finished, once, and sounds (sound/sfx.ts).
-  const wasRunning = useRef<ReadonlySet<string> | undefined>(undefined);
+  // The ids pending or running at the last read (`undefined` before the first): a request among them
+  // that has ended since is a run that just finished, once, and sounds (sound/sfx.ts).
+  const wasOpen = useRef<ReadonlySet<string> | undefined>(undefined);
 
   const reload = useCallback(async () => {
     const mine = ++reads.current;
@@ -101,8 +101,8 @@ export function RequestsProvider({ children }: { readonly children: React.ReactN
       return;
     }
     setFailed(undefined);
-    for (const cue of cuesForEnds(wasRunning.current, all.value.requests)) sfx.play(cue);
-    wasRunning.current = runningAfter(running.value.requests, all.value.requests);
+    for (const cue of cuesForEnds(wasOpen.current, all.value.requests)) sfx.play(cue);
+    wasOpen.current = openAfter({ pending: pending.value.requests, running: running.value.requests, all: all.value.requests });
     setOpen([...pending.value.requests, ...running.value.requests]);
     setOpenCut(pending.value.cut || running.value.cut);
     setEnded(history(all.value.requests));

@@ -1188,6 +1188,15 @@ pub(super) fn not_a_step(row: &ExecRow, verb: &str) -> Result<()> {
 /// Refuse moving chain step `row` out of `pending` unless it is its turn: its chain approved, it the
 /// lowest step still pending, and the step before it finished with exit status 0. Nothing for a
 /// request outside a chain.
+///
+/// A begin or refuse for a step of a chain still `pending` means the client that sent it predates
+/// chains, so that refusal tells the operator to update the app: a chain-aware client never sends
+/// one, because its `prepare` and `previewNow` (`ui/app/src/main/execRun.ts`) stop at a chain step
+/// first, and its sequencer begins a step only after `exec.chain.approve` succeeded. The ui test "a
+/// chain's step is no request of its own: preview, prefetch, re-check, the pin check and Run name
+/// the chain, and refuse nothing" (`ui/app/test/exec.test.mjs`) pins that rule. No such inference
+/// holds for a chain declined, expired, stopped or withdrawn: a chain-aware client reaches those
+/// through a race with an answer given elsewhere.
 pub(super) fn check_turn(conn: &Connection, row: &ExecRow, verb: &str) -> Result<()> {
     let Some(link) = row.chain else {
         return Ok(());
@@ -1195,6 +1204,15 @@ pub(super) fn check_turn(conn: &Connection, row: &ExecRow, verb: &str) -> Result
     let state: String = conn
         .prepare_cached("SELECT state FROM exec_chains WHERE id = ?1")?
         .query_row([link.id], |r| r.get(0))?;
+    if state == ChainState::Pending.as_str() {
+        return Err(stale(format!(
+            "cannot {verb} {}: its chain {} is pending, not approved. One Run on the chain's card \
+             approves the whole chain. A Code Factory that shows this step as its own card is older \
+             than chains: update it (jkb > Update from main...), then Run the chain's card.",
+            row.wire_id(),
+            wire_id(link.id)
+        )));
+    }
     if state != ChainState::Approved.as_str() {
         return Err(stale(format!(
             "cannot {verb} {}: its chain {} is {state}, not approved — one Run approves the whole \

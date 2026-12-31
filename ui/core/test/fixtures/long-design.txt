@@ -1,0 +1,216 @@
+Design (revised; it replaces every earlier Design section above):
+
+Operator feedback answered (revision 3): "Make the push the only trust boundary: the pre-push hook scans exactly what git's pre-push stdin and the server's ls-remote say is being published, with no --ref or other caller-supplied range. The land-time scan stays only as an advisory early warning, never named a guarantee, and no refusal an agent can see names the denylist entry number." And the principle: never take an argument the Mac's jkb cannot verify itself (an agent checkout, a queue's claim); no untrusted input on the publishing path.
+
+What changes from revision 2:
+- `--ref` is gone. `jkb scrub pre-push` takes no range, branch, checkout or tip from its caller. Its only inputs are the two arguments git gives a pre-push hook, the ref lines git writes on its stdin, and the server's own `ls-remote` answer.
+- `jkb scrub scan` is gone, and with it every free-form range on the host. The operator's by-hand diagnostic is `git push --dry-run`, which goes through the same hook.
+- The land-time scan is advisory. It is an early stop that saves history surgery. It is not a guarantee, and no record calls it one.
+- No output an agent can see names a denylist entry number. That covers the push hook too, because run-request output reaches agents through `~/.jkb/logs`.
+
+What still holds from revisions 1 and 2:
+- the scanner is compiled into the jkb binary;
+- it reads a throwaway view repository;
+- attributes are neutralized;
+- every new commit's added lines, new paths and message are scanned, as well as each tip's tree;
+- a missing or empty denylist is a refusal;
+- no matched value is ever printed.
+
+SUMMARY
+- THE TRUST BOUNDARY IS THE PUSH, AND ONLY THE PUSH. `scripts/hooks/pre-push` always runs `jkb scrub pre-push "$1" "$2"` with git's stdin. It refuses the push on any finding and on any doubt.
+- The land-time scan (`staging.land` admission, for repositories the operator switches on) is an advisory early warning. Its output to agents says "a denylist entry matched", with no number.
+- `crates/jkb-land-trust`, `crates/jkb-land`, `crates/jkb-land-host` and `scripts/merge-queue.sh` get no hunks.
+
+1. THE PUSH: WHAT IS SCANNED, AND WHERE EACH INPUT COMES FROM
+Every input is git's own or the server's. None is the caller's.
+- Remote name and URL: `$1` and `$2`, which git passes to the hook. The URL is the one git is pushing to, `pushurl` included.
+- Ref lines: `<local ref> <local oid> <remote ref> <remote oid>`, from git's pre-push stdin. They are exactly what this push sends. The hook reads them once into a 0600 temporary file and hands that file to jkb as stdin.
+- What the remote already has (E):
+  - each line's non-zero `remote_oid` that is present locally;
+  - every oid that `git ls-remote --heads --tags --refs -- <url>` prints and that is present locally.
+  - Local `refs/remotes/*` are never read: the container writes `.git/refs`.
+  - If `ls-remote` fails, the scan over-scans back to the roots and says so. It never under-scans.
+  - `ls-remote` runs through gitrepo's scrubbed, hooks-off git with `-c protocol.allow=never` and `protocol.{https,ssh,file}.allow=always`. It reaches only the server the push itself is about to reach, and git's `ext::` transport is never allowed.
+- New commits (C): `rev-list <tips> ^E`, run with replace objects off.
+- Per ref line:
+  - A deletion is skipped.
+  - An annotated tag, a tree or a blob is refused: "the scan does not read a tag's message".
+- Scans: `--tree <tip>` once per distinct tip, and `--diffs @C --messages @C` when C is not empty, in the view (section 3).
+- Which repository is pushing: the hook's cwd, which git sets to the worktree top. The common dir is asked once there with selection scrubbed. If git exported `GIT_DIR` to the hook, the answer must agree with it, or the push is refused. A push from a bare repository is refused, as the scanner needs a worktree. No path comes from an argument.
+- Why the command needs no verification of its caller: `jkb scrub pre-push` is a filter, not a credential. Its verdict is its exit status to the hook that git runs inside the push. Nothing records it, nothing reads it later, and nothing grants anything on it. Someone who runs it by hand with forged stdin learns only how forged content would scan. A forged pass publishes nothing, because the real push runs the hook again on git's real lines.
+- Output on success: `jkb scrub: scanned <n> new commit(s) and <m> tree(s) for personal identifiers: none found`.
+- Output on findings: the findings, with every value-rule kind printed as `a denylist entry`. That covers `denylist entry #<n>`, `git user.name` and `git user.email`. Paths are redacted as today, and no absolute path under `$HOME` is printed.
+- Exit codes: 1 for findings, 2 when the scan could not run. Both refuse.
+
+2. HOW A HOST RUN-REQUEST PUSH IS COVERED
+- A run request that pushes is a `git push` argv. `ui/app/src/main/execRun.ts` spawns `request.argv` as written, or its host launcher followed by those arguments (about lines 834-850), and adds no `-c`.
+- So git itself runs `<git-common-dir>/hooks/pre-push`, or the global chainer that dispatches to it, with git's own stdin.
+- The coordinator's habit before each push (the separate `scrub-scan.sh` run request) is no longer needed once the operator has confirmed the hook on the host. A pre-flight check is `git push --dry-run origin <branch>`, filed as a run request. Measured on git 2.51.1 (revision 1): pre-push runs on `--dry-run`.
+- Paths that skip the hook: `--no-verify`, `-c core.hooksPath=…` and config injected through the environment. Each is visible in the argv or environment the operator approves. Two FOLLOW-UPs carry over unchanged:
+  - Code Factory marks a hook-skipping push run request in its review;
+  - a container that replaces `.git` wholesale can replace the hook (inherited from the agents-and-roles record).
+- jkb's own hooks-off git cannot push. `SAFE_SUBCOMMANDS` in `gitrepo.rs` has no `push`, and a new test keeps it that way.
+- Pushes from the container, Contribute's included, are refused, because the container has no denylist (FOLLOW-UP: route Contribute's push through a host run request).
+
+3. THE VIEW (kept from revision 2)
+- `scrub::View::open` takes these steps:
+  - it resolves the common dir as in section 1, and the repository's config is audited first (`audit_repo_config`);
+  - it creates a 0700 directory under the host user's temp dir;
+  - it runs `git init -q --template=` there;
+  - it writes `objects/info/alternates` naming `<common>/objects`;
+  - it writes the embedded scanner there, mode 0500.
+- Only full oids reach the view, which has no refs.
+- What the view neutralizes:
+  - the repository's `info/attributes`, grafts, replace refs, config, hooks and fsmonitor;
+  - worktree `.gitattributes`.
+- A committed `.gitattributes` is neutralized by the scanner's `--attr-source=<empty tree>` and `-c core.attributesFile=/dev/null`.
+- The scanner's environment:
+  - `GIT_NO_REPLACE_OBJECTS=1` and `GIT_NO_LAZY_FETCH=1`;
+  - `JKB_SCRUB_DENYLIST="$HOME/.jkb/scrub-denylist"`, forced over any inherited value. An unset or relative `HOME` refuses.
+- A shallow or partial repository makes git error, so the scan exits 2 and the push is refused.
+- The scanner runs as `/bin/bash <view>/scan.sh`. It is the copy compiled into the binary, never the checkout's.
+- The allow file is the pushed tip's `scripts/scrub-scan.allow`, read as a blob into the view, with a notice when C changes it. It exempts structural kinds only, never values.
+
+4. THE LAND-TIME SCAN: ADVISORY
+- What it is: for a repository the operator switched on (`jkb repo scrub <repo> --on`, an operator-only `repo.scrub` op, metadata `scrub_on_land`, default off), `staging.land` admission runs `scrub::landing_scan` before its write transaction. It scans `head ^onto` (`--diffs` and `--messages`), and on a finding it refuses the landing. It follows the `ci_poll::CiPoll` seam: `jkb_api::scrub::LandScan`, installed by `jkb serve` with `LocalBackend::with_land_scan`.
+- Why it is not a guarantee, which is why it is advisory:
+  - `onto` is read from the repository's refs, which the container writes. A planted staging ref equal to the head makes the range empty.
+  - A hostile land runner can move staging to content other than the gated head.
+  - A merge-queue run request outside `staging.land` is never scanned at land.
+  - The push scan catches all three, and it is the only scan any record calls a guarantee.
+- What it verifies itself, under the principle:
+  - The repository path comes from the daemon's own repo record (`protected::resolve_repo`), never the request.
+  - `head` is the oid admission already requires a clean review round for.
+  - Only `onto` is unverifiable. That is stated in the record, and it is why nothing relies on this scan.
+- What agents see:
+  - findings: "`staging.land` refused: a denylist entry matched in what this landing brings (<n> finding(s); values are not printed). This scan is an early warning: the push scan is the guarantee." Then the finding lines, with value kinds printed as `a denylist entry`, then "rewrite the commits that add it, then ask again";
+  - a scan that cannot run: "`staging.land` refused: the personal-identifier scan of <repo> could not run: <reason>".
+- The operator-only view: none is built. The daemon log is under `~/.jkb/logs`, which the container mounts, so it gets the same unnumbered line. To see the entry number, the operator runs main's `scripts/scrub-scan.sh` by hand in their own terminal, which prints numbers as today. A daemon op that returns numbered findings to the operator role only was rejected for this task: it adds an op and an in-memory store, and is not needed to act on a finding.
+- Is it worth its host cost? Yes, keep it.
+  - Cost: a few seconds per landing on the host, off the writer thread, bounded at 300 s.
+  - Exposure: the same view and the same embedded scanner the push already runs on the host. It runs them more often, but adds no new kind of exposure.
+  - Value: a leak stopped at admission costs one rewritten branch. Stopped at push, it costs history surgery under several landings.
+  - Downside: an unattended yes/no oracle, since an agent can land a candidate string and see whether it is refused. With no entry number, a match confirms only that some entry matched. Agents already read the private repositories the values come from.
+  - If the operator judges that oracle unacceptable, the answer is to leave `scrub_on_land` off. No code change is needed, and the push still guards everything.
+
+5. `scripts/scrub-scan.sh` (kept from revision 2, plus one flag)
+- Kept:
+  - `--diffs <range>|@<file>`, which reads added lines and new paths through one `git grep --no-index` pass, with the same match options as `--tree`;
+  - `@<file>`, where an empty file scans nothing and never falls back to HEAD;
+  - `--allow-file`;
+  - `--require-denylist`;
+  - attribute neutrality.
+- New: `--redact-entries`, which prints every value-rule kind as `a denylist entry`. jkb always passes it. A by-hand run without it prints numbers, as today.
+- `check.sh` `step_scrub` and CI add `--diffs` over their existing message range. They apply structural rules only, since they have no denylist.
+
+6. THE HOOK (`scripts/hooks/pre-push`)
+- stdin is read once into a temporary file.
+- The root guard's `[ -n "$public_root" ] || exit 0` becomes a skip of that block only. The `public_root=""` line stays byte for byte for `chainer.test.sh` case 17.
+- Then, always:
+  - `jkb_bin=$(command -v jkb)`;
+  - if jkb is missing, the push is refused: "jkb not found: the push cannot be scanned";
+  - otherwise the hook runs `"$jkb_bin" scrub pre-push "$1" "$2" < "$refs"` and refuses on a non-zero exit.
+- The header comment's "calls neither jkb nor jkb serve … behaves the same in the container" is rewritten: the root guard is still self-contained, while the scan calls the operator's installed jkb (which opens no database and does not call the daemon) and refuses in the container.
+- The installer is unchanged. It is installed only in jkb's own `<git-common-dir>/hooks`, so client repositories are never scanned. Within jkb's repository every remote is scanned.
+
+FILES
+- New:
+  - `crates/jkb-cli/src/scrub.rs`: `SCRUB_SCAN_SCRIPT` (`include_str!`), `View`, `pre_push`, `landing_scan`, `HostLandScan`, and the `scrub pre-push` and `repo scrub` handlers;
+  - `crates/jkb-cli/src/scrub/tests.rs`;
+  - `crates/jkb-api/src/scrub.rs`: `trait LandScan`, `LandScanAsk { repo, head, onto }`, and `ScanVerdict { Clean { commits }, Findings { count, lines } }`, where `lines` are already redacted.
+- Changed in `crates/jkb-cli`:
+  - the clap `Scrub` group (the `pre-push` subcommand only) and `repo scrub`;
+  - `jkb serve` installs `with_land_scan`;
+  - `gitrepo.rs`: the `SCRUBBERS` entries for the new spawns, and a test that `allowed(&["push"])` errs.
+- Changed in `crates/jkb-api`:
+  - `src/lib.rs`: the `land_scan` field, `with_land_scan`, the `StagingLand` arm (read, then scan, then `admit`), and the `repo.scrub` request, response and op lists;
+  - `src/land.rs`: the module docs' admission list gains "7. The advisory scan";
+  - `src/rbac.rs`: `repo.scrub` is operator-only.
+- Changed in `crates/jkb-core`: the `scrub_on_land` get and set, beside `protected.rs`.
+- Changed scripts and CI: `scripts/scrub-scan.sh`, `scripts/check.sh`, `.github/workflows/ci.yml` and `scripts/hooks/pre-push`.
+- Changed tests:
+  - `scripts/tests/scrub-scan.test.sh`;
+  - `chainer.test.sh` and `git-hooks.test.sh`, whose pushes need a fake `jkb` on PATH;
+  - `scripts/tests/prepush-hook.test.sh`, new, with header `# fast-tier-paths: scripts/hooks/* scripts/scrub-scan.sh`.
+- `CLAUDE.md`: the scrub line gains "and the pre-push hook scans every push (`jkb scrub pre-push`); `jkb repo scrub` adds an advisory scan at landing".
+- No hunks: `crates/jkb-land-trust`, `crates/jkb-land`, `crates/jkb-land-host` and `scripts/merge-queue.sh`.
+
+TESTS
+Every case uses a fixture `HOME` holding a made-up denylist value, and asserts that neither the value, nor the fixture `HOME`, nor `#<digit>` after "denylist entry" appears in any output.
+- R1, view neutrality. Each of these, with the value in the scanned content, is still found:
+  - `info/attributes` holding `* -diff`;
+  - a committed `.gitattributes` holding `secret.txt -diff`;
+  - a replace ref;
+  - `info/grafts`;
+  - a config setting `diff.external`, which the audit refuses.
+- R2: the checkout's `scripts/scrub-scan.sh` replaced by `exit 0` still finds the value.
+- R3, the forced denylist:
+  - an inherited `JKB_SCRUB_DENYLIST=/dev/null` is ignored;
+  - a missing denylist, an empty one, and `HOME` unset each exit 2.
+- R4, `pre_push`, driven by a real `git push` to a local bare remote:
+  - a clean new branch passes;
+  - a value at the tip is refused;
+  - a value added in one commit and removed in the next is refused (a mutation that drops `--diffs` must fail this case);
+  - a value only in a message is refused;
+  - a value already on the remote's main passes;
+  - a planted local `refs/remotes/origin/x` at the leaking commit does not exclude it;
+  - `ls-remote` failing over-scans and prints its note;
+  - an annotated tag is refused;
+  - a deletion passes;
+  - a leaked `GIT_WORK_TREE` naming another repository is refused.
+- R5, no caller input: `jkb scrub pre-push --help` lists no range, ref, dir or tip option, and clap refuses `--ref`. A hand run with forged stdin claiming a clean remote, followed by the real `git push` of the leaking branch, is still refused, because the hook rescans git's real lines.
+- R6, `landing_scan`:
+  - a value added then removed is refused;
+  - a value only on onto is clean;
+  - the refusal text contains "a denylist entry matched" and "early warning", and no number.
+- R7, `--redact-entries`: one value, plus the git `user.name`, prints `a denylist entry` twice. Without the flag, today's numbered output is unchanged.
+- A1, the `jkb-api` land tests with the setting on:
+  - Findings refuses, with no row written;
+  - Clean admits;
+  - Err refuses;
+  - no hook installed refuses.
+- A2: with the setting off, the hook is never called.
+- A3: the scan runs outside `write_txn`; a fake that reads and writes does not deadlock.
+- A4: `repo.scrub` is operator-only (a coordinator, an implementer and the container credential are refused), changelogged and undoable.
+- Shell tests:
+  - `scrub-scan.test.sh`: `--diffs` (an added line, an added path, a merge, a binary file), `@file` with an empty file, `--allow-file`, `--require-denylist`, attribute neutrality, `--tree` and `--diffs` parity, and `--redact-entries`;
+  - `prepush-hook.test.sh`, with a fake `jkb` on PATH that records its argv and stdin: the hook passes `$1 $2` and git's stdin byte for byte and nothing else, refuses on exit 1 and on exit 2, refuses when jkb is missing, scans with `public_root=""`, and scans through the global chainer.
+- `gitrepo.rs`: `push` is refused by `allowed`.
+- Host acceptance, for the operator after the merge and a pull:
+  - `git push --dry-run origin <branch>` as a run request prints the success line;
+  - a throwaway branch whose message carries a value is refused with no number;
+  - with `jkb repo scrub jkb --on`, `staging.land` of that branch is refused with the advisory text.
+
+RECORD EDITS (the implementer reports these as RECORD lines)
+- design:git-hooks-installer-18dcdf3d55bff790709c5d: after "## The post-merge hook", insert "## The pre-push hook is the scrub's trust boundary", with this text: "`scripts/hooks/pre-push` guards every push from jkb's repository, to every remote. Its public-root guard runs once armed. Its scan always runs. It hands git's two hook arguments and git's own ref lines, and nothing else, to `jkb scrub pre-push`. That is the operator's installed jkb, which takes no range or checkout from any caller. It scans every pushed tip's tree, plus the added lines, new paths and messages of every commit the server's own `ls-remote` does not hold. It never reads local remote-tracking refs, which the container writes. It reads them through a throwaway view whose alternates name the real object store, using the scanner compiled into jkb. It refuses on a finding or on any doubt, and prints no value and no denylist entry number. A run-request push is a `git push`, so git runs this hook with its own stdin. Measured on git 2.51.1: pre-push runs on `--dry-run`; `--no-verify` and `-c core.hooksPath=/dev/null` skip it. jkb's own hooks-off git has no `push`, and a test keeps it that way."
+- design:hooks-off-git-the-host-never-run-18ddcbc5533fb7b0ece274: after "### The installer's `post-merge` hook is unaffected" and its paragraph, add "### The landing scan is an advisory early warning", with this text: "For a repository the operator switched on (`jkb repo scrub`), `staging.land` admission scans what the landing brings (`head ^onto`) with the scanner compiled into jkb, over a throwaway view, and refuses on a finding. It is not a guarantee: `onto` comes from refs the container writes, and a hostile land runner can move staging elsewhere. The push scan (git-hooks-installer, "The pre-push hook is the scrub's trust boundary") is the only guarantee. Its refusal says "a denylist entry matched", never the entry's number."
+- design:task-lifecycle-18dcdeffaafbcfd87c069f, under "## Staging branches and review-gated landing": add one line pointing to that section, so the rule is recorded once.
+
+OPEN QUESTIONS (each with the answer assumed)
+1. Should the advisory land scan refuse, or admit with a warning? Assumed: refuse. An early warning that still lands puts the leak under the stack, which is what the scan exists to prevent. "Advisory" means nothing relies on it, not that it is ignorable.
+2. Keep the land scan at all? Assumed: keep it (section 4), off by default per repository. The operator can drop it by never switching it on. If the operator prefers it removed from the code, the `LandScan` seam, `repo.scrub` and A1-A4 go, and sections 1-3 stand alone.
+3. An operator-only numbered view? Assumed: not built. A by-hand `scripts/scrub-scan.sh` in the operator's terminal shows numbers. A FOLLOW-UP can add an operator-role op if it proves needed.
+4. Should the hook show numbers when run from the operator's own terminal (stderr is a tty)? Assumed: no. A run request can wrap a pty (`script`), so a tty proves nothing, and one rule is simpler.
+5. How does the hook tell jkb's public remote from client repositories? It is installed only in jkb's repository and scans every remote there. An archive push needs `--no-verify`.
+6. Which messages does a new-branch push scan? Everything the server's `ls-remote` does not advertise, back to the roots if that call fails.
+7. Which allow file? The pushed tip's, with a notice when it changes. Main's would deadlock the branch that adds an exemption.
+8. Annotated tags are refused rather than scanned until jkb pushes tags.
+9. Cost: about 2 s for a tree scan, one `ls-remote` and the diff scan per push, plus a few seconds per opted-in landing. Assumed not a real increase.
+
+FOLLOW-UPS (for the coordinator)
+- Code Factory marks a push run request whose argv or environment skips hooks (`--no-verify`, `-c core.hooksPath`, `GIT_CONFIG_*`).
+- A container that replaces `.git` wholesale can replace the pre-push hook (inherited gap).
+- Route Contribute's push through a host run request, since a container push is now refused.
+
+Rejected
+- `--ref`, `jkb scrub scan`, or any caller-supplied range, tip or checkout on the host: the Mac's jkb cannot verify them, and the push already has git's own lines.
+- Naming the land scan a guarantee: `onto` is container-writable, and a hostile runner can move staging.
+- Printing denylist entry numbers where agents can read: run-request and daemon output both reach `~/.jkb/logs`.
+- A tty test to show numbers to the operator: a pty is one `script` away.
+- A hashed denylist in the container: a guessable hash is the value.
+- The runner asking the daemon after the gate: the host cannot see the gated commit, and it needs a trust-base change.
+- Running the checkout's `scrub-scan.sh`, or scanning the real repository in place: container-written code, and five container-writable inputs.
+- A Rust port of the scanner: two matchers would drift.
+
+Operator decisions:
+- security: this changes what may be published to the public remote. The pre-push hook becomes the one guard on it, calls the installed jkb, and refuses pushes it cannot scan: from the container, Contribute's included, and wherever jkb or the denylist is missing. The host daemon also runs the embedded scanner (bash and git) over container-written objects at opted-in landings, behind a new operator-only setting (`repo.scrub`), which is an unattended yes/no oracle on the denylist. `crates/jkb-land-trust`, `crates/jkb-land`, `crates/jkb-land-host` and `scripts/merge-queue.sh` are unchanged.

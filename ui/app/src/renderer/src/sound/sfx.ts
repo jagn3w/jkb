@@ -6,6 +6,8 @@
 //! Never on a keystroke, a hover or a scroll. A cue repeats at most once per 2 s (`jump`) or 10 s
 //! (the rest). With the window not focused only the alerts (`failed`, `needs-you`) play.
 
+import { EXEC_ENDED_STATES } from "@jkb/core";
+
 /** The cues, and when each plays. */
 export type Cue = "jump" | "landed" | "failed" | "needs-you";
 
@@ -161,15 +163,15 @@ export const sfx = new Sfx(
   () => typeof document !== "undefined" && document.hasFocus(),
 );
 
-/** What a requests read says to play, against the ids running at the read before (`undefined`: the first read). */
+/** What a requests read says to play, against the ids open at the read before (`undefined`: the first read). */
 export function cuesForEnds(
-  wasRunning: ReadonlySet<string> | undefined,
+  wasOpen: ReadonlySet<string> | undefined,
   ended: readonly { readonly id: string; readonly kind?: string; readonly exit_status?: number; readonly state: string }[],
 ): Cue[] {
-  if (wasRunning === undefined) return [];
+  if (wasOpen === undefined) return [];
   const out: Cue[] = [];
   for (const v of ended) {
-    if (!wasRunning.has(v.id) || v.exit_status === undefined) continue;
+    if (!wasOpen.has(v.id) || v.exit_status === undefined) continue;
     if (v.kind === "land") {
       if (v.exit_status === 0 && !out.includes("landed")) out.push("landed");
     } else if (v.exit_status !== 0 && !out.includes("failed")) out.push("failed");
@@ -178,14 +180,24 @@ export function cuesForEnds(
 }
 
 /**
- * The ids running at a read, for the next read's `cuesForEnds`: `running`'s, less any `all` already
- * shows ended (with an exit). The reads are made side by side, so a request that ends between them
- * is listed by both: its cue plays at this read, and must not play again at the next.
+ * The ids open at a read, for the next read's `cuesForEnds`: the pending, the running, and any `all`
+ * shows still open, less any `all` shows ended (in an ended state, or with an exit).
+ *
+ * Every list is a witness, not only the running one: a read can be overtaken by a newer one and
+ * dropped, and the three lists are answered at different moments, so a run that fails at once may
+ * never be seen running. It may be seen only pending, or only as an open row of `all` whose pending
+ * and running lists were answered after it left them. Carried from whichever list saw it open, its
+ * end still sounds at the read that shows it. And a request that ends between the reads is listed
+ * both as open and as ended: its cue plays at this read, and must not play again at the next.
  */
-export function runningAfter(
-  running: readonly { readonly id: string }[],
-  all: readonly { readonly id: string; readonly exit_status?: number }[],
-): ReadonlySet<string> {
-  const ended = new Set(all.filter((v) => v.exit_status !== undefined).map((v) => v.id));
-  return new Set(running.map((v) => v.id).filter((id) => !ended.has(id)));
+export function openAfter(read: {
+  readonly pending: readonly { readonly id: string }[];
+  readonly running: readonly { readonly id: string }[];
+  readonly all: readonly { readonly id: string; readonly state: string; readonly exit_status?: number }[];
+}): ReadonlySet<string> {
+  const isEnded = (v: { readonly state: string; readonly exit_status?: number }): boolean =>
+    v.exit_status !== undefined || EXEC_ENDED_STATES.includes(v.state);
+  const ended = new Set(read.all.filter(isEnded).map((v) => v.id));
+  const open = [...read.pending, ...read.running, ...read.all.filter((v) => !isEnded(v))].map((v) => v.id);
+  return new Set(open.filter((id) => !ended.has(id)));
 }

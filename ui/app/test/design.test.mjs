@@ -57,6 +57,7 @@ const { changeAndReload, listRetired, nestedCount, restoreDesign, retireConfirm,
   path.join(src, "renderer", "src", "design", "retire.ts"),
 );
 const { FAILED, REFUSED, approveAll, approveChange, confirmSelfApproved, requestChanges, requestChangesAll, undoChange } = await load(path.join(src, "renderer", "src", "design", "reviewActions.ts"));
+const { notListedNotice, revealedTask } = await load(path.join(src, "renderer", "src", "design", "reveal.ts"));
 const Y = require("yjs");
 
 const TOPIC = "design/design.factory-1";
@@ -1584,4 +1585,19 @@ test("Approve too confirms a self-approved change by its handle, and nothing els
   assert.deepEqual(done.notices, ["Approved the change too."]);
   const whole = await reviewWith(confirmSelfApproved, { handle: "a1" });
   assert.deepEqual(whole.asked, [{ op: "design.approve_changes", uid: "design:d", base: "7.1", change: "a1" }], "a passage approved whole is named by its span");
+});
+
+test("a jump to a task is shown when listed, waits while the plans are read, and is said missing once they are", () => {
+  const tasks = [{ uid: "task:a" }, { uid: "task:b" }];
+  assert.deepEqual(revealedTask(tasks, "task:b", true), { kind: "shown" });
+  assert.deepEqual(revealedTask(tasks, "task:b", false), { kind: "shown" }, "listed already, even mid-read");
+  assert.deepEqual(revealedTask([], "task:a", false), { kind: "wait" }, "the plans are still being read");
+  assert.deepEqual(revealedTask(tasks, "task:z", true), { kind: "missing" });
+  assert.equal(notListedNotice("task:z", "Shown"), "task:z is not in Shown's milestones, so it cannot be shown here.");
+  // The Design tab's reveal uses it: a missing task is read again once, then raises the notice.
+  const tab = fs.readFileSync(path.join(src, "renderer", "src", "tabs", "DesignTab.tsx"), "utf8");
+  assert.match(tab, /revealedTask\(planTasks, reveal\.task, plansLoaded\)/);
+  assert.match(tab, /if \(found\.kind === "wait"\) return;/, "a jump waits for the plans, never served against none");
+  assert.match(tab, /void reloadPlans\(\);/, "read again once before it is said missing");
+  assert.match(tab, /if \(found\.kind === "missing"\) onNotice\(notListedNotice\(reveal\.task, design\.title\)\);/);
 });

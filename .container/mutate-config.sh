@@ -2963,6 +2963,56 @@ run "a second, wider safe.directory grant in entrypoint.sh" "safe.directory is g
 seed; rm -f "$work/t/.container/entrypoint.sh"
 run "a file the safe.directory scan reads is missing" "entrypoint.sh is missing, so it could not be read"
 
+# GIT'S IDENTITY FROM THE KIT HOME ONLY: run.sh's step gone and out of place, an identity baked in
+# where the container is assembled (four files, two spellings), one of those files missing, a real
+# email under .container/, and the email scan reading nothing.
+seed; python3 - "$work/t/.container/run.sh" <<'PYX'
+import sys
+p = sys.argv[1]; s = open(p).read(); old = 'dc_apply_git_identity "$NAME"\n'
+assert old in s, "mutation target absent"
+open(p, 'w').write(s.replace(old, ':\n', 1))
+PYX
+run "run.sh stops setting git's identity" "does not run its 'git identity' step"
+
+seed; python3 - "$work/t/.container/run.sh" <<'PYX'
+import sys
+p = sys.argv[1]; s = open(p).read()
+step = 'say "git identity"\ndc_apply_git_identity "$NAME"\n'; hooks = 'say "git hooks"\n'
+assert step in s and hooks in s, "mutation target absent"
+s = s.replace(step, '', 1)
+open(p, 'w').write(s.replace(hooks, step + hooks, 1))
+PYX
+run "run.sh sets git's identity before the hooks step" "does not run its 'git identity' step"
+
+seed; printf '%s\n' "RUN git config --system user.email nobody" >>"$work/t/.container/Dockerfile"
+run "the image sets a git user.email" "a git identity is set where the container is assembled"
+
+seed; python3 - "$work/t/.container/container.json" <<'PYX'
+import sys
+p = sys.argv[1]; s = open(p).read(); old = '"containerEnv": {\n'
+assert old in s, "mutation target absent"
+open(p, 'w').write(s.replace(old, old + '    "GIT_AUTHOR_NAME": "nobody",\n', 1))
+PYX
+run "the declaration sets GIT_AUTHOR_NAME" "a git identity is set where the container is assembled"
+
+seed; printf '%s\n' "git config --global committer.name nobody" >>"$work/t/.container/entrypoint.sh"
+run "the entrypoint sets a committer.name" "a git identity is set where the container is assembled"
+
+seed; rm -f "$work/t/.container/entrypoint.sh"
+run "a file the identity scan reads is missing" "not from the kit home — entrypoint.sh is missing"
+
+# The address is assembled here, never spelled: this file is under .container/ and the scan reads it.
+seed; printf '# contact %s@%s\n' someone corp.example.com >>"$work/t/.container/README.md"
+run "a real-looking email is written under .container/" "an email address other than the tests' example.invalid"
+
+seed; python3 - "$work/t/.container/check-config.sh" <<'PYX'
+import sys
+p = sys.argv[1]; s = open(p).read(); old = 'for gi_f in "$here"/* "$here"/.[!.]*; do'
+assert old in s, "mutation target absent"
+open(p, 'w').write(s.replace(old, 'for gi_f in "$here"/no-such-file-*; do', 1))
+PYX
+run "the email scan reads no files at all" "could be read to look for an email address"
+
 # COVERAGE, PINNED rather than claimed. The old summary said "every check-config assertion fired"
 # while six of its failure paths had no mutation at all — so a 22nd assertion that cannot fail
 # (this repo's most repeated defect, found in check-config.sh three rounds running) would have left
@@ -2985,7 +3035,7 @@ echo "==> coverage"
 settle
 bad_sites="$(sed 's/[[:space:]]#.*$//; s/^#.*$//' "$repo/.container/check-config.sh" \
     | grep -o 'bad "' | grep -c .)"
-PINNED_BAD_SITES=152
+PINNED_BAD_SITES=156
 if [ "$bad_sites" -ne "$PINNED_BAD_SITES" ]; then
     fails=$((fails+1))
     printf '  check-config.sh has %s failure paths, pinned at %s.\n' "$bad_sites" "$PINNED_BAD_SITES"

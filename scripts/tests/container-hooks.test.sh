@@ -962,6 +962,41 @@ PY
     else fail "with stdin a socket, a Bash call is still decided: allowed" "$out"; fi
 }
 
+# THE BOUNDARY ROWS' SCRATCH HOME IS KEPT OUT OF THE TEMP ROOTS, AND SAYS SO WHEN IT CANNOT BE. The land
+# gate's jail sets HOME=/tmp/home, and with ~/.cache as the only base 22 boundary rows answered allow
+# there: inside a temp root every write is allowed. (a) The jail's shape -- HOME and TMPDIR under /tmp,
+# XDG_CACHE_HOME outside it (here under the account home's .cache, as cases 37 and 38 use the account
+# home) -- must pass. (b) The same HOME with XDG_CACHE_HOME unset must fail, naming the cause.
+case40_the_boundary_rows_scratch_home_is_outside_the_temp_roots() {
+    local acct xdg out rc=0
+    # Without GNU realpath -m and jq in the hook's pinned PATH the self-test skips its hook-mode rows,
+    # these among them, so neither half would mean anything.
+    if ! PATH=/usr/bin:/bin realpath -m / >/dev/null 2>&1 || ! PATH=/usr/bin:/bin type -P jq >/dev/null 2>&1; then
+        skip "${FUNCNAME[0]}: no GNU realpath -m or jq in /usr/bin:/bin here (the container and Linux CI have them)"
+        return 0
+    fi
+    acct="$(getent passwd "$(id -u)" | cut -d: -f6)"
+    mkdir -p "$acct/.cache" "$work/home"
+    xdg="$(mktemp -d "$acct/.cache/jkb-case40.XXXXXX")" || { fail "${FUNCNAME[0]}" "could not make a cache dir under $acct/.cache"; return 0; }
+    case "$(realpath -m -- "$xdg" 2>/dev/null)" in /tmp|/tmp/*)
+        rm -rf -- "$xdg"; skip "${FUNCNAME[0]}: the account home's .cache is under /tmp here, so no base outside /tmp exists"; return 0 ;; esac
+    out="$(HOME="$work/home" TMPDIR="$work" XDG_CACHE_HOME="$xdg" bash "$repo_root/.container/deny-transcripts.sh" --self-test 2>&1)" || rc=$?
+    if [ "$rc" -eq 0 ] && [[ "$out" == *"self-test passed"* ]]; then
+        ok "with HOME under a temp root, the self-test passes on an XDG_CACHE_HOME outside /tmp"
+    else
+        fail "with HOME under a temp root, the self-test passes on an XDG_CACHE_HOME outside /tmp" "rc=$rc: $(grep -c FAIL <<<"$out") FAIL lines: $(grep -A1 FAIL <<<"$out" | head -4 | tr '\n' ' ')"
+    fi
+    rm -rf -- "$xdg"
+    rc=0
+    out="$(env -u XDG_CACHE_HOME HOME="$work/home" TMPDIR="$work" bash "$repo_root/.container/deny-transcripts.sh" --self-test 2>&1)" || rc=$?
+    if [ "$rc" -eq 1 ] && [[ "$(grep -m1 FAIL <<<"$out")" == *"need a scratch home outside /tmp"* ]]; then
+        ok "with HOME under a temp root and no XDG_CACHE_HOME, the self-test fails first by name"
+    else
+        fail "with HOME under a temp root and no XDG_CACHE_HOME, the self-test fails first by name" "rc=$rc: $(grep -m1 FAIL <<<"$out")"
+    fi
+    rm -rf -- "$work/home/.cache"/jkb-boundary.*
+}
+
 run_cases case1_the_container_path_is_what_git_in_there_resolves \
           case2_a_mirror_arrives_runnable_marked_and_root_side \
           case3_a_re_mirror_replaces_rather_than_merges \
@@ -998,5 +1033,6 @@ run_cases case1_the_container_path_is_what_git_in_there_resolves \
           case33_an_older_flat_kit_is_removed \
           case34_a_link_that_appears_during_the_copy_is_refused \
           case35_a_hard_link_in_the_checkout_is_refused \
-          case35b_a_hard_link_made_during_the_copy_is_refused case36_the_checkout_a_kit_script_serves case37_the_installed_hooks_self_test_passes case38_the_self_test_passes_under_the_pinned_managed_settings case39_the_hook_decides_when_stdin_is_a_socket
+          case35b_a_hard_link_made_during_the_copy_is_refused case36_the_checkout_a_kit_script_serves case37_the_installed_hooks_self_test_passes case38_the_self_test_passes_under_the_pinned_managed_settings case39_the_hook_decides_when_stdin_is_a_socket \
+          case40_the_boundary_rows_scratch_home_is_outside_the_temp_roots
 finish

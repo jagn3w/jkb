@@ -113,8 +113,10 @@ pub(crate) struct StagedTask {
     /// `"yes"`/`"no"`/`"unknown"`, never as a boolean that would make the third case look
     /// like the landable one.
     pub(crate) dirty: Fact,
-    /// Commits the session branch has that the staging branch does not.
-    pub(crate) commits: usize,
+    /// Commits the session branch has that the staging branch does not, or that the two share no
+    /// history ([`gitrepo::Ahead::Unrelated`]: the branch was cut before the history was rewritten,
+    /// and a count would be its whole old history).
+    pub(crate) commits: gitrepo::Ahead,
     /// The branch HEAD a review ran against (`reviewed=`), if any.
     pub(crate) reviewed: Option<String>,
     /// **Every** findings namespace this task records (`review=`), in tag order (which is
@@ -149,8 +151,8 @@ pub(crate) struct Staging {
     pub(crate) branch: String,
     /// Already merged into trunk (squash-safe), so it has nothing left to give.
     pub(crate) merged: bool,
-    /// Commits it has that trunk does not.
-    pub(crate) ahead: usize,
+    /// Commits it has that trunk does not, or that it shares no history with trunk.
+    pub(crate) ahead: gitrepo::Ahead,
     /// Where it is checked out, if anywhere.
     pub(crate) checkout: Option<std::path::PathBuf>,
     pub(crate) tasks: Vec<StagedTask>,
@@ -245,7 +247,7 @@ pub(crate) fn collect(kb: &Kb<'_>, ctx: &RepoCtx, include_merged: bool) -> Resul
         }
         let ahead = match &ctx.trunk {
             Some(trunk) => gitrepo::ahead_count(&ctx.root, trunk, &branch_ref)?,
-            None => 0,
+            None => gitrepo::Ahead::Count(0),
         };
 
         // Per branch, not per task: whether the target checkout is dirty is a property of
@@ -292,7 +294,64 @@ pub(crate) fn collect(kb: &Kb<'_>, ctx: &RepoCtx, include_merged: bool) -> Resul
             tasks: staged,
         });
     }
+    // Best effort: the listing is what the caller asked for, and the record only feeds the floor.
+    if let Some(note) = record_history(kb, ctx, &out) {
+        eprintln!("jkb: {note}");
+    }
     Ok(out)
+}
+
+/// Tell the daemon, which runs no git, what this listing's git said of each staging branch's
+/// history against trunk (`staging.history`), so `work.floor` files a branch that shares none
+/// under its repository's retired branches instead of drawing it as a live lane. The store writes
+/// only an answer that changed, so a listing redrawn on every write adds nothing.
+///
+/// **Never fails the listing**: answers the one note to print when the record was not made, and
+/// `None` when it was, or when nothing needed saying. A caller whose role may not vouch for the
+/// reading (`staging.history` is `staging.retire`'s permission) is silent: that is its role, not a
+/// fault. A daemon older than this client (it does not know the op — normal when a container's
+/// client is newer than the host's `jkb serve`), a busy or unreachable daemon, or any other refusal
+/// is one note, and the floor keeps the last answer recorded.
+fn record_history(kb: &Kb<'_>, ctx: &RepoCtx, listed: &[Staging]) -> Option<String> {
+    let trunk = ctx.trunk.as_ref()?;
+    let branches: Vec<jkb_api::staging::BranchHistoryFact> = listed
+        .iter()
+        .take(jkb_api::staging::MAX_HISTORY_BRANCHES)
+        .map(|s| jkb_api::staging::BranchHistoryFact {
+            branch: s.branch.clone(),
+            history: if s.ahead.is_unrelated() {
+                jkb_core::branch_history::History::Unrelated
+            } else {
+                jkb_core::branch_history::History::Shared
+            },
+        })
+        .collect();
+    if branches.is_empty() {
+        return None;
+    }
+    let ask = jkb_api::staging::HistoryAsk {
+        repo: ctx.key.clone(),
+        trunk: trunk.clone(),
+        branches,
+    };
+    let op = "staging.history";
+    match kb.try_call(jkb_api::Request::StagingHistory(ask)) {
+        Ok(jkb_api::Response::StagingHistoryRecorded { .. }) => None,
+        Ok(_) => Some(format!(
+            "{op} gave an answer this client does not read, so the Work floor keeps its last \
+             reading of which staging branches share history with trunk"
+        )),
+        Err(e) if e.code == jkb_api::ErrorCode::Forbidden => None,
+        Err(e) if crate::ops_cli::daemon_lacks_op(&e, kb.is_remote(), op) => Some(format!(
+            "the daemon does not know `{op}` (its jkb is older than this client), so the Work \
+             floor cannot be told which staging branches share history with trunk"
+        )),
+        Err(e) => Some(format!(
+            "{op} was not recorded ({}), so the Work floor keeps its last reading of which staging \
+             branches share history with trunk",
+            e.message
+        )),
+    }
 }
 
 /// Per-`collect` memo for the two answers that are **per branch and per review**, not per
@@ -308,7 +367,7 @@ pub(crate) fn collect(kb: &Kb<'_>, ctx: &RepoCtx, include_merged: bool) -> Resul
 struct Cache {
     /// Commits `.1` has that `.0` does not. Keyed on the **resolved refs**, which is what
     /// `ahead_count` takes — a bare branch name may not resolve at all.
-    ahead: BTreeMap<(String, String), usize>,
+    ahead: BTreeMap<(String, String), gitrepo::Ahead>,
     /// The findings of a set of review namespaces, keyed by that set.
     findings: BTreeMap<Vec<String>, std::rc::Rc<review::Findings>>,
     /// Whether a checkout has uncommitted changes, keyed by directory.
@@ -318,7 +377,12 @@ struct Cache {
 impl Cache {
     /// Both arguments are refs that resolve here (see `gitrepo::branch_refs`), never bare
     /// branch names.
-    fn ahead(&mut self, root: &std::path::Path, onto_ref: &str, work_ref: &str) -> Result<usize> {
+    fn ahead(
+        &mut self,
+        root: &std::path::Path,
+        onto_ref: &str,
+        work_ref: &str,
+    ) -> Result<gitrepo::Ahead> {
         let key = (onto_ref.to_owned(), work_ref.to_owned());
         if let Some(n) = self.ahead.get(&key) {
             return Ok(*n);
@@ -436,7 +500,7 @@ fn stage_task(
     let work_ref = work_branch.as_ref().and_then(|b| existing.get(b));
     let commits = match work_ref {
         Some(r) if !terminal => cache.ahead(&ctx.root, onto_ref, r)?,
-        _ => 0,
+        _ => gitrepo::Ahead::Count(0),
     };
 
     // The same findings the land gate reads, through the same function — so a row can never
@@ -483,6 +547,113 @@ fn stage_task(
         land_blocked,
         land_note: unplanned.and_then(UnplannedFact::note),
     })
+}
+
+/// `jkb staging retire <branch>`: read where it matters — git, here — whether `branch` and each
+/// task branch on it share history with trunk, then ask `staging.retire` with what was established,
+/// dry-run unless `apply`. A ref that does not resolve, or a history git could not read, is never
+/// named unrelated: the op then refuses the branch, or keeps the task's `branch=`.
+///
+/// # Errors
+/// Not in a repository, no trunk, git failing to run, or the op's refusal.
+pub(crate) fn retire_cli(
+    kb: &Kb<'_>,
+    dir: Option<&std::path::Path>,
+    branch: &str,
+    apply: bool,
+    json: bool,
+) -> Result<()> {
+    use anyhow::Context as _;
+    let cwd = match dir {
+        Some(d) => d.to_path_buf(),
+        None => std::env::current_dir()?,
+    };
+    let root = gitrepo::main_root(&cwd)?
+        .with_context(|| format!("{} is not inside a git repository", cwd.display()))?;
+    let key = gitrepo::key(&root)?.context("could not determine this repo's name")?;
+    let trunk = gitrepo::trunk(&root)?
+        .context("this repository has no trunk to judge the branch's history against")?;
+    let refs = gitrepo::branch_refs(&root)?;
+    let unrelated_to_trunk = |name: &str| -> Result<bool> {
+        let Some(r) = refs.get(name) else {
+            return Ok(false);
+        };
+        Ok(gitrepo::merge_base_strict(&root, &trunk, r)?.is_none())
+    };
+    let mut unrelated = Vec::new();
+    if unrelated_to_trunk(branch)? {
+        unrelated.push(branch.to_owned());
+    }
+    for t in kb.staging(&key, true)? {
+        if t.land_target != branch || jkb_types::TaskStatus::is_terminal_str(Some(&t.status)) {
+            continue;
+        }
+        for b in facet_values(&t.tags, FACET_BRANCH) {
+            if !unrelated.contains(b) && unrelated_to_trunk(b)? {
+                unrelated.push(b.clone());
+            }
+        }
+    }
+    let retired = match kb.call(jkb_api::Request::StagingRetire(
+        jkb_api::staging::RetireAsk {
+            repo: key,
+            branch: branch.to_owned(),
+            apply,
+            unrelated,
+        },
+    ))? {
+        jkb_api::Response::StagingRetired { retired } => retired,
+        other => anyhow::bail!("staging.retire answered {other:?}"),
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&retired)?);
+    } else {
+        print!("{}", retire_text(&retired));
+    }
+    if retired.refused.is_some() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// `jkb staging retire`'s text: what was done, or would be, task by task.
+fn retire_text(r: &jkb_api::staging::Retired) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if let Some(why) = &r.refused {
+        let _ = writeln!(out, "refused: {why}");
+        return out;
+    }
+    let verb = if r.applied { "retired" } else { "would retire" };
+    let _ = writeln!(
+        out,
+        "{verb} {} in {}: {} unfinished task(s)",
+        r.branch,
+        r.repo,
+        r.tasks.len()
+    );
+    for t in &r.tasks {
+        let _ = writeln!(out, "  {}  {}", t.uid, t.title);
+        let mut acts = vec![format!("land target {} cleared", r.branch)];
+        if t.status_from != t.status_to {
+            acts.push(format!("{} -> {}", t.status_from, t.status_to));
+        }
+        if let Some(owner) = &t.released_claim {
+            acts.push(format!("claim of ended {owner} released"));
+        }
+        let _ = writeln!(out, "    {}", acts.join(" · "));
+        if let Some(b) = &t.dropped_branch {
+            let _ = writeln!(
+                out,
+                "    branch={b} dropped: it shares no history with trunk, so its work is not kept; \
+                 cherry-pick it onto a branch cut from trunk to salvage it"
+            );
+        }
+    }
+    if !r.applied && !r.tasks.is_empty() {
+        let _ = writeln!(out, "nothing written: run again with --apply");
+    }
+    out
 }
 
 /// Which checkout a land onto `onto` advances, as [`land_dir_in`] finds it. (The graft and its
@@ -843,8 +1014,9 @@ pub(crate) struct LandFacts<'a> {
     /// Whether the session checkout has uncommitted changes. `land_blocker` requires it
     /// **proven** clean (`is_no`), so an unreadable checkout refuses rather than landing.
     pub(crate) dirty: Fact,
-    /// Commits the work branch has that the staging branch does not.
-    pub(crate) commits: usize,
+    /// Commits the work branch has that the staging branch does not, or that the two share no
+    /// history, which refuses the land.
+    pub(crate) commits: gitrepo::Ahead,
     /// Whether the task's recorded work branch exists in git. Distinguishes a swarm task
     /// (branch, no session) from an abandoned one (neither).
     pub(crate) branch_exists: bool,
@@ -933,7 +1105,17 @@ pub(crate) fn land_blocker(facts: &LandFacts<'_>) -> Option<String> {
             "It has uncommitted changes — commit them in the session first.".to_owned()
         });
     }
-    if facts.commits == 0 {
+    // Before the count: a branch on another root has no count that means anything, and landing it
+    // would replay its whole old history.
+    if facts.commits.is_unrelated() {
+        return Some(
+            "Its branch shares no history with the staging branch: it was cut before the history \
+             was rewritten, so nothing on it can land. Cut a new branch from the staging branch \
+             and cherry-pick the work onto it."
+                .to_owned(),
+        );
+    }
+    if facts.commits.is_nothing() {
         return Some("It has no commits that the staging branch does not.".to_owned());
     }
     // After the session and work-branch facts, before the review. And BEFORE open subtasks: an
@@ -1025,7 +1207,7 @@ mod tests {
             open_subtasks: false,
             worktree: Some(Path::new("/tmp/session")),
             dirty,
-            commits: 3,
+            commits: crate::gitrepo::Ahead::Count(3),
             branch_exists: true,
             target_dirty: None,
             listing_failed: None,
@@ -1161,12 +1343,16 @@ mod tests {
         let own = read(&["task:a"], 0, &[]);
         let mut f = facts(Fact::No);
         f.unplanned = Some(&own);
-        f.commits = 0;
+        f.commits = crate::gitrepo::Ahead::Count(0);
         let reason = land_blocker(&f).expect("refused");
         assert!(reason.contains("no commits"), "{reason}");
+        // A branch that shares no history is refused by name, never as a count of its old history.
+        f.commits = crate::gitrepo::Ahead::Unrelated;
+        let reason = land_blocker(&f).expect("refused");
+        assert!(reason.contains("shares no history"), "{reason}");
         // And it outranks open subtasks: an unplanned subtree is open, and finishing it is not
         // the remedy.
-        f.commits = 3;
+        f.commits = crate::gitrepo::Ahead::Count(3);
         f.open_subtasks = true;
         let reason = land_blocker(&f).expect("refused");
         assert!(reason.contains("of its own"), "{reason}");
@@ -1219,5 +1405,78 @@ mod tests {
             },
         }));
         assert_eq!(answered, read(&[], 2, &["task:x", "task:y"]));
+    }
+}
+
+/// The history record never fails the listing: a daemon older than this client, a busy or a
+/// down one, and a role that may not record it each leave `collect` its rows, with at most one note.
+#[cfg(test)]
+mod history_tests {
+    use super::{record_history, Staging};
+    use crate::repo::RepoCtx;
+    use crate::session_cli::Kb;
+    use jkb_api::{ApiError, Backend, ErrorCode, LocalBackend, Request, Response};
+
+    /// Answers every op but `staging.history` from a real store, and refuses that one with `refusal`.
+    struct Refusing(LocalBackend, ApiError);
+    impl Backend for Refusing {
+        fn call(&self, request: Request) -> Result<Response, ApiError> {
+            if matches!(request, Request::StagingHistory(_)) {
+                return Err(self.1.clone());
+            }
+            self.0.call(request)
+        }
+    }
+
+    fn ctx() -> RepoCtx {
+        RepoCtx {
+            root: std::path::PathBuf::from("/nowhere"),
+            key: "repo-a".into(),
+            trunk: Some("main".into()),
+        }
+    }
+
+    fn listed() -> Vec<Staging> {
+        vec![Staging {
+            branch: "fleet/old".into(),
+            merged: false,
+            ahead: crate::gitrepo::Ahead::Unrelated,
+            checkout: None,
+            tasks: Vec::new(),
+        }]
+    }
+
+    fn local() -> LocalBackend {
+        LocalBackend::new(jkb_core::Db::open_in_memory().unwrap())
+    }
+
+    #[test]
+    fn a_daemon_that_cannot_record_leaves_the_listing_with_one_note() {
+        let older = Refusing(
+            local(),
+            ApiError::with_code(
+                ErrorCode::BadRequest,
+                "unknown variant `staging.history`, expected one of `mq.topic_create`, …",
+            ),
+        );
+        let note = record_history(&Kb::remote(&older), &ctx(), &listed()).expect("a note");
+        assert!(note.contains("older than this client"), "{note}");
+        for code in [
+            ErrorCode::Busy,
+            ErrorCode::Unavailable,
+            ErrorCode::ReadTimeout,
+        ] {
+            let down = Refusing(local(), ApiError::with_code(code, "no answer"));
+            let note = record_history(&Kb::new(&down), &ctx(), &listed()).expect("a note");
+            assert!(note.contains("not recorded (no answer)"), "{note}");
+        }
+        // A role that may not vouch for the reading is silent: that is its role, not a fault.
+        let reviewer = Refusing(
+            local(),
+            ApiError::with_code(ErrorCode::Forbidden, "not yours"),
+        );
+        assert_eq!(record_history(&Kb::new(&reviewer), &ctx(), &listed()), None);
+        // And one that records it says nothing.
+        assert_eq!(record_history(&Kb::new(&local()), &ctx(), &listed()), None);
     }
 }

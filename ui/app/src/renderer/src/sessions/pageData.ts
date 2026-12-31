@@ -4,9 +4,42 @@
 
 import { useEffect, useState } from "react";
 
-import { decodeRoles, decodeStrategies, planOps, workflowOps, type RolesView, type Strategies } from "@jkb/core";
+import { decodeRoles, decodeStrategies, planOps, workflowOps, type OperatorKind, type RolesView, type Strategies } from "@jkb/core";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
+
+/**
+ * The strategies listing, read once for the window: the app default's name (what a session with no
+ * strategy of its own runs), each strategy's newest version, which the header compares a task's
+ * version against, and the operator decision kinds in words, which "waiting on you" explains with.
+ */
+let strategiesRead: Promise<Strategies | undefined> | undefined;
+export function readStrategies(): Promise<Strategies | undefined> {
+  strategiesRead ??= op(planOps.strategies()).then((r) => {
+    const d = decodeStrategies(r);
+    if (!d.ok) strategiesRead = undefined;
+    return d.ok ? d.value : undefined;
+  });
+  return strategiesRead;
+}
+
+/**
+ * The operator decision kinds the strategies listing serves (`operator_kinds`), each with what it
+ * means, from the window's one read of it; `undefined` until it answers, or when it cannot be read.
+ */
+export function useOperatorKinds(): readonly OperatorKind[] | undefined {
+  const [kinds, setKinds] = useState<readonly OperatorKind[] | undefined>(undefined);
+  useEffect(() => {
+    let live = true;
+    void readStrategies().then((s) => {
+      if (live) setKinds(s?.operator_kinds);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+  return kinds;
+}
 
 /** The role table (who-grants-whom), read once for the window: it is static. */
 let rolesRead: Promise<RolesView | undefined> | undefined;

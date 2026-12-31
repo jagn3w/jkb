@@ -70,6 +70,7 @@
         "remote": "cccccccccccccccccccccccccccccccccccccccc",
         "exists": "both",
         "ahead": 0,
+        "history": "shared",
         "unpushed": 1,
         "merged": { "evidence": "merge_commit", "commit": "dddddddddddddddddddddddddddddddddddddddd", "pr": 84, "reason": null },
         "pr": null
@@ -80,6 +81,7 @@
         "remote": null,
         "exists": "local",
         "ahead": 3,
+        "history": "shared",
         "unpushed": 3,
         "merged": { "evidence": "none", "commit": null, "pr": null, "reason": null },
         "pr": { "number": 91, "state": "open", "reason": null }
@@ -90,6 +92,7 @@
         "remote": null,
         "exists": "unknown",
         "ahead": null,
+        "history": "unknown",
         "unpushed": null,
         "merged": { "evidence": "unknown", "commit": null, "pr": null, "reason": "the branch's refs could not be read" },
         "pr": { "number": null, "state": "unknown", "reason": "`gh` is not installed" }

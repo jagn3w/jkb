@@ -714,3 +714,106 @@ fn without_sessions_an_approval_has_no_session_name() {
     assert_eq!(names(false), [Some("builder".to_owned())]);
     assert_eq!(names(true), [None]);
 }
+
+/// A task homed in the inbox, its design submitted by `designer@<agent>` declaring `declared`, under
+/// `strategy` (the default when `None`).
+fn submitted_by(
+    db: &Db,
+    uid: &'static str,
+    strategy: Option<&'static str>,
+    agent: &'static str,
+    declared: Option<&'static [Reason]>,
+) -> ItemId {
+    db.write_txn("test", move |c, m| {
+        let id = create(
+            c,
+            m,
+            &NewTask::new(uid, uid, crate::task::Under::inbox_of("t")),
+        )?;
+        if let Some(s) = strategy {
+            set_strategy(c, m, id, s, &Actor::operator())?;
+        }
+        let who = Actor {
+            roles: vec![Role::Designer],
+            principal: format!("designer@{agent}"),
+            session: None,
+        };
+        fire(
+            c,
+            m,
+            id,
+            WorkflowEvent::SubmitDesign,
+            &who,
+            None,
+            None,
+            declared,
+        )?;
+        Ok(id)
+    })
+    .unwrap()
+}
+
+/// **Every design waiting on the operator, in any session or none** (`waiting`): a design that
+/// touches an operator decision under a strategy whose `approves_design` names the coordinator too is
+/// listed, with its designer's session; one declaring none under that strategy is not; one under the
+/// operator-only default is, with no kinds; an approved one drops out; newest submission first; and
+/// a designer bound in no session lists none.
+#[test]
+fn waiting_lists_every_design_whose_next_actor_is_the_operator() {
+    let db = Db::open_in_memory().unwrap();
+    let default_only = submitted_by(&db, "task:default", None, "w0", Some(&[]));
+    let touches = submitted_by(
+        &db,
+        "task:touches",
+        Some("coordinated"),
+        "w1",
+        Some(&[Reason::Security, Reason::Cost]),
+    );
+    let _none = submitted_by(&db, "task:none", Some("coordinated"), "w2", Some(&[]));
+    let undeclared = submitted_by(&db, "task:undeclared", Some("coordinated"), "w3", None);
+    let approved = submitted_by(
+        &db,
+        "task:approved",
+        Some("coordinated"),
+        "w4",
+        Some(&[Reason::Flagged]),
+    );
+    approve(&db, approved, Actor::operator());
+    db.write_txn("test", move |c, _| {
+        c.execute(
+            "INSERT INTO agent_bindings (session, agent_id, item_id, bound_at) VALUES (?1, 'w1', ?2, 'x')",
+            params![SESSION, touches.get()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let found = db.read(super::waiting).unwrap();
+    let got: Vec<(&str, Option<&str>, Vec<&str>)> = found
+        .iter()
+        .map(|w| {
+            (
+                w.task.uid.as_str(),
+                w.session.as_deref(),
+                w.operator_only.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("task:undeclared", None, vec!["undeclared"]),
+            ("task:touches", Some(SESSION), vec!["security", "cost"]),
+            ("task:default", None, vec![]),
+        ],
+        "newest submission first; the none-declaring and the approved ones are not waiting on you"
+    );
+    let touches_row = found.iter().find(|w| w.task.uid == "task:touches").unwrap();
+    assert_eq!(touches_row.submitted_by, "designer@w1");
+    assert!(!touches_row.submitted_at.is_empty());
+    // The rule is `next_actor`'s, the one `jkb workflow show` prints: each listed task's says operator.
+    for id in [default_only, touches, undeclared] {
+        let cur = db.read(move |c| current(c, id)).unwrap();
+        assert_eq!(cur.next_actor(None).0, Role::Operator);
+    }
+}

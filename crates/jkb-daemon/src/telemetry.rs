@@ -116,6 +116,9 @@ pub(crate) struct Trace {
     writer_wait: AtomicU64,
     /// The op's jobs' time in the reader's queue (µs).
     reader_wait: AtomicU64,
+    /// The op's soft budget ([`jkb_api::Request::budget`]): none until said, and none for an op
+    /// that may wait.
+    budget: OnceLock<Option<Duration>>,
 }
 
 impl Trace {
@@ -131,12 +134,19 @@ impl Trace {
             run: AtomicU64::new(0),
             writer_wait: AtomicU64::new(0),
             reader_wait: AtomicU64::new(0),
+            budget: OnceLock::new(),
         })
     }
 
     /// The op this request is: a name compiled into the binary, never anything the request said.
     pub(crate) fn op(&self, name: &'static str) {
         let _ = self.op.set(name);
+    }
+
+    /// The op's soft budget ([`jkb_api::Request::budget`]): a line whose `run_ms` passes it ends
+    /// `over_budget_ms <budget>`. The first said is kept.
+    pub(crate) fn budget(&self, budget: Option<Duration>) {
+        let _ = self.budget.set(budget);
     }
 
     /// The connection the op is served on: its read lane ([`jkb_api::Request::read_lane`]), or the
@@ -181,7 +191,9 @@ impl Trace {
             .fetch_add(micros(waited.reader), Ordering::Relaxed);
     }
 
-    /// The line this trace is written as.
+    /// The line this trace is written as: names and timings, then ` over_budget_ms <budget>` when
+    /// the op ran past its budget (the line is otherwise the same, so a reader of an older line
+    /// parses it as before).
     fn line(&self) -> String {
         let began = self.began.load(Ordering::Relaxed);
         let queued = if began == 0 {
@@ -189,9 +201,16 @@ impl Trace {
         } else {
             ms(began - 1)
         };
+        let run = self.run.load(Ordering::Relaxed);
+        let over = match self.budget.get().copied().flatten() {
+            Some(budget) if run > micros(budget) => {
+                format!(" over_budget_ms {}", budget.as_millis())
+            }
+            _ => String::new(),
+        };
         format!(
             "op {} {} lane {} queued_ms {queued} writer_wait_ms {} reader_wait_ms {} run_ms {} \
-             total_ms {}",
+             total_ms {}{over}",
             self.op.get().copied().unwrap_or("-"),
             self.outcome
                 .get()
@@ -199,7 +218,7 @@ impl Trace {
             self.lane.get().copied().unwrap_or("-"),
             ms(self.writer_wait.load(Ordering::Relaxed)),
             ms(self.reader_wait.load(Ordering::Relaxed)),
-            ms(self.run.load(Ordering::Relaxed)),
+            ms(run),
             ms(micros(self.arrived_at.elapsed())),
         )
     }
@@ -217,18 +236,36 @@ impl Drop for Trace {
 /// How much of a slow statement's text a `slow_sql` line carries.
 const SLOW_SQL_CHARS: usize = 300;
 
-/// The line a statement that ran `took` in the op `op` is logged as: its prepared text (`?N`
-/// placeholders, never the values bound to them), whitespace collapsed, its first
-/// [`SLOW_SQL_CHARS`] characters.
-pub(crate) fn slow_sql_line(op: &str, took: Duration, sql: &str) -> String {
-    let text: String = sql
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(SLOW_SQL_CHARS)
-        .collect();
-    format!("slow_sql op {op} ms {} sql {text}", ms(micros(took)))
+/// `text` with its whitespace collapsed to single spaces.
+fn collapsed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The line a slow statement is logged as:
+/// `slow_sql op <op> ms <ms> steps <vm> fullscan <fs> plan <line; line; …> sql <text>` — the op whose
+/// job ran it, how long it ran, the virtual-machine and full-scan steps of that run (`fullscan` above
+/// zero: it read something whole that no index narrowed), its query plan (`(unavailable)` when it
+/// could not be read), and its prepared text (`?N` placeholders, never the values bound to them),
+/// whitespace collapsed, its first [`SLOW_SQL_CHARS`] characters. The plan comes before the text,
+/// which is the part cut short.
+pub(crate) fn slow_sql_line(s: &jkb_core::SlowStatement<'_>) -> String {
+    let text: String = collapsed(s.sql).chars().take(SLOW_SQL_CHARS).collect();
+    let plan = if s.plan.is_empty() {
+        "(unavailable)".to_owned()
+    } else {
+        s.plan
+            .iter()
+            .map(|l| collapsed(l))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    format!(
+        "slow_sql op {} ms {} steps {} fullscan {} plan {plan} sql {text}",
+        s.label,
+        ms(micros(s.took)),
+        s.vm_steps,
+        s.fullscan_steps
+    )
 }
 
 /// Log to `log` every statement on `db`'s connection that runs longer than `threshold`, under the
@@ -236,8 +273,8 @@ pub(crate) fn slow_sql_line(op: &str, took: Duration, sql: &str) -> String {
 /// answer. A connection it cannot be installed on is said on stderr and served without it.
 pub(crate) fn watch_slow_sql(db: &jkb_core::Db, threshold: Duration, ops: &OpsLog) {
     let ops = ops.clone();
-    if let Err(e) = db.on_slow_statement(threshold, move |op, sql, took| {
-        ops.write(&slow_sql_line(op, took, sql));
+    if let Err(e) = db.on_slow_statement(threshold, move |s| {
+        ops.write(&slow_sql_line(s));
     }) {
         log::err(&format!(
             "jkb serve: no slow_sql lines for a connection: {e}"
@@ -271,18 +308,21 @@ pub(crate) enum Thread {
     Board,
     /// The history lane's (`timeline.*`, `trace.*`).
     History,
+    /// The designs lane's (`design.list` with `review`).
+    Designs,
     /// The daemon's own admission reads (the grants, a token's principal, the schema version).
     Control,
 }
 
 impl Thread {
     /// Every thread a watchdog watches, in the order [`crate::server`] snapshots them.
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Writer,
         Self::Reader,
         Self::Summary,
         Self::Board,
         Self::History,
+        Self::Designs,
         Self::Control,
     ];
 
@@ -293,6 +333,7 @@ impl Thread {
             Self::Summary => "summary",
             Self::Board => "board",
             Self::History => "history",
+            Self::Designs => "designs",
             Self::Control => "control",
         }
     }
@@ -447,21 +488,52 @@ mod tests {
         assert!(line.contains("woke 8.0 s late"), "{line}");
     }
 
+    fn slow<'a>(
+        label: &'static str,
+        took_ms: u64,
+        sql: &'a str,
+        plan: &'a [String],
+    ) -> jkb_core::SlowStatement<'a> {
+        jkb_core::SlowStatement {
+            label,
+            sql,
+            took: Duration::from_millis(took_ms),
+            vm_steps: 120_004,
+            fullscan_steps: 40_000,
+            plan,
+        }
+    }
+
     #[test]
     fn a_slow_sql_line_collapses_and_caps_the_statement() {
-        let line = slow_sql_line(
+        let plan = [
+            "SCAN items".to_owned(),
+            "USE TEMP B-TREE  FOR ORDER BY".to_owned(),
+        ];
+        let line = slow_sql_line(&slow(
             "session.summary",
-            Duration::from_millis(412),
+            412,
             "SELECT id\n     FROM items\tWHERE id = ?1",
-        );
+            &plan,
+        ));
         assert_eq!(
             line,
-            "slow_sql op session.summary ms 412.0 sql SELECT id FROM items WHERE id = ?1"
+            "slow_sql op session.summary ms 412.0 steps 120004 fullscan 40000 plan SCAN items; \
+             USE TEMP B-TREE FOR ORDER BY sql SELECT id FROM items WHERE id = ?1"
         );
         let long = format!("SELECT {}", "x, ".repeat(400));
-        let capped = slow_sql_line("task.board", Duration::from_millis(300), &long);
+        let capped = slow_sql_line(&slow("task.board", 300, &long, &plan));
         let sql = capped.split_once(" sql ").unwrap().1;
         assert_eq!(sql.chars().count(), SLOW_SQL_CHARS, "{capped}");
+        assert!(
+            capped.contains(" plan SCAN items; "),
+            "the plan is kept: {capped}"
+        );
+        let unplanned = slow_sql_line(&slow("task.board", 300, "SELECT 1", &[]));
+        assert!(
+            unplanned.contains(" plan (unavailable) sql SELECT 1"),
+            "{unplanned}"
+        );
     }
 
     #[test]
@@ -527,6 +599,78 @@ mod tests {
         );
     }
 
+    /// An op that ran past its budget says so at the end of its line, and one within it does not.
+    #[test]
+    fn an_op_over_its_budget_says_so() {
+        let ran = |t: &Trace, us: u64| {
+            t.ran(
+                Duration::from_micros(us),
+                jkb_core::activity::Waited {
+                    writer: Duration::ZERO,
+                    reader: Duration::ZERO,
+                },
+            );
+        };
+        let over = Trace::new(None);
+        over.op("task.add");
+        over.budget(Some(Duration::from_secs(1)));
+        over.outcome(None);
+        ran(&over, 1_500_000);
+        let line = over.line();
+        assert!(line.ends_with(" over_budget_ms 1000"), "{line}");
+        assert!(line.contains(" run_ms 1500.0 total_ms "), "{line}");
+        let within = Trace::new(None);
+        within.op("task.add");
+        within.budget(Some(Duration::from_secs(1)));
+        ran(&within, 900_000);
+        assert!(
+            !within.line().contains("over_budget_ms"),
+            "{}",
+            within.line()
+        );
+        // No budget said: never over.
+        let unsaid = Trace::new(None);
+        ran(&unsaid, 90_000_000);
+        assert!(
+            !unsaid.line().contains("over_budget_ms"),
+            "{}",
+            unsaid.line()
+        );
+    }
+
+    /// The budgets [`jkb_api::Request::budget`] gives: 1 s on the writer and the agent lane, 5 s on
+    /// a heavy lane, and none for a long-poll, however long it waited.
+    #[test]
+    fn a_long_poll_has_no_budget() {
+        use jkb_api::Request;
+        let poll = Request::MqPoll {
+            topic: "t".to_owned(),
+            group: "g".to_owned(),
+            max: 1,
+            after: None,
+        };
+        assert_eq!(poll.budget(), None);
+        let t = Trace::new(None);
+        t.op(poll.op());
+        t.budget(poll.budget());
+        t.ran(
+            Duration::from_secs(30),
+            jkb_core::activity::Waited {
+                writer: Duration::ZERO,
+                reader: Duration::ZERO,
+            },
+        );
+        assert!(!t.line().contains("over_budget_ms"), "{}", t.line());
+        assert_eq!(
+            Request::NotifyOpenSessions {}.budget(),
+            Some(Duration::from_secs(1))
+        );
+        let summary: Request =
+            serde_json::from_value(serde_json::json!({ "op": "session.summary" })).unwrap();
+        assert_eq!(summary.read_lane(), Some(jkb_api::ReadLane::Summary));
+        assert_eq!(summary.budget(), Some(Duration::from_secs(5)));
+    }
+
     /// Each heavy lane's stall line names its lane.
     #[test]
     fn a_held_heavy_lane_is_named_in_its_stall_line() {
@@ -534,6 +678,7 @@ mod tests {
             (Thread::Summary, "summary"),
             (Thread::Board, "board"),
             (Thread::History, "history"),
+            (Thread::Designs, "designs"),
         ] {
             let mut w = Watchdog::new(thread, Duration::from_secs(5));
             let lines = w.observe(snap(1, Some(6), "task.board", 0), Instant::now());

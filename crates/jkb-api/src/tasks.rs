@@ -5,9 +5,9 @@
 //! Every write is pure database work, but one kind of database write is not contained by the database
 //! (design r3.2 H4): a task **bound to a file** is written back to that file by the host's `jkb sync
 //! --watch`. So a backend given [`FileRoots`] — what `jkb serve` gives its clients — refuses any write
-//! to a task whose binding is a file outside those roots, refuses creating a task bound to one, and
-//! refuses binding a task to a file at all. The host CLI's backend has no roots and is refused
-//! nothing.
+//! to a task whose binding is a file outside those roots. Creating a task bound to a file, or binding
+//! one to a file, is refused on every backend: that was the retired `tasks` serializer's, and tasks
+//! are managed in jkb only. The host CLI's backend has no roots and is refused nothing else.
 //!
 //! Not in the set, on purpose: the session verbs, whose database steps are their own ops
 //! ([`crate::sessions`]), `task reclaim` (it probes whether owners' processes are alive, which only their host can
@@ -19,7 +19,7 @@ use jkb_core::lifecycle;
 use jkb_core::location::{self, BranchWrite};
 use jkb_core::transition;
 use jkb_core::{binding, claim, edge, item, ns, placement, tag, task};
-use jkb_types::{EdgeType, ItemId, PlacementRole, SyncMode};
+use jkb_types::{EdgeType, ItemId, PlacementRole};
 use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 
@@ -377,8 +377,9 @@ pub struct Added {
 }
 
 /// `task.add`: create a task from a quick-add line, homed by the rules the CLI documents — `--home`
-/// over a `+ns` in the line, a subtask beside its parent, otherwise the ambient repo's inbox (or its
-/// backlog) — and managed: a task is never bound to a file.
+/// over a `+ns` in the line, a subtask beside its parent, a task under a step: the step's
+/// repository's inbox (or its backlog), otherwise the ambient repo's inbox (or its backlog) — and
+/// managed: a task is never bound to a file.
 ///
 /// # Errors
 /// A malformed line or ref, an `#onto=` tag, a home the rules cannot settle, `--sync` (the retired
@@ -459,23 +460,16 @@ pub fn add(
         spec.home.clone_from(home);
         explicit = true;
     }
-    // A subtask defaults to living beside its parent.
-    let parent = match &ask.under {
-        Some(reference) => {
-            let pid = jkb_core::plan::resolve_parent_ref(conn, meta, reference)?
-                .ok_or_else(|| AddFailure::Refused(no_item(reference)))?;
-            if !explicit {
-                if let Some(home) = home_beside(conn, pid, scope)? {
-                    spec.home = home;
-                    explicit = true;
-                }
-            }
-            Some(pid)
-        }
-        None => None,
-    };
-
-    let assented = settle_home(conn, ask, &mut spec, explicit, server_home)?;
+    let (parent, home_mount) = parent_and_home(
+        conn,
+        meta,
+        ask,
+        &mut spec,
+        &mut explicit,
+        scope,
+        server_home,
+    )?;
+    let assented = settle_home(ask, &mut spec, explicit, home_mount.as_deref())?;
     spec.under = filed_under(conn, ask, parent, server_home)?;
     if let Some(also) = &ask.also {
         spec.mirrors.push(jkb_core::ns::normalize(also)?);
@@ -505,6 +499,45 @@ pub fn add(
         home: spec.home,
         binding: synced,
     })
+}
+
+/// `task.add`'s `--under` parent, resolved, and the mount namespace to home by when nothing explicit
+/// settles the home. A subtask defaults to living beside its parent (setting `spec.home` and
+/// `explicit`). A plan step is placed nowhere, so a task under one is homed in the step's
+/// repository (its design's, [`jkb_core::plan::repo_of_task`]), whatever the cwd; the ambient mount
+/// only when nothing names a repository.
+fn parent_and_home(
+    conn: &Connection,
+    meta: &jkb_core::WriteMeta,
+    ask: &AddAsk,
+    spec: &mut task::NewTask,
+    explicit: &mut bool,
+    scope: Option<ItemId>,
+    server_home: Option<&Path>,
+) -> Result<(Option<ItemId>, Option<String>), AddFailure> {
+    let mut parent_repo = None;
+    let parent = match &ask.under {
+        Some(reference) => {
+            let pid = jkb_core::plan::resolve_parent_ref(conn, meta, reference)?
+                .ok_or_else(|| AddFailure::Refused(no_item(reference)))?;
+            if !*explicit {
+                if let Some(home) = home_beside(conn, pid, scope)? {
+                    spec.home = home;
+                    *explicit = true;
+                } else {
+                    parent_repo = jkb_core::plan::repo_of_task(conn, pid)?;
+                }
+            }
+            Some(pid)
+        }
+        None => None,
+    };
+    let home_mount = match (*explicit, parent_repo) {
+        (true, _) => None,
+        (false, Some(repo)) => Some(format!("repos/{repo}")),
+        (false, None) => crate::kb::ambient(conn, &ask.cwd, &ask.client_home, server_home)?,
+    };
+    Ok((parent, home_mount))
 }
 
 /// `task.add`'s line, and its line and body together as they are stored, at most
@@ -558,22 +591,21 @@ fn home_beside(
     Ok(beside)
 }
 
-/// `task.add`'s homing, for a task with no explicit placement: the ambient repo's backlog with
-/// `backlog` (the global one only when the client confirmed it), else the ambient repo's inbox mirrored
-/// into the global inbox (D26.3), else the default home. `false` when the global backlog is where it
+/// `task.add`'s homing, for a task with no explicit placement: `home_mount`'s backlog with
+/// `backlog` (the global one only when the client confirmed it), else `home_mount`'s inbox mirrored
+/// into the global inbox (D26.3), else the default home. `home_mount` is the `--under` parent's
+/// repository when it names one, else the ambient mount. `false` when the global backlog is where it
 /// goes and the client has not confirmed it — the home is still set, so the rest can be judged.
 fn settle_home(
-    conn: &Connection,
     ask: &AddAsk,
     spec: &mut task::NewTask,
     explicit: bool,
-    server_home: Option<&Path>,
+    home_mount: Option<&str>,
 ) -> Result<bool, ApiError> {
     let invalid = |why: &str| ApiError::with_code(ErrorCode::Invalid, why);
-    // The whole ambient mount namespace (`repos/proj`), not a repo name: a task is homed under
+    // The whole mount namespace (`repos/proj`), not a repo name: a task is homed under
     // `tasks/<mount>/…` (`tasks/repos/proj/.backlog`), which is what the inbox's D26.3 mirror and
     // the tests pin. Unlike `jkb design`, which homes by repo name (`designs/proj`).
-    let ambient_mount = || crate::kb::ambient(conn, &ask.cwd, &ask.client_home, server_home);
     if explicit {
         if ask.backlog {
             return Err(invalid(
@@ -583,13 +615,13 @@ fn settle_home(
         }
     } else if ask.backlog {
         let root = task::DEFAULT_ROOT;
-        if let Some(mount) = ambient_mount()? {
+        if let Some(mount) = home_mount {
             spec.home = format!("{root}/{mount}/.backlog");
         } else {
             spec.home = format!("{root}/.backlog");
             return Ok(ask.global_backlog);
         }
-    } else if let Some(mount) = ambient_mount()? {
+    } else if let Some(mount) = home_mount {
         spec.home = format!("{}/{mount}/inbox", task::DEFAULT_ROOT);
         spec.mirrors = vec![task::DEFAULT_HOME.to_owned()];
     }
@@ -600,23 +632,29 @@ fn settle_home(
 /// asked for the retired `tasks` serializer's file, so it is refused, naming the retirement.
 fn file_new_task(ask: &AddAsk) -> Result<Option<String>, ApiError> {
     if ask.sync {
-        // Named from the one table of retired serializers, never spelled here.
-        let retired = jkb_core::mount::RETIRED_SERIALIZERS
-            .iter()
-            .map(|r| {
-                format!(
-                    "the {} serializer was retired {} ({})",
-                    r.name, r.since, r.why
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(ApiError::with_code(
-            ErrorCode::Invalid,
-            format!("--sync: {retired}; a task is always managed in jkb"),
-        ));
+        return Err(sync_retired("--sync"));
     }
     Ok(None)
+}
+
+/// The refusal of a task file binding, asked for as `what`: binding a task to a file was the retired
+/// `tasks` serializer's alone, so the retirement is named — from the one table of retired
+/// serializers, never spelled here.
+fn sync_retired(what: &str) -> ApiError {
+    let retired = jkb_core::mount::RETIRED_SERIALIZERS
+        .iter()
+        .map(|r| {
+            format!(
+                "the {} serializer was retired {} ({})",
+                r.name, r.since, r.why
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    ApiError::with_code(
+        ErrorCode::Invalid,
+        format!("{what}: {retired}; a task is always managed in jkb"),
+    )
 }
 
 /// `task.set`: any of status, priority and due, in one transaction.
@@ -1102,12 +1140,16 @@ pub fn unplace(
     })
 }
 
-/// `task.bind`: bind a task to `managed:` storage, or with `sync` to a file.
+/// `task.bind`: bind a task to `managed:` storage — what `jkb task bind --managed` asks, to detach a
+/// task from a file it is still bound to.
+///
+/// `sync`, a file to bind the task to, is refused on every backend, naming the retirement: a task
+/// bound to a file was the retired `tasks` serializer's line in its `tasks.md`, and tasks are now
+/// managed in jkb only. It is kept on the wire for a client one build older.
 ///
 /// # Errors
-/// [`ErrorCode::Forbidden`] for any `sync` binding under `roots` — a file binding is exactly how a
-/// row would choose a host file for sync to read and write (design H4) — or for rebinding a task bound
-/// outside them; [`ErrorCode::NotFound`]; or a failed write.
+/// [`ErrorCode::Invalid`] for any `sync`; [`ErrorCode::Forbidden`] for rebinding a task bound outside
+/// `roots`; [`ErrorCode::NotFound`]; or a failed write.
 pub fn bind(
     conn: &Connection,
     meta: &jkb_core::WriteMeta,
@@ -1115,17 +1157,11 @@ pub fn bind(
     sync: Option<&str>,
     roots: Option<&FileRoots>,
 ) -> Result<(), ApiError> {
-    if sync.is_some() && roots.is_some() {
-        return Err(forbidden(
-            "binding a task to a file is refused through the daemon: the host's sync would read and \
-             write that file. Run `jkb task bind --sync` on the host.",
-        ));
+    if sync.is_some() {
+        return Err(sync_retired("task.bind's sync"));
     }
     let id = writable(conn, reference, roots)?;
-    match sync {
-        Some(uri) => binding::set(conn, meta, id, uri, Some(SyncMode::Bidirectional), None)?,
-        None => binding::set(conn, meta, id, task::MANAGED_BINDING, None, None)?,
-    }
+    binding::set(conn, meta, id, task::MANAGED_BINDING, None, None)?;
     Ok(())
 }
 
@@ -1529,6 +1565,11 @@ mod board_wire {
                 title: "The dependency".into(),
             }],
             review_rounds: 0,
+            operator_only: if phase == Some("design_review") {
+                vec!["flagged".into()]
+            } else {
+                Vec::new()
+            },
             grant: None,
             group: format!("task:{uid}"),
             group_agents: Vec::new(),

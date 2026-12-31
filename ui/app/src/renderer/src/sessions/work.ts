@@ -480,17 +480,42 @@ export function phaseBar(phases: readonly string[] | undefined, phase: string | 
  * (`implement`) that no running subagent is bound to (to it, or to its group's lead) is "approved,
  * not started", never "implementing" like one being built — whether or not the coordinator holds its
  * claim: the coordinator's own claim is not an implementer (review round 1, 2026-12-17). One awaiting
- * design approval says whose it waits on, from its strategy's `approves_design` toggle (you alone, or
- * a role besides you). Any other phase is `phaseWords`'.
+ * design approval says whose it waits on: yours alone when `decisionOf` says it waits on you (the
+ * rule the right slot and the rail read, so a row and the rail cannot disagree), else the roles its
+ * `approves_design` toggle names besides you, from the toggles in effect. Any other phase is
+ * `phaseWords`'.
  */
-export function rowPhaseWords(hold: Pick<Hold, "phase" | "status" | "strategy">, building: boolean): string {
+export function rowPhaseWords(hold: Pick<Hold, "phase" | "status" | "strategy"> & Partial<Pick<Hold, "grant" | "operator_only">>, building: boolean): string {
   if (hold.phase === "implement" && !building) return NOT_STARTED;
   if (hold.phase === "design_review" && hold.strategy !== null) {
-    const roles = hold.strategy.toggles.find((t) => t.name === "approves_design")?.roles ?? [];
+    if (decisionOf(hold)?.key === "approve_design") return "awaiting your design approval";
+    const roles = togglesInEffect(hold).find((t) => t.name === "approves_design")?.roles ?? [];
     const others = roles.filter((r) => r !== "operator");
-    if (roles.length > 0) return others.length === 0 ? "awaiting your design approval" : `awaiting design approval: ${others.join(" or ")} or you`;
+    if (others.length > 0) return `awaiting design approval: ${others.join(" or ")} or you`;
   }
   return phaseWords(hold.phase, hold.status);
+}
+
+/**
+ * The toggles in effect for a hold: where the session's strategy applies, the task's own widened by
+ * it (jkb's per-task answer); else the task's own. Empty for a task whose strategy cannot be read.
+ */
+function togglesInEffect(hold: Pick<Hold, "strategy"> & Partial<Pick<Hold, "grant">>): readonly ToggleFacts[] {
+  return hold.grant?.applies === true ? hold.grant.toggles : (hold.strategy?.toggles ?? []);
+}
+
+/**
+ * Whether its design is yours alone to decide by jkb's own rule (`Current::operator_only`, carried
+ * on the hold): it waits in design review and touches one of your decisions. No strategy or session
+ * grant widens past it. A hold from an older daemon carries none.
+ */
+export function designOnlyYou(hold: Pick<Hold, "phase"> & Partial<Pick<Hold, "operator_only">>): boolean {
+  return hold.phase === "design_review" && (hold.operator_only ?? []).length > 0;
+}
+
+/** The kinds a hold's "waiting on you" is explained by: jkb's `operator_only` while `designOnlyYou`, else none. */
+export function onlyYouKinds(hold: Pick<Hold, "phase"> & Partial<Pick<Hold, "operator_only">>): readonly string[] {
+  return designOnlyYou(hold) ? (hold.operator_only ?? []) : [];
 }
 
 /** A task at `implement` nobody is building: its design is approved, and it waits to be scheduled. */
@@ -508,18 +533,20 @@ const DECISIONS: readonly { readonly phase: string; readonly key: DecisionKey; r
  * design, or landing it. The same facts *Must ask you* reads. A task whose strategy cannot be read
  * waits on nobody here: that is never guessed.
  */
-export function decisionOf(hold: Pick<Hold, "phase" | "strategy"> & Partial<Pick<Hold, "grant">>): { readonly key: DecisionKey; readonly what: string } | undefined {
+export function decisionOf(hold: Pick<Hold, "phase" | "strategy"> & Partial<Pick<Hold, "grant" | "operator_only">>): { readonly key: DecisionKey; readonly what: string } | undefined {
   if (hold.strategy === null || hold.phase === null) return undefined;
   const d = DECISIONS.find((x) => x.phase === hold.phase);
   if (d === undefined) return undefined;
+  // A design that touches one of your decisions is yours whatever any toggle names: jkb's rule,
+  // checked first, as `Current::authorize` checks it after the strategy's answer.
+  if (designOnlyYou(hold)) return { key: d.key, what: d.what };
   // Where the session's strategy applies, the toggles in effect are the task's own widened by it
   // (jkb's per-task answer): a task the session may now approve or land waits on nobody else.
-  const toggles = hold.grant?.applies === true ? hold.grant.toggles : hold.strategy.toggles;
-  return onlyYou(toggles, d.key) ? { key: d.key, what: d.what } : undefined;
+  return onlyYou(togglesInEffect(hold), d.key) ? { key: d.key, what: d.what } : undefined;
 }
 
 /** "waiting on you: <what>", or `undefined` (`decisionOf`'s words). */
-export function waitingOnYou(hold: Pick<Hold, "phase" | "strategy"> & Partial<Pick<Hold, "grant">>): string | undefined {
+export function waitingOnYou(hold: Pick<Hold, "phase" | "strategy"> & Partial<Pick<Hold, "grant" | "operator_only">>): string | undefined {
   return decisionOf(hold)?.what;
 }
 
@@ -1245,6 +1272,22 @@ export function branchWords(card: Pick<SessionCard, "branch" | "holds">): string
   return named.size === 0 ? undefined : named.size === 1 ? "1 branch" : `${named.size} branches`;
 }
 
+/**
+ * What the header says of where the session's work lands: the staging branch its open tasks were
+ * started onto (with their repository), or how many different ones; nothing when none records one.
+ * Its open tasks are those it holds or an agent of it is on, not an earlier run's and not finished.
+ */
+export function landsOnWords(card: Pick<SessionCard, "repo" | "holds">): { readonly repo: string | null; readonly branch: string } | { readonly branches: number } | undefined {
+  const onto = new Set(
+    card.holds
+      .filter((h) => !h.earlier && (h.claimed || h.bound_agents.length > 0) && h.status !== "done" && h.status !== "cancelled" && h.onto !== null)
+      .map((h) => h.onto as string),
+  );
+  if (onto.size === 0) return undefined;
+  if (onto.size === 1) return { repo: card.repo, branch: [...onto][0] as string };
+  return { branches: onto.size };
+}
+
 // ---- the staging frame -----------------------------------------------------------------------------
 
 /**
@@ -1252,9 +1295,11 @@ export function branchWords(card: Pick<SessionCard, "branch" | "holds">): string
  * repository says (`jkb code branches`) and what the records say (its tasks' landings): `open` has
  * work not yet in trunk; `new` was cut at trunk with nothing landed on it yet, so it is where new work
  * goes; `closed` has its pull request closed unmerged, which needs a decision; `merged` is in trunk;
- * `gone` exists neither here nor on the remote; `unknown` could not be read.
+ * `gone` exists neither here nor on the remote; `retired` shares no history with trunk (it was cut on
+ * a history trunk no longer has, so nothing on it can merge, and its counts mean nothing); `unknown`
+ * could not be read.
  */
-export type StagingState = "open" | "new" | "closed" | "merged" | "gone" | "unknown";
+export type StagingState = "open" | "new" | "closed" | "merged" | "gone" | "retired" | "unknown";
 
 /** Where a branch's work is in the landing order: the buckets, in the order the frame draws them. */
 export const BUCKETS = ["landable", "review", "building", "waiting", "design"] as const;
@@ -1335,7 +1380,8 @@ export type BranchRead =
 
 /**
  * A branch's state, first match wins (the design's order): no facts, or facts that could not be read,
- * are `unknown` — never drawn as open or as merged; on neither side is `gone`; a merge commit, the
+ * are `unknown` — never drawn as open or as merged; on neither side is `gone`; sharing no history with
+ * trunk is `retired`, never current, whatever it holds; a merge commit, the
  * content probe or a merged pull request is `merged`; a tip on trunk's line is `merged` once a landing
  * onto it is recorded (`landedOnto`), else `new`; a closed pull request is `closed`; the rest is open.
  */
@@ -1343,6 +1389,7 @@ export function branchState(facts: BranchFacts | undefined, landedOnto: boolean)
   if (facts === undefined) return { state: "unknown", reason: "the repository has not answered for it yet" };
   if (facts.exists === "unknown") return { state: "unknown", reason: facts.merged.reason ?? "its refs could not be read" };
   if (facts.exists === "none") return { state: "gone", reason: null };
+  if (facts.history === "unrelated") return { state: "retired", reason: null };
   const pr = facts.pr?.state ?? null;
   const ev = facts.merged.evidence;
   if (ev === "merge_commit" || ev === "content" || pr === "merged") return { state: "merged", reason: null };
@@ -1534,7 +1581,8 @@ export function stagingFrame(
       name,
       state: read !== undefined && !read.ok ? "unknown" : state,
       reason: read !== undefined && !read.ok ? read.why : reason,
-      ahead: facts?.ahead ?? null,
+      // A retired branch's count is meaningless: never shown.
+      ahead: state === "retired" ? null : (facts?.ahead ?? null),
       unpushed,
       pr: recordedPr,
       // A read that failed, or has not answered, is never drawn as "no pull request": it says why.
@@ -1657,6 +1705,8 @@ export function stagingStateWords(b: Pick<StagingBranch, "state" | "ahead" | "un
       return `merged into ${trunk}`;
     case "gone":
       return "no longer exists";
+    case "retired":
+      return `retired: it shares no history with ${trunk}, so nothing on it can merge`;
     case "unknown":
       return "state not known";
   }

@@ -226,7 +226,7 @@ fn branches_json(dir: &Path, read: &CodeBranches) -> serde_json::Value {
         .map(|b| {
             serde_json::json!({
                 "name": b.name, "local": b.local, "remote": b.remote, "exists": b.exists.as_str(),
-                "ahead": b.ahead, "unpushed": b.unpushed,
+                "ahead": b.ahead, "history": b.history.as_str(), "unpushed": b.unpushed,
                 "merged": {
                     "evidence": b.merged.evidence.as_str(), "commit": b.merged.commit,
                     "pr": b.merged.pr, "reason": b.merged.reason,
@@ -461,8 +461,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use crate::gitrepo::{
-        BranchExists, BranchFacts, BranchMerged, BranchPr, BranchTrunk, CodeBranches, CodeChange,
-        CodeChanges, CodeFile, CodeWorktree, MergeEvidence, Side,
+        BranchExists, BranchFacts, BranchHistory, BranchMerged, BranchPr, BranchTrunk,
+        CodeBranches, CodeChange, CodeChanges, CodeFile, CodeWorktree, MergeEvidence, Side,
     };
 
     /// What `jkb code … --json` prints, held to `ui/core/test/fixtures/code-wire.json` — the file
@@ -578,6 +578,7 @@ mod tests {
                     remote: Some("c".repeat(40)),
                     exists: BranchExists::Both,
                     ahead: Some(0),
+                    history: BranchHistory::Shared,
                     unpushed: Some(1),
                     merged: merged(
                         MergeEvidence::MergeCommit,
@@ -593,6 +594,7 @@ mod tests {
                     remote: None,
                     exists: BranchExists::Local,
                     ahead: Some(3),
+                    history: BranchHistory::Shared,
                     unpushed: Some(3),
                     merged: merged(MergeEvidence::None, None, None, None),
                     pr: Some(BranchPr {
@@ -607,6 +609,7 @@ mod tests {
                     remote: None,
                     exists: BranchExists::Unknown,
                     ahead: None,
+                    history: BranchHistory::Unknown,
                     unpushed: None,
                     merged: merged(
                         MergeEvidence::Unknown,

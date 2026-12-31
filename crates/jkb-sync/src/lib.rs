@@ -26,4 +26,4 @@ pub use engine::{
 };
 pub use error::{Error, Result};
 pub use serializers::{resolve, DocumentSerializer, SyncDoc, SyncItem, SyncSerializer, AVAILABLE};
-pub use watch::{watch, watch_all};
+pub use watch::{is_read_only, watch, watch_all};

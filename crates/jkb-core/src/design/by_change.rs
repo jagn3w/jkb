@@ -220,6 +220,8 @@ pub(super) fn pending(
     design: ItemId,
     (now, read): (&Crdt, &Crdt),
 ) -> Result<Pending> {
+    #[cfg(test)]
+    super::cost::bump(&super::cost::PENDING);
     let analysed = analyse(conn, design, read)?;
     let changes = analysed
         .iter()

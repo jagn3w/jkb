@@ -31,6 +31,7 @@ import type { ExecChainPreview, ExecLog, ExecPreview, ExecStarted, ExecStepPrevi
 import { useNavigation } from "../navigation";
 import { jumpMorph, useJump } from "../sessions/jump";
 import { openRow, railOpens, type Rail } from "../sessions/work";
+import { WaitingOnYou } from "../sessions/WaitingOnYou";
 import { commandLine, dirTailShown, historyStatus, runDuration } from "./command";
 import { DiffPre, EscapedPre, Segments } from "./Escaped";
 import { Explained } from "../Explained";
@@ -201,7 +202,11 @@ export function NeedsRail({
                 <button type="button" className="link" onClick={open} data-morph={t.uid}>
                   {t.title}
                 </button>
-                {t.right.kind === "you" && <span className="needs-text">waiting on you: {t.right.what}</span>}
+                {t.right.kind === "you" && (
+                  <span className="needs-text">
+                    <WaitingOnYou hold={t.hold} />: {t.right.what}
+                  </span>
+                )}
                 {design && (
                   <span className="request-actions">
                     <button type="button" className="bar-button primary" data-morph={t.uid} aria-description={EXPLAIN.sessions.decideDesign} onClick={open}>

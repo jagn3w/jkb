@@ -59,6 +59,8 @@ pub const fn support(command: &Command) -> Support {
         }
         // Git and the files themselves (the Code tab's host reads).
         | Command::Code { .. }
+        // Git, git's ref lines on stdin and the embedded scanner: the pre-push hook's scan.
+        | Command::Scrub { .. }
         // Git and a verified base, like `exec base`.
         | Command::Staging {
             cmd: StagingCmd::Ready { .. },
@@ -279,6 +281,9 @@ pub fn beyond_rbac(command: &Command) -> bool {
             cmd: DesignCmd::Export { to, .. },
         } => to.is_some(),
         Command::Task { .. }
+        // Reads only the pushing checkout's git and git's ref lines, and answers a verdict: it names no
+        // file and runs no command the caller wrote.
+        | Command::Scrub { .. }
         // Refused with `JKB_REMOTE` set ([`support`]): they would read here, but never run here.
         | Command::Mount { .. }
         | Command::Sync { .. }
@@ -686,6 +691,10 @@ pub fn run(cli: Cli, remote: &str) -> Result<()> {
                 cmd: ExecCmd::LandGate,
             } => super::exec_cli::land_runner::gate_cli(),
             Command::Code { cmd } => super::code_cli::run(&cmd, cli.json),
+            Command::Scrub { cmd } => {
+                super::scrub::run(&cmd);
+                Ok(())
+            }
             command @ Command::Staging {
                 cmd: StagingCmd::Ready { .. },
             } => super::staging_ready_cli(&command, cli.json),

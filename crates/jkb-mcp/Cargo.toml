@@ -22,6 +22,7 @@ thiserror.workspace = true
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "io-std"] }
 
 [dev-dependencies]
-jkb-core = { version = "0.1.0", path = "../jkb-core" }
+# `plan-audit`: every statement these tests run is plan-audited (jkb-core `src/plan_audit`).
+jkb-core = { version = "0.1.0", path = "../jkb-core", features = ["plan-audit"] }
 jkb-index = { version = "0.1.0", path = "../jkb-index" }
 tempfile = "3.27.0"

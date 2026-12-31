@@ -77,7 +77,7 @@ export class InFlightProvider implements vscode.TreeDataProvider<FlightNode> {
         [
           `**${b.branch}** — the branch this batch lands on before trunk.`,
           "",
-          `- ${b.ahead} commit(s) ahead of trunk`,
+          b.ahead === null ? "- shares no history with trunk: nothing on it can merge" : `- ${b.ahead} commit(s) ahead of trunk`,
           `- ${b.tasks.length} task(s)`,
           b.checkout ? `- checked out at \`${b.checkout}\`` : "- not checked out",
           b.merged ? "- already merged into trunk" : "",

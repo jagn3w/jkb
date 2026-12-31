@@ -4,10 +4,12 @@ import {
   approvalsOp,
   decodeApprovals,
   decodeRevisited,
+  decodeWaiting,
   decisionsFor,
   holderWords,
   revisitedWords,
   revisitOp,
+  waitingOp,
   roleWord,
   strategyLabel,
   strategyName,
@@ -17,13 +19,15 @@ import {
   type DecisionToggle,
   type SessionCard,
   type Strategies,
+  type WaitingDesign,
 } from "@jkb/core";
 
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
-import { markSeen, unseen, useSeen, type Seen } from "./approvalsSeen";
+import { markSeen, splitApprovals, unseen, useSeen, type Seen } from "./approvalsSeen";
 import { ApprovedWithoutYou, SECTION_APPROVED } from "./ApprovedWithoutYou";
 import { useStrategies } from "./pageData";
+import { WaitingForYou } from "./WaitingForYou";
 import { grantWords, rulesLine, rulesOf, selfApprovalWords, type RulesBlock } from "./work";
 import { mainAgent, otherRulesWords, reviewGateWords, sessionIdentity, sessionToggles, strategyDiffers } from "./workspace";
 
@@ -161,24 +165,31 @@ function OtherRules({
 /**
  * *Decisions*, the full page (the Sessions tab design, "Decisions, Agents and Settings"): one line
  * naming the strategy these come from, with *Change in Settings*; then
+ * 0. **Designs waiting for you**: every design, in any session or none, whose next actor is you
+ *    (`workflow.waiting`), newest submission first, each title opening the design. Read when the page
+ *    opens and after a Revisit;
  * 1. **Decisions**: the operator-reserved decisions split into what the main agent may do without
  *    asking and what waits for the operator, computed by `decisionsFor` from the session's OWN
  *    strategy (never mixed with other tasks' rules), and a line to *Tasks on other rules* when some
  *    differ; then **Approved without you**, the designs it approved because its strategy let it
- *    (`workflow.approvals`), with Revisit. Opening the page marks them seen (`approvalsSeen`), and the
- *    ones new at opening keep their mark until it closes;
+ *    (`workflow.approvals`), with Revisit: the ones that need you (new at opening, or sent back to
+ *    you) open, the rest folded under "Decided (N)" (`splitApprovals`). Opening the page marks them
+ *    seen (`approvalsSeen`), and the ones new at opening keep their mark until it closes;
  * 2. **Tasks on other rules**: each other strategy and version its open tasks run, with what differs.
  * Nothing here is editable but Revisit: the session's settings are the Settings page's.
  */
 export function DecisionsPage({
   card,
   onTask,
+  onDesign,
   onChanged,
   onSettings,
   strategies,
 }: {
   readonly card: SessionCard | undefined;
   readonly onTask: (uid: string) => void;
+  /** Open a task's design in its own tab, as the rail does. */
+  readonly onDesign: (uid: string, title: string) => void;
   /** Read the session's card again, after a Revisit. */
   readonly onChanged: () => Promise<void>;
   /** Open the Settings sub-tab, where the strategy is changed. */
@@ -194,7 +205,18 @@ export function DecisionsPage({
   // What was seen when the page opened: the rows new then keep their mark until it closes.
   const seenNow = useSeen();
   const [seenAtOpen] = useState<Seen>(seenNow);
+  const [waiting, setWaiting] = useState<readonly WaitingDesign[] | undefined>(undefined);
+  const [waitingError, setWaitingError] = useState<string | undefined>(undefined);
   const shownSession = card?.summary.session;
+  const readWaiting = async (): Promise<void> => {
+    const d = decodeWaiting(await op(waitingOp()));
+    if (!d.ok) {
+      setWaitingError(d.error.message);
+      return;
+    }
+    setWaitingError(undefined);
+    setWaiting(d.value);
+  };
   const readApprovals = async (s: string): Promise<void> => {
     const d = decodeApprovals(await op(approvalsOp(s)));
     if (!d.ok) {
@@ -210,6 +232,10 @@ export function DecisionsPage({
   useEffect(() => {
     if (shownSession !== undefined) void readApprovals(shownSession);
   }, [shownSession]);
+  // Read once when the page opens: a Revisit reads it again itself.
+  useEffect(() => {
+    void readWaiting();
+  }, []);
   if (card === undefined) return <p className="muted plan-hint">Reading who this session is…</p>;
   const session = card.summary.session;
   const revisit = async (a: Approval, note: string): Promise<void> => {
@@ -219,12 +245,15 @@ export function DecisionsPage({
       const done = decodeRevisited(await op(revisitOp(a.task.uid, a.row, note)));
       setRevisitNotice(done.ok ? revisitedWords(done.value) : done.error.message);
       await readApprovals(session);
+      await readWaiting();
       await onChanged();
     } finally {
       setBusy(false);
     }
   };
   const now = Date.now();
+  // New to you as the page opened: the "new" mark, and one half of what needs you.
+  const fresh = (a: Approval): boolean => unseen(seenAtOpen, session, a);
   const main = mainAgent(card.agents);
   const role = main?.role ?? null;
   const defaultName = listing === undefined ? undefined : strategyName(listing.default);
@@ -256,6 +285,9 @@ export function DecisionsPage({
           Change in Settings
         </button>
       </p>
+      <Section title="Designs waiting for you" answers="Every design, in any session, that only you can approve.">
+        <WaitingForYou designs={waiting} error={waitingError} session={session} now={now} kinds={listing?.operator_kinds} onDesign={onDesign} onTask={onTask} />
+      </Section>
       <Section title="Decisions" answers={`What ${actor.replace(/^The /, "the ").replace(/^This /, "this ")} may decide alone under ${ownLabel}, and what waits for you.`}>
         <div className="decision-groups">
           <div className="decision-group" data-group="may" aria-label="May without asking you">
@@ -289,9 +321,9 @@ export function DecisionsPage({
           </div>
         </div>
         <ApprovedWithoutYou
-          approvals={approvals}
+          split={approvals === undefined ? undefined : splitApprovals(approvals, fresh)}
           error={approvalsError}
-          fresh={(a) => unseen(seenAtOpen, session, a)}
+          fresh={fresh}
           now={now}
           onTask={onTask}
           onRevisit={(a, note) => void revisit(a, note)}

@@ -149,6 +149,43 @@ export const EXPLAIN = {
       "The version of the database layout of the jkb this app talks to, the one running outside the container. It is not this checkout's: when this checkout's code expects a newer one, the app's jkb is behind it.",
   },
 
+  // ---- find in page (the top bar's find bar, a terminal's find row) -------------------------------
+  find: {
+    /** The bar's count: how many matches, and how many of them are inside closed sections. */
+    count: (total: number, folded: number, capped: boolean) => {
+      if (total === 0)
+        return "Nothing on this page matches. Find searches the text this tab shows, including text inside closed sections, and not the other tabs.";
+      const counted = capped ? `More than ${total} matches in the text this tab shows: find stops counting there.` : `${count(total, "match", "matches")} in the text this tab shows.`;
+      if (folded === 0) return counted;
+      if (total === 1) return `${counted} It is inside a closed section, which opens when you reach it.`;
+      const which = folded === total ? "All of them are" : `${folded} of them ${folded === 1 ? "is" : "are"}`;
+      return `${counted} ${which} inside closed sections, which open when you reach a match there.`;
+    },
+    /** The query field. */
+    field: (open: string, next: string, prev: string) =>
+      `Type to find text on this tab. ${next} goes to the next match, ${prev} to the one before, and Escape closes find. ${open} opens it from anywhere.`,
+    prev: (keys: string) => `Goes to the match before this one (${keys}).`,
+    next: (keys: string) => `Goes to the next match (${keys}).`,
+    matchCase: "Match case: when on, capital and small letters count as different, so \"Task\" does not find \"task\".",
+    close: "Closes find and takes the highlights away (Escape).",
+    /** The page has text find leaves to editors and terminals, which search their own. */
+    elsewhere: (editors: number, terminals: number, editorKey: string, terminalKey: string) => {
+      const own = (n: number, what: string, key: string): string =>
+        n === 1 ? `The ${what} on this page searches its own text: press ${key} inside it.` : `The ${n} ${what}s on this page search their own text: press ${key} inside one.`;
+      const said = [editors === 0 ? "" : own(editors, "editor", editorKey), terminals === 0 ? "" : own(terminals, "terminal", terminalKey)].filter((x) => x !== "");
+      return `${said.join(" ")} Find skips ${editors + terminals === 1 ? "it" : "them"} here, because only the lines on screen are drawn.`;
+    },
+    searchEditor:
+      "Opens the editor's own search with this text. The page's find skips the editor, which draws only the lines on screen: its own search covers the whole document.",
+    /** A terminal's find row. */
+    terminalField: (prev: string) =>
+      `Searches this terminal's output, scrollback included. Enter goes to the next match, ${prev} to the one before, and Escape closes it.`,
+    /** A terminal's find row says found or not: the terminal cannot count its matches. */
+    terminalResult: (found: boolean) =>
+      found ? "Found: the match is selected in the terminal. Enter goes to the next one." : "Nothing in this terminal's output and scrollback matches.",
+    terminalClose: "Closes the terminal's find and clears its selection (Escape).",
+  },
+
   // ---- Sessions: the strip and the header --------------------------------------------------------
   sessions: {
     chipDot:
@@ -163,6 +200,12 @@ export const EXPLAIN = {
     branches:
       "This session's checkout was not read, and its tasks are on these branches. One of them is not the session's branch: a coordinator's tasks land one after another.",
     branch: "The git branch checked out where this session runs.",
+    /** The header's "lands on": where the session's open work lands. */
+    landsOn: (repo: string | null, branch: string) =>
+      `This session's open work lands on ${branch}${repo === null ? "" : ` in ${repo}`}: the staging branch its tasks were started onto. The branch its checkout is on is under Agents & rules.`,
+    landsOnMany: (n: number) =>
+      `This session's open tasks land on ${n} different staging branches. The Work tab shows each as its own lane. The branch its checkout is on is under Agents & rules.`,
+    checkout: "The git branch checked out where this session runs: where its files are, which is not where its work lands.",
     /** The branch, with when it was read: re-read on every refresh, and every 30 s for the session shown. */
     branchRead: (at: number, failed: boolean) =>
       failed
@@ -281,6 +324,25 @@ export const EXPLAIN = {
     pr: "The pull request this branch lands through, as its tasks recorded it.",
     glyph: "● this session has claimed the task, so it is its work. ○ one of its agents works on it, and the session has not claimed it.",
     you: "Its current step is a decision only you can make under its strategy: approving its design, or landing it.",
+    /**
+     * Why only you can approve a design, for the hover of "waiting on you": each kind jkb named
+     * (`operator_only`) in the words the strategies listing serves for it (`operator_kinds`, the text
+     * *Waits for you* uses), `undeclared` and `revisit` in words of their own, and a kind neither
+     * knows by its name.
+     */
+    onlyYou: (kinds: readonly string[], listed: readonly { readonly kind: string; readonly describe: string }[] | undefined): string => {
+      const words = kinds.map((k) => {
+        if (k === "undeclared") return "it did not say which of your decisions it touches";
+        if (k === "revisit") return "you asked to see it again";
+        return listed?.find((x) => x.kind === k)?.describe ?? `it touches one of your decisions (${k.replaceAll("_", " ")})`;
+      });
+      const last = words[words.length - 1] ?? "it touches one of your decisions";
+      const joined = words.length <= 1 ? last : `${words.slice(0, -1).join("; ")}; and ${last}`;
+      return `Only you can approve this design: ${joined}, so the session's rules cannot approve it for you.`;
+    },
+    /** "waiting on you" on hover: why only you, when jkb named kinds (`onlyYouKinds`); else what it means. */
+    youWhy: (kinds: readonly string[], listed: readonly { readonly kind: string; readonly describe: string }[] | undefined): string =>
+      kinds.length > 0 ? EXPLAIN.work.onlyYou(kinds, listed) : EXPLAIN.work.you,
     landed: "Tasks that have finished, landed or cancelled, folded away so the open work comes first. Open it to list them, one line each; a title opens that task.",
     earlier:
       "Open tasks this session does not hold now: it has no claim on them, no agent of it is on them, and nothing has happened on them since this session's current Claude process started. Left by an earlier run, they are listed apart so they are not read as its work; nothing here releases or changes them.",
@@ -352,6 +414,8 @@ export const EXPLAIN = {
           return "Merged: everything on it is in the default branch, so it is history, not current work.";
         case "gone":
           return "This branch exists neither on this machine nor on GitHub any more.";
+        case "retired":
+          return "Retired: this branch shares no history with the default branch. It was cut before the history was rewritten, so nothing on it can merge, and how many commits it has is not counted. Its unfinished tasks are reopened by `jkb staging retire`.";
         default:
           return "Its state could not be read just now, so it is shown as it was first used, neither as open nor as merged. The reason follows when there is one.";
       }
@@ -396,8 +460,10 @@ export const EXPLAIN = {
     stranded: (state: string) =>
       state === "gone"
         ? "These open tasks are set to land on a branch that no longer exists. Choose another branch for them."
-        : "These open tasks are set to land on a branch that is already merged. Choose an open branch for them, so their work is not left behind.",
-    history: "Staging branches whose work is done: merged into the default branch, or no longer existing. Each line says how its tasks ended; open one to list them.",
+        : state === "retired"
+          ? "These open tasks are set to land on a retired branch: it shares no history with the default branch, so nothing on it can land. Choose an open branch for them, or have the coordinator run `jkb staging retire` to reopen them."
+          : "These open tasks are set to land on a branch that is already merged. Choose an open branch for them, so their work is not left behind.",
+    history: "Staging branches whose work is done: merged into the default branch, retired (sharing no history with it), or no longer existing. Each line says how its tasks ended; open one to list them.",
     /** How a branch is known to be merged. */
     evidence: (evidence: string) =>
       evidence === "merge_commit"
@@ -410,6 +476,101 @@ export const EXPLAIN = {
   },
 
   // ---- Sessions: Decisions, Agents and Settings -------------------------------------------------------
+  // ---- the Work floor: what is happening now, by repository and staging branch -------------------------
+  floor: {
+    intro:
+      "What is happening now: each repository's staging branches as lanes, their open tasks in the stage they are at, and who is on each. Finished work is a count, never a row. It reads again every few seconds while it is on screen.",
+    lane: (name: string, onto: string) =>
+      `The repository and staging branch ${name}: work started onto it lands here first, and it lands on ${onto} in its turn. The line under it says how far it is ahead of ${onto}, what is not pushed, its pull request and its CI; its open tasks are in the column of the stage each is at.`,
+    trunk: (repo: string) => `The repository ${repo}: its lanes, one per staging branch, then its trunk strip, where every lane lands in the end.`,
+    landsOn: "The lane this one lands on, when it is not the repository's trunk: its work goes on from there.",
+    stage: (stage: string) =>
+      stage === "design"
+        ? "Design: its design is being written or waits for approval. No code is written yet."
+        : stage === "waiting"
+          ? "Waiting: its design is approved and nobody builds it yet."
+          : stage === "building"
+            ? "Building: an implementer is writing its code, or it is claimed for that."
+            : stage === "review"
+              ? "Review: its code waits for, or is in, a review round."
+              : stage === "ready"
+                ? "Ready: reviewed clean and able to land on its staging branch."
+                : "Landing: its landing is queued or running now.",
+    landed:
+      "How many of this lane's tasks landed, and how many were cancelled, in the last 24 hours. Open it to list the newest that landed; a title opens that task.",
+    unbranched:
+      "Not on a branch yet: open tasks of this repository that record no staging branch to land on. They have no lane until a session starts them onto one.",
+    released:
+      "Released without finishing: tasks this session worked on that it no longer holds and no agent of it is on, still open. Someone else may take them up; nothing here releases or changes them.",
+    trunkStrip: (repo: string, trunk: string) =>
+      `${repo}'s trunk, ${trunk}: where every lane of it lands in the end. It names the pull requests open from its staging branches into ${trunk}, and how many tasks landed straight onto ${trunk} in the last 24 hours.`,
+    prsInto: (trunk: string) =>
+      `The pull request on GitHub from each staging branch above into ${trunk}, and its state: open ones first. Merging one is what brings that branch's work into ${trunk}.`,
+    reached: (trunk: string) =>
+      `Tasks landed onto ${trunk} itself, not onto a staging branch, in the last 24 hours. Work that reaches ${trunk} when a staging branch's pull request merges is not counted here: that shows as the pull request's merged state above. Open it to list them; a title opens that task.`,
+    ci: (ci: "green" | "red" | "pending") =>
+      ci === "green"
+        ? "CI on GitHub ran green on every landing on this branch."
+        : ci === "red"
+          ? "CI on GitHub failed on a landing on this branch, and nothing waives it: the failing jobs are named. Land nothing more onto it until it is fixed."
+          : "CI on GitHub has not yet verified every landing on this branch: a run may still be going, or not have started.",
+    unread: (why: string) => `This repository's own git could not say this: ${why.replace(/[.\s]+$/, "")}.`,
+    /** One part of a lane's state line (`floor/trunk.ts`'s `StatePart`). */
+    statePart: (p: { readonly kind: string; readonly state?: string; readonly why?: string; readonly ci?: "green" | "red" | "pending" }): string =>
+      p.kind === "ahead"
+        ? EXPLAIN.work.ahead
+        : p.kind === "unpushed"
+          ? EXPLAIN.work.unpushed
+          : p.kind === "pr"
+            ? EXPLAIN.work.prState(p.state ?? "unknown")
+            : p.kind === "no_pr"
+              ? EXPLAIN.work.noPr
+              : p.kind === "pr_unknown"
+                ? EXPLAIN.work.prUnknown(p.why ?? "GitHub did not say")
+                : p.kind === "ci"
+                  ? EXPLAIN.floor.ci(p.ci ?? "pending")
+                  : EXPLAIN.floor.unread(p.why ?? "it did not answer"),
+    retired:
+      "Retired branches: staging branches that share no history with trunk. They were cut before trunk's history was rewritten, so nothing on them can land, and they are never drawn as lanes. Their open tasks are listed here; retiring a branch (jkb staging retire) puts them back to open.",
+    retiredBranch: (branch: string, readAt: string) =>
+      `${branch} shares no history with trunk, as git said when the staging branches were last listed (${readAt}). Open it to list the tasks still landing on it; a title opens that task.`,
+    why: (why: "held" | "bound" | "launched") =>
+      why === "held"
+        ? "This session holds this task's claim."
+        : why === "bound"
+          ? "One of this session's agents is working on this task."
+          : "This session launched the work this task belongs to.",
+    verdict: (verdict: string, basis: string) =>
+      `${
+        verdict === "working"
+          ? "Working: active right now."
+          : verdict === "waiting_on_you"
+            ? "Waiting on you: it asked you something, or waits for you to allow a tool call."
+            : verdict === "quiet"
+              ? "Quiet: nothing has moved for between a minute and a half and half an hour. It may be thinking through a long step."
+              : verdict === "stuck"
+                ? "Stuck?: nothing has moved for over half an hour, and it still holds the task. Worth a look."
+                : verdict === "stopped"
+                  ? "Stopped: this agent has ended. A claim it left is held by nobody working; the coordinator can take it back."
+                  : verdict === "abandoned"
+                    ? "Abandoned: claimed by a session that has ended, so nobody is on it."
+                    : "Held, nobody on it: a live session holds the claim, and none of its agents works on it now."
+      } ${
+        basis === "tool_call"
+          ? "Read from the tool call it is running now."
+          : basis === "transcript"
+            ? "Read from whether its transcript is growing (its size and time only, never its content)."
+            : basis === "steps"
+              ? "Read from the steps jkb recorded only: whether its transcript grows could not be read, so a long step reads as quiet."
+              : "Read from who holds the task's claim."
+      }`,
+    /** A worker chip: its session's name, then its verdict and what it rests on. */
+    worker: (session: string, verdict: string, basis: string) => `${session}: ${EXPLAIN.floor.verdict(verdict, basis)}`,
+    busy: (secs: number) => `jkb is busy, so the floor is read less often for now: the next try is in ${secs} s. What is shown is the last reading.`,
+    list: "Everything this session holds as one list, branch by branch, with what landed: the view this tab had before the floor.",
+    floorView: "The floor: what this session's work is doing now, lane by lane.",
+  },
+
   agents: {
     toolCall: "← this agent is in a tool call right now.",
     finished:
@@ -447,6 +608,20 @@ export const EXPLAIN = {
     approvedWithoutYou:
       "Designs this session approved on its own, because its strategy lets it. Nothing waited on you. Read them when you like; Revisit sends one back to you, or files a change if building has begun.",
     approvedNew: "You have not seen this approval before: it was made since you last opened this page.",
+    approvedDecided:
+      "Approvals you have already seen, and none sent back to you: nothing here waits on you. They stay folded so what needs you is on top; open it to read them or to Revisit one.",
+    /** A waiting design whose kinds jkb did not name: its strategy lets only you approve designs. */
+    waitingStrategyOnly: "Only you can approve this design: the strategy its task follows lets nobody else approve designs.",
+    /** Why only you may decide a waiting design: jkb's kinds in words, else its strategy's toggle. */
+    waitingWhy: (kinds: readonly string[], listed: readonly { readonly kind: string; readonly describe: string }[] | undefined): string =>
+      kinds.length > 0 ? EXPLAIN.work.onlyYou(kinds, listed) : EXPLAIN.agents.waitingStrategyOnly,
+    /** Where a waiting design came from, as its row says it. */
+    waitingFrom: (from: string): string =>
+      from === "from this session"
+        ? "This session's designer submitted it."
+        : from === "from another session"
+          ? "A designer of another session submitted it. It waits on you all the same."
+          : "No running session submitted it: a designer run by hand, or one whose session jkb cannot tell. It waits on you all the same.",
     whyWithoutYou: "The strategy this task follows lets this role approve designs, so the approval did not wait for you.",
     revisit:
       "Revisit asks to see this design again. While nothing is built it goes back to design review for you, and only you can approve it. Once building has begun, a change task is filed instead and the work carries on.",
@@ -852,6 +1027,9 @@ export const EXPLAIN = {
     planTimeline: "Opens, in the Sessions tab, how many of its tasks were open, in progress and done over time.",
     play: (pinned: string | undefined) =>
       pinned === undefined ? "Opens the task's own checkout with Claude." : `Sets the task to follow ${pinned}, then opens its own checkout with Claude.`,
+    waitingOnYouDesign:
+      "Only you can approve this design: the task's workflow leaves design approval to you. Approve lets it be built; Reject sends it back to the designer with your note. Your decision is checked against the text you read: if the design changed since, nothing moves, the task's text below is read again, and Approve waits until it shows the new design.",
+    readTheDesign: "Scrolls the task's text below to its design, the last section headed Design, which is the one you approve.",
     keepDraft: "Merge what you need from the text above into your draft first: the next Save replaces it.",
     round: "What reviews of this task found, each filed as a task of its own, grouped by the review round that found it.",
     launch: "How this Claude session was started from the design: Play builds a task, Discuss talks over a passage, a prompt asks anything.",
@@ -1014,8 +1192,10 @@ export const EXPLAIN = {
 
   // ---- Board and List: the work manager's other views ------------------------------------------------
   board: {
-    view: (kind: "queue" | "plans" | "board" | "list") =>
-      kind === "plans"
+    view: (kind: "queue" | "plans" | "board" | "list" | "floor") =>
+      kind === "floor"
+        ? "What is happening now: each repository's staging branches as lanes, their open tasks by stage, and who is on each, read again every few seconds."
+        : kind === "plans"
         ? "Milestones: each goal of the repository's designs, in the queue's order, opened into its sprints (small, finishable batches of tasks, worked in order) and each sprint into its tasks: how far each sprint has got, and who is on it."
         : kind === "queue"
         ? "The order to work in: milestones and Open work tasks, ranked."

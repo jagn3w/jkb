@@ -2822,8 +2822,49 @@ impl Deletions {
     }
 }
 
-/// How many commits `branch` has that `onto` does not. Both must be refs this repository can
-/// resolve — see [`branch_refs`].
+/// What [`ahead_count`] measured: how many commits a branch has that its target does not, or that
+/// the two **share no history** at all, so no count means anything.
+///
+/// The second arm is its own answer, never a large count: a branch cut on a history that has since
+/// been rewritten (a repository given a fresh root) shares no commit with its target, and
+/// `rev-list --count onto..branch` then counts the whole old history — 1662, 1677 — which the In
+/// Flight row printed as work to land and `land_blocker` would have tried to land.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ahead {
+    /// The branch has this many commits its target lacks, and the two share history.
+    Count(usize),
+    /// `git merge-base` finds no common commit: nothing on the branch can merge into the target.
+    Unrelated,
+}
+
+impl Ahead {
+    /// The count, or `None` when the two share no history.
+    #[must_use]
+    pub const fn count(self) -> Option<usize> {
+        match self {
+            Self::Count(n) => Some(n),
+            Self::Unrelated => None,
+        }
+    }
+
+    /// Whether the two share no history.
+    #[must_use]
+    pub const fn is_unrelated(self) -> bool {
+        matches!(self, Self::Unrelated)
+    }
+
+    /// Whether the branch has nothing its target lacks: a shared history and a count of zero.
+    #[must_use]
+    pub const fn is_nothing(self) -> bool {
+        matches!(self, Self::Count(0))
+    }
+}
+
+/// How many commits `branch` has that `onto` does not, or [`Ahead::Unrelated`] when the two share
+/// no history. Both must be refs this repository can resolve — see [`branch_refs`].
+///
+/// The history question is asked only when the count is not zero: a branch with nothing `onto`
+/// lacks is contained in it, so it shares its history, and the common case costs one spawn.
 ///
 /// An unresolvable operand is an **error**, not zero. It used to be zero, and zero is a load-
 /// bearing answer here: `land_blocker` reads it as "nothing to land" and the listing prints it as
@@ -2834,7 +2875,7 @@ impl Deletions {
 /// # Errors
 /// Returns an error if `git` cannot be executed, if either revision does not resolve here, or if
 /// the count cannot be read.
-pub fn ahead_count(dir: &Path, onto: &str, branch: &str) -> Result<usize> {
+pub fn ahead_count(dir: &Path, onto: &str, branch: &str) -> Result<Ahead> {
     valid_ref(onto)?;
     valid_ref(branch)?;
     let range = format!("{onto}..{branch}");
@@ -2846,9 +2887,18 @@ pub fn ahead_count(dir: &Path, onto: &str, branch: &str) -> Result<usize> {
             dir.display()
         )
     })?;
-    count
+    let n: usize = count
         .parse()
-        .with_context(|| format!("`git rev-list --count {range}` printed `{count}`"))
+        .with_context(|| format!("`git rev-list --count {range}` printed `{count}`"))?;
+    if n == 0 {
+        return Ok(Ahead::Count(0));
+    }
+    // Strict, so a failed `merge-base` is an error and never read as "no shared history", which
+    // refuses a landing.
+    Ok(match merge_base_strict(dir, onto, branch)? {
+        Some(_) => Ahead::Count(n),
+        None => Ahead::Unrelated,
+    })
 }
 
 /// Check `branch` out in the working tree at `dir`.
@@ -3059,7 +3109,15 @@ pub fn graft(graft_dir: &Path, branch: &str, onto: &str) -> Result<(Graft, Strin
     // unattended, which is where the harm was, and the same fix here needs a `Graft` variant and
     // a `do_land` arm deciding whether a task with no content should be marked done at all. Filed
     // rather than guessed at.
-    if ahead_count(graft_dir, &pre, &branch_ref)? == 0 {
+    let ahead = ahead_count(graft_dir, &pre, &branch_ref)?;
+    if ahead.is_unrelated() {
+        anyhow::bail!(
+            "{branch} shares no history with {onto}: it was cut before the history was rewritten, \
+             so nothing on it can land. Cut a new branch from {onto} and cherry-pick the work onto \
+             it."
+        );
+    }
+    if ahead.is_nothing() {
         anyhow::bail!(
             "{branch} has no commits ahead of {onto} — there is nothing to land. If its work is \
              already in {onto} under someone else's commit, close it with `jkb task landed \
@@ -4091,6 +4149,71 @@ fn ls_remote(dir: &Path, url: &str, pattern: &str) -> Result<std::process::Outpu
         .context("running `git ls-remote`")
 }
 
+/// `git init -q --template=` of the personal-identifier scan's throwaway view (`scrub::View`), a
+/// directory the caller just made: no template, so no hooks, and hooks-off besides. Not through
+/// [`checked`]: the directory is not a repository until this runs, and it is ours.
+///
+/// # Errors
+/// `git` cannot be run, or refuses.
+pub(crate) fn scrub_view_init(dir: &Path) -> Result<()> {
+    let out = git_cmd(dir, &["init", "-q", "--template="])
+        .output()
+        .context("running `git init` for the scan's view")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "`git init` failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
+/// A git command in the scan's view (`scrub::View`): audited, hooks-off, with replace refs, grafts and
+/// lazy fetches off ([`git_cmd_unreplaced`]). The view holds no refs and only the objects its
+/// alternates name, so every answer is about the object ids it is given.
+///
+/// # Errors
+/// A subcommand outside [`SAFE_SUBCOMMANDS`], or the view's config refused by the audit.
+pub(crate) fn scrub_view_cmd(view: &Path, args: &[&str]) -> Result<Command> {
+    checked(view, args)?;
+    Ok(git_cmd_unreplaced(view, args))
+}
+
+/// `git ls-remote --heads --tags --refs -- <url>`, asked from the scan's view: what the server the
+/// push is about to reach already holds, on the server's own word. `url` is the one git gave the
+/// pre-push hook, so it reaches only that server. Network protocols are held to https, ssh and a
+/// local `file` remote (`GIT_ALLOW_PROTOCOL` outranks every `protocol.*` setting, and git's `ext::`
+/// transport is never allowed); the view's config is git's own, so no repository setting rewrites the
+/// URL or names a program; no prompt.
+///
+/// # Errors
+/// `git` cannot be run, or the view's config is refused.
+pub(crate) fn scrub_ls_remote(view: &Path, url: &str) -> Result<std::process::Output> {
+    let args = [
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "protocol.ssh.allow=always",
+        "-c",
+        "protocol.file.allow=always",
+        "ls-remote",
+        "--heads",
+        "--tags",
+        "--refs",
+        "--",
+        url,
+    ];
+    checked(view, &args)?;
+    git_cmd(view, &args)
+        .env("GIT_ALLOW_PROTOCOL", "https:ssh:file")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("running `git ls-remote`")
+}
+
 /// The base a run request's diff is read against: the default branch of the repository's `origin`,
 /// when that remote is one the operator trusts (the clean clone's, or one in `trusted`), verified on
 /// the host — asked of the remote itself (`ls-remote`), or, when that fails, read from
@@ -4707,7 +4830,9 @@ pub use code::{
     CodeWorktree, PrLookup, Side,
 };
 #[cfg(test)]
-pub use code::{BranchExists, BranchFacts, BranchMerged, BranchPr, BranchTrunk, MergeEvidence};
+pub use code::{
+    BranchExists, BranchFacts, BranchHistory, BranchMerged, BranchPr, BranchTrunk, MergeEvidence,
+};
 
 /// The options every diff in a [`DiffRepo`] runs with: no external driver and no textconv (which
 /// would run a program), no colour, and fixed prefixes.
@@ -5077,6 +5202,24 @@ mod tests {
         assert!(source.is::<super::NotPinnable>(), "{source}");
     }
 
+    /// jkb's own hooks-off git cannot push. The pre-push hook is the personal-identifier scan's trust
+    /// boundary, and every jkb git call runs with `core.hooksPath=/dev/null`: a push through it would
+    /// publish unscanned. Adding `push` to `SAFE_SUBCOMMANDS` means running `jkb scrub pre-push`'s
+    /// scan on that path first, as a deliberate, reviewed edit.
+    #[test]
+    fn jkb_s_git_cannot_push_so_no_push_skips_the_pre_push_scan() {
+        for args in [
+            &["push"][..],
+            &["push", "origin", "main"],
+            &["-c", "core.hooksPath=/dev/null", "push", "--no-verify"],
+            &["send-pack", "origin"],
+        ] {
+            let e = super::allowed(args).expect_err("a push must be refused");
+            assert!(e.to_string().contains("does not run `git"), "{args:?}: {e}");
+        }
+        assert!(super::allowed(&["ls-remote"]).is_ok());
+    }
+
     /// Configuration injection is deliberately NOT stripped: the dev container carries
     /// `safe.directory` grants in `GIT_CONFIG_PARAMETERS`, and removing those makes git refuse
     /// the checkout. Pinned so the list is not "tidied" into a blanket sweep.
@@ -5108,11 +5251,14 @@ mod tests {
         ("src/gitrepo.rs", "git_in"), // every_git_call_drops_the_callers_repository_selection
         ("src/gitrepo.rs", "fixture_git"), // the_test_fixtures_do_not_reach_another_repository
         ("src/pr.rs", "gh_cmd"),      // the_gh_spawn_does_not_inherit_a_repository_selection
+        ("src/ci_poll.rs", "gh_cmd"), // gh_is_run_by_absolute_path_with_its_selection_removed
         ("src/session.rs", "gate_cmd"), // the_gate_spawn_does_not_inherit_a_repository_selection
         ("src/check_cli.rs", "check_command"), // the_check_spawn_does_not_inherit_a_repository_selection
         ("src/archive.rs", "fixture_git"), // the_archive_fixture_does_not_reach_another_repository
         ("src/git_audit.rs", "fixture_git"), // the_audit_fixture_does_not_reach_another_repository
         ("src/exec_cli/tests.rs", "fixture_git"), // the_exec_fixture_does_not_reach_another_repository
+        ("src/scrub.rs", "scanner_cmd"), // the_scanner_spawn_does_not_inherit_a_repository_selection
+        ("src/scrub/tests.rs", "fixture_git"), // the_scrub_fixture_does_not_reach_another_repository
         // The spawn is in `git_cmd`, which delegates to `isolate_git_env`; the KEY is where
         // the spawn is, since that is what the scan can see.
         ("tests/sessions.rs", "git_cmd"), // the_fixture_isolation_covers_selection_and_config
@@ -5979,6 +6125,39 @@ mod tests {
         assert!(format!("{e:#}").contains("failed"), "{e:#}");
     }
 
+    /// A branch on another root shares no history with its target: [`super::Ahead::Unrelated`],
+    /// never the count of its whole history, which `rev-list onto..branch` would answer. A branch
+    /// on the shared root still counts, and one contained in the target is still zero.
+    #[test]
+    fn a_branch_on_another_root_is_unrelated_not_counted() {
+        use super::Ahead;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fixture(dir);
+        let run = |args: &[&str]| {
+            let ok = fixture_git(dir, args).output().unwrap();
+            assert!(ok.status.success(), "git {args:?}: {ok:?}");
+        };
+        run(&["checkout", "-q", "--orphan", "old-root"]);
+        run(&["commit", "-qm", "old root"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "old work"]);
+        run(&["checkout", "-q", "main"]);
+        assert_eq!(
+            super::ahead_count(dir, "main", "old-root").unwrap(),
+            Ahead::Unrelated
+        );
+        assert_eq!(
+            super::ahead_count(dir, "main", "unmerged").unwrap(),
+            Ahead::Count(2),
+            "a branch on the shared root still counts"
+        );
+        assert_eq!(
+            super::ahead_count(dir, "main", "rebase").unwrap(),
+            Ahead::Count(0),
+            "a branch contained in the target is zero, with no history question asked"
+        );
+    }
+
     /// A count that could not be taken must not be reported as a count of none.
     ///
     /// Zero is a load-bearing answer: `land_blocker` reads it as "nothing to land" and the In
@@ -5993,7 +6172,7 @@ mod tests {
         fixture(dir);
         assert_eq!(
             super::ahead_count(dir, "main", "unmerged").unwrap(),
-            2,
+            super::Ahead::Count(2),
             "a measurable count is still measured"
         );
         let err = super::ahead_count(dir, "main", "no-such-branch")
@@ -6042,7 +6221,7 @@ mod tests {
         // And the ref it hands back is one the counting question accepts.
         assert_eq!(
             super::ahead_count(&dir, "main", &refs["unmerged"]).unwrap(),
-            2
+            super::Ahead::Count(2)
         );
     }
 

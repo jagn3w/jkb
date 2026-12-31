@@ -326,14 +326,10 @@ fn a_mount_that_cannot_import_is_blocked_rather_than_recovered() {
 
 /// Every flagged state gets back to settled on the next good pass. This is the sync engine's
 /// most repeated defect stated as a property, and `audit` checks it over the whole space; this
-/// walks the three flagged states explicitly so a reader can see it.
+/// walks the two flagged states explicitly so a reader can see it.
 #[test]
 fn every_flagged_state_recovers_on_the_next_good_edit() {
-    for state in [
-        FileState::Conflicted,
-        FileState::Quarantined,
-        FileState::Blocked,
-    ] {
+    for state in [FileState::Conflicted, FileState::Blocked] {
         let facts = FileFacts { state, ..settled() };
         assert_eq!(
             fired(&facts),
@@ -344,21 +340,22 @@ fn every_flagged_state_recovers_on_the_next_good_edit() {
 }
 
 /// A parse failure needs nothing else established — the bytes are there and they are not a
-/// document, whatever the mount mode or the hashes say. It keeps the last-good items (D25).
+/// document, whatever the mount mode or the hashes say. It is flagged like any other failure, and
+/// nothing is written: the store keeps what it had.
 #[test]
-fn unparseable_bytes_quarantine_from_anywhere() {
+fn unparseable_bytes_are_flagged_from_anywhere() {
     for state in <FileState as State>::ALL {
         let facts = FileFacts {
             state: *state,
             parses: Fact::No,
             ..settled()
         };
-        // Including from `Quarantined` itself: a second failing pass has different bytes to
-        // stash, so it concludes the same thing and writes it again. That row is declared
-        // rather than absorbed, because absorbing it would throw the stash away.
+        // Including from `Blocked` itself: a second failing pass concludes the same thing and
+        // writes it again. That row is declared rather than absorbed, because absorbing it would
+        // throw the flag's reason away.
         assert_eq!(
             fired(&facts),
-            Some((FileEvent::ParseFailed, FileState::Quarantined)),
+            Some((FileEvent::ParseFailed, FileState::Blocked)),
             "{state:?}"
         );
     }
@@ -427,14 +424,14 @@ fn settling_yields_the_journal_write_with_the_move() {
     };
     assert_eq!(out.effects(), [FileEffect::Settle]);
 
-    let quarantining = FileFacts {
+    let unparsed = FileFacts {
         parses: Fact::No,
         ..settled()
     };
-    let Reconciliation::Fired(out) = observe(&quarantining) else {
+    let Reconciliation::Fired(out) = observe(&unparsed) else {
         panic!("a parse failure should fire");
     };
-    assert_eq!(out.effects(), [FileEffect::Stash]);
+    assert_eq!(out.effects(), [FileEffect::Flag("the file did not parse")]);
 }
 
 /// Every event is declared somewhere, and every state is reachable — both are `check()`'s job,

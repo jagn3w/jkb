@@ -8,7 +8,7 @@
 //! conditions applies to what I just saw*.
 //!
 //! What the two share is the shape of their failures. The sync engine's incident history is
-//! `Outcome::Refused` on every pass for ever, a quarantined file that cannot recover, a
+//! `Outcome::Refused` on every pass for ever, a quarantined file that could not recover, a
 //! `foreign_layout` guard that refused until the file was deleted — states with no way back to
 //! settled, which is exactly [`jkb_fsm::Defect::Wedged`] and [`jkb_fsm::Defect::DeadEnd`]. And
 //! D45.5's whole conclusion — *"a route is not a cause; the condition must dominate every
@@ -28,12 +28,12 @@ use jkb_fsm::{
 
 /// Where one synced file stands.
 ///
-/// The first thing modelling this surfaced: **`needs_attention` is two states**. It is written
-/// both when the file did not parse (its bytes are stashed, the KB keeps its last-good items)
-/// and when a write was refused because it would have deleted item lines. Those want opposite
-/// remedies — the first wants the *file* fixed, the second wants the *store* fixed or the file
-/// re-read — and `Outcome::Refused`'s own doc already says so, in prose, with the warning that
-/// the reason "must be read rather than assumed". A state set says it instead.
+/// The first thing modelling this surfaced was that **`needs_attention` was two states**: a
+/// quarantine (the file did not parse, its bytes were stashed and the KB kept its last-good items)
+/// and a write refused because it would have deleted item lines, which want opposite remedies.
+/// Only the retired `tasks` serializer quarantined, so nothing produces the first any more and the
+/// state is gone: a file that does not parse is flagged [`FileState::Blocked`] with its reason, as
+/// any other failure is, and `needs_attention` is one state again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileState {
     /// No journal row: this pass is the first time jkb has looked at this file.
@@ -42,11 +42,9 @@ pub enum FileState {
     Settled,
     /// Both sides changed the same unit and the policy is `manual`, so neither was overwritten.
     Conflicted,
-    /// The file did not parse. Its bytes are stashed in a blob and the store keeps its last-good
-    /// items (design D25: quarantine, do not destroy).
-    Quarantined,
-    /// A write was refused because it would have removed item lines the file still declares
-    /// (design D45.5). Nothing was written.
+    /// Flagged with a reason: a write was refused because it would have removed item lines the file
+    /// still declares (design D45.5), the file did not parse, or the pass failed. Nothing was
+    /// written to the file, and the store keeps what it had.
     Blocked,
 }
 
@@ -55,7 +53,6 @@ impl State for FileState {
         Self::Untracked,
         Self::Settled,
         Self::Conflicted,
-        Self::Quarantined,
         Self::Blocked,
     ];
     const NOUN: &'static str = "a synced file";
@@ -65,7 +62,6 @@ impl State for FileState {
             Self::Untracked => "untracked",
             Self::Settled => "settled",
             Self::Conflicted => "conflicted",
-            Self::Quarantined => "quarantined",
             Self::Blocked => "blocked",
         }
     }
@@ -85,26 +81,19 @@ impl State for FileState {
         matches!(self, Self::Settled | Self::Untracked)
     }
 
-    /// The three flagged states are waiting on a person.
+    /// The two flagged states are waiting on a person.
     ///
     /// A conflicted file moves when you edit it; until then no observation moves it, and that
-    /// is correct rather than stuck. [`jkb_fsm::Defect::Wedged`] still applies to all three, and
+    /// is correct rather than stuck. [`jkb_fsm::Defect::Wedged`] still applies to both, and
     /// for them it is the check that matters: *is there an edge back to rest at all* is exactly
     /// the "refused on every pass for ever" defect.
     fn awaits_input(self) -> bool {
-        matches!(self, Self::Conflicted | Self::Quarantined | Self::Blocked)
+        matches!(self, Self::Conflicted | Self::Blocked)
     }
 }
 
 impl FileState {
     /// The string this state is stored as in `sync_state.status`.
-    ///
-    /// **Two states share one spelling**, and this is where that is visible: a quarantine and a
-    /// blocked write are both `needs_attention`. They are told apart on the way back in by
-    /// whether the failing bytes were stashed — see [`FileState::from_journal`] — because the
-    /// column cannot say. Collapsing them at the boundary rather than in the model is the point:
-    /// the states are distinct where the reasoning happens, and a migration could separate the
-    /// column later without touching a guard.
     ///
     /// `Untracked` has no spelling: it is the absence of a row.
     #[must_use]
@@ -113,23 +102,22 @@ impl FileState {
             Self::Untracked => None,
             Self::Settled => Some("ok"),
             Self::Conflicted => Some("conflict"),
-            Self::Quarantined | Self::Blocked => Some("needs_attention"),
+            Self::Blocked => Some("needs_attention"),
         }
     }
 
-    /// Read a journal row back into a state.
+    /// Read a journal row's status back into a state.
     ///
-    /// `stashed` is whether the row carries `quarantine_blob_hash` — the only thing that tells a
-    /// quarantine from a blocked write, since both are stored `needs_attention`. A status this
-    /// build does not recognize reads as `Blocked`, the most conservative of the flagged states:
-    /// it owes attention and nothing is assumed about why.
+    /// `needs_attention` is `Blocked`, and so is a status this build does not recognize: it owes
+    /// attention and nothing is assumed about why. A row the retired `tasks` serializer quarantined
+    /// (`needs_attention` with a `quarantine_blob_hash`) reads as `Blocked` like any other flag; the
+    /// column is not read, since nothing writes it.
     #[must_use]
-    pub fn from_journal(status: Option<&str>, stashed: bool) -> Self {
+    pub fn from_journal(status: Option<&str>) -> Self {
         match status {
             None => Self::Untracked,
             Some("ok") => Self::Settled,
             Some("conflict") => Self::Conflicted,
-            Some("needs_attention") if stashed => Self::Quarantined,
             _ => Self::Blocked,
         }
     }
@@ -164,7 +152,7 @@ pub enum FileEvent {
     Recovered,
     /// Both changed the same unit and the policy is `manual`: neither side overwritten.
     Conflicted,
-    /// The bytes did not parse.
+    /// The bytes did not parse: flagged, with nothing written and nothing stashed.
     ParseFailed,
     /// The write would have removed item lines the file still declares.
     WriteBlocked,
@@ -215,8 +203,6 @@ pub enum FileEffect {
     Settle,
     /// Keep the base untouched and flag the file with this reason.
     Flag(&'static str),
-    /// Stash the failing bytes and flag the file.
-    Stash,
 }
 
 /// Everything a guard may look at, gathered by one sync pass.
@@ -510,8 +496,8 @@ fn settle(_: &FileFacts) -> Vec<FileEffect> {
     vec![FileEffect::Settle]
 }
 
-fn stash(_: &FileFacts) -> Vec<FileEffect> {
-    vec![FileEffect::Stash]
+fn flag_unparsed(_: &FileFacts) -> Vec<FileEffect> {
+    vec![FileEffect::Flag("the file did not parse")]
 }
 
 fn flag_conflict(_: &FileFacts) -> Vec<FileEffect> {
@@ -533,7 +519,7 @@ fn flag_blocked(_: &FileFacts) -> Vec<FileEffect> {
 /// One row per `(state, event)`, generated from a list that names **which states** each event
 /// applies in — so "a file reaches settled from wherever it was" is visible as a property of the
 /// declaration rather than something you infer by reading forty rows. That property is what
-/// makes a quarantine recoverable and a refusal clearable, and it is what eight review passes'
+/// makes a flag clearable, and it is what eight review passes'
 /// worth of must-fixes violated.
 macro_rules! rows {
     ($( [$($from:ident),+] -$event:ident-> $to:ident : $guard:expr, $plan:expr; )+) => {
@@ -559,29 +545,26 @@ macro_rules! rows {
 const ROWS: &[Transition<FileState, FileEvent, FileFacts, FileEffect>] = rows! {
     // --- back to rest, from wherever the file was ------------------------------------------
     [Untracked]                                        -Adopted->          Settled : adopting, settle;
-    [Settled, Conflicted, Quarantined, Blocked]        -Imported->         Settled : importing, settle;
-    [Settled, Conflicted, Quarantined, Blocked]        -Exported->         Settled : exporting, settle;
-    [Settled, Conflicted, Quarantined, Blocked]        -Merged->           Settled : merging, settle;
-    [Settled, Conflicted, Quarantined, Blocked]        -ResolvedByPolicy-> Settled : policy_resolving, settle;
-    [Settled, Conflicted, Quarantined, Blocked]        -Unchanged->        Settled : unchanged, settle;
+    [Settled, Conflicted, Blocked]                     -Imported->         Settled : importing, settle;
+    [Settled, Conflicted, Blocked]                     -Exported->         Settled : exporting, settle;
+    [Settled, Conflicted, Blocked]                     -Merged->           Settled : merging, settle;
+    [Settled, Conflicted, Blocked]                     -ResolvedByPolicy-> Settled : policy_resolving, settle;
+    [Settled, Conflicted, Blocked]                     -Unchanged->        Settled : unchanged, settle;
     // The wholesale-loss recovery reaches every state, `Untracked` included: a file whose store
     // side is empty is exactly what a first sync after `jkb undo` looks like.
-    [Untracked, Settled, Conflicted, Quarantined, Blocked]
-                                                       -Recovered->        Settled : recovering, settle;
+    [Untracked, Settled, Conflicted, Blocked]          -Recovered->        Settled : recovering, settle;
 
     // --- the three ways a pass ends without settling ---------------------------------------
     // Each includes its **own** state. A pass that re-observes the same trouble concludes the
-    // same thing and writes it again — the file failed to parse again, with different bytes to
-    // stash; the conflict is still unresolved. These used to be absorbed implicitly, which threw
+    // same thing and writes it again — the file failed to parse again, perhaps for another
+    // reason; the conflict is still unresolved. These used to be absorbed implicitly, which threw
     // the plan away; a row carrying a plan is never absorbed now, so what a pass really does is
     // declared rather than assumed.
-    [Untracked, Settled, Conflicted, Quarantined, Blocked]
-                                                       -ParseFailed->      Quarantined : parse_failed, stash;
+    [Untracked, Settled, Conflicted, Blocked]          -ParseFailed->      Blocked : parse_failed, flag_unparsed;
     // Not from `Untracked`: a conflict is both sides changing since the base, and with no
     // journal row there is no base to have changed since.
-    [Settled, Conflicted, Quarantined, Blocked]        -Conflicted->       Conflicted : conflicting, flag_conflict;
-    [Untracked, Settled, Conflicted, Quarantined, Blocked]
-                                                       -WriteBlocked->     Blocked : write_blocked, flag_blocked;
+    [Settled, Conflicted, Blocked]                     -Conflicted->       Conflicted : conflicting, flag_conflict;
+    [Untracked, Settled, Conflicted, Blocked]          -WriteBlocked->     Blocked : write_blocked, flag_blocked;
 };
 
 /// The sync journal's machine.
@@ -623,8 +606,8 @@ pub fn status_for(from: FileState, event: FileEvent) -> Result<&'static str, Str
         // than mapped to `from`'s spelling. Implicit absorption applies only to a row with no
         // guard and no plan, and every event here is a reconciliation, which `check` requires to
         // be guarded — so a re-observed conclusion is a declared self-loop (a file that fails to
-        // parse again is `quarantined -parse_failed-> quarantined`, and gets its stash), never an
-        // absorbed no-op. Answering it as a no-op would be the repealed rule: a status written
+        // parse again is `blocked -parse_failed-> blocked`, and gets its flag), never an absorbed
+        // no-op. Answering it as a no-op would be the repealed rule: a status written
         // without the plan that goes with it.
         Acceptance::Idempotent | Acceptance::MovesAsStated | Acceptance::Undefined => Err(format!(
             "the sync journal has no `{}` transition out of `{}` — a reconcile arm reached a \

@@ -422,7 +422,8 @@ export class AppUpdater {
  * The environment programs run with on the real machine: `env` minus Electron's own variables (which
  * would make a child Electron run as Node) and git's repository selection, and with `HOME` set to `home` — the
  * account's — so the scripts' defaults (the app home, where the app is installed, pnpm's home) are
- * the ones the app identifies itself by, whatever HOME the app was launched with.
+ * the ones the app identifies itself by, whatever HOME the app was launched with. `PATH` is
+ * `hostEnv`'s: the app's own, completed with run.sh's fixed directories.
  */
 export function machineEnv(home: string, env: Readonly<Record<string, string | undefined>>): Record<string, string> {
   // hostEnv's rule (one place for what a host program must not inherit), less git's selection.

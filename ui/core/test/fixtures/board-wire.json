@@ -14,6 +14,9 @@
             "claimed": true,
             "claimed_at_ms": 1765000000000,
             "group": "task:task:a-1",
+            "operator_only": [
+              "flagged"
+            ],
             "phase": "design_review",
             "status": "open",
             "strategy": {

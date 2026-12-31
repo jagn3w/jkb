@@ -11,6 +11,7 @@ mod error;
 mod migrate;
 mod shared_fs;
 mod store;
+mod tracer;
 
 pub mod activity;
 pub mod assignments;
@@ -18,6 +19,7 @@ pub mod autonomy;
 pub mod binding;
 pub mod blob;
 pub mod board;
+pub mod branch_history;
 pub mod check_run;
 pub mod ci_ledger;
 pub mod claim;
@@ -35,6 +37,7 @@ pub mod ingestion;
 pub mod investigation;
 pub mod item;
 pub mod land_profile;
+pub mod land_scrub;
 #[cfg(test)]
 mod layering;
 pub mod lease;
@@ -48,9 +51,10 @@ pub mod notify;
 pub mod ns;
 pub mod nstype;
 pub mod onboard;
+pub mod operator_notice;
 pub mod placement;
 pub mod plan;
-#[cfg(test)]
+#[cfg(any(test, feature = "plan-audit"))]
 pub(crate) mod plan_audit;
 pub mod protected;
 pub mod query;
@@ -71,6 +75,7 @@ pub mod trace;
 pub mod transition;
 pub mod undo;
 pub mod view;
+pub mod work_floor;
 pub mod work_state;
 pub mod workflow;
 
@@ -81,6 +86,7 @@ pub use migrate::{
     supported_version as supported_schema_version,
 };
 pub use store::{cloud_sync_warning, Db, ExtensionRegistrar, WriteMeta};
+pub use tracer::SlowStatement;
 
 /// Every in-tree extension, listed once. [`Db::open`] and [`Db::open_in_memory`] open with these;
 /// a caller of [`Db::open_with`] passes this list beside its `SQLite` registrars. Naming an

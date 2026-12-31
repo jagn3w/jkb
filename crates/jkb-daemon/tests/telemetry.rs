@@ -501,6 +501,56 @@ fn a_held_summary_lane_does_not_hold_up_the_board_or_the_timeline() {
     );
 }
 
+/// A held designs lane (the Design tab's review bars, which read every design's document) does not
+/// hold up an agent read: one such listing once ran 19 s on the agent reader and every read queued
+/// behind it (op log, 2026-12-30).
+#[test]
+fn a_held_designs_lane_does_not_hold_up_an_agent_read() {
+    let f = Fixture::with(|_| {});
+    let lanes = f.handle.as_ref().unwrap().read_lanes().unwrap();
+    let root = f.root_token();
+    let hold = Duration::from_secs(3);
+    let holder = hold_lane(&lanes.designs, "design.list", hold);
+    std::thread::scope(|scope| {
+        let waiting = {
+            let (f, root) = (&f, &root);
+            scope.spawn(move || {
+                f.post(
+                    root,
+                    &json!({ "op": "design.list", "review": true }).to_string(),
+                )
+            })
+        };
+        wait_until("the review listing queues on its lane", || {
+            lanes.designs.activity().snapshot().queued > 0
+        });
+        assert_eq!(
+            f.post(&root, &json!({ "op": "design.list" }).to_string()),
+            200
+        );
+        assert_eq!(
+            f.post(&root, &json!({ "op": "workflow.strategies" }).to_string()),
+            200
+        );
+        assert!(
+            !holder.is_finished(),
+            "the agent reads answered only after the designs lane was let go"
+        );
+        assert_eq!(waiting.join().unwrap(), 200);
+    });
+    holder.join().unwrap();
+    let hold_ms = u32::try_from(hold.as_millis()).unwrap();
+    let line = newest_line(&f, "workflow.strategies", 0);
+    assert!(
+        line.contains(" op workflow.strategies ok lane agent "),
+        "{line}"
+    );
+    assert!(
+        field(&line, "reader_wait_ms") < f64::from(hold_ms) / 2.0,
+        "{line}"
+    );
+}
+
 /// A read past its lane's budget is stopped and answered `read_timeout` (503), its op line says so
 /// with its lane, and the lane's connection is free afterwards.
 #[test]
@@ -589,6 +639,22 @@ fn a_slow_statement_is_named_under_its_op_without_its_values() {
     assert!(
         slow.iter().any(|l| l.contains(" sql ") && l.contains('?')),
         "a statement is named with its placeholders: {slow:#?}"
+    );
+    // Each line carries the run's work and its plan, before its text.
+    assert!(
+        slow.iter().all(|l| {
+            l.contains(" steps ")
+                && l.contains(" fullscan ")
+                && l.find(" plan ")
+                    .is_some_and(|p| l.find(" sql ").is_some_and(|q| p < q))
+        }),
+        "every slow_sql line has its steps, fullscan steps and plan: {slow:#?}"
+    );
+    assert!(
+        slow.iter().any(|l| l
+            .split_once(" plan ")
+            .is_some_and(|(_, r)| !r.starts_with("(unavailable)"))),
+        "a statement's plan was read: {slow:#?}"
     );
     assert!(
         !said.iter().any(|l| l.contains(TEXT)),

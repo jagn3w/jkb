@@ -32,5 +32,6 @@ export * from "./code.js";
 export * from "./sessionSummary.js";
 export * from "./landing.js";
 export * from "./approvals.js";
+export * from "./designOutline.js";
 export * from "./describeArgv.js";
 export * from "./onboard.js";

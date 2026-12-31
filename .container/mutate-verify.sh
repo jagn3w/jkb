@@ -173,6 +173,8 @@ PREAMBLE='
       unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
       [ -z "${JKB_MUT_HOOKSPATH:-}" ] || git config --global core.hooksPath "$JKB_MUT_HOOKSPATH"
       [ -z "${JKB_MUT_FORGE_HOOKS:-}" ] || { mkdir -p "$JKB_MUT_HOOKSPATH" && : > "$JKB_MUT_HOOKSPATH/.jkb-host-mirror" && chmod 555 "$JKB_MUT_HOOKSPATH"; }
+      [ -z "${JKB_MUT_KIT_IDENTITY:-}" ] || { git config --file ~/.config/git/config user.name "Kit Test" && git config --file ~/.config/git/config user.email kit@example.invalid; }
+      [ -z "${JKB_MUT_AUTHOR_EMAIL:-}" ] || git config --file ~/.gitconfig author.email "$JKB_MUT_AUTHOR_EMAIL"
       ./scripts/auto-mode.sh install --force >/dev/null 2>&1'
 SUBJECT="$PREAMBLE"'
       ./.container/verify.sh --declare "${JKB_VERIFY_DECLARE:-/home/vscode/repos/jkb}"'
@@ -647,6 +649,30 @@ run "the global core.hooksPath names a directory that is not there" "does not ex
     -e JKB_MUT_HOOKSPATH=/nonexistent/jkb-hooks "${HEALTHY[@]}"
 run "a forged mirror: the marker, in a directory root does not own" "carries the mirror's marker but is not owned by root" \
     -e JKB_MUT_HOOKSPATH=/tmp/jkb-forged-hooks -e JKB_MUT_FORGE_HOOKS=1 "${HEALTHY[@]}"
+
+# Assertion 3h against the real container. No test container starts through run.sh, so none has a
+# git-identity record of its own: the record is planted by a mutant image, root-owned in the
+# root-owned /run/jkb-host as run.sh writes it, and dated in the future so it reads as written since
+# this start (the entrypoint rewrites /run/jkb/ns on every start). The stale case keeps the build's
+# date, which is older than that marker. The control has no record and was not started by run.sh,
+# which 3h reports as a note, as the kit mirror's check does. NOT YET RUN: added without a Docker
+# host; verify.sh --self-test drives every verdict from real record files.
+# ONE LINE, because it is a Dockerfile RUN: the record's newlines are printf escapes for the
+# container's sh, never real ones.
+id_rec() { # id_rec <applied> -> the root command that plants a state=set record
+    printf '%s' 'mkdir -p /run/jkb-host && chmod 755 /run/jkb-host && printf "state=set\\nname=Kit Test\\nemail=kit@example.invalid\\nstripped=-\\napplied='"$1"'\\n" > /run/jkb-host/git-identity'
+}
+mutant jkb-dev-identity-set "$(id_rec ok) && touch -d 2099-01-01 /run/jkb-host/git-identity"
+run "VS Code's copy carries a different author.email" "git in here does not commit as the kit's identity" \
+    -e JKB_MUT_KIT_IDENTITY=1 -e JKB_MUT_AUTHOR_EMAIL=other@example.invalid "${HEALTHY[@]}"
+mutant jkb-dev-identity-failed "$(id_rec failed) && touch -d 2099-01-01 /run/jkb-host/git-identity"
+run "run.sh recorded that it could not set git's identity" "run.sh could not set git's identity" \
+    -e JKB_MUT_KIT_IDENTITY=1 "${HEALTHY[@]}"
+mutant jkb-dev-identity-stale "$(id_rec ok)"
+run "the git-identity record predates this start" "git-identity record predates this start" \
+    -e JKB_MUT_KIT_IDENTITY=1 "${HEALTHY[@]}"
+run "started by run.sh, and there is no git-identity record" "there is no git-identity record" \
+    -e JKB_REPO_ROOT=/home/vscode/repos/jkb "${HEALTHY[@]}"
 
 # THE FIREWALL'S OWN REFUSAL PATH, which nothing else here drives. Every other case exercises the
 # raise succeeding or never starting; this one makes it run and decide it cannot establish an

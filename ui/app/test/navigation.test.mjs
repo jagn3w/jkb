@@ -188,7 +188,8 @@ test("no tab draws a Back of its own: the top bar's is the only one", () => {
   }
   assert.doesNotMatch(read("styles", "design.css"), /design-back/, "its style went with it");
   const app = read("App.tsx");
-  assert.match(app, /<BackButton history=\{history\} onBack=\{back\} \/>\s*<DaemonStatus \/>/, "Back sits beside jkb · schema N");
+  // The find bar, drawn only while it is open, is the one thing between them (find/FindBar.tsx).
+  assert.match(app, /<BackButton history=\{history\} onBack=\{back\} \/>\s*(?:<PageFindBar \/>\s*)?<DaemonStatus \/>/, "Back sits beside jkb · schema N");
   assert.match(app, /disabled=\{title === ""\}/, "disabled with nothing to go back to");
 });
 

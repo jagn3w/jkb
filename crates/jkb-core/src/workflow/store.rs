@@ -364,11 +364,18 @@ pub trait SessionFacts: Sync {
     /// # Errors
     /// A database error.
     fn display_name(&self, conn: &crate::Conn<'_>, session: &str) -> Result<Option<String>>;
+
+    /// The sessions a workflow-log principal (a row's `actor`) speaks for: the session itself, or an
+    /// attested subagent's bindings'.
+    ///
+    /// # Errors
+    /// A database error.
+    fn principal_sessions(&self, conn: &crate::Conn<'_>, actor: &str) -> Result<Vec<String>>;
 }
 
 /// The session-facts slot, which work declares and sessions fills. **Absent, it fails closed:** no
 /// grant applies, so [`current_for`] is exactly the task's own pin (a grant only ever widens); no
-/// claim reads as held by the session; and no session has a name.
+/// claim reads as held by the session; no session has a name; and no workflow row is a session's.
 pub static SESSION_FACTS: crate::extension::Slot<dyn SessionFacts> =
     crate::extension::Slot::new("session_facts");
 
@@ -1372,7 +1379,7 @@ pub fn fire(
     let mut facts = observe_facts(conn, task, &current)?;
     facts.stated = stated;
     let outcome = current.spec.graph.machine().apply(&facts, event);
-    settle(
+    let moved = settle(
         conn,
         meta,
         task,
@@ -1383,7 +1390,27 @@ pub fn fire(
         &facts,
         declared,
         via.as_ref(),
-    )
+    )?;
+    if let Moved::To {
+        from, event, to, ..
+    } = &moved
+    {
+        // The sessions acting on the task hear what the operator did to it, in this transaction.
+        super::notice::post(
+            conn,
+            meta,
+            crate::mq::now_ms(),
+            &actor.principal,
+            &super::notice::Change::Workflow {
+                task,
+                event: *event,
+                from: *from,
+                to: *to,
+                reason: reason.map(str::to_owned),
+            },
+        )?;
+    }
+    Ok(moved)
 }
 
 /// `refusal`, followed by why the caller's session grant did not admit it, when the caller's session
@@ -1538,20 +1565,31 @@ pub fn set_strategy(
         ));
     }
     let (source, spec) = resolve_strategy(conn, name)?;
-    let phase = current(conn, task)?.phase;
+    let was = current(conn, task)?;
     append(
         conn,
         meta,
         task,
         SET_STRATEGY_EVENT,
-        Some(phase),
-        phase,
+        Some(was.phase),
+        was.phase,
         actor,
         Some(&source),
         Some(&spec.to_json()?),
         None,
         None,
         None,
+    )?;
+    super::notice::post(
+        conn,
+        meta,
+        crate::mq::now_ms(),
+        &actor.principal,
+        &super::notice::Change::TaskStrategy {
+            task,
+            old: Some(was.source),
+            new: source,
+        },
     )?;
     Ok(spec)
 }

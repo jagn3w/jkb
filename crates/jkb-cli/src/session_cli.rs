@@ -57,6 +57,20 @@ impl<'a> Kb<'a> {
         }
     }
 
+    /// Serves through `backend` as if it were `jkb serve`: a test's stand-in daemon.
+    #[cfg(test)]
+    pub(crate) const fn remote(backend: &'a dyn Backend) -> Self {
+        Self {
+            backend,
+            remote: true,
+        }
+    }
+
+    /// Whether this serves through `jkb serve` rather than in this process.
+    pub(crate) const fn is_remote(&self) -> bool {
+        self.remote
+    }
+
     /// Serves through whatever `ops` serves through — `jkb serve`, in remote mode.
     pub(crate) fn from_ops(ops: &Ops<'a>) -> Self {
         Self {
@@ -70,6 +84,11 @@ impl<'a> Kb<'a> {
         self.backend
             .call(request)
             .map_err(|e| op_error(e, self.remote, op))
+    }
+
+    /// [`Kb::call`], answering the op's own error, so the caller can tell a refusal from a failure.
+    pub(crate) fn try_call(&self, request: Request) -> Result<Response, jkb_api::ApiError> {
+        self.backend.call(request)
     }
 
     /// The owner to claim as when none was named: the one `jkb serve` holds this call's claims to when
@@ -2055,6 +2074,10 @@ pub(crate) fn sessions(kb: &Kb<'_>, stores: &archive::Stores<'_>, json: bool) ->
             Some(reference) => Some(gitrepo::ahead_count(&ctx.root, reference, &s.branch)?),
             None => None,
         };
+        // A branch that shares no history with its target has no count worth printing: `null`,
+        // with the reason beside it.
+        let unrelated = ahead.is_some_and(gitrepo::Ahead::is_unrelated);
+        let ahead = ahead.and_then(gitrepo::Ahead::count);
         // Deliberately no "attended" flag: nothing here can observe whether anyone is sitting
         // in a session. The owner's pid belongs to the one-second `jkb task work` process, so
         // a flag built on it reads "unattended" for the session you are working in and tells
@@ -2073,6 +2096,7 @@ pub(crate) fn sessions(kb: &Kb<'_>, stores: &archive::Stores<'_>, json: bool) ->
             // render as the clean, landable `false`.
             "dirty": gitrepo::is_dirty(&s.worktree, &ctx.root)?.as_str(),
             "commits": ahead,
+            "unrelated_history": unrelated,
             "awaiting_archive": awaiting.iter().any(|w| session::same_path(w, &s.worktree)),
             // Distinct from the above rather than folded into it: "nothing will move this until
             // you act" is a different fact from "something will", and a consumer that saw only
@@ -2109,6 +2133,9 @@ pub(crate) fn sessions(kb: &Kb<'_>, stores: &archive::Stores<'_>, json: bool) ->
             // branch nobody had removed.
             let commits = match (r["commits"].as_u64(), r["onto"].as_str()) {
                 (Some(n), _) => format!("{n} commit(s)"),
+                (None, Some(onto)) if r["unrelated_history"].as_bool() == Some(true) => {
+                    format!("shares no history with {onto}")
+                }
                 (None, Some(onto)) => format!("commits unknown ({onto} no longer exists)"),
                 (None, None) => "commits unknown (no land target recorded)".to_owned(),
             };

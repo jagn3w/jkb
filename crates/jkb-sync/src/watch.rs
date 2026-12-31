@@ -613,7 +613,13 @@ fn collect(res: notify::Result<Event>, paths: &mut BTreeSet<PathBuf>) -> bool {
 /// asking for another reconcile of it, at every debounce, for as long as the watcher ran. That loop
 /// re-reconciled every recently read file, which hid on Linux that nothing exported a change made in
 /// the database; on macOS, whose events carry no opens, the edit simply never reached the file.
-fn is_read_only(kind: notify::EventKind) -> bool {
+///
+/// This is the rule every `notify` watcher in the workspace applies, so it is kept once, here: the
+/// file-sync watcher above, and the check-drop collector in `jkb serve`
+/// (`jkb-daemon`'s `check_drops`), whose own listing of its directory opened that directory and
+/// woke it again, in a loop, until it dropped these events too.
+#[must_use]
+pub fn is_read_only(kind: notify::EventKind) -> bool {
     use notify::event::{AccessKind, AccessMode};
     matches!(
         kind,
@@ -689,7 +695,9 @@ mod tests {
     /// Opening or reading a file is not a change to it; closing it after a write is.
     #[test]
     fn a_read_only_access_is_not_a_change() {
-        use notify::event::{AccessKind, AccessMode, CreateKind, EventKind};
+        use notify::event::{
+            AccessKind, AccessMode, CreateKind, EventKind, ModifyKind, RenameMode,
+        };
         assert!(super::is_read_only(EventKind::Access(AccessKind::Open(
             AccessMode::Any
         ))));
@@ -700,6 +708,10 @@ mod tests {
             AccessMode::Write
         ))));
         assert!(!super::is_read_only(EventKind::Create(CreateKind::File)));
+        // The check-drop collector depends on a rename into its directory waking it.
+        assert!(!super::is_read_only(EventKind::Modify(ModifyKind::Name(
+            RenameMode::To
+        ))));
     }
 
     /// A database write is owed until a pass takes it, and passes are spaced: a write inside the spacing

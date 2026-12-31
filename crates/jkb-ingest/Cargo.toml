@@ -22,5 +22,7 @@ scraper = "0.27.0"
 thiserror.workspace = true
 
 [dev-dependencies]
+# Every statement these tests run is plan-audited (jkb-core `src/plan_audit`): tests only.
+jkb-core = { version = "0.1.0", path = "../jkb-core", features = ["plan-audit"] }
 proptest.workspace = true
 tempfile = "3.27.0"

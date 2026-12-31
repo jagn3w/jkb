@@ -71,8 +71,9 @@ pub struct ServeConfig {
     /// on the reader connection, so a burst of them otherwise held every op permit while queued and a
     /// hook's write was refused `busy`.
     pub max_reads: usize,
-    /// Concurrent reads on EACH heavy lane (`Request::read_lane` is `Summary`, `Board` or `History`:
-    /// `session.summary`, `task.board`, `timeline.*` and `trace.*`) — each lane's own budget, in place
+    /// Concurrent reads on EACH heavy lane (`Request::read_lane` is `Summary`, `Board`, `History` or
+    /// `Designs`: `session.summary`, `task.board`, `timeline.*` and `trace.*`, and `design.list` with
+    /// `review`) — each lane's own budget, in place
     /// of a read permit. A lane's reads run one at a time on its connection, so a burst of a polling
     /// client's summaries is refused `busy` past this rather than using up the agent reads' permits or
     /// another heavy lane's: with one budget shared, four queued summaries refused the board.
@@ -118,6 +119,9 @@ pub struct ServeConfig {
     /// The host's CI poller, installed on every backend this daemon builds: `jkb serve` gives one,
     /// a test daemon none.
     pub ci_poll: Option<jkb_api::ci_poll::CiPollHook>,
+    /// The host's landing scanner, installed on every backend this daemon builds: `jkb serve` gives
+    /// one, a test daemon none (and then refuses `staging.land` of a repository switched on).
+    pub land_scan: Option<jkb_api::scrub::LandScanHook>,
     /// Where each op's line goes ([`crate::telemetry`]): its arrival, name, outcome and timings, and
     /// the watchdog's lines too. `None` (the default) keeps no op log; `jkb serve` names
     /// `~/.jkb/logs/serve-ops.log`.
@@ -168,6 +172,7 @@ impl ServeConfig {
             idempotency_max_answer: 1024 * 1024,
             duplicate_wait: Duration::from_mins(1),
             ci_poll: None,
+            land_scan: None,
             ops_log: None,
             ops_log_cap: 8 * 1024 * 1024,
             stall_after: Duration::from_secs(5),
@@ -219,6 +224,8 @@ pub struct Handle {
     waiting: Option<Arc<AtomicUsize>>,
     /// The ingest budget and its size, for [`Handle::ingests_running`].
     ingests: Option<(Arc<Semaphore>, usize)>,
+    /// The agent-read permits and their count, for [`Handle::reads_running`].
+    reads: Option<(Arc<Semaphore>, usize)>,
     /// The daemon's state, for [`Handle::read_lanes`].
     state: Weak<State>,
 }
@@ -233,6 +240,8 @@ pub struct ReadLanes {
     pub board: Db,
     /// The history lane's (`jkb_api::ReadLane::History`).
     pub history: Db,
+    /// The designs lane's (`jkb_api::ReadLane::Designs`).
+    pub designs: Db,
     /// Admission's: the grants, a token's principal, the schema version.
     pub control: Db,
 }
@@ -286,6 +295,15 @@ impl Handle {
             .map_or(0, |(budget, size)| size - budget.available_permits())
     }
 
+    /// How many agent-read permits are held now ([`ServeConfig::max_reads`]) — by a read still
+    /// running or by an answer not yet written — for tests, as [`Handle::keyed_in_progress`].
+    #[must_use]
+    pub fn reads_running(&self) -> usize {
+        self.reads
+            .as_ref()
+            .map_or(0, |(budget, size)| size - budget.available_permits())
+    }
+
     /// The connections the read lanes are served on now, or `None` while the database is not open —
     /// for tests that hold one lane and show what does not wait on it, as
     /// [`Handle::keyed_in_progress`].
@@ -299,6 +317,7 @@ impl Handle {
                 summary: backend.lane(ReadLane::Summary).clone(),
                 board: backend.lane(ReadLane::Board).clone(),
                 history: backend.lane(ReadLane::History).clone(),
+                designs: backend.lane(ReadLane::Designs).clone(),
                 control: backend.control().clone(),
             }),
             Serving::Failed { .. } => None,
@@ -350,14 +369,14 @@ struct State {
     polls: Arc<Semaphore>,
     reads: Arc<Semaphore>,
     /// Each heavy lane's permits ([`ServeConfig::max_lane_reads`]), in [`ReadLane`]'s order past the
-    /// agent's: summary, board, history.
-    lane_reads: [Arc<Semaphore>; 3],
+    /// agent's: summary, board, history, designs.
+    lane_reads: [Arc<Semaphore>; 4],
     /// Each read lane's time budget, for a backend built on a re-open.
     time_budgets: jkb_api::TimeBudgets,
     ingests: Arc<Semaphore>,
     read_budget_bytes: usize,
-    /// The host's CI poller, for a backend built on a re-open.
-    ci_poll: Option<jkb_api::ci_poll::CiPollHook>,
+    /// The host's CI poller and landing scanner, for a backend built on a re-open.
+    hooks: Hooks,
     /// The `(topic, group)` pairs with a long-poll held right now.
     polling: Mutex<HashSet<(String, String)>>,
     sent: Notify,
@@ -468,7 +487,7 @@ fn backend_for(
     db: &Db,
     read_budget_bytes: usize,
     time_budgets: jkb_api::TimeBudgets,
-    ci_poll: Option<&jkb_api::ci_poll::CiPollHook>,
+    hooks: &Hooks,
     slow_sql: Option<(&OpsLog, Duration)>,
 ) -> LocalBackend {
     let watch = |lane: &Db| {
@@ -482,12 +501,15 @@ fn backend_for(
         .with_read_budget(read_budget_bytes)
         .with_time_budgets(time_budgets)
         .with_file_roots(client_file_roots());
-    if let Some(hook) = ci_poll {
+    if let Some(hook) = &hooks.ci_poll {
         hook.0.attach(db);
         backend = backend.with_ci_poll(hook.clone());
     }
-    // Five read-only connections, each with its own thread: the agent reads, one per heavy kind of
-    // whole-picture read (`ReadLane::Summary`, `Board`, `History`), and the daemon's own admission
+    if let Some(hook) = &hooks.land_scan {
+        backend = backend.with_land_scan(hook.clone());
+    }
+    // Six read-only connections, each with its own thread: the agent reads, one per heavy kind of
+    // whole-picture read (`ReadLane::Summary`, `Board`, `History`, `Designs`), and the daemon's own admission
     // reads (the grants, a token's principal, the schema version), so no read queues behind a long one
     // of another kind. Measured 2026-12-24 (`serve-ops.log`): with one reader, `session.summary` held
     // it 9-28 s under a land run's load, and every fresh role token's first call timed out behind it in
@@ -524,6 +546,22 @@ fn backend_for(
     backend
 }
 
+/// The host's hooks [`backend_for`] installs on every backend: the CI poller and the landing scanner.
+#[derive(Clone, Default)]
+struct Hooks {
+    ci_poll: Option<jkb_api::ci_poll::CiPollHook>,
+    land_scan: Option<jkb_api::scrub::LandScanHook>,
+}
+
+impl Hooks {
+    fn of(cfg: &ServeConfig) -> Self {
+        Self {
+            ci_poll: cfg.ci_poll.clone(),
+            land_scan: cfg.land_scan.clone(),
+        }
+    }
+}
+
 /// The op log and threshold [`backend_for`] installs the `slow_sql` line with: both, or none.
 fn slow_sql(log: Option<&OpsLog>, after: Option<Duration>) -> Option<(&OpsLog, Duration)> {
     log.zip(after)
@@ -534,7 +572,7 @@ fn first_open(
     open: &Opener,
     read_budget_bytes: usize,
     time_budgets: jkb_api::TimeBudgets,
-    ci_poll: Option<&jkb_api::ci_poll::CiPollHook>,
+    hooks: &Hooks,
     slow_sql: Option<(&OpsLog, Duration)>,
 ) -> Serving {
     match open() {
@@ -543,7 +581,7 @@ fn first_open(
                 &db,
                 read_budget_bytes,
                 time_budgets,
-                ci_poll,
+                hooks,
                 slow_sql,
             )),
             db,
@@ -588,7 +626,7 @@ fn out_of_resources(e: &std::io::Error) -> bool {
 /// What a daemon starts serving with, the opener it keeps for a re-open, and its op log (opened
 /// first, so the backend's connections can write their `slow_sql` lines to it).
 fn initial(source: Source, cfg: &ServeConfig) -> (Serving, Option<Opener>, Option<OpsLog>) {
-    let hook = cfg.ci_poll.as_ref();
+    let hook = &Hooks::of(cfg);
     let ops_log = open_ops_log(cfg);
     let slow = slow_sql(ops_log.as_ref(), cfg.slow_sql);
     let (serving, opener) = match source {
@@ -651,6 +689,7 @@ fn start(source: Source, cfg: &ServeConfig) -> Result<Handle, ServeError> {
     )));
     let waiting = Arc::new(AtomicUsize::new(0));
     let ingests = Arc::new(Semaphore::new(cfg.max_ingests));
+    let reads = Arc::new(Semaphore::new(cfg.max_reads));
     let state = Arc::new(State {
         serving: Mutex::new(serving),
         opener,
@@ -659,12 +698,12 @@ fn start(source: Source, cfg: &ServeConfig) -> Result<Handle, ServeError> {
         token,
         ops: Arc::new(Semaphore::new(cfg.max_ops)),
         polls: Arc::new(Semaphore::new(cfg.max_polls)),
-        reads: Arc::new(Semaphore::new(cfg.max_reads)),
-        lane_reads: [(); 3].map(|()| Arc::new(Semaphore::new(cfg.max_lane_reads))),
+        reads: Arc::clone(&reads),
+        lane_reads: [(); 4].map(|()| Arc::new(Semaphore::new(cfg.max_lane_reads))),
         time_budgets: cfg.time_budgets,
         ingests: Arc::clone(&ingests),
         read_budget_bytes: cfg.read_budget_bytes,
-        ci_poll: cfg.ci_poll.clone(),
+        hooks: Hooks::of(cfg),
         polling: Mutex::new(HashSet::new()),
         sent: Notify::new(),
         max_body: cfg.max_body_bytes,
@@ -727,6 +766,7 @@ fn start(source: Source, cfg: &ServeConfig) -> Result<Handle, ServeError> {
         idem: Some(idem),
         waiting: Some(waiting),
         ingests: Some((ingests, cfg.max_ingests)),
+        reads: Some((reads, cfg.max_reads)),
         state: weak_state,
         addr,
         stop: Some(stop_tx),
@@ -819,7 +859,7 @@ fn spawn_watchdog(state: Weak<State>, after: Duration, every: Duration) {
 fn lane_threads<'a>(
     backend: &'a LocalBackend,
     db: &'a Db,
-) -> [(crate::telemetry::Thread, &'a Db); 6] {
+) -> [(crate::telemetry::Thread, &'a Db); 7] {
     use crate::telemetry::Thread;
     Thread::ALL.map(|thread| {
         let lane = match thread {
@@ -828,6 +868,7 @@ fn lane_threads<'a>(
             Thread::Summary => backend.lane(ReadLane::Summary),
             Thread::Board => backend.lane(ReadLane::Board),
             Thread::History => backend.lane(ReadLane::History),
+            Thread::Designs => backend.lane(ReadLane::Designs),
             Thread::Control => backend.control(),
         };
         (thread, lane)
@@ -835,14 +876,15 @@ fn lane_threads<'a>(
 }
 
 /// What each of the daemon's database threads is doing — the writer, the agent reader, the
-/// summary, board and history readers and the control connection, in [`Thread::ALL`]'s order — each
+/// summary, board, history and designs readers and the control connection, in [`Thread::ALL`]'s
+/// order — each
 /// read once: a lane whose connection would not open is served on another's thread
 /// ([`backend_for`]), so it has no snapshot of its own and no watchdog of its own.
 ///
 /// [`Thread::ALL`]: crate::telemetry::Thread::ALL
-fn lane_snapshots(backend: &LocalBackend, db: &Db) -> [Option<jkb_core::activity::Snapshot>; 6] {
+fn lane_snapshots(backend: &LocalBackend, db: &Db) -> [Option<jkb_core::activity::Snapshot>; 7] {
     let lanes = lane_threads(backend, db);
-    let mut out = [None; 6];
+    let mut out = [None; 7];
     for (i, (_, lane)) in lanes.iter().enumerate() {
         let shared = lanes[..i]
             .iter()
@@ -884,6 +926,16 @@ impl Answer {
         Self {
             status,
             body: Bytes::from(body.to_string()),
+            close: false,
+            code: None,
+        }
+    }
+
+    /// A served answer: status 200 with the body [`served`] serialized on the blocking thread.
+    fn ok(body: Bytes) -> Self {
+        Self {
+            status: StatusCode::OK,
+            body,
             close: false,
             code: None,
         }
@@ -1274,7 +1326,7 @@ async fn ready(state: &Arc<State>) -> Result<(LocalBackend, Db), ApiError> {
                     &db,
                     opener_state.read_budget_bytes,
                     opener_state.time_budgets,
-                    opener_state.ci_poll.as_ref(),
+                    &opener_state.hooks,
                     slow_sql(opener_state.ops_log.as_ref(), opener_state.slow_sql),
                 );
                 *serving = Serving::Ready(Box::new(backend.clone()), db.clone());
@@ -1621,6 +1673,7 @@ async fn handle(
         Err(e) => return Ok(refuse(&ApiError::bad_request(e.to_string()))),
     };
     trace.op(request.op());
+    trace.budget(request.budget());
     trace.lane(request.read_lane());
     let op = Op {
         state: Arc::clone(&state),
@@ -1979,19 +2032,19 @@ impl Op {
 /// The reply to a served op, keeping the grant cache honest on the way: a grant this daemon served
 /// lets the next miss refresh at once, and a token admitted from the cache that then failed to resolve
 /// is evicted and its connection closed.
-fn answer(state: &State, given: &str, served: Result<Response, ApiError>) -> Answer {
+fn answer(state: &State, given: &str, served: Result<Served, ApiError>) -> Answer {
     match served {
-        Ok(response) => {
+        Ok(served) => {
             // A grant this daemon just minted must authenticate on the very next request: its miss
             // may refresh at once. The set is kept — emptying it on every grant or revocation made
             // every live token miss, and the misses during that refresh were refused. A revoked
             // token needs nothing here: its next call fails to resolve and is evicted below.
-            if matches!(response, Response::Granted { .. }) {
+            if served.granted {
                 if let Ok(mut cache) = state.grants.lock() {
                     cache.refreshed = None;
                 }
             }
-            Answer::json(StatusCode::OK, &json!(response))
+            Answer::ok(served.body)
         }
         // The token was admitted and then did not resolve: revoked since the cache last read,
         // or a ticket released. Its hash goes, and so does the connection.
@@ -2052,6 +2105,7 @@ fn permit_for<'s>(
             let (permits, what) = match request.read_lane() {
                 Some(ReadLane::Summary) => (&state.lane_reads[0], "session.summary"),
                 Some(ReadLane::Board) => (&state.lane_reads[1], "task.board"),
+                Some(ReadLane::Designs) => (&state.lane_reads[3], "design.list review"),
                 _ => (&state.lane_reads[2], "timeline.*, trace.*"),
             };
             let Ok(lane_permit) = Arc::clone(permits).try_acquire_owned() else {
@@ -2086,6 +2140,10 @@ fn permit_for<'s>(
 /// connects, asks for a long read and hangs up grow the reader's queue without bound while the
 /// budget read empty.
 ///
+/// The response is serialized there too, under the same permit ([`served`]): a large one (a
+/// `kb.cat` of megabytes) cost the async worker most of a second, stalling every other connection on
+/// it. The response itself is dropped there as well.
+///
 /// The outer error is an op that did not finish — it panicked — which a keyed request does not record,
 /// so a resend runs it again rather than being answered with the panic for the key's lifetime.
 async fn call(
@@ -2093,13 +2151,13 @@ async fn call(
     request: Request,
     permit: Permit,
     trace: &Trace,
-) -> Result<Result<Response, ApiError>, NotRun> {
+) -> Result<Result<Served, ApiError>, NotRun> {
     let backend = backend.clone();
     let (served, waited, ran) = blocking(request.op(), move || {
         let _permit = permit;
         #[cfg(test)]
         tests::maybe_panic(&request);
-        backend.call(request)
+        backend.call(request).and_then(|response| served(&response))
     })
     .await
     .map_err(|e| NotRun(ApiError::with_code(ErrorCode::Internal, e.to_string())))?;
@@ -2110,6 +2168,40 @@ async fn call(
 /// A refusal of an op that did not run, or did not finish: a keyed request does not record it.
 struct NotRun(ApiError);
 
+/// A response as the async side gets it: serialized once, on the blocking thread that ran its op, with
+/// the few facts the async side reads off it. It holds no [`Response`], so nothing there can serialize
+/// one again on a worker.
+struct Served {
+    /// The response's JSON, from `serde_json::to_vec`.
+    body: Bytes,
+    /// It is a `Granted`: [`answer`] lets the grant cache's next miss refresh at once.
+    granted: bool,
+    /// [`Response::announces_a_send`]: [`serve_op`] wakes the long-polls.
+    announces_a_send: bool,
+    /// It is a poll that found no messages: [`serve_op`]'s long-poll waits and polls again.
+    empty_poll: bool,
+}
+
+/// Serialize `response` once, and read the facts [`Served`] carries off it. A response that fails to
+/// serialize is an internal refusal, not a panic.
+fn served(response: &Response) -> Result<Served, ApiError> {
+    let granted = matches!(response, Response::Granted { .. });
+    let announces_a_send = response.announces_a_send();
+    let empty_poll = matches!(response, Response::Messages { messages } if messages.is_empty());
+    let body = serde_json::to_vec(response).map_err(|e| {
+        ApiError::with_code(
+            ErrorCode::Internal,
+            format!("the answer could not be serialized: {e}"),
+        )
+    })?;
+    Ok(Served {
+        body: Bytes::from(body),
+        granted,
+        announces_a_send,
+        empty_poll,
+    })
+}
+
 async fn serve_op(
     state: &Arc<State>,
     backend: &LocalBackend,
@@ -2118,7 +2210,7 @@ async fn serve_op(
     wait: Duration,
     permit: &Permit,
     trace: &Trace,
-) -> Result<Result<Response, ApiError>, NotRun> {
+) -> Result<Result<Served, ApiError>, NotRun> {
     let op = request.op();
     let deadline = tokio::time::Instant::now() + wait;
     loop {
@@ -2129,16 +2221,15 @@ async fn serve_op(
         tokio::pin!(woken);
         woken.as_mut().enable();
         current_schema(db, op, trace).await.map_err(NotRun)?;
-        let response = match call(backend, request.clone(), Arc::clone(permit), trace).await? {
-            Ok(response) => response,
+        let served = match call(backend, request.clone(), Arc::clone(permit), trace).await? {
+            Ok(served) => served,
             Err(e) => return Ok(Err(e)),
         };
-        if response.announces_a_send() {
+        if served.announces_a_send {
             state.sent.notify_waiters();
         }
-        let empty = matches!(&response, Response::Messages { messages } if messages.is_empty());
-        if !empty || tokio::time::Instant::now() >= deadline || wait.is_zero() {
-            return Ok(Ok(response));
+        if !served.empty_poll || tokio::time::Instant::now() >= deadline || wait.is_zero() {
+            return Ok(Ok(served));
         }
         tokio::select! {
             () = woken => {}
@@ -2151,6 +2242,51 @@ async fn serve_op(
 #[cfg(test)]
 mod tests {
     use rustix::io::Errno;
+
+    /// A served answer's body is its response serialized once, and the facts the async side reads
+    /// off it travel beside it: a grant, a send, an empty poll.
+    #[test]
+    fn a_served_answer_is_the_response_serialized_once() {
+        use jkb_api::Response;
+
+        let grant = Response::Granted {
+            grant: jkb_api::rbac::GrantInfo {
+                id: 7,
+                role: "implementer".to_owned(),
+                agent: "jkb-implementer@x".to_owned(),
+                task: Some("task:t".to_owned()),
+                parent: Some(1),
+                granted_at: "2026-12-31T00:00:00Z".to_owned(),
+                revoked_at: None,
+                grantable: true,
+            },
+            token: "jkbt_secret".to_owned(),
+        };
+        let sent = Response::Sent { seq: 42 };
+        let empty = Response::Messages { messages: vec![] };
+        let large = Response::Content {
+            content: "x\"y\n".repeat(1 << 20),
+        };
+        for (response, granted, announces, empty_poll) in [
+            (grant, true, false, false),
+            (sent, false, true, false),
+            (empty, false, false, true),
+            (large, false, false, false),
+        ] {
+            let served = super::served(&response).unwrap();
+            let back: Response = serde_json::from_slice(&served.body).unwrap();
+            assert_eq!(back, response, "the body parses back to the response");
+            assert_eq!(served.granted, granted, "granted, for {response:?}");
+            assert_eq!(
+                served.announces_a_send, announces,
+                "announces_a_send, for {response:?}"
+            );
+            assert_eq!(
+                served.empty_poll, empty_poll,
+                "empty_poll, for {response:?}"
+            );
+        }
+    }
 
     /// A full plan step's refusal is a 409 the client reads as a refusal, not a 500 it retries or
     /// reports as the daemon's fault.
@@ -2277,6 +2413,7 @@ mod tests {
             idem: None,
             waiting: None,
             ingests: None,
+            reads: None,
             state: std::sync::Weak::new(),
             addr: "127.0.0.1:1".parse().unwrap(),
             stop: Some(stop),
@@ -2396,7 +2533,13 @@ mod tests {
             jkb_core::ns::ensure(c, m, "repos/t").map(|_| ())
         })
         .unwrap();
-        let backend = backend_for(&db, 1024 * 1024, jkb_api::TimeBudgets::SERVE, None, None);
+        let backend = backend_for(
+            &db,
+            1024 * 1024,
+            jkb_api::TimeBudgets::SERVE,
+            &super::Hooks::default(),
+            None,
+        );
         let reads = backend.reads().clone();
         let (held, holding) = std::sync::mpsc::channel();
         let blocker = std::thread::spawn(move || {
@@ -2477,7 +2620,13 @@ mod tests {
             jkb_core::ns::ensure(c, m, "repos/t").map(|_| ())
         })
         .unwrap();
-        let backend = backend_for(&db, 1024, jkb_api::TimeBudgets::SERVE, None, None);
+        let backend = backend_for(
+            &db,
+            1024,
+            jkb_api::TimeBudgets::SERVE,
+            &super::Hooks::default(),
+            None,
+        );
         let refused = backend
             .reads()
             .write_txn("t", |c, _| {

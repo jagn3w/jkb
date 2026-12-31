@@ -3,7 +3,7 @@
 
 use rusqlite::params;
 
-use super::{bind, claim, hint, one, with, MIN, S1, S2, T0};
+use super::{bind, claim, hint, one, registry, with, MIN, S1, S2, T0};
 use crate::claude_session::strategy as session_strategy;
 use crate::roles::Role;
 use crate::task::{create, NewTask, Under};
@@ -151,4 +151,111 @@ fn a_card_s_grants_are_current_for_s_answers() {
             "{uid}"
         );
     }
+}
+
+/// **A design only the operator may decide says so on its hold** (`Hold::operator_only`, jkb's rule
+/// `Current::operator_only`): a coordinator session claims a task, its designer binds and submits
+/// declaring `security,cost`, and the coordinator releases. The card still holds it, not earlier, and
+/// names the kinds, though the session's grant (which widens `approves_design` to the coordinator)
+/// covers its repository: the grant misses with `operator_decisions`. A design declaring none has
+/// none, and the grant applies; one declaring nothing is `undeclared`; once approved, none.
+#[test]
+fn a_hold_carries_why_only_the_operator_may_decide_its_design() {
+    let db = kb();
+    let touches = task(&db, "task:touches", "jkb");
+    let none = task(&db, "task:none", "jkb");
+    let undeclared = task(&db, "task:undeclared", "jkb");
+    with(&db, move |c, m| {
+        // A process started long before the fixture's writes, which the real clock stamps.
+        registry(c, S1, 1_000_000_000_000);
+        session_strategy::set(
+            c,
+            m,
+            S1,
+            Some("autonomous"),
+            &["jkb".to_owned()],
+            &Actor::operator(),
+        )
+        .unwrap();
+        for (id, agent, declared) in [
+            (
+                touches,
+                "d1",
+                Some(
+                    &[
+                        crate::workflow::decisions::Reason::Security,
+                        crate::workflow::decisions::Reason::Cost,
+                    ][..],
+                ),
+            ),
+            (none, "d2", Some(&[][..])),
+            (undeclared, "d3", None),
+        ] {
+            claim(c, id, S1, T0);
+            bind(c, S1, agent, id);
+            let designer = Actor {
+                roles: vec![Role::Designer],
+                principal: format!("designer@{agent}"),
+                session: None,
+            };
+            wf::fire(
+                c,
+                m,
+                id,
+                WorkflowEvent::SubmitDesign,
+                &designer,
+                None,
+                None,
+                declared,
+            )
+            .unwrap();
+            // The coordinator releases its claim on submit: the binding stays.
+            c.execute(
+                "UPDATE items SET claimant_id = NULL, claimed_at = NULL WHERE id = ?1",
+                params![id.get()],
+            )
+            .unwrap();
+        }
+    });
+    let card = one(&db, hint(S1), Vec::new());
+    let hold = |uid: &str| card.holds.iter().find(|h| h.uid == uid).unwrap().clone();
+    let t = hold("task:touches");
+    assert!(!t.claimed && !t.earlier, "still the session's work: {t:#?}");
+    assert_eq!(t.phase.as_deref(), Some("design_review"));
+    assert_eq!(t.operator_only, ["security", "cost"]);
+    assert_eq!(
+        t.grant.as_ref().and_then(|g| g.why.as_deref()),
+        Some("operator_decisions"),
+        "the session's grant cannot cover it"
+    );
+    let n = hold("task:none");
+    assert!(n.operator_only.is_empty());
+    assert!(n.grant.as_ref().is_some_and(|g| g.applies));
+    assert!(
+        serde_json::to_value(&n)
+            .unwrap()
+            .get("operator_only")
+            .is_none(),
+        "absent when empty"
+    );
+    assert_eq!(hold("task:undeclared").operator_only, ["undeclared"]);
+
+    // Approved: no longer in design review, so none.
+    with(&db, move |c, m| {
+        wf::fire(
+            c,
+            m,
+            touches,
+            WorkflowEvent::ApproveDesign,
+            &Actor::operator(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    });
+    let card = one(&db, hint(S1), Vec::new());
+    let t = card.holds.iter().find(|h| h.uid == "task:touches").unwrap();
+    assert_eq!(t.phase.as_deref(), Some("implement"));
+    assert!(t.operator_only.is_empty());
 }

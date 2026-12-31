@@ -2632,7 +2632,11 @@ Whether a settings `env` can override the `CLAUDE_PROJECT_DIR` Claude Code hands
 measured; the bound makes the answer irrelevant.
 
 **Held by** the boundary rows in the hook's self-test, which run against a scratch home outside
-the temp roots, because `/tmp` is writable to the sandbox and would pass every write. Five of them
+the temp roots, because `/tmp` is writable to the sandbox and would pass every write. The scratch
+home's base is `XDG_CACHE_HOME`, then `$HOME/.cache`, and the self-test fails by name when its physical
+path lies under `/tmp`. The land gate's jail sets `HOME=/tmp/home`, and with `~/.cache` as the only
+base, 22 boundary rows answered allow there (measured 2026-12-31;
+task:land-gate-deny-transcripts-self--18f6490dfae9ddc8). Five of them
 were watched failing with the boundary call removed. `verify.sh` probes the installed hook: with the
 sandbox enabled, a Write to the home must be refused and one in the workspace allowed.
 

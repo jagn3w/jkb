@@ -638,8 +638,9 @@ fn record_nudge_post(targets: &[InboxTarget], text: &str) -> Result<(), String> 
 }
 
 /// A session the operator switched to work autonomously, idle past its idle time with a ready task:
-/// the forwarder's sweep makes its nudge and posts it, framed as jkb's reminder in the version-1
-/// inbox body, with nothing new in the forwarder — and the next sweep posts nothing.
+/// the forwarder's first sweep posts the operator's notice of the switch, the next makes its nudge
+/// and posts it, framed as jkb's reminder in the version-1 inbox body, with nothing new in the
+/// forwarder — and the sweep after posts nothing.
 #[test]
 fn a_sweep_against_jkb_serve_posts_an_autonomy_nudge() {
     use jkb_core::autonomy;
@@ -679,6 +680,24 @@ fn a_sweep_against_jkb_serve_posts_an_autonomy_nudge() {
     .unwrap();
     let fwd = s.as_token(&s.container);
     let mut log = Vec::new();
+    // The first sweep hands over the operator's notice of the switch, which holds the nudge back
+    // so the two never race in one sweep.
+    let swept = sweep(&fwd, "h#b", record_nudge_post, &mut log).unwrap();
+    assert_eq!(swept.posted, 1, "{}", String::from_utf8_lossy(&log));
+    let notice = NUDGE_POSTS.lock().unwrap().remove(0);
+    assert_eq!(notice.0, vec!["inbox-token".to_owned()]);
+    assert!(
+        notice.1.starts_with(
+            "[jkb operator notice notice-1] The operator changed this session's autonomy: off -> \
+             on (repo r, idle 15 min)."
+        ),
+        "{}",
+        notice.1
+    );
+    assert!(String::from_utf8(log.clone())
+        .unwrap()
+        .contains("notice-1: posted to /tmp/cc-socks/42.sock"));
+    // The next makes the nudge and posts it.
     let swept = sweep(&fwd, "h#b", record_nudge_post, &mut log).unwrap();
     assert_eq!(swept.posted, 1, "{}", String::from_utf8_lossy(&log));
     let posts = NUDGE_POSTS.lock().unwrap().clone();

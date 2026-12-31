@@ -414,6 +414,10 @@ pub(crate) fn run(
         println!("{line}");
     }
     report_main_ci(kb);
+    let (log, load) = serve_load();
+    for line in serve_load_lines(load.as_ref(), &log) {
+        println!("{line}");
+    }
     // LAST, once every section has printed: the report is the remedy, so it is never cut short.
     let mut health = health;
     if unbound.is_some() {
@@ -435,6 +439,8 @@ fn report_json(kb: &Kb<'_>) -> Result<()> {
         serde_json::to_string_pretty(&serde_json::json!({
             "health": health,
             "failures": failed,
+            // `null` when there is no op log.
+            "serve_load": serve_load().1,
         }))?
     );
     anyhow::ensure!(failed.is_empty(), "{}", failed.join("; "));
@@ -759,6 +765,189 @@ fn vector_report(health: &jkb_api::health::Health, swept: Option<usize>) -> Vec<
         return vec!["vector index: ok".to_owned()];
     }
     lines
+}
+
+/// How far back the serve-load report reads `jkb serve`'s op log.
+const SERVE_LOAD_WINDOW_MS: i64 = 15 * 60 * 1000;
+
+/// What the last [`SERVE_LOAD_WINDOW_MS`] of `jkb serve`'s op log (`~/.jkb/logs/serve-ops.log`) says
+/// of its load: `jkb doctor`'s `serve load` section, and `serve_load` in its JSON.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ServeLoad {
+    /// The window, in seconds.
+    window_s: i64,
+    /// Ops logged in it.
+    ops: usize,
+    /// Ops refused `busy`: the daemon at a concurrency limit.
+    busy: usize,
+    /// Reads stopped past their lane's time budget.
+    read_timeout: usize,
+    /// Ops that ran past their soft budget (`over_budget_ms`).
+    over_budget: usize,
+    /// `slow_sql` lines.
+    slow_sql: usize,
+    /// Watchdog stalls: a database thread held past its stall time.
+    stalls: usize,
+    /// The ops most often over budget, with how often (at most three).
+    top_over_budget: Vec<(String, usize)>,
+    /// The slow statements most often logged (their first 80 characters), with how often and their
+    /// plan's first `SCAN` line (at most three).
+    top_slow_sql: Vec<SlowSql>,
+}
+
+/// One slow statement in [`ServeLoad::top_slow_sql`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SlowSql {
+    /// Its text's first 80 characters.
+    sql: String,
+    /// How many `slow_sql` lines named it.
+    count: usize,
+    /// Its plan's first `SCAN` line, if it has one.
+    scan: Option<String>,
+}
+
+impl ServeLoad {
+    /// Whether readers were starved: at least five `busy` or `read_timeout` refusals and at least 1%
+    /// of the ops, or any stall.
+    fn starved(&self) -> bool {
+        let refused = self.busy + self.read_timeout;
+        (refused >= 5 && refused * 100 >= self.ops) || self.stalls > 0
+    }
+}
+
+/// The `count` most frequent of `tally`, most first, then by name.
+fn top<K: Ord + Clone>(tally: &BTreeMap<K, usize>, count: usize) -> Vec<(K, usize)> {
+    let mut all: Vec<(K, usize)> = tally.iter().map(|(k, n)| (k.clone(), *n)).collect();
+    all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    all.truncate(count);
+    all
+}
+
+/// The serve-load report over `lines` of `jkb serve`'s op log (each `<stamp> pid <n> <message>`),
+/// counting those stamped in the [`SERVE_LOAD_WINDOW_MS`] up to `now_ms`. A line it cannot read, or
+/// an older daemon's line (no `over_budget_ms`, no plan in its `slow_sql`), counts for what it says.
+pub(crate) fn serve_load_report<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    now_ms: i64,
+) -> ServeLoad {
+    let since = now_ms - SERVE_LOAD_WINDOW_MS;
+    let mut load = ServeLoad {
+        window_s: SERVE_LOAD_WINDOW_MS / 1000,
+        ..ServeLoad::default()
+    };
+    let mut over: BTreeMap<String, usize> = BTreeMap::new();
+    let mut slow: BTreeMap<String, usize> = BTreeMap::new();
+    let mut scans: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for line in lines {
+        let mut parts = line.splitn(4, ' ');
+        let (Some(stamp), Some("pid"), Some(_), Some(message)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if jkb_core::trace::spool::iso_ms(stamp).is_none_or(|at| at < since || at > now_ms) {
+            continue;
+        }
+        if let Some(rest) = message.strip_prefix("op ") {
+            load.ops += 1;
+            let op = rest.split(' ').next().unwrap_or("-");
+            if rest.contains(" error busy ") {
+                load.busy += 1;
+            }
+            if rest.contains(" error read_timeout ") {
+                load.read_timeout += 1;
+            }
+            if rest.contains(" over_budget_ms ") {
+                load.over_budget += 1;
+                *over.entry(op.to_owned()).or_default() += 1;
+            }
+        } else if message.starts_with("slow_sql ") {
+            load.slow_sql += 1;
+            let sql = message.split_once(" sql ").map_or("", |(_, s)| s);
+            let key: String = sql.chars().take(80).collect();
+            *slow.entry(key.clone()).or_default() += 1;
+            let scan = message
+                .split_once(" plan ")
+                .and_then(|(_, r)| r.split_once(" sql "))
+                .and_then(|(plan, _)| plan.split("; ").find(|l| l.starts_with("SCAN ")))
+                .map(str::to_owned);
+            let known = scans.entry(key).or_default();
+            if known.is_none() {
+                *known = scan;
+            }
+        } else if message.starts_with("jkb serve: ") && message.contains(" stalled: ") {
+            load.stalls += 1;
+        }
+    }
+    load.top_over_budget = top(&over, 3);
+    load.top_slow_sql = top(&slow, 3)
+        .into_iter()
+        .map(|(sql, count)| SlowSql {
+            scan: scans.get(&sql).cloned().flatten(),
+            sql,
+            count,
+        })
+        .collect();
+    load
+}
+
+/// The lines of `jkb doctor`'s `serve load` section: `load` read from the log at `path`, or `None`
+/// when there is no log. A **warning**, never a failure: a loaded daemon is a fact to act on, not a
+/// fault in the database, and failing doctor on it would gate landing.
+fn serve_load_lines(load: Option<&ServeLoad>, path: &Path) -> Vec<String> {
+    let Some(load) = load else {
+        return vec![format!("serve load: no op log ({})", path.display())];
+    };
+    let minutes = load.window_s / 60;
+    if !load.starved() {
+        return vec![format!(
+            "serve load: ok ({} ops in {minutes} min)",
+            load.ops
+        )];
+    }
+    let mut lines = vec![format!(
+        "serve load: warning: readers starved in the last {minutes} min: {} busy and {} \
+         read_timeout refusals of {} ops, {} stalls ({} ops over budget, {} slow statements)",
+        load.busy, load.read_timeout, load.ops, load.stalls, load.over_budget, load.slow_sql
+    )];
+    for (op, n) in &load.top_over_budget {
+        lines.push(format!("  over budget: {op} ({n}x)"));
+    }
+    for s in &load.top_slow_sql {
+        lines.push(format!(
+            "  slow sql ({}x): {}{}",
+            s.count,
+            s.sql,
+            s.scan
+                .as_ref()
+                .map_or_else(String::new, |l| format!(" [{l}]"))
+        ));
+    }
+    lines.push(format!("  the op log: {}", path.display()));
+    lines
+}
+
+/// `jkb serve`'s op log, where `jkb serve` writes it, and what its last window says: `None` when
+/// neither it nor its older generation is there or readable.
+fn serve_load() -> (std::path::PathBuf, Option<ServeLoad>) {
+    let home = std::env::var_os("HOME")
+        .map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
+    let log = jkb_daemon::log::LogFile::under_home(&home, "serve-ops.log");
+    let path = log.path();
+    let Ok(generations) = log.read_generations() else {
+        return (path, None);
+    };
+    if generations.iter().all(Option::is_none) {
+        return (path, None);
+    }
+    let text: String = generations
+        .iter()
+        .flatten()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let load = serve_load_report(text.lines(), jkb_core::mq::now_ms());
+    (path, Some(load))
 }
 
 #[cfg(test)]
@@ -1286,5 +1475,167 @@ mod tests {
         let freed = free(&kb, probed).unwrap();
         let cleared: Vec<&str> = freed.cleared.iter().map(|c| c.uid.as_str()).collect();
         assert_eq!(cleared, [uids[0].as_str()]);
+    }
+
+    /// A line of the op log stamped `secs_ago` before [`NOW`].
+    fn logged(secs_ago: i64, message: &str) -> String {
+        let at = std::time::UNIX_EPOCH
+            + std::time::Duration::from_millis(u64::try_from(NOW - secs_ago * 1000).unwrap());
+        jkb_daemon::log::format_line(at, 42, message)
+    }
+
+    /// The report's clock.
+    const NOW: i64 = 1_798_200_000_000;
+
+    fn op(name: &str, outcome: &str, over: bool) -> String {
+        format!(
+            "op {name} {outcome} lane agent queued_ms 0.1 writer_wait_ms 0.0 reader_wait_ms 0.0 \
+             run_ms 1.0 total_ms 1.2{}",
+            if over { " over_budget_ms 1000" } else { "" }
+        )
+    }
+
+    fn report(lines: &[String]) -> super::ServeLoad {
+        super::serve_load_report(lines.iter().map(String::as_str), NOW)
+    }
+
+    /// Only the last 15 minutes count; a line from an older daemon (no `over_budget_ms`, a
+    /// `slow_sql` with no plan) and a line that is not one of the log's parse cleanly.
+    #[test]
+    fn the_serve_load_report_reads_only_its_window() {
+        let lines = vec![
+            logged(16 * 60, &op("task.show", "error busy", false)),
+            logged(14 * 60, &op("task.show", "ok", false)),
+            logged(
+                60,
+                "op task.add ok lane writer queued_ms 0.1 writer_wait_ms 0.0 reader_wait_ms \
+                         0.0 run_ms 3.0 total_ms 3.1",
+            ),
+            logged(
+                30,
+                "slow_sql op task.board ms 412.0 sql SELECT id FROM items WHERE id = ?1",
+            ),
+            "not a line of the log".to_owned(),
+        ];
+        let load = report(&lines);
+        assert_eq!((load.ops, load.busy, load.slow_sql), (2, 0, 1), "{load:?}");
+        assert_eq!(load.window_s, 900);
+        assert_eq!(load.top_slow_sql[0].scan, None, "{load:?}");
+        let said = super::serve_load_lines(Some(&load), std::path::Path::new("/l"));
+        assert_eq!(said, ["serve load: ok (2 ops in 15 min)"]);
+    }
+
+    /// Starvation is five refusals and 1% of the ops, or any stall; under either it is ok.
+    #[test]
+    fn the_serve_load_thresholds() {
+        let refusals = |n: usize, of: usize| {
+            let mut lines: Vec<String> = (0..n)
+                .map(|i| {
+                    logged(
+                        10,
+                        &op(
+                            "kb.read",
+                            if i % 2 == 0 {
+                                "error busy"
+                            } else {
+                                "error read_timeout"
+                            },
+                            false,
+                        ),
+                    )
+                })
+                .collect();
+            lines.extend((n..of).map(|_| logged(10, &op("kb.read", "ok", false))));
+            report(&lines)
+        };
+        assert!(!refusals(4, 10).starved(), "four refusals are not five");
+        assert!(refusals(5, 10).starved());
+        assert!(refusals(5, 500).starved(), "1% exactly");
+        assert!(!refusals(5, 501).starved(), "under 1%");
+        let stalled = report(&[logged(
+            5,
+            "jkb serve: summary stalled: session.summary has held it for 6.0 s; 2 waiting behind it",
+        )]);
+        assert_eq!(stalled.stalls, 1);
+        assert!(stalled.starved());
+        let cleared = report(&[logged(
+            5,
+            "jkb serve: summary stall cleared after 9.0-10.0 s: session.summary let it go; 0 waiting",
+        )]);
+        assert!(!cleared.starved(), "a clearing is no stall");
+    }
+
+    /// The warning names the ops most often over budget and the slow statements most often logged,
+    /// most first, with each one's first SCAN line; it is a warning, which fails nothing.
+    #[test]
+    fn the_serve_load_warning_names_the_top_offenders() {
+        let mut lines = vec![logged(
+            5,
+            "jkb serve: writer stalled: task.add has held it for 6.0 s; 0 waiting behind it",
+        )];
+        for (name, n) in [
+            ("task.board", 2),
+            ("session.summary", 5),
+            ("task.add", 1),
+            ("kb.grep", 3),
+        ] {
+            lines.extend((0..n).map(|_| logged(20, &op(name, "ok", true))));
+        }
+        let slow = |sql: &str, plan: &str| {
+            logged(
+                20,
+                &format!(
+                    "slow_sql op task.board ms 300.0 steps 10 fullscan 4 plan {plan} sql {sql}"
+                ),
+            )
+        };
+        lines.extend(
+            (0..3).map(|_| slow("SELECT a FROM items", "SEARCH x; SCAN items; SCAN edges")),
+        );
+        lines.extend((0..2).map(|_| slow("SELECT b FROM changelog", "SCAN changelog")));
+        lines.push(slow("SELECT c", "(unavailable)"));
+        lines.extend((0..3).map(|_| slow(&"x".repeat(200), "SCAN tag_applications")));
+        let load = report(&lines);
+        assert_eq!(
+            load.top_over_budget,
+            [
+                ("session.summary".to_owned(), 5),
+                ("kb.grep".to_owned(), 3),
+                ("task.board".to_owned(), 2)
+            ]
+        );
+        assert_eq!(load.top_slow_sql.len(), 3);
+        assert_eq!(load.top_slow_sql[0].sql, "SELECT a FROM items");
+        assert_eq!(load.top_slow_sql[0].scan.as_deref(), Some("SCAN items"));
+        // A tie goes by text; a text is cut to its first 80 characters.
+        assert_eq!(load.top_slow_sql[1].sql.chars().count(), 80, "{load:?}");
+        assert_eq!(
+            load.top_slow_sql[1].scan.as_deref(),
+            Some("SCAN tag_applications")
+        );
+        assert_eq!(load.top_slow_sql[2].count, 2, "{load:?}");
+        let said = super::serve_load_lines(Some(&load), std::path::Path::new("/l/serve-ops.log"));
+        assert!(
+            said[0].starts_with("serve load: warning: readers starved in the last 15 min: 0 busy"),
+            "{said:#?}"
+        );
+        assert!(
+            said.contains(&"  over budget: session.summary (5x)".to_owned()),
+            "{said:#?}"
+        );
+        assert!(
+            said.contains(&"  slow sql (3x): SELECT a FROM items [SCAN items]".to_owned()),
+            "{said:#?}"
+        );
+        assert_eq!(said.last().unwrap(), "  the op log: /l/serve-ops.log");
+    }
+
+    /// No log is its own state.
+    #[test]
+    fn the_serve_load_without_a_log() {
+        assert_eq!(
+            super::serve_load_lines(None, std::path::Path::new("/h/.jkb/logs/serve-ops.log")),
+            ["serve load: no op log (/h/.jkb/logs/serve-ops.log)"]
+        );
     }
 }

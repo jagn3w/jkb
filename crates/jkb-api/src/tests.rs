@@ -523,6 +523,7 @@ pub(crate) fn samples() -> Vec<Request> {
             after_row: None,
             limit: None,
         },
+        Request::WorkflowWaiting {},
         Request::WorkflowRevisit {
             uid: "task:x".into(),
             approval: 1,
@@ -783,6 +784,19 @@ pub(crate) fn samples() -> Vec<Request> {
         Request::SessionSummary {
             sessions: Vec::new(),
         },
+        Request::WorkFloor(jkb_core::work_floor::FloorAsk::default()),
+        Request::SessionPulse { pulses: Vec::new() },
+        Request::StagingRetire(crate::staging::RetireAsk {
+            repo: "r".into(),
+            branch: "fleet/old".into(),
+            apply: false,
+            unrelated: vec!["fleet/old".into()],
+        }),
+        Request::StagingHistory(crate::staging::HistoryAsk {
+            repo: "r".into(),
+            trunk: "main".into(),
+            branches: Vec::new(),
+        }),
         Request::DesignCompact {
             uid: "design:x".into(),
         },
@@ -1086,6 +1100,10 @@ pub(crate) fn samples() -> Vec<Request> {
             repo: "r".into(),
             branch: Some("release".into()),
             unprotect: false,
+        },
+        Request::RepoScrub {
+            repo: "r".into(),
+            on: Some(true),
         },
         Request::RepoForge {
             repo: "r".into(),
@@ -2567,7 +2585,9 @@ const READS: &[&str] = &[
     "trace.report",
     "trace.status",
     "session.summary",
+    "work.floor",
     "workflow.approvals",
+    "workflow.waiting",
     "exec.describe",
     "exec.follow",
     "check.show",
@@ -2601,10 +2621,25 @@ const HEAVY: [(crate::ReadLane, &[&str]); 3] = [
     (crate::ReadLane::History, HISTORY),
 ];
 
+/// The lane `request` is stated to be served on: [`crate::ReadLane::Designs`] for `design.list`
+/// with `review` (classed by its flag, not its name), else its op's [`HEAVY`] lane, else the agent
+/// lane for the read set.
+fn stated_lane(request: &Request) -> Option<crate::ReadLane> {
+    if matches!(request, Request::DesignList { review: true, .. }) {
+        return Some(crate::ReadLane::Designs);
+    }
+    let op = request.op();
+    HEAVY
+        .iter()
+        .find(|(_, ops)| ops.contains(&op))
+        .map(|(lane, _)| *lane)
+        .or_else(|| READS.contains(&op).then_some(crate::ReadLane::Agent))
+}
+
 /// A backend with every read lane on a connection of its own.
 fn laned(db: &Db) -> LocalBackend {
     let mut b = LocalBackend::new(db.clone()).with_reader(db.reader().unwrap());
-    for (lane, _) in HEAVY {
+    for lane in crate::ReadLane::ALL.into_iter().filter(|l| l.is_heavy()) {
         b = b.with_lane(lane, db.reader().unwrap());
     }
     b.with_control(db.reader().unwrap())
@@ -2618,7 +2653,7 @@ fn every_op_is_served_on_the_connection_its_class_names() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(dir.path().join("jkb.db")).unwrap();
     let b = laned(&db);
-    let heavy = |op: &str| HEAVY.iter().any(|(_, ops)| ops.contains(&op));
+    let heavy = |r: &Request| stated_lane(r).is_some_and(crate::ReadLane::is_heavy);
     for (lane, ops) in HEAVY {
         assert!(
             ops.iter().all(|op| READS.contains(op)),
@@ -2646,14 +2681,9 @@ fn every_op_is_served_on_the_connection_its_class_names() {
             READS.contains(&op),
             "{op} is classed wrongly"
         );
-        let stated = HEAVY
-            .iter()
-            .find(|(_, ops)| ops.contains(&op))
-            .map(|(lane, _)| *lane)
-            .or_else(|| READS.contains(&op).then_some(crate::ReadLane::Agent));
         assert_eq!(
             request.read_lane(),
-            stated,
+            stated_lane(&request),
             "{op} is in the wrong read lane"
         );
     }
@@ -2670,7 +2700,7 @@ fn every_op_is_served_on_the_connection_its_class_names() {
     // So does every heavy read: the agent reader is not its lane.
     for request in samples()
         .into_iter()
-        .filter(|r| !READS.contains(&r.op()) || heavy(r.op()))
+        .filter(|r| !READS.contains(&r.op()) || heavy(r))
     {
         let op = request.op();
         let reader = Held::hold(&b.reads);
@@ -2680,8 +2710,11 @@ fn every_op_is_served_on_the_connection_its_class_names() {
 
     // And with each heavy lane held — a summary under load — every op outside that lane, on the
     // writer, the agent reader or another heavy lane, still answers before it is let go.
-    for (lane, ops) in HEAVY {
-        for request in samples().into_iter().filter(|r| !ops.contains(&r.op())) {
+    for lane in crate::ReadLane::ALL.into_iter().filter(|l| l.is_heavy()) {
+        for request in samples()
+            .into_iter()
+            .filter(|r| stated_lane(r) != Some(lane))
+        {
             let op = request.op();
             let held = Held::hold(b.lane(lane));
             let _ = b.call(request);
@@ -2738,6 +2771,23 @@ fn a_stopped_read_maps_to_read_timeout() {
         serde_json::to_value(ErrorCode::ReadTimeout).unwrap(),
         json!("read_timeout")
     );
+}
+
+/// `design.list` is classed by its `review` flag: the review bars read every design's document, so
+/// they go on a lane of their own, and the plain listing stays an agent read. Every lane's name
+/// round-trips through `ReadLane::ALL`.
+#[test]
+fn design_list_with_review_is_served_on_the_designs_lane() {
+    let list = |review: bool| Request::DesignList {
+        repo: None,
+        review,
+        retired: false,
+    };
+    assert_eq!(list(true).read_lane(), Some(crate::ReadLane::Designs));
+    assert_eq!(list(false).read_lane(), Some(crate::ReadLane::Agent));
+    assert!(crate::ReadLane::Designs.is_heavy());
+    let names: Vec<&str> = crate::ReadLane::ALL.iter().map(|l| l.name()).collect();
+    assert_eq!(names, ["agent", "summary", "board", "history", "designs"]);
 }
 
 /// Each lane's serve budget sits under the clients' own 30 s, so a client hears the typed error
@@ -3058,25 +3108,45 @@ fn a_rooted_backend_neither_files_a_new_task_nor_binds_one_outside_its_roots() {
         };
         assert_eq!(added.binding, None, "{text}: {added:?}");
     }
-    // A file binding is refused through a rooted backend whatever the file: the design refuses a row
-    // choosing a host file for sync, under the root or not.
-    for uri in [
-        "file:///Users/u/repos/in/tasks.md#x",
-        "file:///Users/u/.ssh/tasks.md#x",
-    ] {
-        let e = call(
-            &b,
-            json!({ "op": "task.bind", "uid": managed, "sync": uri }),
-        )
-        .unwrap_err();
-        assert_eq!(e.code, ErrorCode::Forbidden, "{uri}: {e:?}");
+    // A file binding is refused whatever the file and whichever backend, the unrooted host's too:
+    // binding a task to a file was the retired `tasks` serializer's, so the refusal names the
+    // retirement — never a command to run instead (it once named `jkb task bind --sync`, which no
+    // longer exists).
+    let host = LocalBackend::new(db.clone());
+    for backend in [&b, &host] {
+        for uri in [
+            "file:///Users/u/repos/in/tasks.md#x",
+            "file:///Users/u/.ssh/tasks.md#x",
+            "file:///Users/u/repos/in/notes.md",
+        ] {
+            let e = call(
+                backend,
+                json!({ "op": "task.bind", "uid": managed, "sync": uri }),
+            )
+            .unwrap_err();
+            assert_eq!(e.code, ErrorCode::Invalid, "{uri}: {e:?}");
+            assert!(
+                e.message
+                    .starts_with("task.bind's sync: the tasks serializer was retired 2026-12-24 (")
+                    && e.message.ends_with("; a task is always managed in jkb")
+                    && !e.message.contains("--sync"),
+                "{uri}: {e:?}"
+            );
+        }
     }
-    let host = LocalBackend::new(db);
-    call(
-        &host,
-        json!({ "op": "task.bind", "uid": managed, "sync": "file:///Users/u/repos/in/tasks.md#y" }),
-    )
-    .unwrap();
+    // Nothing was bound: the task is still `managed:`.
+    let uid = managed.clone();
+    let bound = db
+        .read(move |c| {
+            let id = jkb_core::task::resolve_ref(c, &uid)?.unwrap();
+            jkb_core::binding::get(c, id)
+        })
+        .unwrap();
+    assert_eq!(bound.map(|b| b.uri).as_deref(), Some("managed:"));
+    // Binding to `managed:` is still served by both.
+    for backend in [&b, &host] {
+        call(backend, json!({ "op": "task.bind", "uid": managed })).unwrap();
+    }
     let _ = inside;
 }
 
@@ -3426,6 +3496,21 @@ fn a_step(db: &Db) -> String {
     .unwrap()
 }
 
+/// A plan step whose design is placed nowhere, so it names no repository: a task under it is homed
+/// by the ambient mount, or — outside every repo — in the global backlog, once the user agrees.
+fn a_step_in_no_repo(db: &Db) -> String {
+    let step = a_step(db);
+    db.write_txn("t", |c, _| {
+        c.execute(
+            "DELETE FROM placements WHERE item_id IN (SELECT id FROM items WHERE kind = 'design')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    step
+}
+
 /// Test 12: outside every repo, a task naming no step is refused with the words that say how to
 /// name one — before the global-backlog question, which only a request that would succeed is asked.
 #[test]
@@ -3448,7 +3533,7 @@ fn the_global_backlog_is_asked_about_only_once_everything_else_is_valid() {
     let (db, _inside, _outside, _managed) = mutate_fixture();
     let b = rooted(&db);
     // Outside every repo a new task names its step, and only then is the backlog asked about.
-    let step = a_step(&db);
+    let step = a_step_in_no_repo(&db);
     let before = |b: &LocalBackend| match call(
         b,
         json!({ "op": "kb.query", "dsl": "kind:task", "count": true }),
@@ -3688,7 +3773,7 @@ fn the_global_backlog_question_follows_every_other_refusal_and_writes_nothing() 
     let (db, _inside, _outside, _managed) = mutate_fixture();
     let b = rooted(&db);
     // Outside every repo a new task names its step, and only then is the backlog asked about.
-    let step = a_step(&db);
+    let step = a_step_in_no_repo(&db);
     let count =
         |b: &LocalBackend| match call(b, json!({ "op": "kb.query", "dsl": "", "count": true }))
             .unwrap()
@@ -5112,6 +5197,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("workflow.show", "workflows"),
     ("workflow.strategies", "workflows"),
     ("workflow.approvals", "workflows"),
+    ("workflow.waiting", "workflows"),
     ("workflow.graph", "workflows"),
     ("workflow.roles", "workflows"),
     ("workflow.agents", "workflows"),
@@ -5136,6 +5222,9 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("trace.report", "timelines"),
     ("trace.status", "timelines"),
     ("session.summary", "timelines"),
+    ("work.floor", "timelines"),
+    ("staging.retire", "retire a staging branch"),
+    ("staging.history", "staging branches share history"),
     ("exec.status", "run requests"),
     ("exec.list", "run requests"),
     ("exec.describe", "run requests"),
@@ -5213,6 +5302,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("attest.park", "vouch"),
     ("attest.release", "vouch"),
     ("attest.active", "vouch"),
+    ("session.pulse", "transcripts grow"),
     ("attest.may_edit", "whether an agent may edit files"),
     ("exec.request", "ask the operator"),
     ("exec.withdraw", "withdraw such a request"),
@@ -5251,6 +5341,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("exec.land.due", "land runner"),
     ("exec.land.claim", "land runner"),
     ("repo.protect", "protect"),
+    ("repo.scrub", "landing scan"),
     ("repo.land_profile", "land profile"),
     ("repo.forge", "pin a repository's forge"),
     ("repo.forge.show", "forge pin"),
@@ -5411,6 +5502,131 @@ fn task_add_under_a_repos_triage_step_creates_it_on_demand() {
     ] {
         assert_eq!(rows_with_uid(&db, uid), 1, "{uid}");
     }
+}
+
+/// Where repo `repo-a` is checked out in the step-repository homing tests.
+const REPO_A_DIR: &str = "/jkb-test/repo-a";
+
+/// Every namespace the item `uid` is placed in, with its role, sorted.
+fn placements_of(db: &Db, uid: &str) -> Vec<(String, String)> {
+    let uid = uid.to_owned();
+    let mut out = db
+        .read(move |c| {
+            Ok(c.prepare(
+                "SELECT n.path, p.role FROM placements p
+                   JOIN namespaces n ON n.id = p.namespace_id
+                   JOIN items i ON i.id = p.item_id WHERE i.uid = ?1",
+            )?
+            .query_map([&uid], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<(String, String)>, _>>()?)
+        })
+        .unwrap();
+    out.sort();
+    out
+}
+
+/// A KB with `repos/repo-a` mounted at [`REPO_A_DIR`] and `repo-b` known, for a caller standing in
+/// repo-a filing under repo-b's triage step.
+fn two_repos() -> (Db, LocalBackend) {
+    let db = Db::open_in_memory().unwrap();
+    let b = LocalBackend::new(db.clone());
+    crate::test_repo::mount_repo(&db, "repo-a", REPO_A_DIR);
+    crate::test_repo::know(&db, &["repo-b"]);
+    (db, b)
+}
+
+/// A task filed `--under` another repository's step is homed in that step's repository, whatever
+/// the cwd: measured 2026-12-30, a coordinator in jkb's worktree filed client repos' tasks into
+/// `tasks/repos/jkb/inbox`.
+#[test]
+fn task_add_under_another_repos_step_is_homed_in_the_steps_repo() {
+    let (db, b) = two_repos();
+    let added = match call(
+        &b,
+        json!({ "op": "task.add", "text": "theirs", "under": "step:inbox@repo-b",
+                "cwd": REPO_A_DIR }),
+    )
+    .unwrap()
+    {
+        Response::Added { added } => added,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(added.home, "tasks/repos/repo-b/inbox");
+    assert_eq!(
+        placements_of(&db, &added.uid),
+        vec![
+            ("tasks/inbox".to_owned(), "reference".to_owned()),
+            ("tasks/repos/repo-b/inbox".to_owned(), "primary".to_owned()),
+        ]
+    );
+    assert_eq!(
+        container_uid(&db, &added.uid).as_deref(),
+        Some("step:inbox@repo-b")
+    );
+
+    // `--backlog` goes to the step's repository's backlog, with no global-backlog question.
+    let later = match call(
+        &b,
+        json!({ "op": "task.add", "text": "later", "under": "step:inbox@repo-b",
+                "backlog": true, "cwd": REPO_A_DIR }),
+    )
+    .unwrap()
+    {
+        Response::Added { added } => added,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(later.home, "tasks/repos/repo-b/.backlog");
+}
+
+/// An explicit home in the caller's repository under another repository's step is refused, by
+/// `--home` and by a `+<ns>` alike, and writes nothing.
+#[test]
+fn task_add_with_a_home_in_another_repo_than_the_steps_is_refused() {
+    let (db, b) = two_repos();
+    for (text, home) in [
+        ("by home", Some("tasks/repos/repo-a/inbox")),
+        ("by plus +repos/repo-a/x", None),
+    ] {
+        let mut ask = json!({ "op": "task.add", "text": text, "under": "step:inbox@repo-b",
+                              "cwd": REPO_A_DIR });
+        if let Some(home) = home {
+            ask["home"] = json!(home);
+        }
+        let e = call(&b, ask).unwrap_err();
+        assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+        assert!(
+            e.message.contains("repo `repo-b`'s plan")
+                && e.message.contains("tasks/repos/repo-b/inbox"),
+            "{e:?}"
+        );
+    }
+    let filed = db
+        .read(|c| {
+            Ok(
+                c.query_row("SELECT count(*) FROM items WHERE kind = 'task'", [], |r| {
+                    r.get::<_, i64>(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(filed, 0, "nothing written");
+}
+
+/// A step whose design is placed nowhere names no repository, so the ambient mount homes the task.
+#[test]
+fn task_add_under_a_step_of_a_design_placed_nowhere_homes_by_the_cwd() {
+    let (db, b) = two_repos();
+    let step = a_step_in_no_repo(&db);
+    let added = match call(
+        &b,
+        json!({ "op": "task.add", "text": "here", "under": step, "cwd": REPO_A_DIR }),
+    )
+    .unwrap()
+    {
+        Response::Added { added } => added,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(added.home, "tasks/repos/repo-a/inbox");
 }
 
 /// A swarm files a follow-up already settled for its run, in one write: the coordinator's filed line
@@ -5753,4 +5969,260 @@ fn the_api_answers_are_the_wire_the_app_decodes() {
          {WRITE_API_FIXTURE}=1 ./scripts/test.sh -p jkb-api the_api_answers_are_the_wire",
         file.display()
     );
+}
+
+/// Whether an op tells the sessions it affects when the operator runs it
+/// ([`jkb_core::workflow::notice`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoticeClass {
+    /// Its callee posts an operator notice of what it changed.
+    Posts,
+    /// It changes nothing a running session works by, or is left out on purpose
+    /// (`workflow.define`: a redefinition changes no running task or session grant).
+    Silent,
+}
+
+/// Every op's [`NoticeClass`]. An exhaustive `match` with no wildcard, so a new op does not compile
+/// in the test build until someone classifies it.
+#[allow(clippy::too_many_lines)] // one arm per op
+pub(crate) const fn notice_class(request: &Request) -> NoticeClass {
+    match request {
+        Request::SessionStrategy { .. }
+        | Request::SessionAutonomy { .. }
+        | Request::SessionGateSet { .. }
+        | Request::RoleMap { .. }
+        | Request::WorkflowFire { .. }
+        | Request::WorkflowRevisit { .. }
+        | Request::WorkflowSet { .. }
+        | Request::WorkflowAgentCopy { .. }
+        | Request::WorkflowAgentSet { .. } => NoticeClass::Posts,
+        Request::MqTopicCreate { .. }
+        | Request::MqSend { .. }
+        | Request::MqGroupCreate { .. }
+        | Request::MqPoll { .. }
+        | Request::MqAck { .. }
+        | Request::MqGroupDelete { .. }
+        | Request::MqCompact { .. }
+        | Request::MqInspect {}
+        | Request::MqTail { .. }
+        | Request::NotifyEvent { .. }
+        | Request::NotifyOpenSessions {}
+        | Request::NotifyGone { .. }
+        | Request::SessionStarted { .. }
+        | Request::SessionEnded { .. }
+        | Request::SessionGone { .. }
+        | Request::SessionGoneMany { .. }
+        | Request::SessionObserve { .. }
+        | Request::SessionRename { .. }
+        | Request::SessionSend(_)
+        | Request::SessionGateGet { .. }
+        | Request::SessionRole { .. }
+        | Request::SessionList { .. }
+        | Request::KbAmbient { .. }
+        | Request::KbQuery { .. }
+        | Request::KbLs { .. }
+        | Request::KbTree { .. }
+        | Request::KbCat { .. }
+        | Request::KbGrep { .. }
+        | Request::KbSearch { .. }
+        | Request::TaskReady { .. }
+        | Request::TaskShow { .. }
+        | Request::TaskSubtasks { .. }
+        | Request::TaskWhy { .. }
+        | Request::TaskAdd(_)
+        | Request::TaskSet { .. }
+        | Request::TaskEdit { .. }
+        | Request::TaskTag { .. }
+        | Request::TaskDepend { .. }
+        | Request::TaskUndepend { .. }
+        | Request::TaskPlace { .. }
+        | Request::TaskMove { .. }
+        | Request::TaskMoveMany { .. }
+        | Request::TaskSuggestStep { .. }
+        | Request::TaskUnplace { .. }
+        | Request::TaskBind { .. }
+        | Request::TaskClaim { .. }
+        | Request::TaskRelease { .. }
+        | Request::TaskDecline { .. }
+        | Request::IngestText(_)
+        | Request::TaskFacts { .. }
+        | Request::TaskByBranch { .. }
+        | Request::TaskStart(_)
+        | Request::TaskLandTarget { .. }
+        | Request::TaskTake(_)
+        | Request::TaskLocate { .. }
+        | Request::TaskAbandon { .. }
+        | Request::RepoGate { .. }
+        | Request::RepoScrub { .. }
+        | Request::StagingRetire(_)
+        | Request::StagingHistory(_)
+        | Request::SessionPulse { .. }
+        | Request::WorkflowWaiting {}
+        | Request::WorkFloor(_)
+        | Request::SessionState { .. }
+        | Request::RemovalAdd { .. }
+        | Request::RemovalList { .. }
+        | Request::RemovalArchived { .. }
+        | Request::RemovalCancel { .. }
+        | Request::RemovalCancelTask { .. }
+        | Request::RemovalDrop { .. }
+        | Request::LeaseGet { .. }
+        | Request::LeaseTake { .. }
+        | Request::LeaseRelease { .. }
+        | Request::LeaseBreak { .. }
+        | Request::TaskLand { .. }
+        | Request::TaskLandCheck { .. }
+        | Request::TaskLanded { .. }
+        | Request::TaskReviewFindings { .. }
+        | Request::TaskReviewFile(_)
+        | Request::TaskReviewRecord(_)
+        | Request::TaskReviewWaive { .. }
+        | Request::TaskRanOnHost { .. }
+        | Request::RoleGrant { .. }
+        | Request::RoleRevoke { .. }
+        | Request::RoleList { .. }
+        | Request::RoleWhoami {}
+        | Request::RoleBind { .. }
+        | Request::BoardPost { .. }
+        | Request::BoardRead { .. }
+        | Request::BoardTopics { .. }
+        | Request::BoardCheck { .. }
+        | Request::RoleRotateContainer { .. }
+        | Request::WorkflowShow { .. }
+        | Request::WorkflowObserve { .. }
+        | Request::WorkflowDeclare { .. }
+        | Request::WorkflowApprovals { .. }
+        | Request::WorkflowDefine { .. }
+        | Request::WorkflowStrategies {}
+        | Request::WorkflowGraph { .. }
+        | Request::WorkflowRoles { .. }
+        | Request::WorkflowAgents {}
+        | Request::WorkflowAgent { .. }
+        | Request::DesignList { .. }
+        | Request::DesignCreate { .. }
+        | Request::DesignMove { .. }
+        | Request::DesignSplit { .. }
+        | Request::DesignCat { .. }
+        | Request::DesignExport { .. }
+        | Request::DesignTarget { .. }
+        | Request::DesignHistory { .. }
+        | Request::DesignSources { .. }
+        | Request::DesignState { .. }
+        | Request::DesignSpans { .. }
+        | Request::DesignThreads { .. }
+        | Request::DesignThreadStart { .. }
+        | Request::DesignThreadReply { .. }
+        | Request::DesignThreadResolve { .. }
+        | Request::DesignApproveSelection { .. }
+        | Request::DesignApply { .. }
+        | Request::DesignEdit { .. }
+        | Request::DesignSpan { .. }
+        | Request::DesignApprove { .. }
+        | Request::DesignApproveChange { .. }
+        | Request::DesignApproveChanges { .. }
+        | Request::DesignSendBack { .. }
+        | Request::DesignRequestChanges { .. }
+        | Request::DesignUndoChange { .. }
+        | Request::DesignStage { .. }
+        | Request::DesignPlanCreate { .. }
+        | Request::DesignPlanStep { .. }
+        | Request::DesignPlanSplitStep { .. }
+        | Request::DesignPlan { .. }
+        | Request::DesignPlans { .. }
+        | Request::DesignPrompt { .. }
+        | Request::DesignPromptRecord { .. }
+        | Request::DesignPrompts { .. }
+        | Request::DesignPromptOf { .. }
+        | Request::TimelineSessions {}
+        | Request::TimelineSession { .. }
+        | Request::TimelineTask { .. }
+        | Request::TimelinePlan { .. }
+        | Request::TraceTask { .. }
+        | Request::TraceSession { .. }
+        | Request::TraceReport { .. }
+        | Request::TraceStatus {}
+        | Request::SessionSummary { .. }
+        | Request::DesignCompact { .. }
+        | Request::DesignRetire { .. }
+        | Request::DesignRestore { .. }
+        | Request::AttestMint { .. }
+        | Request::AttestPark { .. }
+        | Request::AttestRelease { .. }
+        | Request::AttestActive { .. }
+        | Request::AttestMayEdit { .. }
+        | Request::TaskClaims { .. }
+        | Request::TaskReclaim { .. }
+        | Request::KbHealth {}
+        | Request::TaskStaging { .. }
+        | Request::TaskUnplanned { .. }
+        | Request::TaskBoard { .. }
+        | Request::QueueShow { .. }
+        | Request::QueuePrompt { .. }
+        | Request::QueuePropose { .. }
+        | Request::QueueAccept { .. }
+        | Request::QueueReject { .. }
+        | Request::QueuePin { .. }
+        | Request::QueueUnpin { .. }
+        | Request::QueueMove { .. }
+        | Request::OnboardStatus { .. }
+        | Request::ItemShow { .. }
+        | Request::ItemRm { .. }
+        | Request::KbRelated { .. }
+        | Request::KbBlobs { .. }
+        | Request::KbBlob { .. }
+        | Request::InvRead(_)
+        | Request::InvWrite(_)
+        | Request::KbHistory { .. }
+        | Request::NsList { .. }
+        | Request::NsMv { .. }
+        | Request::NsStep { .. }
+        | Request::KbContext { .. }
+        | Request::ViewList {}
+        | Request::ViewRun { .. }
+        | Request::TaskPrFacts { .. }
+        | Request::TaskOpenInRepo { .. }
+        | Request::TaskPrRecord { .. }
+        | Request::TaskPrAbsent { .. }
+        | Request::TaskCloseMerged { .. }
+        | Request::ExecRequest(_)
+        | Request::ExecStatus { .. }
+        | Request::ExecList { .. }
+        | Request::ExecDescribe { .. }
+        | Request::ExecFollow { .. }
+        | Request::ExecInboxTake { .. }
+        | Request::ExecInboxAck { .. }
+        | Request::ExecInboxDue { .. }
+        | Request::ExecInboxClaim { .. }
+        | Request::ExecInboxReport { .. }
+        | Request::ExecBegin { .. }
+        | Request::ExecDecline { .. }
+        | Request::ExecWithdraw { .. }
+        | Request::ExecChainRequest(_)
+        | Request::ExecChainStatus { .. }
+        | Request::ExecChainList { .. }
+        | Request::ExecChainApprove { .. }
+        | Request::ExecChainDecline { .. }
+        | Request::ExecChainWithdraw { .. }
+        | Request::ExecChainStop { .. }
+        | Request::ExecRefuse { .. }
+        | Request::ExecFinish { .. }
+        | Request::ExecOutput { .. }
+        | Request::StagingLand(_)
+        | Request::StagingCiState { .. }
+        | Request::StagingCiPoll { .. }
+        | Request::CiWatch { .. }
+        | Request::CiState { .. }
+        | Request::ExecLandDue { .. }
+        | Request::ExecLandClaim { .. }
+        | Request::RepoProtect { .. }
+        | Request::RepoLandProfile { .. }
+        | Request::RepoForge { .. }
+        | Request::RepoForgeShow { .. }
+        | Request::CheckRecord(_)
+        | Request::CheckBegin(_)
+        | Request::CheckFinish(_)
+        | Request::CheckShow { .. }
+        | Request::CheckReuse { .. }
+        | Request::CheckWaive { .. } => NoticeClass::Silent,
+    }
 }

@@ -1099,7 +1099,7 @@ grep -q 'JKB_CONTAINER_KIT_HOME' <<<"$(dc_strip_comments "$here/lib.sh")" \
 # (review round 9: the scan skipped anything not spelled `"$NAME"`, and the floor cannot see an
 # addition). The only two occurrences that are not a statement are named: in_container's own
 # `docker exec "$@"`, and the `"docker exec $*"` it prints when the container has died.
-# run.sh AND lib.sh, whose hook mirror runs four execs -- one of them `sh -c` as root, which found
+# run.sh AND lib.sh, whose hook mirror and identity step run five execs -- one of them `sh -c` as root, which found
 # `sh` on the agent-writable PATH until review round 8's self-review. lib.sh's container token is
 # `"$name"` and its docker `"$docker"`. Each line is tagged with its file, so a failure says which.
 # AND NOTHING FROM THE CHECKOUT: a `.container/` path in an exec that is not under "$DC_CTR_KIT" is
@@ -1164,8 +1164,8 @@ for dc_f in sweep-transcripts verify run; do
         || dc_unsb="$dc_unsb $dc_f.sh calls jq around its wrapper ($dc_jq_bypass time(s), by \`command jq\` or an absolute path);"
 done
 # A FLOOR, so a parser that stops matching reads as a failure and not as "nothing to check".
-[ "$dc_nexec" -ge 13 ] && [ "$dc_nlib" -eq 4 ] \
-    || dc_unsb="$dc_unsb only $dc_nexec container exec(s) found in run.sh and lib.sh ($dc_nlib in lib.sh), where there are nine and four -- the scan has stopped seeing them;"
+[ "$dc_nexec" -ge 13 ] && [ "$dc_nlib" -eq 5 ] \
+    || dc_unsb="$dc_unsb only $dc_nexec container exec(s) found in run.sh and lib.sh ($dc_nlib in lib.sh), where there are nine and five -- the scan has stopped seeing them;"
 if [ -n "$dc_unsb" ]; then
     bad "an unsandboxed script can be steered through PATH:$dc_unsb a program planted in ~/.cargo/bin would run outside the sandbox with the container credential readable"
 else
@@ -2622,6 +2622,55 @@ elif [ -n "$sd_other" ]; then
     bad "safe.directory is granted somewhere other than the Dockerfile's one system grant for /home/vscode/repos/* —$sd_other — a wider grant drops git's ownership check on paths where it still means something"
 else
     ok "git trusts exactly /home/vscode/repos/*, from the root-owned system config, and nothing wider"
+fi
+
+# GIT'S IDENTITY COMES FROM THE KIT HOME, AND FROM NOWHERE ELSE IN HERE (README, "Git commits as the
+# kit's identity, which beats VS Code's copy"). Three ways to lose that, each asked:
+#   - run.sh stops running the step, or runs it out of place: after the hooks step, whose root-owned
+#     record directory it shares, and before verify.sh, whose 3h reads what it recorded;
+#   - an identity is baked into the image, the declaration, the entrypoint or run.sh itself, where it
+#     would be public and would beat (or be beaten by) the kit's in ways the record cannot see;
+#   - a real email lands anywhere in .container/, which is published. The tests' fake identity uses
+#     example.invalid, and that is the one domain allowed.
+gi_hooks="$(grep -n '^say "git hooks"' <<<"$dc_run_stripped" | head -1 | cut -d: -f1)"
+gi_say="$(grep -n '^say "git identity"' <<<"$dc_run_stripped" | head -1 | cut -d: -f1)"
+gi_call="$(grep -nE '^dc_apply_git_identity "\$NAME"' <<<"$dc_run_stripped" | head -1 | cut -d: -f1)"
+gi_verify="$(grep -n '^say "verify"' <<<"$dc_run_stripped" | head -1 | cut -d: -f1)"
+if [ -n "$gi_hooks" ] && [ -n "$gi_say" ] && [ -n "$gi_call" ] && [ -n "$gi_verify" ] \
+   && [ "$gi_hooks" -lt "$gi_say" ] && [ "$gi_say" -lt "$gi_call" ] && [ "$gi_call" -lt "$gi_verify" ]; then
+    ok "run.sh sets git's identity from the kit home on every start, after the hooks step and before verify.sh"
+else
+    bad "run.sh does not run its 'git identity' step (dc_apply_git_identity \"\$NAME\") after 'git hooks' and before 'verify' — git in the container commits as whatever VS Code's copy says, or refuses"
+fi
+gi_re='user\.(name|email)|(author|committer)\.[A-Za-z]|GIT_(AUTHOR|COMMITTER)_'
+gi_hits=""
+for gi_f in Dockerfile container.json entrypoint.sh run.sh; do
+    if [ ! -f "$here/$gi_f" ]; then gi_hits="$gi_hits $gi_f is missing, so it could not be read;"; continue; fi
+    gi_t="$(dc_strip_comments "$here/$gi_f")"
+    gi_l="$(grep -nE "$gi_re" <<<"$gi_t" | cut -d: -f1 | tr '\n' ',' || true)"
+    [ -z "$gi_l" ] || gi_hits="$gi_hits $gi_f:$gi_l"
+done
+if [ -n "$gi_hits" ]; then
+    bad "a git identity is set where the container is assembled, not from the kit home —$gi_hits — it would be public, and would fight the kit's value"
+else
+    ok "no git identity (user.name/email, author.*, committer.*, GIT_AUTHOR_*/GIT_COMMITTER_*) in the Dockerfile, container.json, entrypoint.sh or run.sh"
+fi
+# Every file under .container/, raw (a comment is published too). Pinned against having read nothing.
+gi_em=""; gi_n=0
+for gi_f in "$here"/* "$here"/.[!.]*; do
+    [ -f "$gi_f" ] || continue
+    gi_n=$((gi_n+1))
+    gi_t="$(cat "$gi_f" 2>/dev/null)" || continue
+    gi_l="$(grep -noE '[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}' <<<"$gi_t" \
+        | grep -vE '@([A-Za-z0-9-]+\.)*example\.invalid$' | cut -d: -f1 | tr '\n' ',' || true)"
+    [ -z "$gi_l" ] || gi_em="$gi_em $(basename "$gi_f"):$gi_l"
+done
+if [ "$gi_n" -eq 0 ]; then
+    bad "no file under .container/ could be read to look for an email address — this check certified nothing"
+elif [ -n "$gi_em" ]; then
+    bad "an email address other than the tests' example.invalid is written under .container/ —$gi_em — the kit is published, and the identity belongs in the kit home only"
+else
+    ok "no email address under .container/ other than the tests' example.invalid ($gi_n files read)"
 fi
 
 # A PRODUCER THAT CAN REFUSE MUST NOT BE READ THROUGH `< <( )`. Bash discards a process

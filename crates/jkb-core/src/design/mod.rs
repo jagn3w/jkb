@@ -622,41 +622,82 @@ impl DesignText {
     /// added words of a pending change).
     #[must_use]
     pub fn state_counts(&self) -> StateCounts {
-        let units = |s: &str| -> u64 {
-            s.chars()
-                .filter(|c| !c.is_whitespace())
-                .map(|c| u64::try_from(c.len_utf16()).unwrap_or(0))
-                .sum()
-        };
-        let mut covered: Vec<(u32, u32, SpanState)> = self
-            .spans
-            .iter()
-            .filter(|s| s.anchored && s.state != SpanState::Proposed)
-            .flat_map(|s| s.pieces.iter())
-            .filter(|p| p.end > p.start && p.state != SpanState::Proposed)
-            .map(|p| (p.start, p.end, p.state))
-            .collect();
-        covered.sort_unstable_by_key(|c| (c.0, c.1));
-        let mut out = StateCounts::default();
-        let mut at = 0;
-        // Spans do not overlap; were they to, each unit is counted once.
-        for (start, end, state) in covered {
-            let start = start.max(at);
-            if end <= start {
-                continue;
-            }
-            let n = units(&slice(&self.text, start, end));
-            match state {
-                SpanState::Approved => out.approved += n,
-                SpanState::Staged => out.staged += n,
-                SpanState::Implemented => out.implemented += n,
-                SpanState::Proposed => {}
-            }
-            at = end;
+        state_counts_of(&self.text, &self.spans)
+    }
+}
+
+/// How much of `text` is in each state, by `spans`' pieces: **the one counting rule**, behind
+/// [`DesignText::state_counts`] and [`review_counts`].
+fn state_counts_of(text: &str, spans: &[SpanView]) -> StateCounts {
+    let units = |s: &str| -> u64 {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| u64::try_from(c.len_utf16()).unwrap_or(0))
+            .sum()
+    };
+    let mut covered: Vec<(u32, u32, SpanState)> = spans
+        .iter()
+        .filter(|s| s.anchored && s.state != SpanState::Proposed)
+        .flat_map(|s| s.pieces.iter())
+        .filter(|p| p.end > p.start && p.state != SpanState::Proposed)
+        .map(|p| (p.start, p.end, p.state))
+        .collect();
+    covered.sort_unstable_by_key(|c| (c.0, c.1));
+    let mut out = StateCounts::default();
+    let mut at = 0;
+    // Spans do not overlap; were they to, each unit is counted once.
+    for (start, end, state) in covered {
+        let start = start.max(at);
+        if end <= start {
+            continue;
         }
-        out.proposed =
-            units(&self.text).saturating_sub(out.approved + out.staged + out.implemented);
-        out
+        let n = units(&slice(text, start, end));
+        match state {
+            SpanState::Approved => out.approved += n,
+            SpanState::Staged => out.staged += n,
+            SpanState::Implemented => out.implemented += n,
+            SpanState::Proposed => {}
+        }
+        at = end;
+    }
+    out.proposed = units(text).saturating_sub(out.approved + out.staged + out.implemented);
+    out
+}
+
+/// [`DesignText::state_counts`] for design `uid`, without the rest of [`read`]: one document load
+/// and one span analysis, never the pending-change derivation or the self-approval marks, which the
+/// counts do not read. What the design list's review bars cost per design (it once built the whole
+/// [`read`] and ran 19-27 s over 128 designs, op log 2026-12-30).
+///
+/// # Errors
+/// An unknown design, or a stored update that does not decode.
+pub fn review_counts(conn: &crate::Conn<'_>, uid: &str) -> Result<StateCounts> {
+    let id = design_id(conn, uid)?;
+    let (doc, _) = load(conn, id)?;
+    let spans = span_views(conn, id, &doc)?;
+    Ok(state_counts_of(&doc.text(), &spans))
+}
+
+/// Per-thread counts of the costly steps of a design read, so a test can pin what a listing does
+/// rather than time it.
+#[cfg(test)]
+pub(crate) mod cost {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Documents loaded ([`super::load_into`]).
+        pub(crate) static LOADS: Cell<usize> = const { Cell::new(0) };
+        /// Pending-change derivations (`by_change::pending`).
+        pub(crate) static PENDING: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn bump(counter: &'static std::thread::LocalKey<Cell<usize>>) {
+        counter.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Both counts now, and reset.
+    pub(crate) fn take() -> (usize, usize) {
+        (LOADS.with(|c| c.replace(0)), PENDING.with(|c| c.replace(0)))
     }
 }
 
@@ -1202,6 +1243,8 @@ fn snapshot_row(conn: &Connection, design: ItemId) -> Result<Option<(i64, Vec<u8
 /// Merge into `doc` the design's snapshot and its updates through `through` (all of them for
 /// `None`), and answer the seq it reached.
 fn load_into(conn: &Connection, design: ItemId, through: Option<i64>, doc: &Crdt) -> Result<i64> {
+    #[cfg(test)]
+    cost::bump(&cost::LOADS);
     let mut seq = 0;
     if let Some((snap_seq, state)) = snapshot_row(conn, design)? {
         if through.is_some_and(|t| t < snap_seq) {

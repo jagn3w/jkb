@@ -67,6 +67,25 @@ export function unseenCount(s: Seen, session: string, approvals: readonly Pick<A
   return approvals.filter((a) => unseen(s, session, a)).length;
 }
 
+/** The approvals that need the operator, and the ones already made. */
+export interface ApprovalsSplit<A> {
+  readonly attention: readonly A[];
+  readonly decided: readonly A[];
+}
+
+/**
+ * Which approvals need the operator (the Sessions design, "Decided ones hidden by default"): one new
+ * to them (`isFresh`: unseen when the page opened, as the "new" mark and the header's count say), or
+ * one a Revisit sent back to them (`design_review`). Every other approval is already made: seen
+ * before, or since built, landed or cancelled. Each list keeps jkb's order, newest first.
+ */
+export function splitApprovals<A extends { readonly phase: string }>(approvals: readonly A[], isFresh: (a: A) => boolean): ApprovalsSplit<A> {
+  const attention: A[] = [];
+  const decided: A[] = [];
+  for (const a of approvals) (isFresh(a) || a.phase === "design_review" ? attention : decided).push(a);
+  return { attention, decided };
+}
+
 // ---- the window's store ------------------------------------------------------------------------
 
 const listeners = new Set<() => void>();

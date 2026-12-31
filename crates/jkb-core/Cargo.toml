@@ -9,6 +9,13 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The suite-wide plan audit (`src/plan_audit`, `src/tracer.rs`): every distinct statement a `Db`
+# connection runs is EXPLAINed once per process, and a full scan of a large table no allowance names
+# fails the test that ran it. On for jkb-core's own tests by `cfg(test)`; every crate that tests the
+# store turns it on in its `[dev-dependencies]`, so no installed build has it.
+plan-audit = []
+
 [dependencies]
 # Version tokens and the update bytes a design op carries (D53.4).
 base64 = "0.22.1"

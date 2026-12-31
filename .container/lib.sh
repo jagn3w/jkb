@@ -1134,13 +1134,23 @@ _dc_apply_host_hooks() { # _dc_apply_host_hooks <name> <docker> <set|unset|keep>
         applied=failed
         echo "warning: could not set core.hooksPath in $DC_HOOKS_XDG_CONFIG in $name (a leftover config.lock beside it is one cause); verify.sh reports it" >&2
     fi
+    printf '%s\napplied=%s\n' "$record" "$applied" | _dc_write_host_record "$name" "$docker" "$DC_HOST_HOOKS_RECORD" \
+        || echo "warning: could not record the host's hooks path in $name; verify.sh then has nothing to compare against" >&2
+}
+
+# _dc_write_host_record <name> <docker> <path> -- THE ONE ROOT WRITE of a host record: stdin becomes
+# <path> in the container, written AS ROOT into a root-owned directory (/run/jkb-host), through a
+# temporary file and a rename, so nothing running as the container user can forge, half-write or
+# delete it. The hooks record and the git-identity record both go through here, so there are not two
+# copies of the root step to keep in step. rc is docker's.
+_dc_write_host_record() { # _dc_write_host_record <name> <docker> <path>  (record text on stdin)
+    local name="$1" docker="$2"
     # shellcheck disable=SC2016
-    printf '%s\napplied=%s\n' "$record" "$applied" | "$docker" exec -i -u root -e PATH=/usr/bin:/bin "$name" /bin/sh -c '
+    "$docker" exec -i -u root -e PATH=/usr/bin:/bin "$name" /bin/sh -c '
         set -e
         mkdir -p "$(dirname "$1")"; chown 0:0 "$(dirname "$1")"; chmod 755 "$(dirname "$1")"
         cat > "$1.new"; chmod 644 "$1.new"; mv -f "$1.new" "$1"
-    ' sh "$DC_HOST_HOOKS_RECORD" \
-        || echo "warning: could not record the host's hooks path in $name; verify.sh then has nothing to compare against" >&2
+    ' sh "$3"
 }
 
 # dc_mirror_host_hooks <container name> <container.json> [docker command] -- run.sh's step, ON THE
@@ -1198,6 +1208,140 @@ dc_mirror_host_hooks() { # dc_mirror_host_hooks <name> <container.json> [docker]
     if [ "$applied" = - ]; then mode=unset; else mode=set; fi
     _dc_apply_host_hooks "$name" "$docker" "$mode" "$applied" \
         "$(printf 'state=value\nvalue=%s\norigin=%s\nmirror=%s' "$raw" "$origin" "$mirror")"
+    return 0
+}
+
+# THE CONTAINER'S GIT IDENTITY COMES FROM THE KIT HOME, NOT FROM VS CODE'S COPY (README, "Git commits
+# as the kit's identity, which beats VS Code's copy"). An operator-written file in git-config format,
+#   git config --file ~/.local/share/jkb-container-kit/git-identity user.name "<name>"
+#   git config --file ~/.local/share/jkb-container-kit/git-identity user.email "<email>"
+# in the 0700 kit home, which the auto-mode posture Edit-denies and the sandbox cannot write: no
+# agent can choose whose name a commit carries. The value is never in the repository, the image,
+# container.json or anything run.sh or verify.sh prints. NEVER DERIVED from the host's own
+# ~/.gitconfig, which holds the personal email this exists to keep out.
+DC_GIT_IDENTITY_FILE="$DC_KIT_HOME/git-identity"
+# What this start did with it, written by the same root step as the hooks record (/run/jkb-host is
+# root-owned). verify.sh's 3h reads it with identity_record_verdict.
+DC_HOST_IDENTITY_RECORD="/run/jkb-host/git-identity"
+# VS Code's container-local copy of the host's ~/.gitconfig. Git lets it beat ~/.config/git/config,
+# so its identity keys are what the kit's value has to win over.
+DC_CTR_GITCONFIG="/home/vscode/.gitconfig"
+
+# dc_read_kit_identity [file] -- ON THE HOST: the kit's user.name and user.email, one per line.
+#   rc 0  set: exactly one of each, neither empty nor holding a control character (a newline
+#         included), and the email with exactly one @
+#   rc 1  unset: there is no file
+#   rc 2  invalid: the file is there and is not such an identity (nothing is printed)
+#   rc 3  unreadable: the file is there and git cannot read it
+# A subshell function that drops the caller's repository selection, the rule every git call in these
+# scripts follows (docs/git-hooks-installer.md); `--file` reads that one file and nothing else.
+# Read NUL-separated (`--null`) and turned into 0x1e, a control character: a value spelled with an
+# escaped newline stays one value and fails the control-character test, and a second value puts a
+# separator between the two, which fails the same test.
+dc_read_kit_identity() ( # dc_read_kit_identity [file]
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+    f="${1:-$DC_GIT_IDENTITY_FILE}"
+    { [ -e "$f" ] || [ -L "$f" ]; } || exit 1
+    { [ -f "$f" ] && [ -r "$f" ]; } || exit 3
+    cd / || exit 3
+    out=""
+    for key in user.name user.email; do
+        git config --file "$f" --get-all "$key" >/dev/null 2>&1; rc=$?
+        case "$rc" in 0) ;; 1) exit 2 ;; *) exit 3 ;; esac
+        vals="$(git config --file "$f" --null --get-all "$key" 2>/dev/null | tr '\000' '\036')"
+        v="${vals%$'\036'}"
+        case "$v" in ""|*[[:cntrl:]]*) exit 2 ;; esac
+        if [ "$key" = user.email ]; then
+            at="${v//[^@]/}"
+            [ "${#at}" -eq 1 ] || exit 2
+        fi
+        out="$out$v"$'\n'
+    done
+    printf '%s' "$out"
+)
+
+# dc_apply_git_identity <container name> [docker command] [kit file] -- run.sh's "git identity" step,
+# ON THE HOST. Never fatal (always rc 0), like the hooks step: verify.sh's 3h reports what git in
+# there ends up using. Its messages name the kit file and key names, NEVER the name or the email: a
+# kit button's or a run request's output can end up in Code Factory's terminal or a jkb execution
+# record.
+#   1. read the kit file here (dc_read_kit_identity);
+#   2. AS THE CONTAINER USER, in one exec, with the values on stdin (never argv, the hooks step's
+#      rule): set user.name, user.email and user.useConfigOnly=true in ~/.config/git/config with
+#      `git config --file`, so core.hooksPath and every other line survive -- the fallthrough git
+#      reads whenever ~/.gitconfig does not set the key. Then strip from ~/.gitconfig (VS Code's
+#      container-local copy; the host's file is never touched), only when it is a regular file, the
+#      user.name/user.email that differ from the kit's and every author.*/committer.* name and email,
+#      which beat user.* for the ident they name (measured, git 2.51.1). A file with nothing to strip
+#      is left byte for byte alone. With no kit file, the XDG identity keys are left as they are (they
+#      may be the operator's own `git config --global` from a container with no ~/.gitconfig) and
+#      only useConfigOnly is set, so a container with no identity anywhere refuses to commit rather
+#      than committing as a guessed vscode@<hostname>. An invalid or unreadable file applies nothing;
+#   3. AS ROOT, the record (_dc_write_host_record):
+#        state=set|unset|invalid|unreadable
+#        name=<kit name>  email=<kit email>   (state=set only)
+#        stripped=<comma list of key names>|-
+#        applied=ok|failed|kept
+#      `failed` is its own word for the hooks record's reason: a leftover config.lock must not read
+#      as "nothing to do".
+dc_apply_git_identity() { # dc_apply_git_identity <name> [docker] [kit file]
+    local name="$1" docker="${2:-docker}" file="${3:-$DC_GIT_IDENTITY_FILE}" ident rc=0 state mode
+    local kname="" kemail="" stripped=- applied=kept out
+    ident="$(dc_read_kit_identity "$file")" || rc=$?
+    case "$rc" in
+        0) state=set; mode=set; kname="${ident%%$'\n'*}"; kemail="${ident#*$'\n'}"; kemail="${kemail%$'\n'}" ;;
+        1) state=unset; mode=unset ;;
+        2) state=invalid; mode="" ;;
+        *) state=unreadable; mode="" ;;
+    esac
+    if [ -n "$mode" ]; then
+        # shellcheck disable=SC2016
+        if out="$(printf '%s\n%s\n%s\n' "$mode" "$kname" "$kemail" | "$docker" exec -i -e PATH=/usr/bin:/bin "$name" /bin/sh -c '
+            IFS= read -r mode; IFS= read -r want_name; IFS= read -r want_email
+            xdg="$1"; gc="$2"
+            mkdir -p "$(dirname "$xdg")" || exit 1
+            # --replace-all: a key already holding two values makes a plain set exit 5, which would
+            # record applied=failed on every start with a config.lock remedy that is not the cause.
+            if [ "$mode" = set ]; then
+                git config --file "$xdg" --replace-all user.name "$want_name" || exit 1
+                git config --file "$xdg" --replace-all user.email "$want_email" || exit 1
+            fi
+            git config --file "$xdg" --replace-all user.useConfigOnly true || exit 1
+            stripped=""
+            if [ "$mode" = set ] && [ -f "$gc" ] && [ ! -L "$gc" ]; then
+                for k in user.name user.email author.name author.email committer.name committer.email; do
+                    have="$(git config --file "$gc" --get-all "$k" 2>/dev/null)" || continue
+                    case "$k" in
+                        user.name)  [ "$have" = "$want_name" ] && continue ;;
+                        user.email) [ "$have" = "$want_email" ] && continue ;;
+                    esac
+                    git config --file "$gc" --unset-all "$k" || exit 1
+                    stripped="$stripped${stripped:+,}$k"
+                done
+            fi
+            printf "%s\n" "${stripped:--}"
+        ' sh "$DC_HOOKS_XDG_CONFIG" "$DC_CTR_GITCONFIG" 2>/dev/null)"; then
+            applied=ok; stripped="${out:--}"
+        else
+            applied=failed
+            echo "warning: could not set git's identity in $DC_HOOKS_XDG_CONFIG in $name (a leftover config.lock beside it, or beside $DC_CTR_GITCONFIG, is one cause); verify.sh reports it" >&2
+        fi
+    fi
+    if [ "$state" = set ]; then
+        printf 'state=set\nname=%s\nemail=%s\nstripped=%s\napplied=%s\n' "$kname" "$kemail" "$stripped" "$applied"
+    else
+        printf 'state=%s\nstripped=%s\napplied=%s\n' "$state" "$stripped" "$applied"
+    fi | _dc_write_host_record "$name" "$docker" "$DC_HOST_IDENTITY_RECORD" \
+        || echo "warning: could not record git's identity in $name; verify.sh then reports the record missing" >&2
+    case "$state" in
+        set)    [ "$applied" = failed ] || echo "git in the container commits as the kit's identity (from $file)"
+                [ "$stripped" = - ] || echo "removed $stripped from the container's $DC_CTR_GITCONFIG (VS Code's copy), which would have overridden it" ;;
+        unset)  echo "no kit git identity at $file, so git in the container commits only as what its own config says, and refuses when that is nothing. To set one, on the host:"
+                echo "  git config --file $file user.name \"<name>\""
+                echo "  git config --file $file user.email \"<email>\"" ;;
+        invalid) echo "warning: $file is not a valid git identity (one user.name and one user.email, no control characters, the email with exactly one @), so nothing was applied" >&2 ;;
+        *)      echo "warning: $file could not be read, so no git identity was applied" >&2 ;;
+    esac
     return 0
 }
 

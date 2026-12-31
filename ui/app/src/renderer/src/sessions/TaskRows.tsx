@@ -9,6 +9,7 @@ import { EXPLAIN } from "../explain";
 import { boardRow, cardWaits, depsWords, placeWords, roleWords, strategyMark } from "../queue/board";
 import { WorkMark } from "../queue/WorkMark";
 import { spanAgo, spanWords } from "./span";
+import { WaitingOnYou } from "./WaitingOnYou";
 import { openRow, type FinishedRow, type PhaseBar, type RowOpeners, type RowTime, type SessionWork, type TaskRow } from "./work";
 
 /** What a board card or List row waits on: you, else its dependencies, else who acts next. */
@@ -18,7 +19,7 @@ function CardWaitsView({ card }: { readonly card: Card }): React.JSX.Element | n
     case "you":
       return (
         <span className="needs-text">
-          <Explained text={EXPLAIN.work.you}>waiting on you</Explained>: {waits.what}
+          <WaitingOnYou hold={card.hold} />: {waits.what}
         </span>
       );
     case "deps":
@@ -307,7 +308,7 @@ export function TaskRowView({
       <span className="task-right">
         {row.right.kind === "you" && (
           <span className="needs-text">
-            <Explained text={EXPLAIN.work.you}>waiting on you</Explained>: {row.right.what}
+            <WaitingOnYou hold={row.hold} />: {row.right.what}
           </span>
         )}
         {row.right.kind === "agent" && (

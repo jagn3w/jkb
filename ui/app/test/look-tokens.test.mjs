@@ -89,6 +89,12 @@ function pairs(scheme) {
     "--alert",
   ];
   for (const ink of inks) for (const ground of ["--bg", "--surface"]) add("an ink tone as text", ink, ground, 4.5);
+  // Find's matches (find/, CodeMirror's search): text stays readable on every match, and the current
+  // one stands apart from the others, by its fill and by its ink.
+  add("ink on a find match", "--ink", "--find-match", 4.5);
+  add("muted ink on a find match", "--ink-muted", "--find-match", 3);
+  add("the current match's ink on its fill", "--find-current-ink", "--find-current", 4.5);
+  add("the current match against the other matches, non-text", "--find-current", "--find-match", 3);
   return out;
 }
 

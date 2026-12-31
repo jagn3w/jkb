@@ -1245,3 +1245,371 @@ fn a_broken_stored_profile_or_a_command_profile_with_no_gate_refuses_the_landing
         );
     }
 }
+
+// ---- staging.retire -------------------------------------------------------------------------------
+
+/// A task of repo `t` on branch `branch`, started onto `onto` and claimed by `owner`.
+fn on_branch(kb: &Kb, text: &str, branch: &str, onto: &str, owner: &str) -> String {
+    let uid = match ok(&kb.op, &json!({ "op": "task.add", "text": text })) {
+        Response::Added { added } => added.uid,
+        other => panic!("{other:?}"),
+    };
+    ok(
+        &kb.op,
+        &json!({ "op": "task.start", "uid": uid, "take": { "owner": owner },
+                 "place": { "branch": branch, "repo": "t", "onto": onto } }),
+    );
+    uid
+}
+
+fn retire(apply: bool) -> Value {
+    json!({ "op": "staging.retire", "repo": "t", "branch": "fleet/old", "apply": apply,
+            "unrelated": ["fleet/old", "swarm/old-a"] })
+}
+
+fn facts_of(kb: &Kb, uid: &str) -> crate::sessions::TaskState {
+    match ok(&kb.op, &json!({ "op": "task.facts", "uid": uid })) {
+        Response::TaskState { state } => state,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A dry run writes nothing; applying reopens the branch's unfinished tasks, clears their land
+/// targets, drops a `branch=` that shares no history, releases a claim of an ended session, leaves
+/// finished tasks alone, and is taken back whole by `jkb undo`.
+#[test]
+fn retiring_an_unrelated_branch_reopens_its_unfinished_work() {
+    const GONE: &str = "99999999-aaaa-4bbb-8ccc-000000000009";
+    let kb = Kb::new();
+    let a = on_branch(&kb, "on the old root", "swarm/old-a", "fleet/old", "box:1");
+    let b = on_branch(
+        &kb,
+        "held by an ended session",
+        "swarm/b",
+        "fleet/old",
+        &format!("claude-session:{GONE}"), // harness-leak: a claim's owner as a session records it
+    );
+    let done = on_branch(&kb, "finished", "swarm/done", "fleet/old", "box:1");
+    let elsewhere = on_branch(&kb, "elsewhere", "swarm/e", "fleet/next", "box:1");
+    kb.db
+        .write_txn("test", move |c, _| {
+            c.execute(
+                "INSERT INTO claude_sessions (session, pid, instance, cwd, started_at, start_source, seen_at, process_started_at, ended_at, end_reason) VALUES (?1, '7', 'h', '/w', 1, 'startup', 1, 1, 2, 'other')", // harness-leak: the registry table the fixture fills
+                [GONE],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    ok(
+        &kb.op,
+        &json!({ "op": "task.set", "uid": done, "status": "done" }),
+    );
+    let before: Vec<_> = [&a, &b, &done, &elsewhere]
+        .iter()
+        .map(|u| facts_of(&kb, u))
+        .collect();
+
+    let planned = match ok(&kb.op, &retire(false)) {
+        Response::StagingRetired { retired } => retired,
+        other => panic!("{other:?}"),
+    };
+    assert!(!planned.applied);
+    assert_eq!(planned.refused, None);
+    let uids: Vec<&str> = planned.tasks.iter().map(|t| t.uid.as_str()).collect();
+    assert_eq!(
+        uids,
+        vec![a.as_str(), b.as_str()],
+        "finished work is left alone"
+    );
+    assert_eq!(
+        planned.tasks[0].dropped_branch.as_deref(),
+        Some("swarm/old-a")
+    );
+    assert_eq!(
+        planned.tasks[1].dropped_branch, None,
+        "swarm/b shares history"
+    );
+    assert_eq!(
+        planned.tasks[0].released_claim, None,
+        "box:1 is not proved ended"
+    );
+    assert!(planned.tasks[1].released_claim.is_some());
+    let after_dry: Vec<_> = [&a, &b, &done, &elsewhere]
+        .iter()
+        .map(|u| facts_of(&kb, u))
+        .collect();
+    assert_eq!(before, after_dry, "the dry run wrote nothing");
+
+    match ok(&kb.op, &retire(true)) {
+        Response::StagingRetired { retired } => {
+            assert!(retired.applied);
+            assert_eq!(retired.tasks, {
+                let mut t = planned.tasks.clone();
+                for r in &mut t {
+                    r.status_to = "open".into();
+                }
+                t
+            });
+        }
+        other => panic!("{other:?}"),
+    }
+    let fa = facts_of(&kb, &a);
+    assert_eq!(fa.land_target, None);
+    assert_eq!(fa.status, "open");
+    assert!(!fa
+        .tags
+        .get("branch")
+        .is_some_and(|v| v.iter().any(|b| b == "swarm/old-a")));
+    let fb = facts_of(&kb, &b);
+    assert_eq!(fb.claim, None, "the ended session's claim is released");
+    assert_eq!(fb.land_target, None);
+    assert_eq!(
+        facts_of(&kb, &done),
+        before[2],
+        "a finished task is untouched"
+    );
+    assert_eq!(facts_of(&kb, &elsewhere), before[3]);
+
+    kb.db
+        .write_txn("test", jkb_core::undo::undo_last)
+        .expect("undo");
+    assert_eq!(facts_of(&kb, &a), before[0], "undo takes it all back");
+    assert_eq!(facts_of(&kb, &b), before[1]);
+}
+
+/// A branch the caller did not establish as unrelated is refused, with nothing done; and an
+/// implementer may not retire anything.
+#[test]
+fn retiring_is_refused_for_a_shared_branch_and_an_implementer() {
+    let kb = Kb::new();
+    let a = on_branch(&kb, "on a live branch", "swarm/a", "fleet/old", "box:1");
+    let before = facts_of(&kb, &a);
+    let shared = json!({ "op": "staging.retire", "repo": "t", "branch": "fleet/old",
+                         "apply": true, "unrelated": [] });
+    match ok(&kb.op, &shared) {
+        Response::StagingRetired { retired } => {
+            assert!(retired.refused.is_some());
+            assert!(retired.tasks.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(facts_of(&kb, &a), before);
+    let implementer = kb.ticket("s1", Some(("ag1", "implementer")));
+    let e = call(&implementer, &retire(true)).expect_err("an implementer retired a branch");
+    assert_eq!(e.code, ErrorCode::Forbidden, "{e:?}");
+    assert_eq!(facts_of(&kb, &a), before);
+}
+
+// ---- session.pulse --------------------------------------------------------------------------------
+
+/// Only the container credential reports pulses, and a pulse carries its four fields and no other.
+#[test]
+fn a_pulse_is_the_container_credentials_and_carries_four_fields() {
+    let kb = Kb::new();
+    let pulse = json!({ "op": "session.pulse", "pulses": [
+        { "session": "s-1", "agent_id": "ag1", "size": 10, "mtime_ms": 5 } ] });
+    match ok(&kb.runner(), &pulse) {
+        Response::Pulsed { stored } => assert_eq!(stored, 1),
+        other => panic!("{other:?}"),
+    }
+    let e = call(&kb.coordinator(), &pulse).expect_err("a session reported a pulse");
+    assert_eq!(e.code, ErrorCode::Forbidden, "{e:?}");
+    let extra = json!({ "op": "session.pulse", "pulses": [
+        { "session": "s-1", "agent_id": "ag1", "size": 10, "mtime_ms": 5, "line": "secret" } ] });
+    assert!(
+        serde_json::from_value::<crate::Request>(extra).is_err(),
+        "a pulse with a fifth field parsed"
+    );
+}
+
+// --- the advisory landing scan (`repo.scrub`, [`crate::scrub`]) -------------------------------------
+
+/// A fake landing scanner: answers `verdict`, counts its calls, and — with `probe` — reads and writes
+/// the database first, which would deadlock if admission called it inside its write transaction.
+struct FakeScan {
+    verdict: Result<crate::scrub::ScanVerdict, String>,
+    calls: std::sync::atomic::AtomicUsize,
+    probe: bool,
+    asked: std::sync::Mutex<Option<crate::scrub::LandScanAsk>>,
+}
+
+impl FakeScan {
+    fn new(verdict: Result<crate::scrub::ScanVerdict, String>) -> Arc<Self> {
+        Arc::new(Self {
+            verdict,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            probe: false,
+            asked: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::scrub::LandScan for FakeScan {
+    fn scan_landing(
+        &self,
+        db: &Db,
+        ask: &crate::scrub::LandScanAsk,
+    ) -> Result<crate::scrub::ScanVerdict, String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.asked.lock().unwrap() = Some(ask.clone());
+        if self.probe {
+            db.read(|c| jkb_core::land_scrub::get(c, "t"))
+                .map_err(|e| e.to_string())?;
+            db.write_txn("probe", |c, m| {
+                jkb_core::ns::ensure(c, m, "probe").map(|_| ())
+            })
+            .map_err(|e| e.to_string())?;
+        }
+        self.verdict.clone()
+    }
+}
+
+fn scrub_on(kb: &Kb) {
+    match ok(
+        &kb.op,
+        &json!({ "op": "repo.scrub", "repo": "t", "on": true }),
+    ) {
+        Response::RepoScrubbed { on, .. } => assert!(on),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn scanning(kb: &Kb, scan: &Arc<FakeScan>) -> LocalBackend {
+    kb.coordinator()
+        .with_land_scan(crate::scrub::LandScanHook(Arc::clone(scan) as _))
+}
+
+/// A1: with the setting on, findings refuse with the (already redacted) lines and write no row; a
+/// clean scan admits; a scan that cannot run refuses; and a backend with no scanner refuses rather
+/// than admit unscanned. The scanner is asked about the registered key, the head and onto.
+#[test]
+fn with_the_scan_on_a_landing_is_admitted_only_on_a_clean_scan() {
+    let (kb, _) = landable();
+    scrub_on(&kb);
+    let findings = FakeScan::new(Ok(crate::scrub::ScanVerdict::Findings {
+        count: 1,
+        lines: vec!["commit abc1234 b.txt:2: a denylist entry".to_owned()],
+    }));
+    let e = refused(
+        &scanning(&kb, &findings),
+        &land("staging"),
+        ErrorCode::Forbidden,
+    );
+    assert!(e.message.contains("a denylist entry matched"), "{e:?}");
+    assert!(e.message.contains("early warning"), "{e:?}");
+    assert!(e.message.contains("b.txt:2: a denylist entry"), "{e:?}");
+    assert!(!e.message.contains('#'), "no entry number: {e:?}");
+    assert_eq!(kb.pending_landings(), 0, "no row is written");
+    let asked = findings.asked.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        (
+            asked.repo.as_str(),
+            asked.head.as_str(),
+            asked.onto.as_str()
+        ),
+        ("t", HEAD, "staging")
+    );
+
+    let broken = FakeScan::new(Err("git could not walk the history".to_owned()));
+    let e = refused(
+        &scanning(&kb, &broken),
+        &land("staging"),
+        ErrorCode::Forbidden,
+    );
+    assert!(
+        e.message
+            .contains("the personal-identifier scan of t could not run: git could not walk"),
+        "{e:?}"
+    );
+    assert_eq!(kb.pending_landings(), 0);
+
+    let e = refused(&kb.coordinator(), &land("staging"), ErrorCode::Forbidden);
+    assert!(e.message.contains("no scanner here"), "{e:?}");
+    assert_eq!(kb.pending_landings(), 0);
+
+    let clean = FakeScan::new(Ok(crate::scrub::ScanVerdict::Clean { commits: 2 }));
+    requested(ok(&scanning(&kb, &clean), &land("staging")));
+    assert_eq!(clean.calls(), 1);
+    assert_eq!(kb.pending_landings(), 1);
+}
+
+/// A2: with the setting off (the default), the scanner is never asked. And a caller admission would
+/// refuse is refused before any scan, so the scan answers no one who could not land.
+#[test]
+fn with_the_scan_off_the_scanner_is_never_asked() {
+    let (kb, _) = landable();
+    let scan = FakeScan::new(Ok(crate::scrub::ScanVerdict::Findings {
+        count: 1,
+        lines: Vec::new(),
+    }));
+    requested(ok(&scanning(&kb, &scan), &land("staging")));
+    assert_eq!(scan.calls(), 0);
+
+    let (kb, _) = landable();
+    scrub_on(&kb);
+    let implementer = kb
+        .ticket("s1", Some(("a1", "implementer")))
+        .with_land_scan(crate::scrub::LandScanHook(Arc::clone(&scan) as _));
+    refused(&implementer, &land("staging"), ErrorCode::Forbidden);
+    assert_eq!(scan.calls(), 0, "a subagent's landing is refused unscanned");
+}
+
+/// A3: the scan runs outside the write transaction: a scanner that reads and writes the database
+/// completes, where inside `write_txn` it would wait on the writer thread for ever.
+#[test]
+fn the_scan_runs_outside_the_write_transaction() {
+    let (kb, _) = landable();
+    scrub_on(&kb);
+    let scan = Arc::new(FakeScan {
+        verdict: Ok(crate::scrub::ScanVerdict::Clean { commits: 1 }),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        probe: true,
+        asked: std::sync::Mutex::new(None),
+    });
+    let backend = scanning(&kb, &scan);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(call(&backend, &land("staging")).map(|_| ()));
+    });
+    let answer = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("admission deadlocked: the scan ran inside the write transaction");
+    answer.unwrap();
+    assert_eq!(scan.calls(), 1);
+    assert_eq!(kb.pending_landings(), 1);
+}
+
+/// A4: `repo.scrub` is the operator's: a coordinator, an implementer and the container credential are
+/// refused; the operator's write is changelogged and undoable.
+#[test]
+fn repo_scrub_is_the_operator_s_and_undoable() {
+    let kb = Kb::new();
+    for (who, b) in [
+        ("a coordinator", kb.coordinator()),
+        (
+            "an implementer",
+            kb.ticket("s1", Some(("a1", "implementer"))),
+        ),
+        ("the container credential", kb.runner()),
+    ] {
+        let e = refused(
+            &b,
+            &json!({ "op": "repo.scrub", "repo": "t", "on": true }),
+            ErrorCode::Forbidden,
+        );
+        assert!(!e.message.is_empty(), "{who}");
+    }
+    let shown = |kb: &Kb| match ok(&kb.op, &json!({ "op": "repo.scrub", "repo": "t" })) {
+        Response::RepoScrubbed { on, .. } => on,
+        other => panic!("{other:?}"),
+    };
+    assert!(!shown(&kb), "off by default");
+    scrub_on(&kb);
+    assert!(shown(&kb));
+    kb.db.write_txn("t", jkb_core::undo::undo_last).unwrap();
+    assert!(!shown(&kb), "undo takes it back");
+}

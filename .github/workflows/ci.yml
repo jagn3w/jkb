@@ -181,7 +181,7 @@ jobs:
           fetch-depth: 0
 
       # The repository is public: no personal email, home path or machine name in the tree, or in
-      # the messages of a pull request's commits. The structural rules only (a runner has no
+      # the messages and added lines of a pull request's commits. The structural rules only (a runner has no
       # operator denylist); the same scanner check.sh runs. It never prints a matched value.
       - name: personal identifiers
         env:
@@ -189,7 +189,7 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ "$EVENT_NAME" = pull_request ]; then
-            ./scripts/scrub-scan.sh --tree HEAD --messages "$PR_BASE..HEAD"
+            ./scripts/scrub-scan.sh --tree HEAD --messages "$PR_BASE..HEAD" --diffs "$PR_BASE..HEAD"
           else
             ./scripts/scrub-scan.sh --tree HEAD
           fi

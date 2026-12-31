@@ -170,7 +170,11 @@ impl OpPermission {
                  bindings; record a task's worktree location and its pull request; ingest text; \
                  write investigations."
             }
-            Self::TaskStatus => "Set a task's status directly, past its workflow.",
+            Self::TaskStatus => {
+                "Set a task's status directly, past its workflow; retire a staging branch that \
+                 shares no history with trunk, reopening its unfinished tasks; and record which \
+                 staging branches share history with trunk."
+            }
             Self::TaskClaim => {
                 "Claim, start, take, abandon, decline or release work; choose where a task's work \
                  lands (the operator and coordinators); take and release a repo's land lease; \
@@ -200,7 +204,8 @@ impl OpPermission {
             Self::Attest => {
                 "Vouch for which agent made a tool call, and whether an agent may edit files, and \
                  hand a session the results of the run requests it filed, as hook context or posted \
-                 to its inbox socket, and claim the landings the land runner runs: the dev \
+                 to its inbox socket, report how live agents' transcripts grow (their size and \
+                 time, never their content), and claim the landings the land runner runs: the dev \
                  container's credential alone."
             }
             Self::BoardPost => {
@@ -218,10 +223,10 @@ impl OpPermission {
                  types, rotate the container credential, rename sessions, send work to running sessions, \
                  switch a session to work autonomously, \
                  reclaim work, break \
-                 leases, protect a repository's branches from landings, declare a repository's \
-                 land profile, pin a repository's forge identity, waive reviews, waive failing CI \
-                 check runs, record what ran on the host, remove items, move \
-                 namespaces, compact the \
+                 leases, protect a repository's branches from landings, switch a repository's \
+                 landing scan for personal identifiers, declare a repository's land profile, pin a \
+                 repository's forge identity, waive reviews, waive failing CI check runs, record \
+                 what ran on the host, remove items, move namespaces, compact the \
                  queue and designs, start and resolve design threads, approve selections, retire \
                  and restore designs, accept, reject, pin, unpin and move work-queue \
                  entries, and \
@@ -410,6 +415,7 @@ impl Request {
             | Self::WorkflowShow { .. }
             | Self::WorkflowStrategies {}
             | Self::WorkflowApprovals { .. }
+            | Self::WorkflowWaiting {}
             | Self::WorkflowGraph { .. }
             | Self::WorkflowRoles { .. }
             | Self::WorkflowAgents {}
@@ -434,6 +440,7 @@ impl Request {
             | Self::TraceReport { .. }
             | Self::TraceStatus {}
             | Self::SessionSummary { .. }
+            | Self::WorkFloor(_)
             // Where a session's "work autonomously" switch stands, as the summary carries it.
             | Self::SessionAutonomy { on: None, .. }
             // Held to the reader's own session by the op ([`crate::exec::reader`]).
@@ -478,7 +485,13 @@ impl Request {
             | Self::SessionObserve { .. } => OpPermission::Hook,
             Self::TaskSet {
                 status: Some(_), ..
-            } => OpPermission::TaskStatus,
+            }
+            // It reopens tasks and releases claims of ended sessions: setting statuses past their
+            // workflow, which is the coordinator's and the operator's alone.
+            | Self::StagingRetire(_)
+            // Its unrelated answer files a lane's open work under the retired branches: the same
+            // reading `staging.retire` trusts, vouched for by the same roles.
+            | Self::StagingHistory(_) => OpPermission::TaskStatus,
             Self::TaskAdd(_)
             | Self::TaskSet { .. }
             | Self::TaskEdit { .. }
@@ -563,6 +576,7 @@ impl Request {
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
             | Self::AttestActive { .. }
+            | Self::SessionPulse { .. }
             // Answering the hook's file-edit question resolves another call's principal.
             | Self::AttestMayEdit { .. }
             | Self::ExecInboxTake { .. }
@@ -598,8 +612,10 @@ impl Request {
             // Revisiting a design approved without the operator is the operator's review after the
             // fact (`revisit_design` is the operator's in every strategy).
             | Self::WorkflowRevisit { .. }
-            // Which branches no landing may target is the operator's, as the strategy is.
+            // Which branches no landing may target is the operator's, as the strategy is; so is which
+            // landings the host's scanner may refuse.
             | Self::RepoProtect { .. }
+            | Self::RepoScrub { .. }
             | Self::RepoLandProfile { .. }
             // So is which forge repository a repo is: it decides where the host's tokens go.
             | Self::RepoForge { .. }
@@ -709,6 +725,7 @@ impl Request {
             | Self::WorkflowShow { .. }
             | Self::WorkflowStrategies { .. }
             | Self::WorkflowApprovals { .. }
+            | Self::WorkflowWaiting {}
             | Self::WorkflowDeclare { .. }
             | Self::WorkflowRevisit { .. }
             | Self::WorkflowGraph { .. }
@@ -735,6 +752,7 @@ impl Request {
             | Self::TraceReport { .. }
             | Self::TraceStatus {}
             | Self::SessionSummary { .. }
+            | Self::WorkFloor(_)
             | Self::ExecStatus { .. }
             | Self::ExecList { .. }
             | Self::ExecDescribe { .. }
@@ -788,6 +806,8 @@ impl Request {
             | Self::TaskDecline { .. }
             | Self::TaskStart(_)
             | Self::TaskLandTarget { .. }
+            | Self::StagingRetire(_)
+            | Self::StagingHistory(_)
             | Self::TaskTake(_)
             | Self::TaskAbandon { .. }
             | Self::LeaseTake { .. }
@@ -824,6 +844,7 @@ impl Request {
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
             | Self::AttestActive { .. }
+            | Self::SessionPulse { .. }
             | Self::AttestMayEdit { .. }
             | Self::ExecInboxTake { .. }
             | Self::ExecInboxAck { .. }
@@ -873,6 +894,7 @@ impl Request {
             | Self::ExecLandDue { .. }
             | Self::ExecLandClaim { .. }
             | Self::RepoProtect { .. }
+            | Self::RepoScrub { .. }
             | Self::RepoLandProfile { .. }
             | Self::RepoForge { .. }
             | Self::RepoForgeShow { .. }
@@ -1067,6 +1089,7 @@ impl Request {
             | Self::QueueMove { .. }
             | Self::ExecOutput { .. }
             | Self::RepoProtect { .. }
+            | Self::RepoScrub { .. }
             | Self::RepoLandProfile { .. }
             | Self::RepoForge { .. }
             | Self::CheckWaive { .. }
@@ -1075,7 +1098,11 @@ impl Request {
             | Self::CheckFinish(_)
             // A landing records every task on a branch: no one task's, and refused to a principal
             // held to one (`land::requester`).
-            | Self::StagingLand(_) => Target::Shared,
+            | Self::StagingLand(_)
+            // Every unfinished task on a branch: no one task's.
+            | Self::StagingRetire(_)
+            // A repository's branches: no one task's.
+            | Self::StagingHistory(_) => Target::Shared,
             // An approval is held to the reviewer the span names by the engine (`design::approve`),
             // and is how a mapped `reviewer` subagent — attested, so held to one task for shared
             // writes — signs off a span naming `claude` (D53.5). Shared, it could never run.
@@ -1093,6 +1120,7 @@ impl Request {
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
             | Self::AttestActive { .. }
+            | Self::SessionPulse { .. }
             | Self::AttestMayEdit { .. }
             | Self::ExecInboxTake { .. }
             | Self::ExecInboxAck { .. }
@@ -1152,6 +1180,7 @@ impl Request {
             | Self::WorkflowShow { .. }
             | Self::WorkflowStrategies {}
             | Self::WorkflowApprovals { .. }
+            | Self::WorkflowWaiting {}
             | Self::WorkflowGraph { .. }
             | Self::WorkflowRoles { .. }
             | Self::WorkflowAgents {}
@@ -1176,6 +1205,7 @@ impl Request {
             | Self::TraceReport { .. }
             | Self::TraceStatus {}
             | Self::SessionSummary { .. }
+            | Self::WorkFloor(_)
             | Self::MqTopicCreate { .. }
             | Self::MqSend { .. }
             | Self::MqGroupCreate { .. }
@@ -3309,12 +3339,27 @@ pub fn whoami(conn: &Connection, principal: &Principal) -> Result<WhoAmI, ApiErr
 pub fn map(
     conn: &Connection,
     meta: &WriteMeta,
+    principal: &Principal,
     agent_type: &str,
     role: Option<&str>,
 ) -> Result<(), ApiError> {
     let role = role.map(Role::parse).transpose().map_err(ApiError::from)?;
+    let old = roles::role_for_agent_type(conn, agent_type)?;
     // `roles::map_agent_type` refuses `operator` itself, as a validation error (`Invalid`).
-    Ok(roles::map_agent_type(conn, meta, agent_type, role)?)
+    roles::map_agent_type(conn, meta, agent_type, role)?;
+    // Every live session hears it: which of them run an agent of this type cannot be told.
+    jkb_core::workflow::notice::post(
+        conn,
+        meta,
+        jkb_core::mq::now_ms(),
+        &principal.label,
+        &jkb_core::workflow::notice::Change::RoleMap {
+            agent_type: agent_type.to_owned(),
+            old,
+            new: role,
+        },
+    )?;
+    Ok(())
 }
 
 /// A task's workflow, as `workflow.show` reports it.
@@ -3731,6 +3776,15 @@ pub fn approvals(
         limit: limit.unwrap_or(approvals::DEFAULT_LIMIT),
     };
     Ok(approvals::list(conn, &filter, &principal.roles)?)
+}
+
+/// `workflow.waiting`: every design whose next actor is the operator, in any session or none
+/// ([`approvals::waiting`]), newest submission first.
+///
+/// # Errors
+/// A database error.
+pub fn waiting(conn: &jkb_core::Conn<'_>) -> Result<Vec<approvals::WaitingDesign>, ApiError> {
+    Ok(approvals::waiting(conn)?)
 }
 
 /// `workflow.revisit` (operator): revisit the approval `approval` of `uid` ([`approvals::revisit`]).

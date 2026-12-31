@@ -259,6 +259,56 @@
   border-top: 0;
 }
 
+/*
+ * A task waiting on your design approval: the decision at the top of the Tasks pane (DecisionBar,
+ * the same as a session's design sub-tab), marked on its left in the waiting colour while it waits,
+ * its note and buttons wrapping as the sub-tab's foot does.
+ */
+.decision-bar {
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
+  background: var(--surface);
+  border: var(--line-width) solid var(--line);
+  border-left: calc(var(--line-width) * 2) solid var(--state-waiting);
+  border-radius: var(--radius);
+}
+
+.decision-bar[data-waiting="false"] {
+  border-left-color: var(--line);
+}
+
+.decision-bar-moved {
+  margin: var(--space-1) 0 0;
+}
+
+.decision-bar-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-1);
+}
+
+.decision-bar-title {
+  font-weight: 600;
+}
+
+.decision-bar .review-summary {
+  margin: 0 0 var(--space-1);
+}
+
+.decision-bar [role="status"] {
+  margin: var(--space-1) 0;
+}
+
+.decision-bar-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+
 .task-facts {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);

@@ -69,12 +69,15 @@ pub static EXTENSION: crate::extension::Extension = crate::extension::Extension 
         crate::extension::TableSpec::new("claude_subagent_activity"),
         crate::extension::TableSpec::new("claude_subagent_ends"),
         crate::extension::TableSpec::new("notify_sessions"),
+        crate::extension::TableSpec::new("session_transcript_pulse"),
+        crate::extension::TableSpec::new("branch_history"),
         crate::extension::TableSpec::new("session_gates"),
         crate::extension::TableSpec::new("worktree_removals"),
     ],
     entities: &[
         &strategy::CLAUDE_SESSION_STRATEGIES_SPEC,
         &crate::session_gate::SESSION_GATES_SPEC,
+        &crate::branch_history::BRANCH_HISTORY_SPEC,
     ],
     kinds: &[],
     predicates: &[],
@@ -118,6 +121,10 @@ impl crate::workflow::store::SessionFacts for Provider {
     fn display_name(&self, conn: &crate::Conn<'_>, session: &str) -> Result<Option<String>> {
         let names = names::get(conn, session)?;
         Ok(names.operator.or(names.claude_title))
+    }
+
+    fn principal_sessions(&self, conn: &crate::Conn<'_>, actor: &str) -> Result<Vec<String>> {
+        crate::timeline::principal_sessions(conn, actor)
     }
 }
 
@@ -557,6 +564,12 @@ pub fn started_with_inbox(
          WHERE session NOT IN (SELECT session FROM claude_sessions) AND session <> ?1",
     )?
     .execute([p.session])?;
+    // So do its transcripts' pulses (observation).
+    conn.prepare_cached(
+        "DELETE FROM session_transcript_pulse \
+         WHERE session NOT IN (SELECT session FROM claude_sessions) AND session <> ?1", // harness-leak: the registry table, beside its siblings
+    )?
+    .execute([p.session])?;
     // So do its turns and its nudges (observation); its autonomy toggle, the operator's decision, is
     // kept, as its strategy is. The nudges are exec's, pruned through its slot.
     conn.prepare_cached(
@@ -765,6 +778,94 @@ pub fn turn_idle(conn: &Connection, _meta: &WriteMeta, session: &str, now: i64) 
     )?
     .execute(params![session, now])?;
     Ok(())
+}
+
+/// One transcript's size and modification time, as the sampler read them (the Work floor's signal C).
+/// Nothing of the file's content: these two numbers are all that cross.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pulse {
+    /// The session whose transcript it is.
+    pub session: String,
+    /// The subagent, or `None` for the session's main transcript.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// Its size in bytes.
+    pub size: u64,
+    /// Its modification time (Unix ms).
+    pub mtime_ms: i64,
+}
+
+/// The most pulses one [`pulse`] stores.
+pub const MAX_PULSES: usize = 256;
+
+/// The longest subagent id a pulse names.
+const MAX_AGENT_ID_BYTES: usize = 128;
+
+/// Store `pulses` at `now`: each transcript's size and modification time, and — when either moved
+/// since the stored reading — that it grew, at its modification time. A reading equal to the stored
+/// one refreshes only when it was seen. Every write moves the row's rowid past every other row's, so
+/// the table's `max(rowid)` is the Work floor's "a pulse changed" lookup
+/// (`crate::work_floor::seq`). Answers how many rows were written.
+///
+/// Observation, not changelogged (`session_transcript_pulse`), and pruned with its session.
+///
+/// # Errors
+/// A validation error for more than [`MAX_PULSES`], a malformed session, an empty or overlong agent
+/// id, or a negative time; or a database error.
+pub fn pulse(conn: &Connection, _meta: &WriteMeta, pulses: &[Pulse], now: i64) -> Result<usize> {
+    if pulses.len() > MAX_PULSES {
+        return Err(crate::mq::QueueError::Invalid {
+            what: "pulses",
+            why: format!("at most {MAX_PULSES} a call"),
+        }
+        .into());
+    }
+    for p in pulses {
+        check_session(&p.session)?;
+        if let Some(a) = &p.agent_id {
+            if a.is_empty() || a.len() > MAX_AGENT_ID_BYTES {
+                return Err(crate::mq::QueueError::Invalid {
+                    what: "agent_id",
+                    why: format!("a subagent's id is 1 to {MAX_AGENT_ID_BYTES} bytes"),
+                }
+                .into());
+            }
+        }
+        if p.mtime_ms < 0 {
+            return Err(crate::mq::QueueError::Invalid {
+                what: "mtime_ms",
+                why: "a modification time is not before 1970".to_owned(),
+            }
+            .into());
+        }
+    }
+    let mut written = 0;
+    for p in pulses {
+        let size = i64::try_from(p.size).unwrap_or(i64::MAX);
+        written += conn
+            .prepare_cached(
+                "INSERT INTO session_transcript_pulse \
+                     (session, agent_id, size, mtime_ms, grew_at_ms, seen_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5) \
+                 ON CONFLICT(session, agent_id) DO UPDATE SET \
+                     grew_at_ms = CASE WHEN excluded.size <> session_transcript_pulse.size \
+                                         OR excluded.mtime_ms <> session_transcript_pulse.mtime_ms \
+                                       THEN excluded.mtime_ms \
+                                       ELSE session_transcript_pulse.grew_at_ms END, \
+                     size = excluded.size, mtime_ms = excluded.mtime_ms, \
+                     seen_at_ms = excluded.seen_at_ms, \
+                     rowid = (SELECT max(rowid) + 1 FROM session_transcript_pulse)",
+            )?
+            .execute(params![
+                p.session,
+                p.agent_id.as_deref().unwrap_or(""),
+                size,
+                p.mtime_ms,
+                now
+            ])?;
+    }
+    Ok(written)
 }
 
 /// When a subagent was seen active, as [`subagent_active`] recorded it.

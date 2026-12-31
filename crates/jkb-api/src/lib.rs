@@ -51,6 +51,7 @@ pub mod rbac;
 pub mod removals;
 pub mod review;
 pub mod review_gate;
+pub mod scrub;
 pub mod send;
 pub mod sessions;
 pub mod staging;
@@ -648,12 +649,13 @@ pub enum Request {
         /// The namespace.
         ns: String,
     },
-    /// Bind a task to `managed:` storage, or to a file.
+    /// Bind a task to `managed:` storage.
     #[serde(rename = "task.bind")]
     TaskBind {
         /// A task uid or bare slug.
         uid: String,
-        /// The file uri; `managed:` when absent.
+        /// A file uri. Binding a task to a file was the retired `tasks` serializer's, so any value is
+        /// refused, naming the retirement; kept on the wire for a client one build older.
         #[serde(default)]
         sync: Option<String>,
     },
@@ -1089,6 +1091,17 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unprotect: bool,
     },
+    /// Switch `staging.land`'s advisory personal-identifier scan on or off for a repository, and
+    /// answer the setting ([`jkb_core::land_scrub`]); with neither, only answer it. The operator's: it
+    /// decides which landings the host's scanner may refuse.
+    #[serde(rename = "repo.scrub")]
+    RepoScrub {
+        /// The repo key.
+        repo: String,
+        /// On or off; absent, only answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<bool>,
+    },
     /// Store a repository's land profile, or clear it, and answer what the repository stores
     /// ([`jkb_core::land_profile`]); with neither, only answer it. The operator's: a profile decides
     /// what a landing's jails get, so no container may write one.
@@ -1522,6 +1535,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
+    /// Every design waiting on the operator, in any session or none, newest submission first
+    /// ([`rbac::waiting`]).
+    #[serde(rename = "workflow.waiting")]
+    WorkflowWaiting {},
     /// Revisit a design approved without the operator (operator; [`rbac::revisit`]): back to
     /// `design_review` before anything is built, else a change task filed against it.
     #[serde(rename = "workflow.revisit")]
@@ -2145,6 +2162,22 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sessions: Vec<jkb_core::timeline::SessionHint>,
     },
+    /// Retire a staging branch that shares no history with trunk ([`staging::retire`]): clear its
+    /// unfinished tasks' land target, drop their unrelated `branch=`, release claims of ended sessions
+    /// and reopen them. Dry-run unless `apply`.
+    #[serde(rename = "staging.retire")]
+    StagingRetire(staging::RetireAsk),
+    /// Record whether each of a repository's staging branches shares history with trunk, as the
+    /// caller's git read it ([`staging::record_history`]): the fact `work.floor` files a lane under
+    /// the repository's retired branches by. Written only where the answer changed.
+    #[serde(rename = "staging.history")]
+    StagingHistory(staging::HistoryAsk),
+    /// The Work floor: the open work landing on each repository's staging branches, who is on each
+    /// card and whether they are moving, and what landed in the last day as a count
+    /// ([`jkb_core::work_floor::floor`]). Every session's, or one session's; answered `unchanged` when
+    /// `since_seq` is still current, after two indexed lookups.
+    #[serde(rename = "work.floor")]
+    WorkFloor(jkb_core::work_floor::FloorAsk),
     /// Fold a design's updates into its snapshot (operator; [`jkb_core::design::compact`]).
     #[serde(rename = "design.compact")]
     DesignCompact {
@@ -2221,6 +2254,14 @@ pub enum Request {
         /// Its type, as the hook event names it.
         #[serde(default)]
         agent_type: Option<String>,
+    },
+    /// Live transcripts' sizes and modification times, from the sampler where the transcripts are
+    /// (`jkb attest pulse`): the Work floor's signal C ([`jkb_core::claude_session::pulse`]). The
+    /// container credential's alone, as every hook record is. Nothing of any transcript's content.
+    #[serde(rename = "session.pulse")]
+    SessionPulse {
+        /// Each transcript whose growing-or-quiet reading changed, or whose heartbeat is due.
+        pulses: Vec<jkb_core::claude_session::Pulse>,
     },
     /// A page of the held task claims ([`claims::claims`]).
     #[serde(rename = "task.claims")]
@@ -3001,11 +3042,20 @@ pub enum ReadLane {
     Board,
     /// `timeline.*` and `trace.*`, opened from the same overlay, sharing one connection.
     History,
+    /// `design.list` with `review`, the Design tab's sidebar review bars, which read every design's
+    /// document: on its own connection. The plain listing stays on [`ReadLane::Agent`].
+    Designs,
 }
 
 impl ReadLane {
     /// Every lane, the agent's first.
-    pub const ALL: [Self; 4] = [Self::Agent, Self::Summary, Self::Board, Self::History];
+    pub const ALL: [Self; 5] = [
+        Self::Agent,
+        Self::Summary,
+        Self::Board,
+        Self::History,
+        Self::Designs,
+    ];
 
     /// The lane's name, as `jkb serve`'s op log and its busy and stall messages say it.
     #[must_use]
@@ -3015,6 +3065,7 @@ impl ReadLane {
             Self::Summary => "summary",
             Self::Board => "board",
             Self::History => "history",
+            Self::Designs => "designs",
         }
     }
 
@@ -3034,7 +3085,7 @@ impl ReadLane {
     pub const fn time_budget(self) -> Duration {
         match self {
             Self::Agent => Duration::from_secs(25),
-            Self::Summary | Self::Board | Self::History => Duration::from_secs(15),
+            Self::Summary | Self::Board | Self::History | Self::Designs => Duration::from_secs(15),
         }
     }
 }
@@ -3050,6 +3101,8 @@ pub struct TimeBudgets {
     pub board: Duration,
     /// [`ReadLane::History`]'s.
     pub history: Duration,
+    /// [`ReadLane::Designs`]'s.
+    pub designs: Duration,
 }
 
 impl TimeBudgets {
@@ -3059,6 +3112,7 @@ impl TimeBudgets {
         summary: ReadLane::Summary.time_budget(),
         board: ReadLane::Board.time_budget(),
         history: ReadLane::History.time_budget(),
+        designs: ReadLane::Designs.time_budget(),
     };
 
     /// `lane`'s budget.
@@ -3069,6 +3123,7 @@ impl TimeBudgets {
             ReadLane::Summary => self.summary,
             ReadLane::Board => self.board,
             ReadLane::History => self.history,
+            ReadLane::Designs => self.designs,
         }
     }
 }
@@ -3168,6 +3223,7 @@ impl Request {
         "exec.land.due",
         "exec.land.claim",
         "repo.protect",
+        "repo.scrub",
         "repo.land_profile",
         "repo.forge",
         "repo.forge.show",
@@ -3211,6 +3267,7 @@ impl Request {
         "workflow.observe",
         "workflow.declare",
         "workflow.approvals",
+        "workflow.waiting",
         "workflow.revisit",
         "workflow.set",
         "workflow.define",
@@ -3267,12 +3324,16 @@ impl Request {
         "trace.report",
         "trace.status",
         "session.summary",
+        "staging.retire",
+        "staging.history",
+        "work.floor",
         "design.compact",
         "attest.mint",
         "attest.park",
         "attest.release",
         "attest.may_edit",
         "attest.active",
+        "session.pulse",
         "task.claims",
         "task.reclaim",
         "kb.health",
@@ -3411,6 +3472,7 @@ impl Request {
             Self::WorkflowObserve { .. } => "workflow.observe",
             Self::WorkflowDeclare { .. } => "workflow.declare",
             Self::WorkflowApprovals { .. } => "workflow.approvals",
+            Self::WorkflowWaiting {} => "workflow.waiting",
             Self::WorkflowRevisit { .. } => "workflow.revisit",
             Self::WorkflowSet { .. } => "workflow.set",
             Self::WorkflowDefine { .. } => "workflow.define",
@@ -3465,6 +3527,9 @@ impl Request {
             Self::TraceReport { .. } => "trace.report",
             Self::TraceStatus {} => "trace.status",
             Self::SessionSummary { .. } => "session.summary",
+            Self::WorkFloor(_) => "work.floor",
+            Self::StagingRetire(_) => "staging.retire",
+            Self::StagingHistory(_) => "staging.history",
             Self::DesignCompact { .. } => "design.compact",
             Self::DesignRetire { .. } => "design.retire",
             Self::DesignRestore { .. } => "design.restore",
@@ -3472,6 +3537,7 @@ impl Request {
             Self::AttestPark { .. } => "attest.park",
             Self::AttestRelease { .. } => "attest.release",
             Self::AttestActive { .. } => "attest.active",
+            Self::SessionPulse { .. } => "session.pulse",
             Self::AttestMayEdit { .. } => "attest.may_edit",
             Self::TaskClaims { .. } => "task.claims",
             Self::TaskReclaim { .. } => "task.reclaim",
@@ -3538,6 +3604,7 @@ impl Request {
             Self::ExecLandDue { .. } => "exec.land.due",
             Self::ExecLandClaim { .. } => "exec.land.claim",
             Self::RepoProtect { .. } => "repo.protect",
+            Self::RepoScrub { .. } => "repo.scrub",
             Self::RepoLandProfile { .. } => "repo.land_profile",
             Self::RepoForge { .. } => "repo.forge",
             Self::RepoForgeShow { .. } => "repo.forge.show",
@@ -3569,8 +3636,26 @@ impl Request {
         self.read_lane().is_some()
     }
 
-    /// Which read lane serves this op: [`ReadLane::Summary`], [`ReadLane::Board`] or
-    /// [`ReadLane::History`] for the polling clients' whole-picture reads, one lane per heavy kind,
+    /// How long this op may run before `jkb serve`'s op log says it ran over (`over_budget_ms`, and
+    /// `jkb doctor`'s serve-load report): a soft budget, which stops nothing (a read's hard stop is
+    /// its lane's [`ReadLane::time_budget`]). 1 s on the writer and the agent lane, 5 s on the heavy
+    /// lanes (`session.summary`'s median ran 4.3 s on 2026-12-25), and none for `mq.poll`, which may
+    /// be a long-poll whose time is waiting (whether it waits is the request's header, not its body).
+    /// A per-op override is an arm here, added when an op proves it needs one.
+    #[must_use]
+    pub const fn budget(&self) -> Option<Duration> {
+        match self {
+            Self::MqPoll { .. } => None,
+            _ => match self.read_lane() {
+                Some(lane) if lane.is_heavy() => Some(Duration::from_secs(5)),
+                _ => Some(Duration::from_secs(1)),
+            },
+        }
+    }
+
+    /// Which read lane serves this op: [`ReadLane::Summary`], [`ReadLane::Board`],
+    /// [`ReadLane::History`] or [`ReadLane::Designs`] for the polling clients' whole-picture reads,
+    /// one lane per heavy kind (`design.list` by its `review` flag),
     /// [`ReadLane::Agent`] for the rest of the agent read set ([`Request::is_agent_read`]), `None` for
     /// an op served on the writer — the one place that says so. [`LocalBackend`] serves each lane on its
     /// own connection under its own time budget, and `jkb serve` gives each its own permits.
@@ -3591,6 +3676,8 @@ impl Request {
             Self::DesignPrompt { ask } if ask.takes_over() => None,
             Self::SessionSummary { .. } => Some(ReadLane::Summary),
             Self::TaskBoard { .. } => Some(ReadLane::Board),
+            // The sidebar's review bars read every design's document; the plain listing does not.
+            Self::DesignList { review: true, .. } => Some(ReadLane::Designs),
             Self::TimelineSessions {}
             | Self::TimelineSession { .. }
             | Self::TimelineTask { .. }
@@ -3599,7 +3686,10 @@ impl Request {
             | Self::TraceSession { .. }
             | Self::TraceReport { .. }
             | Self::TraceStatus {} => Some(ReadLane::History),
-            Self::KbAmbient { .. }
+            // Not a heavy read: its full answer reads the open work alone, and a re-read of a quiet
+            // floor is two indexed lookups. Served beside the agent reads, never behind a summary.
+            Self::WorkFloor(_)
+            | Self::KbAmbient { .. }
             | Self::KbQuery { .. }
             | Self::KbLs { .. }
             | Self::KbTree { .. }
@@ -3647,6 +3737,7 @@ impl Request {
             | Self::WorkflowShow { .. }
             | Self::WorkflowStrategies {}
             | Self::WorkflowApprovals { .. }
+            | Self::WorkflowWaiting {}
             | Self::WorkflowGraph { .. }
             | Self::WorkflowRoles { .. }
             | Self::WorkflowAgents {}
@@ -3717,6 +3808,9 @@ impl Request {
             | Self::IngestText(_)
             | Self::TaskStart(_)
             | Self::TaskLandTarget { .. }
+            // Its dry run too: one function plans and applies, so the two cannot disagree.
+            | Self::StagingRetire(_)
+            | Self::StagingHistory(_)
             | Self::TaskTake(_)
             | Self::TaskLocate { .. }
             | Self::TaskAbandon { .. }
@@ -3761,6 +3855,8 @@ impl Request {
             | Self::AttestPark { .. }
             | Self::AttestRelease { .. }
             | Self::AttestActive { .. }
+            // An observation write, one row a transcript.
+            | Self::SessionPulse { .. }
             | Self::TaskReclaim { .. }
             // FTS5's integrity check is an `INSERT`, which the `query_only` reader refuses.
             | Self::KbHealth {}
@@ -3836,6 +3932,7 @@ impl Request {
             | Self::ExecLandDue { .. }
             | Self::ExecLandClaim { .. }
             | Self::RepoProtect { .. }
+            | Self::RepoScrub { .. }
             | Self::RepoLandProfile { .. }
             | Self::RepoForge { .. }
             | Self::CheckRecord(_)
@@ -4315,6 +4412,13 @@ pub enum Response {
         /// Its protected branches, beyond the default trunks every repository has.
         protected: Vec<String>,
     },
+    /// A `repo.scrub`: whether the repository's landings are scanned now.
+    RepoScrubbed {
+        /// The repo key.
+        repo: String,
+        /// The setting.
+        on: bool,
+    },
     /// A `repo.land_profile`: what the repository stores now.
     RepoLandProfiled {
         /// The repo key.
@@ -4638,6 +4742,11 @@ pub enum Response {
         /// Newest first.
         approvals: Vec<jkb_core::workflow::approvals::Approval>,
     },
+    /// A `workflow.waiting`.
+    Waiting {
+        /// Newest submission first.
+        designs: Vec<jkb_core::workflow::approvals::WaitingDesign>,
+    },
     /// A `workflow.revisit`.
     Revisited {
         /// What it did.
@@ -4859,6 +4968,26 @@ pub enum Response {
         /// The running agents and pending run requests.
         status: Box<jkb_core::trace::status::AgentsNow>,
     },
+    /// A `session.pulse`.
+    Pulsed {
+        /// How many transcripts' readings were stored.
+        stored: usize,
+    },
+    /// A `staging.retire`.
+    StagingRetired {
+        /// What was done, or would be.
+        retired: staging::Retired,
+    },
+    /// A `staging.history`.
+    StagingHistoryRecorded {
+        /// How many branches' answers changed, and so were written.
+        changed: usize,
+    },
+    /// A `work.floor`.
+    WorkFloor {
+        /// The floor, or that it is unchanged.
+        floor: jkb_core::work_floor::FloorAnswer,
+    },
     /// A `session.summary`.
     SessionSummaries {
         /// Each session, in the order asked (or by id, for every live one).
@@ -5006,6 +5135,9 @@ impl Response {
             | Self::TaskState { .. }
             | Self::BranchTasks { .. }
             | Self::LandTargetSet(_)
+            | Self::StagingRetired { .. }
+            | Self::StagingHistoryRecorded { .. }
+            | Self::Pulsed { .. }
             | Self::Taken { .. }
             | Self::Abandoned { .. }
             | Self::Gate { .. }
@@ -5039,6 +5171,7 @@ impl Response {
             | Self::WorkflowMoved { .. }
             | Self::Strategies { .. }
             | Self::Approvals { .. }
+            | Self::Waiting { .. }
             | Self::Revisited { .. }
             | Self::Defined { .. }
             | Self::WorkflowGraph { .. }
@@ -5077,6 +5210,7 @@ impl Response {
             | Self::TraceReport { .. }
             | Self::TraceStatus { .. }
             | Self::SessionSummaries { .. }
+            | Self::WorkFloor { .. }
             | Self::SessionStrategy { .. }
             | Self::SessionAutonomy { .. }
             | Self::ExecDescribed { .. }
@@ -5105,6 +5239,7 @@ impl Response {
             | Self::ExecInboxReported { .. }
             | Self::ExecOutputSent { .. }
             | Self::RepoProtected { .. }
+            | Self::RepoScrubbed { .. }
             | Self::RepoLandProfiled { .. }
             | Self::RepoForge { .. }
             | Self::CheckRecorded { .. }
@@ -5167,6 +5302,7 @@ impl Response {
             // A recorded prompt is announced on its design's topic (D53.6), when it wrote.
             Self::DesignPromptRecorded { wrote, .. } => *wrote,
             Self::RepoProtected { .. }
+            | Self::RepoScrubbed { .. }
             | Self::RepoLandProfiled { .. }
             | Self::RepoForge { .. }
             | Self::CheckRecorded { .. }
@@ -5229,6 +5365,9 @@ impl Response {
             | Self::TaskState { .. }
             | Self::BranchTasks { .. }
             | Self::LandTargetSet(_)
+            | Self::StagingRetired { .. }
+            | Self::StagingHistoryRecorded { .. }
+            | Self::Pulsed { .. }
             | Self::Taken { .. }
             | Self::Abandoned { .. }
             | Self::Gate { .. }
@@ -5267,6 +5406,7 @@ impl Response {
             | Self::WorkflowMoved { .. }
             | Self::Strategies { .. }
             | Self::Approvals { .. }
+            | Self::Waiting { .. }
             | Self::Revisited { .. }
             | Self::Defined { .. }
             | Self::WorkflowGraph { .. }
@@ -5297,6 +5437,7 @@ impl Response {
             | Self::TraceReport { .. }
             | Self::TraceStatus { .. }
             | Self::SessionSummaries { .. }
+            | Self::WorkFloor { .. }
             | Self::SessionStrategy { .. }
             | Self::SessionAutonomy { .. }
             | Self::ExecDescribed { .. }
@@ -5573,11 +5714,13 @@ pub struct LocalBackend {
     /// Where the read set (`kb.*`, `task.ready`/`show`/`subtasks`) is served: `db` unless
     /// [`LocalBackend::with_reader`] gave it a connection of its own.
     reads: Db,
-    /// Where the heavy lanes ([`ReadLane::Summary`], [`ReadLane::Board`], [`ReadLane::History`]) are
-    /// served: each on `reads` unless [`LocalBackend::with_lane`] gave it a connection of its own.
+    /// Where the heavy lanes ([`ReadLane::Summary`], [`ReadLane::Board`], [`ReadLane::History`],
+    /// [`ReadLane::Designs`]) are served: each on `reads` unless [`LocalBackend::with_lane`] gave it
+    /// a connection of its own.
     summary: Option<Db>,
     board: Option<Db>,
     history: Option<Db>,
+    designs: Option<Db>,
     /// How long one op on each lane may run before its read is stopped ([`TimeBudgets`]); unlimited
     /// unless [`LocalBackend::with_time_budgets`] set them.
     time_budgets: Option<TimeBudgets>,
@@ -5605,6 +5748,8 @@ pub struct LocalBackend {
     watch_credentials: rbac::SharedWatchCredentials,
     /// The host's CI poller, when `jkb serve` installed one ([`LocalBackend::with_ci_poll`]).
     ci_poll: Option<ci_poll::CiPollHook>,
+    /// The host's landing scanner, when `jkb serve` installed one ([`LocalBackend::with_land_scan`]).
+    land_scan: Option<scrub::LandScanHook>,
 }
 
 /// How far back a trace op reads the spool: as long as the spool keeps it.
@@ -5643,6 +5788,7 @@ impl LocalBackend {
             summary: None,
             board: None,
             history: None,
+            designs: None,
             time_budgets: None,
             control: None,
             db,
@@ -5654,6 +5800,7 @@ impl LocalBackend {
             tickets: None,
             watch_credentials: Arc::default(),
             ci_poll: None,
+            land_scan: None,
         }
     }
 
@@ -5824,6 +5971,7 @@ impl LocalBackend {
             ReadLane::Summary => self.summary = Some(reader),
             ReadLane::Board => self.board = Some(reader),
             ReadLane::History => self.history = Some(reader),
+            ReadLane::Designs => self.designs = Some(reader),
         }
         self
     }
@@ -5837,6 +5985,7 @@ impl LocalBackend {
             ReadLane::Summary => self.summary.as_ref(),
             ReadLane::Board => self.board.as_ref(),
             ReadLane::History => self.history.as_ref(),
+            ReadLane::Designs => self.designs.as_ref(),
         };
         own.unwrap_or(&self.reads)
     }
@@ -5876,6 +6025,14 @@ impl LocalBackend {
         self
     }
 
+    /// The same backend, with the host's landing scanner: `staging.land` of a repository the
+    /// operator switched on (`repo.scrub`) is scanned before it is admitted ([`scrub`]).
+    #[must_use]
+    pub fn with_land_scan(mut self, hook: scrub::LandScanHook) -> Self {
+        self.land_scan = Some(hook);
+        self
+    }
+
     /// The same backend, embedding search text with `embedder` for the vector and hybrid routes.
     #[must_use]
     pub fn with_embedder(mut self, embedder: Arc<dyn Embedder + Send + Sync>) -> Self {
@@ -5885,6 +6042,46 @@ impl LocalBackend {
 }
 
 impl LocalBackend {
+    /// `staging.land`'s advisory scan ([`scrub`]): nothing for a repository the operator has not
+    /// switched on; otherwise the host's scanner over what the landing brings, refusing on a finding,
+    /// on a scan that could not run, and when this backend has no scanner, so a repository that is
+    /// switched on is never admitted unscanned.
+    fn land_scan_admits(&self, db: &Db, ask: &land::LandAsk) -> Result<(), ApiError> {
+        let r = ask.repo.clone();
+        let (on, key) = db.read(move |c| {
+            let key = jkb_core::protected::resolve_repo(c, &r)?;
+            let on = jkb_core::land_scrub::get(c, key.as_str())?;
+            Ok((on, key.as_str().to_owned()))
+        })?;
+        if !on {
+            return Ok(());
+        }
+        let Some(hook) = &self.land_scan else {
+            return Err(ApiError::with_code(
+                ErrorCode::Forbidden,
+                format!(
+                    "no scanner here: staging.land for {key} is admitted by the host's jkb serve"
+                ),
+            ));
+        };
+        let scan = scrub::LandScanAsk {
+            repo: key.clone(),
+            head: ask.head.clone(),
+            onto: ask.onto.clone(),
+        };
+        match hook.0.scan_landing(db, &scan) {
+            Ok(scrub::ScanVerdict::Clean { .. }) => Ok(()),
+            Ok(scrub::ScanVerdict::Findings { count, lines }) => Err(ApiError::with_code(
+                ErrorCode::Forbidden,
+                scrub::findings_refusal(count, &lines),
+            )),
+            Err(why) => Err(ApiError::with_code(
+                ErrorCode::Forbidden,
+                scrub::could_not_run(&key, &why),
+            )),
+        }
+    }
+
     /// `repo`'s `branch`'s CI state, with what the poller (if any) knows of it.
     fn ci_state(
         &self,
@@ -7199,6 +7396,12 @@ impl LocalBackend {
                 Response::ExecOutputSent { seq, n }
             }
             Request::StagingLand(ask) => {
+                // The advisory scan, for a repository the operator switched on: after a read, outside
+                // the write transaction (it takes seconds, and the writer serializes every write),
+                // and before `admit`. A caller `admit` would refuse is refused first, so the scan is
+                // no oracle for it.
+                land::requester(principal)?;
+                self.land_scan_admits(db, &ask)?;
                 let p = principal.clone();
                 db.write_txn_with(actor, move |c, m| {
                     let row = land::admit(c, m, &p, &ask, now)?;
@@ -7356,6 +7559,17 @@ impl LocalBackend {
                     None => db.read(move |c| jkb_core::protected::protected(c, &r))?,
                 };
                 Response::RepoProtected { repo, protected }
+            }
+            Request::RepoScrub { repo, on } => {
+                sessions::check_name("repo key", &repo)?;
+                let r = repo.clone();
+                let on = match on {
+                    Some(on) => {
+                        db.write_txn(actor, move |c, m| jkb_core::land_scrub::set(c, m, &r, on))?
+                    }
+                    None => db.read(move |c| jkb_core::land_scrub::get(c, &r))?,
+                };
+                Response::RepoScrubbed { repo, on }
             }
             Request::RepoLandProfile { repo, set, clear } => {
                 sessions::check_name("repo key", &repo)?;
@@ -7744,8 +7958,9 @@ impl LocalBackend {
                 }
             }
             Request::RoleMap { agent_type, role } => {
+                let p = principal.clone();
                 db.write_txn_with(actor, move |c, m| {
-                    rbac::map(c, m, &agent_type, role.as_deref())
+                    rbac::map(c, m, &p, &agent_type, role.as_deref())
                 })?;
                 Response::Applied {}
             }
@@ -7836,6 +8051,9 @@ impl LocalBackend {
                     })?,
                 }
             }
+            Request::WorkflowWaiting {} => Response::Waiting {
+                designs: db.read_with(rbac::waiting)?,
+            },
             Request::WorkflowRevisit {
                 uid,
                 approval,
@@ -7921,15 +8139,19 @@ impl LocalBackend {
                 as_name,
                 edit,
             } => Response::WorkflowAgent {
-                agent: Box::new(db.write_txn_with(actor, move |c, m| {
-                    workflows::copy(c, m, &from, packaged, as_name.as_deref(), edit)
-                })?),
+                agent: Box::new({
+                    let p = principal.label.clone();
+                    db.write_txn_with(actor, move |c, m| {
+                        workflows::copy(c, m, &p, &from, packaged, as_name.as_deref(), edit)
+                    })?
+                }),
                 rendered: None,
                 wrote: true,
             },
             Request::WorkflowAgentSet { name, edit } => {
+                let p = principal.label.clone();
                 let (agent, wrote) =
-                    db.write_txn_with(actor, move |c, m| workflows::set(c, m, &name, edit))?;
+                    db.write_txn_with(actor, move |c, m| workflows::set(c, m, &p, &name, edit))?;
                 Response::WorkflowAgent {
                     agent: Box::new(agent),
                     rendered: None,
@@ -8435,6 +8657,33 @@ impl LocalBackend {
                     sessions: db.read_with(move |c| timeline::summary(c, &sessions, &live, now))?,
                 }
             }
+            Request::StagingRetire(ask) => {
+                let retired = if ask.apply {
+                    db.write_txn_with(actor, move |c, m| staging::retire(c, Some(m), &ask))?
+                } else {
+                    db.read_with(move |c| staging::retire(c, None, &ask))?
+                };
+                Response::StagingRetired { retired }
+            }
+            Request::StagingHistory(ask) => {
+                let now = mq::now_ms();
+                Response::StagingHistoryRecorded {
+                    changed: db.write_txn_with(actor, move |c, m| {
+                        staging::record_history(c, m, &ask, now)
+                    })?,
+                }
+            }
+            Request::WorkFloor(ask) => {
+                let live = match &self.tickets {
+                    Some(t) => t.acting()?,
+                    None => Vec::new(),
+                };
+                Response::WorkFloor {
+                    floor: db.read_with(move |c| {
+                        jkb_core::work_floor::floor(c, &ask, &live, now).map_err(ApiError::from)
+                    })?,
+                }
+            }
             Request::DesignCompact { uid } => {
                 let done = db.write_txn_with(actor, move |c, m| {
                     jkb_core::design::compact(c, m, &uid).map_err(ApiError::from)
@@ -8498,6 +8747,11 @@ impl LocalBackend {
                     agent_type.as_deref(),
                     now,
                 )?,
+            },
+            Request::SessionPulse { pulses } => Response::Pulsed {
+                stored: db.write_txn(actor, move |c, m| {
+                    jkb_core::claude_session::pulse(c, m, &pulses, now)
+                })?,
             },
             Request::AttestPark {
                 session,

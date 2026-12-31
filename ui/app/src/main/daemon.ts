@@ -32,6 +32,14 @@ const MAX_TOKEN_BYTES = 4096;
 /** How long a call may take, past any long-poll wait it asked for. */
 const DEFAULT_TIMEOUT_MS = 30_000;
 
+/**
+ * How long `op` waits before each resend of an answer `busy`, before ±20% jitter: four resends,
+ * about 3.75 s in all, so a pane shows `busy` only once a burst outlasts that. `busy` on `/v1/op` is
+ * a refusal made before the op ran (an exhausted permit) or a write that lost the lock and rolled
+ * back, so a resend cannot apply anything twice. A 200 ms resend for 30 s is what the record rejects.
+ */
+export const BUSY_RETRY_MS: readonly number[] = [250, 500, 1000, 2000];
+
 export interface DaemonClientOptions {
   /** The daemon's base URL (`@jkb/core`'s `daemonUrl`). */
   readonly url: string;
@@ -46,6 +54,8 @@ export interface DaemonClientOptions {
   readonly timeoutMs?: number;
   /** The fetch to use; the global one by default. */
   readonly fetch?: typeof fetch;
+  /** How a `busy` back-off waits; a timer by default. For tests. */
+  readonly sleep?: (ms: number) => Promise<void>;
 }
 
 /** Options for one op. */
@@ -159,6 +169,7 @@ export class DaemonClient {
   readonly #trustedRoot: string | undefined;
   readonly #timeoutMs: number;
   readonly #fetch: typeof fetch;
+  readonly #sleep: (ms: number) => Promise<void>;
   #token: string | undefined;
 
   constructor(options: DaemonClientOptions) {
@@ -167,6 +178,7 @@ export class DaemonClient {
     this.#trustedRoot = options.trustedRoot;
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.#fetch = options.fetch ?? globalThis.fetch;
+    this.#sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
   /** `GET /v1/hello`. */
@@ -176,8 +188,36 @@ export class DaemonClient {
     );
   }
 
-  /** `POST /v1/op`. */
-  op(request: OpRequest, options: OpOptions = {}): Promise<Outcome<OpResponse>> {
+  /**
+   * `POST /v1/op`. An answer `busy` is resent after each of `BUSY_RETRY_MS` (jittered), never past
+   * the call's own timeout, and then the last answer is returned: the one place every pane's read
+   * backs off, so none needs a retry of its own. A long-poll (`waitMs`) is never resent here; its
+   * feed loop re-polls.
+   */
+  async op(request: OpRequest, options: OpOptions = {}): Promise<Outcome<OpResponse>> {
+    if (options.waitMs !== undefined) return this.#opOnce(request, options, this.#timeoutMs);
+    // The call's time so far: each send's, measured, and each back-off's, as asked for.
+    let spent = 0;
+    const send = async (timeoutMs: number) => {
+      const started = Date.now();
+      const out = await this.#opOnce(request, options, timeoutMs);
+      spent += Date.now() - started;
+      return out;
+    };
+    let answer = await send(this.#timeoutMs);
+    for (const base of BUSY_RETRY_MS) {
+      if (answer.ok || answer.error.code !== "busy") return answer;
+      const delay = Math.round(base * (0.8 + Math.random() * 0.4));
+      const left = this.#timeoutMs - spent - delay;
+      if (left <= 0) return answer;
+      await this.#sleep(delay);
+      spent += delay;
+      answer = await send(left);
+    }
+    return answer;
+  }
+
+  #opOnce(request: OpRequest, options: OpOptions, timeoutMs: number): Promise<Outcome<OpResponse>> {
     const body = JSON.stringify(request);
     const size = Buffer.byteLength(body, "utf8");
     if (size > MAX_BODY_BYTES) {
@@ -186,7 +226,7 @@ export class DaemonClient {
       );
     }
     const { waitMs } = options;
-    const timeout = this.#timeoutMs + (waitMs ?? 0);
+    const timeout = timeoutMs + (waitMs ?? 0);
     return this.#authenticated((token) =>
       this.#send(opUrl(this.url, waitMs), { method: "POST", token, body }, timeout, decodeOpReply),
     );

@@ -392,7 +392,7 @@ pub fn spent_agent_branches(repo_root: &Path, trunk: &str) -> Result<Vec<SpentAg
         if checked_out.contains(&name) {
             continue;
         }
-        if gitrepo::ahead_count(repo_root, trunk, &tip)? == 0 {
+        if gitrepo::ahead_count(repo_root, trunk, &tip)?.is_nothing() {
             out.push(SpentAgentBranch { name, tip });
         }
     }

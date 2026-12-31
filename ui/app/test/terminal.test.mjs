@@ -216,7 +216,25 @@ test("a host terminal is the login shell, or an absolute program, and needs the 
 
 test("a terminal's environment drops Electron's variables and sets TERM", () => {
   const env = main.terminalEnv({ PATH: "/bin", ELECTRON_RUN_AS_NODE: "1", ELECTRON_RENDERER_URL: "x", TERM: "dumb", GONE: undefined });
-  assert.deepEqual(env, { PATH: "/bin", TERM: "xterm-256color", COLORTERM: "truecolor" });
+  assert.deepEqual(env, { PATH: main.hostPath("/bin"), TERM: "xterm-256color", COLORTERM: "truecolor" });
+});
+
+// A Dock-launched app inherits launchd's PATH, so the host jkb it started could not find gh in
+// /opt/homebrew/bin (operator report, 2026-12-30). hostEnv appends run.sh's fixed directories.
+test("a Dock-launched app's PATH is completed to run.sh's", () => {
+  assert.equal(main.hostPath("/usr/bin:/bin:/usr/sbin:/sbin"), main.RUN_SH_PATH.join(":"));
+});
+
+test("a shell-launched app's PATH keeps its order and gains only what it lacks, at the end", () => {
+  assert.equal(
+    main.hostPath("/opt/homebrew/bin:/Users/me/.cargo/bin:/usr/bin:/bin"),
+    "/opt/homebrew/bin:/Users/me/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin",
+  );
+});
+
+test("an unset or empty PATH is run.sh's, and empty segments and repeats are dropped", () => {
+  for (const inherited of [undefined, "", "::"]) assert.equal(main.hostPath(inherited), main.RUN_SH_PATH.join(":"), String(inherited));
+  assert.equal(main.hostPath("/a::/a"), ["/a", ...main.RUN_SH_PATH].join(":"));
 });
 
 test("docker is looked for by absolute path only", () => {

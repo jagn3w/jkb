@@ -47,6 +47,7 @@ mod remote;
 mod repo;
 mod review;
 mod scratch;
+mod scrub;
 mod service;
 mod session;
 mod session_cli;
@@ -330,6 +331,12 @@ enum Command {
     Code {
         #[command(subcommand)]
         cmd: code_cli::CodeCmd,
+    },
+    /// The personal-identifier scan of what a push publishes: `jkb scrub pre-push`, which the
+    /// repository's pre-push hook runs. Opens no database.
+    Scrub {
+        #[command(subcommand)]
+        cmd: scrub::ScrubCmd,
     },
     /// The message queue: topics, sends, NDJSON subscriptions (design r3.2 Q6).
     Mq {
@@ -1573,6 +1580,24 @@ enum StagingCmd {
         #[command(subcommand)]
         cmd: StagingCiCmd,
     },
+    /// Retire a staging branch that shares no history with trunk (it was cut before the history was
+    /// rewritten, so nothing on it can land): for each unfinished task whose land target is it, clear
+    /// that target, drop a `branch=` that shares no history either, release a claim whose session has
+    /// ended, and reopen it at its approved design. Finished tasks are left as the branch's history.
+    /// Says what it would do and writes nothing unless `--apply`; refuses a branch that shares history
+    /// with trunk, which is a land-target move, not a retirement. The coordinator's and the
+    /// operator's. With `--json`, the op's answer: `{repo, branch, applied, tasks: [{uid, title,
+    /// cleared_target, dropped_branch, released_claim, status_from, status_to}], refused}`.
+    Retire {
+        /// The staging branch.
+        branch: String,
+        /// Any directory of the repository (default: this one).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Write. Without it, only say what would be written.
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1691,6 +1716,19 @@ enum RepoCmd {
         /// The repo key (default: this directory's repository).
         #[arg(long)]
         repo: Option<String>,
+    },
+    /// Show whether `staging.land` scans what each landing brings for personal identifiers, or, with
+    /// `--on`/`--off`, switch it. An advisory early warning, off by default: the pre-push scan
+    /// (`jkb scrub pre-push`) is the guarantee. The operator's.
+    Scrub {
+        /// The repo key (default: this directory's repository).
+        repo: Option<String>,
+        /// Scan every landing of the repository.
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// Stop scanning its landings.
+        #[arg(long)]
+        off: bool,
     },
     /// Show a repository's land profile — which gate a landing runs (`jkb`: jkb's own queue;
     /// `command`: the stored gate, `jkb task gate`, run offline after a fetch; `none`: landed
@@ -2622,6 +2660,12 @@ fn run(cli: Cli) -> Result<()> {
     if let Command::Code { cmd } = &cli.command {
         return code_cli::run(cmd, cli.json);
     }
+    // `jkb scrub pre-push` is git and the embedded scanner, likewise: the pre-push hook runs it on the
+    // host, and in the container (where it finds no denylist and refuses).
+    if let Command::Scrub { cmd } = &cli.command {
+        scrub::run(cmd);
+        return Ok(());
+    }
     // `jkb staging ready` is git and a verified base, likewise.
     if let Command::Staging {
         cmd: StagingCmd::Ready { .. },
@@ -2851,7 +2895,10 @@ fn run(cli: Cli) -> Result<()> {
             rbac_cli::workflow(&jkb_api::LocalBackend::new(db).with_actor("cli"), cmd, json)
         }
         Command::Attest { .. } => unreachable!("dispatched before the database is opened"),
-        Command::Serve { .. } | Command::Service { .. } | Command::Code { .. } => {
+        Command::Serve { .. }
+        | Command::Service { .. }
+        | Command::Code { .. }
+        | Command::Scrub { .. } => {
             unreachable!("dispatched before the database is opened")
         }
         Command::Guide => {
@@ -4124,7 +4171,7 @@ fn land_preflight(
     let onto_ref = refs.get(&onto);
     let ahead = match (work_ref, onto_ref) {
         (Some(work), Some(target)) => gitrepo::ahead_count(&ctx.root, target, work)?,
-        _ => 0,
+        _ => gitrepo::Ahead::Count(0),
     };
     // NOT collapsed here any more. `target_dirty_reason` takes the `Option` and says what an
     // unanswered `git worktree list` means for a landing — which is a refusal, because the
@@ -4227,6 +4274,10 @@ fn land_preflight(
     // Unreachable: `land_blocker` refuses `worktree: None` above. Written as an error rather
     // than an `expect` so the no-panic rule holds even if that arm is ever weakened.
     let sess = sess.context("this task has no session worktree")?;
+    // A count, here: `land_blocker` refuses `Unrelated` above.
+    let ahead = ahead
+        .count()
+        .context("this task's branch shares no history with its target")?;
     Ok(Preflight {
         sess,
         branch,
@@ -5419,6 +5470,12 @@ fn cmd_serve(
         jkb_daemon::log::err(&format!("jkb serve: no CI poller: {e}"));
     }
     cfg.ci_poll = Some(jkb_api::ci_poll::CiPollHook(poller));
+    // The advisory landing scan (`scrub`): for a repository the operator switched on, `staging.land`
+    // scans what the landing brings with the scanner compiled into this binary, the denylist under
+    // the host user's home never leaving this process.
+    cfg.land_scan = Some(jkb_api::scrub::LandScanHook(Arc::new(
+        scrub::HostLandScan::host(),
+    )));
     // Each op's line and the writer watchdog's (`jkb_daemon::telemetry`), under `~/.jkb/logs`: unlike
     // `serve.log`, which sits beside the database, that directory is bound into the dev container, so
     // an agent there can read the daemon's side of a stall it saw. It can write there too, so the log
@@ -6555,7 +6612,8 @@ pub(crate) fn cmd_staging_ls(kb: &session_cli::Kb<'_>, all: bool, json: bool) ->
                 serde_json::json!({
                     "branch": s.branch,
                     "merged": s.merged,
-                    "ahead": s.ahead,
+                    "ahead": s.ahead.count(),
+                    "unrelated_history": s.ahead.is_unrelated(),
                     "checkout": s.checkout,
                     "ci": ci.as_ref().map(|c| gate_cli::ci_json(&ctx.root, c)),
                     "tasks": s.tasks.iter().map(|t| serde_json::json!({
@@ -6566,7 +6624,8 @@ pub(crate) fn cmd_staging_ls(kb: &session_cli::Kb<'_>, all: bool, json: bool) ->
                         "branch": t.branch,
                         "worktree": t.worktree,
                         "dirty": t.dirty.as_str(),
-                        "commits": t.commits,
+                        "commits": t.commits.count(),
+                        "unrelated_history": t.commits.is_unrelated(),
                         "reviewed": t.reviewed,
                         "review_nss": t.review_nss,
                         "review_waived": t.review_waived,
@@ -6589,19 +6648,20 @@ pub(crate) fn cmd_staging_ls(kb: &session_cli::Kb<'_>, all: bool, json: bool) ->
     }
     for (s, ci) in rows.iter().zip(&ci) {
         let merged = if s.merged { "  [merged]" } else { "" };
-        println!(
-            "{}  {} commit(s) vs trunk · {} task(s){merged}",
-            s.branch,
-            s.ahead,
-            s.tasks.len()
+        let ahead = s.ahead.count().map_or_else(
+            || "shares no history with trunk".to_owned(),
+            |n| format!("{n} commit(s) vs trunk"),
         );
+        println!("{}  {ahead} · {} task(s){merged}", s.branch, s.tasks.len());
         for line in ci.iter().flat_map(gate_cli::ci_lines) {
             println!("{line}");
         }
         for t in &s.tasks {
             let mut notes = vec![t.state.as_str().to_owned()];
-            if t.commits > 0 {
-                notes.push(format!("{} commit(s)", t.commits));
+            match t.commits.count() {
+                Some(0) => {}
+                Some(n) => notes.push(format!("{n} commit(s)")),
+                None => notes.push("shares no history with this branch".to_owned()),
             }
             // Three-valued: an unreadable checkout is not the clean case, and saying nothing
             // about it would leave the row looking landable while `land_blocked` refuses it.

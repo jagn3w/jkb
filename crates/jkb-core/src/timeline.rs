@@ -31,10 +31,10 @@ use crate::{design, item, transition, Error, Result};
 mod summary;
 pub(crate) use summary::cards as summary_cards;
 pub use summary::{
-    hold, name_for_notification, summaries, toggle_facts, AgentFacts, Describes, EndedFrom, Hold,
-    HoldFacts, LiveAgent, RecordLag, SessionCard, SessionHint, SessionName, StrategyFacts,
-    ToggleFacts, FACET_SWARM_LEAD, MAX_SUMMARY_SESSIONS, ROLE_FROM_CONTAINER_DEFAULT,
-    ROLE_FROM_CREDENTIAL,
+    hold, name_for_notification, record_lag, summaries, toggle_facts, AgentFacts, Describes,
+    EndedFrom, Hold, HoldFacts, LiveAgent, RecordLag, SessionCard, SessionHint, SessionName,
+    StrategyFacts, ToggleFacts, FACET_SWARM_LEAD, MAX_SUMMARY_SESSIONS,
+    ROLE_FROM_CONTAINER_DEFAULT, ROLE_FROM_CREDENTIAL,
 };
 
 /// How long a session holding a claim may go without an event before it is shown as stalled
@@ -1398,6 +1398,19 @@ pub(crate) fn claimant_sessions(conn: &Connection, owner: &str) -> Result<Vec<St
         return Ok(Vec::new());
     }
     Ok(Bindings::read(conn)?.claimant_sessions(owner))
+}
+
+/// The sessions a workflow-log principal (`workflow_transitions.actor`) speaks for: the session
+/// itself, or an attested subagent's bindings' — the attribution the timeline gives a workflow row.
+///
+/// # Errors
+/// A database error.
+pub(crate) fn principal_sessions(conn: &Connection, actor: &str) -> Result<Vec<String>> {
+    let who = principal(actor);
+    if matches!(who, Who::Nobody) {
+        return Ok(Vec::new());
+    }
+    Ok(Bindings::read(conn)?.speaks_for(&who))
 }
 
 /// `timeline.sessions`: every live session (the registry's) and every other session holding a claim,

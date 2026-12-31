@@ -20,7 +20,7 @@
 import assert from "node:assert/strict";
 import test, { after, before } from "node:test";
 
-import { countOnce, launch, mainEntry, quit, shoot, SMOKE_TEST_MS, smokeSkip } from "./electron-harness.mjs";
+import { countOnce, launch, mainEntry, quit, shoot, SMOKE_TEST_MS, smokeSkip, WINDOW } from "./electron-harness.mjs";
 import { LANES_IN_DAY } from "./fixtures/history-lanes.mjs";
 import { DECIDE_TITLE } from "./fixtures/layout/decide.mjs";
 import {
@@ -37,7 +37,7 @@ import {
   WORK,
 } from "./fixtures/layout/answers.mjs";
 import { WORK_BRANCHES } from "./fixtures/layout/work-frame.mjs";
-import { fills, noOverlap, oneLine, oneRow, unclipped, uncovered } from "./layout.mjs";
+import { fills, noOverlap, oneLine, oneRow, spans, unclipped, uncovered } from "./layout.mjs";
 import { startStandin, unknownOps } from "./standin-daemon.mjs";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -241,6 +241,8 @@ test("Sessions, Work: the staging frame's sections do not overlap, and their hea
     const pane = page.locator("#pane-sessions");
     await pane.locator(".session-chip").first().click();
     await pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: "Work", exact: true }).click();
+    // The staging frame is the list view; the sub-tab opens on the floor.
+    await pane.getByRole("button", { name: "Everything as a list", exact: true }).click();
     const sections = pane.locator(".work-tree > section");
     await sections.first().waitFor();
     await pane.locator(".work-staging[data-state]").first().waitFor();
@@ -284,6 +286,8 @@ test("Sessions, Work: an open frame draws its branches, buckets, pending items, 
         await pane.getByRole("button", { name: "Refresh", exact: true }).click();
         await pane.locator(".session-chip").first().click();
         await pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: "Work", exact: true }).click();
+        // The staging frame is the list view; the sub-tab opens on the floor.
+        await pane.getByRole("button", { name: "Everything as a list", exact: true }).click();
         const next = pane.locator('.work-staging[aria-label="Staging branch fleet/next"][data-state="open"]');
         await next.waitFor();
         await pane.locator(".work-history > summary").click();
@@ -348,7 +352,7 @@ test("Sessions, a design waiting on you: Read & decide opens it in its own tab, 
         await tab.waitFor();
         assert.match(await tab.textContent(), /^Approve its design rows… · design/, say("the tab is named by the task, cut to 24", DECIDE_TITLE));
         const view = pane.locator(".design-decision");
-        await view.locator(".design-decision-text").first().waitFor();
+        await view.locator(".design-card").waitFor();
         for (const part of [".overlay-head", ".review-summary", ".design-decision-kinds", ".overlay-foot"]) {
           const u = await uncovered(view.locator(part).first());
           assert.ok(u.ok, say(`${part} is uncovered`, u));
@@ -364,6 +368,139 @@ test("Sessions, a design waiting on you: Read & decide opens it in its own tab, 
         await view.locator(".design-decision-earlier > summary").click();
       } finally {
         DECIDE.on = false;
+      }
+    }),
+  ));
+
+/** Open the design waiting on you from the rail, in the session the stand-in answers with, and wait for its card. */
+async function openDecision() {
+  await open("sessions");
+  const pane = page.locator("#pane-sessions");
+  await pane.getByRole("button", { name: "Refresh", exact: true }).click();
+  await pane.locator(".session-chip").first().click();
+  const strip = pane.getByRole("tablist", { name: "Session", exact: true });
+  // A design tab left open by an earlier test still shows the design it read: close it first.
+  const left = strip.getByRole("tab", { name: /· design$/ });
+  if ((await left.count()) > 0) {
+    await left.click();
+    await pane.locator(".design-decision .overlay-head").getByRole("button", { name: "Close the design" }).click();
+    await left.waitFor({ state: "detached" });
+  }
+  await strip.getByRole("tab", { name: /^Terminal/ }).click();
+  await pane.locator(".needs-rail").getByRole("button", { name: "Read & decide", exact: true }).click();
+  const view = pane.locator(".design-decision");
+  await view.locator(".design-card").waitFor();
+  return { pane, view };
+}
+
+/**
+ * A long design waiting on you (fixtures/layout/decide.mjs's LONG_DESIGN, a real one): the card and
+ * every fold span the pane; a prose line is held to the reading measure, in the prose font's pixels,
+ * and a heading to the same; the card opens at the top, unscrolled, within one window height; a
+ * Contents entry opens its part and shows it; Open all opens every part. Then the Decisions sub-tab:
+ * its sections span the sub-tab, what needs you is open, and Decided (N) is closed.
+ */
+test("Sessions, a long design waiting on you: a card, then the design folded part by part, every block the pane's width", opts, () =>
+  restoring(() =>
+    pictured("sessions-design-decision-long", async () => {
+      DECIDE.on = true;
+      DECIDE.long = true;
+      try {
+        const { pane, view } = await openDecision();
+        const body = view.locator(".overlay-body");
+        const parts = view.locator(".design-part");
+        await parts.first().waitFor();
+        // The card first, at the top, unscrolled, and no taller than the window.
+        const top = await body.evaluate((el) => {
+          const card = el.querySelector(".design-card").getBoundingClientRect();
+          const b = el.getBoundingClientRect();
+          return { scrollTop: el.scrollTop, cardTop: card.top, cardHeight: card.height, bodyTop: b.top };
+        });
+        assert.equal(top.scrollTop, 0, say("the design opens unscrolled", top));
+        assert.ok(top.cardTop >= top.bodyTop && top.cardTop - top.bodyTop < 40, say("the card is first in the body", top));
+        assert.ok(top.cardHeight <= WINDOW.height, say("the card fits in one window height", top));
+        const summary = await uncovered(view.locator(".design-card-summary"));
+        assert.ok(summary.ok, say("the summary is uncovered", summary));
+        // Every block spans the pane: the card, and each fold (the shadow's margin counted).
+        const card = await spans(view.locator(".design-card"), body, 1);
+        assert.ok(card.ok, say("the card spans the pane", card));
+        const n = await parts.count();
+        assert.ok(n >= 10, say("the long design is folded part by part", { n }));
+        for (let i = 0; i < n; i += 1) {
+          const s = await spans(parts.nth(i), body, 1);
+          assert.ok(s.ok, say(`fold ${i} spans the pane`, s));
+        }
+        assert.equal(await view.locator(".design-part[open]").count(), 0, "every fold starts closed");
+        // The guard fires: a fold held to half the pane does not span it.
+        await parts.first().evaluate((el) => (el.style.maxWidth = "50%"));
+        assert.equal((await spans(parts.first(), body, 1)).ok, false, "a narrowed fold is caught");
+        await parts.first().evaluate((el) => (el.style.maxWidth = ""));
+        // A prose line is held to the measure (Wide, 100ch in the prose font), a heading to the same pixels.
+        const prose = await view.locator(".design-card .design-prose").first().evaluate((root) => {
+          const probe = document.createElement("div");
+          Object.assign(probe.style, { position: "absolute", visibility: "hidden", width: "100ch" });
+          root.append(probe);
+          const ch100 = probe.getBoundingClientRect().width;
+          probe.remove();
+          const lines = [...document.querySelectorAll(".design-decision .design-prose .design-line")];
+          const widest = Math.max(...lines.map((l) => l.getBoundingClientRect().width));
+          const line = lines[0];
+          const heading = document.querySelector(".design-decision .design-prose .design-heading");
+          return {
+            ch100,
+            widest,
+            lineMax: Number.parseFloat(getComputedStyle(line).maxWidth),
+            headingMax: heading === null ? null : Number.parseFloat(getComputedStyle(heading).maxWidth),
+            font: getComputedStyle(line).fontFamily,
+            pane: document.querySelector(".design-decision .overlay-body").clientWidth,
+          };
+        });
+        assert.ok(Math.abs(prose.lineMax - prose.ch100) <= 1, say("a prose line is held to 100ch in the prose font", prose));
+        assert.ok(prose.widest <= prose.ch100 + 1, say("no prose line runs past the measure", prose));
+        assert.ok(prose.pane > prose.ch100 + 50, say("the pane is wider than the measure, so the guard can fire", prose));
+        assert.ok(!/monospace/.test(prose.font), say("the prose is in the UI font", prose));
+        // Contents: an entry opens its part and brings it into view.
+        const entry = view.locator(".design-contents button", { hasText: "3. THE VIEW" });
+        const at = await entry.getAttribute("data-goto");
+        await entry.click();
+        const target = view.locator(`.design-part[data-part="${at}"]`);
+        await view.locator(`.design-part[data-part="${at}"][open]`).waitFor();
+        await page.waitForFunction(
+          ([sel]) => {
+            const b = document.querySelector(".design-decision .overlay-body").getBoundingClientRect();
+            const t = document.querySelector(sel).getBoundingClientRect();
+            return t.top >= b.top - 1 && t.top < b.bottom - 20;
+          },
+          [`.design-decision .design-part[data-part="${at}"]`],
+        );
+        assert.equal(await view.locator(".design-part[open]").count(), 1, "only that part opened");
+        assert.ok(await target.isVisible());
+        // Open all opens every part; Close all closes them.
+        await view.getByRole("button", { name: "Open all", exact: true }).click();
+        assert.equal(await countOnce(view.locator(".design-part[open]"), n), n, "Open all opens every part");
+        await view.getByRole("button", { name: "Close all", exact: true }).click();
+        assert.equal(await countOnce(view.locator(".design-part[open]"), 0), 0, "Close all closes them");
+        await body.evaluate((el) => (el.scrollTop = 0));
+
+        // The Decisions sub-tab: full width, what needs you open, the rest under a closed Decided (N).
+        await pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: /^Decisions/ }).click();
+        const decided = pane.locator(".approved-decided");
+        await decided.waitFor();
+        const subtab = pane.locator(".agents-page");
+        const sections = pane.locator(".decisions-page .rules-section");
+        for (let i = 0; i < (await sections.count()); i += 1) {
+          const s = await spans(sections.nth(i), subtab, 1);
+          assert.ok(s.ok, say(`Decisions section ${i} spans the sub-tab`, s));
+        }
+        assert.equal(await decided.evaluate((el) => el.open), false, "Decided is closed");
+        assert.match(await decided.locator("> summary").textContent(), /Decided \(3\)/);
+        const attention = pane.locator(".approved-without-you > .approved-list > .approved-entry");
+        assert.equal(await attention.count(), 2, "the new one and the one sent back to you");
+        assert.equal(await pane.locator(".approved-without-you > .approved-list .approved-entry-fold[open]").count(), 2, "both open");
+        await shootSchemes("sessions-decisions-page");
+      } finally {
+        DECIDE.on = false;
+        DECIDE.long = false;
       }
     }),
   ));
