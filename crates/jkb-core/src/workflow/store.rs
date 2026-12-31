@@ -364,11 +364,18 @@ pub trait SessionFacts: Sync {
     /// # Errors
     /// A database error.
     fn display_name(&self, conn: &crate::Conn<'_>, session: &str) -> Result<Option<String>>;
+
+    /// The sessions a workflow-log principal (a row's `actor`) speaks for: the session itself, or an
+    /// attested subagent's bindings'.
+    ///
+    /// # Errors
+    /// A database error.
+    fn principal_sessions(&self, conn: &crate::Conn<'_>, actor: &str) -> Result<Vec<String>>;
 }
 
 /// The session-facts slot, which work declares and sessions fills. **Absent, it fails closed:** no
 /// grant applies, so [`current_for`] is exactly the task's own pin (a grant only ever widens); no
-/// claim reads as held by the session; and no session has a name.
+/// claim reads as held by the session; no session has a name; and no workflow row is a session's.
 pub static SESSION_FACTS: crate::extension::Slot<dyn SessionFacts> =
     crate::extension::Slot::new("session_facts");
 

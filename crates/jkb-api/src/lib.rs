@@ -7920,7 +7920,7 @@ impl LocalBackend {
                 }
             }
             Request::WorkflowWaiting {} => Response::Waiting {
-                designs: db.read_with(|c| rbac::waiting(c))?,
+                designs: db.read_with(rbac::waiting)?,
             },
             Request::WorkflowRevisit {
                 uid,

@@ -1400,6 +1400,19 @@ pub(crate) fn claimant_sessions(conn: &Connection, owner: &str) -> Result<Vec<St
     Ok(Bindings::read(conn)?.claimant_sessions(owner))
 }
 
+/// The sessions a workflow-log principal (`workflow_transitions.actor`) speaks for: the session
+/// itself, or an attested subagent's bindings' — the attribution the timeline gives a workflow row.
+///
+/// # Errors
+/// A database error.
+pub(crate) fn principal_sessions(conn: &Connection, actor: &str) -> Result<Vec<String>> {
+    let who = principal(actor);
+    if matches!(who, Who::Nobody) {
+        return Ok(Vec::new());
+    }
+    Ok(Bindings::read(conn)?.speaks_for(&who))
+}
+
 /// `timeline.sessions`: every live session (the registry's) and every other session holding a claim,
 /// each with its claim count, newest event and stalled flag judged at `now_ms`; and the claims no
 /// session is attributed.

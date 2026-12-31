@@ -332,7 +332,8 @@ pub struct WaitingDesign {
     /// Who submitted it: that row's principal.
     pub submitted_by: String,
     /// The Claude Code session that principal speaks for, when it is exactly one (a session, or an
-    /// attested subagent bound in one); `None` otherwise.
+    /// attested subagent bound in one; [`store::SessionFacts::principal_sessions`]); `None`
+    /// otherwise, and when no sessions module answers.
     pub session: Option<String>,
     /// Why only the operator may decide it ([`store::Current::operator_only`]), as kind names; empty
     /// when it waits on the operator only because its strategy's `approves_design` names nobody else.
@@ -347,7 +348,7 @@ pub struct WaitingDesign {
 ///
 /// # Errors
 /// A database error. A task whose strategy cannot be read is left out, never guessed.
-pub fn waiting(conn: &Connection) -> Result<Vec<WaitingDesign>> {
+pub fn waiting(conn: &crate::Conn<'_>) -> Result<Vec<WaitingDesign>> {
     let sql = format!(
         "SELECT i.id, i.uid, i.content, i.status FROM items i
           WHERE i.id IN (SELECT item_id FROM workflow_transitions WHERE to_phase = ?1)
@@ -374,7 +375,7 @@ pub fn waiting(conn: &Connection) -> Result<Vec<WaitingDesign>> {
     let ids: Vec<ItemId> = tasks.iter().map(|(id, _, _)| *id).collect();
     let mut current = store::current_many(conn, &ids)?;
     let repos = crate::plan::repos_of_tasks(conn, &ids)?;
-    let bindings = crate::timeline::Bindings::read(conn)?;
+    let facts = conn.registry().get(&store::SESSION_FACTS);
     let mut out: Vec<(i64, WaitingDesign)> = Vec::new();
     for (id, task, status) in tasks {
         let Some(Ok(cur)) = current.remove(&id) else {
@@ -388,7 +389,10 @@ pub fn waiting(conn: &Connection) -> Result<Vec<WaitingDesign>> {
                 && r.from_phase.as_deref() != Some(Phase::DesignReview.as_str())
         });
         let Some(entered) = entered else { continue };
-        let sessions = bindings.speaks_for(&crate::timeline::principal(&entered.actor));
+        let sessions = match facts {
+            Some(f) => f.principal_sessions(conn, &entered.actor)?,
+            None => Vec::new(),
+        };
         let session = match sessions.as_slice() {
             [one] => Some(one.clone()),
             _ => None,
@@ -409,7 +413,7 @@ pub fn waiting(conn: &Connection) -> Result<Vec<WaitingDesign>> {
             },
         ));
     }
-    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.sort_by_key(|w| std::cmp::Reverse(w.0));
     out.truncate(MAX_WAITING);
     Ok(out.into_iter().map(|(_, w)| w).collect())
 }

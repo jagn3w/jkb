@@ -788,7 +788,7 @@ fn waiting_lists_every_design_whose_next_actor_is_the_operator() {
     })
     .unwrap();
 
-    let found = db.read(|c| super::waiting(c)).unwrap();
+    let found = db.read(super::waiting).unwrap();
     let got: Vec<(&str, Option<&str>, Vec<&str>)> = found
         .iter()
         .map(|w| {

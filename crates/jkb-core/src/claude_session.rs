@@ -122,6 +122,10 @@ impl crate::workflow::store::SessionFacts for Provider {
         let names = names::get(conn, session)?;
         Ok(names.operator.or(names.claude_title))
     }
+
+    fn principal_sessions(&self, conn: &crate::Conn<'_>, actor: &str) -> Result<Vec<String>> {
+        crate::timeline::principal_sessions(conn, actor)
+    }
 }
 
 /// What a session's card and its registry need of exec: its open sends, its autonomy toggle and

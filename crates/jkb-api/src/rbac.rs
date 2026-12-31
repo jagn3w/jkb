@@ -3764,7 +3764,7 @@ pub fn approvals(
 ///
 /// # Errors
 /// A database error.
-pub fn waiting(conn: &Connection) -> Result<Vec<approvals::WaitingDesign>, ApiError> {
+pub fn waiting(conn: &jkb_core::Conn<'_>) -> Result<Vec<approvals::WaitingDesign>, ApiError> {
     Ok(approvals::waiting(conn)?)
 }
 
