@@ -953,3 +953,181 @@ fn status_prints_a_re_pinned_run_s_filed_pin_and_base() {
         "{out}"
     );
 }
+
+/// A real `jkb serve` over a database on disk, its token in a file, as the host runs it — and
+/// restartable on the same port, which writes a new token over the old.
+struct Daemon {
+    _dir: tempfile::TempDir,
+    db: Db,
+    token: std::path::PathBuf,
+    handle: Option<jkb_daemon::server::Handle>,
+    addr: std::net::SocketAddr,
+}
+
+impl Daemon {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("jkb.db")).unwrap();
+        let token = dir.path().join("daemon/token");
+        let handle = Self::start(&db, &token, "127.0.0.1:0".parse().unwrap());
+        let addr = handle.addr;
+        Self {
+            _dir: dir,
+            db,
+            token,
+            handle: Some(handle),
+            addr,
+        }
+    }
+
+    fn start(db: &Db, token: &Path, addr: std::net::SocketAddr) -> jkb_daemon::server::Handle {
+        let cfg = jkb_daemon::server::ServeConfig::new(addr, token.to_path_buf());
+        jkb_daemon::server::spawn(db.clone(), &cfg).unwrap()
+    }
+
+    /// Stop it and start another on its port, which rotates the token.
+    fn restart(&mut self) {
+        let before = self.token_now();
+        self.handle.take().unwrap().shutdown().unwrap();
+        self.handle = Some(Self::start(&self.db, &self.token, self.addr));
+        assert_ne!(before, self.token_now(), "each start rotates the token");
+    }
+
+    fn token_now(&self) -> String {
+        std::fs::read_to_string(&self.token).unwrap()
+    }
+
+    /// A client authenticating with the token file, re-read on a refusal.
+    fn client(&self) -> jkb_daemon::client::RemoteBackend {
+        jkb_daemon::client::RemoteBackend::new(&format!("http://{}", self.addr), self.token.clone())
+            .unwrap()
+    }
+
+    fn call(b: &dyn Backend, v: &serde_json::Value) -> Response {
+        b.call(serde_json::from_value(v.clone()).unwrap())
+            .unwrap_or_else(|e| panic!("{v}: {e:?}"))
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = h.shutdown();
+        }
+    }
+}
+
+/// `jkb exec status <id> --wait` on its own thread, through `client`: its result, and its stdout.
+fn status_waiting(
+    client: jkb_daemon::client::RemoteBackend,
+    id: String,
+) -> std::thread::JoinHandle<(anyhow::Result<i32>, String)> {
+    std::thread::spawn(move || {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = super::status_wait(&client, &id, false, &mut out, &mut err);
+        (code, String::from_utf8(out).unwrap())
+    })
+}
+
+/// Long enough for a waiter to have read the topic and settled into following it.
+const SETTLED: Duration = Duration::from_millis(300);
+
+/// `jkb serve` restarts while a client waits on a request: the waiter's token is refused, it re-reads
+/// the rotated one from the same file, and goes on to the request's end — which it prints and exits
+/// with, as if nothing had happened.
+#[test]
+fn a_wait_carries_on_across_a_jkb_serve_restart_with_the_rotated_token() {
+    let mut d = Daemon::new();
+    let (id, view) = requested(&d.db, "make");
+    let waiter = status_waiting(d.client(), view.id.clone());
+    std::thread::sleep(SETTLED);
+    d.restart();
+    std::thread::sleep(SETTLED);
+    ran(
+        &d.db,
+        id,
+        &[b"after the restart\n"],
+        Outcome::Exited,
+        Some(4),
+    );
+    let (code, out) = waiter.join().unwrap();
+    assert_eq!(code.unwrap(), 4);
+    assert_eq!(out, "after the restart\n");
+}
+
+/// The token file never yields a token the new daemon accepts: the waiter re-reads it once per call,
+/// is refused again, and stops at once — never retrying in a loop — saying so, and that the request
+/// is still recorded.
+#[test]
+fn a_wait_whose_re_read_token_is_refused_too_stops_and_says_why() {
+    let mut d = Daemon::new();
+    let (_, view) = requested(&d.db, "make");
+    let waiter = status_waiting(d.client(), view.id.clone());
+    std::thread::sleep(SETTLED);
+    d.restart();
+    // Not what the new daemon wrote: a file the waiter can re-read but never get past.
+    jkb_daemon::token::write(&d.token, &"f".repeat(64)).unwrap();
+    let refused_from = std::time::Instant::now();
+    let (code, _) = waiter.join().unwrap();
+    let e = format!("{:#}", code.unwrap_err());
+    assert!(
+        refused_from.elapsed() < Duration::from_secs(10),
+        "refused, so not waited out: {:?}",
+        refused_from.elapsed()
+    );
+    assert!(
+        e.contains(&format!(
+            "stopped waiting for {}; it is still recorded",
+            view.id
+        )),
+        "{e}"
+    );
+    assert!(e.contains("missing or wrong bearer token"), "{e}");
+    assert!(
+        e.contains(&format!(
+            "the token file {} was re-read, and its token was refused too",
+            d.token.display()
+        )),
+        "{e}"
+    );
+}
+
+/// A tool call's ticket is not re-read — it is no file's — and it dies with its call or at its
+/// backstop, while the request goes on. The waiter stops saying exactly that, not that jkb serve
+/// rotated a token.
+#[test]
+fn a_wait_whose_ticket_dies_says_how_tickets_die() {
+    let d = Daemon::new();
+    let op = d.client();
+    let Response::Granted {
+        token: container, ..
+    } = Daemon::call(&op, &serde_json::json!({ "op": "role.rotate_container" }))
+    else {
+        panic!("rotated")
+    };
+    let hook = d.client().with_token(container);
+    let Response::Ticket { token: ticket } = Daemon::call(
+        &hook,
+        &serde_json::json!({ "op": "attest.mint", "session": "s1", "tool_use_id": "t1" }),
+    ) else {
+        panic!("ticket")
+    };
+    let (_, view) = requested(&d.db, "make");
+    let waiter = status_waiting(d.client().with_token(ticket), view.id.clone());
+    std::thread::sleep(SETTLED);
+    Daemon::call(
+        &hook,
+        &serde_json::json!({ "op": "attest.release", "session": "s1", "tool_use_id": "t1" }),
+    );
+    let (code, _) = waiter.join().unwrap();
+    let e = format!("{:#}", code.unwrap_err());
+    assert!(
+        e.contains(&format!(
+            "stopped waiting for {}; it is still recorded",
+            view.id
+        )),
+        "{e}"
+    );
+    assert!(e.contains(&jkb_api::rbac::dead_ticket()), "{e}");
+    assert!(!e.contains("rotated each time jkb serve starts"), "{e}");
+}

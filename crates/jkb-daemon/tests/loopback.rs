@@ -241,10 +241,28 @@ fn a_wrong_or_missing_token_is_unauthorized_and_a_rotated_one_is_picked_up() {
     assert_ne!(token_a, token_b, "each start rotates the token");
     jkb_daemon::token::write(&f.token, &token_a).unwrap();
     let client_b = RemoteBackend::new(&format!("http://{}", b.addr), f.token.clone()).unwrap();
+    let stale = client_b.call(Request::MqInspect {}).unwrap_err();
     assert_eq!(
-        client_b.call(Request::MqInspect {}).unwrap_err().code,
+        stale.code,
         ErrorCode::Unauthorized,
         "a stale token, still stale on re-read, is refused (once — not retried in a loop)"
+    );
+    assert!(
+        stale.message.contains(&format!(
+            "the token file {} holds no newer token to retry with",
+            f.token.display()
+        )),
+        "the refusal says the one source it re-reads had nothing newer: {stale:?}"
+    );
+    // A newer token that is wrong too: re-read, sent once, and its refusal is the answer.
+    jkb_daemon::token::write(&f.token, &"f".repeat(64)).unwrap();
+    let wrong = client_b.call(Request::MqInspect {}).unwrap_err();
+    assert_eq!(wrong.code, ErrorCode::Unauthorized);
+    assert!(
+        wrong
+            .message
+            .contains("was re-read, and its token was refused too"),
+        "{wrong:?}"
     );
     jkb_daemon::token::write(&f.token, &token_b).unwrap();
     client_b
@@ -1735,9 +1753,11 @@ fn a_role_token_and_a_ticket_are_served_as_their_principal_over_http() {
 
     // A token naming nothing is unauthorized — and not retried, having nothing fresher to try.
     let nobody = f.client().with_token("0".repeat(64));
-    assert_eq!(
-        call(&nobody, json!({ "op": "kb.ls" })).unwrap_err().code,
-        ErrorCode::Unauthorized
+    let e = call(&nobody, json!({ "op": "kb.ls" })).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Unauthorized);
+    assert!(
+        e.message.starts_with("missing or wrong bearer token"),
+        "a bearer that is not a ticket keeps the generic refusal: {e:?}"
     );
 
     // The container credential mints a ticket; the ticket authenticates; released, it does not.
@@ -1762,10 +1782,24 @@ fn a_role_token_and_a_ticket_are_served_as_their_principal_over_http() {
         json!({ "op": "attest.release", "session": "s", "tool_use_id": "t1" }),
     )
     .unwrap();
-    assert_eq!(
-        call(&main, json!({ "op": "kb.ls" })).unwrap_err().code,
-        ErrorCode::Unauthorized
-    );
+    let e = call(&main, json!({ "op": "kb.ls" })).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Unauthorized);
+    // It says how a ticket dies — its tool call, its backstop — not that jkb serve rotated a token:
+    // a waiter that outlived its ticket went looking for a restart that never happened.
+    assert_eq!(e.message, jkb_api::rbac::dead_ticket(), "{e:?}");
+    assert!(e.message.contains("at most 10 minutes"), "{e:?}");
+    // Decided from the prefix alone: a ticket that never was gets the same words, so they tell
+    // nothing about which tickets exist.
+    let e = call(
+        &f.client().with_token(format!(
+            "{}{}",
+            jkb_api::rbac::TICKET_PREFIX,
+            "0".repeat(64)
+        )),
+        json!({ "op": "kb.ls" }),
+    )
+    .unwrap_err();
+    assert_eq!(e.message, jkb_api::rbac::dead_ticket(), "{e:?}");
 
     // A revoked grant is refused on its very next request, cache or no cache.
     let Response::Grants { listing } = call(&op, json!({ "op": "role.list" })).unwrap() else {

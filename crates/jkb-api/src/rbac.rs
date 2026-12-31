@@ -1295,6 +1295,25 @@ pub const TICKET_PREFIX: &str = "t_";
 /// before its `PostToolUse`, `SubagentStop` or `SessionEnd` (D52.9). The Bash tool's own maximum.
 pub const TICKET_BACKSTOP: Duration = Duration::from_mins(10);
 
+/// The refusal of a ticket that authenticates nothing — released with its tool call, past
+/// [`TICKET_BACKSTOP`], or minted by a `jkb serve` that has since restarted. It says what to do and
+/// discloses nothing about any ticket, so the daemon gives it for any bearer with the
+/// [`TICKET_PREFIX`].
+///
+/// It names the backstop because that is what a long wait meets: on 2026-12-31 three `jkb staging
+/// land` waits stopped at ten minutes with the generic "rotated each time jkb serve starts", while
+/// one daemon served throughout, and the restart it pointed to was looked for and never found.
+#[must_use]
+pub fn dead_ticket() -> String {
+    format!(
+        "this tool call's attestation ticket is not live (released, expired, or minted by a jkb \
+         serve that has since restarted): a ticket lasts until its tool call ends, and at most {} \
+         minutes from when it was minted, so a wait longer than that loses it while what it waited \
+         for carries on — re-run the command",
+        TICKET_BACKSTOP.as_secs() / 60
+    )
+}
+
 /// What a ticket carries: what the harness reported, and the credential that minted it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ticket {
@@ -2277,12 +2296,7 @@ pub fn resolve(
             .map(|t| t.get(token))
             .transpose()?
             .flatten()
-            .ok_or_else(|| {
-                unauthorized(
-                    "this tool call's attestation ticket is not live (released, expired, or minted \
-                     by a jkb serve that has since restarted) — re-run the command",
-                )
-            })?;
+            .ok_or_else(|| unauthorized(dead_ticket()))?;
         let minter = roles::get(conn, ticket.minted_by)?
             .filter(|g| g.revoked_at.is_none())
             .ok_or_else(|| unauthorized("the credential that minted this ticket was revoked"))?;

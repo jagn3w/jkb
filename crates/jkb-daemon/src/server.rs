@@ -1700,12 +1700,21 @@ async fn handle(
 const WRONG_BEARER: &str = "missing or wrong bearer token (it is rotated each time jkb serve \
                             starts; a role token may have been revoked, a ticket released)";
 
-/// The refusal of a check run's finish key that no longer authenticates, which says what to do; `None`
-/// for any other bearer, which keeps the generic text. It discloses nothing about any row.
+/// The refusal of a check run's finish key or a ticket that no longer authenticates, which says what
+/// to do; `None` for any other bearer, which keeps the generic text. Decided from the prefix alone, so
+/// it discloses nothing about any row or ticket.
 fn dead_bearer(given: &str) -> Option<ApiError> {
+    if given.starts_with(jkb_api::rbac::CHECK_RECORD_PREFIX) {
+        return Some(ApiError::with_code(
+            ErrorCode::Unauthorized,
+            jkb_api::rbac::DEAD_FINISH_KEY,
+        ));
+    }
+    // A ticket dies with its tool call or at its backstop, never by `jkb serve` rotating its own
+    // token, so the generic text sent whoever lost one looking for a restart that did not happen.
     given
-        .starts_with(jkb_api::rbac::CHECK_RECORD_PREFIX)
-        .then(|| ApiError::with_code(ErrorCode::Unauthorized, jkb_api::rbac::DEAD_FINISH_KEY))
+        .starts_with(jkb_api::rbac::TICKET_PREFIX)
+        .then(|| ApiError::with_code(ErrorCode::Unauthorized, jkb_api::rbac::dead_ticket()))
 }
 
 /// The recorded key a request whose bearer did not authenticate may be answered from, replay-only

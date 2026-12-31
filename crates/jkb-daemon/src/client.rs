@@ -652,7 +652,9 @@ impl Backend for RemoteBackend {
         }
         // The token rotates each time the daemon starts: one retry with a freshly read token, and only
         // when jkb serve itself said `unauthorized` (not any 401), so a wrong token is never retried
-        // in a loop.
+        // in a loop. jkb serve writes its token before it answers anything, so a re-read after its
+        // refusal finds the new daemon's token or none newer: the one re-read is the whole re-auth,
+        // on every call — a waiter that crosses several restarts re-reads at each.
         // One key for the whole call, every attempt of it: the daemon answers a repeat from the first
         // one's answer (`crate::idempotency`). Only a call that may be resent is keyed.
         let key = self
@@ -660,13 +662,38 @@ impl Backend for RemoteBackend {
             .resend_after
             .and_then(|_| idempotency_key());
         let key = key.as_deref();
-        match self.attempt(&request, &self.token(false)?, key) {
+        let held = self.token(false)?;
+        match self.attempt(&request, &held, key) {
             // A fixed token does not rotate, so there is nothing fresher to retry with.
             Err(e) if e.code == ErrorCode::Unauthorized && self.fixed.is_none() => {
-                self.attempt(&request, &self.token(true)?, key)
+                let fresh = self.token(true)?;
+                if fresh == held {
+                    // Resending the token just refused would only be refused again.
+                    return Err(self.refused_again(e, "holds no newer token to retry with"));
+                }
+                self.attempt(&request, &fresh, key).map_err(|e| {
+                    if e.code == ErrorCode::Unauthorized {
+                        self.refused_again(e, "was re-read, and its token was refused too")
+                    } else {
+                        e
+                    }
+                })
             }
             other => other,
         }
+    }
+}
+
+impl RemoteBackend {
+    /// `refusal`, which the token file's re-read could not get past, saying so: the file is the one
+    /// source this client re-reads, so what it found there is the end of what it can try.
+    fn refused_again(&self, mut refusal: ApiError, found: &str) -> ApiError {
+        refusal.message = format!(
+            "{} — the token file {} {found}",
+            refusal.message,
+            self.token_file.display()
+        );
+        refusal
     }
 }
 
