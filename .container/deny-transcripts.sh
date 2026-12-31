@@ -545,10 +545,30 @@ if [ "${1:-}" = --self-test ]; then
     # DESIGN A: THE FILE TOOLS HELD TO THE SANDBOX'S OWN BOUNDARY. A scratch home whose user settings
     # enable the sandbox with the posture's shape of lists.
     # OUTSIDE THE TEMP ROOTS: /tmp and $TMPDIR are writable to the sandbox, so a scratch home there
-    # passes every write test whatever the lists say. ~/.cache is writable here and on CI.
-    mkdir -p "$HOME/.cache" 2>/dev/null
-    bh="$(mktemp -d "$HOME/.cache/jkb-boundary.XXXXXX" 2>/dev/null)" && [ -d "$bh" ] \
-        || { printf '  \033[31mFAIL\033[0m could not make a scratch home under ~/.cache for the boundary rows\n'; fails=$((fails+1)); bh="$sh/bhome"; }
+    # passes every write test whatever the lists say. The land gate's jail sets HOME=/tmp/home, and with
+    # ~/.cache as the only base 22 of these rows answered allow there (measured 2026-12-31). So the base
+    # is XDG_CACHE_HOME (the jail points it at the land area's cache), then ~/.cache (the dev container,
+    # CI, macOS), and a candidate is kept only when its PHYSICAL path is outside /tmp: every temp write
+    # root the hook adds lies under /tmp, so that is outside all of them. When none qualifies the rows
+    # still run, after one named failure that says why they cannot pass.
+    bh="" bh_kept=""
+    for bh_base in ${XDG_CACHE_HOME:+"$XDG_CACHE_HOME"} "$HOME/.cache"; do
+        mkdir -p "$bh_base" 2>/dev/null
+        bh_try="$(mktemp -d "$bh_base/jkb-boundary.XXXXXX" 2>/dev/null)" && [ -d "$bh_try" ] || continue
+        case "$(PATH=/usr/bin:/bin realpath -m -- "$bh_try" 2>/dev/null)" in
+            /tmp|/tmp/*|'') if [ -z "$bh_kept" ]; then bh_kept="$bh_try"; else rm -rf -- "$bh_try"; fi ;;
+            *) bh="$bh_try"; break ;;
+        esac
+    done
+    if [ -n "$bh" ]; then [ -z "$bh_kept" ] || rm -rf -- "$bh_kept"
+    else
+        printf '  \033[31mFAIL\033[0m the boundary rows need a scratch home outside /tmp, and neither XDG_CACHE_HOME (%s) nor HOME/.cache (%s) gives one: inside a temp root every write is allowed, so their deny rows cannot pass\n' \
+            "${XDG_CACHE_HOME:-unset}" "$HOME/.cache"
+        fails=$((fails+1))
+        # A rejected candidate, so the rows still run and the output stays complete; failing even that,
+        # a directory under the self-test's own scratch tree, which its cleanup removes.
+        bh="${bh_kept:-$sh/jkb-boundary.none}"; mkdir -p "$bh"
+    fi
     mkdir -p "$bh/.claude" "$bh/repos/w" "$bh/.ssh" "$bh/.jkb/claude-memory/w" "$bh/.claude/projects/-w"
     : >"$bh/.ssh/id"; : >"$bh/.jkb/claude-memory/w/MEMORY.md"
     ln -s "$bh/.jkb/claude-memory/w" "$bh/.claude/projects/-w/memory"
