@@ -144,7 +144,7 @@ pub(crate) const SUITE: &[Allowed] = &[
         fragment: "SELECT i.id FROM items i",
         table: "items",
         rule: Rule::Scan,
-        why: "the query engine (`Query::evaluate`): a structural query is a filter over items, and one no index serves (match-all, `due:today`, a negation, the ready frontier's anti-joins) reads every item. Its hot callers (the ready frontier, the unplanned view) are tasks of their own",
+        why: "the query engine (`Query::evaluate`): a structural query is a filter over items, and one no index serves (match-all, `due:today`, a negation, `is:ready` over every kind) reads every item. The task frontier (`kind:task is:ready`) reads its own index under its own head, `SELECT i.id FROM items AS i`, which this fragment does not match, so a scan of it is never excused here",
     },
     // jkb-core/src/timeline.rs:599
     Allowed {
@@ -452,14 +452,6 @@ pub(crate) const SUITE: &[Allowed] = &[
         why: "the session listing's first page: an index walk in order, bounded by LIMIT ?; resumed pages are range seeks (the listing's plan test pins both)",
     },
     // Found when the audit began and not yet reviewed: each is a scan on a path that may be hot, and a task to fix.
-    // jkb-ingest/src/pipeline.rs:1094
-    Allowed {
-        op: "*",
-        fragment: "SELECT id FROM items WHERE uid = ?1 OR uid GLOB ?2 ORDER BY",
-        table: "items",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
     // jkb-core/src/operator_notice.rs:166
     Allowed {
         op: "*",

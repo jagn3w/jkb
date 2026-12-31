@@ -534,10 +534,11 @@ fn view(
 }
 
 /// `WITH RECURSIVE under(id) AS (…)`: every item contained, at any depth, under the containment
-/// children `$roots` selects. **The one walk** of what a step holds: [`step_tasks`] (behind a span's
-/// IMPLEMENTED and a plan's `archived`) runs it from one step, and [`UNPLANNED_SQL`] from every
-/// step, so what a plan counts as its work and what the unplanned read counts as homed cannot
-/// disagree.
+/// children `$roots` selects. **The walk** of what a step holds: [`step_tasks`] (behind a span's
+/// IMPLEMENTED and a plan's `archived`) runs it from one step. [`UNPLANNED_SQL`] asks the same
+/// question of one task from the other end (is a step among its containers?), and the proptest in
+/// `triage_tests` holds the two to one answer, so what a plan counts as its work and what the
+/// unplanned read counts as homed cannot disagree.
 ///
 /// It goes down through items of any kind. `tasks_under`, which lists a step's tasks, goes down
 /// through tasks only; the two differ only for a task under a non-task item under a step.
@@ -553,9 +554,9 @@ macro_rules! under_steps {
     };
 }
 
-/// The roots of the every-step walk: each item a plan step contains directly. One text, so
-/// [`UNPLANNED_SQL`] and the downward form of [`homes_tasks`] the proptest checks it against expand
-/// the same walk.
+/// The roots of the every-step walk: each item a plan step contains directly. The downward form of
+/// [`homes_tasks`] and of [`UNPLANNED_SQL`] the tests hold them to.
+#[cfg(test)]
 macro_rules! every_step_roots {
     () => {
         concat!(
@@ -567,14 +568,38 @@ macro_rules! every_step_roots {
 }
 
 /// *"Item `i` is an unplanned task"*: a task, not terminal, and contained at no depth under any
-/// plan step (by [`under_steps!`], the walk `archived` uses). A task under a plan directly, a
-/// design's one-off, and a task homed only by namespace (an inbox, a `.backlog`, a review's
-/// findings, a synced `tasks.md`) are all unplanned: where a task is placed plays no part.
+/// plan step. A task under a plan directly, a design's one-off, and a task homed only by namespace
+/// (an inbox, a `.backlog`, a review's findings, a synced `tasks.md`) are all unplanned: where a
+/// task is placed plays no part.
+///
+/// It walks **up** from each unfinished task, one containment row per level (`child_item_id` is
+/// containment's primary key), to see whether a plan step is among its containers. Before, it
+/// walked down from every step, reading every item any plan has ever held, finished work included,
+/// on every evaluation: work that grew with history, for an answer about the open tasks. A finished
+/// task now costs one entry of the covering kind index the status filter reads. Measured on 4,000
+/// tasks under a step, 800 of them unfinished, beside 20,000 chunks (release build), `is:unplanned` took
+/// 3.7 ms and 134,443 VM steps that way, 0.75 ms and 47,223 this way. `UNION` rather than
+/// `UNION ALL` ends the walk on a corrupted cycle, so it reaches exactly the containers the
+/// downward walk would ([`UNPLANNED_DOWNWARD_SQL`] is the reference the tests hold it to).
 ///
 /// Binds **no parameter**, so it can sit among the query DSL's anonymous `?` bindings (a `?1` here
-/// would renumber every later one), and it is never NULL: `sql_not_terminal!` is NULL-safe and the
-/// walk yields only the non-null `child_item_id`. Behind both `is:unplanned` and [`unplanned`].
+/// would renumber every later one), and it is never NULL: `sql_not_terminal!` is NULL-safe and
+/// `NOT EXISTS` is never NULL. Behind both `is:unplanned` and [`unplanned`].
 pub(crate) const UNPLANNED_SQL: &str = concat!(
+    "(i.kind = 'task' AND ",
+    jkb_types::sql_not_terminal!("i.status"),
+    " AND NOT EXISTS (WITH RECURSIVE up(id) AS (",
+    "SELECT parent_item_id FROM containment WHERE child_item_id = i.id",
+    " UNION SELECT c.parent_item_id FROM containment c JOIN up u ON c.child_item_id = u.id)",
+    " SELECT 1 FROM up WHERE up.id IN (SELECT id FROM items WHERE kind = '",
+    step_kind!(),
+    "')))"
+);
+
+/// [`UNPLANNED_SQL`] as it was, walking down from every step: the reference its tests hold the
+/// upward walk to.
+#[cfg(test)]
+pub(crate) const UNPLANNED_DOWNWARD_SQL: &str = concat!(
     "(i.kind = 'task' AND ",
     jkb_types::sql_not_terminal!("i.status"),
     " AND i.id NOT IN (",
@@ -615,8 +640,8 @@ pub static UNPLANNED_PREDICATE: crate::extension::QueryPredicate =
 /// are the early refusals; `jkb undo` can get past both.)
 ///
 /// It walks **up** from `parent` — one indexed lookup per level, since `child_item_id` is
-/// containment's primary key — rather than down from every step as [`UNPLANNED_SQL`] does: the two
-/// ask the same question ("is a step a proper ancestor?") from opposite ends. Measured on a
+/// containment's primary key — rather than down from every step, as the unplanned read once did:
+/// the two ask the same question ("is a step a proper ancestor?") from opposite ends. Measured on a
 /// synthetic store the size of the real one (233 steps, 3,560 tasks all planned, release build), the
 /// downward walk cost 6.3 ms a call, over the 5 ms a write on the one writer thread may spend on it;
 /// this one cost 0.08 ms for a task three levels deep, being bounded by the parent's depth. The
@@ -648,8 +673,8 @@ pub fn homes_tasks(conn: &Connection, parent: ItemId) -> Result<bool> {
     Ok(step.is_some())
 }
 
-/// [`homes_tasks`] asked from the other end, by the every-step walk [`UNPLANNED_SQL`] runs: the
-/// oracle the proptest holds the upward walk to.
+/// [`homes_tasks`] asked from the other end, by the every-step walk [`UNPLANNED_DOWNWARD_SQL`]
+/// runs: the oracle the proptest holds the upward walks to.
 #[cfg(test)]
 pub(crate) const HOMES_TASKS_DOWNWARD_SQL: &str = concat!(
     under_steps!(every_step_roots!()),
@@ -2168,5 +2193,183 @@ mod bounded_read_tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// Every item's id that `pred` (over `i`) holds for, and that its negation holds for.
+    fn split(c: &Connection, pred: &str) -> (Vec<i64>, Vec<i64>) {
+        let ids = |sql: String| -> Vec<i64> {
+            c.prepare(&sql)
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        (
+            ids(format!(
+                "SELECT i.id FROM items i WHERE {pred} ORDER BY i.id"
+            )),
+            ids(format!(
+                "SELECT i.id FROM items i WHERE NOT {pred} ORDER BY i.id"
+            )),
+        )
+    }
+
+    /// **The upward walk answers as the downward one did**: over the fixture's planned, loose and
+    /// finished tasks, subtasks, findings and chunks, plus a task under a note under a step, a task
+    /// under a plan directly, and two tasks containing each other (a corrupted cycle, which must
+    /// end and count as unplanned), the unplanned predicate and its negation hold for exactly the
+    /// items the every-step walk's did.
+    #[test]
+    fn the_unplanned_walk_answers_as_the_every_step_walk_did() {
+        let (db, _) = fixture();
+        db.write_txn("t", |c, m| {
+            let step = c.query_row(
+                "SELECT id FROM items WHERE kind = 'plan_step' LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?;
+            let plan = c.query_row(
+                "SELECT id FROM items WHERE kind = 'exec_plan' LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?;
+            let raw = |uid: &str, kind: &str, status: Option<&str>| -> crate::Result<ItemId> {
+                c.execute(
+                    "INSERT INTO items (uid, kind, status) VALUES (?1, ?2, ?3)",
+                    params![uid, kind, status],
+                )?;
+                Ok(ItemId::new(c.last_insert_rowid()))
+            };
+            let note = raw("note:under-step", "note", None)?;
+            let under_note = raw("task:under-note", "task", Some("open"))?;
+            let under_plan = raw("task:under-plan", "task", Some("open"))?;
+            let (a, b) = (
+                raw("task:cycle-a", "task", Some("open"))?,
+                raw("task:cycle-b", "task", Some("in_progress"))?,
+            );
+            containment::contain(c, m, note, ItemId::new(step), 0)?;
+            containment::contain(c, m, under_note, note, 0)?;
+            containment::contain(c, m, under_plan, ItemId::new(plan), 0)?;
+            for (child, parent) in [(a, b), (b, a)] {
+                c.execute(
+                    "INSERT INTO containment (child_item_id, parent_item_id) VALUES (?1, ?2)",
+                    params![child.get(), parent.get()],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.read(|c| {
+            let (planless, rest) = split(c, UNPLANNED_SQL);
+            assert_eq!(
+                (planless.clone(), rest),
+                split(c, super::UNPLANNED_DOWNWARD_SQL)
+            );
+            let uids: Vec<String> = planless
+                .iter()
+                .map(|id| {
+                    c.query_row("SELECT uid FROM items WHERE id = ?1", [id], |r| r.get(0))
+                        .unwrap()
+                })
+                .collect();
+            for uid in [
+                "task:under-plan",
+                "task:cycle-a",
+                "task:cycle-b",
+                "task:loose-0",
+            ] {
+                assert!(uids.contains(&uid.to_owned()), "{uid} in {uids:?}");
+            }
+            for uid in ["task:under-note", "task:planned", "task:planned-sub"] {
+                assert!(!uids.contains(&uid.to_owned()), "{uid} in {uids:?}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A store with one step holding `planned` finished tasks and three open ones, and two open
+    /// tasks under no step.
+    fn history(path: &std::path::Path, planned: usize) {
+        let db = Db::open(path).unwrap();
+        db.write_txn("t", move |c, m| {
+            ns::ensure(c, m, "repos/app")?;
+            let d = design::create(c, m, "app", "D", "Body.", &Author::operator())?.uid;
+            let p = super::create(c, m, &d, "P", &["s".to_owned()])?;
+            let step = crate::item::id_for_uid(c, &p.steps[0].uid)?.unwrap();
+            for i in 0..planned + 5 {
+                let uid = format!("task:t{i}");
+                let id = task::create(c, m, &NewTask::new(uid.clone(), uid, Under::Parent(step)))?;
+                if i < planned {
+                    task::set_status(c, m, id, TaskStatus::Done)?;
+                } else if i >= planned + 3 {
+                    containment::uncontain(c, m, id)?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// **The plan pin, and its cost**: the unplanned read searches containment by its key, a level
+    /// at a time up from each unfinished task, and walks no step's whole content. A finished task
+    /// costs it one entry of the covering kind index it filters by status, never a walk: on four
+    /// times the finished work under the step it does at most a few steps more per task added, and
+    /// a small part of what the every-step walk, which read every item the step held, grew by.
+    #[test]
+    fn the_unplanned_walk_is_keyed_and_does_not_walk_finished_work() {
+        const ADDED: i64 = 180;
+        let dir = tempfile::tempdir().unwrap();
+        let (base, grown) = (dir.path().join("base.db"), dir.path().join("grown.db"));
+        history(&base, 60);
+        history(&grown, 60 + 180);
+        let work = |path: &std::path::Path, sql: &'static str| -> i64 {
+            crate::plan_audit::steps(path, move |c| {
+                let n: i64 = c
+                    .query_row(
+                        &format!("SELECT count(*) FROM items i WHERE {sql}"),
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(n, 2, "the two tasks under no step");
+            })
+            .values()
+            .sum()
+        };
+        let new = work(&grown, UNPLANNED_SQL) - work(&base, UNPLANNED_SQL);
+        let old = work(&grown, super::UNPLANNED_DOWNWARD_SQL)
+            - work(&base, super::UNPLANNED_DOWNWARD_SQL);
+        assert!(
+            new <= ADDED * 6,
+            "the walk grew by {new} VM steps for {ADDED} finished tasks"
+        );
+        assert!(
+            old >= new * 4,
+            "the every-step walk grew by {old}, this one by {new}: the fixture proves nothing"
+        );
+        let db = Db::open(&base).unwrap();
+        let plan = db
+            .read(|c| {
+                Ok(plan_lines(
+                    c,
+                    &format!("SELECT count(*) FROM items i WHERE {UNPLANNED_SQL}"),
+                ))
+            })
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|l| l == "SEARCH containment USING INTEGER PRIMARY KEY (rowid=?)"),
+            "the walk's first level: {plan:#?}"
+        );
+        assert!(
+            plan.iter().all(|l| !l.contains("MATERIALIZE")
+                && !l.contains("idx_containment_parent")
+                && !l.starts_with("SCAN containment")
+                && !l.starts_with("SCAN c ")
+                && !l.starts_with("SCAN i")),
+            "the walk reads a step's content, or a table whole: {plan:#?}"
+        );
     }
 }

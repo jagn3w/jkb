@@ -1365,17 +1365,27 @@ pub fn ready_ids(conn: &Connection, query: Query, limit: Option<usize>) -> Resul
     }
     .evaluate(conn)?;
     let limit = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
-    let sql = format!(
-        "SELECT id FROM items WHERE id IN (SELECT value FROM json_each(?1))
-         ORDER BY {READY_ORDER} LIMIT ?2"
-    );
-    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut stmt = conn.prepare_cached(&ready_order_sql())?;
     let rows = stmt
         .query_map(params![ids_json(&ids), limit], |row| {
             Ok(ItemId::new(row.get(0)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+/// [`ready_ids`]'s ordering statement: the frontier's ids `?1`, in [`READY_ORDER`], at most `?2`.
+/// Read from the frontier's own index (`idx_items_ready`, V068), which holds the priority and due
+/// date it orders by, so ordering the frontier reads no task's row. Every id it is given is one
+/// [`crate::query::Query::evaluate`] just read from that index; one a writer claimed or finished
+/// between the two statements is left out, which is the answer a moment later.
+fn ready_order_sql() -> String {
+    format!(
+        "{} WHERE {} AND i.id IN (SELECT value FROM json_each(?1))
+         ORDER BY {READY_ORDER} LIMIT ?2",
+        crate::query::SELECT_TASK_FRONTIER,
+        crate::query::TASK_FRONTIER_ROWS,
+    )
 }
 
 /// The parsed result of the quick-add DSL. Placements/tags/deps preserve their order
@@ -2495,3 +2505,7 @@ mod cap_tests;
 #[cfg(test)]
 #[path = "task_home_repo_tests.rs"]
 mod home_repo_tests;
+
+#[cfg(test)]
+#[path = "task_frontier_tests.rs"]
+mod frontier_tests;

@@ -36,6 +36,26 @@ pub fn prefix_glob(prefix: &str, sep: char) -> String {
     out
 }
 
+/// The half-open range `[lo, hi)` holding exactly the strings that begin with `prefix` followed by
+/// `sep`: what [`prefix_glob`] matches, as two bounds an index on the column can seek. Bind them to
+/// `col >= ? AND col < ?`. A `GLOB` with a bound pattern plans as a scan of the whole table (the
+/// planner cannot see a parameter's leading literal), where the range is a search of the column's
+/// index, so a prefix match on an indexed column takes this.
+///
+/// `lo` is `<prefix><sep>`, `hi` is `<prefix>` and the character after `sep`: a string in between
+/// shares `prefix` byte for byte and has `sep` next. The bounds compare as the column's collation
+/// does, so they equal [`prefix_glob`]'s case-exact match only on a `BINARY` column (every uid, uri
+/// and path jkb matches is one). `sep` is ASCII below DEL, so the character after it is ASCII too.
+#[must_use]
+pub fn prefix_range(prefix: &str, sep: char) -> (String, String) {
+    debug_assert!(
+        sep.is_ascii() && sep != '\x7f',
+        "separator {sep:?} is not ASCII below DEL"
+    );
+    let next = char::from_u32(u32::from(sep) + 1).unwrap_or(char::MAX);
+    (format!("{prefix}{sep}"), format!("{prefix}{next}"))
+}
+
 /// Escape `*`, `?` and `[` so a value matches literally inside a `GLOB` pattern, by wrapping each
 /// in a one-character class (`[*]`, `[?]`, `[[]`). A `]` outside a class is already literal, and
 /// `GLOB` has no escape character, so nothing else needs it.
@@ -81,7 +101,7 @@ pub fn json_strings(values: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{glob_escape, prefix_glob, subtree_glob};
+    use super::{glob_escape, prefix_glob, prefix_range, subtree_glob};
 
     /// Every list query takes more ids than `SQLite`'s 32,766-variable limit — the ids need not exist;
     /// a placeholder per id refused the statement before it looked.
@@ -231,5 +251,40 @@ mod tests {
         );
         assert_eq!(subtree_glob("plain/path"), "plain/path/*");
         assert_eq!(prefix_glob("b3:abc", ':'), "b3:abc:*");
+    }
+
+    proptest::proptest! {
+        /// [`prefix_range`] holds exactly what [`prefix_glob`] matches, against real `SQLite`'s
+        /// `BINARY` comparison: over prefixes and candidates drawn from the separator, its
+        /// neighbours, the `GLOB` metacharacters, both cases and a multi-byte character, so the
+        /// candidates share prefixes, stop at the separator and run past it.
+        #[test]
+        fn a_prefix_range_holds_what_the_prefix_glob_matches(
+            prefix in "[:;9aA*?\\[\\]\u{e9}]{0,4}",
+            tails in proptest::collection::vec("[:;9aA*?\\[\\]\u{e9}]{0,4}", 1..12),
+        ) {
+            let candidates: Vec<String> = tails
+                .iter()
+                .flat_map(|t| [format!("{prefix}{t}"), t.clone(), format!("{prefix}:{t}")])
+                .collect();
+            let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            let (lo, hi) = prefix_range(&prefix, ':');
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            let mut ranged = Vec::new();
+            for c in &refs {
+                if conn
+                    .query_row("SELECT ?1 >= ?2 AND ?1 < ?3", rusqlite::params![c, lo, hi], |r| {
+                        r.get::<_, bool>(0)
+                    })
+                    .unwrap()
+                {
+                    ranged.push((*c).to_owned());
+                }
+            }
+            proptest::prop_assert_eq!(
+                ranged,
+                matching("?1 GLOB ?2", &prefix_glob(&prefix, ':'), &refs)
+            );
+        }
     }
 }
