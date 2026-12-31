@@ -1587,22 +1587,30 @@ fn ingests_have_their_own_permits() {
 /// A response body keeps its request's permit until it is written, and a client that never reads it
 /// keeps that permit only until the write deadline closes the connection — not until the daemon
 /// restarts, which is what a body holding a permit meant before there was a deadline.
+///
+/// Every wait here is on the event it means, bounded only by [`HANG`] against a hung daemon: in a
+/// debug build the 16 MiB answer costs over a second of CPU before its head is written, and a
+/// wall-clock bound on that failed under the merge queue's load.
 #[test]
 fn an_unread_answer_holds_its_permit_until_the_write_deadline() {
-    use std::io::Write as _;
+    use std::io::{BufRead as _, Read as _, Write as _};
+    /// Reached only by a daemon that never does what is awaited.
+    const HANG: Duration = Duration::from_mins(2);
     let f = Fixture::with(|cfg| {
         cfg.max_reads = 1;
-        cfg.write_stall = Duration::from_secs(3);
+        cfg.write_stall = Duration::from_secs(5);
     });
+    let handle = f.handle.as_ref().unwrap();
     // `kb.cat` answers with the whole body, unbudgeted: far more than any socket buffer holds.
-    f.db.write_txn("t", |c, m| {
+    let size = 16 * 1024 * 1024;
+    f.db.write_txn("t", move |c, m| {
         jkb_core::item::upsert(
             c,
             m,
             &jkb_core::item::NewItem {
                 uid: "doc:big".into(),
                 kind: "note".into(),
-                content: Some("x".repeat(16 * 1024 * 1024)),
+                content: Some("x".repeat(size)),
                 content_hash: None,
                 mime: None,
             },
@@ -1622,53 +1630,69 @@ fn an_unread_answer_holds_its_permit_until_the_write_deadline() {
     )
     .unwrap();
     // Read only the head: it is written after the call returned, so what holds the permit from here is
-    // the unwritten body rather than the read still running. Then never read again.
-    {
-        use std::io::BufRead as _;
-        let reader = stalled.try_clone().unwrap();
-        reader
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut head = std::io::BufReader::new(reader);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let read = head
-                .read_line(&mut line)
-                .expect("the response head arrives within 10 s");
-            assert_ne!(read, 0, "the daemon closed the connection before its head");
-            if line == "\r\n" {
-                break;
+    // the unwritten body rather than the read still running. Then read nothing until the permit is free.
+    stalled.set_read_timeout(Some(HANG)).unwrap();
+    let mut head = std::io::BufReader::new(stalled);
+    let mut length = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = head
+            .read_line(&mut line)
+            .expect("the daemon never wrote the response head");
+        assert_ne!(read, 0, "the daemon closed the connection before its head");
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = Some(value.trim().parse::<usize>().unwrap());
             }
         }
     }
+    let length = length.expect("the answer states its length");
+    assert!(length > size, "the answer carries the whole body: {length}");
+    // Long enough for an answer that dropped its permit before writing a byte (the whole body taken as
+    // one frame) to show it; the check itself is no round trip, so it cannot race the deadline.
     std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        handle.reads_running(),
+        1,
+        "the unwritten answer still holds the one read permit"
+    );
 
-    let c = f.client();
-    let ls = || {
-        c.call(Request::KbLs {
+    let started = Instant::now();
+    while handle.reads_running() != 0 {
+        assert!(
+            started.elapsed() < HANG,
+            "the write deadline never freed the permit"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // What freed it is the deadline closing the connection mid-answer: nothing read the body, so
+    // nothing else could have finished it.
+    let mut received = head.buffer().len();
+    let mut stalled = head.into_inner();
+    let mut chunk = vec![0; 1 << 16];
+    loop {
+        match stalled.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => received += n,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(e) => panic!("the daemon never closed the stalled connection: {e:?}"),
+        }
+    }
+    assert!(
+        received < length,
+        "the connection closed mid-answer: {received} of {length} bytes"
+    );
+    f.client()
+        .call(Request::KbLs {
             path: None,
             all: false,
             recursive: false,
         })
-    };
-    let refused = ls().unwrap_err();
-    assert_eq!(
-        refused.code,
-        ErrorCode::Busy,
-        "the unwritten answer still holds the one read permit: {refused:?}"
-    );
-    let started = Instant::now();
-    loop {
-        match ls() {
-            Ok(_) => break,
-            Err(e) if e.code == ErrorCode::Busy && started.elapsed() < Duration::from_secs(10) => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => panic!("after {:?}: {e:?}", started.elapsed()),
-        }
-    }
-    drop(stalled);
+        .expect("a read is served once the permit is free");
 }
 
 /// Roles over the wire (design D52.3): a role token and a harness ticket reach the daemon as the

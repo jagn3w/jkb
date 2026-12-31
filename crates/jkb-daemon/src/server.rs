@@ -219,6 +219,8 @@ pub struct Handle {
     waiting: Option<Arc<AtomicUsize>>,
     /// The ingest budget and its size, for [`Handle::ingests_running`].
     ingests: Option<(Arc<Semaphore>, usize)>,
+    /// The agent-read permits and their count, for [`Handle::reads_running`].
+    reads: Option<(Arc<Semaphore>, usize)>,
     /// The daemon's state, for [`Handle::read_lanes`].
     state: Weak<State>,
 }
@@ -282,6 +284,15 @@ impl Handle {
     #[must_use]
     pub fn ingests_running(&self) -> usize {
         self.ingests
+            .as_ref()
+            .map_or(0, |(budget, size)| size - budget.available_permits())
+    }
+
+    /// How many agent-read permits are held now ([`ServeConfig::max_reads`]) — by a read still
+    /// running or by an answer not yet written — for tests, as [`Handle::keyed_in_progress`].
+    #[must_use]
+    pub fn reads_running(&self) -> usize {
+        self.reads
             .as_ref()
             .map_or(0, |(budget, size)| size - budget.available_permits())
     }
@@ -651,6 +662,7 @@ fn start(source: Source, cfg: &ServeConfig) -> Result<Handle, ServeError> {
     )));
     let waiting = Arc::new(AtomicUsize::new(0));
     let ingests = Arc::new(Semaphore::new(cfg.max_ingests));
+    let reads = Arc::new(Semaphore::new(cfg.max_reads));
     let state = Arc::new(State {
         serving: Mutex::new(serving),
         opener,
@@ -659,7 +671,7 @@ fn start(source: Source, cfg: &ServeConfig) -> Result<Handle, ServeError> {
         token,
         ops: Arc::new(Semaphore::new(cfg.max_ops)),
         polls: Arc::new(Semaphore::new(cfg.max_polls)),
-        reads: Arc::new(Semaphore::new(cfg.max_reads)),
+        reads: Arc::clone(&reads),
         lane_reads: [(); 3].map(|()| Arc::new(Semaphore::new(cfg.max_lane_reads))),
         time_budgets: cfg.time_budgets,
         ingests: Arc::clone(&ingests),
@@ -727,6 +739,7 @@ fn start(source: Source, cfg: &ServeConfig) -> Result<Handle, ServeError> {
         idem: Some(idem),
         waiting: Some(waiting),
         ingests: Some((ingests, cfg.max_ingests)),
+        reads: Some((reads, cfg.max_reads)),
         state: weak_state,
         addr,
         stop: Some(stop_tx),
@@ -2277,6 +2290,7 @@ mod tests {
             idem: None,
             waiting: None,
             ingests: None,
+            reads: None,
             state: std::sync::Weak::new(),
             addr: "127.0.0.1:1".parse().unwrap(),
             stop: Some(stop),
