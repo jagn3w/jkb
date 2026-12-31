@@ -353,6 +353,40 @@ fn a_step_never_begins_before_approval_out_of_order_or_after_a_failed_predecesso
     ));
 }
 
+/// A begin or refuse on a step of a chain still pending comes only from a client older than chains,
+/// so its refusal says to update the app; a declined chain's step is refused with no such hint,
+/// since a chain-aware client reaches that through a race.
+#[test]
+fn a_pending_chain_s_step_is_refused_with_the_update_hint_and_only_then() {
+    let db = Db::open_in_memory().unwrap();
+    let c = file(&db, &three(), T0);
+    let e = try_begin(&db, c.steps[0].id, Some(pin(1)), T0 + 1).unwrap_err();
+    let text = e.to_string();
+    assert!(is_stale(&e), "{e}");
+    assert!(text.contains("not approved"), "{e}");
+    assert!(text.contains("Update from main"), "{e}");
+    assert!(text.contains(&c.wire_id()), "{e}");
+
+    let first = c.steps[0].id;
+    let e = db
+        .write_txn("t", move |cn, m| {
+            refuse(cn, m, first, RefuseReason::AuditRefused, T0 + 2)
+        })
+        .unwrap_err();
+    assert!(is_stale(&e), "{e}");
+    assert!(e.to_string().contains("not approved"), "{e}");
+    assert!(e.to_string().contains("Update from main"), "{e}");
+    assert_eq!(states(&chain(&db, c.id)), vec![ExecState::Pending; 3]);
+
+    let id = c.id;
+    db.write_txn("t", move |cn, m| decline(cn, m, id, "no", T0 + 3))
+        .unwrap();
+    let e = try_begin(&db, c.steps[0].id, Some(pin(1)), T0 + 4).unwrap_err();
+    assert!(is_stale(&e), "{e}");
+    assert!(e.to_string().contains("declined"), "{e}");
+    assert!(!e.to_string().contains("Update from main"), "{e}");
+}
+
 #[test]
 fn every_step_exiting_0_finishes_the_chain_and_it_is_delivered_once() {
     let db = Db::open_in_memory().unwrap();
