@@ -191,7 +191,7 @@ const CROSS_READS: &[CrossRead] = &[
     },
     CrossRead {
         file: "trace/fold.rs",
-        item: "run_requests",
+        item: "run_requests_sql",
         tables: &["exec_requests"],
         indexes: &[],
         why: "the trace's run-request spans",

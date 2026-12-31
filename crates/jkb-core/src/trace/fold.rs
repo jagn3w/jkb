@@ -354,25 +354,56 @@ pub enum RunFilter<'a> {
     Pending,
 }
 
+impl RunFilter<'_> {
+    /// The `WHERE` clause of [`run_requests`] for this filter, which binds `?1`, and its value. A
+    /// task's and a session's search their indexes (`idx_exec_requests_task`,
+    /// `exec_requests_session`), and a window searches `idx_exec_requests_created` (exec migration
+    /// V4) in the read's order. The pending ones walk `exec_requests_pending`, the partial index of
+    /// the pending rows alone: a request expires unanswered within a day, so that walk reads what is
+    /// waiting, never the ledger.
+    fn clause(self) -> (&'static str, rusqlite::types::Value) {
+        match self {
+            RunFilter::Task(id) => ("e.task_id = ?1", id.into()),
+            RunFilter::Session(s) => ("e.session = ?1", s.to_owned().into()),
+            RunFilter::Since(ms) => ("e.created_at >= ?1", ms.into()),
+            RunFilter::Pending => (
+                "e.state = 'pending' AND ?1 IS NULL",
+                rusqlite::types::Value::Null,
+            ),
+        }
+    }
+
+    /// The `ORDER BY` of [`run_requests`] for this filter: time, then id. Only the window orders by
+    /// plain `e.created_at`, which `idx_exec_requests_created` gives; the others order by
+    /// `+e.created_at`, the same order but one no index gives, so each sorts the rows its own index
+    /// found. By plain `e.created_at` the pending read walked the whole window index instead, to skip
+    /// sorting a handful of rows.
+    fn order(self) -> &'static str {
+        match self {
+            RunFilter::Since(_) => "e.created_at, e.id",
+            _ => "+e.created_at, e.id",
+        }
+    }
+}
+
+/// The statement [`run_requests`] runs for `filter`.
+pub(crate) fn run_requests_sql(filter: RunFilter<'_>) -> String {
+    format!(
+        "SELECT e.id, e.session, e.agent_type, i.uid, e.state, e.created_at, e.started_at, e.ended_at
+           FROM exec_requests e LEFT JOIN items i ON i.id = e.task_id
+          WHERE {clause} ORDER BY {order}",
+        clause = filter.clause().0,
+        order = filter.order()
+    )
+}
+
 /// Run requests, oldest first.
 ///
 /// # Errors
 /// A database error.
 pub fn run_requests(conn: &Connection, filter: RunFilter<'_>) -> Result<Vec<RunRequestSpan>> {
-    let (clause, bound): (&str, rusqlite::types::Value) = match filter {
-        RunFilter::Task(id) => ("e.task_id = ?1", id.into()),
-        RunFilter::Session(s) => ("e.session = ?1", s.to_owned().into()),
-        RunFilter::Since(ms) => ("e.created_at >= ?1", ms.into()),
-        RunFilter::Pending => (
-            "e.state = 'pending' AND ?1 IS NULL",
-            rusqlite::types::Value::Null,
-        ),
-    };
-    let sql = format!(
-        "SELECT e.id, e.session, e.agent_type, i.uid, e.state, e.created_at, e.started_at, e.ended_at
-           FROM exec_requests e LEFT JOIN items i ON i.id = e.task_id
-          WHERE {clause} ORDER BY e.created_at, e.id"
-    );
+    let bound = filter.clause().1;
+    let sql = run_requests_sql(filter);
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt
         .query_map([bound], |r| {

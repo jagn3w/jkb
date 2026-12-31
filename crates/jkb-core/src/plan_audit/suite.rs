@@ -122,6 +122,14 @@ pub(crate) const SUITE: &[Allowed] = &[
         rule: Rule::Scan,
         why: "Activity::read: every session's newest run request, a whole-history group-by read once a summary (not once a card); bounding it to the named sessions is deferred until the op log shows it matters",
     },
+    // jkb-core/src/trace/fold.rs `RunFilter::clause`
+    Allowed {
+        op: "*",
+        fragment: "e.state = 'pending' AND ?1 IS NULL",
+        table: "exec_requests",
+        rule: Rule::Scan,
+        why: "the pending run requests (`trace.status`): a walk of `exec_requests_pending`, the partial index of pending rows alone, which expire unanswered within a day; bounded by what is waiting, never the ledger",
+    },
     // jkb-index/src/vector.rs:36
     Allowed {
         op: "*",
@@ -444,30 +452,6 @@ pub(crate) const SUITE: &[Allowed] = &[
         why: "the session listing's first page: an index walk in order, bounded by LIMIT ?; resumed pages are range seeks (the listing's plan test pins both)",
     },
     // Found when the audit began and not yet reviewed: each is a scan on a path that may be hot, and a task to fix.
-    // jkb-core/src/exec/land.rs:357
-    Allowed {
-        op: "*",
-        fragment: "SELECT id FROM exec_requests WHERE kind = 'land' AND state = 'pending'",
-        table: "exec_requests",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/exec/land.rs:185
-    Allowed {
-        op: "*",
-        fragment: "SELECT id FROM exec_requests WHERE kind = 'land' AND state = 'running'",
-        table: "exec_requests",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/timeline.rs:1027
-    Allowed {
-        op: "*",
-        fragment: "FROM exec_requests e LEFT JOIN items i ON i.id = e.task_id",
-        table: "exec_requests",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
     // jkb-ingest/src/pipeline.rs:1094
     Allowed {
         op: "*",
@@ -482,14 +466,6 @@ pub(crate) const SUITE: &[Allowed] = &[
         fragment: "ORDER BY session LIMIT ?1",
         table: "claude_sessions", // harness-leak: the session registry the allowance names
         rule: Rule::RegistryScan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/work_floor.rs:617
-    Allowed {
-        op: "*",
-        fragment: "SELECT land FROM exec_requests WHERE kind = 'land'",
-        table: "exec_requests",
-        rule: Rule::Scan,
         why: "baseline, unreviewed",
     },
     // jkb-core/src/work_floor.rs:641

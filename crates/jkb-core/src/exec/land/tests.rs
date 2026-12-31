@@ -613,3 +613,186 @@ fn a_poll_with_a_malformed_boot_is_refused() {
     }
     assert_eq!(count(&db, "SELECT count(*) FROM land_runner_polls"), 0);
 }
+
+// ---- The landing reads' plans -------------------------------------------------------------------
+
+/// Every landing read that once scanned the request ledger (or walked an index of it row by row),
+/// which now searches `idx_exec_requests_land_state` (exec migration V4).
+fn land_reads() -> [(&'static str, &'static str); 4] {
+    [
+        ("the pending landings", super::PENDING_SQL),
+        ("the running landing", super::RUNNING_SQL),
+        ("the landings to recover", super::RECOVER_SQL),
+        ("the Work floor's landings", crate::work_floor::LANDINGS_SQL),
+    ]
+}
+
+/// The index the landing reads search, dropped to read them as they planned before it.
+const DROP_LAND_INDEX: &str = "DROP INDEX idx_exec_requests_land_state;";
+
+/// A plan line reading the request ledger row by row: a `SCAN` of it not through a covering index.
+fn scans_the_ledger(line: &str) -> bool {
+    (line == "SCAN exec_requests" || line.starts_with("SCAN exec_requests "))
+        && !line.contains("COVERING INDEX")
+}
+
+/// **The plan pins** of the landing reads: each searches `idx_exec_requests_land_state` and none
+/// scans the ledger; with the index dropped, each scans it (the pending poll the whole table, the
+/// others an index of running or open rows, row by row), so the pins can fail.
+#[test]
+fn the_landing_reads_search_their_index_and_scan_without_it() {
+    let db = Db::open_in_memory().unwrap();
+    let (with, without) = db
+        .read(|c| {
+            let plan = |sql: &str| crate::tracer::plan_lines(c, sql).unwrap();
+            let with: Vec<_> = land_reads()
+                .into_iter()
+                .map(|(what, sql)| (what, plan(sql)))
+                .collect();
+            c.execute_batch(DROP_LAND_INDEX)?;
+            let without: Vec<_> = land_reads()
+                .into_iter()
+                .map(|(what, sql)| (what, plan(sql)))
+                .collect();
+            Ok((with, without))
+        })
+        .unwrap();
+    for (what, plan) in &with {
+        assert!(
+            plan.iter()
+                .any(|l| l.starts_with("SEARCH exec_requests USING")
+                    && l.contains("idx_exec_requests_land_state (state=?)")),
+            "{what} does not search idx_exec_requests_land_state: {plan:#?}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|l| scans_the_ledger(l) || l.contains("TEMP B-TREE")),
+            "{what} scans the ledger or sorts: {plan:#?}"
+        );
+    }
+    for (what, plan) in &without {
+        assert!(
+            plan.iter().any(|l| scans_the_ledger(l)),
+            "{what} does not scan without its index, so its pin proves nothing: {plan:#?}"
+        );
+    }
+}
+
+/// A store of mixed run requests and landings, every state of each, landings on runners of two
+/// hosts and run requests on runners named like a land runner, written as rows (no op makes most
+/// of these mixes at will). Ids interleave the kinds, so an order or a limit that strays shows.
+fn mixed_landings() -> Db {
+    let db = Db::open_in_memory().unwrap();
+    db.read(|c| {
+        let states = [
+            "pending", "running", "finished", "declined", "refused", "expired",
+        ];
+        for n in 1..=72_i64 {
+            let state = states[usize::try_from(n % 6).unwrap()];
+            let land = n % 4 != 0;
+            let started = matches!(state, "running" | "finished").then_some(T0 + n);
+            let runner = started.map(|_| {
+                format!("{}{}#b{}", super::RUNNER_PREFIX, ["a", "b"][usize::try_from(n / 6 % 2).unwrap()], n % 4)
+            });
+            let ended = matches!(state, "finished" | "refused" | "declined" | "expired")
+                .then_some(T0 + 2 * n);
+            let outcome = (state == "finished").then_some("exited");
+            let exit = (state == "finished").then_some(0);
+            let refuse = (state == "refused").then_some("tree_changed");
+            // One open landing per repository: every landing gets its own.
+            let body = land.then(|| {
+                serde_json::json!({
+                    "repo": format!("repo-{n}"),
+                    "branch": "swarm-task/x",
+                    "onto": "staging",
+                    "tasks": [{"uid": format!("task:{n}"), "strategy": "autonomous"}],
+                })
+                .to_string()
+            });
+            c.execute(
+                "INSERT INTO exec_requests (id, created_at, expires_at, session, role, target, dir, \
+                     dir_side, argv, reason, timeout_ms, state, refuse_reason, runner, started_at, \
+                     ended_at, exit_status, outcome, kind, land) \
+                 VALUES (?1, ?2, ?2 + 1, 's1', 'coordinator', 'container', '/w', 'container', \
+                         json_array(?1), 'r', 60000, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                rusqlite::params![
+                    n,
+                    T0 + n,
+                    state,
+                    refuse,
+                    runner,
+                    started,
+                    ended,
+                    exit,
+                    outcome,
+                    if land { "land" } else { "run" },
+                    body
+                ],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    db
+}
+
+/// Every landing read on `c`, under each of its parameters, as text: the Work floor's sorted, as it
+/// names no order (its rows go into a map by task).
+fn read_landings(c: &rusqlite::Connection) -> Vec<(String, Vec<String>)> {
+    use rusqlite::types::Value;
+    let mut out = Vec::new();
+    for (what, sql) in land_reads() {
+        let params: Vec<Vec<Value>> = match sql {
+            s if s == super::PENDING_SQL => [1, 3, 100].map(|l| vec![Value::Integer(l)]).to_vec(),
+            s if s == super::RECOVER_SQL => ["a", "b", "c"]
+                .map(|h| vec![Value::Text(format!("{}{h}#", super::RUNNER_PREFIX))])
+                .to_vec(),
+            _ => vec![vec![]],
+        };
+        for p in params {
+            let rows: Vec<String> = c
+                .prepare(sql)
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(p.clone()), |r| {
+                    let v: Value = r.get(0)?;
+                    Ok(format!("{v:?}"))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let mut rows: Vec<String> = rows;
+            if sql == crate::work_floor::LANDINGS_SQL {
+                rows.sort();
+            }
+            out.push((format!("{what} {p:?}"), rows));
+        }
+    }
+    out
+}
+
+/// **The landing reads answer as they did before their index**: on a store of mixed rows, under
+/// each limit and host, each reads exactly the rows, in the order, it read without
+/// `idx_exec_requests_land_state`.
+#[test]
+fn the_landing_reads_answer_as_before_their_index_on_mixed_rows() {
+    let db = mixed_landings();
+    let with = db.read(|c| Ok(read_landings(c))).unwrap();
+    // The reference reads scan, by design: the suite audit allows this label's scans.
+    let (before, _) = crate::activity::labelled(crate::plan_audit::suite::TABLE_DUMP, || {
+        db.read(|c| {
+            c.execute_batch(DROP_LAND_INDEX)?;
+            Ok(read_landings(c))
+        })
+        .unwrap()
+    });
+    assert_eq!(with, before);
+    for (what, rows) in &with {
+        if !what.contains(&format!("{}c#", super::RUNNER_PREFIX)) {
+            assert!(
+                !rows.is_empty(),
+                "{what} reads nothing, so it proves nothing"
+            );
+        }
+    }
+}

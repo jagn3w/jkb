@@ -609,14 +609,17 @@ fn pulses(
     Ok(out)
 }
 
+/// The landings queued or running, as their `land` objects ([`landings`]). It searches
+/// `idx_exec_requests_land_state` (exec migration V4), whose predicate `kind = 'land'` it repeats,
+/// once for each state.
+pub(crate) const LANDINGS_SQL: &str = "SELECT land FROM exec_requests WHERE kind = 'land' \
+       AND state IN ('pending', 'running') AND land IS NOT NULL";
+
 /// The tasks of the landings queued or running, by uid: their landing's repository, branch and
 /// target.
 fn landings(conn: &Connection) -> Result<HashMap<String, (String, String)>> {
     let rows: Vec<String> = conn
-        .prepare_cached(
-            "SELECT land FROM exec_requests WHERE kind = 'land' \
-               AND state IN ('pending', 'running') AND land IS NOT NULL",
-        )?
+        .prepare_cached(LANDINGS_SQL)?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut out = HashMap::new();
