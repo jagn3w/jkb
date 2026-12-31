@@ -3716,7 +3716,7 @@ read:x:CLAUDE.md read:x:crates/y/src/lib.rs read:x:docs/x.md read:x:ui/fixture.j
     # defined in one file and called from another (C). p17 is no refusal: a relative `../` path
     # `cargo test` resolves against the crate is a read, which must then be declared.
     for p in p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 \
-        p23 p24 p25 p26 p27; do
+        p23 p24 p25 p26 p27 p28 p29 p30 p31 p32 p33; do
         printf 'pub(crate) fn manifest_dir() -> std::path::PathBuf {\n    std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("set"))\n}\n' \
             | _plant22 "$refuse" "$p" lib.rs
     done
@@ -3817,9 +3817,18 @@ RS
     cat >>"$refuse/crates/p27/src/lib.rs" <<'RS'
 include!(FILE);
 RS
+    # Round 3's: a `../` literal naming the repository root or crates/ itself, a base a path is
+    # built from at run time (p28-p33). A bare `..` stays data (x's comparison above).
+    printf 'fn t() { std::env::set_current_dir(std::env::current_dir().unwrap().join("x")); cd("../.."); }\n' \
+        >>"$refuse/crates/p28/src/lib.rs"
+    printf 'fn t() { git(["-C", "../..", "ls-files"]); }\n' >>"$refuse/crates/p29/src/lib.rs"
+    printf 'fn t() { std::fs::read_dir("../../").unwrap(); }\n' >>"$refuse/crates/p30/src/lib.rs"
+    printf 'fn t() { walk("../../crates/"); }\n' >>"$refuse/crates/p31/src/lib.rs"
+    printf 'fn t() { walk("../../."); }\n' >>"$refuse/crates/p32/src/lib.rs"
+    printf 'fn t() { walk("../e1/../.."); }\n' >>"$refuse/crates/p33/src/lib.rs"
     _crate_reads "$refuse" "p06 p16" "" >"$found"
     for p in p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p18 p19 p20 p21 p24 p25 \
-        p26 p27; do
+        p26 p27 p28 p29 p30 p31 p32 p33; do
         grep -q "^refused"$'\t'"$p"$'\t' "$found" || bad="$bad $p"
     done
     for want in "p17 scripts/merge-queue.sh" "p22 scripts/x.rs" "p23 scripts/x"; do

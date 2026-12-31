@@ -30,12 +30,16 @@ other way; `repo_file` called with anything but a literal; an include*! of anyth
 or a concat! of literals; and any `../` literal that climbs above the repository root. A line whose
 `//` comment carries `fast-tier-inputs: <reason>` may build a `..` path from a base that is no
 crate's, never on a line naming a helper. Any other `../` literal is data, and is counted as a read
-of the path it names from the crate's directory, which `cargo test` makes the working directory.
+of the path it names from the crate's directory, which `cargo test` makes the working directory;
+one that names the repository root or crates/ itself (`"../.."`, `"../../crates/"`, `"../../."`)
+is refused unless its line is marked, since it is a base a path is built from out of sight.
 
 What this cannot see, and so does not claim: a path built from `std::env::current_dir()` (the
 crate's directory under `cargo test`), from `file!()`, or from `git rev-parse --show-toplevel`; an
-environment variable name built up at run time (`format!("{}_{}", "CARGO", "MANIFEST_DIR")`); and a
-climb taken in a later statement on a value an earlier one bound.
+environment variable name built up at run time (`format!("{}_{}", "CARGO", "MANIFEST_DIR")`); a
+bare `".."`, which stays data (it is every comparison against a parent component), so
+`std::fs::read_dir("..")` reaching the sibling crates is not seen; and a climb taken in a later
+statement on a value an earlier one bound.
 
 An exempt crate (operator-gated Rust that is not edited here) is read the older way: each `../`
 literal against its manifest directory (include_* against its file), and every literal naming a
@@ -87,6 +91,13 @@ def lex(src):
             while i < n and src[i] != '"':
                 if src[i] == "\\" and i + 1 < n:
                     nxt = src[i + 1]
+                    if nxt == "\n":
+                        # A continuation: the newline and the next line's leading whitespace
+                        # are not part of the value.
+                        i += 2
+                        while i < n and src[i] in " \t\r\n":
+                            i += 1
+                        continue
                     buf.append({"n": "\n", "t": "\t", "\\": "\\", '"': '"', "0": "\0"}.get(nxt, "\\" + nxt))
                     i += 2
                     continue
@@ -324,7 +335,8 @@ def scan_file(crate, path, code, lits, raw):
         if k in used or not (v == ".." or v.startswith("../")):
             continue
         before = code[max(0, m.start() - 40):m.start()]
-        if code.count("\n", 0, m.start()) in marked:
+        line = code.count("\n", 0, m.start())
+        if line in marked:
             pass
         elif re.search(r"(?:\.join|::new|::from|\.push|\.with_file_name|\.set_file_name)\s*\(\s*&?\s*$",
                      before):
@@ -339,6 +351,13 @@ def scan_file(crate, path, code, lits, raw):
         p = norm(crate.dir + "/" + v)
         if p is None:
             crate.refuse(rel, "the literal %r climbs above the repository root" % v)
+            continue
+        # One naming the root or crates/ itself is a base a path is built from at run time
+        # (`current_dir("../..")`, `git -C ../..`), which names no file a change could: refused,
+        # unless its line is marked. A bare `..` is the crates directory as data (a comparison).
+        if v != ".." and p in ("", "crates") and line not in marked:
+            crate.refuse(rel, "the literal %r names the repository root or crates/ itself, a base "
+                              "this cannot follow: read through repo_file()" % v)
             continue
         crate.add_read(p)
 
