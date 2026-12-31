@@ -53,6 +53,23 @@ export interface Approval extends ApprovalRef {
   readonly revisit: RevisitVerdict;
 }
 
+/**
+ * One design waiting on you (`jkb_core::workflow::approvals::WaitingDesign`): its next actor is you,
+ * by an operator-only toggle or because it touches one of your decisions.
+ */
+export interface WaitingDesign {
+  readonly task: ApprovalTask;
+  readonly repo: string | null;
+  /** When it was submitted: the move that last entered design review. */
+  readonly submitted_at: string;
+  /** Who submitted it: that move's principal. */
+  readonly submitted_by: string;
+  /** The Claude Code session that principal speaks for, when exactly one; else `null`. */
+  readonly session: string | null;
+  /** Why only you may decide it (jkb's `operator_only` kinds); empty when its strategy names only you. */
+  readonly operator_only: readonly string[];
+}
+
 /** What a Revisit did. */
 export interface Revisited {
   readonly outcome: "returned" | "change_task";
@@ -64,6 +81,11 @@ export interface Revisited {
 /** `workflow.approvals` for one session's approvals, newest first. */
 export function approvalsOp(session: string): { readonly op: "workflow.approvals"; readonly session: string } {
   return { op: "workflow.approvals", session };
+}
+
+/** `workflow.waiting`: every design waiting on you, in any session or none, newest submission first. */
+export function waitingOp(): { readonly op: "workflow.waiting" } {
+  return { op: "workflow.waiting" };
 }
 
 /** `workflow.revisit` of approval `row` of task `uid`, with the operator's note when one was written. */
@@ -155,6 +177,31 @@ export function decodeApprovals(o: Outcome<OpResponse>): Outcome<readonly Approv
   if (o.value.result !== "approvals" || !Array.isArray(list)) return bad;
   const out = list.map(approval);
   return out.some((a) => a === undefined) ? bad : { ok: true, value: out as Approval[] };
+}
+
+function waitingDesign(v: unknown): WaitingDesign | undefined {
+  if (!isObject(v) || !isString(v["submitted_at"]) || !isString(v["submitted_by"]) || !optString(v["repo"]) || !optString(v["session"])) return undefined;
+  const t = task(v["task"]);
+  const kinds = v["operator_only"] ?? [];
+  if (t === undefined || !Array.isArray(kinds) || !kinds.every(isString)) return undefined;
+  return {
+    task: t,
+    repo: nul(v["repo"]),
+    submitted_at: v["submitted_at"],
+    submitted_by: v["submitted_by"],
+    session: nul(v["session"]),
+    operator_only: kinds,
+  };
+}
+
+/** `workflow.waiting`'s answer. */
+export function decodeWaiting(o: Outcome<OpResponse>): Outcome<readonly WaitingDesign[]> {
+  if (!o.ok) return o;
+  const bad = failed<readonly WaitingDesign[]>("internal", "jkb serve did not answer with well-formed `designs`");
+  const list = o.value["designs"];
+  if (o.value.result !== "waiting" || !Array.isArray(list)) return bad;
+  const out = list.map(waitingDesign);
+  return out.some((d) => d === undefined) ? bad : { ok: true, value: out as WaitingDesign[] };
 }
 
 /** `workflow.revisit`'s answer. */

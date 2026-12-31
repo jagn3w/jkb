@@ -480,17 +480,42 @@ export function phaseBar(phases: readonly string[] | undefined, phase: string | 
  * (`implement`) that no running subagent is bound to (to it, or to its group's lead) is "approved,
  * not started", never "implementing" like one being built — whether or not the coordinator holds its
  * claim: the coordinator's own claim is not an implementer (review round 1, 2026-12-17). One awaiting
- * design approval says whose it waits on, from its strategy's `approves_design` toggle (you alone, or
- * a role besides you). Any other phase is `phaseWords`'.
+ * design approval says whose it waits on: yours alone when `decisionOf` says it waits on you (the
+ * rule the right slot and the rail read, so a row and the rail cannot disagree), else the roles its
+ * `approves_design` toggle names besides you, from the toggles in effect. Any other phase is
+ * `phaseWords`'.
  */
-export function rowPhaseWords(hold: Pick<Hold, "phase" | "status" | "strategy">, building: boolean): string {
+export function rowPhaseWords(hold: Pick<Hold, "phase" | "status" | "strategy"> & Partial<Pick<Hold, "grant" | "operator_only">>, building: boolean): string {
   if (hold.phase === "implement" && !building) return NOT_STARTED;
   if (hold.phase === "design_review" && hold.strategy !== null) {
-    const roles = hold.strategy.toggles.find((t) => t.name === "approves_design")?.roles ?? [];
+    if (decisionOf(hold)?.key === "approve_design") return "awaiting your design approval";
+    const roles = togglesInEffect(hold).find((t) => t.name === "approves_design")?.roles ?? [];
     const others = roles.filter((r) => r !== "operator");
-    if (roles.length > 0) return others.length === 0 ? "awaiting your design approval" : `awaiting design approval: ${others.join(" or ")} or you`;
+    if (others.length > 0) return `awaiting design approval: ${others.join(" or ")} or you`;
   }
   return phaseWords(hold.phase, hold.status);
+}
+
+/**
+ * The toggles in effect for a hold: where the session's strategy applies, the task's own widened by
+ * it (jkb's per-task answer); else the task's own. Empty for a task whose strategy cannot be read.
+ */
+function togglesInEffect(hold: Pick<Hold, "strategy"> & Partial<Pick<Hold, "grant">>): readonly ToggleFacts[] {
+  return hold.grant?.applies === true ? hold.grant.toggles : (hold.strategy?.toggles ?? []);
+}
+
+/**
+ * Whether its design is yours alone to decide by jkb's own rule (`Current::operator_only`, carried
+ * on the hold): it waits in design review and touches one of your decisions. No strategy or session
+ * grant widens past it. A hold from an older daemon carries none.
+ */
+export function designOnlyYou(hold: Pick<Hold, "phase"> & Partial<Pick<Hold, "operator_only">>): boolean {
+  return hold.phase === "design_review" && (hold.operator_only ?? []).length > 0;
+}
+
+/** The kinds a hold's "waiting on you" is explained by: jkb's `operator_only` while `designOnlyYou`, else none. */
+export function onlyYouKinds(hold: Pick<Hold, "phase"> & Partial<Pick<Hold, "operator_only">>): readonly string[] {
+  return designOnlyYou(hold) ? (hold.operator_only ?? []) : [];
 }
 
 /** A task at `implement` nobody is building: its design is approved, and it waits to be scheduled. */
@@ -508,18 +533,20 @@ const DECISIONS: readonly { readonly phase: string; readonly key: DecisionKey; r
  * design, or landing it. The same facts *Must ask you* reads. A task whose strategy cannot be read
  * waits on nobody here: that is never guessed.
  */
-export function decisionOf(hold: Pick<Hold, "phase" | "strategy"> & Partial<Pick<Hold, "grant">>): { readonly key: DecisionKey; readonly what: string } | undefined {
+export function decisionOf(hold: Pick<Hold, "phase" | "strategy"> & Partial<Pick<Hold, "grant" | "operator_only">>): { readonly key: DecisionKey; readonly what: string } | undefined {
   if (hold.strategy === null || hold.phase === null) return undefined;
   const d = DECISIONS.find((x) => x.phase === hold.phase);
   if (d === undefined) return undefined;
+  // A design that touches one of your decisions is yours whatever any toggle names: jkb's rule,
+  // checked first, as `Current::authorize` checks it after the strategy's answer.
+  if (designOnlyYou(hold)) return { key: d.key, what: d.what };
   // Where the session's strategy applies, the toggles in effect are the task's own widened by it
   // (jkb's per-task answer): a task the session may now approve or land waits on nobody else.
-  const toggles = hold.grant?.applies === true ? hold.grant.toggles : hold.strategy.toggles;
-  return onlyYou(toggles, d.key) ? { key: d.key, what: d.what } : undefined;
+  return onlyYou(togglesInEffect(hold), d.key) ? { key: d.key, what: d.what } : undefined;
 }
 
 /** "waiting on you: <what>", or `undefined` (`decisionOf`'s words). */
-export function waitingOnYou(hold: Pick<Hold, "phase" | "strategy"> & Partial<Pick<Hold, "grant">>): string | undefined {
+export function waitingOnYou(hold: Pick<Hold, "phase" | "strategy"> & Partial<Pick<Hold, "grant" | "operator_only">>): string | undefined {
   return decisionOf(hold)?.what;
 }
 

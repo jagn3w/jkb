@@ -274,3 +274,28 @@ fn revisit_refuses_a_cancelled_task() {
     .unwrap_err();
     assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
 }
+
+fn waiting(b: &LocalBackend) -> Vec<jkb_core::workflow::approvals::WaitingDesign> {
+    match ok(b, json!({ "op": "workflow.waiting" })) {
+        Response::Waiting { designs } => designs,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `workflow.waiting` answers the operator with every design whose next actor is the operator: one
+/// declaring a kind under `coordinated` is listed with its kinds, one declaring none is not.
+#[test]
+fn workflow_waiting_lists_the_designs_only_the_operator_may_decide() {
+    let s = submitted(Some(&["security", "flagged"]));
+    let found = waiting(&s.kb.op);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].task.uid, s.lead);
+    assert_eq!(found[0].operator_only, ["security", "flagged"]);
+    assert_eq!(found[0].submitted_by.split('@').nth(1), Some("d1"));
+
+    let s = submitted(Some(&["none"]));
+    assert!(
+        waiting(&s.kb.op).is_empty(),
+        "the coordinator may approve it"
+    );
+}

@@ -1523,6 +1523,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
+    /// Every design waiting on the operator, in any session or none, newest submission first
+    /// ([`rbac::waiting`]).
+    #[serde(rename = "workflow.waiting")]
+    WorkflowWaiting {},
     /// Revisit a design approved without the operator (operator; [`rbac::revisit`]): back to
     /// `design_review` before anything is built, else a change task filed against it.
     #[serde(rename = "workflow.revisit")]
@@ -3236,6 +3240,7 @@ impl Request {
         "workflow.observe",
         "workflow.declare",
         "workflow.approvals",
+        "workflow.waiting",
         "workflow.revisit",
         "workflow.set",
         "workflow.define",
@@ -3440,6 +3445,7 @@ impl Request {
             Self::WorkflowObserve { .. } => "workflow.observe",
             Self::WorkflowDeclare { .. } => "workflow.declare",
             Self::WorkflowApprovals { .. } => "workflow.approvals",
+            Self::WorkflowWaiting {} => "workflow.waiting",
             Self::WorkflowRevisit { .. } => "workflow.revisit",
             Self::WorkflowSet { .. } => "workflow.set",
             Self::WorkflowDefine { .. } => "workflow.define",
@@ -3683,6 +3689,7 @@ impl Request {
             | Self::WorkflowShow { .. }
             | Self::WorkflowStrategies {}
             | Self::WorkflowApprovals { .. }
+            | Self::WorkflowWaiting {}
             | Self::WorkflowGraph { .. }
             | Self::WorkflowRoles { .. }
             | Self::WorkflowAgents {}
@@ -4679,6 +4686,11 @@ pub enum Response {
         /// Newest first.
         approvals: Vec<jkb_core::workflow::approvals::Approval>,
     },
+    /// A `workflow.waiting`.
+    Waiting {
+        /// Newest submission first.
+        designs: Vec<jkb_core::workflow::approvals::WaitingDesign>,
+    },
     /// A `workflow.revisit`.
     Revisited {
         /// What it did.
@@ -5103,6 +5115,7 @@ impl Response {
             | Self::WorkflowMoved { .. }
             | Self::Strategies { .. }
             | Self::Approvals { .. }
+            | Self::Waiting { .. }
             | Self::Revisited { .. }
             | Self::Defined { .. }
             | Self::WorkflowGraph { .. }
@@ -5335,6 +5348,7 @@ impl Response {
             | Self::WorkflowMoved { .. }
             | Self::Strategies { .. }
             | Self::Approvals { .. }
+            | Self::Waiting { .. }
             | Self::Revisited { .. }
             | Self::Defined { .. }
             | Self::WorkflowGraph { .. }
@@ -7905,6 +7919,9 @@ impl LocalBackend {
                     })?,
                 }
             }
+            Request::WorkflowWaiting {} => Response::Waiting {
+                designs: db.read_with(|c| rbac::waiting(c))?,
+            },
             Request::WorkflowRevisit {
                 uid,
                 approval,

@@ -169,6 +169,9 @@ pub enum WorkflowCmd {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Every design waiting on you, in any session or none, newest submission first: when it was
+    /// submitted, the task, why only you may decide it, and the session it came from.
+    Waiting,
     /// Revisit the newest design approval of a task approved without you (operator): before anything
     /// is built it goes back to design review for you; after, a change task is filed against it.
     Revisit {
@@ -645,6 +648,21 @@ pub fn workflow(b: &dyn Backend, cmd: WorkflowCmd, json_out: bool) -> Result<()>
             });
             Ok(())
         }
+        WorkflowCmd::Waiting => {
+            let designs = match call(b, Request::WorkflowWaiting {})? {
+                Response::Waiting { designs } => designs,
+                other => return unexpected("workflow.waiting", &other),
+            };
+            print(json_out, &json!({ "designs": designs }), || {
+                if designs.is_empty() {
+                    println!("No designs are waiting for you.");
+                }
+                for d in &designs {
+                    println!("{}", waiting_line(d));
+                }
+            });
+            Ok(())
+        }
         WorkflowCmd::Revisit { uid, note } => {
             let newest = approvals(b, None, Some(uid.clone()), Some(1))?;
             let Some(a) = newest.first() else {
@@ -924,6 +942,19 @@ fn approvals(
         Response::Approvals { approvals } => Ok(approvals),
         other => unexpected("workflow.approvals", &other),
     }
+}
+
+/// One design waiting on you as `jkb workflow waiting` prints it:
+/// `<submitted_at>  <uid>  <title>  [<kinds>]  session <id|->`.
+fn waiting_line(d: &jkb_core::workflow::approvals::WaitingDesign) -> String {
+    format!(
+        "{}  {}  {}  [{}]  session {}",
+        d.submitted_at,
+        d.task.uid,
+        d.task.title,
+        d.operator_only.join(","),
+        d.session.as_deref().unwrap_or("-")
+    )
 }
 
 /// Unchanged runs longer than this fold to one line in a printed diff.

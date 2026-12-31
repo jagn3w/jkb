@@ -12,7 +12,7 @@ import { shortSpan } from "./workspace";
 export const SECTION_APPROVED = "agents-rules-approved";
 
 /** "12m ago", from an RFC 3339 instant; the instant itself when it cannot be read. */
-function ago(at: string, now: number): string {
+export function ago(at: string, now: number): string {
   const ms = Date.parse(at);
   return Number.isFinite(ms) ? `${shortSpan(now - ms)} ago` : at;
 }

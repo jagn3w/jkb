@@ -1533,6 +1533,11 @@ mod board_wire {
                 title: "The dependency".into(),
             }],
             review_rounds: 0,
+            operator_only: if phase == Some("design_review") {
+                vec!["flagged".into()]
+            } else {
+                Vec::new()
+            },
             grant: None,
             group: format!("task:{uid}"),
             group_agents: Vec::new(),

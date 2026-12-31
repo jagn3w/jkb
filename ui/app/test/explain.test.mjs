@@ -293,6 +293,20 @@ const SAMPLES = {
   ],
   "work.time": [[{ step: 0, touched: 60_000, claimed: 0 }], [{ step: null, touched: 60_000, claimed: null }], [{ step: 0, touched: null, claimed: null }]],
   "work.lag": [["designing"]],
+  "work.onlyYou": [
+    [["security", "cost"], [{ kind: "security", describe: "it touches security boundaries" }, { kind: "cost", describe: "it adds cost or infrastructure" }]],
+    [["undeclared"], undefined],
+    [["revisit", "flagged"], undefined],
+  ],
+  "work.youWhy": [
+    [[], undefined],
+    [["security"], [{ kind: "security", describe: "it touches security boundaries" }]],
+  ],
+  "agents.waitingWhy": [
+    [[], undefined],
+    [["undeclared"], undefined],
+  ],
+  "agents.waitingFrom": [["from this session"], ["from another session"], ["from no running session"]],
   "work.adopted": [["worktree-agent-ac51ef3292f04cb2e", "fleet/next"], ["worktree-agent-ab", null]],
   "work.inTrunk": [[91], [null]],
   "work.landingReason": [

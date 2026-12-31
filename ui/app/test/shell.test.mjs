@@ -635,7 +635,7 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
        named: renderToString(<SessionHeader row={f.row} card={{ ...f.card, name: { rung: "operator", name: "Parser work" } }} name="Parser work" need={undefined} count={0} onRole={() => {}} onRename={async () => undefined} />),
        subtabs: renderToString(<SubTabRow sub="work" subs={["terminal", "work", "history", "decisions", "agents", "settings", "request:exec-312"]} tabs={[{ kind: "review", id: "exec-312", seen: false }]} badges={{ terminal: { kind: "count", n: 2, alert: true }, history: { kind: "dot" } }} onPick={() => {}} onClose={() => {}} />),
        work: renderToString(<WorkPage card={f.card} selected={undefined} onSelect={() => {}} onDesign={() => {}} onTimeline={() => {}} />),
-       decisions: renderToString(<DecisionsPage card={f.card} onTask={() => {}} onChanged={async () => {}} onSettings={() => {}} />),
+       decisions: renderToString(<DecisionsPage card={f.card} onTask={() => {}} onDesign={() => {}} onChanged={async () => {}} onSettings={() => {}} />),
        agents: renderToString(<AgentsPage card={f.card} onTask={() => {}} />),
        settings: renderToString(<SettingsPage card={f.card} name="Write the parser" onChanged={async () => {}} />),
        rail: renderToString(<NeedsRail session={f.row.session} rail={railOf({ session: f.row.session, open: [], ended: [], unseen: () => false, card: f.card })} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
@@ -787,7 +787,8 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
     assert.match(out.work, /class="phase-bar"(?:(?!<\/span><\/span>)[\s\S])*data-done="true"/, "the bar marks the steps done");
     // Decisions, Agents and Settings: each page's sections, each a block with its heading and the question it answers.
     const sections = (html) => [...html.matchAll(/<section class="rules-section" aria-label="([^"]+)"/g)].map((m) => m[1]);
-    assert.deepEqual(sections(out.decisions), ["Decisions"], "every task runs the session's own strategy: no Tasks on other rules");
+    assert.deepEqual(sections(out.decisions), ["Designs waiting for you", "Decisions"], "every task runs the session's own strategy: no Tasks on other rules");
+    assert.match(out.decisions, /Every design, in any session, that only you can approve\.[\s\S]*Reading the designs waiting for you…/, "the designs waiting for you, read when the page opens");
     assert.deepEqual(sections(out.agents), ["Acts as", "Agents"]);
     assert.deepEqual(sections(out.settings), ["Strategy for this session&#x27;s work", "Applies in", "How landings are checked", "Work autonomously"]);
     assert.match(out.decisions, /Under <strong>design-reviewed<\/strong>[\s\S]*?data-open-settings="true"[^>]*>Change in Settings<\/button>/, "which strategy these come from, and where to change it");
@@ -811,7 +812,7 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
     assert.match(out.agents, /Started<span/);
     assert.match(out.agents, /Last active<span/);
     // The rail: the task waiting on you; with nothing, it says so.
-    assert.match(out.rail, /Approve me<\/button><span class="needs-text">waiting on you: approve its design/);
+    assert.match(out.rail, /Approve me<\/button><span class="needs-text"><span class="explained" tabindex="0" aria-describedby="[^"]+">waiting on you<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span>: approve its design/, "the rail explains waiting on you, as a Work row does");
     assert.doesNotMatch(out.rail, /Write the parser/, "nothing else");
     assert.match(out.empty, /Reading run requests…/, "before the requests are read, it says so rather than that nothing waits");
     assert.doesNotMatch(out.empty, /No pending requests/);
@@ -850,7 +851,7 @@ test("Decisions and Settings on the 2026-12-18 card: decisions from the session'
      import { SettingsPage } from "./sessions/SettingsPage";
      import { SessionHeader } from "./tabs/SessionsTab";
      export const render = (f) => ({
-       decisions: renderToString(<DecisionsPage card={f.card} onTask={() => {}} onChanged={async () => {}} onSettings={() => {}} strategies={f.listing} />),
+       decisions: renderToString(<DecisionsPage card={f.card} onTask={() => {}} onDesign={() => {}} onChanged={async () => {}} onSettings={() => {}} strategies={f.listing} />),
        agents: renderToString(<AgentsPage card={f.card} onTask={() => {}} />),
        settings: renderToString(<SettingsPage card={f.card} name="Sessions feedback" onChanged={async () => {}} strategies={f.listing} />),
        pinnedDefault: renderToString(<SettingsPage card={{ ...f.card, strategy: "design-reviewed" }} name="Sessions feedback" onChanged={async () => {}} strategies={f.listing} />),

@@ -141,6 +141,13 @@ export interface Hold {
   /** How many review rounds are recorded for it. */
   readonly review_rounds: number;
   /**
+   * Why only you may approve or send back its design while it waits in design review (jkb's rule,
+   * `Current::operator_only`): the kind names (`security`, `cost`, `reversal`, `flagged`, `revisit`,
+   * `undeclared`, or one a newer jkb knows). Empty in any other phase, when the strategy decides
+   * alone, and from an older daemon. No strategy or session grant widens past it.
+   */
+  readonly operator_only: readonly string[];
+  /**
    * The group the Work view draws it in, as Rust decided it: `lead:<uid>`, `branch:<branch>` or
    * `task:<uid>`. From an older daemon, derived by the same rule (`groupOf`).
    */
@@ -639,6 +646,7 @@ export function decodeHold(v: unknown): Hold | undefined {
     !optString(v["lead"]) ||
     !optNumber(v["pr"]) ||
     !optNumber(v["review_rounds"]) ||
+    !(v["operator_only"] === undefined || strings(v["operator_only"])) ||
     !optString(v["group"]) ||
     !(v["group_agents"] === undefined || strings(v["group_agents"])) ||
     !optNumber(v["touched_ms"]) ||
@@ -670,6 +678,7 @@ export function decodeHold(v: unknown): Hold | undefined {
     waits_on: refs,
     waits_since_ms: nul(v["waits_since_ms"]),
     review_rounds: v["review_rounds"] ?? 0,
+    operator_only: (v["operator_only"] as string[] | undefined) ?? [],
     group,
     group_agents: (v["group_agents"] as string[] | undefined) ?? [],
     touched_ms: nul(v["touched_ms"]),

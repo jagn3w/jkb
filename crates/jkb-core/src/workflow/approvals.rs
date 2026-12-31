@@ -317,6 +317,103 @@ pub fn list(conn: &crate::Conn<'_>, filter: &Filter, roles: &[Role]) -> Result<V
     Ok(out)
 }
 
+/// The most designs [`waiting`] returns.
+pub const MAX_WAITING: usize = 200;
+
+/// One design waiting on the operator, in any session or none: what [`waiting`] lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitingDesign {
+    /// The task.
+    pub task: TaskRef,
+    /// Its repository, from its plan ([`crate::plan::repos_of_tasks`]); `None` when it has none.
+    pub repo: Option<String>,
+    /// When it was submitted: the workflow row that last entered `design_review` (RFC 3339, UTC).
+    pub submitted_at: String,
+    /// Who submitted it: that row's principal.
+    pub submitted_by: String,
+    /// The Claude Code session that principal speaks for, when it is exactly one (a session, or an
+    /// attested subagent bound in one); `None` otherwise.
+    pub session: Option<String>,
+    /// Why only the operator may decide it ([`store::Current::operator_only`]), as kind names; empty
+    /// when it waits on the operator only because its strategy's `approves_design` names nobody else.
+    pub operator_only: Vec<String>,
+}
+
+/// Every design whose next actor is the operator ([`store::Current::next_actor`], the rule `jkb
+/// workflow show` prints as `next:`): the tasks at `design_review` that only the operator may
+/// approve, whether by an operator-only toggle or by the operator decisions they touch. Newest
+/// submission first, at most [`MAX_WAITING`]. The opposite of [`rows`]: what still waits, not what
+/// was decided without the operator.
+///
+/// # Errors
+/// A database error. A task whose strategy cannot be read is left out, never guessed.
+pub fn waiting(conn: &Connection) -> Result<Vec<WaitingDesign>> {
+    let sql = format!(
+        "SELECT i.id, i.uid, i.content, i.status FROM items i
+          WHERE i.id IN (SELECT item_id FROM workflow_transitions WHERE to_phase = ?1)
+            AND {} = ?1",
+        store::CURRENT_PHASE_SQL
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let found = stmt.query_map([Phase::DesignReview.as_str()], |r| {
+        let uid: String = r.get(1)?;
+        let content: Option<String> = r.get(2)?;
+        Ok((
+            ItemId::new(r.get(0)?),
+            TaskRef {
+                title: item::title_from(&uid, content.as_deref()),
+                uid,
+            },
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    let tasks = found.collect::<rusqlite::Result<Vec<_>>>()?;
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<ItemId> = tasks.iter().map(|(id, _, _)| *id).collect();
+    let mut current = store::current_many(conn, &ids)?;
+    let repos = crate::plan::repos_of_tasks(conn, &ids)?;
+    let bindings = crate::timeline::Bindings::read(conn)?;
+    let mut out: Vec<(i64, WaitingDesign)> = Vec::new();
+    for (id, task, status) in tasks {
+        let Some(Ok(cur)) = current.remove(&id) else {
+            continue;
+        };
+        if cur.next_actor(status.as_deref()).0 != Role::Operator {
+            continue;
+        }
+        let entered = cur.history.iter().rev().find(|r| {
+            r.to_phase == Phase::DesignReview.as_str()
+                && r.from_phase.as_deref() != Some(Phase::DesignReview.as_str())
+        });
+        let Some(entered) = entered else { continue };
+        let sessions = bindings.speaks_for(&crate::timeline::principal(&entered.actor));
+        let session = match sessions.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        };
+        out.push((
+            entered.id,
+            WaitingDesign {
+                repo: repos.get(&id).cloned().flatten(),
+                submitted_at: entered.at.clone(),
+                submitted_by: entered.actor.clone(),
+                session,
+                operator_only: cur
+                    .operator_only()
+                    .iter()
+                    .map(|r| r.as_str().to_owned())
+                    .collect(),
+                task,
+            },
+        ));
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.truncate(MAX_WAITING);
+    Ok(out.into_iter().map(|(_, w)| w).collect())
+}
+
 /// `task`'s body as it was at the approval written in transaction `txn` at `at`: the before-state of
 /// the first later change to its content (the changelog keeps it, for undo), or its body now when none
 /// came after.

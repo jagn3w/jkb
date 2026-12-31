@@ -3,11 +3,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   decodeExecRequest,
   decodeSessionSummaries,
-  decodeStrategies,
   execChainId,
   execOps,
   joinSessions,
-  planOps,
   sessionRenameOp,
   sessionSummaryOp,
   strategyLabel,
@@ -48,6 +46,7 @@ import { checkAgain, registryReread } from "../sessions/sweep";
 import { hintOf, PlaceReader, PLACE_REREAD_MS, placeOf, SUMMARY_REREAD_MS, SummaryCoalescer, summaryTargets, type PlaceRead, type SummaryAsk, type SummaryTrigger } from "../sessions/places";
 import { TerminalArea } from "../sessions/TerminalArea";
 import { WorkPage } from "../sessions/WorkPage";
+import { readStrategies } from "../sessions/pageData";
 import {
   branchWords,
   landsOnWords,
@@ -116,20 +115,6 @@ type Loaded<T> = { readonly kind: "loading" } | { readonly kind: "loaded"; reado
 /** The session last picked, a per-window convenience (D53.1). */
 const SELECTED_KEY = "jkb.app.sessions.selected";
 
-/**
- * The strategies listing, read once for the window: the app default's name (what a session with no
- * strategy of its own runs) and each strategy's newest version, which the header compares a task's
- * version against.
- */
-let strategiesRead: Promise<Strategies | undefined> | undefined;
-function readStrategies(): Promise<Strategies | undefined> {
-  strategiesRead ??= op(planOps.strategies()).then((r) => {
-    const d = decodeStrategies(r);
-    if (!d.ok) strategiesRead = undefined;
-    return d.ok ? d.value : undefined;
-  });
-  return strategiesRead;
-}
 
 const clock = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
@@ -905,6 +890,7 @@ export function SessionsTab(): React.JSX.Element {
                     key={row.session}
                     card={card}
                     onTask={openWorkTask}
+                    onDesign={openDesign}
                     onChanged={() => summarize("request", false)}
                     onSettings={() => nav.openSession(row.session, { sub: "settings" })}
                     {...(strategies === undefined ? {} : { strategies })}

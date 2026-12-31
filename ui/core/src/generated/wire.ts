@@ -193,6 +193,7 @@ export const SERVED_OPS = [
   "workflow.observe",
   "workflow.declare",
   "workflow.approvals",
+  "workflow.waiting",
   "workflow.revisit",
   "workflow.set",
   "workflow.define",

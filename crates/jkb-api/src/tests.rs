@@ -523,6 +523,7 @@ pub(crate) fn samples() -> Vec<Request> {
             after_row: None,
             limit: None,
         },
+        Request::WorkflowWaiting {},
         Request::WorkflowRevisit {
             uid: "task:x".into(),
             approval: 1,
@@ -2582,6 +2583,7 @@ const READS: &[&str] = &[
     "session.summary",
     "work.floor",
     "workflow.approvals",
+    "workflow.waiting",
     "exec.describe",
     "exec.follow",
     "check.show",
@@ -5146,6 +5148,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("workflow.show", "workflows"),
     ("workflow.strategies", "workflows"),
     ("workflow.approvals", "workflows"),
+    ("workflow.waiting", "workflows"),
     ("workflow.graph", "workflows"),
     ("workflow.roles", "workflows"),
     ("workflow.agents", "workflows"),

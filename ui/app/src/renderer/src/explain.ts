@@ -287,6 +287,25 @@ export const EXPLAIN = {
     pr: "The pull request this branch lands through, as its tasks recorded it.",
     glyph: "● this session has claimed the task, so it is its work. ○ one of its agents works on it, and the session has not claimed it.",
     you: "Its current step is a decision only you can make under its strategy: approving its design, or landing it.",
+    /**
+     * Why only you can approve a design, for the hover of "waiting on you": each kind jkb named
+     * (`operator_only`) in the words the strategies listing serves for it (`operator_kinds`, the text
+     * *Waits for you* uses), `undeclared` and `revisit` in words of their own, and a kind neither
+     * knows by its name.
+     */
+    onlyYou: (kinds: readonly string[], listed: readonly { readonly kind: string; readonly describe: string }[] | undefined): string => {
+      const words = kinds.map((k) => {
+        if (k === "undeclared") return "it did not say which of your decisions it touches";
+        if (k === "revisit") return "you asked to see it again";
+        return listed?.find((x) => x.kind === k)?.describe ?? `it touches one of your decisions (${k.replaceAll("_", " ")})`;
+      });
+      const last = words[words.length - 1] ?? "it touches one of your decisions";
+      const joined = words.length <= 1 ? last : `${words.slice(0, -1).join("; ")}; and ${last}`;
+      return `Only you can approve this design: ${joined}, so the session's rules cannot approve it for you.`;
+    },
+    /** "waiting on you" on hover: why only you, when jkb named kinds (`onlyYouKinds`); else what it means. */
+    youWhy: (kinds: readonly string[], listed: readonly { readonly kind: string; readonly describe: string }[] | undefined): string =>
+      kinds.length > 0 ? EXPLAIN.work.onlyYou(kinds, listed) : EXPLAIN.work.you,
     landed: "Tasks that have finished, landed or cancelled, folded away so the open work comes first. Open it to list them, one line each; a title opens that task.",
     earlier:
       "Open tasks this session does not hold now: it has no claim on them, no agent of it is on them, and nothing has happened on them since this session's current Claude process started. Left by an earlier run, they are listed apart so they are not read as its work; nothing here releases or changes them.",
@@ -554,6 +573,18 @@ export const EXPLAIN = {
     approvedNew: "You have not seen this approval before: it was made since you last opened this page.",
     approvedDecided:
       "Approvals you have already seen, and none sent back to you: nothing here waits on you. They stay folded so what needs you is on top; open it to read them or to Revisit one.",
+    /** A waiting design whose kinds jkb did not name: its strategy lets only you approve designs. */
+    waitingStrategyOnly: "Only you can approve this design: the strategy its task follows lets nobody else approve designs.",
+    /** Why only you may decide a waiting design: jkb's kinds in words, else its strategy's toggle. */
+    waitingWhy: (kinds: readonly string[], listed: readonly { readonly kind: string; readonly describe: string }[] | undefined): string =>
+      kinds.length > 0 ? EXPLAIN.work.onlyYou(kinds, listed) : EXPLAIN.agents.waitingStrategyOnly,
+    /** Where a waiting design came from, as its row says it. */
+    waitingFrom: (from: string): string =>
+      from === "from this session"
+        ? "This session's designer submitted it."
+        : from === "from another session"
+          ? "A designer of another session submitted it. It waits on you all the same."
+          : "No running session submitted it: a designer run by hand, or one whose session jkb cannot tell. It waits on you all the same.",
     whyWithoutYou: "The strategy this task follows lets this role approve designs, so the approval did not wait for you.",
     revisit:
       "Revisit asks to see this design again. While nothing is built it goes back to design review for you, and only you can approve it. Once building has begun, a change task is filed instead and the work carries on.",

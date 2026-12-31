@@ -415,6 +415,7 @@ impl Request {
             | Self::WorkflowShow { .. }
             | Self::WorkflowStrategies {}
             | Self::WorkflowApprovals { .. }
+            | Self::WorkflowWaiting {}
             | Self::WorkflowGraph { .. }
             | Self::WorkflowRoles { .. }
             | Self::WorkflowAgents {}
@@ -722,6 +723,7 @@ impl Request {
             | Self::WorkflowShow { .. }
             | Self::WorkflowStrategies { .. }
             | Self::WorkflowApprovals { .. }
+            | Self::WorkflowWaiting {}
             | Self::WorkflowDeclare { .. }
             | Self::WorkflowRevisit { .. }
             | Self::WorkflowGraph { .. }
@@ -1174,6 +1176,7 @@ impl Request {
             | Self::WorkflowShow { .. }
             | Self::WorkflowStrategies {}
             | Self::WorkflowApprovals { .. }
+            | Self::WorkflowWaiting {}
             | Self::WorkflowGraph { .. }
             | Self::WorkflowRoles { .. }
             | Self::WorkflowAgents {}
@@ -3754,6 +3757,15 @@ pub fn approvals(
         limit: limit.unwrap_or(approvals::DEFAULT_LIMIT),
     };
     Ok(approvals::list(conn, &filter, &principal.roles)?)
+}
+
+/// `workflow.waiting`: every design whose next actor is the operator, in any session or none
+/// ([`approvals::waiting`]), newest submission first.
+///
+/// # Errors
+/// A database error.
+pub fn waiting(conn: &Connection) -> Result<Vec<approvals::WaitingDesign>, ApiError> {
+    Ok(approvals::waiting(conn)?)
 }
 
 /// `workflow.revisit` (operator): revisit the approval `approval` of `uid` ([`approvals::revisit`]).
