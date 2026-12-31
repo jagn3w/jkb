@@ -425,9 +425,9 @@ fn rows_sharing_a_seen_at_across_the_cut_are_each_listed_once_in_order() {
 /// The registry's table, for the listing tests' own reads and plan checks.
 const REGISTRY: &str = "claude_sessions"; // harness-leak: the registry table the listing reads
 
-/// **A first page is the live rows or every row, in the listing's order, whatever their `seen_at`**:
-/// the bound that makes it a range seek excludes nothing, down to rows seen at the extremes of `i64`.
-/// Checked against an unbounded reference read of a registry of live and ended rows, in both orders.
+/// **A first page is the live rows or every row, in the listing's order, whatever their `seen_at`**,
+/// down to rows seen at the extremes of `i64`. Checked against an unbounded reference read of a
+/// registry of live and ended rows, in both orders.
 #[test]
 fn a_first_page_lists_every_row_its_order_names_and_nothing_else() {
     let db = Db::open_in_memory().unwrap();
@@ -509,17 +509,19 @@ fn listing_texts() -> Vec<((bool, bool), String)> {
         .collect()
 }
 
-/// **Every listing page is a range seek on an index, with no sort**: before the indexes every page read
-/// and sorted the whole registry on the writer, which held it 0.4-8.3 s under load. Runs the exact
-/// texts `list` runs, so an edit to the statement that loses the index (an `OR` escape, a changed
-/// filter) fails here.
+/// **Every listing page reads an index in order, with no sort, and is bounded**: before the indexes
+/// every page read and sorted the whole registry on the writer, which held it 0.4-8.3 s under load. A
+/// resumed page is a range seek from its cursor; a first page is an index walk its `LIMIT` stops.
+/// Runs the exact texts `list` runs, so an edit to the statement that loses the index (an `OR` escape,
+/// a changed filter) or drops a first page's `LIMIT` fails here.
 #[test]
 fn every_listing_page_seeks_an_index_and_never_sorts() {
     let db = Db::open_in_memory().unwrap();
     for ((all, resumed), sql) in listing_texts() {
+        let text = sql.clone();
         let plan: Vec<String> = db
             .read(move |c| {
-                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {text}"))?;
                 // The plan does not depend on the values, only on the text.
                 let nulls = vec![rusqlite::types::Null; stmt.parameter_count()];
                 let rows = stmt
@@ -538,20 +540,27 @@ fn every_listing_page_seeks_an_index_and_never_sorts() {
                 .any(|d| d.contains(&format!("USING INDEX {index}"))),
             "all={all} resumed={resumed} does not use {index}: {plan:#?}"
         );
-        // A first page seeks too (its `seen_at` bound): a `SCAN … USING INDEX` stops at the limit,
-        // but the plan audit cannot tell it from a read of the whole registry.
-        assert!(
-            plan.iter()
-                .any(|d| d.starts_with(&format!("SEARCH {REGISTRY}"))
-                    && d.contains(&format!("USING INDEX {index} ("))),
-            "every page must seek the index, all={all} resumed={resumed}: {plan:#?}"
-        );
-        assert!(
-            !plan
-                .iter()
-                .any(|d| d.starts_with(&format!("SCAN {REGISTRY}"))),
-            "all={all} resumed={resumed} walks the registry: {plan:#?}"
-        );
+        if resumed {
+            assert!(
+                plan.iter()
+                    .any(|d| d.starts_with(&format!("SEARCH {REGISTRY}"))
+                        && d.contains(&format!("USING INDEX {index} ("))),
+                "a resumed page must seek its cursor, all={all}: {plan:#?}"
+            );
+        } else {
+            // A first page walks the index from its start, which the suite audit allows
+            // (`plan_audit::suite`) because its `LIMIT` stops the walk: drop the `LIMIT` and the
+            // page reads the whole registry, so the `LIMIT` is pinned here.
+            assert!(
+                sql.ends_with(" LIMIT ?1"),
+                "a first page must be bounded by its LIMIT, all={all}: {sql}"
+            );
+            assert_eq!(
+                plan,
+                [format!("SCAN {REGISTRY} USING INDEX {index}")],
+                "a first page walks {index} in order and nothing else, all={all}"
+            );
+        }
         assert!(
             !plan.iter().any(|d| d.contains("TEMP B-TREE")),
             "all={all} resumed={resumed} sorts: {plan:#?}"

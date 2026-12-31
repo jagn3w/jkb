@@ -427,6 +427,22 @@ pub(crate) const SUITE: &[Allowed] = &[
         rule: Rule::Scan,
         why: "a test's own fixture or inspection, never run by jkb",
     },
+    // jkb-core/src/claude_session.rs `list_sql` (harness-leak: the registry it names)
+    Allowed {
+        op: "*",
+        fragment: "ORDER BY seen_at ",
+        table: "claude_sessions", // harness-leak: the session registry the allowance names
+        rule: Rule::RegistryScan,
+        why: "the session listing's first page: an index walk in order, bounded by LIMIT ?; resumed pages are range seeks (the listing's plan test pins both)",
+    },
+    // jkb-core/src/claude_session.rs `list_sql` (harness-leak: the registry it names)
+    Allowed {
+        op: "*",
+        fragment: "ORDER BY seen_at ",
+        table: "claude_sessions", // harness-leak: the session registry the allowance names
+        rule: Rule::Scan,
+        why: "the session listing's first page: an index walk in order, bounded by LIMIT ?; resumed pages are range seeks (the listing's plan test pins both)",
+    },
     // Found when the audit began and not yet reviewed: each is a scan on a path that may be hot, and a task to fix.
     // jkb-core/src/claim.rs:341
     Allowed {
