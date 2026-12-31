@@ -1142,6 +1142,13 @@ fn moved(
     Ok(Some(row))
 }
 
+/// The running requests past their timeout and grace at `?1` (`?2` is [`RUN_GRACE_MS`]), oldest
+/// first: what [`settle`] ends as interrupted. Its `state` term is the predicate of
+/// `idx_exec_requests_running_deadline` (exec V3), which holds both columns the deadline reads, so
+/// it reads only the running rows, never the ledger.
+pub(crate) const OVERDUE_SQL: &str = "SELECT id FROM exec_requests WHERE state = 'running' \
+     AND started_at + timeout_ms + ?2 <= ?1 ORDER BY id";
+
 /// Expire every pending request whose `expires_at` has passed, returning their ids. Called at the
 /// start of every function here that takes `meta`, so no path sees a request it should not — and by
 /// [`crate::exec_delivery::take_for_hook`], so a result is never held back for want of an exec op.
@@ -1174,10 +1181,7 @@ pub(crate) fn settle(conn: &Connection, meta: &WriteMeta, now: i64) -> Result<Ve
     }
     // A run whose runner went quiet past its timeout and grace: ended here, as interrupted.
     let overdue: Vec<i64> = conn
-        .prepare_cached(
-            "SELECT id FROM exec_requests WHERE state = 'running' \
-               AND started_at + timeout_ms + ?2 <= ?1 ORDER BY id",
-        )?
+        .prepare_cached(OVERDUE_SQL)?
         .query_map(params![now, RUN_GRACE_MS], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for id in overdue {

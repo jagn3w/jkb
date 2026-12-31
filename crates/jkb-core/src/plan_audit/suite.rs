@@ -444,38 +444,6 @@ pub(crate) const SUITE: &[Allowed] = &[
         why: "the session listing's first page: an index walk in order, bounded by LIMIT ?; resumed pages are range seeks (the listing's plan test pins both)",
     },
     // Found when the audit began and not yet reviewed: each is a scan on a path that may be hot, and a task to fix.
-    // jkb-core/src/exec.rs:1161
-    Allowed {
-        op: "*",
-        fragment: "AND started_at + timeout_ms + ?2 <= ?1 ORDER BY id",
-        table: "exec_requests",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/exec_delivery.rs:454
-    Allowed {
-        op: "*",
-        fragment: "AND EXISTS (SELECT 1 FROM task_assignments a WHERE a.delivery_id = d.id AND a.state =",
-        table: "exec_delivery",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/exec_delivery.rs:488
-    Allowed {
-        op: "*",
-        fragment: "(d.agent_id IS NULL OR d.agent_gone_at IS NOT NULL OR r.ended_at + ?5 <= ?1)",
-        table: "exec_requests",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/exec_delivery.rs:477
-    Allowed {
-        op: "*",
-        fragment: "AND s.ended_at IS NULL AND s.inbox_socket IS NOT NULL AND s.inbox_token IS NOT NULL",
-        table: "exec_delivery",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
     // jkb-core/src/exec/land.rs:357
     Allowed {
         op: "*",
