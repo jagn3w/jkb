@@ -32,13 +32,18 @@ export interface ButtonState {
 /**
  * Approve's and Reject's states for the workflow read (`undefined` while it is read), the note
  * written, and whether a decision is being sent; `blocked`, the line that says why neither is offered.
+ * `held`: why neither may be pressed yet though the design waits (`screenHeld`), each button's hover.
  */
 export function decisionButtons(
   shown: WorkflowShown | undefined,
   note: string,
   busy: boolean,
+  held?: string,
 ): { readonly approve: ButtonState; readonly reject: ButtonState; readonly blocked: string | undefined } {
   const blocked = blockedWhy(shown);
+  if (held !== undefined && blocked === undefined) {
+    return { approve: { enabled: false, why: held }, reject: { enabled: false, why: held }, blocked };
+  }
   const open = shown !== undefined && blocked === undefined && !busy;
   const may = (event: DesignDecisionEvent): boolean => open && shown.may_fire.includes(event);
   const hasNote = note.trim() !== "";
@@ -116,4 +121,32 @@ export function lastDesignAt(text: string): { readonly from: number; readonly to
     at += line.length + 1;
   }
   return found;
+}
+
+/**
+ * The design a task's text governs by, as jkb finds it (`jkb_core::workflow::approvals::governing`):
+ * its last Design section, from its heading to the end, trimmed at its end; `undefined` with none.
+ */
+export function governingSection(text: string): string | undefined {
+  const at = lastDesignAt(text);
+  return at === undefined ? undefined : text.slice(at.from).trimEnd();
+}
+
+/** Why the pane holds the decision while it reads the task's text again. */
+export const READING_NEW_TEXT = "The design changed since this pane read the task: reading its new text before you decide.";
+/** Why the pane holds the decision while the operator's unsaved edit is on screen. */
+export const DRAFT_ON_SCREEN = "Your unsaved edit is on screen, not the design jkb has: save or revert it before you decide.";
+
+/**
+ * Why a pane that shows a task's text beside the decision (the Tasks pane) must not offer Approve or
+ * Reject yet, or `undefined` when it may: the decision names jkb's design (`design.text`), so the
+ * design the text on `screen` governs by must be that one, word for word. Otherwise the operator
+ * would decide text they have not seen: the pane is still reading the task (`screen` undefined), it
+ * read the task before the design changed (`READING_NEW_TEXT`: read it again), or the operator's own
+ * edit is on screen (`DRAFT_ON_SCREEN`).
+ */
+export function screenHeld(screen: { readonly text: string; readonly draft: boolean } | undefined, design: { readonly text: string }): string | undefined {
+  if (screen === undefined) return READING_NEW_TEXT;
+  if (governingSection(screen.text) === design.text) return undefined;
+  return screen.draft ? DRAFT_ON_SCREEN : READING_NEW_TEXT;
 }

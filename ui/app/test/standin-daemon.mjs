@@ -38,6 +38,13 @@ export function feedAnswer(req) {
   }
 }
 
+const REFUSAL = Symbol("refusal");
+
+/** An answer that is jkb's refusal: `status`, with the `ApiError` body `{ code, message }`. */
+export function refusal(status, code, message) {
+  return { [REFUSAL]: { status, error: { code, message } } };
+}
+
 export const FEED_OPS = ["mq.group_create", "mq.poll", "mq.group_delete"];
 
 /**
@@ -65,7 +72,12 @@ export async function startStandin({ token, served, answer, prefix = "jkb-app-sm
         parsed = {};
       }
       const out = req.method === "POST" && req.url?.startsWith("/v1/op") ? answer(parsed) : undefined;
-      const send = () => (out === undefined ? reply(400, { code: "invalid", message: `the stand-in does not serve ${parsed.op}` }) : reply(200, out));
+      const send = () =>
+        out === undefined
+          ? reply(400, { code: "invalid", message: `the stand-in does not serve ${parsed.op}` })
+          : out[REFUSAL] !== undefined
+            ? reply(out[REFUSAL].status, out[REFUSAL].error)
+            : reply(200, out);
       // A long-poll waits a little, as the daemon's does, rather than spinning the feed.
       if (parsed.op === "mq.poll") setTimeout(send, 500);
       else send();

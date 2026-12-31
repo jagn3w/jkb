@@ -1028,7 +1028,7 @@ export const EXPLAIN = {
     play: (pinned: string | undefined) =>
       pinned === undefined ? "Opens the task's own checkout with Claude." : `Sets the task to follow ${pinned}, then opens its own checkout with Claude.`,
     waitingOnYouDesign:
-      "Only you can approve this design: the task's workflow leaves design approval to you. Approve lets it be built; Reject sends it back to the designer with your note. Your decision is checked against the text you read: if the design changed since, nothing moves and the new text is shown.",
+      "Only you can approve this design: the task's workflow leaves design approval to you. Approve lets it be built; Reject sends it back to the designer with your note. Your decision is checked against the text you read: if the design changed since, nothing moves, the task's text below is read again, and Approve waits until it shows the new design.",
     readTheDesign: "Scrolls the task's text below to its design, the last section headed Design, which is the one you approve.",
     keepDraft: "Merge what you need from the text above into your draft first: the next Save replaces it.",
     round: "What reviews of this task found, each filed as a task of its own, grouped by the review round that found it.",

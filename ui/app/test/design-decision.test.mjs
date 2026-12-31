@@ -294,3 +294,29 @@ test("one DecisionBar: the Tasks pane mounts it when waiting, the sub-tab wraps 
   const rows = [path.join("tabs", "TasksTab.tsx"), ...fs.readdirSync(path.join(renderer, "queue")).map((f) => path.join("queue", f))];
   for (const f of rows) assert.doesNotMatch(read(f), /decideDesign|DecisionBar/, `${f} decides nothing`);
 });
+
+test("the pane holds the decision until the design its text governs by is jkb's, word for word", () => {
+  const body = "Title\n\nDesign: first\nold\n\nDesign (revised): second\nnew text\n\n";
+  assert.equal(d.governingSection(body), "Design (revised): second\nnew text", "the last section, trimmed at its end, as jkb's governing()");
+  assert.equal(d.governingSection("no design"), undefined);
+  const jkbHas = { text: "Design (revised): second\nnew text" };
+  assert.equal(d.screenHeld({ text: body, draft: false }, jkbHas), undefined, "the text on screen is jkb's design");
+  assert.equal(d.screenHeld({ text: "Title\n\nDesign: first\nold\n", draft: false }, jkbHas), d.READING_NEW_TEXT, "the pane read the task before the design changed");
+  assert.equal(d.screenHeld({ text: `${body}typed`, draft: true }, jkbHas), d.DRAFT_ON_SCREEN, "the operator's own edit is on screen");
+  assert.equal(d.screenHeld(undefined, jkbHas), d.READING_NEW_TEXT, "the pane has not read the task yet");
+  // Held: neither button, each saying why, while the design still waits (no blocked line).
+  const held = d.decisionButtons(shown(), "a note", false, d.READING_NEW_TEXT);
+  assert.deepEqual([held.approve.enabled, held.reject.enabled, held.approve.why, held.blocked], [false, false, d.READING_NEW_TEXT, undefined]);
+  // A design no longer waiting says so whatever is held.
+  assert.match(d.decisionButtons(shown({ phase: "implement", design: null }), "", false, d.READING_NEW_TEXT).blocked, /no longer waiting/);
+});
+
+test("a stale refusal in the pane reads the pane's text again, and the bar reads the design after it", () => {
+  const pane = read("design", "TaskPane.tsx");
+  assert.match(pane, /screen=\{loaded === undefined \? undefined : \{ text, draft: draft !== undefined \}\}/, "the text on screen, the draft included");
+  assert.match(pane, /onStale=\{\(\) => void load\(\)\}/, "a re-read of the task, which bumps the version");
+  assert.match(bar, /const held = mode === "when-waiting" && design !== null \? screenHeld\(screen, design\) : undefined;/, "only the pane holds: the sub-tab shows jkb's own text");
+  assert.match(bar, /decisionButtons\(shown, note, busy, held\)/);
+  assert.match(bar, /if \(!r\.ok\) onStale\?\.\(\);/, "a stale refusal asks the pane to read the task again");
+  assert.match(bar, /if \(stale === undefined \|\| asked\.current === stale\) return;/, "once per digest, never a loop");
+});

@@ -212,6 +212,8 @@ export function TaskPane({
             onChanged();
           }}
           onReadDesign={readDesign}
+          screen={loaded === undefined ? undefined : { text, draft: draft !== undefined }}
+          onStale={() => void load()}
         />
         <dl className="task-facts">
           <dt>Task</dt>

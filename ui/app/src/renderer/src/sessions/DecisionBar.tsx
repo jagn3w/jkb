@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { decodeWorkflowMove, decodeWorkflowShown, boardOps, type GoverningDesign, type WorkflowShown } from "@jkb/core";
 
@@ -6,7 +6,7 @@ import { ClickGate } from "../executions/queue";
 import { EscapedPre } from "../executions/Escaped";
 import { Explained } from "../Explained";
 import { EXPLAIN } from "../explain";
-import { answerWords, changedSince, decisionButtons, decisionOp, decisionShown, isDesignChanged, type DesignDecisionEvent } from "./decideDesign";
+import { answerWords, changedSince, decisionButtons, decisionOp, decisionShown, isDesignChanged, READING_NEW_TEXT, screenHeld, type DesignDecisionEvent } from "./decideDesign";
 
 const op = (request: Parameters<typeof window.jkb.op>[0]) => window.jkb.op(request);
 
@@ -33,7 +33,11 @@ const UNDECLARED = "undeclared";
  *   read says the task waits on a decision the operator may make here (`decisionShown`); from then on
  *   the bar stays, so the answer and the "no longer waiting" line are seen, without the note and
  *   buttons, which have nothing left to decide. The task's text is the pane's own, so the bar does
- *   not repeat it: *Read the design* (`onReadDesign`) scrolls to it.
+ *   not repeat it: *Read the design* (`onReadDesign`) scrolls to it. Because the operator decides on
+ *   the pane's text, not the bar's, Approve and Reject are held until the design that text governs
+ *   by is jkb's, word for word (`screenHeld` over `screen`): when it is not — a stale refusal, or a
+ *   design changed since the pane read the task — the bar asks the pane to read it again
+ *   (`onStale`), and the pane's next read bumps `version`, so the bar reads the design after the text.
  */
 export function DecisionBar({
   uid,
@@ -43,6 +47,8 @@ export function DecisionBar({
   onReadDesign,
   body,
   children,
+  screen,
+  onStale,
 }: {
   readonly uid: string;
   /** Changes whenever what shows the task says it moved or changed: the design is read again. */
@@ -56,6 +62,10 @@ export function DecisionBar({
   readonly body?: { readonly ref?: React.Ref<HTMLDivElement>; readonly style?: React.CSSProperties; readonly "data-measure"?: string };
   /** `always`: the design, drawn under the changed mark, with the kinds it declared. */
   readonly children?: (design: GoverningDesign, operatorOnly: WorkflowShown["operator_only"]) => React.ReactNode;
+  /** `when-waiting`: the task's text on screen (`undefined` while it is read), and whether it is the operator's unsaved edit. */
+  readonly screen?: { readonly text: string; readonly draft: boolean } | undefined;
+  /** `when-waiting`: read the task's text again, because the design changed under it. */
+  readonly onStale?: () => void;
 }): React.JSX.Element | null {
   const [shown, setShown] = useState<WorkflowShown | undefined>(undefined);
   const [failed, setFailed] = useState<string | undefined>(undefined);
@@ -88,7 +98,18 @@ export function DecisionBar({
   }, [uid, version, reads]);
 
   const design = shown?.design ?? null;
-  const buttons = decisionButtons(shown, note, busy);
+  // The pane's text must govern by jkb's design before anything is decided on it.
+  const held = mode === "when-waiting" && design !== null ? screenHeld(screen, design) : undefined;
+  const buttons = decisionButtons(shown, note, busy, held);
+  // A design the text on screen does not show is read into the pane once per digest: the pane's
+  // read bumps `version`, and the bar reads the design again after it.
+  const asked = useRef<string | undefined>(undefined);
+  const stale = held === READING_NEW_TEXT && screen !== undefined ? design?.digest : undefined;
+  useEffect(() => {
+    if (stale === undefined || asked.current === stale) return;
+    asked.current = stale;
+    onStale?.();
+  }, [stale, onStale]);
   const changed = changedSince(opened, design?.digest);
   const decide = async (event: DesignDecisionEvent): Promise<void> => {
     if (design === null || !GATE.take(uid)) return;
@@ -103,8 +124,10 @@ export function DecisionBar({
       } else {
         setAnswer({ text: r.error.message, ok: false });
       }
-      // Read again either way: a refusal because the design changed shows the new text, marked.
+      // Read again either way: a refusal because the design changed shows the new text, marked. In
+      // the pane the text is the pane's, so it is read again too, and the decision held until it is.
       if (!r.ok && !isDesignChanged(r.error.code)) return;
+      if (!r.ok) onStale?.();
       setReads((n) => n + 1);
     } finally {
       GATE.release(uid);
@@ -159,6 +182,11 @@ export function DecisionBar({
         Reject
       </button>
       {buttons.blocked !== undefined && <span className="request-blocked">{buttons.blocked}</span>}
+      {held !== undefined && buttons.blocked === undefined && (
+        <span className="muted decision-held" role="status">
+          {held}
+        </span>
+      )}
     </>
   );
 

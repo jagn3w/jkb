@@ -1,10 +1,12 @@
 //! A design waiting on the operator is decided wherever its task opens, in the built app, in
 //! Electron (the Code Factory design, "The Tasks pane is `task.show` and `task.edit`"): the Tasks
 //! tab's Board card of a task in design review opens it in the Design tab's Tasks pane, which shows
-//! the decision at its top with Approve enabled; Approve sends one `workflow.fire` naming
-//! `approve_design`, `design_review` and the digest of the design read, and the answer is drawn in
-//! place while the pane reads the task again. Then a jump to a task the design does not list says
-//! so, rather than drawing an empty pane.
+//! the decision at its top with Approve enabled; Approve sends a `workflow.fire` naming
+//! `approve_design`, `design_review` and the digest of the design read. The first is refused as
+//! stale (the designer revised it meanwhile), and Approve is offered again only once the pane shows
+//! the revised text; the second goes through, its answer drawn in place while the pane reads the
+//! task again. Then a jump to a task the design does not list says so, rather than drawing an
+//! empty pane.
 //
 // The app talks to a stand-in `jkb serve` on loopback (tasks-smoke.test.mjs's pattern) answering
 // what the Tasks tab's Board and the Design tab send (`queue.show`, `task.board`, a session registry
@@ -22,7 +24,7 @@ import test, { after, before } from "node:test";
 import * as Y from "yjs";
 
 import { launch, mainEntry, quit, shoot, SMOKE_TEST_MS, smokeSkip } from "./electron-harness.mjs";
-import { FEED_OPS, feedAnswer, realOps, startStandin } from "./standin-daemon.mjs";
+import { FEED_OPS, feedAnswer, realOps, refusal, startStandin } from "./standin-daemon.mjs";
 
 const skip = smokeSkip();
 const opts = { skip, timeout: SMOKE_TEST_MS };
@@ -38,8 +40,13 @@ const STATE = (() => {
 
 const WAITING = { uid: "task:floor", title: "Work view: a live floor of what is happening now" };
 const DESIGN_TEXT = "Design: one component over every staging branch\n\nSummary: the session's Work tab and the overall Work view are one component.\n\nOperator decisions: flagged (operator-flagged screens).";
-const BODY = `${WAITING.title}\n\nThe operator asked for a live floor.\n\n${DESIGN_TEXT}\n`;
 const DIGEST = "d1gest";
+/** The design as the designer revised it while the operator read the first: what a stale refusal brings. */
+const REVISED_TEXT = "Design: one component, one lane per staging branch\n\nSummary: each staging branch is a lane of its own.";
+const REVISED_DIGEST = "d2gest";
+/** The design jkb has now, and its digest: the first until the first Approve is refused as stale. */
+let designNow = { text: DESIGN_TEXT, digest: DIGEST };
+const body = () => `${WAITING.title}\n\nThe operator asked for a live floor.\n\n${designNow.text}\n`;
 const planTask = { uid: WAITING.uid, title: WAITING.title, status: "open", priority: 1, depth: 0, claimed_by: null, strategy: "default:design-reviewed", found_in: [] };
 const PLANS = {
   uid: DESIGN.uid,
@@ -104,7 +111,11 @@ function workflow(uid) {
       phase,
       may_fire: waiting ? ["approve_design", "reject_design", "cancel"] : ["cancel"],
       operator_only: waiting ? [{ kind: "flagged", describe: "it changes a screen you flagged" }] : [],
-      design: waiting ? { text: DESIGN_TEXT, summary: "the session's Work tab and the overall Work view are one component.", decisions_text: "Operator decisions: flagged (operator-flagged screens).", digest: DIGEST, earlier: [] } : null,
+      design: waiting
+        ? designNow.digest === DIGEST
+          ? { text: DESIGN_TEXT, summary: "the session's Work tab and the overall Work view are one component.", decisions_text: "Operator decisions: flagged (operator-flagged screens).", digest: DIGEST, earlier: [] }
+          : { text: REVISED_TEXT, summary: "each staging branch is a lane of its own.", decisions_text: null, digest: REVISED_DIGEST, earlier: [DESIGN_TEXT] }
+        : null,
     },
   };
 }
@@ -114,7 +125,7 @@ function show(uid) {
   return {
     result: "task",
     task: {
-      item: { id: 1, uid, kind: "task", status: phase === "design_review" ? "open" : "in_progress", priority: 1, due: null, namespace: "tasks/repos/jkb/inbox", content: BODY, tags: [] },
+      item: { id: 1, uid, kind: "task", status: phase === "design_review" ? "open" : "in_progress", priority: 1, due: null, namespace: "tasks/repos/jkb/inbox", content: body(), tags: [] },
       transitions: phase === "design_review" ? [] : [{ at: "2026-12-30T12:00:00.000Z", event: "approve_design", to: "implement", branch: null, pr: null }],
       subtasks: [],
     },
@@ -161,6 +172,13 @@ function answer(req) {
       return workflow(req.uid);
     case "workflow.fire":
       fires.push(req);
+      // The first Approve names the design the operator first read, which the designer has since
+      // revised: jkb refuses it as stale, as `workflow.fire` does a digest it no longer has.
+      if (fires.length === 1) {
+        designNow = { text: `${DESIGN_TEXT}\n\n${REVISED_TEXT}`, digest: REVISED_DIGEST };
+        return refusal(409, "stale", "the design changed since it was read");
+      }
+      if (req.design_digest !== designNow.digest) return refusal(409, "stale", "the design changed since it was read");
       phase = "implement";
       return { result: "workflow_moved", outcome: { moved: true, phase: "implement", event: "approve_design", refusal: null, revoked: 0 } };
     default:
@@ -254,11 +272,29 @@ test("the Board card of a task waiting on the operator opens its pane with the d
   assert.equal(selected, "Design: one component over every staging branch");
   await shootBoth("decision-pane-waiting");
 
+  // The designer revised the design meanwhile: jkb refuses the Approve as stale. Approve comes back
+  // only once the pane shows the revised text, never while it still shows the text first read.
+  await approve.click();
+  await bar.locator(".request-said", { hasText: "the design changed since it was read" }).waitFor();
+  assert.deepEqual(fires[0], { op: "workflow.fire", uid: WAITING.uid, event: "approve_design", from: "design_review", design_digest: DIGEST });
+  await page.waitForFunction(
+    () => {
+      const b = [...document.querySelectorAll("#view-pane-tasks .decision-bar button")].find((x) => x.textContent?.trim() === "Approve");
+      return b !== undefined && !b.disabled;
+    },
+    null,
+    { timeout: 10_000 },
+  );
+  const onScreen = await pane().getByRole("textbox", { name: "Task text" }).inputValue();
+  assert.ok(onScreen.includes(REVISED_TEXT), `Approve is offered again only with the revised design on screen; the pane shows:\n${onScreen}`);
+  await bar.locator(".design-decision-changed").waitFor();
+  await shootBoth("decision-pane-stale");
+
   const showsBefore = shows.length;
   await approve.click();
   await bar.locator(".request-started", { hasText: "Approved: the task is now waiting to be built." }).waitFor();
-  assert.equal(fires.length, 1, "one decision, one fire");
-  assert.deepEqual(fires[0], { op: "workflow.fire", uid: WAITING.uid, event: "approve_design", from: "design_review", design_digest: DIGEST });
+  assert.equal(fires.length, 2, "the refused fire and the one that went through");
+  assert.deepEqual(fires[1], { op: "workflow.fire", uid: WAITING.uid, event: "approve_design", from: "design_review", design_digest: REVISED_DIGEST });
   // The bar stays to say what happened, with nothing left to decide; the pane read the task again.
   await bar.locator(".decision-bar-title", { hasText: "Design decision" }).waitFor();
   assert.equal(await bar.getByRole("button", { name: "Approve", exact: true }).count(), 0, "nothing left to decide: no buttons");
