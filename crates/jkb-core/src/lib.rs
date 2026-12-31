@@ -177,6 +177,22 @@ pub(crate) fn manifest_dir() -> std::path::PathBuf {
     )
 }
 
+/// A file of the repository, by its path from the repository root: the one way this crate's tests
+/// read outside its directory. Pass a string literal: `dev-scripts.test.sh` case22 reads every call
+/// and holds `crates/fast-tier-inputs` to them, so the fast tier tests this crate when one changes.
+#[cfg(test)]
+pub(crate) fn repo_file(path: &str) -> std::path::PathBuf {
+    manifest_dir().join("../..").join(path)
+}
+
+/// The `crates/` directory, for a test that walks every crate's source. Only a crate the fast tier
+/// tests on every change may define this (`_GATE_SCANS_EVERY_CRATE` in `scripts/lib.sh`), which
+/// is why it is named rather than spelled `manifest_dir().join("..")`.
+#[cfg(test)]
+pub(crate) fn crates_scan() -> std::path::PathBuf {
+    manifest_dir().join("..")
+}
+
 /// Refuse a path on a filesystem shared with another kernel — the rule `Db::open` applies to a
 /// database, offered for the other file whose writer must be the host: `jkb serve`'s token, which
 /// the dev container sees through the `~/.jkb` bind. A daemon started in the container would
@@ -210,7 +226,7 @@ mod manifest_dir_tests {
             }
         }
         let mut files = Vec::new();
-        walk(&super::manifest_dir().join(".."), &mut files);
+        walk(&super::crates_scan(), &mut files);
         assert!(
             files.len() > 50,
             "scanned {} files; the walk is broken",

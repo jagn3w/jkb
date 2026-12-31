@@ -62,6 +62,12 @@ fn manifest_dir() -> std::path::PathBuf {
     )
 }
 
+/// A file of the repository, by its path from the repository root: the one way these tests read
+/// outside the crate, so `dev-scripts.test.sh` case22 can hold `crates/fast-tier-inputs` to it.
+fn repo_file(path: &str) -> std::path::PathBuf {
+    manifest_dir().join("../..").join(path)
+}
+
 fn db_path(dir: &TempDir) -> std::path::PathBuf {
     dir.path().join("jkb.db")
 }
@@ -6719,11 +6725,7 @@ fn workflow_agent_copy_set_show_and_export() {
 
     // Export into a copy of the packaged file: that entry moves to its next version.
     let file = dir.path().join("agents.json");
-    std::fs::copy(
-        manifest_dir().join("../jkb-core/src/workflow/agents.json"),
-        &file,
-    )
-    .unwrap();
+    std::fs::copy(repo_file("crates/jkb-core/src/workflow/agents.json"), &file).unwrap();
     jkb(&db)
         .args(["workflow", "agent", "export", "swarm-coordinator", "--file"])
         .arg(&file)

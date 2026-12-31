@@ -266,110 +266,51 @@ fn trusted_local_is_the_set_rbac_lets_write_local_rows() {
 }
 
 /// A local row decides exactly one thing on a landing path: a `recorded` landing (the operator's
-/// ruling of 2027-01-01, which retired "a local row is advisory"). Pinned here: the one read of the
-/// record on a landing path is [`jkb_core::check_run::landing_pass`] and its refusal,
-/// `no_landing_pass`, both called from `crates/jkb-api/src/land.rs`, whose qualifying clauses are
-/// that module's and are tested there. Every other file on a landing path names no read of the
-/// record (its core module, its table, its read ops or its row type): the landing carries only the
-/// chosen run's id and base, as `check_run`, a field. Every check-run read goes through
-/// `jkb_core::check_run`, because only that module (and its migrations) names the table. CI's
-/// verdict on a staging branch reaches a landing path only through `jkb_core::staging`, which reads
-/// CI rows alone (a local row never reddens or verifies a branch, pinned there by
-/// `a_local_check_run_on_a_post_neither_reddens_nor_verifies`).
+/// ruling of 2027-01-01, which retired "a local row is advisory"). The Rust half is `jkb_core`'s
+/// `no_landing_crate_reads_a_check_run`, whose tests walk every crate already, and which pins the one
+/// landing-path read ([`jkb_core::check_run::landing_pass`] and `no_landing_pass`, from
+/// `crates/jkb-api/src/land.rs`). This is the scripts half: the merge queue names no read of the
+/// record (its core module, its table, its read ops or its row type), and no script reads its table
+/// directly.
 #[test]
-fn no_landing_path_reads_a_check_run() {
-    let root = crate::manifest_dir().join("../..");
-    let landing = [
-        "crates/jkb-land",
-        "crates/jkb-land-host",
-        "crates/jkb-land-trust",
-        "crates/jkb-api/src/land.rs",
-        "crates/jkb-api/src/land",
-        "crates/jkb-api/src/review_gate.rs",
-        "crates/jkb-api/src/sessions.rs",
-        "crates/jkb-core/src/exec/land.rs",
-        "crates/jkb-core/src/exec/land",
-        "crates/jkb-core/src/reviews.rs",
-        "crates/jkb-cli/src/land_cli.rs",
-        "crates/jkb-cli/src/session.rs",
-        "crates/jkb-cli/src/staging.rs",
-        "crates/jkb-cli/src/exec_cli/land_runner.rs",
-        "crates/jkb-cli/src/exec_cli/land_runner",
-        "scripts/merge-queue.sh",
-    ];
-    let names = ["check_runs", "CheckShow", "CheckReuse", "CheckRun"];
-    let phrases = [
+fn no_landing_script_reads_a_check_run() {
+    let queue = crate::repo_file("scripts/merge-queue.sh");
+    let text = std::fs::read_to_string(&queue).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}: update this test to where the merge queue lives now",
+            queue.display()
+        )
+    });
+    let tokens: Vec<&str> = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .collect();
+    for n in ["check_runs", "CheckShow", "CheckReuse", "CheckRun"] {
+        assert!(!tokens.contains(&n), "scripts/merge-queue.sh names `{n}`");
+    }
+    for p in [
         "check.show",
         "check.reuse",
         "check show",
         "check reuse",
         "check_run::",
-    ];
-    // The one landing-path read, and the only file allowed it.
-    let reads = [
-        "jkb_core::check_run::landing_pass(",
-        "jkb_core::check_run::no_landing_pass(",
-    ];
-    let reader = root.join("crates/jkb-api/src/land.rs");
-    let mut read_seen = [false; 2];
-    let mut files = Vec::new();
-    for p in landing {
-        let path = root.join(p);
-        assert!(
-            path.exists(),
-            "{p} is gone: update this list to where landing lives now"
-        );
-        walk(&path, &mut files);
+    ] {
+        assert!(!text.contains(p), "scripts/merge-queue.sh names `{p}`");
     }
-    for f in &files {
-        let mut text = std::fs::read_to_string(f).unwrap_or_default();
-        if *f == reader {
-            for (i, r) in reads.iter().enumerate() {
-                read_seen[i] = text.contains(r);
-                text = text.replace(r, "");
-            }
-            // Its doc links name the read, with no call.
-            text = text.replace("jkb_core::check_run::landing_pass`", "`");
-        }
-        let tokens: Vec<&str> = text
-            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .collect();
-        for n in names {
-            assert!(!tokens.contains(&n), "{} names `{n}`", f.display());
-        }
-        for p in phrases {
-            assert!(!text.contains(p), "{} names `{p}`", f.display());
-        }
-    }
-    assert_eq!(
-        read_seen,
-        [true, true],
-        "land.rs no longer makes the one landing-path read of a check run: update this test"
-    );
-    // And the table is named only by its module and its migration.
+    let scripts = crate::repo_file("scripts/");
     let mut all = Vec::new();
-    walk(&root.join("crates"), &mut all);
-    walk(&root.join("scripts"), &mut all);
+    walk(&scripts, &mut all);
+    assert!(
+        all.len() > 10,
+        "walked {} scripts; the walk is broken",
+        all.len()
+    );
     for f in &all {
-        let rel = f
-            .strip_prefix(&root)
-            .unwrap_or(f)
-            .to_string_lossy()
-            .into_owned();
-        if rel.starts_with("crates/jkb-core/src/check_run")
-            || rel.ends_with("V045__check_runs.sql")
-            || rel.ends_with("V063__ci_runs.sql")
-            || rel.ends_with("V065__check_run_allocation.sql")
-            || rel.starts_with("crates/jkb-core/src/changelog.rs")
-            || rel.starts_with("crates/jkb-api/src/check/tests.rs")
-        {
-            continue;
-        }
         let text = std::fs::read_to_string(f).unwrap_or_default();
         for sql in ["FROM check_runs", "JOIN check_runs", "UPDATE check_runs"] {
             assert!(
                 !text.contains(sql),
-                "{rel} reads the table directly: `{sql}`"
+                "{} reads the table directly: `{sql}`",
+                f.display()
             );
         }
     }

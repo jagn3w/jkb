@@ -251,7 +251,7 @@ mod tests {
                 }
             }
         }
-        let crates = crate::manifest_dir().join("..");
+        let crates = crate::crates_scan();
         let mut files = Vec::new();
         walk(&crates, &mut files);
         assert!(

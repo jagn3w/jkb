@@ -23,7 +23,8 @@
 //! fast-tier row of exactly a head, recorded by an implementer, a reviewer, the land runner or the
 //! operator with its base and scope, lets a `ci` session's landing of that head run no gate
 //! ([`jkb_core::check_run::landing_pass`]). It is the only landing-path read of the record
-//! (`no_landing_path_reads_a_check_run`); every other reader is advisory.
+//! (`jkb_core`'s `no_landing_crate_reads_a_check_run`, and `no_landing_script_reads_a_check_run`);
+//! every other reader is advisory.
 
 use jkb_core::check_run;
 use jkb_core::roles::Role;

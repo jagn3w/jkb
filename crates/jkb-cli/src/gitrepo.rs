@@ -5628,17 +5628,15 @@ mod tests {
         );
     }
 
-    /// The crates directory, and the roots the spawn scan walks: this crate, and the land runner's two
-    /// (`jkb-land`, `jkb-land-trust`), whose spawns the binary runs as its own. Their files are named
-    /// from the crates directory (`jkb-land-trust/src/jail.rs`), this crate's from its root.
-    fn spawn_scan_roots(root: &Path) -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
-        let crates = root.parent().expect("the crates directory").to_owned();
-        let roots = vec![
-            root.to_owned(),
-            crates.join("jkb-land"),
-            crates.join("jkb-land-trust"),
-        ];
-        (crates, roots)
+    /// The roots the spawn scan walks, each with the prefix its files are named under: this crate,
+    /// named from its root, and the land runner's two (`jkb-land`, `jkb-land-trust`), whose spawns
+    /// the binary runs as its own, named from the crates directory (`jkb-land-trust/src/jail.rs`).
+    fn spawn_scan_roots() -> [(&'static str, std::path::PathBuf); 3] {
+        [
+            ("", crate::repo_file("crates/jkb-cli")),
+            ("jkb-land", crate::repo_file("crates/jkb-land")),
+            ("jkb-land-trust", crate::repo_file("crates/jkb-land-trust")),
+        ]
     }
 
     /// NO SPAWN IN THE CRATE — production or test — resolves a repository from
@@ -5667,12 +5665,13 @@ mod tests {
     ///    defaulting to silence.
     #[test]
     fn no_spawn_in_the_crate_resolves_a_repository_unscrubbed() {
-        let root = &crate::manifest_dir();
+        let roots = spawn_scan_roots();
+        let root = &roots[0].1;
         let mut files: Vec<std::path::PathBuf> = Vec::new();
         // The CRATE ROOT, so the claim "every .rs under the crate" is true — a `build.rs` git
         // spawn was outside a `src/` + `tests/` walk while the doc said coverage was complete.
         // `target/` is skipped: it holds generated sources that are not ours to classify.
-        let (crates, mut stack) = spawn_scan_roots(root);
+        let mut stack: Vec<std::path::PathBuf> = roots.iter().map(|(_, d)| d.clone()).collect();
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -5706,10 +5705,10 @@ mod tests {
             let Ok(src) = std::fs::read_to_string(path) else {
                 continue;
             };
-            let rel = path
-                .strip_prefix(root)
-                .or_else(|_| path.strip_prefix(&crates))
-                .unwrap_or(path)
+            let rel = roots
+                .iter()
+                .find_map(|(name, dir)| Some(Path::new(name).join(path.strip_prefix(dir).ok()?)))
+                .unwrap_or_else(|| path.clone())
                 .display()
                 .to_string();
             // CODE, not text. A raw-line scan cannot see a call rustfmt has split across lines

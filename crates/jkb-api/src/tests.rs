@@ -5958,7 +5958,7 @@ fn the_api_answers_are_the_wire_the_app_decodes() {
             },
         },
     });
-    let file = crate::manifest_dir().join("../../ui/core/test/fixtures/api-wire.json");
+    let file = crate::repo_file("ui/core/test/fixtures/api-wire.json");
     if std::env::var_os(WRITE_API_FIXTURE).is_some() {
         let text = serde_json::to_string_pretty(&answers).unwrap() + "\n";
         std::fs::write(&file, text).unwrap();

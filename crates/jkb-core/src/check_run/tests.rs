@@ -1499,3 +1499,135 @@ fn a_running_or_abandoned_run_does_not_vouch_for_a_landing() {
     fill(&db, id, &key, tail, FinishedVia::Post).unwrap();
     assert_eq!(pass_of(&db, C1), Some(id));
 }
+
+/// A local row decides exactly one thing on a landing path: a `recorded` landing (the operator's
+/// ruling of 2027-01-01, which retired "a local row is advisory"). Pinned here, for the Rust: the one
+/// read of the record on a landing path is [`super::landing_pass`] and its refusal,
+/// [`super::no_landing_pass`], both called from `crates/jkb-api/src/land.rs`, whose qualifying
+/// clauses are this module's and are tested above. Every other file on a landing path names no read
+/// of the record (its core module, its table, its read ops or its row type): the landing carries only
+/// the chosen run's id and base, as `check_run`, a field. Only this module (and its migrations) names
+/// the table, so every check-run read goes through `check_run`. CI's verdict on a staging branch
+/// reaches a landing path only through `staging`, which reads CI rows alone (a local row never
+/// reddens or verifies a branch, pinned there by
+/// `a_local_check_run_on_a_post_neither_reddens_nor_verifies`). It lives in this crate because the
+/// fast tier tests it on every change, and it walks every crate; `jkb-api`'s
+/// `no_landing_script_reads_a_check_run` is the scripts half.
+#[test]
+fn no_landing_crate_reads_a_check_run() {
+    fn walk(path: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        if path.is_file() {
+            if path
+                .extension()
+                .is_some_and(|e| e == "rs" || e == "sh" || e == "sql")
+            {
+                out.push(path.to_path_buf());
+            }
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.file_name()
+                .is_some_and(|n| n == "target" || n == "node_modules")
+            {
+                continue;
+            }
+            walk(&p, out);
+        }
+    }
+    let crates = crate::crates_scan();
+    let landing = [
+        "jkb-land",
+        "jkb-land-host",
+        "jkb-land-trust",
+        "jkb-api/src/land.rs",
+        "jkb-api/src/land",
+        "jkb-api/src/review_gate.rs",
+        "jkb-api/src/sessions.rs",
+        "jkb-core/src/exec/land.rs",
+        "jkb-core/src/exec/land",
+        "jkb-core/src/reviews.rs",
+        "jkb-cli/src/land_cli.rs",
+        "jkb-cli/src/session.rs",
+        "jkb-cli/src/staging.rs",
+        "jkb-cli/src/exec_cli/land_runner.rs",
+        "jkb-cli/src/exec_cli/land_runner",
+    ];
+    let mut files = Vec::new();
+    for p in landing {
+        let path = crates.join(p);
+        assert!(
+            path.exists(),
+            "crates/{p} is gone: update this list to where landing lives now"
+        );
+        walk(&path, &mut files);
+    }
+    let names = ["check_runs", "CheckShow", "CheckReuse", "CheckRun"];
+    let phrases = [
+        "check.show",
+        "check.reuse",
+        "check show",
+        "check reuse",
+        "check_run::",
+    ];
+    // The one landing-path read, and the only file allowed it.
+    let reads = [
+        "jkb_core::check_run::landing_pass(",
+        "jkb_core::check_run::no_landing_pass(",
+    ];
+    let reader = crates.join("jkb-api/src/land.rs");
+    let mut read_seen = [false; 2];
+    for f in &files {
+        let mut text = std::fs::read_to_string(f).unwrap_or_default();
+        if *f == reader {
+            for (i, r) in reads.iter().enumerate() {
+                read_seen[i] = text.contains(r);
+                text = text.replace(r, "");
+            }
+            // Its doc links name the read, with no call.
+            text = text.replace("jkb_core::check_run::landing_pass`", "`");
+        }
+        let tokens: Vec<&str> = text
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .collect();
+        for n in names {
+            assert!(!tokens.contains(&n), "{} names `{n}`", f.display());
+        }
+        for p in phrases {
+            assert!(!text.contains(p), "{} names `{p}`", f.display());
+        }
+    }
+    assert_eq!(
+        read_seen,
+        [true, true],
+        "land.rs no longer makes the one landing-path read of a check run: update this test"
+    );
+    // And the table is named only by its module and its migrations.
+    let mut all = Vec::new();
+    walk(&crates, &mut all);
+    for f in &all {
+        let rel = format!(
+            "crates/{}",
+            f.strip_prefix(&crates).unwrap_or(f).to_string_lossy()
+        );
+        if rel.starts_with("crates/jkb-core/src/check_run")
+            || rel.ends_with("V045__check_runs.sql")
+            || rel.ends_with("V063__ci_runs.sql")
+            || rel.ends_with("V065__check_run_allocation.sql")
+            || rel.starts_with("crates/jkb-core/src/changelog.rs")
+            || rel.starts_with("crates/jkb-api/src/check/tests.rs")
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(f).unwrap_or_default();
+        for sql in ["FROM check_runs", "JOIN check_runs", "UPDATE check_runs"] {
+            assert!(
+                !text.contains(sql),
+                "{rel} reads the table directly: `{sql}`"
+            );
+        }
+    }
+}

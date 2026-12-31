@@ -27,13 +27,18 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-/// The workspace's `crates/`, from the `CARGO_MANIFEST_DIR` `cargo test` sets at run time (never
+/// This crate's directory, from the `CARGO_MANIFEST_DIR` `cargo test` sets at run time (never
 /// baked in: the build directory is shared across checkouts).
-fn crates_dir() -> PathBuf {
-    let dir = PathBuf::from(
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo test sets CARGO_MANIFEST_DIR"),
-    );
-    dir.parent().unwrap().to_owned()
+    )
+}
+
+/// A file of the repository, by its path from the repository root: the one way these tests read
+/// another crate, so `dev-scripts.test.sh` case22 can hold `crates/fast-tier-inputs` to it.
+fn repo_file(path: &str) -> PathBuf {
+    manifest_dir().join("../..").join(path)
 }
 
 /// Every dependency `manifest` declares, by the name the code uses, of any kind but `dev-`; or why
@@ -76,9 +81,9 @@ fn parse_dependencies(manifest: &str) -> Result<BTreeSet<String>, String> {
     Ok(deps)
 }
 
-/// [`parse_dependencies`] of the workspace crate `krate`, which has no build script.
-fn dependencies(krate: &str) -> BTreeSet<String> {
-    let dir = crates_dir().join(krate);
+/// [`parse_dependencies`] of the workspace crate in `dir`, which has no build script.
+fn dependencies(dir: &std::path::Path) -> BTreeSet<String> {
+    let krate = dir.file_name().unwrap_or_default().to_string_lossy();
     assert!(
         !dir.join("build.rs").exists(),
         "{krate} has a build script: code that runs at build time, outside every check here"
@@ -96,7 +101,7 @@ fn the_dependencies_are_the_named_ones() {
     // The runner: no daemon client, no database, no network, no raw syscalls — those are `jkb-cli`'s
     // (the `Daemon` it implements) and `jkb-land-trust`'s (every open and spawn).
     assert_eq!(
-        dependencies("jkb-land"),
+        dependencies(&repo_file("crates/jkb-land")),
         set(&[
             "anyhow",
             "jkb-land-trust",
@@ -109,18 +114,18 @@ fn the_dependencies_are_the_named_ones() {
     // crate for the `Host` token its host-only constructors ask for and the admissions lookup; the
     // runner does not (above), so it can name neither.
     assert_eq!(
-        dependencies("jkb-land-trust"),
+        dependencies(&repo_file("crates/jkb-land-trust")),
         set(&["anyhow", "jkb-land-host", "jkb-types", "rustix"])
     );
     // The host's crate: std alone.
-    assert_eq!(dependencies("jkb-land-host"), set(&[]));
+    assert_eq!(dependencies(&repo_file("crates/jkb-land-host")), set(&[]));
     // The vocabulary the runner shares with the daemon: pure, and so is everything it reaches.
     // `serde_json` is the harness seam's (adapter-owned JSON values); the runner names it already.
     assert_eq!(
-        dependencies("jkb-types"),
+        dependencies(&repo_file("crates/jkb-types")),
         set(&["blake3", "jkb-fsm", "serde", "serde_json", "thiserror"])
     );
-    assert_eq!(dependencies("jkb-fsm"), set(&[]));
+    assert_eq!(dependencies(&repo_file("crates/jkb-fsm")), set(&[]));
 }
 
 #[test]
@@ -146,19 +151,25 @@ fn the_reader_sees_every_kind_of_dependency() {
 
 #[test]
 fn the_disallow_lints_are_forbidden_and_configured() {
-    let lib = std::fs::read_to_string(crates_dir().join("jkb-land/src/lib.rs")).unwrap();
+    let lib = std::fs::read_to_string(repo_file("crates/jkb-land/src/lib.rs")).unwrap();
     assert!(
         lib.contains("#![forbid(clippy::disallowed_methods, clippy::disallowed_types)]"),
         "jkb-land's root no longer forbids the two lints: an `#[allow]` in the runner would compile"
     );
-    for krate in ["jkb-land", "jkb-land-trust"] {
-        let root = std::fs::read_to_string(crates_dir().join(krate).join("src/lib.rs")).unwrap();
+    for (krate, lib) in [
+        ("jkb-land", repo_file("crates/jkb-land/src/lib.rs")),
+        (
+            "jkb-land-trust",
+            repo_file("crates/jkb-land-trust/src/lib.rs"),
+        ),
+    ] {
+        let root = std::fs::read_to_string(lib).unwrap();
         assert!(
             root.contains("#![forbid(unsafe_code)]"),
             "{krate}'s root no longer forbids `unsafe`: an `extern` block reaches any syscall"
         );
     }
-    let conf = std::fs::read_to_string(crates_dir().join("jkb-land/clippy.toml")).unwrap();
+    let conf = std::fs::read_to_string(repo_file("crates/jkb-land/clippy.toml")).unwrap();
     for needed in [
         "\"std::fs::read\"",
         "\"std::fs::read_to_string\"",
@@ -385,7 +396,7 @@ fn hidden_code(source: &str) -> Vec<String> {
 #[test]
 fn no_cfg_hides_code_from_the_lint() {
     let mut found = Vec::new();
-    for f in sources(&crates_dir().join("jkb-land/src")) {
+    for f in sources(&repo_file("crates/jkb-land/src")) {
         for h in hidden_code(&std::fs::read_to_string(&f).unwrap()) {
             found.push(format!("{}: {h}", f.display()));
         }
@@ -642,7 +653,7 @@ fn file_items(items: &[syn::Item]) -> Vec<(String, String)> {
 
 #[test]
 fn the_trust_base_hands_out_nothing_aimable() {
-    let dir = crates_dir().join("jkb-land-trust/src");
+    let dir = repo_file("crates/jkb-land-trust/src");
     let mut found = Vec::new();
     let mut used = BTreeSet::new();
     for f in sources(&dir) {
@@ -706,7 +717,7 @@ fn the_aimable_reader_sees_through_what_fooled_the_line_reader() {
 fn the_installed_binary_builds_neither_crate_with_testing() {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let out = std::process::Command::new(cargo)
-        .current_dir(crates_dir().join("jkb-cli"))
+        .current_dir(repo_file("crates/jkb-cli"))
         .args([
             "tree",
             "--offline",
@@ -736,7 +747,7 @@ fn the_installed_binary_builds_neither_crate_with_testing() {
     // ...and the reader sees the feature where it is on: jkb-cli's tests.
     let dev =
         std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-            .current_dir(crates_dir().join("jkb-cli"))
+            .current_dir(repo_file("crates/jkb-cli"))
             .args([
                 "tree",
                 "--offline",
@@ -835,7 +846,7 @@ fn secret_items(items: &[syn::Item], out: &mut Vec<String>) {
 #[test]
 fn no_secret_or_identity_input_is_nameable_from_the_runner() {
     let mut found = Vec::new();
-    for f in sources(&crates_dir().join("jkb-land-trust/src")) {
+    for f in sources(&repo_file("crates/jkb-land-trust/src")) {
         if f.to_string_lossy().contains("tests") {
             continue;
         }
@@ -844,7 +855,7 @@ fn no_secret_or_identity_input_is_nameable_from_the_runner() {
         secret_items(&file.items, &mut here);
         found.extend(here.into_iter().map(|h| format!("{}: {h}", f.display())));
     }
-    for f in sources(&crates_dir().join("jkb-land/src")) {
+    for f in sources(&repo_file("crates/jkb-land/src")) {
         let text = std::fs::read_to_string(&f).unwrap();
         for v in SECRET_VALUES {
             if text.contains(v) {
@@ -1023,7 +1034,7 @@ fn global_state(source: &str) -> Vec<String> {
 /// depend on — and its one process-wide change, the hardened environment, takes the `Host`.
 #[test]
 fn the_trust_base_keeps_no_global_state_the_runner_could_set() {
-    let dir = crates_dir().join("jkb-land-trust/src");
+    let dir = repo_file("crates/jkb-land-trust/src");
     let mut found = Vec::new();
     for f in sources(&dir) {
         let rel = f.strip_prefix(&dir).unwrap().display().to_string();

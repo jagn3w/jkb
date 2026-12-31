@@ -153,6 +153,8 @@ const PLACED: &[(&str, Layer, Build)] = &[
     ("in_tree_registry_ref", Distribution, TestOnly),
     ("open_knowing", Distribution, TestOnly),
     ("manifest_dir", Distribution, TestOnly),
+    ("repo_file", Distribution, TestOnly),
+    ("crates_scan", Distribution, TestOnly),
     ("manifest_dir_tests", Distribution, TestOnly),
     ("layering", Distribution, TestOnly),
 ];

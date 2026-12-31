@@ -418,7 +418,7 @@ fn a_root_refuses_every_write_through_a_link_below_it() {
     assert!(root.read(Path::new("settings.json")).is_err());
     // A path that leaves the root.
     assert!(root
-        .append(Path::new("../victim/settings.json"), b"x")
+        .append(Path::new("../victim/settings.json"), b"x") // fast-tier-inputs: a traversal
         .is_err());
 
     assert_eq!(

@@ -21,9 +21,6 @@ use std::path::{Path, PathBuf};
 /// The adapter: everything under it may name Claude Code.
 const ADAPTER: &str = "crates/jkb-cli/src/harness/claude_code/";
 
-/// The baseline, beside this file.
-const BASELINE: &str = "tests/harness_leak_baseline.txt";
-
 /// The variable that makes the test write a lowered baseline.
 const BLESS_VAR: &str = "JKB_HARNESS_LEAK_BLESS";
 
@@ -60,22 +57,23 @@ fn has_word(line: &str, word: &str) -> bool {
     })
 }
 
-/// Every file's count of leaking lines under `root` (a checkout), keyed by its path from `root`;
-/// or the exception markers that give no reason.
-fn scan(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> {
+/// Every file's count of leaking lines under `crates` (a checkout's `crates/`), keyed by its path
+/// from the checkout; or the exception markers that give no reason.
+fn scan(crates: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> {
     let mut files = Vec::new();
-    let crates = root.join("crates");
-    for entry in std::fs::read_dir(&crates).into_iter().flatten().flatten() {
+    for entry in std::fs::read_dir(crates).into_iter().flatten().flatten() {
         walk(&entry.path().join("src"), &mut files);
     }
     let mut counts = BTreeMap::new();
     let mut bad = Vec::new();
     for path in files {
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = format!(
+            "crates/{}",
+            path.strip_prefix(crates)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
         if rel.starts_with(ADAPTER) {
             continue;
         }
@@ -175,17 +173,21 @@ fn bless(
     }
 }
 
-fn checkout() -> PathBuf {
+/// This crate's directory, read at run time from the `CARGO_MANIFEST_DIR` that `cargo test` sets.
+fn manifest_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-        .join("../..")
+}
+
+/// The `crates/` directory, whose every crate's source this test walks.
+fn crates_scan() -> PathBuf {
+    manifest_dir().join("..")
 }
 
 #[test]
 fn no_new_claude_code_reference_outside_the_adapter() {
-    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
-    let baseline_path = manifest.join(BASELINE);
+    let baseline_path = manifest_dir().join("tests/harness_leak_baseline.txt"); // beside this file
     let baseline = read_baseline(&std::fs::read_to_string(&baseline_path).unwrap_or_default());
-    let current = match scan(&checkout()) {
+    let current = match scan(&crates_scan()) {
         Ok(c) => c,
         Err(bad) => panic!("{}", bad.join("\n")),
     };
@@ -241,7 +243,7 @@ fn the_scanner_counts_outside_the_adapter_only() {
         "\"PreToolUse\" // harness-leak: the legacy spelling parses forever\n\"SubagentStop\"\n\
          HarnessEvent::SessionStarted\nPostToolUseFailure\n",
     );
-    let counts = scan(root).unwrap();
+    let counts = scan(&root.join("crates")).unwrap();
     assert_eq!(counts.get("crates/x/src/a.rs"), Some(&1));
     // `SubagentStop` and `PostToolUseFailure` count; the marked line and the neutral
     // `SessionStarted` do not.
@@ -252,7 +254,7 @@ fn the_scanner_counts_outside_the_adapter_only() {
     );
 
     file("crates/x/src/c.rs", "\"x\" // harness-leak:   \n");
-    let bad = scan(root).unwrap_err();
+    let bad = scan(&root.join("crates")).unwrap_err();
     assert!(bad[0].contains("crates/x/src/c.rs:1"), "{bad:?}");
 }
 

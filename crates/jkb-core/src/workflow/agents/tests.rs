@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use super::{
     agent_sets, copy, export, list, packaged, packaged_base, parse_file, placeholders, render,
@@ -1178,9 +1179,7 @@ fn the_scope_rule_carves_out_exactly_the_findings_the_coordinator_closes() {
 /// is a flag passed to the template, and nothing parks a task by tag any more.
 #[test]
 fn the_slash_command_reads_the_frontier_by_phase_with_a_designer_budget() {
-    let md =
-        std::fs::read_to_string(crate::manifest_dir().join("../../.claude/commands/task-swarm.md"))
-            .unwrap();
+    let md = std::fs::read_to_string(crate::repo_file(".claude/commands/task-swarm.md")).unwrap();
     assert!(
         !md.contains("<GATE>"),
         "a frontier query still gates on the tag"
@@ -1316,10 +1315,7 @@ fn logical_lines(text: &str) -> Vec<String> {
 /// `FOLLOW-UP` lines instead, and their coordinators file them.
 #[test]
 fn every_filing_instruction_names_a_step() {
-    let root = crate::manifest_dir().join("../..");
-    let read = |rel: &str| {
-        std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
-    };
+    let read = |f: PathBuf| std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{f:?}: {e}"));
     let agents = packaged().unwrap();
     let template = |n: &str| {
         agents
@@ -1335,12 +1331,13 @@ fn every_filing_instruction_names_a_step() {
         .iter()
         .map(|a| (a.name.clone(), a.def.template.clone(), true))
         .collect();
+    let commands = crate::repo_file(".claude/commands/"); // harness-leak: the commands directory
     for cmd in ["review", "task-swarm", "next-task", "design-pass"] {
         let rel = format!(".claude/commands/{cmd}.md");
-        texts.push((rel.clone(), read(&rel), true));
+        texts.push((rel, read(commands.join(format!("{cmd}.md"))), true));
     }
-    texts.push(("CLAUDE.md".to_owned(), read("CLAUDE.md"), false));
-
+    let rules = read(crate::repo_file("CLAUDE.md"));
+    texts.push(("CLAUDE.md".to_owned(), rules, false));
     for (name, text, prompt) in &texts {
         for line in logical_lines(text) {
             // 2. `--backlog` sets a home, never the step, so it never stands alone.
@@ -1417,14 +1414,14 @@ fn every_filing_instruction_names_a_step() {
     assert!(placeholders(&review)
         .unwrap()
         .contains(&"triage_step".to_owned()));
-    assert!(read(".claude/commands/review.md").contains("--var triage_step=\"step:inbox@$repo\""));
+    assert!(read(commands.join("review.md")).contains("--var triage_step=\"step:inbox@$repo\""));
     for cmd in ["next-task", "design-pass"] {
         assert!(
-            read(&format!(".claude/commands/{cmd}.md")).contains("jkb task add --under"),
+            read(commands.join(format!("{cmd}.md"))).contains("jkb task add --under"),
             "{cmd}"
         );
     }
-    assert!(read("CLAUDE.md").contains("--under <sprint>"));
+    assert!(read(crate::repo_file("CLAUDE.md")).contains("--under <sprint>"));
 }
 
 /// The templates speak of sprints and milestones, as people are shown them: none says "plan step"
@@ -1432,10 +1429,6 @@ fn every_filing_instruction_names_a_step() {
 /// (`step:inbox@…`) and the `--json` keys (`place.step.uid`) keep their names and are not words.
 #[test]
 fn no_template_says_plan_step() {
-    let root = crate::manifest_dir().join("../..");
-    let read = |rel: &str| {
-        std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
-    };
     let agents = packaged().unwrap();
     for a in agents {
         let text = a.def.template.to_lowercase();
@@ -1461,7 +1454,8 @@ fn no_template_says_plan_step() {
     ] {
         assert!(coord.contains(needle), "swarm-coordinator: {needle}");
     }
-    let rules = read("CLAUDE.md"); // harness-leak: the agent instructions file, by its file name
+    let rules_file = crate::repo_file("CLAUDE.md"); // harness-leak: the agent instructions file
+    let rules = std::fs::read_to_string(rules_file).unwrap();
     assert!(
         rules.contains("milestone") && rules.contains("refuses the 11th"),
         "the repository's agent instructions state the hierarchy and the size rule"
@@ -2278,8 +2272,7 @@ fn a_subagent_template_cannot_be_copied() {
 /// would attest as the wrong one. Read from the script, so the two cannot drift.
 #[test]
 fn setup_maps_every_subagent_type_to_its_templates_role() {
-    let setup =
-        std::fs::read_to_string(crate::manifest_dir().join("../../scripts/setup.sh")).unwrap();
+    let setup = std::fs::read_to_string(crate::repo_file("scripts/setup.sh")).unwrap();
     let defs = packaged().unwrap();
     let subagents: Vec<_> = defs
         .iter()

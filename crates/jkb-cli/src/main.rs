@@ -6788,6 +6788,21 @@ pub(crate) fn manifest_dir() -> std::path::PathBuf {
     )
 }
 
+/// A file of the repository, by its path from the repository root: the one way this crate's tests
+/// read outside its directory. Pass a string literal: `dev-scripts.test.sh` case22 reads every call
+/// and holds `crates/fast-tier-inputs` to them, so the fast tier tests this crate when one changes.
+#[cfg(test)]
+pub(crate) fn repo_file(path: &str) -> std::path::PathBuf {
+    manifest_dir().join("../..").join(path)
+}
+
+/// A directory inside this checkout, to run git in: the crate's own, named so `dev-scripts.test.sh`
+/// case22 can tell it from a read of the repository.
+#[cfg(test)]
+pub(crate) fn git_checkout() -> std::path::PathBuf {
+    manifest_dir()
+}
+
 /// An in-memory database that knows repo `t` — its `repos/t` namespace exists, as a mount of it would
 /// make — for the tests that add tasks homed in `t`.
 #[cfg(test)]
@@ -7094,7 +7109,7 @@ mod tests {
             .collect();
         assert!(verbs.contains(&"why") && verbs.contains(&"pr"), "{verbs:?}");
 
-        let agents = std::fs::read_to_string(crate::manifest_dir().join("../../AGENTS.md"))
+        let agents = std::fs::read_to_string(crate::repo_file("AGENTS.md"))
             .expect("AGENTS.md sits at the repo root");
         // Matched **anywhere on the line**, not at its start. Anchoring it to the start read
         // every one of `GUIDE`'s bare command lines and none of AGENTS.md's, where the same
@@ -7146,7 +7161,7 @@ mod tests {
     /// adding a status fails here rather than shipping a verb an agent never learns about.
     #[test]
     fn both_status_enumerations_name_every_status_the_cli_accepts() {
-        let agents = std::fs::read_to_string(crate::manifest_dir().join("../../AGENTS.md"))
+        let agents = std::fs::read_to_string(crate::repo_file("AGENTS.md"))
             .expect("AGENTS.md sits at the repo root");
         for (surface, text) in [("jkb guide", GUIDE), ("AGENTS.md", agents.as_str())] {
             // Anchored on the verb, not on `--status`: `jkb find --status S` is a different line

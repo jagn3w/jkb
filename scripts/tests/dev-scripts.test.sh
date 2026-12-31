@@ -209,6 +209,9 @@ _plant_gate_repo() {
     printf 'one\n' >"$r/docs/x.md"
     # check.sh reads the ui step's inputs outside ui/ from it, and fails the step when it is missing.
     printf '# no ui test here reads outside ui/\n' >"$r/ui/fast-tier-inputs"
+    # And the crate selection reads crates/fast-tier-inputs, which is ALL for any change when missing.
+    mkdir -p "$r/crates"
+    printf '# no crate here reads outside its directory\n' >"$r/crates/fast-tier-inputs"
     git_q -C "$r" init -q -b main && git_q -C "$r" add -A && git_q -C "$r" commit -qm base \
         && git_q -C "$r" checkout -qb work && printf 'two\n' >"$r/docs/x.md" \
         && git_q -C "$r" commit -qam change
@@ -414,6 +417,7 @@ jkb-types scripts/embedded.sh
 
 jkb-cli .claude/
 jkb-core-extra .claude/commands/review.md
+jkb-core-extra crates/jkb-index/src/
 LIST
     # expect <wanted, space-separated> <changed path>…
     expect() {
@@ -442,6 +446,10 @@ LIST
     expect "jkb-cli jkb-core " .claude/hooks/x.sh
     expect "jkb-cli jkb-core jkb-core-extra " .claude/commands/review.md
     expect "jkb-cli jkb-core jkb-index " ui/fixture.json ui/app/src/x.ts
+    # Another crate's file a crate reads as a file reaches the reader too, past the dependency
+    # closure (jkb-core-extra depends on nothing); a file of the crate outside the entry does not.
+    expect "jkb-cli jkb-core jkb-core-extra jkb-index " crates/jkb-index/src/lib.rs
+    expect "jkb-cli jkb-core jkb-index " crates/jkb-index/Cargo.toml
     # A path no crate reads selects nothing, as the prefixes no crate may read always have.
     expect "" ui/app/src/x.ts scripts/other.sh ui/fixture.json.bak scripts/embedded.sh.d/x
     expect "" docs/x.md .github/workflows/ci.yml macos/notifier/main.swift
@@ -466,12 +474,20 @@ LIST
         *"jkb-core (changed)"*"jkb-index (depends on jkb-core)"*) ;;
         *) bad="$bad [the reasons: '$got']" ;;
     esac
-    # A list that cannot be trusted is ALL for any path outside crates/: missing, a line that is not
-    # two fields, or a crate that is no member. GATE_CRATE_INPUTS overrides the workspace's.
+    got="$(gate_affected_crates crates/jkb-index/src/lib.rs <"$m" 2>&1 >/dev/null)"
+    case "$got" in
+        *"jkb-core-extra (reads crates/jkb-index/src/lib.rs)"*) ;;
+        *) bad="$bad [a cross-crate reader's reason: '$got']" ;;
+    esac
+    # A list that cannot be trusted is ALL for any path but the unread prefixes: missing, a line that
+    # is not two fields, or a crate that is no member. A path under crates/ included, since the list
+    # also names the crates reading another's files. GATE_CRATE_INPUTS overrides the workspace's.
     got="$(GATE_CRATE_INPUTS="$work/none18" gate_affected_crates scripts/other.sh <"$m" 2>/dev/null)"
     [ "$got" = ALL ] || bad="$bad [a missing list: got '$got']"
     got="$(GATE_CRATE_INPUTS="$work/none18" gate_affected_crates crates/jkb-cli/x.rs docs/y.md <"$m" 2>/dev/null | tr '\n' ' ')"
-    [ "$got" = "jkb-cli jkb-core " ] || bad="$bad [a missing list, no path outside crates/ that needs it: got '$got']"
+    [ "$got" = "ALL " ] || bad="$bad [a missing list, a path under crates/: got '$got']"
+    got="$(GATE_CRATE_INPUTS="$work/none18" gate_affected_crates docs/y.md <"$m" 2>/dev/null | tr '\n' ' ')"
+    [ -z "$got" ] || bad="$bad [a missing list, only an unread path: got '$got']"
     printf 'jkb-cli ui/a.json extra\n' >"$work/bad18"
     got="$(GATE_CRATE_INPUTS="$work/bad18" gate_affected_crates ui/b.json <"$m" 2>/dev/null)"
     [ "$got" = ALL ] || bad="$bad [a three-field line: got '$got']"
@@ -490,7 +506,7 @@ LIST
     grep -q 'jq not found: every crate treated as affected' "$work/nojq.err" \
         || bad="$bad [without jq it did not say so: $(cat "$work/nojq.err")]"
     if [ -z "$bad" ]; then
-        ok "gate_affected_crates: a change, the crates reading a changed path outside crates/, their reverse dependencies and the every-crate scanner; build inputs, unknown crates, an untrustworthy input list and no jq mean ALL"
+        ok "gate_affected_crates: a change, the crates reading a changed path outside their directory, their reverse dependencies and the every-crate scanner; build inputs, unknown crates, an untrustworthy input list and no jq mean ALL"
     else
         fail "gate affected" "$bad"
     fi
@@ -3521,91 +3537,38 @@ PROBE
 
 
 # --- 22. what the fast tier's selection rests on ------------------------------------------------
-# gate_affected_crates sends a changed path outside crates/ to the crates crates/fast-tier-inputs
-# says read it, and to no crate when the file names none: a path a crate's tests read and the file
-# leaves out would be a change the fast tier tests nothing for. So this case finds every read of a
-# path outside crates/ in each crate's Rust and fails unless one of that crate's entries covers it,
-# and fails on an entry no read needs, so the file says what the crates read and nothing more. A
+# gate_affected_crates sends a changed path to the crates crates/fast-tier-inputs says read it, and
+# a path outside crates/ to no crate when the file names none: a path a crate's tests read and the
+# file leaves out would be a change the fast tier tests nothing for. So this case finds every read a
+# crate's Rust makes outside its own directory and fails unless one of that crate's entries covers
+# it, and fails on an entry no read needs, so the file says what the crates read and nothing more. A
 # read under a prefix _GATE_UNREAD_BY_CRATES exempts fails as well: a test starting to read docs/
 # must take docs/ out of that list in the same change.
 #
-# A read is a string literal beginning `../`: an include_str!/include_bytes! literal resolves
-# against its file's directory, any other against the crate's manifest directory (every
-# `manifest_dir().join("../…")` in the tree). One that resolves to the repository root itself reads
-# paths it builds at run time, so every literal in that file whose first component names a
-# top-level entry of the repository counts as read too (that is how `CLAUDE.md` is found): a bare
-# entry (`"scripts"`, what a walk starts from) as its whole directory, a literal cut at a `{` or a
-# `*` (`".claude/commands/{cmd}.md"`) as the directory before it, and one followed by prose (an
-# assertion message naming the file) as the path before the prose. What the model cannot see is a
-# root built some other way (`.parent()` climbing from the manifest directory) or handed to another
-# file, so a root reader keeps the root it builds in its own file.
+# The finding is scripts/tests/crate-reads.py's, which lexes the Rust (comments and string literals
+# apart) and holds every crate to a small set of forms: a read outside the crate's directory is an
+# include_str!/include_bytes! of a `../` literal or `repo_file("<path from the root>")` called with
+# a literal; the crates in _GATE_SCANS_EVERY_CRATE walk crates/ through `crates_scan()`, and a git
+# working directory is `git_checkout()`, each helper in its one canonical body. Any other way to
+# reach the root is refused, not modelled: a `..` literal building a path, a `..` constant,
+# `.parent()`/`.ancestors()`/`.pop()`/`ParentDir` in a statement naming a helper or
+# CARGO_MANIFEST_DIR, a bare `manifest_dir()`, CARGO_MANIFEST_DIR read outside `manifest_dir()`, a
+# helper with another body, `repo_file` given anything but a literal. A line carrying a
+# `// fast-tier-inputs: <reason>` comment may build a `..` path from a base that is no crate's (a
+# traversal test's temporary directory), never on a line naming a helper. What it cannot see, and
+# the record says so: a path built from `std::env::current_dir()` or `file!()`, and a climb taken in
+# a later statement on a value an earlier one bound.
 #
-# _norm_path <path> — <path> with `.` and `..` components resolved, no leading or trailing `/`.
-_norm_path() {
-    local IFS=/ part out=()
-    for part in $1; do
-        case "$part" in
-            '' | .) ;;
-            ..) [ "${#out[@]}" -eq 0 ] || unset 'out[${#out[@]}-1]' ;;
-            *) out+=("$part") ;;
-        esac
-    done
-    printf '%s\n' "${out[*]}"
-}
+# One crate is held the older way: _CASE22_OPERATOR_GATED, whose Rust is the operator's to change
+# and not this case's to reshape. crate-reads.py reads its `../` literals (and, in a file resolving
+# the root, every literal naming a top-level entry), and its reads must still be declared; this case
+# pins that its Dockerfile read is found and declared, so the exception cannot hide the crate.
+_CASE22_OPERATOR_GATED="jkb-land-trust"
 
-# _read_path <repo root> <path> — what a read of <path> (relative to <repo root>) covers: the path
-# up to the first character no path holds, the directory before it when that is a `{` or `*`, and a
-# trailing `/` when the result is a directory.
-_read_path() {
-    local root="$1" lit="$2" t
-    t="$(grep -oE '^[A-Za-z0-9_./-]+' <<<"$lit" || true)"
-    case "${lit:${#t}:1}" in '{' | '*') t="${t%/*}/" ;; esac
-    case "$t" in
-        */) t="$(_norm_path "$t")/" ;;
-        *) t="$(_norm_path "$t")"; [ ! -d "$root/$t" ] || t="$t/" ;;
-    esac
-    printf '%s\n' "$t"
-}
-
-# _crate_outside_reads <repo root> — every path outside crates/ that crates/' Rust reads, one
-# `<crate directory>\t<path>` per line, <path> relative to <repo root> and ending in `/` for a
-# directory; the root itself never appears (its file's literals stand in), nor does a path whose
-# first component is no top-level entry of the repository besides crates/ and .git.
-_crate_outside_reads() {
-    local root="$1" f crate line lit base resolved top entries
-    entries=" $(cd "$root" && ls -A | grep -vxE 'crates|\.git' | tr '\n' ' ')"
-    while IFS= read -r f; do
-        [ -n "$f" ] || continue
-        crate="${f#"$root"/crates/}"
-        crate="${crate%%/*}"
-        while IFS= read -r line; do
-            while IFS= read -r lit; do
-                [ -n "$lit" ] || continue
-                lit="${lit#\"}"
-                lit="${lit%\"}"
-                case "$line" in
-                    *include_str!\(*|*include_bytes!\(*) base="$(dirname "${f#"$root"/}")" ;;
-                    *) base="crates/$crate" ;;
-                esac
-                resolved="$(_norm_path "$base/$lit")"
-                case "$resolved" in crates | crates/*) continue ;; esac
-                if [ -z "$resolved" ]; then
-                    grep -vE '^[[:space:]]*//' "$f" | grep -oE '"([^"\\]|\\.)*"' | sed 's/^"//; s/"$//' \
-                        | while IFS= read -r top; do
-                            case "$entries" in
-                                *" ${top%%/*} "*) printf '%s\t%s\n' "$crate" "$(_read_path "$root" "$top")" ;;
-                            esac
-                        done
-                else
-                    # Only a path in the repository is one a change can name: `../../../../etc/x`
-                    # climbs out of it, and `.git/` is never a changed path.
-                    case "$entries" in
-                        *" ${resolved%%/*} "*) printf '%s\t%s\n' "$crate" "$(_read_path "$root" "$resolved")" ;;
-                    esac
-                fi
-            done <<<"$(grep -oE '"(\.\./)+[^"]*"|"\.\."' <<<"$line" || true)"
-        done <<<"$(grep -E '"(\.\./)+[^"]*"|"\.\."' "$f" | grep -vE '^[[:space:]]*//' || true)"
-    done <<<"$(find "$root/crates" -name '*.rs' -not -path '*/target/*')"
+# _crate_reads <repo root> <scanner crates> <exempt crates> — crate-reads.py's findings, sorted:
+# `read\t<crate>\t<path>` and `refused\t<crate>\t<why>`.
+_crate_reads() {
+    python3 -B "$repo_root/scripts/tests/crate-reads.py" "$1" "$2" "$3" | LC_ALL=C sort -u
 }
 
 # _unread_violations <reads file> — each read (`<crate>\t<path>`) under (or containing) an exempt
@@ -3623,31 +3586,29 @@ _unread_violations() {
     done <"$1"
 }
 
-# _undeclared_reads <repo root> <reads file> <inputs file> — each read no entry of its crate covers
-# (a build input every crate is tested for is covered already), and each entry that covers no read
-# of its crate, names no crate directory, or sits under an exempt prefix or a build input: one
-# finding per line.
+# _undeclared_reads <repo root> <reads file> <inputs file> — each read (`<crate>\t<path>`) no entry
+# of its crate covers (a build input every crate is tested for is covered already), and each entry
+# that covers no read of its crate, names no crate under crates/, or sits under an exempt prefix or
+# a build input: one finding per line.
 _undeclared_reads() {
-    local root="$1" reads="$2" list="$3" dir name c d r entry entry_crate extra covered input map="" prefix
+    local root="$1" reads="$2" list="$3" dir name c r entry entry_crate extra covered input names=" " prefix
     for dir in "$root"/crates/*/; do
         [ -f "$dir/Cargo.toml" ] || continue
         name="$(sed -n 's/^name = "\(.*\)"$/\1/p' "$dir/Cargo.toml" | head -1)"
-        dir="${dir%/}"
-        map="$map${dir##*/}"$'\t'"$name"$'\n'
+        names="$names$name "
     done
     while IFS=$'\t' read -r c r; do
         [ -n "$r" ] || continue
-        name="$(awk -F'\t' -v d="$c" '$1 == d { print $2 }' <<<"$map")"
         covered=""
         for input in $_GATE_BUILD_INPUTS; do
             ! _gate_input_covers "$input" "$r" || covered=1
         done
         while read -r entry_crate entry extra || [ -n "$entry_crate" ]; do
             case "$entry_crate" in '' | '#'*) continue ;; esac
-            [ "$entry_crate" = "$name" ] || continue
+            [ "$entry_crate" = "$c" ] || continue
             ! _gate_input_covers "$entry" "$r" || covered=1
         done <"$list"
-        [ -n "$covered" ] || printf '%s reads %s, which none of its entries covers\n' "$name" "$r"
+        [ -n "$covered" ] || printf '%s reads %s, which none of its entries covers\n' "$c" "$r"
     done <"$reads"
     while read -r entry_crate entry extra || [ -n "$entry_crate" ]; do
         case "$entry_crate" in '' | '#'*) continue ;; esac
@@ -3655,84 +3616,235 @@ _undeclared_reads() {
             printf 'the line `%s %s %s` is not `<crate> <path>`\n' "$entry_crate" "$entry" "$extra"
             continue
         fi
-        c="$(awk -F'\t' -v n="$entry_crate" '$2 == n { print $1 }' <<<"$map")"
-        if [ -z "$c" ]; then
-            printf '%s names %s, which is no crate under crates/\n' "$entry" "$entry_crate"
-            continue
-        fi
+        case "$names" in
+            *" $entry_crate "*) ;;
+            *)
+                printf '%s names %s, which is no crate under crates/\n' "$entry" "$entry_crate"
+                continue
+                ;;
+        esac
         for prefix in $_GATE_UNREAD_BY_CRATES $_GATE_BUILD_INPUTS; do
             case "$entry" in "$prefix"*) printf '%s %s is under %s, which the selection never reads this file for\n' "$entry_crate" "$entry" "$prefix" ;; esac
         done
         covered=""
-        while IFS=$'\t' read -r d r; do
-            [ "$d" = "$c" ] || continue
+        while IFS=$'\t' read -r c r; do
+            [ "$c" = "$entry_crate" ] || continue
             ! _gate_input_covers "$entry" "$r" || covered=1
         done <"$reads"
         [ -n "$covered" ] || printf '%s %s covers no read of %s: take it out\n' "$entry_crate" "$entry" "$entry_crate"
     done <"$list"
 }
 
+# _plant22 <workspace> <crate> <file under src/> — the Rust on stdin, as <file> of a crate named
+# <crate>, with the canonical manifest_dir() in its lib.rs.
+_plant22() {
+    mkdir -p "$1/crates/$2/src/$(dirname "$3")"
+    [ -f "$1/crates/$2/Cargo.toml" ] || printf '[package]\nname = "%s"\n' "$2" >"$1/crates/$2/Cargo.toml"
+    cat >"$1/crates/$2/src/$3"
+}
+
 case22() {
-    local reads="$work/reads22" probe="$work/probe22" bad="" want got scanners
-    # The detector, against two planted crates: an include_str! of docs/ from src/, a
-    # manifest-relative ui/ fixture, a path inside crates/ (not a read outside it), and a
-    # repository-root reader whose literals name a file, a file before an assertion's prose, a
-    # directory cut at a `{`, and a bare directory a walk starts from.
-    rm -rf "$probe"
-    mkdir -p "$probe/crates/x/src" "$probe/crates/y/src" "$probe/docs" "$probe/ui" "$probe/scripts" \
-        "$probe/.claude/commands"
+    local reads="$work/reads22" found="$work/found22" probe="$work/probe22" refuse="$work/refuse22"
+    local bad="" want got scanners p
+    if ! command -v python3 >/dev/null 2>&1; then
+        fail "crate reads" "python3 is not installed, and crate-reads.py is what this case checks with"
+        return
+    fi
+
+    # The detector, against planted crates. x reads through every allowed form: an include_str! of
+    # docs/ from src/, repo_file() of a file, of a directory, of another crate's file and of its
+    # own, a manifest_dir().join() inside the crate, a `..` comparison, a marked traversal line,
+    # and a repo_file() that sits in a comment and in a raw string (neither a read). s is a scanner,
+    # whose crates/ reads need no line. y is held the operator-gated way: a root reader's literals
+    # and a `../` include.
+    rm -rf "$probe" "$refuse"
+    mkdir -p "$probe/docs" "$probe/ui" "$probe/scripts" "$probe/.claude/commands" "$probe/.container" \
+        "$probe/crates/y" "$refuse/scripts"
     : >"$probe/CLAUDE.md"
-    cat >"$probe/crates/x/src/lib.rs" <<'RS'
+    printf '[package]\nname = "%s"\n' jkb-y >"$probe/crates/y/Cargo.toml"
+    _plant22 "$probe" x lib.rs <<'RS'
 const A: &str = include_str!("../../../docs/x.md");
-fn f() { let p = manifest_dir().join("../../ui/fixture.json"); }
-fn g() { let p = manifest_dir().join("../other/src/lib.rs"); }
-// let commented = manifest_dir().join("../../commented.md");
+pub(crate) fn manifest_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"))
+}
+pub(crate) fn repo_file(path: &str) -> std::path::PathBuf {
+    manifest_dir().join("../..").join(path)
+}
+fn f() { let p = repo_file("ui/fixture.json"); let q = crate::repo_file(".claude/commands/"); }
+fn g() { let p = repo_file("crates/y/src/lib.rs"); let own = repo_file("crates/x/src/lib.rs"); }
+fn h() { let s = manifest_dir().join("src/lib.rs"); if seg == ".." { return; } }
+fn i() { assert!(ok, "scripts/setup.sh does not map"); read(repo_file("CLAUDE.md")); }
+fn j() {
+    let t = tmp.join(".."); // fast-tier-inputs: climbs out of a temporary directory
+}
+// let commented = repo_file("commented.md");
+fn k() { let raw = r#"repo_file("in-a-string.md")"#; }
 RS
-    cat >"$probe/crates/y/src/root.rs" <<'RS'
+    _plant22 "$probe" s lib.rs <<'RS'
+fn manifest_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"))
+}
+fn crates_scan() -> std::path::PathBuf {
+    manifest_dir().join("..")
+}
+fn git_checkout() -> std::path::PathBuf {
+    manifest_dir()
+}
+fn repo_file(path: &str) -> std::path::PathBuf {
+    manifest_dir().join("../..").join(path)
+}
+fn t() { walk(&crates_scan()); git(&git_checkout()); read(repo_file("crates/x/src/lib.rs")); }
+RS
+    _plant22 "$probe" y root.rs <<'RS'
 fn h() { let root = manifest_dir().join("../.."); read(root.join("CLAUDE.md")); let s = "not a path"; }
-fn i() { assert!(ok, "scripts/setup.sh does not map `{x}`"); walk(root.join("scripts")); }
-fn j() { read(root.join(format!(".claude/commands/{cmd}.md"))); let e = "say \"crates/x\" here"; }
+fn i() { walk(root.join("scripts")); let d = include_str!("../../../.container/Dockerfile"); }
 RS
-    got="$(_crate_outside_reads "$probe" | LC_ALL=C sort -u | tr '\t\n' ': ')"
-    want="x:docs/x.md x:ui/fixture.json y:.claude/commands/ y:CLAUDE.md y:scripts/ y:scripts/setup.sh "
+    got="$(_crate_reads "$probe" s jkb-y | tr '\t\n' ': ')"
+    want="read:jkb-y:.container/Dockerfile read:jkb-y:CLAUDE.md read:jkb-y:scripts/ read:x:.claude/commands/ \
+read:x:CLAUDE.md read:x:crates/y/src/lib.rs read:x:docs/x.md read:x:ui/fixture.json "
     [ "$got" = "$want" ] || {
         fail "crate reads: detector" "the planted crates' reads came out as [$got], wanted [$want]"
         return
     }
 
-    _crate_outside_reads "$repo_root" | LC_ALL=C sort -u >"$reads"
-    for want in AGENTS.md CLAUDE.md scripts/setup.sh .claude/commands/review.md .container/sweep-transcripts.sh \
-        ui/core/test/fixtures/board-wire.json; do
-        grep -qxF "$want" <<<"$(cut -f2 "$reads")" || bad="$bad [$want not found]"
+    # Every other way to reach the repository root is refused, each planted in a crate of its own.
+    # p01-p03 are review's planted forms: a crates directory joined with a `../` literal (A, built
+    # with `..` and with `.parent()`), and `.parent()` climbing from it (B); p04-p05 its root helper
+    # defined in one file and called from another (C). p17 is no refusal: a relative `../` path
+    # `cargo test` resolves against the crate is a read, which must then be declared.
+    for p in p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17; do
+        printf 'pub(crate) fn manifest_dir() -> std::path::PathBuf {\n    std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("set"))\n}\n' \
+            | _plant22 "$refuse" "$p" lib.rs
+    done
+    cat >>"$refuse/crates/p01/src/lib.rs" <<'RS'
+fn crates_dir() -> PathBuf { manifest_dir().join("..") }
+fn t() { read(crates_dir().join("../scripts/merge-queue.sh")); }
+RS
+    cat >>"$refuse/crates/p02/src/lib.rs" <<'RS'
+fn crates_dir() -> PathBuf { manifest_dir().parent().unwrap().to_owned() }
+fn t() { read(crates_dir().join("../scripts/merge-queue.sh")); }
+RS
+    cat >>"$refuse/crates/p03/src/lib.rs" <<'RS'
+fn crates_dir() -> PathBuf {
+    let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("set"));
+    dir.parent().unwrap().to_owned()
+}
+fn t() { read(crates_dir().parent().unwrap().join("scripts/merge-queue.sh")); }
+RS
+    printf 'mod a;\nfn t() { read(a::root().join("scripts/merge-queue.sh")); }\n' >>"$refuse/crates/p04/src/lib.rs"
+    _plant22 "$refuse" p04 a.rs <<'RS'
+pub fn root() -> PathBuf { crate::manifest_dir().join("../..") }
+RS
+    printf 'mod a;\nfn t() { read(a::root().join("scripts/merge-queue.sh")); }\n' >>"$refuse/crates/p05/src/lib.rs"
+    _plant22 "$refuse" p05 a.rs <<'RS'
+pub fn root() -> PathBuf { crate::manifest_dir().ancestors().nth(2).unwrap().to_owned() }
+RS
+    cat >>"$refuse/crates/p06/src/lib.rs" <<'RS'
+fn crates_scan() -> std::path::PathBuf { manifest_dir().join("..") }
+fn t() { read(crates_scan().parent().unwrap().join("scripts/merge-queue.sh")); }
+RS
+    cat >>"$refuse/crates/p07/src/lib.rs" <<'RS'
+fn repo_file(path: &str) -> std::path::PathBuf { manifest_dir().join("../..").join(path) }
+const NAME: &str = "scripts/merge-queue.sh";
+fn t() { read(repo_file(NAME)); }
+RS
+    cat >>"$refuse/crates/p08/src/lib.rs" <<'RS'
+fn repo_file(path: &str) -> std::path::PathBuf { manifest_dir().join("../../..").join(path) }
+RS
+    cat >>"$refuse/crates/p09/src/lib.rs" <<'RS'
+fn t() { let d = manifest_dir(); read(d.join("x")); }
+RS
+    cat >>"$refuse/crates/p10/src/lib.rs" <<'RS'
+const UP: &str = "..";
+RS
+    cat >>"$refuse/crates/p11/src/lib.rs" <<'RS'
+fn t() { read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("x")); }
+RS
+    cat >>"$refuse/crates/p12/src/lib.rs" <<'RS'
+fn t() { let up = tmp.join(".."); // fast-tier-inputs:
+}
+RS
+    cat >>"$refuse/crates/p13/src/lib.rs" <<'RS'
+fn t() { read(manifest_dir().join("../../scripts/merge-queue.sh")); } // fast-tier-inputs: no
+RS
+    cat >>"$refuse/crates/p14/src/lib.rs" <<'RS'
+fn crates_scan() -> std::path::PathBuf { manifest_dir().join("..") }
+RS
+    cat >>"$refuse/crates/p15/src/lib.rs" <<'RS'
+fn t() { read(manifest_dir().join("x").join(std::path::Component::ParentDir)); }
+RS
+    cat >>"$refuse/crates/p17/src/lib.rs" <<'RS'
+fn t() { read(std::fs::read_to_string("../../scripts/merge-queue.sh")); }
+RS
+    _crate_reads "$refuse" "p06 p16" "" >"$found"
+    for p in p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16; do
+        grep -q "^refused"$'\t'"$p"$'\t' "$found" || bad="$bad $p"
+    done
+    grep -qx "read"$'\t'"p17"$'\t'"scripts/merge-queue.sh" "$found" || bad="$bad p17"
+    if [ -n "$bad" ]; then
+        fail "crate reads: refused forms" "these planted ways to reach the root drew no finding:$bad \
+(crate-reads.py said: $(tr '\t\n' ': ' <"$found"))"
+        return
+    fi
+    ok "crate-reads.py refuses every planted way to reach the repository root but repo_file()"
+
+    _crate_reads "$repo_root" "$_GATE_SCANS_EVERY_CRATE" "$_CASE22_OPERATOR_GATED" >"$found"
+    if grep -q '^refused' "$found"; then
+        fail "crate reads: forms" "crates/' Rust reaches outside a crate in a way the guard cannot \
+follow (read through repo_file(\"<path from the root>\") instead):
+$(grep '^refused' "$found" | cut -f2- | tr '\t' ' ')"
+        return
+    fi
+    grep '^read' "$found" | cut -f2- >"$reads"
+    for want in "jkb-cli AGENTS.md" "jkb-core CLAUDE.md" "jkb-core scripts/setup.sh" \
+        "jkb-cli .claude/commands/review.md" "jkb-cli .container/sweep-transcripts.sh" \
+        "jkb-api ui/core/test/fixtures/board-wire.json" "jkb-cli crates/jkb-land/" \
+        "jkb-land crates/jkb-cli/" "jkb-types scripts/merge-queue.sh"; do
+        grep -qxF "${want/ /$'\t'}" "$reads" || bad="$bad [$want not found]"
     done
     if [ -n "$bad" ]; then
         fail "crate reads: coverage" "reads every crate test is known to make were not found, so this \
-case asserts less than it says:$bad (found: $(cut -f2 "$reads" | tr '\n' ' '))"
+case asserts less than it says:$bad (found: $(tr '\t\n' ': ' <"$reads"))"
     elif got="$(_unread_violations "$reads")" && [ -n "$got" ]; then
         fail "crate reads: exempt prefix read" "these paths are read by crates/' Rust but sit under a \
 prefix _GATE_UNREAD_BY_CRATES (scripts/lib.sh) exempts, so a change to them would select no crate: \
 $(tr '\n' ' ' <<<"$got")— take the prefix out of the list"
     else
-        ok "no crate reads a path under _GATE_UNREAD_BY_CRATES ($(grep -c . "$reads") outside reads checked)"
+        ok "every crate reaches outside itself through the forms the guard follows, and none reads a path under _GATE_UNREAD_BY_CRATES ($(grep -c . "$reads") reads checked)"
+    fi
+
+    # The operator-gated crate is held the older way, and that way still finds its reads, each of
+    # which the list declares: the exception narrows how its Rust is read, never whether.
+    if [ ! -f "$repo_root/crates/$_CASE22_OPERATOR_GATED/Cargo.toml" ]; then
+        fail "crate reads: operator-gated" "_CASE22_OPERATOR_GATED names $_CASE22_OPERATOR_GATED, \
+which is no crate: take the exception out"
+    elif ! grep -qxF "$_CASE22_OPERATOR_GATED"$'\t'".container/Dockerfile" "$reads"; then
+        fail "crate reads: operator-gated" "$_CASE22_OPERATOR_GATED's read of .container/Dockerfile \
+(jail/tests.rs) was not found, so its exception hides what it reads"
+    elif ! grep -qxF "$_CASE22_OPERATOR_GATED .container/Dockerfile" "$repo_root/crates/fast-tier-inputs"; then
+        fail "crate reads: operator-gated" "crates/fast-tier-inputs does not declare \
+$_CASE22_OPERATOR_GATED's read of .container/Dockerfile"
+    else
+        ok "$_CASE22_OPERATOR_GATED, the operator-gated exception, still has its reads found and declared"
     fi
 
     # Every read is declared in crates/fast-tier-inputs under its crate, and every entry there is a
     # read. First the checker itself, against the probe: a missing entry, a stale one, a crate that
     # does not exist, and an entry under an exempt prefix are each a finding, and a full list none.
-    printf '[package]\nname = "%s"\n' x >"$probe/crates/x/Cargo.toml"
-    printf '[package]\nname = "%s"\n' jkb-y >"$probe/crates/y/Cargo.toml"
-    _crate_outside_reads "$probe" | grep -v 'docs/' | LC_ALL=C sort -u >"$work/probe22.reads"
-    printf '%s\n' '# a comment' 'x ui/fixture.json' 'jkb-y CLAUDE.md' 'jkb-y scripts/' 'jkb-y .claude/commands/' \
-        >"$work/probe22.full"
+    _crate_reads "$probe" s jkb-y | grep '^read' | grep -v 'docs/' | cut -f2- >"$work/probe22.reads"
+    printf '%s\n' '# a comment' 'x ui/fixture.json' 'x CLAUDE.md' 'x .claude/commands/' 'x crates/y/' \
+        'jkb-y CLAUDE.md' 'jkb-y scripts/' 'jkb-y .container/Dockerfile' >"$work/probe22.full"
     got="$(_undeclared_reads "$probe" "$work/probe22.reads" "$work/probe22.full")"
     if [ -n "$got" ]; then
         fail "crate inputs: checker" "a list naming every planted read drew findings: $got"
         return
     fi
-    printf '%s\n' 'x ui/fixture.json' 'jkb-y CLAUDE.md' 'jkb-y scripts/setup.sh' 'jkb-y .claude/commands/' \
-        'jkb-y ui/' 'nobody scripts/' 'x docs/x.md' 'x Cargo.lock' >"$work/probe22.short"
+    printf '%s\n' 'x ui/fixture.json' 'x CLAUDE.md' 'x .claude/commands/' 'jkb-y CLAUDE.md' \
+        'jkb-y scripts/setup.sh' 'jkb-y .container/Dockerfile' 'jkb-y ui/' 'nobody scripts/' 'x docs/x.md' \
+        'x Cargo.lock' >"$work/probe22.short"
     got="$(_undeclared_reads "$probe" "$work/probe22.reads" "$work/probe22.short")"
     for want in 'jkb-y reads scripts/, which none of its entries covers' 'jkb-y ui/ covers no read of jkb-y' \
+        'x reads crates/y/src/lib.rs, which none of its entries covers' \
         'scripts/ names nobody' 'x docs/x.md is under docs/' 'x Cargo.lock is under Cargo.lock'; do
         grep -qF "$want" <<<"$got" || bad="$bad [$want]"
     done
@@ -3741,22 +3853,23 @@ $(tr '\n' ' ' <<<"$got")— take the prefix out of the list"
         return
     fi
     if [ ! -f "$repo_root/crates/fast-tier-inputs" ]; then
-        fail "crate inputs" "crates/fast-tier-inputs is missing, so every change outside crates/ selects ALL"
+        fail "crate inputs" "crates/fast-tier-inputs is missing, so every change selects ALL"
     elif got="$(_undeclared_reads "$repo_root" "$reads" "$repo_root/crates/fast-tier-inputs")" && [ -n "$got" ]; then
         fail "crate inputs" "crates/fast-tier-inputs does not say what the crates read:
 $got"
     else
-        ok "crates/fast-tier-inputs names every path outside crates/ a crate reads, and nothing else"
+        ok "crates/fast-tier-inputs names every path outside its directory a crate reads, and nothing else"
     fi
 
-    # The crates whose tests walk every crate (`manifest_dir().join("..")`) are exactly
-    # _GATE_SCANS_EVERY_CRATE, which gate_affected_crates adds to every selection.
-    scanners="$(grep -rlE 'manifest_dir\(\)\.join\("\.\."\)' "$repo_root"/crates --include='*.rs' \
+    # The crates that define `crates_scan()`, the one way to walk every crate, are exactly
+    # _GATE_SCANS_EVERY_CRATE, which gate_affected_crates adds to every selection. (crate-reads.py
+    # refuses a definition elsewhere; this says so in the scanners' own words.)
+    scanners="$(grep -rlE 'fn crates_scan\(' "$repo_root"/crates --include='*.rs' \
         | sed "s#^$repo_root/crates/##; s#/.*##" | LC_ALL=C sort -u | tr '\n' ' ')"
     if [ "$scanners" = "$_GATE_SCANS_EVERY_CRATE " ]; then
         ok "the crates that scan every crate's sources are exactly _GATE_SCANS_EVERY_CRATE ($scanners)"
     else
-        fail "crate reads: scanners" "crates walking manifest_dir().join(\"..\") are [$scanners] but \
+        fail "crate reads: scanners" "crates defining crates_scan() are [$scanners] but \
 _GATE_SCANS_EVERY_CRATE in scripts/lib.sh is [$_GATE_SCANS_EVERY_CRATE]"
     fi
 
@@ -3775,7 +3888,7 @@ _GATE_SCANS_EVERY_CRATE in scripts/lib.sh is [$_GATE_SCANS_EVERY_CRATE]"
     # This case reads every crate's Rust, so the fast tier must run this suite when any of it
     # changes. It did not: the header named two .rs files, a test literal starting `docs/` in another
     # passed the fast tier, and the merge queue's full gate was the first to fail on it.
-    for want in crates/jkb-core/src/workflow/agents/tests.rs crates/fast-tier-inputs; do
+    for want in crates/jkb-core/src/workflow/agents/tests.rs crates/fast-tier-inputs scripts/tests/crate-reads.py; do
         got="$(gate_select_suites "$repo_root/scripts/tests" "$want")"
         if grep -qx "$repo_root/scripts/tests/dev-scripts.test.sh" <<<"$got"; then
             ok "a change to $want selects this suite in the fast tier"

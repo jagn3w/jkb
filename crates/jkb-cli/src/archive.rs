@@ -5128,9 +5128,9 @@ pub(crate) mod tests {
         // with" the archive root while naming somewhere else entirely. The first version of the
         // containment guard accepted it.
         let traversal = archive_root(&repo)
-            .join("..")
-            .join("..")
-            .join("..")
+            .join("..") // fast-tier-inputs: climbs out of a temporary archive root
+            .join("..") // fast-tier-inputs: climbs out of a temporary archive root
+            .join("..") // fast-tier-inputs: climbs out of a temporary archive root
             .join("Documents");
         let e = Entry {
             archive: Some(traversal),

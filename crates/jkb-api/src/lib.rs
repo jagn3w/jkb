@@ -71,6 +71,14 @@ pub(crate) fn manifest_dir() -> std::path::PathBuf {
     )
 }
 
+/// A file of the repository, by its path from the repository root: the one way this crate's tests
+/// read outside its directory. Pass a string literal: `dev-scripts.test.sh` case22 reads every call
+/// and holds `crates/fast-tier-inputs` to them, so the fast tier tests this crate when one changes.
+#[cfg(test)]
+pub(crate) fn repo_file(path: &str) -> std::path::PathBuf {
+    manifest_dir().join("../..").join(path)
+}
+
 /// Whether a count is zero: a field an older daemon does not know is left out of a request then.
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference
 fn is_zero(n: &usize) -> bool {

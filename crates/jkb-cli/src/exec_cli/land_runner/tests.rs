@@ -2422,8 +2422,7 @@ impl Rehearsal {
         let root = std::fs::canonicalize(t.path()).unwrap();
         std::fs::create_dir_all(root.join("repos")).unwrap();
         std::fs::create_dir_all(root.join("land")).unwrap();
-        let pin = std::fs::read_to_string(crate::manifest_dir().join("../../rust-toolchain.toml"))
-            .unwrap();
+        let pin = std::fs::read_to_string(crate::repo_file("rust-toolchain.toml")).unwrap();
         let channel = jkb_land::gate::rust_channel(&pin).unwrap();
         std::fs::create_dir_all(root.join(format!(
             "toolchain/rustup/toolchains/{channel}-{}-unknown-linux-gnu",

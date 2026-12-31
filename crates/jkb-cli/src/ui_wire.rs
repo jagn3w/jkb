@@ -196,7 +196,11 @@ fn lists(out: &mut String) {
 /// set it is rewritten instead, the way the wire fixtures are.
 #[test]
 fn the_ui_wire_module_is_rusts() {
-    let file = crate::manifest_dir().join("../..").join(MODULE);
+    let file = crate::repo_file("ui/core/src/generated/wire.ts");
+    assert!(
+        file.ends_with(MODULE),
+        "read {MODULE}, the module this file renders"
+    );
     let text = render();
     if std::env::var_os(WRITE_VAR).is_some() {
         std::fs::create_dir_all(file.parent().expect("the module has a directory")).unwrap();
