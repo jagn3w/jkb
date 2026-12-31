@@ -468,22 +468,6 @@ pub(crate) const SUITE: &[Allowed] = &[
         rule: Rule::Scan,
         why: "baseline, unreviewed",
     },
-    // jkb-core/src/claude_session.rs:333 (harness-leak: the registry it names)
-    Allowed {
-        op: "*",
-        fragment: "session, pid, instance, cwd, started_at, start_source, seen_at, ended_at,",
-        table: "claude_sessions", // harness-leak: the session registry the allowance names
-        rule: Rule::RegistryScan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/claude_session.rs:333 (harness-leak: the registry it names)
-    Allowed {
-        op: "*",
-        fragment: "session, pid, instance, cwd, started_at, start_source, seen_at, ended_at,",
-        table: "claude_sessions", // harness-leak: the session registry the allowance names
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
     // jkb-core/src/exec/land.rs:357
     Allowed {
         op: "*",

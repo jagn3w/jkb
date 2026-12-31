@@ -1200,7 +1200,7 @@ pub fn list(conn: &Connection, all: bool, after: Option<&Cursor>) -> Result<Page
     let fetch = i64::try_from(LIST_CAP + 1).unwrap_or(i64::MAX);
     let mut stmt = conn.prepare_cached(&list_sql(all, after.is_some()))?;
     let rows = match after {
-        None => stmt.query_map(params![fetch], row_to_holder)?,
+        None => stmt.query_map(params![first_page_bound(all), fetch], row_to_holder)?,
         Some(c) => stmt.query_map(
             params![c.seen_at, c.session, c.pid, c.instance, fetch],
             row_to_holder,
@@ -1231,29 +1231,43 @@ pub fn list(conn: &Connection, all: bool, after: Option<&Cursor>) -> Result<Page
 /// (V019 has only the primary key) every page read and sorted the whole registry on the writer,
 /// measured at 0.4-8.3 s under a land run's load. A test plans every text this returns.
 ///
-/// A first page binds `?1` (the limit); a resumed one binds the cursor as `?1`-`?4` and the limit
-/// as `?5`.
+/// A first page is a range seek too: it bounds `seen_at` by [`first_page_bound`], which every row
+/// meets, so it returns what an unbounded walk would, but plans as a `SEARCH` the plan audit can tell
+/// from a scan of the registry. Without the bound the first page planned as `SCAN … USING INDEX`,
+/// which `LIMIT` stopped early but which the audit cannot tell from a read of every row.
+///
+/// A first page binds `?1` (the bound) and `?2` (the limit); a resumed one binds the cursor as
+/// `?1`-`?4` and the limit as `?5`.
 fn list_sql(all: bool, resumed: bool) -> String {
-    let (filter, cmp, dir) = if all {
-        ("", "<", "DESC")
+    let (filter, cmp, bound, dir) = if all {
+        ("WHERE", "<", "<=", "DESC")
     } else {
-        ("WHERE ended_at IS NULL ", ">", "ASC")
+        ("WHERE ended_at IS NULL AND", ">", ">=", "ASC")
     };
-    let (keyset, limit) = match (resumed, all) {
-        (false, _) => (String::new(), "?1"),
-        (true, true) => (
-            format!("WHERE (seen_at, session, pid, instance) {cmp} (?1, ?2, ?3, ?4) "),
+    let (range, limit) = if resumed {
+        (
+            format!("(seen_at, session, pid, instance) {cmp} (?1, ?2, ?3, ?4)"),
             "?5",
-        ),
-        (true, false) => (
-            format!("AND (seen_at, session, pid, instance) {cmp} (?1, ?2, ?3, ?4) "),
-            "?5",
-        ),
+        )
+    } else {
+        (format!("seen_at {bound} ?1"), "?2")
     };
     format!(
-        "SELECT {COLUMNS} FROM claude_sessions {filter}{keyset}\
+        "SELECT {COLUMNS} FROM claude_sessions {filter} {range} \
          ORDER BY seen_at {dir}, session {dir}, pid {dir}, instance {dir} LIMIT {limit}"
     )
+}
+
+/// The `seen_at` bound a first [`list`] page seeks from: the least `i64` for the live order
+/// (ascending), the greatest for `all` (descending). `seen_at` is an `INTEGER NOT NULL` that only an
+/// `i64` is ever bound to, and [`row_to_holder`] reads it as one, so every row the listing can return
+/// meets the bound.
+const fn first_page_bound(all: bool) -> i64 {
+    if all {
+        i64::MAX
+    } else {
+        i64::MIN
+    }
 }
 
 #[cfg(test)]
