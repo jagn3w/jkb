@@ -902,6 +902,16 @@ impl Answer {
         }
     }
 
+    /// A served answer: status 200 with the body [`served`] serialized on the blocking thread.
+    fn ok(body: Bytes) -> Self {
+        Self {
+            status: StatusCode::OK,
+            body,
+            close: false,
+            code: None,
+        }
+    }
+
     fn refusal(e: &ApiError) -> Self {
         Self {
             code: Some(e.code),
@@ -1992,19 +2002,19 @@ impl Op {
 /// The reply to a served op, keeping the grant cache honest on the way: a grant this daemon served
 /// lets the next miss refresh at once, and a token admitted from the cache that then failed to resolve
 /// is evicted and its connection closed.
-fn answer(state: &State, given: &str, served: Result<Response, ApiError>) -> Answer {
+fn answer(state: &State, given: &str, served: Result<Served, ApiError>) -> Answer {
     match served {
-        Ok(response) => {
+        Ok(served) => {
             // A grant this daemon just minted must authenticate on the very next request: its miss
             // may refresh at once. The set is kept — emptying it on every grant or revocation made
             // every live token miss, and the misses during that refresh were refused. A revoked
             // token needs nothing here: its next call fails to resolve and is evicted below.
-            if matches!(response, Response::Granted { .. }) {
+            if served.granted {
                 if let Ok(mut cache) = state.grants.lock() {
                     cache.refreshed = None;
                 }
             }
-            Answer::json(StatusCode::OK, &json!(response))
+            Answer::ok(served.body)
         }
         // The token was admitted and then did not resolve: revoked since the cache last read,
         // or a ticket released. Its hash goes, and so does the connection.
@@ -2099,6 +2109,10 @@ fn permit_for<'s>(
 /// connects, asks for a long read and hangs up grow the reader's queue without bound while the
 /// budget read empty.
 ///
+/// The response is serialized there too, under the same permit ([`served`]): a large one (a
+/// `kb.cat` of megabytes) cost the async worker most of a second, stalling every other connection on
+/// it. The response itself is dropped there as well.
+///
 /// The outer error is an op that did not finish — it panicked — which a keyed request does not record,
 /// so a resend runs it again rather than being answered with the panic for the key's lifetime.
 async fn call(
@@ -2106,13 +2120,13 @@ async fn call(
     request: Request,
     permit: Permit,
     trace: &Trace,
-) -> Result<Result<Response, ApiError>, NotRun> {
+) -> Result<Result<Served, ApiError>, NotRun> {
     let backend = backend.clone();
     let (served, waited, ran) = blocking(request.op(), move || {
         let _permit = permit;
         #[cfg(test)]
         tests::maybe_panic(&request);
-        backend.call(request)
+        backend.call(request).and_then(|response| served(&response))
     })
     .await
     .map_err(|e| NotRun(ApiError::with_code(ErrorCode::Internal, e.to_string())))?;
@@ -2123,6 +2137,40 @@ async fn call(
 /// A refusal of an op that did not run, or did not finish: a keyed request does not record it.
 struct NotRun(ApiError);
 
+/// A response as the async side gets it: serialized once, on the blocking thread that ran its op, with
+/// the few facts the async side reads off it. It holds no [`Response`], so nothing there can serialize
+/// one again on a worker.
+struct Served {
+    /// The response's JSON, from `serde_json::to_vec`.
+    body: Bytes,
+    /// It is a `Granted`: [`answer`] lets the grant cache's next miss refresh at once.
+    granted: bool,
+    /// [`Response::announces_a_send`]: [`serve_op`] wakes the long-polls.
+    announces_a_send: bool,
+    /// It is a poll that found no messages: [`serve_op`]'s long-poll waits and polls again.
+    empty_poll: bool,
+}
+
+/// Serialize `response` once, and read the facts [`Served`] carries off it. A response that fails to
+/// serialize is an internal refusal, not a panic.
+fn served(response: &Response) -> Result<Served, ApiError> {
+    let granted = matches!(response, Response::Granted { .. });
+    let announces_a_send = response.announces_a_send();
+    let empty_poll = matches!(response, Response::Messages { messages } if messages.is_empty());
+    let body = serde_json::to_vec(response).map_err(|e| {
+        ApiError::with_code(
+            ErrorCode::Internal,
+            format!("the answer could not be serialized: {e}"),
+        )
+    })?;
+    Ok(Served {
+        body: Bytes::from(body),
+        granted,
+        announces_a_send,
+        empty_poll,
+    })
+}
+
 async fn serve_op(
     state: &Arc<State>,
     backend: &LocalBackend,
@@ -2131,7 +2179,7 @@ async fn serve_op(
     wait: Duration,
     permit: &Permit,
     trace: &Trace,
-) -> Result<Result<Response, ApiError>, NotRun> {
+) -> Result<Result<Served, ApiError>, NotRun> {
     let op = request.op();
     let deadline = tokio::time::Instant::now() + wait;
     loop {
@@ -2142,16 +2190,15 @@ async fn serve_op(
         tokio::pin!(woken);
         woken.as_mut().enable();
         current_schema(db, op, trace).await.map_err(NotRun)?;
-        let response = match call(backend, request.clone(), Arc::clone(permit), trace).await? {
-            Ok(response) => response,
+        let served = match call(backend, request.clone(), Arc::clone(permit), trace).await? {
+            Ok(served) => served,
             Err(e) => return Ok(Err(e)),
         };
-        if response.announces_a_send() {
+        if served.announces_a_send {
             state.sent.notify_waiters();
         }
-        let empty = matches!(&response, Response::Messages { messages } if messages.is_empty());
-        if !empty || tokio::time::Instant::now() >= deadline || wait.is_zero() {
-            return Ok(Ok(response));
+        if !served.empty_poll || tokio::time::Instant::now() >= deadline || wait.is_zero() {
+            return Ok(Ok(served));
         }
         tokio::select! {
             () = woken => {}
@@ -2164,6 +2211,51 @@ async fn serve_op(
 #[cfg(test)]
 mod tests {
     use rustix::io::Errno;
+
+    /// A served answer's body is its response serialized once, and the facts the async side reads
+    /// off it travel beside it: a grant, a send, an empty poll.
+    #[test]
+    fn a_served_answer_is_the_response_serialized_once() {
+        use jkb_api::Response;
+
+        let grant = Response::Granted {
+            grant: jkb_api::rbac::GrantInfo {
+                id: 7,
+                role: "implementer".to_owned(),
+                agent: "jkb-implementer@x".to_owned(),
+                task: Some("task:t".to_owned()),
+                parent: Some(1),
+                granted_at: "2026-12-31T00:00:00Z".to_owned(),
+                revoked_at: None,
+                grantable: true,
+            },
+            token: "jkbt_secret".to_owned(),
+        };
+        let sent = Response::Sent { seq: 42 };
+        let empty = Response::Messages { messages: vec![] };
+        let large = Response::Content {
+            content: "x\"y\n".repeat(1 << 20),
+        };
+        for (response, granted, announces, empty_poll) in [
+            (grant, true, false, false),
+            (sent, false, true, false),
+            (empty, false, false, true),
+            (large, false, false, false),
+        ] {
+            let served = super::served(&response).unwrap();
+            let back: Response = serde_json::from_slice(&served.body).unwrap();
+            assert_eq!(back, response, "the body parses back to the response");
+            assert_eq!(served.granted, granted, "granted, for {response:?}");
+            assert_eq!(
+                served.announces_a_send, announces,
+                "announces_a_send, for {response:?}"
+            );
+            assert_eq!(
+                served.empty_poll, empty_poll,
+                "empty_poll, for {response:?}"
+            );
+        }
+    }
 
     /// A full plan step's refusal is a 409 the client reads as a refusal, not a 500 it retries or
     /// reports as the daemon's fault.
