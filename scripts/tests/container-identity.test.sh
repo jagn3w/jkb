@@ -154,7 +154,7 @@ case4_no_kit_file_leaves_the_identity_and_sets_use_config_only() {
     [ "$(git config --file "$xdg" --get user.name)" = Mine ] && [ "$(git config --file "$xdg" --get user.email)" = mine@example.invalid ] || bad="$bad [XDG identity changed]"
     [ "$(git config --file "$xdg" --get user.useConfigOnly)" = true ] || bad="$bad [useConfigOnly not set]"
     [ "$(git config --file "$gc" --get author.email)" = author@example.invalid ] || bad="$bad [~/.gitconfig stripped with no kit value]"
-    [ "$(head -1 "$rec")" = state=unset ] && grep -qx applied=ok "$rec" && ! grep -q '^name=\|^email=' "$rec" || bad="$bad [record: $(tr '\n' ' ' < "$rec")]"
+    [ "$(head -1 "$rec")" = state=unset ] && grep -qx applied=ok "$rec" && ! grep -qE '^(name|email)=' "$rec" || bad="$bad [record: $(tr '\n' ' ' < "$rec")]"
     [[ "$out" == *"git config --file $DC_GIT_IDENTITY_FILE user.name \"<name>\""* ]] \
         && [[ "$out" == *"git config --file $DC_GIT_IDENTITY_FILE user.email \"<email>\""* ]] || bad="$bad [the commands were not named]"
     if [ -z "$bad" ]; then ok "with no kit file, the container's identity is left alone, useConfigOnly is set, the record says unset and the step names the two commands"
