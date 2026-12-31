@@ -1,13 +1,16 @@
 //! One lane of the Work floor: a staging branch, its open tasks in a column per stage, the agents on
 //! each card, and its finished work as a count that opens to the newest titles.
 
+import { useState } from "react";
+
 import type { FloorCard, FloorLane, FloorWorker } from "@jkb/core";
 
 import { EXPLAIN } from "../explain";
 import { Explained } from "../Explained";
+import { RecordLanded } from "./RecordLanded";
 import { Sprite } from "./Sprite";
 import { verdictSprite } from "./sprites";
-import { drawnStages, finishedWords, ontoWords, stageAge, STAGE_WORDS, workerWords, workersInOrder } from "./floor";
+import { cardFlags, drawnChips, drawnStages, finishedWords, ontoWords, shownWorkers, stageAge, STAGE_WORDS, workerWords, type CardFlag } from "./floor";
 import { laneState, type RepoRead, type StatePart } from "./trunk";
 
 /** One part of a lane's state line, with its explanation. */
@@ -29,11 +32,83 @@ export function WorkerChip({ worker, now }: { readonly worker: FloorWorker; read
   );
 }
 
-/** One open task: its title (which opens it), how long it has been at its stage, and its agents. */
-export function CardView({ card, now, onOpen }: { readonly card: FloorCard; readonly now: number; readonly onOpen: (uid: string) => void }): React.JSX.Element {
-  const age = stageAge(card, now);
+/** "Let it go": release one card's claim, after a one-line confirm. */
+function LetGo({ uid, owner }: { readonly uid: string; readonly owner: string }): React.JSX.Element {
+  const [state, setState] = useState<{ readonly asking: boolean; readonly busy: boolean; readonly said?: string }>({ asking: false, busy: false });
+  const release = async (): Promise<void> => {
+    setState({ asking: false, busy: true });
+    const r = await window.jkb.op({ op: "task.release", uid, owner });
+    setState({ asking: false, busy: false, ...(r.ok ? {} : { said: r.error.message }) });
+  };
   return (
-    <li className="floor-card" data-task={card.uid} data-stage={card.stage}>
+    <>
+      {" "}
+      {state.asking ? (
+        <span className="floor-confirm" role="group" aria-label="Let it go?">
+          {EXPLAIN.floor.letGoConfirm}{" "}
+          <button type="button" className="bar-button" onClick={() => void release()}>
+            Let it go
+          </button>{" "}
+          <button type="button" className="bar-button" onClick={() => setState({ asking: false, busy: false })}>
+            Keep it
+          </button>
+        </span>
+      ) : (
+        <button type="button" className="bar-button" aria-description={EXPLAIN.floor.letGo} disabled={state.busy} onClick={() => setState({ asking: true, busy: false })}>
+          Let it go
+        </button>
+      )}
+      {state.said !== undefined && <span className="error">{` ${state.said}`}</span>}
+    </>
+  );
+}
+
+/** One flag on a card, with the action that settles it. */
+function FlagLine({ uid, flag }: { readonly uid: string; readonly flag: CardFlag }): React.JSX.Element {
+  return (
+    <p className="floor-card-flag" data-flag={flag.kind}>
+      {flag.kind === "stale_claim" ? (
+        <>
+          <Explained text={EXPLAIN.floor.staleClaim}>{flag.words}</Explained>
+          {flag.owner !== null && <LetGo uid={uid} owner={flag.owner} />}
+        </>
+      ) : (
+        <>
+          <Explained text={EXPLAIN.floor.merged}>{flag.words}</Explained>
+          <RecordLanded uids={[uid]} pr={flag.pr} commit={flag.commit} />
+        </>
+      )}
+    </p>
+  );
+}
+
+/**
+ * One open task: its title (which opens it), how long it has been at its stage, the one agent on it
+ * now (or the last one) with the rest behind "+N earlier", and any flag its bookkeeping raised. Compact
+ * draws it on one line, with no "+N".
+ */
+export function CardView({
+  card,
+  now,
+  onOpen,
+  read,
+  compact = false,
+}: {
+  readonly card: FloorCard;
+  readonly now: number;
+  readonly onOpen: (uid: string) => void;
+  /** What the repository said of its branches: a card's own branch for its flags. */
+  readonly read?: RepoRead | undefined;
+  readonly compact?: boolean;
+}): React.JSX.Element {
+  const [open, setOpen] = useState(false);
+  const age = stageAge(card, now);
+  const { shown, earlier } = shownWorkers(card);
+  const facts = read?.kind === "read" && card.branch !== null ? read.facts.get(card.branch) : undefined;
+  const flags = cardFlags(card, now, facts, read?.kind === "read" ? read.trunk : null);
+  const chips = drawnChips(card, open, compact);
+  return (
+    <li className="floor-card" data-task={card.uid} data-stage={card.stage} data-compact={compact || undefined}>
       <button type="button" className="link floor-card-title" onClick={() => onOpen(card.uid)} data-morph={card.uid}>
         {card.title}
       </button>
@@ -48,13 +123,23 @@ export function CardView({ card, now, onOpen }: { readonly card: FloorCard; read
           )}
         </span>
       )}
-      {card.workers.length > 0 && (
+      {chips.length > 0 && (
         <ul className="floor-workers" aria-label={`Who is on ${card.title}`}>
-          {workersInOrder(card).map((w) => (
-            <WorkerChip key={`${w.session}:${w.agent_id ?? "main"}`} worker={w} now={now} />
+          {chips.map((w) => (
+            <WorkerChip key={`${w.session}:${w.agent_id ?? "main"}:${w.verdict}`} worker={w} now={now} />
           ))}
+          {!compact && earlier.length > 0 && (
+            <li className="floor-earlier">
+              <button type="button" className="link" aria-expanded={open} aria-description={EXPLAIN.floor.earlier} onClick={() => setOpen((o) => !o)}>
+                {`+${earlier.length} earlier`}
+              </button>
+            </li>
+          )}
         </ul>
       )}
+      {flags.map((f) => (
+        <FlagLine key={f.kind} uid={card.uid} flag={f} />
+      ))}
     </li>
   );
 }
@@ -63,7 +148,19 @@ export function CardView({ card, now, onOpen }: { readonly card: FloorCard; read
  * A lane: `<repo> · <branch>` and where it lands, its state line (ahead of trunk, not pushed, its pull
  * request, CI), then a column per stage that holds work.
  */
-export function Lane({ lane, read, now, onOpen }: { readonly lane: FloorLane; readonly read?: RepoRead | undefined; readonly now: number; readonly onOpen: (uid: string) => void }): React.JSX.Element {
+export function Lane({
+  lane,
+  read,
+  now,
+  onOpen,
+  compact = false,
+}: {
+  readonly lane: FloorLane;
+  readonly read?: RepoRead | undefined;
+  readonly now: number;
+  readonly onOpen: (uid: string) => void;
+  readonly compact?: boolean;
+}): React.JSX.Element {
   const finished = finishedWords(lane);
   const trunk = read?.kind === "read" ? read.trunk : null;
   const onto = lane.onto_lane === null && trunk !== null ? trunk : ontoWords(lane);
@@ -104,7 +201,7 @@ export function Lane({ lane, read, now, onOpen }: { readonly lane: FloorLane; re
             </h5>
             <ul className="floor-cards">
               {lane.stages[s].map((c) => (
-                <CardView key={c.uid} card={c} now={now} onOpen={onOpen} />
+                <CardView key={c.uid} card={c} now={now} onOpen={onOpen} read={read} compact={compact} />
               ))}
             </ul>
           </div>

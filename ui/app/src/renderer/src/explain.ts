@@ -501,7 +501,24 @@ export const EXPLAIN = {
     unbranched:
       "Not on a branch yet: open tasks of this repository that record no staging branch to land on. They have no lane until a session starts them onto one.",
     released:
-      "Released without finishing: tasks this session worked on that it no longer holds and no agent of it is on, still open. Someone else may take them up; nothing here releases or changes them.",
+      "Released without finishing: tasks this session worked on that it no longer holds and no agent of it is on, still open. Someone else may take them up; nothing here releases or changes them. Folded, since nobody is moving them.",
+    now: "What is moving right now: each task an agent is working on, with who and for how long, and each run request waiting for you to answer it. A title opens that task; a request opens it for review.",
+    nowEmpty: "No agent is working on any task here, and no run request waits for you.",
+    nowRequest: "A run request from this session that waits for you to review it and press Run, or decline it.",
+    older:
+      "Branches and tasks nobody is working on and that have not moved for three days: no agent on them, no stage change, nothing landed in the last 24 hours. Folded so the work moving now comes first; nothing in here is changed.",
+    earlier:
+      "Every agent that worked on this task. The one shown first is the one on it now, or the last one.",
+    staleClaim:
+      "A session holds this task's claim, but no agent of it has been on the task for over a day. While the claim stands, no other agent can pick the task up.",
+    letGo:
+      "Release this claim, so another agent can take the task. The task itself is not changed, and the session can claim it again.",
+    letGoConfirm: "Free this task so another agent can claim it?",
+    merged:
+      "The repository's git says this task's own branch is already in trunk, but the task is still open as if it had not landed. Record as landed closes it as landed, with that proof.",
+    inTrunk:
+      "Every commit on this branch is already in trunk: nothing is left to bring in, so no pull request or CI run is still to come.",
+    compact: "Draw each task on one line: its title, its age and the one agent on it.",
     trunkStrip: (repo: string, trunk: string) =>
       `${repo}'s trunk, ${trunk}: where every lane of it lands in the end. It names the pull requests open from its staging branches into ${trunk}, and how many tasks landed straight onto ${trunk} in the last 24 hours.`,
     prsInto: (trunk: string) =>
@@ -519,7 +536,9 @@ export const EXPLAIN = {
     statePart: (p: { readonly kind: string; readonly state?: string; readonly why?: string; readonly ci?: "green" | "red" | "pending" }): string =>
       p.kind === "ahead"
         ? EXPLAIN.work.ahead
-        : p.kind === "unpushed"
+        : p.kind === "in_trunk"
+          ? EXPLAIN.floor.inTrunk
+          : p.kind === "unpushed"
           ? EXPLAIN.work.unpushed
           : p.kind === "pr"
             ? EXPLAIN.work.prState(p.state ?? "unknown")

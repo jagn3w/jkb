@@ -4,14 +4,15 @@
 
 import { useEffect, useState } from "react";
 
-import type { Floor, FloorAsk, FloorCard, RepoFloor } from "@jkb/core";
+import type { ExecView, Floor, FloorAsk, FloorCard, RepoFloor } from "@jkb/core";
 
 import { EXPLAIN } from "../explain";
 import { Explained } from "../Explained";
-import { floorEmpty, lanesInOrder } from "./floor";
+import { useCompact } from "./compact";
+import { floorEmpty, laneCardUids, nowItems, olderWords, pendingBranches, reposInOrder, requestWords, splitOlder, workerWords, type NowItem } from "./floor";
 import { CardView, Lane } from "./Lane";
 import { Sprite } from "./Sprite";
-import { branchesToRead, repoDir, trunkStrip, type RepoRead } from "./trunk";
+import { branchesToRead, repoDir, retiredByRead, trunkStrip, type RepoRead } from "./trunk";
 
 /** What the floor's reading stands at: none yet, the floor (perhaps with a busy note), or a failure. */
 export type FloorRead =
@@ -168,19 +169,96 @@ function TrunkStripView({ repo, read, onOpen }: { readonly repo: RepoFloor; read
   );
 }
 
-/** A section of cards outside every lane: not on a branch yet, or released without finishing. */
-function Loose({ label, kind, cards, now, onOpen }: { readonly label: string; readonly kind: "unbranched" | "released"; readonly cards: readonly FloorCard[]; readonly now: number; readonly onOpen: (uid: string) => void }): React.JSX.Element | null {
+/** What a loose section shares: the time, how to open a card, the repository's read, and compactness. */
+interface CardsCtx {
+  readonly now: number;
+  readonly onOpen: (uid: string) => void;
+  readonly read: RepoRead | undefined;
+  readonly compact: boolean;
+}
+
+/**
+ * A section of cards outside every lane: not on a branch yet, or released without finishing. `fold`
+ * draws it as a closed fold (released work: nobody is moving it), opened only while it holds the
+ * selected task.
+ */
+function Loose({ label, kind, cards, ctx, fold = false, selected }: { readonly label: string; readonly kind: "unbranched" | "released"; readonly cards: readonly FloorCard[]; readonly ctx: CardsCtx; readonly fold?: boolean; readonly selected?: string | undefined }): React.JSX.Element | null {
   if (cards.length === 0) return null;
+  const head = (
+    <>
+      <Explained text={EXPLAIN.floor[kind]}>{label}</Explained> <span className="muted">{cards.length}</span>
+    </>
+  );
+  const list = (
+    <ul className="floor-cards">
+      {cards.map((c) => (
+        <CardView key={c.uid} card={c} now={ctx.now} onOpen={ctx.onOpen} read={ctx.read} compact={ctx.compact} />
+      ))}
+    </ul>
+  );
+  if (fold)
+    return (
+      <details className="floor-loose floor-fold" aria-label={label} open={(selected !== undefined && cards.some((c) => c.uid === selected)) || undefined}>
+        <summary className="floor-loose-head">{head}</summary>
+        {list}
+      </details>
+    );
   return (
     <section className="floor-loose" aria-label={label}>
-      <h4 className="floor-loose-head">
-        <Explained text={EXPLAIN.floor[kind]}>{label}</Explained> <span className="muted">{cards.length}</span>
-      </h4>
-      <ul className="floor-cards">
-        {cards.map((c) => (
-          <CardView key={c.uid} card={c} now={now} onOpen={onOpen} />
-        ))}
-      </ul>
+      <h4 className="floor-loose-head">{head}</h4>
+      {list}
+    </section>
+  );
+}
+
+/** The Now strip's line for one item. */
+function NowLine({ item, now, onOpen, onRequest }: { readonly item: NowItem; readonly now: number; readonly onOpen: (uid: string) => void; readonly onRequest: ((id: string) => void) | undefined }): React.JSX.Element {
+  if (item.kind === "request")
+    return (
+      <li className="floor-now-item" data-kind="request">
+        <Explained text={EXPLAIN.floor.nowRequest}>waiting on you</Explained>
+        {": "}
+        {onRequest === undefined ? (
+          requestWords(item.request)
+        ) : (
+          <button type="button" className="link" onClick={() => onRequest(item.request.id)}>
+            {requestWords(item.request)}
+          </button>
+        )}
+      </li>
+    );
+  const { worker: w, card, repo, lane } = item;
+  const where = [repo, lane ?? "not on a branch yet"].filter((p) => p !== "").join(" · ");
+  return (
+    <li className="floor-now-item" data-kind="worker" data-verdict={w.verdict}>
+      <Explained text={EXPLAIN.floor.worker(w.session_name, w.verdict, w.basis)}>{workerWords(w, now)}</Explained>
+      {" — "}
+      <button type="button" className="link floor-now-title" onClick={() => onOpen(card.uid)}>
+        {card.title}
+      </button>{" "}
+      <span className="muted">{where}</span>
+    </li>
+  );
+}
+
+/** The Now strip, above every repository: who is moving a task now, and what waits for you. */
+function NowStrip({ items, now, onOpen, onRequest }: { readonly items: readonly NowItem[]; readonly now: number; readonly onOpen: (uid: string) => void; readonly onRequest: ((id: string) => void) | undefined }): React.JSX.Element {
+  return (
+    <section className="floor-now" aria-label="Now">
+      <h3 className="floor-now-head">
+        <Explained text={EXPLAIN.floor.now}>Now</Explained>
+      </h3>
+      {items.length === 0 ? (
+        <p className="muted floor-now-empty">
+          <Explained text={EXPLAIN.floor.nowEmpty}>Nothing is running right now.</Explained>
+        </p>
+      ) : (
+        <ul className="floor-now-list">
+          {items.map((it) => (
+            <NowLine key={it.kind === "request" ? `r:${it.request.id}` : `w:${it.card.uid}`} item={it} now={now} onOpen={onOpen} onRequest={onRequest} />
+          ))}
+        </ul>
+      )}
     </section>
   );
 }
@@ -225,44 +303,106 @@ function Retired({ retired, onOpen }: { readonly retired: RepoFloor["retired"]; 
   );
 }
 
-/** The floor itself, from a reading: one section per repository, its trunk strip, then its lanes. */
+/**
+ * One repository: its live lanes, its trunk strip, its live loose cards, "Released without finishing"
+ * folded, one "Older than 3 days" fold for what nobody moved in three days, then its retired branches.
+ */
+function RepoSection({
+  repo,
+  read,
+  now,
+  onOpen,
+  compact,
+  pending,
+  selected,
+}: {
+  readonly repo: RepoFloor;
+  readonly read: RepoRead | undefined;
+  readonly now: number;
+  readonly onOpen: (uid: string) => void;
+  readonly compact: boolean;
+  readonly pending: ReadonlySet<string>;
+  readonly selected: string | undefined;
+}): React.JSX.Element {
+  const { lanes, retired } = retiredByRead(repo, read, now);
+  const split = splitOlder({ lanes, unbranched: repo.unbranched, released: repo.released }, now, pending);
+  const older = split.older;
+  const olderCount = older.lanes.length + older.unbranched.length + older.released.length;
+  const ctx: CardsCtx = { now, onOpen, read, compact };
+  const olderHolds = selected !== undefined && (older.lanes.some((l) => laneCardUids(l).includes(selected)) || [...older.unbranched, ...older.released].some((c) => c.uid === selected));
+  return (
+    <section className="floor-repo" aria-label={`Repository ${repo.repo}`}>
+      <h3 className="floor-trunk">
+        <Explained text={EXPLAIN.floor.trunk(repo.repo)}>
+          <span className="floor-repo-name">{repo.repo === "" ? "no repository" : repo.repo}</span>
+        </Explained>
+      </h3>
+      {split.live.lanes.map((l) => (
+        <Lane key={l.branch} lane={l} read={read} now={now} onOpen={onOpen} compact={compact} />
+      ))}
+      {lanes.length > 0 && <TrunkStripView repo={{ ...repo, lanes }} read={read} onOpen={onOpen} />}
+      <Loose label="Not on a branch yet" kind="unbranched" cards={split.live.unbranched} ctx={ctx} />
+      <Loose label="Released without finishing" kind="released" cards={split.live.released} ctx={ctx} fold selected={selected} />
+      {olderCount > 0 && (
+        <details className="floor-loose floor-fold floor-older" aria-label="Older than 3 days" open={olderHolds || undefined}>
+          <summary className="floor-loose-head">
+            <Explained text={EXPLAIN.floor.older}>Older than 3 days</Explained> <span className="muted">{olderWords(older)}</span>
+          </summary>
+          {older.lanes.map((l) => (
+            <Lane key={l.branch} lane={l} read={read} now={now} onOpen={onOpen} compact={compact} />
+          ))}
+          <Loose label="Not on a branch yet" kind="unbranched" cards={older.unbranched} ctx={ctx} />
+          <Loose label="Released without finishing" kind="released" cards={older.released} ctx={ctx} />
+        </details>
+      )}
+      <Retired retired={retired} onOpen={onOpen} />
+    </section>
+  );
+}
+
+/**
+ * The floor itself, from a reading: the Now strip, then one section per repository, those with an
+ * agent moving a task first and "no repository" last.
+ */
 export function FloorView({
   floor,
   reads,
   onOpen,
   emptyText,
+  requests = [],
+  onRequest,
+  selected,
+  compact = false,
 }: {
   readonly floor: Floor;
   /** What each repository's git says of its lanes; `undefined` draws no git facts (no window). */
   readonly reads?: ReadonlyMap<string, RepoRead> | undefined;
   readonly onOpen: (uid: string) => void;
   readonly emptyText: string;
+  /** The session's open run requests: those waiting on you join the Now strip. */
+  readonly requests?: readonly ExecView[];
+  /** Open a run request for review. */
+  readonly onRequest?: ((id: string) => void) | undefined;
+  /** The task whose detail is open: a fold that holds it is drawn open. */
+  readonly selected?: string | undefined;
+  /** Each card on one line. */
+  readonly compact?: boolean;
 }): React.JSX.Element {
   const now = floor.now_ms;
-  if (floorEmpty(floor))
+  const items = nowItems(floor, requests);
+  if (floorEmpty(floor) && items.length === 0)
     return (
       <p className="muted plan-hint floor-empty">
         <Sprite kind="empty" />
         {emptyText}
       </p>
     );
+  const pending = pendingBranches(requests);
   return (
-    <div className="work-floor">
-      {floor.repos.map((r) => (
-        <section key={r.repo} className="floor-repo" aria-label={`Repository ${r.repo}`}>
-          <h3 className="floor-trunk">
-            <Explained text={EXPLAIN.floor.trunk(r.repo)}>
-              <span className="floor-repo-name">{r.repo === "" ? "no repository" : r.repo}</span>
-            </Explained>
-          </h3>
-          {lanesInOrder(r).map((l) => (
-            <Lane key={l.branch} lane={l} read={reads?.get(r.repo)} now={now} onOpen={onOpen} />
-          ))}
-          {r.lanes.length > 0 && <TrunkStripView repo={r} read={reads?.get(r.repo)} onOpen={onOpen} />}
-          <Loose label="Not on a branch yet" kind="unbranched" cards={r.unbranched} now={now} onOpen={onOpen} />
-          <Loose label="Released without finishing" kind="released" cards={r.released} now={now} onOpen={onOpen} />
-          <Retired retired={r.retired} onOpen={onOpen} />
-        </section>
+    <div className="work-floor" data-compact={compact || undefined}>
+      <NowStrip items={items} now={now} onOpen={onOpen} onRequest={onRequest} />
+      {reposInOrder(floor).map((r) => (
+        <RepoSection key={r.repo} repo={r} read={reads?.get(r.repo)} now={now} onOpen={onOpen} compact={compact} pending={pending} selected={selected} />
       ))}
     </div>
   );
@@ -272,7 +412,25 @@ export function FloorView({
  * The floor `ask` names, read live, or `given` (a render with no window). `emptyText` is what an empty
  * floor says.
  */
-export function WorkFloor({ ask, given, onOpen, emptyText }: { readonly ask: FloorAsk; readonly given?: Floor; readonly onOpen: (uid: string) => void; readonly emptyText: string }): React.JSX.Element {
+export function WorkFloor({
+  ask,
+  given,
+  onOpen,
+  emptyText,
+  requests,
+  onRequest,
+  selected,
+}: {
+  readonly ask: FloorAsk;
+  readonly given?: Floor;
+  readonly onOpen: (uid: string) => void;
+  readonly emptyText: string;
+  /** The session's open run requests (a session's Work sub-tab); none on the Tasks tab. */
+  readonly requests?: readonly ExecView[];
+  readonly onRequest?: ((id: string) => void) | undefined;
+  readonly selected?: string | undefined;
+}): React.JSX.Element {
+  const [compact] = useCompact();
   const live = useFloor(ask);
   const read: FloorRead = given === undefined ? live : { kind: "read", floor: given };
   const reads = useRepoReads(read.kind === "read" ? read.floor : undefined);
@@ -291,7 +449,7 @@ export function WorkFloor({ ask, given, onOpen, emptyText }: { readonly ask: Flo
       ) : read.kind === "failed" ? (
         <p className="muted plan-hint">Cannot read the floor: {read.message}</p>
       ) : (
-        <FloorView floor={read.floor} reads={reads} onOpen={onOpen} emptyText={emptyText} />
+        <FloorView floor={read.floor} reads={reads} onOpen={onOpen} emptyText={emptyText} {...(requests === undefined ? {} : { requests })} onRequest={onRequest} selected={selected} compact={compact} />
       )}
     </div>
   );

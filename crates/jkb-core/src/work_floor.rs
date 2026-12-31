@@ -263,6 +263,9 @@ pub struct Card {
     pub branch: Option<String>,
     /// Its status, as stored.
     pub status: String,
+    /// Its claim's owner id, when it is claimed: what `task.release` names to free it.
+    #[serde(default)]
+    pub claimant: Option<String>,
     /// Who is on it.
     pub workers: Vec<FloorWorker>,
 }
@@ -989,6 +992,7 @@ fn build(conn: &crate::Conn<'_>, ask: &FloorAsk, live: &[LiveAgent], now_ms: i64
                             group: group_key(&meta.uid, lead.as_deref(), branch.as_deref()),
                             branch: branch.clone(),
                             status: status.clone(),
+                            claimant: claimant.clone(),
                             workers,
                         };
                         repos
@@ -1011,6 +1015,7 @@ fn build(conn: &crate::Conn<'_>, ask: &FloorAsk, live: &[LiveAgent], now_ms: i64
             group: group_key(&meta.uid, lead.as_deref(), branch.as_deref()),
             branch: branch.clone(),
             status: status.clone(),
+            claimant: claimant.clone(),
             workers,
         };
         let floor = repos
