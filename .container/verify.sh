@@ -509,6 +509,47 @@ REC
     printf '%s\037%s\037%s\037%s\037%s\n' \
         "$(hooks_host_compare "$state" "$applied" "$3" "$4" "$5")" "$host" "$origin" "$mirror" "$applied"
 }
+# identity_record_verdict <record> <start marker> <author ident> <committer ident> -- assertion 3h's
+# decision: run.sh's git-identity record (lib.sh's dc_apply_git_identity writes it) against the
+# identity git in here would put on a commit. The idents are `git var GIT_AUTHOR_IDENT` and
+# `GIT_COMMITTER_IDENT` with the timestamp dropped, `Name <email>`, or empty when git refuses (no
+# identity and user.useConfigOnly). Prints <verdict> and <detail>, separated by 0x1f:
+#   ok          state=set, and both idents are the kit's
+#   mismatch    state=set, and one differs; <detail> lists which, e.g. `author email,committer name`
+#   failed      run.sh could not apply it (a leftover config.lock)
+#   invalid     the kit's file is not a valid identity
+#   unreadable  the kit's file could not be read
+#   unset       no kit identity is configured (a note, not a failure)
+#   stale       the record predates this start (a start that bypassed run.sh)
+#   missing     there is no record
+# The record counts only if it is newer than the start marker, the /run/jkb/ns rule the hooks record
+# follows. A FUNCTION, defined above the self-test, so --self-test drives it from real record files.
+identity_record_verdict() { # identity_record_verdict <record> <marker> <author ident> <committer ident>
+    local rec="$1" marker="$2" state applied kname kemail detail="" who ident
+    if [ ! -f "$rec" ]; then printf 'missing\037\n'; return 0; fi
+    if [ -e "$marker" ] && [ ! "$rec" -nt "$marker" ]; then printf 'stale\037\n'; return 0; fi
+    state="$(sed -n 's/^state=//p' "$rec" | head -1)"
+    applied="$(sed -n 's/^applied=//p' "$rec" | head -1)"
+    if [ "$applied" = failed ]; then printf 'failed\037\n'; return 0; fi
+    case "$state" in
+        set) ;;
+        invalid|unreadable|unset) printf '%s\037\n' "$state"; return 0 ;;
+        *) printf 'missing\037\n'; return 0 ;;
+    esac
+    kname="$(sed -n 's/^name=//p' "$rec" | head -1)"
+    kemail="$(sed -n 's/^email=//p' "$rec" | head -1)"
+    for who in author committer; do
+        if [ "$who" = author ]; then ident="$3"; else ident="$4"; fi
+        case "$ident" in
+            *" <"*">") ;;
+            *) detail="$detail${detail:+,}$who name,$who email"; continue ;;
+        esac
+        [ "${ident% <*}" = "$kname" ] || detail="$detail${detail:+,}$who name"
+        ident="${ident##* <}"
+        [ "${ident%>}" = "$kemail" ] || detail="$detail${detail:+,}$who email"
+    done
+    if [ -z "$detail" ]; then printf 'ok\037\n'; else printf 'mismatch\037%s\n' "$detail"; fi
+}
 # --self-test: the exclusion list, exercised with no container. Run by ./scripts/check.sh.
 #
 # It is the one part of the mount boundary that widens by a TYPO rather than by an edit anyone
@@ -934,6 +975,31 @@ transcript sweep: 90000 deny bytes are projected and none of them can be archive
     sleep 1; : > "$rt/marker"
     st2 "a record from before this start"          "$(rv set /x /x)" "none||||-"
     rm -rf "$rt"
+
+    echo "==> verify.sh self-test: identity_record_verdict (a real record file, end to end)"
+    it="$(mktemp -d)"; : > "$it/marker"; sleep 1
+    iv() { identity_record_verdict "$it/rec" "$it/marker" "$@" | tr '\037' '|'; }
+    kit='Kit Test <kit@example.invalid>'
+    printf 'state=set\nname=Kit Test\nemail=kit@example.invalid\nstripped=-\napplied=ok\n' > "$it/rec"
+    st2 "both idents are the kit's"                 "$(iv "$kit" "$kit")" "ok|"
+    st2 "the author email differs"                  "$(iv 'Kit Test <other@example.invalid>' "$kit")" "mismatch|author email"
+    st2 "the committer name differs"                "$(iv "$kit" 'Someone <kit@example.invalid>')" "mismatch|committer name"
+    st2 "git refuses: no ident at all"              "$(iv "" "")" "mismatch|author name,author email,committer name,committer email"
+    printf 'state=set\nname=Kit Test\nemail=kit@example.invalid\nstripped=-\napplied=failed\n' > "$it/rec"
+    st2 "the write failed"                          "$(iv "$kit" "$kit")" "failed|"
+    printf 'state=invalid\nstripped=-\napplied=kept\n' > "$it/rec"
+    st2 "the kit file is invalid"                   "$(iv "$kit" "$kit")" "invalid|"
+    printf 'state=unreadable\nstripped=-\napplied=kept\n' > "$it/rec"
+    st2 "the kit file is unreadable"                "$(iv "$kit" "$kit")" "unreadable|"
+    printf 'state=unset\nstripped=-\napplied=ok\n' > "$it/rec"
+    st2 "no kit identity is configured"             "$(iv "" "")" "unset|"
+    printf 'state=unset\nstripped=-\napplied=failed\n' > "$it/rec"
+    st2 "unset, and even useConfigOnly failed"      "$(iv "" "")" "failed|"
+    sleep 1; : > "$it/marker"
+    st2 "a record from before this start"           "$(iv "$kit" "$kit")" "stale|"
+    rm -f "$it/rec"
+    st2 "no record at all"                          "$(iv "$kit" "$kit")" "missing|"
+    rm -rf "$it"
 
     # Assertion 8's judgement and install-extensions.sh's merge, which share lib.sh's definitions.
     # Like assertion 7, its FAIL arm needs a VS Code server no harness has, so it is reached here.
@@ -2315,6 +2381,69 @@ else
     bad "the git on /usr/bin:/bin ($(env -i PATH=/usr/bin:/bin git --version 2>&1)) cannot read a repo with extensions.relativeWorktrees — Claude Code's worktrees fail here (rebuild the image)"
 fi
 rm -rf "$rw_probe"
+
+# 3h. GIT COMMITS AS THE KIT'S IDENTITY (README, "Git commits as the kit's identity, which beats VS
+#     Code's copy"). Asked of git, not of a file: `git var` answers what a commit made outside any
+#     repository would carry, author.* and the environment included, from / and with the caller's
+#     repository selection dropped. identity_record_verdict decides; it compares against run.sh's
+#     record of this start. NOTHING HERE PRINTS THE NAME OR THE EMAIL: this output can reach Code
+#     Factory's terminal and a jkb execution record.
+id_ident() ( # id_ident <AUTHOR|COMMITTER> -> "Name <email>", or nothing when git refuses
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+    cd / || exit 0
+    i="$(git var "GIT_$1_IDENT" 2>/dev/null)" || exit 0
+    printf '%s' "${i% * *}"
+)
+# id_origin <author|committer> <name|email> -> "<where><TAB><key>" for the setting git took that half
+# of the ident from: the environment variable when one is set, else the file holding <who>.<field>,
+# else the one holding user.<field>. rc 1 when nothing sets it.
+id_origin() ( # id_origin <author|committer> <name|email>
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+    ev="GIT_$(printf '%s_%s' "$1" "$2" | tr '[:lower:]' '[:upper:]')"
+    if [ -n "$(printenv "$ev")" ]; then printf 'the environment\t%s' "$ev"; exit 0; fi
+    cd / || exit 1
+    for k in "$1.$2" "user.$2"; do
+        if o="$(git config --includes --show-origin --get "$k" 2>/dev/null)"; then
+            o="${o%%$'\t'*}"; printf '%s\t%s' "${o#file:}" "$k"; exit 0
+        fi
+    done
+    exit 1
+)
+IFS="$(printf '\037')" read -r id_verdict id_detail <<IDREC
+$(identity_record_verdict "$DC_HOST_IDENTITY_RECORD" "${JKB_NS_MARKER:-}" "$(id_ident AUTHOR)" "$(id_ident COMMITTER)")
+IDREC
+case "$id_verdict" in
+    ok)       ok "git commits in here as the kit's identity (from the kit home's git-identity)" ;;
+    mismatch)
+        id_where=""
+        IFS=, read -r -a id_fields <<<"$id_detail"
+        for id_f in "${id_fields[@]}"; do
+            if id_o="$(id_origin "${id_f% *}" "${id_f#* }")"; then
+                if [ "${id_o%%$'\t'*}" = "the environment" ]; then
+                    id_where="$id_where $id_f, from the environment's ${id_o#*$'\t'} (unset it);"
+                else
+                    id_where="$id_where $id_f, from ${id_o#*$'\t'} in ${id_o%%$'\t'*} (in a container terminal: git config --file ${id_o%%$'\t'*} --unset ${id_o#*$'\t'});"
+                fi
+            else
+                id_where="$id_where $id_f, which nothing sets;"
+            fi
+        done
+        bad "git in here does not commit as the kit's identity:$id_where re-run run.sh, which sets the kit's and strips what overrides it" ;;
+    failed)   bad "run.sh could not set git's identity in $DC_HOOKS_XDG_CONFIG — a leftover $DC_HOOKS_XDG_CONFIG.lock (or $DC_CTR_GITCONFIG.lock) is one cause; remove it if no git is running, then re-run run.sh" ;;
+    invalid)  bad "the kit's git-identity file is not a valid identity (~/.local/share/jkb-container-kit/git-identity on the host: one user.name and one user.email, no control characters, the email with exactly one @) — fix it there and re-run run.sh" ;;
+    unreadable) bad "the kit's git-identity file could not be read on the host (~/.local/share/jkb-container-kit/git-identity) — fix it there and re-run run.sh" ;;
+    unset)    note "no kit identity configured, so git in here commits only as its own config says and refuses when that is nothing. To set one, on the host: git config --file ~/.local/share/jkb-container-kit/git-identity user.name \"<name>\" and the same with user.email \"<email>\", then re-run run.sh" ;;
+    stale)    bad "run.sh's git-identity record predates this start (a start that bypassed run.sh), so whose identity git commits as here is unchecked — re-run run.sh" ;;
+    missing)
+        # NOT STARTED BY run.sh AT ALL (no JKB_REPO_ROOT, no kit mirror): run by hand, or by
+        # mutate-verify.sh against a bare image, where no record can exist -- the kit mirror's rule.
+        if [ -z "${JKB_REPO_ROOT:-}" ] && [ ! -d "$DC_CTR_KIT" ]; then
+            note "no git-identity record at $DC_HOST_IDENTITY_RECORD -- this container was not started by run.sh, which writes one"
+        else
+            bad "there is no git-identity record at $DC_HOST_IDENTITY_RECORD, so whose identity git commits as here is unchecked — re-run run.sh and read its 'git identity' step"
+        fi ;;
+    *)        bad "the git-identity check answered something it does not recognise" ;;
+esac
 
 # 4. ...and these must be present, or the container is merely empty rather than confined.
 # THE MOUNT, asked of the kernel — and asked about THIS checkout rather than about a path.

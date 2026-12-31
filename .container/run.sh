@@ -60,7 +60,7 @@ set -euo pipefail
 # `#!/bin/bash -p` keeps BASH_ENV and exported functions out of this first shell; `env -i` keeps them
 # out of everything after it.
 # HOME TOO IS BUILT, from the account's own entry (getent passwd by uid on Linux, dscl on macOS -- no
-# eval, so an SSSD name like `jdoe@corp.example.com` works; round 35), not inherited: a
+# eval, so an SSSD name like `jdoe@corp.example.invalid` works; round 35), not inherited: a
 # terminal that set HOME chose the path-keep this reads, and so put an agent's directory first on PATH,
 # even when you started the kit by its absolute path (review round 34; it had been recorded as out of
 # reach, on the theory that a forged HOME also chooses which `~/...` run.sh you start -- true only for
@@ -1533,6 +1533,13 @@ in_container -e PATH=/usr/bin:/bin -w "$ctr_repo" "$NAME" /bin/bash -c '. "$1" &
 # fatal: verify.sh below reports a hooks directory git cannot find.
 say "git hooks"
 dc_mirror_host_hooks "$NAME" "$CONFIG"
+
+# GIT'S IDENTITY, FROM THE KIT HOME, ON EVERY START (lib.sh's dc_apply_git_identity says how and why
+# it beats VS Code's copy). After the hooks step, which shares its root-owned record directory, and
+# before verify.sh, whose 3h asks git what a commit in here would carry. Both the start and --verify
+# reach it, as they reach the hooks step. Never fatal; it never prints the name or the email.
+say "git identity"
+dc_apply_git_identity "$NAME"
 
 # THE REAP RUNS BEFORE THE VERIFY, and independently of it. It was after, and verify.sh exits 1 on
 # any failing assertion under `set -e` — so one assertion about something else disabled the only

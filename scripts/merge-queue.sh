@@ -272,10 +272,12 @@ _suite_floor() {
 # the message bytes.
 #
 # THE COMMITTER OF EVERY REWRITTEN COMMIT IS THE QUEUE, set explicitly as GRAFT_COMMITTER_*: never
-# whoever runs it, read from their git config. The dev container has no `user.name`/`user.email`,
+# whoever runs it, read from their git config. The dev container once had no `user.name`/`user.email`,
 # so commit-tree refused with "Committer identity unknown" and every landing that needed a rewrite
-# stalled with exit 3, while fast-forward landings (which write no commit) passed. The identity is
-# the land runner's (`jkb-land-trust`'s `jail::COMMITTER`), so a landing records the same committer
+# stalled with exit 3, while fast-forward landings (which write no commit) passed. The kit now sets
+# the operator's identity in there (.container/lib.sh's dc_apply_git_identity), and with no kit file
+# it still has none and refuses (user.useConfigOnly). Either way this stays explicit, for a reason
+# that does not depend on the container: the identity is the land runner's (`jkb-land-trust`'s `jail::COMMITTER`), so a landing records the same committer
 # whichever of the two wrote it. merge-queue.test.sh's case_no_git_identity holds it.
 GRAFT_COMMITTER_NAME="jkb merge-queue"
 GRAFT_COMMITTER_EMAIL="merge-queue@jkb.invalid"
