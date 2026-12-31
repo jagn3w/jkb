@@ -124,8 +124,9 @@ export JKB_CHECK_BIN JKB_REQUIRE_BUILT_JKB
 
 # --- what the fast tier covers ---------------------------------------------------------------------
 # changed: every path the change touches since the merge-base. crates: the workspace crates it
-# reaches (the ones holding a changed path, every crate depending on those, and the crates whose
-# tests scan every crate), `ALL` (any path outside crates/ that a crate might read), or nothing.
+# reaches (the ones holding a changed path or reading one, as crates/fast-tier-inputs declares,
+# every crate depending on those, and the crates whose tests scan every crate), `ALL` (a build input
+# every crate compiles from, or a selection that cannot be trusted), or nothing.
 # container_inputs: what the container and self-test group reads (lib.sh's gate_container_inputs).
 container_inputs=()
 while IFS= read -r p; do
@@ -185,16 +186,24 @@ phrase_changed_under() {
     gate_paths_phrase ${hits[@]+"${hits[@]}"}
 }
 
-# phrase_crate_paths — the changed paths that reach a crate: those not under a prefix no crate reads
-# (lib.sh's _GATE_UNREAD_BY_CRATES).
+# phrase_crate_paths — the changed paths that reach a crate: those under crates/, the build inputs
+# (lib.sh's _GATE_BUILD_INPUTS), and those crates/fast-tier-inputs names (every path outside crates/
+# and the prefixes no crate reads when that file cannot be read, as the selection then treats them).
 phrase_crate_paths() {
-    local p prefix unread hits=()
+    local p input owners reach hits=() list="${GATE_CRATE_INPUTS:-$root/crates/fast-tier-inputs}"
     for p in ${changed[@]+"${changed[@]}"}; do
-        unread=""
-        for prefix in $_GATE_UNREAD_BY_CRATES; do
-            case "$p" in "$prefix"*) unread=1 ;; esac
+        reach=""
+        case "$p" in crates/*) reach=1 ;; esac
+        for input in $_GATE_BUILD_INPUTS; do
+            ! _gate_input_covers "$input" "$p" || reach=1
         done
-        [ -n "$unread" ] || hits+=("$p")
+        for input in $_GATE_UNREAD_BY_CRATES; do
+            case "$p" in "$input"*) continue 2 ;; esac
+        done
+        if [ -z "$reach" ] && { ! owners="$(gate_crate_input_owners "$list" "$p")" || [ -n "$owners" ]; }; then
+            reach=1
+        fi
+        [ -z "$reach" ] || hits+=("$p")
     done
     gate_paths_phrase ${hits[@]+"${hits[@]}"}
 }

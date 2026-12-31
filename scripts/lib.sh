@@ -2411,10 +2411,11 @@ gate_migration_order() {
 }
 
 # The jq half of gate_affected_crates: cargo metadata on stdin, the changed paths under crates/ as
-# arguments. Prints `ALL` when a path belongs to no workspace member (a crate added or removed), and
-# otherwise `<name>\t<reason>` for each member the change reaches: the members whose directory holds
-# a changed path, closed under reverse dependency (normal, dev and build edges alike, read from each
-# package's path dependencies).
+# arguments, and `$named`, the `{name, why}` of each crate a changed path outside crates/ reaches
+# through crates/fast-tier-inputs. Prints `ALL` when a path belongs to no workspace member (a crate
+# added or removed) or a named crate is none, and otherwise `<name>\t<reason>` for each member the
+# change reaches: the members whose directory holds a changed path and the named ones, closed under
+# reverse dependency (normal, dev and build edges alike, read from each package's path dependencies).
 # shellcheck disable=SC2016
 _GATE_AFFECTED_JQ='
 def close($edges):
@@ -2435,42 +2436,86 @@ def close($edges):
     | (first($m[] | (.dir | ltrimstr($root + "/")) as $rel | select($p | startswith($rel + "/")) | .name)
        // "ALL") ]
   as $seeds
-| if ($seeds | any(.[]; . == "ALL")) then "ALL"
+| if ($seeds | any(.[]; . == "ALL")) or ($named | any(.[]; .name as $n | $m | all(.[]; .name != $n)))
+  then "ALL"
   else
     [ $m[] | .name as $u | .deps[] as $d | $m[] | select(.dir == $d) | {dep: .name, user: $u} ] as $edges
-    | [ $seeds | unique[] | {name: ., why: "changed"} ]
+    | [ $seeds | unique[] | {name: ., why: "changed"} ] as $changed
+    | ($changed + [ $named[] | select(.name as $n | $changed | all(.[]; .name != $n)) ] | unique_by(.name))
     | close($edges)
     | sort_by(.name)[]
     | "\(.name)\t\(.why)"
   end
 '
 
-# The paths outside crates/ that no crate reads, at build or test time. EVERY OTHER path outside
-# crates/ makes every crate affected: crate tests read .claude/commands/*.md, scripts/setup.sh,
-# AGENTS.md, ui/ fixtures and .container/sweep-transcripts.sh (several through include_str!), so a
-# hand-kept map from such paths to crates would be one more list that drifts. This list is kept
-# TINY instead, and dev-scripts.test.sh case22 greps crates/ for every read of a path outside it and
-# fails if one lands under a prefix here.
+# The paths outside crates/ that no crate reads, at build or test time: a change under them selects
+# no crate, and crates/fast-tier-inputs may not name a path under them. dev-scripts.test.sh case22
+# greps crates/ for every read of a path outside it and fails if one lands under a prefix here.
 _GATE_UNREAD_BY_CRATES="docs/ .github/ macos/"
+
+# The paths outside crates/ that every crate builds from: the workspace manifest and lockfile, the
+# toolchain pin, cargo's own config, and the lint and format configs (the ones that do not exist yet
+# included, so adding one is a change to every crate the day it lands). A change to one is `ALL`.
+_GATE_BUILD_INPUTS="Cargo.toml Cargo.lock rust-toolchain.toml .cargo/ deny.toml clippy.toml .clippy.toml rustfmt.toml .rustfmt.toml"
 
 # The crates whose tests scan EVERY crate's sources (jkb-core's db.rs and lib.rs walk crates/), so a
 # change to any crate is a change they check. Added to every non-empty selection. dev-scripts.test.sh
 # case22 holds this equal to the crates that walk `manifest_dir().join("..")`.
 _GATE_SCANS_EVERY_CRATE="jkb-core"
 
+# _gate_input_covers <entry> <path> — whether a crates/fast-tier-inputs entry names <path>: the same
+# path, or, for an entry ending in `/` (a directory), any path under it.
+_gate_input_covers() {
+    case "$1" in
+        */) case "$2" in "$1"*) return 0 ;; esac ;;
+        *) [ "$1" = "$2" ] && return 0 ;;
+    esac
+    return 1
+}
+
+# gate_crate_input_owners <inputs file> <path> — the crates crates/fast-tier-inputs says read <path>,
+# one `<crate>\t<entry>` per line; nothing when none does. Each line of the file is `<crate> <path>`,
+# `#` starts a comment, and a path ending in `/` is a directory. Exits 2, printing nothing, when the
+# file cannot be read or a line is not two fields.
+gate_crate_input_owners() {
+    local list="$1" p="$2" crate entry extra out=""
+    [ -r "$list" ] || return 2
+    while read -r crate entry extra || [ -n "$crate" ]; do
+        case "$crate" in '' | '#'*) continue ;; esac
+        [ -n "$entry" ] && [ -z "$extra" ] || return 2
+        ! _gate_input_covers "$entry" "$p" || out="$out$crate"$'\t'"$entry"$'\n'
+    done <"$list"
+    printf '%s' "$out"
+}
+
 # gate_affected_crates <changed path>… — `cargo metadata --no-deps --format-version 1` on stdin;
 # prints the workspace crates the change reaches, one per line and sorted, or the single word `ALL`.
-# Nothing at all when no crate is reached (a change only under the unread prefixes above). Each
-# crate's reason ("changed", "depends on jkb-core", "scans every crate's sources") goes to stderr,
-# so the caller shows what the tier covered.
+# Nothing at all when no crate is reached. Each crate's reason ("changed", "reads ui/x.json",
+# "depends on jkb-core", "scans every crate's sources") goes to stderr, so the caller shows what the
+# tier covered.
 #
-# Fails toward more testing, never less: any path outside crates/ that is not under an unread prefix
-# (the manifests and toolchain pin included), a path under crates/ that no member owns, metadata jq
-# cannot read, or no jq at all, each make it `ALL`.
+# A path outside crates/ reaches the crates crates/fast-tier-inputs says read it (and, like a change
+# to the crate itself, every crate depending on them), and no crate when the file names no crate for
+# it: dev-scripts.test.sh case22 fails when a crate's Rust reads a path outside crates/ that its
+# entries do not cover, so a narrowing the file allows is one the guard checked. The file is
+# GATE_CRATE_INPUTS when set (the tests' fixture), else crates/fast-tier-inputs in the metadata's
+# workspace root.
+#
+# Fails toward more testing, never less: a build input above, a path under crates/ that no member
+# owns (crates/fast-tier-inputs itself included), an inputs file that is missing or malformed or
+# names a crate that is no member, metadata jq cannot read, or no jq at all, each make it `ALL`.
 gate_affected_crates() {
-    local p out name why prefix unread crate_paths=() names="" scanner
+    local p out name why prefix unread input crate_paths=() names="" scanner meta list owners
+    local named="[]" unread_paths=() hit crate entry
     if ! command -v jq >/dev/null 2>&1; then
         echo "   jq not found: every crate treated as affected" >&2
+        echo ALL
+        return 0
+    fi
+    meta="$(cat)"
+    if ! list="${GATE_CRATE_INPUTS:-$(jq -r '.workspace_root + "/crates/fast-tier-inputs"' <<<"$meta" 2>/dev/null)}" \
+        || [ -z "$list" ]; then
+        echo "   jq could not read cargo metadata: every crate treated as affected" >&2
         echo ALL
         return 0
     fi
@@ -2482,20 +2527,40 @@ gate_affected_crates() {
         for prefix in $_GATE_UNREAD_BY_CRATES; do
             case "$p" in "$prefix"*) unread=1 ;; esac
         done
-        if [ -z "$unread" ]; then
-            echo "   $p is outside crates/ and may be read by a crate's build or tests: every crate treated as affected" >&2
+        [ -z "$unread" ] || continue
+        for input in $_GATE_BUILD_INPUTS; do
+            if _gate_input_covers "$input" "$p"; then
+                echo "   $p is a build input of every crate: every crate treated as affected" >&2
+                echo ALL
+                return 0
+            fi
+        done
+        if ! owners="$(gate_crate_input_owners "$list" "$p")"; then
+            echo "   $list is missing or malformed, so $p may be read by any crate: every crate treated as affected" >&2
             echo ALL
             return 0
         fi
+        if [ -z "$owners" ]; then
+            unread_paths+=("$p")
+            continue
+        fi
+        while IFS=$'\t' read -r crate entry; do
+            [ -n "$crate" ] || continue
+            hit="$(jq -cn --arg n "$crate" --arg w "reads $p" '{name: $n, why: $w}')"
+            named="$(jq -c --argjson h "$hit" '. + [$h]' <<<"$named")"
+        done <<<"$owners"
     done
-    [ "${#crate_paths[@]}" -gt 0 ] || return 0
-    if ! out="$(jq -r --args "$_GATE_AFFECTED_JQ" "${crate_paths[@]}")"; then
+    if [ "${#unread_paths[@]}" -gt 0 ]; then
+        echo "   no crate reads $(gate_paths_phrase "${unread_paths[@]}" | sed 's/^changes //') (crates/fast-tier-inputs)" >&2
+    fi
+    [ "${#crate_paths[@]}" -gt 0 ] || [ "$named" != "[]" ] || return 0
+    if ! out="$(jq -r --argjson named "$named" --args "$_GATE_AFFECTED_JQ" ${crate_paths[@]+"${crate_paths[@]}"} <<<"$meta")"; then
         echo "   jq could not read cargo metadata: every crate treated as affected" >&2
         echo ALL
         return 0
     fi
     if [ "$out" = ALL ]; then
-        echo "   a changed path under crates/ belongs to no workspace member (a crate added or removed): every crate treated as affected" >&2
+        echo "   a changed path under crates/ belongs to no workspace member (a crate added or removed), or crates/fast-tier-inputs names a crate that is none: every crate treated as affected" >&2
         echo ALL
         return 0
     fi
