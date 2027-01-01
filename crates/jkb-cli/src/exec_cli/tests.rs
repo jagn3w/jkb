@@ -955,13 +955,15 @@ fn status_prints_a_re_pinned_run_s_filed_pin_and_base() {
 }
 
 /// A real `jkb serve` over a database on disk, its token in a file, as the host runs it — and
-/// restartable on the same port, which writes a new token over the old.
+/// restartable on the same port, which writes a new token over the old. It holds its port-0
+/// listener for its whole life and serves each start on a copy, so a restart can never lose the
+/// port to another test's bind or connect in the gap between two daemons.
 struct Daemon {
     _dir: tempfile::TempDir,
     db: Db,
     token: std::path::PathBuf,
     handle: Option<jkb_daemon::server::Handle>,
-    addr: std::net::SocketAddr,
+    listener: std::net::TcpListener,
 }
 
 impl Daemon {
@@ -969,27 +971,42 @@ impl Daemon {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(dir.path().join("jkb.db")).unwrap();
         let token = dir.path().join("daemon/token");
-        let handle = Self::start(&db, &token, "127.0.0.1:0".parse().unwrap());
-        let addr = handle.addr;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let handle = Self::start(&db, &token, &listener);
         Self {
             _dir: dir,
             db,
             token,
             handle: Some(handle),
-            addr,
+            listener,
         }
     }
 
-    fn start(db: &Db, token: &Path, addr: std::net::SocketAddr) -> jkb_daemon::server::Handle {
-        let cfg = jkb_daemon::server::ServeConfig::new(addr, token.to_path_buf());
-        jkb_daemon::server::spawn(db.clone(), &cfg).unwrap()
+    fn addr(&self) -> std::net::SocketAddr {
+        self.listener.local_addr().unwrap()
+    }
+
+    /// Serve on a copy of `listener`, which stays open when this daemon shuts down.
+    fn start(
+        db: &Db,
+        token: &Path,
+        listener: &std::net::TcpListener,
+    ) -> jkb_daemon::server::Handle {
+        let cfg = jkb_daemon::server::ServeConfig::new(
+            listener.local_addr().unwrap(),
+            token.to_path_buf(),
+        );
+        jkb_daemon::server::spawn_listening(db.clone(), listener.try_clone().unwrap(), &cfg)
+            .unwrap()
     }
 
     /// Stop it and start another on its port, which rotates the token.
     fn restart(&mut self) {
         let before = self.token_now();
         self.handle.take().unwrap().shutdown().unwrap();
-        self.handle = Some(Self::start(&self.db, &self.token, self.addr));
+        let handle = Self::start(&self.db, &self.token, &self.listener);
+        assert_eq!(handle.addr, self.addr(), "the restart serves the held port");
+        self.handle = Some(handle);
         assert_ne!(before, self.token_now(), "each start rotates the token");
     }
 
@@ -999,8 +1016,11 @@ impl Daemon {
 
     /// A client authenticating with the token file, re-read on a refusal.
     fn client(&self) -> jkb_daemon::client::RemoteBackend {
-        jkb_daemon::client::RemoteBackend::new(&format!("http://{}", self.addr), self.token.clone())
-            .unwrap()
+        jkb_daemon::client::RemoteBackend::new(
+            &format!("http://{}", self.addr()),
+            self.token.clone(),
+        )
+        .unwrap()
     }
 
     fn call(b: &dyn Backend, v: &serde_json::Value) -> Response {

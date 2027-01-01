@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use jkb_api::{Backend, ErrorCode, Request, Response, SpecInput};
 use jkb_core::Db;
 use jkb_daemon::client::RemoteBackend;
-use jkb_daemon::server::{spawn, ServeConfig, ServeError};
+use jkb_daemon::server::{spawn, spawn_listening, ServeConfig, ServeError};
 use serde_json::json;
 
 struct Fixture {
@@ -588,6 +588,74 @@ fn an_unspecified_address_is_refused() {
         .expect("refused");
         assert!(matches!(err, ServeError::Unspecified(_)), "{err}");
     }
+}
+
+/// A listener the caller holds is never closed between two daemons, so nothing else can take its
+/// port in the gap a shutdown-then-rebind leaves open: the gap the exec wait tests' restarts lost
+/// their port in, to another test's bind or outgoing connect.
+#[test]
+fn a_held_listener_keeps_its_port_across_a_restart() {
+    let f = Fixture::new();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = held.local_addr().unwrap();
+    let cfg = ServeConfig::new(addr, f.token.clone());
+    let a = spawn_listening(f.db.clone(), held.try_clone().unwrap(), &cfg).unwrap();
+    assert_eq!(a.addr, addr, "the daemon serves on the held socket");
+    let token_a = std::fs::read_to_string(&f.token).unwrap();
+    let base = format!("http://{addr}");
+    RemoteBackend::new(&base, f.token.clone())
+        .unwrap()
+        .call(Request::MqInspect {})
+        .expect("the first daemon answers an authenticated call");
+    a.shutdown().unwrap();
+
+    let rebind =
+        std::net::TcpListener::bind(addr).expect_err("the port was free between the two daemons");
+    assert_eq!(
+        rebind.kind(),
+        std::io::ErrorKind::AddrInUse,
+        "between the daemons the held socket still owns the port: {rebind}"
+    );
+
+    let b = spawn_listening(f.db.clone(), held.try_clone().unwrap(), &cfg).unwrap();
+    assert_eq!(b.addr, addr, "the second daemon serves at the same address");
+    let token_b = std::fs::read_to_string(&f.token).unwrap();
+    assert_ne!(token_a, token_b, "each start rotates the token");
+    RemoteBackend::new(&base, f.token.clone())
+        .unwrap()
+        .call(Request::MqInspect {})
+        .expect("the second daemon answers with the new token at the same address");
+    b.shutdown().unwrap();
+}
+
+/// A held socket gets the refusal an address to bind gets: serving on one bound to every interface
+/// would expose the knowledge base as `spawn` on `0.0.0.0` would.
+#[test]
+fn a_held_listener_on_an_unspecified_address_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("jkb.db")).unwrap();
+    let token = dir.path().join("daemon/token");
+    let mut refused = 0;
+    for addr in ["0.0.0.0:0", "[::]:0"] {
+        // A host without IPv6 cannot bind `::`; the IPv4 case still holds the rule.
+        let Ok(held) = std::net::TcpListener::bind(addr) else {
+            continue;
+        };
+        let err = spawn_listening(
+            db.clone(),
+            held,
+            &ServeConfig::new("127.0.0.1:0".parse().unwrap(), token.clone()),
+        )
+        .err()
+        .expect("refused");
+        assert!(matches!(err, ServeError::Unspecified(_)), "{err}");
+        refused += 1;
+    }
+    assert!(refused > 0, "no unspecified address could be bound to test");
+    assert!(
+        !token.exists(),
+        "a token was written for a daemon that refused to serve"
+    );
 }
 
 // The Mac failure of 2026-09-14: something else held the port, and the daemon said only "Address
