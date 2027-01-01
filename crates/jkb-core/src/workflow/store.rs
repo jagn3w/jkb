@@ -963,12 +963,20 @@ impl Current {
     /// Whether a holder of `roles` firing `event` here must give a written reason: the event's own
     /// rule ([`WorkflowEvent::needs_reason`]), or a non-operator's `reject_design` on a design that
     /// touches an operator decision ([`Self::operator_only`]), since the operator reads why it came
-    /// back. **The one rule**: [`fire`] and the move preview ([`super::moves`]) both read it.
+    /// back. The second asks only of a send-back that would move: one the strategy refuses
+    /// ([`Self::authorize`]), or the graph does not take from this phase, meets that refusal
+    /// instead of being asked for a reason. **The one rule**: [`fire`] and the move preview
+    /// ([`super::moves`]) both read it.
     #[must_use]
     pub fn needs_reason(&self, roles: &[Role], event: WorkflowEvent) -> bool {
         event.needs_reason()
             || (event == WorkflowEvent::RejectDesign
                 && !roles.contains(&Role::Operator)
+                && matches!(
+                    self.spec.graph.machine().accepts(self.phase, event),
+                    jkb_fsm::Acceptance::Moves(_)
+                )
+                && self.authorize(roles, event).is_allowed()
                 && !self.operator_only().is_empty())
     }
 

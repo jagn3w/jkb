@@ -176,6 +176,19 @@ fn under_design_reviewed_nothing_changes() {
         panic!()
     };
     assert!(!why.contains("whatever this task's strategy"), "{why}");
+    // Without a reason it meets the same refusal, never a demand for a reason it could not use;
+    // and the preview agrees with what fire does.
+    let Moved::Refused(bare) = fire_as(&db, id, WorkflowEvent::RejectDesign, Role::Coordinator)
+    else {
+        panic!()
+    };
+    assert_eq!(bare, why);
+    let cur = db.read(move |c| current(c, id)).unwrap();
+    let reject = moves(&cur, &[Role::Coordinator])
+        .into_iter()
+        .find(|m| m.event == WorkflowEvent::RejectDesign)
+        .unwrap();
+    assert!(!reject.allowed && !reject.needs_reason, "{reject:?}");
     assert_eq!(
         db.read(move |c| current(c, id)).unwrap().phase,
         Phase::DesignReview
@@ -482,6 +495,12 @@ fn a_coordinator_send_back_of_an_operator_decision_design_needs_a_reason() {
             Phase::DesignReview
         );
     }
+    // A holder the strategy does not let decide designs meets the strategy's refusal, not a demand
+    // for a reason.
+    assert!(matches!(
+        fire_as(&db, id, WorkflowEvent::RejectDesign, Role::Designer),
+        Moved::Refused(_)
+    ));
     // The operator's own send-back needs none.
     assert!(matches!(
         fire_as(&db, id, WorkflowEvent::RejectDesign, Role::Operator),
@@ -523,7 +542,9 @@ fn needs_reason_is_the_events_rule_plus_a_non_operators_send_back_of_an_operator
                 event.needs_reason(),
                 "{at}"
             );
-            let extra = event == WorkflowEvent::RejectDesign && !roles.contains(&Role::Operator);
+            // Only a send-back the strategy lets this holder make: the coordinator under
+            // `coordinated`, not the designer.
+            let extra = event == WorkflowEvent::RejectDesign && roles == [Role::Coordinator];
             assert_eq!(
                 decides.needs_reason(&roles, event),
                 event.needs_reason() || extra,
@@ -533,5 +554,35 @@ fn needs_reason_is_the_events_rule_plus_a_non_operators_send_back_of_an_operator
     }
     assert!(!WorkflowEvent::RejectDesign.needs_reason());
     assert!(decides.needs_reason(&[Role::Coordinator], WorkflowEvent::RejectDesign));
+    assert!(!decides.needs_reason(&[Role::Designer], WorkflowEvent::RejectDesign));
     assert!(!decides.needs_reason(&[Role::Operator], WorkflowEvent::RejectDesign));
+}
+
+#[test]
+fn a_reasonless_send_back_the_graph_does_not_take_gets_the_graphs_answer() {
+    let db = Db::open_in_memory().unwrap();
+    let id = submitted(&db, "coordinated", Some(vec![Reason::Security]));
+    assert!(matches!(
+        fire_with(
+            &db,
+            id,
+            WorkflowEvent::RejectDesign,
+            Role::Coordinator,
+            "split it",
+        ),
+        Moved::To {
+            to: Phase::Design,
+            ..
+        }
+    ));
+    // At `design` the carried kinds still make it the operator's, but there is nothing to send back.
+    let cur = db.read(move |c| current(c, id)).unwrap();
+    assert_eq!(cur.phase, Phase::Design);
+    assert!(!cur.operator_only().is_empty());
+    assert!(!cur.needs_reason(&[Role::Coordinator], WorkflowEvent::RejectDesign));
+    // The graph's answer (already sent back), not a demand for a reason.
+    assert_eq!(
+        fire_as(&db, id, WorkflowEvent::RejectDesign, Role::Coordinator),
+        Moved::AlreadyThere(Phase::Design)
+    );
 }
