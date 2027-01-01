@@ -1494,7 +1494,7 @@ and the Dockerfile's pins.
 
 **In the land gate's jail** the Electron and pnpm under `/opt/jkb-land`, and Xvfb under `/usr`, are seen
 through the read-only root; the jail adds a writable `/dev/shm` of its own, `JKB_ELECTRON_BINARY`,
-`ELECTRON_SKIP_BINARY_DOWNLOAD=1`, the area's own pnpm store, `npm_config_nodedir=/usr` (node-pty builds
+`ELECTRON_SKIP_BINARY_DOWNLOAD=1`, the area's own pnpm store (`npm_config_store_dir` and `pnpm_config_store_dir`: pnpm 11 reads only the second, measured with 11.17.0 `pnpm store path`, and without it the jail's `/tmp/home` store was used, so every landing installed cold), `npm_config_nodedir=/usr` (node-pty builds
 against the headers the image's Node.js ships, so node-gyp fetches nothing) and no corepack download.
 The display is `Xvfb -displayfd`, started by `ui-gate.sh` itself rather than `xvfb-run`: the jail's
 `/tmp` is private, so `xvfb-run -a` would always pick one number while the X server's abstract socket

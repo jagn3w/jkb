@@ -881,6 +881,10 @@ fn jkb_gate_env(area: &RepoArea, run: &GateRun) -> Vec<(String, String)> {
         ("XDG_CACHE_HOME".to_owned(), s(area.cache.path())),
         ("npm_config_store_dir".to_owned(), s(area.pnpm_store.path())),
         (
+            "pnpm_config_store_dir".to_owned(),
+            s(area.pnpm_store.path()),
+        ),
+        (
             "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS".to_owned(),
             LLD_RUSTFLAGS.to_owned(),
         ),
@@ -896,7 +900,8 @@ fn jkb_gate_env(area: &RepoArea, run: &GateRun) -> Vec<(String, String)> {
         ("LANG".to_owned(), "C.UTF-8".to_owned()),
         ("TERM".to_owned(), "dumb".to_owned()),
         // The ui half (`scripts/ui-gate.sh`): the image's Electron, never one a postinstall fetches;
-        // pnpm's own store in the land area; node-gyp against the headers the image's Node.js ships;
+        // pnpm's own store in the land area, in both spellings (pnpm 10 reads `npm_config_*`, pnpm 11
+        // only `pnpm_config_*`); node-gyp against the headers the image's Node.js ships;
         // no corepack download. The queue itself sets JKB_REQUIRE_ELECTRON_SMOKE for its ui step, so a
         // queue run by hand and one run here gate the same way.
         (
