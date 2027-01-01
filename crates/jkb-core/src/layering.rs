@@ -18,7 +18,8 @@
 //! an index one forces. To change one, first replace the read with a slot. A table a migration
 //! creates under a name no extension owns and removes again before it ends — dropped, or renamed
 //! to its owner's table, the one way `SQLite` changes a table's key — is that migration's scratch,
-//! nobody's table, so DDL on it is not judged; the rename's target is.
+//! nobody's table, so DDL on it is not judged; the rename's target is. Names are compared as
+//! `SQLite` resolves them, unquoted and case-insensitively, and a schema-qualified name is refused.
 //!
 //! Test code is out of scope: tests move with their domain in S1 to S6.
 
@@ -790,7 +791,7 @@ fn index_tables() -> BTreeMap<String, String> {
     let db = crate::Db::open_in_memory().unwrap();
     db.read(|c| {
         let rows = c
-            .prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'")?
+            .prepare("SELECT lower(name), lower(tbl_name) FROM sqlite_master WHERE type = 'index'")?
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
         Ok(rows)
@@ -1048,6 +1049,13 @@ fn pin_problems() -> Vec<String> {
 
 /// One DDL statement: `CREATE INDEX name ON table` is `{ verb: CREATE, object: INDEX, name, on }`,
 /// and `ALTER TABLE name RENAME TO target` carries `renamed_to: Some(target)`.
+///
+/// Every name is normalised as `SQLite` resolves it: unquoted (`"x"`, `` `x` ``, `[x]`) and
+/// lowercased, since `SQLite` matches identifiers case-insensitively — `Exec_Requests` is
+/// `exec_requests`. A schema-qualified name (`main.x`, `temp.x`) is not resolved but flagged in
+/// `qualified`, and [`migration_problems`] refuses it: the qualifier names a schema the check cannot
+/// see (`temp`, an attached database), so taking the last segment would judge `temp.exec_requests`
+/// as exec's table when it is not, and no migration needs one — a migration runs on `main`.
 #[derive(Debug)]
 struct Ddl {
     verb: String,
@@ -1055,6 +1063,79 @@ struct Ddl {
     name: String,
     on: Option<String>,
     renamed_to: Option<String>,
+    /// Whether any name the statement carries is schema-qualified.
+    qualified: bool,
+}
+
+/// A token of a migration's SQL, as [`ddl`] reads it.
+#[derive(Debug, PartialEq)]
+enum Token {
+    /// An identifier or keyword: `upper` is its uppercase when unquoted (so a quoted `"TABLE"` is
+    /// never the keyword), `name` its normalised form.
+    Word { upper: Option<String>, name: String },
+    /// `.`, the schema qualifier's separator.
+    Dot,
+    /// Anything else: punctuation, a string literal, a number's sign.
+    Other,
+}
+
+/// The tokens of `text`, comments already removed.
+fn tokens(text: &str) -> Vec<Token> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c.is_ascii_alphanumeric() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            out.push(Token::Word {
+                upper: Some(word.to_ascii_uppercase()),
+                name: word.to_ascii_lowercase(),
+            });
+        } else if let Some(close) = match c {
+            '"' => Some('"'),
+            '`' => Some('`'),
+            '[' => Some(']'),
+            '\'' => Some('\''),
+            _ => None,
+        } {
+            let start = i + 1;
+            i = start;
+            let mut word = String::new();
+            while i < chars.len() {
+                if chars[i] == close {
+                    // A doubled quote is the quote itself; `]` has no escape.
+                    if close != ']' && chars.get(i + 1) == Some(&close) {
+                        word.push(close);
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                word.push(chars[i]);
+                i += 1;
+            }
+            i += 1;
+            out.push(if c == '\'' {
+                Token::Other
+            } else {
+                Token::Word {
+                    upper: None,
+                    name: word.to_ascii_lowercase(),
+                }
+            });
+        } else {
+            out.push(if c == '.' { Token::Dot } else { Token::Other });
+            i += 1;
+        }
+    }
+    out
 }
 
 /// The DDL statements of a migration's SQL.
@@ -1064,56 +1145,75 @@ fn ddl(sql: &str) -> Vec<Ddl> {
         .map(|l| l.find("--").map_or(l, |i| &l[..i]))
         .collect::<Vec<_>>()
         .join("\n");
-    let words: Vec<String> = text
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
-    let mut out = Vec::new();
-    for i in 0..words.len() {
-        let verb = upper[i].as_str();
-        if !matches!(verb, "CREATE" | "ALTER" | "DROP") {
-            continue;
+    let tokens = tokens(&text);
+    let keyword = |j: usize| match tokens.get(j) {
+        Some(Token::Word { upper: Some(u), .. }) => Some(u.as_str()),
+        _ => None,
+    };
+    // The (possibly qualified) name starting at token `j`: its last segment, whether it was
+    // qualified, and the index after it.
+    let name_at = |j: usize| -> Option<(String, bool, usize)> {
+        let Some(Token::Word { name, .. }) = tokens.get(j) else {
+            return None;
+        };
+        if tokens.get(j + 1) == Some(&Token::Dot) {
+            if let Some(Token::Word { name: last, .. }) = tokens.get(j + 2) {
+                return Some((last.clone(), true, j + 3));
+            }
         }
+        Some((name.clone(), false, j + 1))
+    };
+    let mut out = Vec::new();
+    for i in 0..tokens.len() {
+        let Some(verb) = keyword(i).filter(|v| matches!(*v, "CREATE" | "ALTER" | "DROP")) else {
+            continue;
+        };
         let mut j = i + 1;
-        while upper
-            .get(j)
-            .is_some_and(|w| matches!(w.as_str(), "UNIQUE" | "TEMP" | "TEMPORARY" | "VIRTUAL"))
-        {
+        while keyword(j).is_some_and(|w| matches!(w, "UNIQUE" | "TEMP" | "TEMPORARY" | "VIRTUAL")) {
             j += 1;
         }
-        let Some(object) = upper.get(j) else { continue };
-        if !matches!(object.as_str(), "TABLE" | "INDEX" | "TRIGGER" | "VIEW") {
+        let Some(object) =
+            keyword(j).filter(|o| matches!(*o, "TABLE" | "INDEX" | "TRIGGER" | "VIEW"))
+        else {
             continue;
-        }
+        };
         j += 1;
         // IF [NOT] EXISTS
-        while upper
-            .get(j)
-            .is_some_and(|w| matches!(w.as_str(), "IF" | "NOT" | "EXISTS"))
-        {
+        while keyword(j).is_some_and(|w| matches!(w, "IF" | "NOT" | "EXISTS")) {
             j += 1;
         }
-        let Some(name) = words.get(j) else { continue };
-        let on = upper[j..]
-            .iter()
-            .position(|w| w == "ON")
-            .filter(|_| matches!(object.as_str(), "INDEX" | "TRIGGER"))
-            .and_then(|k| words.get(j + k + 1).cloned());
+        let Some((name, mut qualified, after)) = name_at(j) else {
+            continue;
+        };
+        let on = if matches!(object, "INDEX" | "TRIGGER") {
+            (after..tokens.len())
+                .find(|k| keyword(*k) == Some("ON"))
+                .and_then(|k| name_at(k + 1))
+                .map(|(on, q, _)| {
+                    qualified |= q;
+                    on
+                })
+        } else {
+            None
+        };
         // `RENAME TO`, not `RENAME COLUMN … TO`.
         let renamed_to = (verb == "ALTER"
             && object == "TABLE"
-            && upper.get(j + 1).is_some_and(|w| w == "RENAME")
-            && upper.get(j + 2).is_some_and(|w| w == "TO"))
-        .then(|| words.get(j + 3).cloned())
-        .flatten();
+            && keyword(after) == Some("RENAME")
+            && keyword(after + 1) == Some("TO"))
+        .then(|| name_at(after + 2))
+        .flatten()
+        .map(|(target, q, _)| {
+            qualified |= q;
+            target
+        });
         out.push(Ddl {
             verb: verb.to_owned(),
-            object: object.clone(),
-            name: name.clone(),
+            object: object.to_owned(),
+            name,
             on,
             renamed_to,
+            qualified,
         });
     }
     out
@@ -1150,6 +1250,14 @@ fn migration_problems(
     let scratch = scratch_tables(&statements, registry);
     let mut problems = Vec::new();
     for d in statements {
+        if d.qualified {
+            problems.push(format!(
+                "{file}: `{} {} {}` names a schema-qualified object: write the bare name, as a \
+                 migration runs on `main` and this check cannot see another schema",
+                d.verb, d.object, d.name
+            ));
+            continue;
+        }
         if let Some(target) = &d.renamed_to {
             let target_owner = registry.owner_of(target);
             if target_owner != Some(owner) {
@@ -1364,6 +1472,36 @@ fn a_rebuild_through_a_scratch_table_passes_only_when_it_leaves_none() {
         "{problems:?}"
     );
 
+    // Names are compared as `SQLite` resolves them: case-insensitively and unquoted, so a scratch
+    // name that is another owner's table in other letters or quotes is that table.
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS Exec_Requests (id INTEGER);\nDROP TABLE Exec_Requests;",
+        "CREATE TABLE \"exec_requests\" (id INTEGER);\nDROP TABLE [EXEC_REQUESTS];",
+        "CREATE TABLE s (id INTEGER);\nALTER TABLE s RENAME TO Exec_Requests;",
+        "CREATE TABLE s (id INTEGER);\nALTER TABLE s RENAME TO `exec_requests`;",
+    ] {
+        let problems = migration_problems("kernel", "V069__x.sql", sql, &registry, CROSS_READS);
+        assert!(
+            problems.iter().any(|p| p.contains("exec's, not kernel's")),
+            "{sql}: {problems:?}"
+        );
+    }
+    // A schema-qualified name is refused outright, wherever it appears.
+    for sql in [
+        "CREATE TABLE main.s (id INTEGER);\nDROP TABLE main.exec_requests;",
+        "CREATE TABLE s (id INTEGER);\nDROP TABLE main.exec_requests;",
+        "CREATE TABLE main.s (id INTEGER);\nALTER TABLE main.s RENAME TO exec_requests;",
+        "CREATE TABLE s (id INTEGER);\nALTER TABLE s RENAME TO main.vector_sources;",
+        "CREATE TABLE \"main\".\"s\" (id INTEGER);\nDROP TABLE \"main\".\"s\";",
+        "CREATE INDEX idx_x ON main.vector_sources (seq);",
+    ] {
+        let problems = migration_problems("kernel", "V069__x.sql", sql, &registry, CROSS_READS);
+        assert!(
+            problems.iter().any(|p| p.contains("schema-qualified")),
+            "{sql}: {problems:?}"
+        );
+    }
+
     let rename_column = "ALTER TABLE vector_sources RENAME COLUMN seq TO written;";
     assert!(migration_problems(
         "kernel",
@@ -1421,6 +1559,33 @@ fn an_extension_changing_a_forced_index_is_refused_naming_the_read() {
             "{sql}"
         );
     }
+}
+
+/// T6 fixture: an index is judged by its table and its pins however its name is spelled. Before
+/// names were normalised, a qualified `DROP INDEX main.idx_…` read its name as `main`, and an
+/// uppercase one missed the index map, so neither had a table to judge and both passed.
+#[test]
+fn an_index_named_in_other_letters_or_qualified_is_still_judged() {
+    let registry = registry();
+    let upper = "DROP INDEX IDX_EXEC_REQUESTS_TASK;";
+    let problems = migration_problems("kernel", "V069__x.sql", upper, &registry, CROSS_READS);
+    assert!(
+        problems.iter().any(|p| p.contains("exec's, not kernel's")),
+        "{problems:?}"
+    );
+    let problems = migration_problems("exec", "exec/V001__x.sql", upper, &registry, CROSS_READS);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("work_state.rs::IDLE_RUNS_SQL")),
+        "{problems:?}"
+    );
+    let qualified = "DROP INDEX main.idx_exec_requests_task;";
+    let problems = migration_problems("kernel", "V069__x.sql", qualified, &registry, CROSS_READS);
+    assert!(
+        problems.iter().any(|p| p.contains("schema-qualified")),
+        "{problems:?}"
+    );
 }
 
 fn copy(p: &CrossRead) -> CrossRead {
