@@ -954,6 +954,112 @@ fn status_prints_a_re_pinned_run_s_filed_pin_and_base() {
     );
 }
 
+/// A view of a landing admitted on `gate`, with nothing reported yet.
+fn landing_view(db: &Db, gate: Option<jkb_types::Gate>) -> ExecView {
+    let (_, mut view) = requested(db, "land");
+    let mut l = jkb_types::exec::land::Landing::admitted(
+        "jkb",
+        "task/x",
+        "fleet/next",
+        "~/repos/jkb",
+        &"1a".repeat(20),
+        vec![],
+    );
+    l.gate = gate;
+    view.land = Some(l);
+    view
+}
+
+fn printed(view: &ExecView) -> String {
+    let mut out = Vec::new();
+    print_view(view, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+/// The index of the first line of `out` starting with `prefix`, or a failure naming it.
+fn line_at(out: &str, prefix: &str) -> usize {
+    out.lines()
+        .position(|l| l.starts_with(prefix))
+        .unwrap_or_else(|| panic!("no line starting {prefix:?} in:\n{out}"))
+}
+
+/// `jkb exec show` on a recorded landing prints its tier and the run that vouched for it before the
+/// outcome, and the runner's detail after it.
+#[test]
+fn show_prints_a_recorded_landing_s_gate_check_run_and_detail() {
+    let db = Db::open_in_memory().unwrap();
+    let mut view = landing_view(&db, Some(jkb_types::Gate::Recorded));
+    let l = view.land.as_mut().unwrap();
+    l.check_run = Some(jkb_types::exec::land::LandCheckRun {
+        id: 547,
+        base: "9f".repeat(20),
+    });
+    l.outcome = Some("landed (exit 0)".into());
+    l.detail = Some("landed: task/x -> fleet/next in 9s".into());
+    let out = printed(&view);
+    let gate = line_at(&out, "gate     recorded");
+    let check = line_at(
+        &out,
+        &format!("check    run #547 (base {})", "9f".repeat(20)),
+    );
+    let queue = line_at(&out, "queue    landed (exit 0)");
+    let detail = line_at(&out, "detail   landed: task/x -> fleet/next in 9s");
+    assert!(gate < check && check < queue && queue < detail, "{out}");
+}
+
+/// A fast landing names its tier and no run; one admitted before tiers says it ran the full gate.
+#[test]
+fn show_prints_a_fast_or_untiered_landing_s_gate_without_a_check_line() {
+    let db = Db::open_in_memory().unwrap();
+    let fast = printed(&landing_view(&db, Some(jkb_types::Gate::Fast)));
+    line_at(&fast, "gate     fast");
+    assert!(!fast.lines().any(|l| l.starts_with("check")), "{fast}");
+    let old = printed(&landing_view(&db, None));
+    line_at(&old, "gate     full (no tier was recorded at admission)");
+    assert!(!old.lines().any(|l| l.starts_with("check")), "{old}");
+}
+
+/// A recorded landing that names no run (a corrupt row: admission refuses it) shows the gap.
+#[test]
+fn show_names_a_recorded_landing_s_missing_check_run() {
+    let db = Db::open_in_memory().unwrap();
+    let out = printed(&landing_view(&db, Some(jkb_types::Gate::Recorded)));
+    line_at(
+        &out,
+        "check    none named (a recorded landing should name one)",
+    );
+}
+
+/// A detail is stored text: a newline or a terminal control in it is escaped onto its one line, so
+/// it cannot write a line of the view of its own.
+#[test]
+fn show_escapes_a_landing_s_detail_onto_one_line() {
+    let db = Db::open_in_memory().unwrap();
+    let mut view = landing_view(&db, Some(jkb_types::Gate::Full));
+    view.land.as_mut().unwrap().detail = Some("ejected\nrecorded task:forged\u{1b}[2J".into());
+    let out = printed(&view);
+    let detail = out.lines().nth(line_at(&out, "detail   ")).unwrap();
+    assert!(
+        detail.contains("ejected") && detail.contains("forged"),
+        "{out}"
+    );
+    assert!(!out.contains('\u{1b}'), "{out}");
+    assert!(!out.lines().any(|l| l.starts_with("recorded")), "{out}");
+}
+
+/// A landing still queued or running prints its admission facts but no outcome or detail.
+#[test]
+fn show_prints_no_queue_or_detail_before_a_landing_ends() {
+    let db = Db::open_in_memory().unwrap();
+    let out = printed(&landing_view(&db, Some(jkb_types::Gate::Fast)));
+    line_at(&out, "gate     fast");
+    assert!(
+        !out.lines()
+            .any(|l| l.starts_with("queue") || l.starts_with("detail")),
+        "{out}"
+    );
+}
+
 /// A real `jkb serve` over a database on disk, its token in a file, as the host runs it — and
 /// restartable on the same port, which writes a new token over the old. It holds its port-0
 /// listener for its whole life and serves each start on a copy, so a restart can never lose the

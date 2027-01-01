@@ -1110,8 +1110,32 @@ fn print_view(v: &ExecView, out: &mut dyn Write) -> Result<()> {
                 escape_for_terminal(&t.strategy)
             )?;
         }
+        // Admission facts: the tier it was admitted on, and the run that vouched for a recorded one.
+        match l.gate {
+            Some(g) => writeln!(out, "gate     {}", g.as_str())?,
+            None => writeln!(out, "gate     full (no tier was recorded at admission)")?,
+        }
+        match (&l.gate, &l.check_run) {
+            (_, Some(run)) => writeln!(
+                out,
+                "check    run #{} (base {})",
+                run.id,
+                escape_for_terminal(&run.base)
+            )?,
+            (Some(jkb_types::Gate::Recorded), None) => {
+                writeln!(
+                    out,
+                    "check    none named (a recorded landing should name one)"
+                )?;
+            }
+            _ => {}
+        }
         if let Some(o) = &l.outcome {
             writeln!(out, "queue    {o}")?;
+        }
+        // Stored, runner-reported text: newlines escaped too, so it can never forge a next line.
+        if let Some(d) = &l.detail {
+            writeln!(out, "detail   {}", jkb_core::exec::escape(d, false))?;
         }
         if let (Some(pre), Some(post)) = (&l.pre, &l.post) {
             writeln!(out, "tips     {pre} -> {post}")?;
