@@ -615,9 +615,12 @@ impl LegacyOutlook {
 /// Only a record that has not been archived yet can be cancelled: once the tree has been moved
 /// the record is what says where it went, and the retention sweep owns it.
 ///
+/// Returns the [`Revoked`] proof `task work`'s claim needs, so the claim cannot be taken for a
+/// checkout whose pending removal has not been cancelled.
+///
 /// # Errors
 /// Returns an error if a sweep is running, or the store cannot be read, or the cancel fails.
-pub fn revoke(stores: &Stores<'_>, uid: &str, worktree: &Path) -> Result<bool> {
+pub fn revoke(stores: &Stores<'_>, uid: &str, worktree: &Path) -> Result<Revoked> {
     // REFUSED WHILE A SWEEP RUNS. A sweep already in flight is working from a snapshot taken before
     // this removal: it archives the checkout `task work` is at that moment handing back, and
     // re-writes the record this deleted. Refusing is the honest outcome — the caller says so and the
@@ -702,7 +705,32 @@ pub fn revoke(stores: &Stores<'_>, uid: &str, worktree: &Path) -> Result<bool> {
             });
         }
     }
-    Ok(cancelled > 0)
+    Ok(Revoked { cancelled })
+}
+
+/// Proof that [`revoke`] ran and was not refused: every pending removal of the checkout it named
+/// is cancelled. Only `revoke` can make one (the field is private), and `task work` cannot take a
+/// session's claim without one, so the cancel — which a running sweep refuses — comes before the
+/// claim and its `start` transition, and a refusal writes nothing. It came after the take, and a
+/// refused cancel left the task `in_progress` with its claim released and a `start` in its history.
+#[derive(Debug)]
+#[must_use]
+pub struct Revoked {
+    cancelled: usize,
+}
+
+impl Revoked {
+    /// Whether any pending removal was cancelled, rather than none being recorded.
+    #[must_use]
+    pub fn cancelled(&self) -> bool {
+        self.cancelled > 0
+    }
+
+    /// [`Self::cancelled`], spending the proof: what the claim it licensed keeps of it.
+    #[must_use]
+    pub fn spend(self) -> bool {
+        self.cancelled()
+    }
 }
 
 /// Every record currently in the store, with the key each is known by, and the old file store's
@@ -2919,7 +2947,7 @@ pub(crate) mod tests {
             );
             assert!(r.held.is_empty(), "and holds nothing: {r:?}");
         }
-        assert!(!revoke(&s, uid, &wt).expect("revoke"));
+        assert!(!revoke(&s, uid, &wt).expect("revoke").cancelled());
         assert!(marker.exists(), "nothing removed it");
         assert!(s.kb.removals().expect("rows").is_empty(), "nothing took it");
     }
@@ -2986,7 +3014,7 @@ pub(crate) mod tests {
         for _ in 0..=jkb_api::removals::MAX_CANCEL {
             record(&s, &entry(&wt, &t.path().join("repo"))).expect("record");
         }
-        assert!(revoke(&s, uid, &wt).expect("revoke"));
+        assert!(revoke(&s, uid, &wt).expect("revoke").cancelled());
         assert!(s.kb.removals().expect("rows").is_empty());
     }
 
@@ -5065,7 +5093,7 @@ pub(crate) mod tests {
         record(&s, &session_entry(&repo, &wt, &branch, &head)).expect("record");
 
         assert!(
-            revoke(&s, uid, &wt).expect("revoke"),
+            revoke(&s, uid, &wt).expect("revoke").cancelled(),
             "a pending record is cancellable"
         );
         assert!(entries(&s).expect("entries").records.is_empty());
@@ -5078,7 +5106,7 @@ pub(crate) mod tests {
         record(&s, &session_entry(&repo, &wt, &branch, &head)).expect("record");
         reap(&s, RETAIN_DAYS, false).expect("reap");
         assert!(
-            !revoke(&s, uid, &wt).expect("revoke"),
+            !revoke(&s, uid, &wt).expect("revoke").cancelled(),
             "an archived record is not cancellable"
         );
         assert_eq!(entries(&s).expect("entries").records.len(), 1);

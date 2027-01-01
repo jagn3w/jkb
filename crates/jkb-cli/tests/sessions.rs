@@ -98,6 +98,18 @@ impl Fixture {
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
+    /// The task's transition history, as `task why --json` reports it.
+    fn history_of(&self, uid: &str) -> Vec<serde_json::Value> {
+        let out = self
+            .jkb()
+            .args(["--global", "--json", "task", "why", uid])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["history"].as_array().cloned().unwrap_or_default()
+    }
+
     fn status_of(&self, uid: &str) -> String {
         let out = self
             .jkb()
@@ -5288,6 +5300,26 @@ fn start_and_the_gate_read_go_through_the_daemon() {
     assert_eq!(still["gate"], "make test", "the stored gate is untouched");
 }
 
+/// A `task work` run by `run` while a live sweep holds its lease: refused, and the session it would
+/// have resumed left as it was — still `in_progress`, with no transition written.
+fn refused_while_a_sweep_runs(f: &Fixture, uid: &str, run: impl FnOnce() -> std::process::Output) {
+    let before = f.history_of(uid).len();
+    sweep_lease(&f.db, Some("host:1 nonce"));
+    let blocked = run();
+    sweep_lease(&f.db, None);
+    assert!(!blocked.status.success(), "{blocked:?}");
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("sweep is running"),
+        "{blocked:?}"
+    );
+    assert_eq!(f.status_of(uid), "in_progress", "the session it refused");
+    assert_eq!(
+        f.history_of(uid).len(),
+        before,
+        "the refused run wrote no transition"
+    );
+}
+
 /// **A container session's deferred disposal is finished by the host** (tasks S6.4 stage 3). `work`,
 /// `sessions` and `abandon` run through the daemon; the record of a checkout the container could not
 /// move is written to the database with `~/repos` paths, which the daemon checks against its own home;
@@ -5332,14 +5364,7 @@ fn a_container_session_s_deferred_disposal_is_finished_by_the_host() {
     );
 
     // The host's sweep is in flight: the container cannot probe its holder, so it waits.
-    sweep_lease(&f.db, Some("host:1 nonce"));
-    let blocked = remote(&["task", "work", &uid]);
-    assert!(!blocked.status.success(), "{blocked:?}");
-    assert!(
-        String::from_utf8_lossy(&blocked.stderr).contains("sweep is running"),
-        "{blocked:?}"
-    );
-    sweep_lease(&f.db, None);
+    refused_while_a_sweep_runs(&f, &uid, || remote(&["task", "work", &uid]));
 
     // Nothing can be moved into a regular file, so the container defers.
     std::fs::write(f.repo.join(".jkb/archive"), b"in the way").unwrap();
@@ -5825,9 +5850,10 @@ fn a_session_that_cannot_be_opened_releases_its_claim() {
     );
 }
 
-/// **A session whose pending removal cannot be cancelled is not opened, and leaves no claim.** A sweep
+/// **A session whose pending removal cannot be cancelled is not opened, and writes nothing.** A sweep
 /// in flight (its lock held by a live process) may still be acting on the checkout, so `task work`
-/// refuses — and releases the claim it took, which nothing else would free.
+/// refuses — before the claim, so no claim is left for nothing else to free, and no `start` is left in
+/// the history of a task still `open`. The cancel came after the take, whose transition stayed.
 #[test]
 fn a_session_blocked_by_a_running_sweep_leaves_no_claim() {
     let f = Fixture::new();
@@ -5845,6 +5871,9 @@ fn a_session_blocked_by_a_running_sweep_leaves_no_claim() {
         .failure()
         .stderr(predicate::str::contains("sweep is running"));
     assert_eq!(claim_of(&f.db, &uid), None);
+    assert_eq!(f.status_of(&uid), "open", "the task was not started");
+    let history = f.history_of(&uid);
+    assert!(history.is_empty(), "no transition was written: {history:?}");
     let shown: serde_json::Value = serde_json::from_slice(
         &f.jkb()
             .args(["--global", "--json", "task", "show", &uid])
@@ -5952,6 +5981,7 @@ fn a_blocked_resume_of_a_claim_only_checkout_keeps_the_claim() {
         .success();
     let held = claim_of(&f.db, &uid);
     assert!(held.is_some());
+    let before = f.history_of(&uid).len();
     // pid 1 on this host always exists, so the sweep is live.
     sweep_lease(&f.db, Some("host:1 nonce"));
     f.jkb()
@@ -5960,6 +5990,11 @@ fn a_blocked_resume_of_a_claim_only_checkout_keeps_the_claim() {
         .failure()
         .stderr(predicate::str::contains("sweep is running"));
     assert!(claim_of(&f.db, &uid).is_some(), "the claim is kept");
+    assert_eq!(
+        f.history_of(&uid).len(),
+        before,
+        "the refused run wrote no transition"
+    );
 
     sweep_lease(&f.db, None);
     let again = f.work_onto(&uid, &onto);
