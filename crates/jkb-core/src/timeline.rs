@@ -584,6 +584,55 @@ impl Rows<'_> {
     }
 }
 
+#[cfg(test)]
+shapes! {
+    /// A [`Rows`] with its data dropped: one per variant, so a test can take one read of each.
+    RowsShape { Task, Session, Newest }
+}
+
+#[cfg(test)]
+impl Rows<'_> {
+    /// Its shape: the one match a new variant must pass, with no `_` arm. Map a new variant to a
+    /// new shape, never an existing one, or [`Rows::every`] silently skips it.
+    pub(crate) const fn shape(self) -> RowsShape {
+        match self {
+            Self::Task(_) => RowsShape::Task,
+            Self::Session { .. } => RowsShape::Session,
+            Self::Newest { .. } => RowsShape::Newest,
+        }
+    }
+}
+
+#[cfg(test)]
+impl RowsShape {
+    /// One read of this shape. Its statement ([`exec_sql`]) depends only on the shape, never the
+    /// data: [`Rows::window`] branches on the variant alone. A variant whose text came to depend on
+    /// its data would need a sample per branch.
+    pub(crate) fn sample(self) -> Rows<'static> {
+        match self {
+            Self::Task => Rows::Task(ItemId::new(1)),
+            Self::Session => Rows::Session {
+                session: "s",
+                after: None,
+                limit: 1,
+            },
+            Self::Newest => Rows::Newest {
+                session: "s",
+                before: None,
+                limit: 1,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+impl Rows<'static> {
+    /// One read of every shape, in [`RowsShape::ALL`]'s order.
+    pub(crate) fn every() -> Vec<Self> {
+        RowsShape::ALL.iter().map(|s| s.sample()).collect()
+    }
+}
+
 /// The session test on a principal column (`session:<id>`, or `<type>@<agent>` with the agent bound
 /// in the session).
 fn mine_principal(actor: &str) -> String {

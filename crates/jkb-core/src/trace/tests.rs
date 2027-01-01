@@ -1012,3 +1012,12 @@ fn the_run_request_reads_answer_as_before_exec_v4_on_mixed_rows() {
         "{windows:?}"
     );
 }
+
+#[test]
+fn every_run_filter_shape_samples_itself() {
+    use super::fold::RunFilterShape;
+    for &s in RunFilterShape::ALL {
+        assert_eq!(s.sample().shape(), s, "{s:?}'s sample is another shape");
+    }
+    assert_eq!(RunFilter::every().len(), RunFilterShape::ALL.len());
+}

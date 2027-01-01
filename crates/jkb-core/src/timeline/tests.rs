@@ -1491,3 +1491,12 @@ fn a_sessions_run_requests_search_the_session_index_and_not_the_time_index() {
         );
     }
 }
+
+#[test]
+fn every_rows_shape_samples_itself() {
+    use super::{Rows, RowsShape};
+    for &s in RowsShape::ALL {
+        assert_eq!(s.sample().shape(), s, "{s:?}'s sample is another shape");
+    }
+    assert_eq!(Rows::every().len(), RowsShape::ALL.len());
+}

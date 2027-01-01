@@ -5,6 +5,24 @@
 //! (see [`ns`], [`item`], [`placement`], [`edge`], [`tag`], [`binding`],
 //! [`mount`], [`task`], [`undo`]) composed inside [`Db::read`] / [`Db::write_txn`].
 
+/// A data-free mirror of an enum whose variants carry data: one unit variant per variant, and
+/// `ALL`, generated from the same list so it cannot miss one. The enum maps onto it with an
+/// exhaustive `shape()` and back with `sample()`, so a test can take one value of every variant
+/// (the layering pins prepare each variant's statement this way). Defined above the `mod` list,
+/// so it is in textual scope in every module.
+#[cfg(test)]
+macro_rules! shapes {
+    ($(#[$m:meta])* $name:ident { $($(#[$vm:meta])* $v:ident),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum $name { $($(#[$vm])* $v,)+ }
+        impl $name {
+            /// Every shape, from the one list the enum is generated from.
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$v,)+];
+        }
+    };
+}
+
 mod changelog;
 mod db;
 mod error;

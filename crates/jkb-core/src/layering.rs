@@ -171,7 +171,8 @@ struct CrossRead {
     /// The indexes it forces through `INDEXED BY`, each on one of `tables`.
     indexes: &'static [&'static str],
     /// Every statement `item` runs, built by calling the production const or fn once per variant,
-    /// so `SQLite` is handed the very text production prepares.
+    /// from the enum's own `every()` where the item takes one, so `SQLite` is handed the very text
+    /// production prepares and a new variant needs no edit here.
     statements: Statements,
     /// Why it is one statement rather than a slot method.
     why: &'static str,
@@ -200,20 +201,7 @@ const CROSS_READS: &[CrossRead] = &[
         indexes: &[],
         statements: || {
             use crate::timeline::{exec_sql, Rows};
-            let id = jkb_types::ItemId::new(1);
-            vec![
-                exec_sql(Rows::Task(id)),
-                exec_sql(Rows::Session {
-                    session: "s",
-                    after: None,
-                    limit: 1,
-                }),
-                exec_sql(Rows::Newest {
-                    session: "s",
-                    before: None,
-                    limit: 1,
-                }),
-            ]
+            Rows::every().into_iter().map(exec_sql).collect()
         },
         why: "the timeline's Exec source, a windowed statement per source by design",
     },
@@ -240,15 +228,10 @@ const CROSS_READS: &[CrossRead] = &[
         indexes: &[],
         statements: || {
             use crate::trace::fold::{run_requests_sql, RunFilter};
-            [
-                RunFilter::Task(1),
-                RunFilter::Session("s"),
-                RunFilter::Since(0),
-                RunFilter::Pending,
-            ]
-            .into_iter()
-            .map(run_requests_sql)
-            .collect()
+            RunFilter::every()
+                .into_iter()
+                .map(run_requests_sql)
+                .collect()
         },
         why: "the trace's run-request spans",
     },

@@ -386,6 +386,49 @@ impl RunFilter<'_> {
     }
 }
 
+#[cfg(test)]
+shapes! {
+    /// A [`RunFilter`] with its data dropped: one per variant, so a test can take one read of each.
+    RunFilterShape { Task, Session, Since, Pending }
+}
+
+#[cfg(test)]
+impl RunFilter<'_> {
+    /// Its shape: the one match a new variant must pass, with no `_` arm. Map a new variant to a
+    /// new shape, never an existing one, or [`RunFilter::every`] silently skips it.
+    pub(crate) const fn shape(self) -> RunFilterShape {
+        match self {
+            Self::Task(_) => RunFilterShape::Task,
+            Self::Session(_) => RunFilterShape::Session,
+            Self::Since(_) => RunFilterShape::Since,
+            Self::Pending => RunFilterShape::Pending,
+        }
+    }
+}
+
+#[cfg(test)]
+impl RunFilterShape {
+    /// One filter of this shape. Its statement ([`run_requests_sql`]) depends only on the shape,
+    /// never the data: [`RunFilter::clause`] and [`RunFilter::order`] branch on the variant alone.
+    /// A variant whose text came to depend on its data would need a sample per branch.
+    pub(crate) fn sample(self) -> RunFilter<'static> {
+        match self {
+            Self::Task => RunFilter::Task(1),
+            Self::Session => RunFilter::Session("s"),
+            Self::Since => RunFilter::Since(0),
+            Self::Pending => RunFilter::Pending,
+        }
+    }
+}
+
+#[cfg(test)]
+impl RunFilter<'static> {
+    /// One filter of every shape, in [`RunFilterShape::ALL`]'s order.
+    pub(crate) fn every() -> Vec<Self> {
+        RunFilterShape::ALL.iter().map(|s| s.sample()).collect()
+    }
+}
+
 /// The statement [`run_requests`] runs for `filter`.
 pub(crate) fn run_requests_sql(filter: RunFilter<'_>) -> String {
     format!(
