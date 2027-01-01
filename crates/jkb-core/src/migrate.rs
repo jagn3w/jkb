@@ -498,7 +498,7 @@ mod high_water_tests {
     }
 
     /// An id V010 reissued reaches head with no vector provenance, which is what repairs it: the
-    /// vector it inherited from the deleted item has no `vector_sources` row, so
+    /// vector it inherited from the deleted item has no `vector_provenance` row, so
     /// `jkb_index::pending_predicate` lists the item pending and the next `jkb index` replaces the
     /// inherited embedding with one of the item's own text (pinned with a real vec0 table in
     /// `jkb-ingest`'s pipeline tests). Plain SQL here: this crate cannot register `sqlite-vec`.
@@ -552,7 +552,7 @@ mod high_water_tests {
 
         let provenance: i64 = conn
             .query_row(
-                "SELECT count(*) FROM vector_sources WHERE item_id = ?1",
+                "SELECT count(*) FROM vector_provenance WHERE item_id = ?1",
                 [reused],
                 |r| r.get(0),
             )
@@ -998,7 +998,7 @@ mod edges_namespaces_autoincrement_tests {
         super::run(&mut conn).expect("V027 applied, with no dangling foreign key");
 
         // The harness runs every later migration too, and one that adds a table of its own adds
-        // that table's foreign keys (V030's `vector_sources`); only the keys of tables that were
+        // that table's foreign keys (V069's `vector_provenance`); only the keys of tables that were
         // already there are V027's.
         let after = (
             rows(&conn, "edges"),
@@ -1356,7 +1356,7 @@ mod edges_namespaces_autoincrement_tests {
             ]
         );
         let sources: i64 = conn
-            .query_row("SELECT count(*) FROM vector_sources", [], |r| r.get(0))
+            .query_row("SELECT count(*) FROM vector_provenance", [], |r| r.get(0))
             .unwrap();
         assert_eq!(sources, 0, "a pre-upgrade vector must not read as current");
 
@@ -1439,7 +1439,7 @@ mod edges_namespaces_autoincrement_tests {
             super::run(&mut conn).expect("V069 applied, with no dangling foreign key");
             let rows = conn
                 .prepare(
-                    "SELECT item_id, table_name, content_rev, seq FROM vector_sources
+                    "SELECT item_id, table_name, content_rev, seq FROM vector_provenance
                       ORDER BY item_id, table_name",
                 )
                 .unwrap()
@@ -1454,13 +1454,13 @@ mod edges_namespaces_autoincrement_tests {
             // One row per table: a second table's row sits beside the first, and a delete of the
             // item cascades to both.
             conn.execute(
-                "INSERT INTO vector_sources (item_id, table_name, content_rev, seq)
+                "INSERT INTO vector_provenance (item_id, table_name, content_rev, seq)
                  VALUES (1, 'vec_items_8', 0, 3)",
                 [],
             )
             .unwrap();
             let duplicate = conn.execute(
-                "INSERT INTO vector_sources (item_id, table_name, content_rev, seq)
+                "INSERT INTO vector_provenance (item_id, table_name, content_rev, seq)
                  VALUES (1, 'vec_items_8', 0, 4)",
                 [],
             );
@@ -1468,7 +1468,7 @@ mod edges_namespaces_autoincrement_tests {
             conn.execute("DELETE FROM items WHERE id = 1", []).unwrap();
             let left: i64 = conn
                 .query_row(
-                    "SELECT count(*) FROM vector_sources WHERE item_id = 1",
+                    "SELECT count(*) FROM vector_provenance WHERE item_id = 1",
                     [],
                     |r| r.get(0),
                 )

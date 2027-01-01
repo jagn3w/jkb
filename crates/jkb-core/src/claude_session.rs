@@ -74,6 +74,7 @@ pub static EXTENSION: crate::extension::Extension = crate::extension::Extension 
         crate::extension::TableSpec::new("session_gates"),
         crate::extension::TableSpec::new("worktree_removals"),
     ],
+    retired: &[],
     entities: &[
         &strategy::CLAUDE_SESSION_STRATEGIES_SPEC,
         &crate::session_gate::SESSION_GATES_SPEC,

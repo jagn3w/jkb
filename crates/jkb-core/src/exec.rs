@@ -90,6 +90,7 @@ pub static EXTENSION: crate::extension::Extension = crate::extension::Extension 
         crate::extension::TableSpec::new("autonomy_nudges"),
         crate::extension::TableSpec::new("operator_notices"),
     ],
+    retired: &[],
     entities: &[
         &EXEC_REQUESTS_SPEC,
         &chain::EXEC_CHAINS_SPEC,

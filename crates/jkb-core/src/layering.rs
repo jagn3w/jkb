@@ -16,7 +16,9 @@
 //! on and every extension's own sequence) may create, alter or drop only objects on its own
 //! owner's tables, never alter or drop a table a pinned read names, and never drop or re-create
 //! an index one forces. To change one, first replace the read with a slot. An index or trigger
-//! whose table the check cannot find is refused rather than skipped.
+//! whose table the check cannot find is refused rather than skipped, and a `RENAME TO` is judged
+//! by its target. A table its owner retired (`Extension::retired`) may be named only by that
+//! owner's exact `DROP TABLE [IF EXISTS] <name>` statement.
 //!
 //! Test code is out of scope: tests move with their domain in S1 to S6.
 
@@ -1045,21 +1047,43 @@ fn pin_problems() -> Vec<String> {
 // ---- T6: migration ownership ---------------------------------------------------------------------
 
 /// One DDL statement: `CREATE INDEX name ON table` is `{ verb: CREATE, object: INDEX, name, on }`.
+///
+/// `ALTER TABLE name RENAME TO target` carries `renamed_to: Some(target)`, judged like the name.
 #[derive(Debug)]
 struct Ddl {
     verb: String,
     object: String,
     name: String,
     on: Option<String>,
+    renamed_to: Option<String>,
+}
+
+/// `sql` with its `--` comments removed.
+fn strip_comments(sql: &str) -> String {
+    sql.lines()
+        .map(|l| l.find("--").map_or(l, |i| &l[..i]))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether `statement` is exactly `DROP TABLE [IF EXISTS] <table>`: keywords in any case, the
+/// name exactly as given, unquoted and unqualified, nothing else.
+fn is_exact_drop(statement: &str, table: &str) -> bool {
+    let words: Vec<&str> = statement.split_whitespace().collect();
+    let keywords = |want: &[&str]| {
+        words.len() == want.len() + 1
+            && words
+                .iter()
+                .zip(want)
+                .all(|(w, k)| w.eq_ignore_ascii_case(k))
+    };
+    words.last() == Some(&table)
+        && (keywords(&["DROP", "TABLE"]) || keywords(&["DROP", "TABLE", "IF", "EXISTS"]))
 }
 
 /// The DDL statements of a migration's SQL.
 fn ddl(sql: &str) -> Vec<Ddl> {
-    let text: String = sql
-        .lines()
-        .map(|l| l.find("--").map_or(l, |i| &l[..i]))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = strip_comments(sql);
     let words: Vec<String> = text
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|w| !w.is_empty())
@@ -1097,11 +1121,19 @@ fn ddl(sql: &str) -> Vec<Ddl> {
             .position(|w| w == "ON")
             .filter(|_| matches!(object.as_str(), "INDEX" | "TRIGGER"))
             .and_then(|k| words.get(j + k + 1).cloned());
+        // `RENAME TO`, not `RENAME COLUMN … TO`.
+        let renamed_to = (verb == "ALTER"
+            && object == "TABLE"
+            && upper.get(j + 1).is_some_and(|w| w == "RENAME")
+            && upper.get(j + 2).is_some_and(|w| w == "TO"))
+        .then(|| words.get(j + 3).cloned())
+        .flatten();
         out.push(Ddl {
             verb: verb.to_owned(),
             object: object.clone(),
             name: name.clone(),
             on,
+            renamed_to,
         });
     }
     out
@@ -1135,7 +1167,23 @@ fn migration_problems(
 ) -> Vec<String> {
     let indexes = index_tables();
     let mut problems = Vec::new();
-    for d in ddl(sql) {
+    // Statement by statement, so a retired table's drop is judged by its own statement's text.
+    let text = strip_comments(sql);
+    for (statement, d) in text
+        .split(';')
+        .flat_map(|st| ddl(st).into_iter().map(move |d| (st, d)))
+    {
+        if let Some(target) = &d.renamed_to {
+            let target_owner = registry.owner_of(target);
+            if target_owner != Some(owner) {
+                problems.push(format!(
+                    "{file}: `ALTER TABLE {} RENAME TO {target}` names `{target}`, which is {}'s, \
+                     not {owner}'s",
+                    d.name,
+                    target_owner.unwrap_or("no extension")
+                ));
+            }
+        }
         let table = match d.object.as_str() {
             "TABLE" | "VIEW" => Some(d.name.clone()),
             "INDEX" => d.on.clone().or_else(|| indexes.get(&d.name).cloned()),
@@ -1154,7 +1202,19 @@ fn migration_problems(
         }
         if let Some(table) = &table {
             let table_owner = registry.owner_of(table);
-            if table_owner != Some(owner) {
+            // A table its owner retired: its exact drop, and nothing else.
+            let retired_drop = table_owner.is_none()
+                && registry.retired_by(table) == Some(owner)
+                && d.verb == "DROP"
+                && d.object == "TABLE"
+                && is_exact_drop(statement, table);
+            if let Some(retirer) = registry.retired_by(table).filter(|_| !retired_drop) {
+                problems.push(format!(
+                    "{file}: `{} {} {}` names `{table}`, which `{retirer}` retired: the only DDL \
+                     allowed on a retired table is its owner's `DROP TABLE {table}`",
+                    d.verb, d.object, d.name
+                ));
+            } else if table_owner != Some(owner) && !retired_drop {
                 problems.push(format!(
                     "{file}: `{} {} {}` is DDL on `{table}`, which is {}'s, not {owner}'s",
                     d.verb,
@@ -1343,6 +1403,60 @@ fn an_index_named_in_other_letters_or_qualified_is_refused() {
         problems.iter().all(|p| !p.contains("names no table")),
         "{problems:?}"
     );
+}
+
+/// T6 fixture: a table its owner retired may be named only by that owner's exact `DROP TABLE`.
+/// Its `CREATE`, an `ALTER`, a `RENAME TO` it, a drop of it by another owner, and a drop in any
+/// other spelling are all refused.
+#[test]
+fn a_retired_table_allows_only_its_owners_exact_drop() {
+    let registry = registry();
+    assert_eq!(registry.retired_by("vector_sources"), Some("kernel"));
+    for sql in [
+        "DROP TABLE vector_sources;",
+        "drop table if exists vector_sources;",
+        "DROP TABLE\n    vector_sources",
+    ] {
+        let problems = migration_problems("kernel", "V070__x.sql", sql, &registry, CROSS_READS);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+    }
+    for (owner, sql) in [
+        ("kernel", "CREATE TABLE vector_sources (id INTEGER);"),
+        (
+            "kernel",
+            "CREATE TABLE IF NOT EXISTS vector_sources (id INTEGER);",
+        ),
+        ("kernel", "ALTER TABLE vector_sources ADD COLUMN x TEXT;"),
+        (
+            "kernel",
+            "ALTER TABLE vector_provenance RENAME TO vector_sources;",
+        ),
+        ("kernel", "CREATE INDEX idx_x ON vector_sources (seq);"),
+        ("kernel", "DROP TABLE \"vector_sources\";"),
+        ("kernel", "DROP TABLE Vector_Sources;"),
+        ("kernel", "DROP TABLE vector_sources.exec_requests;"),
+        ("exec", "DROP TABLE vector_sources;"),
+    ] {
+        let problems = migration_problems(owner, "V070__x.sql", sql, &registry, CROSS_READS);
+        assert!(!problems.is_empty(), "{owner}: {sql} was let through");
+    }
+}
+
+/// T6 fixture: a `RENAME TO` is judged by its target too, so a migration cannot rename its own
+/// table over another owner's name.
+#[test]
+fn a_rename_onto_another_owners_table_is_refused() {
+    let registry = registry();
+    let sql = "ALTER TABLE vector_provenance RENAME TO exec_requests;";
+    let problems = migration_problems("kernel", "V070__x.sql", sql, &registry, CROSS_READS);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("RENAME TO exec_requests") && p.contains("exec's, not kernel's")),
+        "{problems:?}"
+    );
+    let own = "ALTER TABLE vector_provenance RENAME COLUMN seq TO written;";
+    assert!(migration_problems("kernel", "V070__x.sql", own, &registry, CROSS_READS).is_empty());
 }
 
 fn copy(p: &CrossRead) -> CrossRead {

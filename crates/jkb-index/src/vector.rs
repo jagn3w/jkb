@@ -92,7 +92,7 @@ pub(crate) fn count_orphan_vectors(conn: &Connection) -> Result<i64> {
     Ok(total)
 }
 
-/// How many live vector rows, across every `vec_items_<dim>` table, have no `vector_sources` row
+/// How many live vector rows, across every `vec_items_<dim>` table, have no `vector_provenance` row
 /// for their table — the vectors written before `V030` recorded provenance (or whose provenance
 /// `V069` could not attribute to one table), whose item still exists with content.
 ///
@@ -117,7 +117,7 @@ pub fn count_unprovenanced(conn: &Connection) -> Result<usize> {
         total += conn
             .prepare_cached(&format!(
                 "SELECT count(*) FROM {table}
-                  WHERE NOT EXISTS (SELECT 1 FROM vector_sources vs
+                  WHERE NOT EXISTS (SELECT 1 FROM vector_provenance vs
                                      WHERE vs.item_id = {table}.item_id AND vs.table_name = ?1)
                     AND NOT ({STALE_ROW})"
             ))?
@@ -231,10 +231,11 @@ pub fn max_vector_item_id(conn: &Connection) -> Result<i64> {
 }
 
 /// The SQL condition under which item `alias` needs a vector from `vector`: it has content, and
-/// either no vector in `vector`'s table, or no `vector_sources` row for that table, or one recording
-/// a content revision other than the item's (`V030`, keyed per table by `V069`). **The** pending rule — every reader that asks "what is
-/// waiting for the embedder" (the embed pass, `jkb doctor`'s count) splices this fragment in rather
-/// than spelling its own, so a reader cannot disagree with the writer about what is stale.
+/// either no vector in `vector`'s table, or no `vector_provenance` row for that table, or one
+/// recording a content revision other than the item's (`V030`, keyed per table by `V069`). **The**
+/// pending rule — every reader that asks "what is waiting for the embedder" (the embed pass,
+/// `jkb doctor`'s count) splices this fragment in rather than spelling its own, so a reader cannot
+/// disagree with the writer about what is stale.
 ///
 /// Freshness is derived from what [`VectorIndexer::upsert_vector`] recorded, never marked: the
 /// `V030` trigger counts content changes in `items.content_rev`, and the sidecar names the revision
@@ -264,7 +265,7 @@ pub fn pending_predicate(conn: &Connection, vector: &VectorIndexer, alias: &str)
         // from `items`, so an orphan vector row (one whose item is gone) can never match it.
         "{alias}.content IS NOT NULL
          AND ({alias}.id NOT IN (SELECT item_id FROM {table})
-              OR NOT EXISTS (SELECT 1 FROM vector_sources vs
+              OR NOT EXISTS (SELECT 1 FROM vector_provenance vs
                               WHERE vs.item_id = {alias}.id
                                 AND vs.table_name = '{table}'
                                 AND vs.content_rev = {alias}.content_rev))",
@@ -284,7 +285,7 @@ pub fn pending_predicate(conn: &Connection, vector: &VectorIndexer, alias: &str)
 /// Returns an error if the statement fails.
 pub fn forget_sources(conn: &Connection) -> Result<usize> {
     Ok(conn
-        .prepare_cached("DELETE FROM vector_sources")?
+        .prepare_cached("DELETE FROM vector_provenance")?
         .execute([])?)
 }
 
@@ -298,7 +299,7 @@ pub fn forget_sources(conn: &Connection) -> Result<usize> {
 ///
 /// The cleared trigger fires only on `UPDATE OF content`, so it stays off every other column, and
 /// it writes only the vec table, so it cannot meet the FTS trigger-ordering problem `V030`
-/// recorded. It leaves the `vector_sources` row alone: an item with NULL content is never pending,
+/// recorded. It leaves the `vector_provenance` row alone: an item with NULL content is never pending,
 /// and restoring content bumps `content_rev`, which makes the item pending whatever the sidecar
 /// says.
 ///
@@ -505,10 +506,10 @@ impl VectorIndexer {
     }
 
     /// Add or replace the vector for `id`, computed from the item's text at content revision
-    /// `rev`, and record that provenance in `vector_sources` (`V030`) under this indexer's table
-    /// (`V069`), with the next store-wide `seq` — if item `id` exists and is still at `rev`. Returns whether a vector was written:
-    /// `false` means the item is gone, or its text changed since it was read for embedding, and
-    /// nothing was.
+    /// `rev`, and record that provenance in `vector_provenance` under this indexer's table
+    /// (`V069`), with the next store-wide `seq` — if item `id` exists and is still at `rev`.
+    /// Returns whether a vector was written: `false` means the item is gone, or its text changed
+    /// since it was read for embedding, and nothing was.
     ///
     /// **The one vector writer**, so the provenance cannot be skipped: freshness is derived from
     /// these rows ([`pending_predicate`]), never marked. Both checks are here, inside the caller's
@@ -564,8 +565,8 @@ impl VectorIndexer {
         // `max(seq) + 1` is above every row that exists, which is all a comparison of two rows'
         // `seq` needs; a value freed by a delete off the top is reissued only when no row holds it.
         conn.prepare_cached(
-            "INSERT INTO vector_sources (item_id, table_name, content_rev, seq)
-             VALUES (?1, ?2, ?3, (SELECT coalesce(max(seq), 0) + 1 FROM vector_sources))
+            "INSERT INTO vector_provenance (item_id, table_name, content_rev, seq)
+             VALUES (?1, ?2, ?3, (SELECT coalesce(max(seq), 0) + 1 FROM vector_provenance))
              ON CONFLICT (item_id, table_name) DO UPDATE SET content_rev = excluded.content_rev,
                                                              seq = excluded.seq",
         )?

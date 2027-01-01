@@ -82,6 +82,7 @@ static ZERO: Extension = Extension {
     requires: &[],
     migrations: None,
     tables: &[TableSpec::new("zero_rows")],
+    retired: &[],
     entities: &[&ZERO_SPEC],
     kinds: &[],
     predicates: &[],

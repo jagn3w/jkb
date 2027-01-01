@@ -30,6 +30,7 @@ static ALPHA: Extension = Extension {
     requires: &[],
     migrations: None,
     tables: &[],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],
@@ -44,6 +45,7 @@ static BETA: Extension = Extension {
     requires: &[&ALPHA],
     migrations: None,
     tables: &[],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],
@@ -58,6 +60,7 @@ static AARDVARK: Extension = Extension {
     requires: &[],
     migrations: None,
     tables: &[],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],
@@ -93,6 +96,7 @@ static ALPHA_AGAIN: Extension = Extension {
     requires: &[],
     migrations: None,
     tables: &[],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],
@@ -116,6 +120,7 @@ static IMPOSTOR_KERNEL: Extension = Extension {
     requires: &[],
     migrations: None,
     tables: &[],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],
@@ -139,6 +144,7 @@ static BAD_NAME: Extension = Extension {
     requires: &[],
     migrations: None,
     tables: &[],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],
@@ -153,6 +159,7 @@ static EMPTY_NAME: Extension = Extension {
     requires: &[],
     migrations: None,
     tables: &[],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],
@@ -175,6 +182,7 @@ static CYCLE_A: Extension = Extension {
     requires: &[&CYCLE_B],
     migrations: None,
     tables: &[],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],
@@ -189,6 +197,7 @@ static CYCLE_B: Extension = Extension {
     requires: &[&CYCLE_A],
     migrations: None,
     tables: &[],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],
@@ -211,6 +220,7 @@ static CLAIMS_ITEMS: Extension = Extension {
     requires: &[],
     migrations: None,
     tables: &[TableSpec::new("items")],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],
@@ -225,6 +235,115 @@ fn a_table_claimed_twice_is_refused_naming_both_owners() {
     let message = refusal(&[&CLAIMS_ITEMS]);
     assert!(
         message.contains("table `items` is claimed by both `kernel` and `claims_items`"),
+        "{message}"
+    );
+}
+
+static RETIRES_ITEMS: Extension = Extension {
+    name: "retires_items",
+    requires: &[],
+    migrations: None,
+    tables: &[],
+    retired: &["items"],
+    entities: &[],
+    kinds: &[],
+    predicates: &[],
+    namespace_types: &[],
+    undo: &[],
+    on_item_removed: None,
+    provides: &[],
+};
+
+static DECLARES_AND_RETIRES: Extension = Extension {
+    name: "declares_and_retires",
+    requires: &[],
+    migrations: None,
+    tables: &[TableSpec::new("both_ways")],
+    retired: &["both_ways"],
+    entities: &[],
+    kinds: &[],
+    predicates: &[],
+    namespace_types: &[],
+    undo: &[],
+    on_item_removed: None,
+    provides: &[],
+};
+
+static RETIRES_GONE: Extension = Extension {
+    name: "retires_gone",
+    requires: &[],
+    migrations: None,
+    tables: &[],
+    retired: &["gone"],
+    entities: &[],
+    kinds: &[],
+    predicates: &[],
+    namespace_types: &[],
+    undo: &[],
+    on_item_removed: None,
+    provides: &[],
+};
+
+static RETIRES_GONE_TOO: Extension = Extension {
+    name: "retires_gone_too",
+    requires: &[],
+    migrations: None,
+    tables: &[],
+    retired: &["gone"],
+    entities: &[],
+    kinds: &[],
+    predicates: &[],
+    namespace_types: &[],
+    undo: &[],
+    on_item_removed: None,
+    provides: &[],
+};
+
+/// A name is declared or retired, never both: across two extensions (the kernel declares `items`)
+/// and within one.
+#[test]
+fn a_table_both_declared_and_retired_is_refused() {
+    let message = refusal(&[&RETIRES_ITEMS]);
+    assert!(
+        message.contains("table `items` is retired by `retires_items` and declared by `kernel`"),
+        "{message}"
+    );
+    let message = refusal(&[&DECLARES_AND_RETIRES]);
+    assert!(
+        message.contains(
+            "table `both_ways` is retired by `declares_and_retires` and declared by \
+             `declares_and_retires`"
+        ),
+        "{message}"
+    );
+}
+
+/// A table is retired by the one extension that owned it, not by two.
+#[test]
+fn a_table_retired_twice_is_refused_naming_both() {
+    let message = refusal(&[&RETIRES_GONE, &RETIRES_GONE_TOO]);
+    assert!(
+        message.contains("table `gone` is retired by both `retires_gone` and `retires_gone_too`"),
+        "{message}"
+    );
+}
+
+/// The open refuses a database that still holds a table its owner retired, so a migration that
+/// retires a table and forgets to drop it fails; a fresh database, whose migration dropped it,
+/// opens.
+#[test]
+fn a_database_still_holding_a_retired_table_is_refused() {
+    let registry = crate::in_tree_registry().unwrap();
+    assert_eq!(registry.retired_by("vector_sources"), Some("kernel"));
+    let conn = crate::db::open_in_memory().unwrap();
+    super::check_live_schema(&conn, &registry).expect("a fresh database opens");
+    conn.execute_batch("CREATE TABLE vector_sources (item_id INTEGER);")
+        .unwrap();
+    let message = super::check_live_schema(&conn, &registry)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("retired table `vector_sources`, which this database still has"),
         "{message}"
     );
 }
@@ -248,6 +367,7 @@ static FILLS_ANSWER: Extension = Extension {
     requires: &[],
     migrations: None,
     tables: &[],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],
@@ -262,6 +382,7 @@ static FILLS_ANSWER_TOO: Extension = Extension {
     requires: &[],
     migrations: None,
     tables: &[],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],
@@ -418,6 +539,7 @@ static NO_SUCH_TABLE: Extension = Extension {
     requires: &[],
     migrations: None,
     tables: &[TableSpec::new("no_such_table_anywhere")],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],
@@ -471,6 +593,7 @@ static WIDGETS: Extension = Extension {
         runner: widgets_runner,
     }),
     tables: &[TableSpec::new("widgets")],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],
@@ -487,6 +610,7 @@ static PARTS: Extension = Extension {
         runner: parts_runner,
     }),
     tables: &[TableSpec::new("widget_parts")],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],
@@ -689,6 +813,7 @@ static STRAY_ENTITY: Extension = Extension {
     requires: &[],
     migrations: None,
     tables: &[TableSpec::new("stray_table")],
+    retired: &[],
     entities: &[&STRAY_SPEC],
     kinds: &[],
     predicates: &[],
@@ -731,6 +856,7 @@ static LISTS_TWICE: Extension = Extension {
     requires: &[],
     migrations: None,
     tables: &[TableSpec::new("twice")],
+    retired: &[],
     entities: &[&TWICE_A, &TWICE_B],
     kinds: &[],
     predicates: &[],
@@ -762,6 +888,7 @@ static LISTS_AN_INSERT: Extension = Extension {
     requires: &[],
     migrations: None,
     tables: &[TableSpec::new("bad_inverses")],
+    retired: &[],
     entities: &[&INSERT_INVERSE_SPEC],
     kinds: &[],
     predicates: &[],
@@ -787,6 +914,7 @@ static LISTS_AN_OP_TWICE: Extension = Extension {
     requires: &[],
     migrations: None,
     tables: &[TableSpec::new("op_twice")],
+    retired: &[],
     entities: &[&OP_TWICE_SPEC],
     kinds: &[],
     predicates: &[],

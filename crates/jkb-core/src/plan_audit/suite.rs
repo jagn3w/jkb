@@ -173,7 +173,7 @@ pub(crate) const SUITE: &[Allowed] = &[
     // jkb-core/src/item.rs:169
     Allowed {
         op: "*",
-        fragment: "OR NOT EXISTS (SELECT 1 FROM vector_sources vs",
+        fragment: "OR NOT EXISTS (SELECT 1 FROM vector_provenance vs",
         table: "items",
         rule: Rule::Scan,
         why: "the embed pass's backlog (items with no current vector): the index stage's sweep after a capture, never on a poll",

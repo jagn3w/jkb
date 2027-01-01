@@ -725,7 +725,7 @@ fn item_row(conn: &Connection, item: ItemId) -> Result<serde_json::Value> {
             "updated_at": r.get::<_, String>(11)?,
             "claimant_id": r.get::<_, Option<String>>(12)?,
             "claimed_at": r.get::<_, Option<String>>(13)?,
-            // V030; its vector and `vector_sources` row go with it, so a restore is pending.
+            // V030; its vector and `vector_provenance` row go with it, so a restore is pending.
             "content_rev": r.get::<_, i64>(14)?,
             "chunked_rev": r.get::<_, Option<i64>>(15)?,
         }))

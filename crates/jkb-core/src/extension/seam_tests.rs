@@ -27,6 +27,7 @@ macro_rules! seam_extension {
             requires: &[],
             migrations: None,
             tables: &[],
+            retired: &[],
             entities: &[],
             kinds: $kinds,
             predicates: $predicates,

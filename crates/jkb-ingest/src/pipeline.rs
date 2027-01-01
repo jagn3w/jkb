@@ -617,7 +617,7 @@ impl Pipeline {
     /// ([`needs_rechunk`]). Returns whether it did.
     ///
     /// One write transaction with no model call: the old chunk items are removed (and their
-    /// vectors with them, by the GC trigger and `vector_sources`' cascade), new ones are cut from
+    /// vectors with them, by the GC trigger and `vector_provenance`'s cascade), new ones are cut from
     /// the current text, and `chunked_rev` is set beside them. Read and cut inside the transaction,
     /// so no edit can land between the text read and the rev recorded for it.
     ///
@@ -724,7 +724,7 @@ fn is_blank(text: &str) -> bool {
 
 /// The SQL condition under which document `alias` must be re-derived from `vector`'s table even if
 /// its own vector's provenance matches: its chunks were cut from an earlier revision of its text,
-/// or a chunk's vector in that table was written after its own there (`vector_sources.seq`), so
+/// or a chunk's vector in that table was written after its own there (`vector_provenance.seq`), so
 /// its centroid predates it.
 ///
 /// Both `seq`s are read from the one table the centroid is taken in: a chunk embedded by another
@@ -738,9 +738,9 @@ fn document_rule(alias: &str, vector: &VectorIndexer) -> String {
         "({rechunk})
          OR EXISTS (SELECT 1 FROM edges e
                       JOIN items c ON c.id = e.src_item_id AND c.kind = 'chunk'
-                      JOIN vector_sources cs ON cs.item_id = c.id AND cs.table_name = '{table}'
+                      JOIN vector_provenance cs ON cs.item_id = c.id AND cs.table_name = '{table}'
                      WHERE e.dst_item_id = {alias}.id AND e.type = 'derived_from'
-                       AND cs.seq > (SELECT ds.seq FROM vector_sources ds
+                       AND cs.seq > (SELECT ds.seq FROM vector_provenance ds
                                       WHERE ds.item_id = {alias}.id
                                         AND ds.table_name = '{table}'))",
         rechunk = needs_rechunk_sql(alias),

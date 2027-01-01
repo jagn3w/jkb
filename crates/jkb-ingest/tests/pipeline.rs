@@ -563,7 +563,10 @@ fn inherit_a_deleted_items_vector(db: &Db, pipe: &Pipeline, content: Option<&str
             "INSERT INTO items (id, uid, kind, content) VALUES (?1, 'note:b', 'note', ?2)",
             rusqlite::params![a.get(), content],
         )?;
-        conn.execute("DELETE FROM vector_sources WHERE item_id = ?1", [a.get()])?;
+        conn.execute(
+            "DELETE FROM vector_provenance WHERE item_id = ?1",
+            [a.get()],
+        )?;
         Ok(())
     })
     .unwrap();
@@ -1429,7 +1432,7 @@ fn pre_upgrade_vectors_are_pending_and_re_embedded_resumably() {
 
     // What V030 leaves a V029 store with: vectors, and no provenance for any of them.
     db.write_txn("t", |c, _| {
-        c.execute("DELETE FROM vector_sources", [])?;
+        c.execute("DELETE FROM vector_provenance", [])?;
         Ok(())
     })
     .unwrap();
@@ -1531,7 +1534,7 @@ fn a_document_edited_before_the_upgrade_is_re_cut_by_the_upgrade_re_embed() {
             "UPDATE items SET chunked_rev = -1 WHERE id = ?1",
             [document.get()],
         )?;
-        c.execute("DELETE FROM vector_sources", [])?;
+        c.execute("DELETE FROM vector_provenance", [])?;
         Ok(())
     })
     .unwrap();

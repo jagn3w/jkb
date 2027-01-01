@@ -37,6 +37,7 @@ pub static EXTENSION: crate::extension::Extension = crate::extension::Extension 
         crate::extension::TableSpec::new("design_self_approvals"),
         crate::extension::TableSpec::new("design_authorship"),
     ],
+    retired: &[],
     entities: &[
         &DESIGN_UPDATES_SPEC,
         &DESIGN_SNAPSHOTS_SPEC,

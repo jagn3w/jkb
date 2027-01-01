@@ -152,7 +152,7 @@ pub struct Health {
     /// a daemon too old to report it, which `jkb doctor` says rather than reading as healthy.
     #[serde(default)]
     pub unguarded_vector_tables: Option<Vec<String>>,
-    /// Vector rows with no `vector_sources` row for their table: written before `V030` recorded
+    /// Vector rows with no `vector_provenance` row for their table: written before `V030` recorded
     /// provenance, or across more than one table when `V069` keyed it per table, so
     /// every embedding inherited through `V010`'s id reuse is among them, and the next `jkb index`
     /// replaces them all. Not a failure — it is the normal state right after an upgrade. `None`
@@ -348,7 +348,7 @@ mod tests {
         );
     }
 
-    /// A vector with no `vector_sources` row for its table is counted as unprovenanced, across
+    /// A vector with no `vector_provenance` row for its table is counted as unprovenanced, across
     /// every vec table, and one with a sidecar row for its table is not. A stale one — its item gone, or without content — is
     /// counted as stale only: `jkb index` never re-embeds it, the sweep deletes it, so the two
     /// counts must not overlap.
@@ -396,7 +396,7 @@ mod tests {
                 .enumerate()
             {
                 c.execute(
-                    "INSERT INTO vector_sources (item_id, table_name, content_rev, seq)
+                    "INSERT INTO vector_provenance (item_id, table_name, content_rev, seq)
                      VALUES (?1, ?2, 0, ?3)",
                     rusqlite::params![id, table, i64::try_from(seq).unwrap() + 1],
                 )?;

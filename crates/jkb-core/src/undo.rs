@@ -259,7 +259,7 @@ const LATER_ID_COLUMNS: &[Entity] = &[Entity::PLACEMENTS, Entity::TAG_APPLICATIO
 
 /// The `items` columns added after item deletes had been logged, whole, without them: V030's
 /// vector provenance. A replayed delete that names neither puts the item back at `content_rev` 0
-/// and `chunked_rev` NULL. Its vector and `vector_sources` row went with the delete, so it is
+/// and `chunked_rev` NULL. Its vector and `vector_provenance` row went with the delete, so it is
 /// pending whatever its rev. A NULL `chunked_rev` on a document that has chunks is read by the
 /// chunker as "cut at revision 0" (`jkb-ingest`'s `needs_rechunk_sql`, the one place that rule
 /// lives), so a later edit still re-cuts it. What a restore cannot recover is an edit made *before*
@@ -3839,15 +3839,15 @@ mod tests {
     /// The tables an item delete cascades through that undo does **not** put back, each for a
     /// stated reason. `task_transitions`: an item's history is not restored (the cost V015
     /// states). The `design_*` tables: they belong to a design, which `item::remove` refuses to
-    /// delete, so no undo of an item delete ever needs them. `vector_sources`: derived index state
-    /// (V030), like the vector it describes — the GC trigger deletes that vector with the item, so
+    /// delete, so no undo of an item delete ever needs them. `vector_provenance`: derived index
+    /// state (V069), like the vector it describes — the GC trigger deletes that vector with the item, so
     /// a restored item has neither and is pending. `task_assignments` (V050): a send was a request
     /// to a session at one moment, already delivered; restoring the task does not send it again, so
     /// a restored task is unsent and the operator sends it anew.
     const CASCADE_NOT_RESTORED: [&str; 10] = [
         "task_transitions",
         "task_assignments",
-        "vector_sources",
+        "vector_provenance",
         "design_updates",
         "design_snapshots",
         "design_doc_targets",

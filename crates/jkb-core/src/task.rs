@@ -60,6 +60,7 @@ pub static EXTENSION: crate::extension::Extension = crate::extension::Extension 
         crate::extension::TableSpec::new("board_posts"),
         crate::extension::TableSpec::new("board_post_reads"),
     ],
+    retired: &[],
     entities: &[
         &crate::check_run::CHECK_RUNS_SPEC,
         &crate::ci_ledger::CI_RUNS_SPEC,
