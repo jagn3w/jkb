@@ -58,9 +58,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context as _, Result};
 use jkb_api::{ErrorCode, Request, Response};
 use jkb_types::check::{
-    tail, utc_timestamp, CheckDrop, CheckOutcome, CheckRun, CheckRunHead, CheckRunReport,
-    CheckRunTail, CheckStep, FinishedVia, Reuse, RunState, UnfinishedRun, DROP_VERSION,
-    MAX_EXCERPT,
+    program_of, runs_check_sh as runs_the_check_script, shell_join, tail, utc_timestamp, CheckDrop,
+    CheckOutcome, CheckRun, CheckRunHead, CheckRunReport, CheckRunTail, CheckStep, FinishedVia,
+    Reuse, RunState, UnfinishedRun, DROP_VERSION, MAX_EXCERPT,
 };
 
 use crate::gitrepo;
@@ -180,25 +180,6 @@ fn clean(top: &Path) -> Result<bool> {
     Ok(gitrepo::status_porcelain(top)?.is_some_and(|s| s.is_empty()))
 }
 
-/// The argv as one string a shell would read back as the same words: each word kept as it is when
-/// it holds only characters no shell treats specially, single-quoted otherwise.
-#[must_use]
-pub fn shell_join(argv: &[String]) -> String {
-    argv.iter()
-        .map(|w| {
-            let plain = !w.is_empty()
-                && w.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-./=:,+@%^".contains(&b));
-            if plain {
-                w.clone()
-            } else {
-                format!("'{}'", w.replace('\'', r"'\''"))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -231,41 +212,6 @@ fn plan_command(argv: &[String], dir: &Path, plan: &Path) -> Command {
         .env_remove(STEPS_VAR)
         .stdin(Stdio::null());
     cmd
-}
-
-/// The program an argv runs once a leading `env` and its `NAME=value` words are set aside:
-/// `env CARGO_TARGET_DIR=… ./scripts/check.sh --fast` runs `./scripts/check.sh`. `None` for an argv
-/// of only those, or one whose `env` takes a flag (`env -i …`), which this does not read.
-fn program_of(argv: &[String]) -> Option<&str> {
-    let mut words = argv.iter().map(String::as_str);
-    let mut first = words.next()?;
-    if Path::new(first).file_name().is_some_and(|n| n == "env") {
-        first = words.find(|w| !is_assignment(w))?;
-        if first.starts_with('-') {
-            return None;
-        }
-    }
-    Some(first)
-}
-
-/// Whether `word` is an `env` assignment, `NAME=value` with a shell-variable name.
-fn is_assignment(word: &str) -> bool {
-    word.split_once('=').is_some_and(|(name, _)| {
-        !name.is_empty()
-            && !name.starts_with(|c: char| c.is_ascii_digit())
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    })
-}
-
-/// Whether `argv` runs a `scripts/check.sh`, the one check jkb asks for a plan-only run.
-fn runs_the_check_script(argv: &[String]) -> bool {
-    program_of(argv).is_some_and(|p| {
-        let p = Path::new(p);
-        p.file_name().is_some_and(|n| n == "check.sh")
-            && p.parent()
-                .and_then(Path::file_name)
-                .is_some_and(|d| d == "scripts")
-    })
 }
 
 /// Ask the check for this checkout's scope (`$JKB_CHECK_PLAN_ONLY`): the step lines it wrote, or why

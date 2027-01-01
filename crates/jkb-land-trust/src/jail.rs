@@ -378,7 +378,11 @@ pub(crate) fn plan(what: Plan<'_>) -> anyhow::Result<JailSpec<'_>> {
                     s(area.work.path()),
                 ],
                 chdir: area.work.path().to_owned(),
-                net: run.profile.net(),
+                net: if run.gate == jkb_types::Gate::Recorded {
+                    Net::Isolated
+                } else {
+                    run.profile.net()
+                },
             }
         }
         Plan::Fetch { area, run } => fetch_plan(area, run)?,

@@ -703,8 +703,9 @@ enum TimelineCmd {
 #[derive(Subcommand)]
 enum SessionCmd {
     /// Show a session's landing gate, or (the operator) set it: `local` runs the full gate on every
-    /// landing (the default); `ci` runs the fast gate locally and leaves the full set to CI when the
-    /// staging branch is pushed. A fast landing onto a staging branch whose CI is red is refused.
+    /// landing (the default); `ci` runs the fast gate locally, or none when the head carries a
+    /// recorded, passing fast-tier run, and leaves the full set to CI when the staging branch is
+    /// pushed. Every landing but a full one onto a staging branch whose CI is red is refused.
     Gate {
         /// The Claude Code session id; omitted, a session's own call reads its own gate.
         #[arg(long)]
@@ -1552,9 +1553,12 @@ enum StagingCmd {
         /// Print the landing's id and return at once; the session is told the result when it ends.
         #[arg(long)]
         no_wait: bool,
-        /// The gate to run: `full` (always allowed) or `fast` (only for a session whose landing gate
-        /// is `ci`, or the operator). Default: the session's landing gate decides.
-        #[arg(long, value_parser = ["fast", "full"])]
+        /// The gate to run: `full` (always allowed), `fast` (only for a session whose landing gate
+        /// is `ci`, or the operator), or `recorded` (as `fast`, and only when the head carries a
+        /// recorded, passing fast-tier run: no gate runs). Default: the session's landing gate
+        /// decides, and a `ci` session's landing is `recorded` when such a run exists, `fast`
+        /// otherwise.
+        #[arg(long, value_parser = ["fast", "full", "recorded"])]
         gate: Option<String>,
     },
     /// Whether a staging branch, as the forge has it, contains the repository's default branch as
@@ -4012,9 +4016,10 @@ fn check_landing(
     if let Some(why) = refusal {
         anyhow::bail!("{branch} may not land on {onto}: {why}");
     }
-    // A fast landing onto a staging branch CI found red is paused: its own exit status, so the merge
-    // queue tells it apart from an unapproved head. A full landing (the fix) is never refused here.
-    if pending && gate == Some(jkb_types::Gate::Fast) {
+    // A landing that runs less than the full gate onto a staging branch CI found red is paused: its
+    // own exit status, so the merge queue tells it apart from an unapproved head. A full landing (the
+    // fix) is never refused here, nor one that names no tier (the queue always names one).
+    if pending && gate.is_some_and(|g| g != jkb_types::Gate::Full) {
         let state = match kb.call(jkb_api::Request::StagingCiState {
             repo: repo.to_owned(),
             branch: onto.to_owned(),

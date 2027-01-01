@@ -385,26 +385,26 @@ struct Prepared<'a> {
 }
 
 /// Why `landing` cannot be landed here, before anything runs; or the repository and the base.
-fn preflight<'a>(cfg: &'a Config, landing: &Landing) -> Result<Prepared<'a>, LandResult> {
+fn preflight<'a>(cfg: &'a Config, landing: &Landing) -> Result<Prepared<'a>, Box<LandResult>> {
     if let Some(why) = &cfg.refuse_all {
-        return Err(refused(why.clone()));
+        return Err(Box::new(refused(why.clone())));
     }
     if land::script_blake3() != landing.script_blake3 {
-        return Err(refused(format!(
+        return Err(Box::new(refused(format!(
             "this container's pinned jkb carries merge queue {}, and the daemon that admitted the \
              landing carries {}: re-pin the container's jkb (./scripts/setup.sh) so both run one copy, \
              then land again",
             land::script_blake3(),
             landing.script_blake3
-        )));
+        ))));
     }
     let fd = RepoFd::open(&cfg.repos, &landing.repo, &landing.repo_dir)
         .map_err(|e| refused(format!("{e:#}")))?;
     if !fd.is_main_root() {
-        return Err(refused(format!(
+        return Err(Box::new(refused(format!(
             "{} holds no .git directory: a landing names a repository's main root",
             fd.path().display()
-        )));
+        ))));
     }
     let repo = Repo {
         cfg,
@@ -419,11 +419,11 @@ fn preflight<'a>(cfg: &'a Config, landing: &Landing) -> Result<Prepared<'a>, Lan
     let trunk = String::from_utf8_lossy(&trunk.stdout).trim().to_owned();
     if let Some(name) = trunk.strip_prefix("origin/") {
         if name.eq_ignore_ascii_case(&landing.onto) {
-            return Err(refused(format!(
+            return Err(Box::new(refused(format!(
                 "`{}` is this repository's default branch here (`{trunk}`): a landing goes onto a \
                  staging branch",
                 landing.onto
-            )));
+            ))));
         }
     }
     // A symbolic staging branch moves whatever it names: `refs/heads/staging` made a symref to
@@ -435,10 +435,10 @@ fn preflight<'a>(cfg: &'a Config, landing: &Landing) -> Result<Prepared<'a>, Lan
         .status
         .success()
     {
-        return Err(refused(format!(
+        return Err(Box::new(refused(format!(
             "{onto_ref} is a symbolic ref here, so moving it would move the branch it names: a \
              landing moves a plain branch, nothing else"
-        )));
+        ))));
     }
     let pre = repo
         .commit(Rev::Branch(onto))
@@ -446,7 +446,7 @@ fn preflight<'a>(cfg: &'a Config, landing: &Landing) -> Result<Prepared<'a>, Lan
         .ok_or_else(|| refused(format!("there is no branch {} here", landing.onto)))?;
     let tip = repo.commit(Rev::Branch(branch)).map_err(fail)?;
     if tip.as_deref() != Some(landing.head.as_str()) {
-        return Err(LandResult {
+        return Err(Box::new(LandResult {
             verdict: Verdict::Stall,
             queue_exit: Some(6),
             pre: Some(pre),
@@ -460,7 +460,8 @@ fn preflight<'a>(cfg: &'a Config, landing: &Landing) -> Result<Prepared<'a>, Lan
                 landing.head,
                 tip.as_deref().unwrap_or("nothing")
             )),
-        });
+            check_run: None,
+        }));
     }
     let haves = haves(cfg, &repo, landing).map_err(fail)?;
     Ok(Prepared { repo, pre, haves })
@@ -723,7 +724,11 @@ const STILL_RUNNING: &str = "an earlier firewall raise was killed at its timeout
 /// [`poll`] to heal — the script's failure path denies egress for the whole container. While a killed
 /// raise may still be running ([`InFlight`]), nothing is tried and the landing is refused, and a try
 /// killed at its timeout ends the tries.
-fn raise_firewall(cfg: &Config, egress: &mut Egress, s: &mut Sink<'_>) -> Result<(), LandResult> {
+fn raise_firewall(
+    cfg: &Config,
+    egress: &mut Egress,
+    s: &mut Sink<'_>,
+) -> Result<(), Box<LandResult>> {
     let mut last = String::new();
     for attempt in 0..RAISE_ATTEMPTS {
         if cfg
@@ -731,11 +736,11 @@ fn raise_firewall(cfg: &Config, egress: &mut Egress, s: &mut Sink<'_>) -> Result
             .running(&mut |l| s.push(format!("firewall: {l}\n").as_bytes()))
         {
             egress.down_since.get_or_insert_with(Instant::now);
-            return Err(refused(if last.is_empty() {
+            return Err(Box::new(refused(if last.is_empty() {
                 format!("{STILL_RUNNING}.")
             } else {
                 format!("the firewall raise failed ({last}), and {STILL_RUNNING}.")
-            }));
+            })));
         }
         if attempt > 0 {
             std::thread::sleep(cfg.raise_timing.pauses[attempt - 1]);
@@ -768,11 +773,11 @@ fn raise_firewall(cfg: &Config, egress: &mut Egress, s: &mut Sink<'_>) -> Result
     } else {
         String::new()
     };
-    Err(refused(format!(
+    Err(Box::new(refused(format!(
         "the container's egress firewall could not be re-raised ({RAISE_ATTEMPTS} attempts): {last}. \
          A failed raise leaves egress DENIED for the whole container; the runner retries the raise \
          before each poll until one succeeds (a one-shot run, once before it exits){still}"
-    )))
+    ))))
 }
 
 /// While a raise of this runner's left egress down, one more raise — at most once per
@@ -885,12 +890,15 @@ fn land_one(
     let allowed = Duration::from_millis(u64::try_from(view.timeout_ms).unwrap_or(0));
     let p = match preflight(cfg, landing) {
         Ok(p) => p,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     // Before the export and the gate, so a failed raise is a refusal with nothing run and no
-    // candidate blamed. No gate of this runner is alive during it: landings run one at a time.
-    if let Err(r) = raise_firewall(cfg, egress, s) {
-        return r;
+    // candidate blamed. No gate of this runner is alive during it: landings run one at a time. A
+    // recorded landing fetches nothing and its gate jail has no network, so it raises nothing.
+    if landing.gate() != jkb_types::Gate::Recorded {
+        if let Err(r) = raise_firewall(cfg, egress, s) {
+            return *r;
+        }
     }
     let Some(timeout) = gate_time(allowed, began.elapsed()) else {
         return refused(format!(
@@ -902,7 +910,7 @@ fn land_one(
     };
     let out = match gate_and_read(cfg, view, landing, &p, timeout, s) {
         Ok(o) => o,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     s.log_path = Some(out.log.clone());
     let result = if out.verdict == Verdict::Landed {
@@ -916,6 +924,7 @@ fn land_one(
             post: None,
             moved: false,
             detail: one_line(&out.detail),
+            check_run: out.check_run,
         }
     };
     drop(lease);
@@ -931,7 +940,7 @@ fn gate_and_read(
     p: &Prepared<'_>,
     timeout: Duration,
     s: &mut Sink<'_>,
-) -> Result<gate::Outcome, LandResult> {
+) -> Result<gate::Outcome, Box<LandResult>> {
     let fail = |e: anyhow::Error| refused(format!("{e:#}"));
     let header = gate::Header {
         id: view.id.clone(),
@@ -945,6 +954,7 @@ fn gate_and_read(
         timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
         profile: landing.profile.clone(),
         command: landing.gate_command.clone(),
+        check_run: landing.check_run.clone(),
     };
     // The export, inside the REPO jail: the head and the base, less what the land clone has.
     let mut revs = format!("{}\n{}\n", landing.head, p.pre);
@@ -1045,7 +1055,7 @@ fn gate_and_read(
         .and_then(|t| t.read_to_string().ok())
         .and_then(|text| serde_json::from_str(&text).ok());
     let Some(out) = out.filter(|o| o.id == view.id && o.repo == landing.repo) else {
-        return Err(LandResult::bare(
+        return Err(Box::new(LandResult::bare(
             Verdict::Error,
             None,
             one_line(&format!(
@@ -1062,14 +1072,14 @@ fn gate_and_read(
                     "; the export from the repository failed"
                 }
             )),
-        ));
+        )));
     };
     if out.head != landing.head || out.onto != landing.onto || out.branch != landing.branch {
-        return Err(LandResult::bare(
+        return Err(Box::new(LandResult::bare(
             Verdict::Error,
             None,
             "the land gate's result names another landing",
-        ));
+        )));
     }
     Ok(out)
 }
@@ -1107,6 +1117,7 @@ fn move_in(
         post: out.post.clone(),
         moved: false,
         detail: one_line(&out.detail),
+        check_run: out.check_run,
     };
     let Some(post) = out.post.clone() else {
         return LandResult::bare(
@@ -1130,6 +1141,7 @@ fn move_in(
         post: Some(post.clone()),
         moved: false,
         detail: one_line(&why),
+        check_run: out.check_run,
     };
     if post == pre {
         s.say("the graft adds no content: the staging branch already holds it");

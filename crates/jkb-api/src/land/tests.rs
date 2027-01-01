@@ -1008,6 +1008,228 @@ fn a_red_staging_branch_refuses_fast_landings_at_admission_and_at_the_claim() {
     );
 }
 
+// ---- recorded landings ---------------------------------------------------------------------------
+
+/// A local run of `commit` that vouches for a recorded landing: finished, passing, clean, the fast
+/// tier, with its base and scope. `edit` changes one field of the request first.
+fn fast_pass(commit: &str, edit: impl FnOnce(&mut Value)) -> Value {
+    let mut v = json!({ "op": "check.record", "repo": "t", "source": "local",
+        "command": "./scripts/check.sh --fast --base staging",
+        "commit_sha": commit, "tree": "ef".repeat(20), "base": OLD, "clean": true,
+        "outcome": "pass", "exit_code": 0, "duration_ms": 5,
+        "scope": [{ "name": "rustfmt (check)", "status": "pass" }],
+        "started_at": "2026-12-20T09:33:29.789Z" });
+    edit(&mut v);
+    v
+}
+
+fn record_run(b: &LocalBackend, r: &Value) -> i64 {
+    match ok(b, r) {
+        Response::CheckRecorded { id } => id,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A landable task in a `ci` session.
+fn ci_landable() -> (Kb, String) {
+    let (kb, uid) = landable();
+    ok(
+        &kb.op,
+        &json!({ "op": "session.gate.set", "session": "s1", "gate": "ci" }),
+    );
+    (kb, uid)
+}
+
+fn landing_of(r: Response) -> jkb_types::exec::land::Landing {
+    requested(r).land.expect("a landing row")
+}
+
+#[test]
+fn a_ci_session_s_landing_is_recorded_on_a_passing_fast_tier_run_of_the_head_and_fast_without() {
+    // Without a run: fast, with no run named.
+    let (kb, _) = ci_landable();
+    let l = landing_of(ok(&kb.coordinator(), &land("staging")));
+    assert_eq!((l.gate, l.check_run), (Some(jkb_types::Gate::Fast), None));
+    // With one: recorded, naming the run and its base.
+    let (kb, uid) = ci_landable();
+    let id = record_run(&kb.op, &fast_pass(HEAD, |_| ()));
+    let r = requested(ok(&kb.coordinator(), &land("staging")));
+    let l = r.land.clone().unwrap();
+    assert_eq!(l.gate, Some(jkb_types::Gate::Recorded));
+    let run = l.check_run.expect("the run rides in the landing");
+    assert_eq!((run.id, run.base.as_str()), (id, OLD));
+    // The finish records the tier and the run on the landing's transition.
+    claim(&kb, &r.id);
+    view(finish(&kb, &r.id, &landed_tail(), 0, &landed_result()).unwrap());
+    let u = uid.clone();
+    let labels = kb
+        .db
+        .read(move |c| {
+            let id = jkb_core::item::id_for_uid(c, &u)?.unwrap();
+            Ok(jkb_core::transition::landing(c, id)?
+                .live()
+                .cloned()
+                .unwrap()
+                .labels)
+        })
+        .unwrap();
+    assert_eq!(labels.gate, Some(jkb_types::Gate::Recorded));
+    assert_eq!(labels.check_run, Some(id));
+    // ...and the staging ledger counts it as a landing CI has not verified.
+    let state = match ok(
+        &kb.op,
+        &json!({ "op": "staging.ci.state", "repo": "t", "branch": "staging" }),
+    ) {
+        Response::StagingCi { state } => state,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(state.unverified().len(), 1);
+}
+
+#[test]
+fn an_asked_gate_decides_and_a_recorded_one_needs_a_run_and_a_ci_session() {
+    let (kb, _) = ci_landable();
+    record_run(&kb.op, &fast_pass(HEAD, |_| ()));
+    // An explicit fast stays fast, with the run there.
+    let l = landing_of(ok(&kb.coordinator(), &land_gate("staging", "fast")));
+    assert_eq!((l.gate, l.check_run), (Some(jkb_types::Gate::Fast), None));
+    // An explicit recorded with a run is recorded.
+    let (kb, _) = ci_landable();
+    record_run(&kb.op, &fast_pass(HEAD, |_| ()));
+    let l = landing_of(ok(&kb.coordinator(), &land_gate("staging", "recorded")));
+    assert_eq!(l.gate, Some(jkb_types::Gate::Recorded));
+    // An explicit recorded with no run, or only a run of another commit, is refused, saying why.
+    let (kb, _) = ci_landable();
+    record_run(&kb.op, &fast_pass(OLD, |_| ()));
+    let e = refused(
+        &kb.coordinator(),
+        &land_gate("staging", "recorded"),
+        ErrorCode::Forbidden,
+    );
+    assert!(e.message.contains("no recorded fast-tier pass"), "{e:?}");
+    assert!(e.message.contains("no check run is recorded on"), "{e:?}");
+    assert_eq!(kb.pending_landings(), 0);
+    // A local session stays full, run or no run, and may not ask for recorded.
+    let (kb, _) = landable();
+    record_run(&kb.op, &fast_pass(HEAD, |_| ()));
+    let l = landing_of(ok(&kb.coordinator(), &land("staging")));
+    assert_eq!((l.gate, l.check_run), (Some(jkb_types::Gate::Full), None));
+    let (kb, _) = landable();
+    record_run(&kb.op, &fast_pass(HEAD, |_| ()));
+    let e = refused(
+        &kb.coordinator(),
+        &land_gate("staging", "recorded"),
+        ErrorCode::Forbidden,
+    );
+    assert!(
+        e.message.contains("recorded landing gate is refused"),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_run_that_fails_a_clause_leaves_the_landing_fast() {
+    type Edit = fn(&mut Value);
+    let cases: [(&str, Edit); 5] = [
+        ("dirty", |v| v["clean"] = json!(false)),
+        ("failed", |v| {
+            v["outcome"] = json!("fail");
+            v["exit_code"] = json!(1);
+        }),
+        ("not the fast tier", |v| {
+            v["command"] = json!("./scripts/check.sh");
+        }),
+        ("no base", |v| {
+            v.as_object_mut().unwrap().remove("base");
+        }),
+        ("no scope", |v| {
+            v.as_object_mut().unwrap().remove("scope");
+        }),
+    ];
+    for (what, edit) in cases {
+        let (kb, _) = ci_landable();
+        record_run(&kb.op, &fast_pass(HEAD, edit));
+        let l = landing_of(ok(&kb.coordinator(), &land("staging")));
+        assert_eq!(
+            (l.gate, l.check_run),
+            (Some(jkb_types::Gate::Fast), None),
+            "a {what} run vouched"
+        );
+    }
+    // A coordinator's own run does not vouch for its landing.
+    let (kb, _) = ci_landable();
+    record_run(&kb.coordinator(), &fast_pass(HEAD, |_| ()));
+    let l = landing_of(ok(&kb.coordinator(), &land("staging")));
+    assert_eq!(
+        l.gate,
+        Some(jkb_types::Gate::Fast),
+        "a coordinator's run vouched"
+    );
+}
+
+#[test]
+fn a_command_profile_never_lands_recorded() {
+    let (kb, _) = ci_landable();
+    kb.db
+        .write_txn("t", |c, m| {
+            let id = jkb_core::ns::ensure(c, m, "repos/t")?;
+            jkb_core::ns::set_metadata(c, m, id, &json!({ "gate": "bin/check" }))
+        })
+        .unwrap();
+    ok(
+        &kb.op,
+        &json!({ "op": "repo.land_profile", "repo": "t", "set": { "kind": "command" } }),
+    );
+    record_run(&kb.op, &fast_pass(HEAD, |_| ()));
+    let l = landing_of(ok(&kb.coordinator(), &land("staging")));
+    assert_eq!((l.gate, l.check_run), (Some(jkb_types::Gate::Fast), None));
+    let e = refused(
+        &kb.coordinator(),
+        &land_gate("staging", "recorded"),
+        ErrorCode::Forbidden,
+    );
+    assert!(e.message.contains("land profile"), "{e:?}");
+}
+
+#[test]
+fn a_recorded_landing_still_needs_a_clean_last_round_of_its_head() {
+    let (kb, _) = ci_landable();
+    record_run(&kb.op, &fast_pass(HEAD, |_| ()));
+    // A blocking round of HEAD after its clean one: the run does not stand in for the review.
+    kb.round("late", "must-fix", HEAD);
+    let e = refused(&kb.coordinator(), &land("staging"), ErrorCode::Forbidden);
+    assert!(e.message.contains("review"), "{e:?}");
+    assert_eq!(kb.pending_landings(), 0);
+}
+
+#[test]
+fn a_red_staging_branch_refuses_recorded_landings_at_admission_and_at_the_claim() {
+    let (kb, _) = ci_landable();
+    record_run(&kb.op, &fast_pass(HEAD, |_| ()));
+    let first = requested(ok(&kb.coordinator(), &land("staging")));
+    claim(&kb, &first.id);
+    view(finish(&kb, &first.id, &landed_tail(), 0, &landed_result()).unwrap());
+    kb.task("more", "autonomous", "staging");
+    kb.approve(HEAD);
+    let second = requested(ok(&kb.coordinator(), &land("staging")));
+    assert_eq!(
+        second.land.as_ref().unwrap().gate,
+        Some(jkb_types::Gate::Recorded)
+    );
+    ci_fails(&kb, HEAD);
+    let e = call(
+        &kb.runner(),
+        &json!({ "op": "exec.land.claim", "id": second.id, "instance": BOOT }),
+    )
+    .expect_err("a red branch refuses a recorded claim");
+    assert_eq!(e.code, ErrorCode::Forbidden, "{e:?}");
+    assert!(e.message.contains("red"), "{e:?}");
+    for ask in [land("staging"), land_gate("staging", "recorded")] {
+        let e = refused(&kb.coordinator(), &ask, ErrorCode::Forbidden);
+        assert!(e.message.contains("red"), "{ask}: {e:?}");
+    }
+}
+
 // ---- task.land_target ----------------------------------------------------------------------------
 
 /// A task in repo `t`, started on branch `b` with no land target recorded: the Work tab's

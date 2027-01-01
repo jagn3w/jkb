@@ -442,6 +442,7 @@ fn a_result_records_only_a_landing_that_moved_or_had_nothing_to_move() {
         post: Some(post.to_owned()),
         moved,
         detail: "landed".to_owned(),
+        check_run: None,
     };
     assert!(landed(true, &post).records());
     // Landed in the gate, but the staging branch did not move: nothing to record.

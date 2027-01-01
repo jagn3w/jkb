@@ -18,9 +18,12 @@
 //! the agent that began the run; the run's identity — repo, command, directory, commit, tree, base,
 //! task, start — is the row's, frozen at begin: a tail has no field for any of it.
 //!
-//! **A local row is advisory.** An attested agent can record any local row it likes; that is
-//! acceptable only because nothing that decides a landing reads one
-//! (`no_landing_path_reads_a_check_run`).
+//! **A local row decides one thing: a `recorded` landing.** An attested agent can record any local
+//! row it likes. Since the operator's ruling of 2027-01-01, the newest finished, passing, clean
+//! fast-tier row of exactly a head, recorded by an implementer, a reviewer, the land runner or the
+//! operator with its base and scope, lets a `ci` session's landing of that head run no gate
+//! ([`jkb_core::check_run::landing_pass`]). It is the only landing-path read of the record
+//! (`no_landing_path_reads_a_check_run`); every other reader is advisory.
 
 use jkb_core::check_run;
 use jkb_core::roles::Role;

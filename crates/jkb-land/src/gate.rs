@@ -93,6 +93,10 @@ pub struct Header {
     /// The stored gate a `command` profile runs, as the daemon admitted it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// The check run a [`jkb_types::Gate::Recorded`] landing was admitted on: its base is checked
+    /// against the head and the base here, with the gate's own git, before anything runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_run: Option<land::LandCheckRun>,
 }
 
 /// What the gate's own checks found the head needs from the toolchain.
@@ -161,6 +165,9 @@ pub struct Outcome {
     pub needs_tools: Option<String>,
     /// The landing's whole output, as the gate saw it.
     pub log: String,
+    /// The check run a recorded landing was admitted on, as the header named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_run: Option<i64>,
 }
 
 /// How one gate runs.
@@ -302,6 +309,22 @@ impl Header {
             ),
             (_, None) => {}
         }
+        // A run is named only beside the tier it vouches for, and its base is a commit id. A
+        // recorded header naming none is refused when the gate runs, as a refusal (125), not here.
+        if let Some(run) = &self.check_run {
+            anyhow::ensure!(
+                self.gate == jkb_types::Gate::Recorded,
+                "the header names check run #{} for a `{}` gate: only a recorded landing names one",
+                run.id,
+                self.gate.as_str()
+            );
+            anyhow::ensure!(
+                hex(&run.base),
+                "check run #{}'s base `{}` is not a full commit id",
+                run.id,
+                run.base
+            );
+        }
         Ok(())
     }
 
@@ -411,6 +434,7 @@ impl Landing<'_> {
             detail: land::clip(detail),
             tools: Tools::default(),
             needs_tools: None,
+            check_run: self.h.check_run.as_ref().map(|c| c.id),
             log: self.log_path.clone(),
         }
     }
@@ -520,6 +544,44 @@ pub fn run(cfg: &GateConfig, mut input: impl Read, out: &mut dyn Write) -> Resul
     ));
     drop(lock);
     Ok(outcome)
+}
+
+/// Why a [`jkb_types::Gate::Recorded`] landing may not be gated here, or `None` (and `None` for every
+/// other tier): asked after the pack is indexed, before anything runs, so a refusal blames no
+/// candidate. The header must name the check run it was admitted on, the profile must be jkb's own
+/// (the run vouched by jkb's `check.sh`), and the run's base must be an ancestor of both the head and
+/// the staging tip `pre`, read by this gate's own git: then the change the run measured holds the
+/// branch's whole change against the staging branch it grafts onto.
+fn recorded_refusal(l: &Landing<'_>) -> Option<String> {
+    if l.h.gate != jkb_types::Gate::Recorded {
+        return None;
+    }
+    let redo = "; nothing ran. Land it with `--gate fast` to run the gate";
+    let Some(run) = &l.h.check_run else {
+        return Some(format!(
+            "a recorded landing names the check run it was admitted on, and this one names \
+             none{redo}"
+        ));
+    };
+    if l.h.kind() != ProfileKind::Jkb {
+        return Some(format!(
+            "check run #{} vouches by jkb's own fast tier, and {} is gated by its `{}` land \
+             profile{redo}",
+            run.id,
+            l.h.repo,
+            l.h.kind().as_str()
+        ));
+    }
+    for (what, tip) in [("head", &l.h.head), ("staging tip", &l.h.pre)] {
+        if !l.is_ancestor(&run.base, tip) {
+            return Some(format!(
+                "check run #{}'s base {} is not an ancestor of the {what} {tip}, so the change it \
+                 measured may not hold the branch's change against {}{redo}",
+                run.id, run.base, l.h.onto
+            ));
+        }
+    }
+    None
 }
 
 /// Where the gate spools the runner's pack before indexing it, in the repository's land area.
@@ -710,6 +772,9 @@ fn gate(l: &mut Landing<'_>, mut input: impl Read) -> Result<Outcome> {
     spool_and_index(l, &mut input)?;
     for (what, oid) in [("head", l.h.head.clone()), ("base", l.h.pre.clone())] {
         anyhow::ensure!(l.is_commit(&oid), "the pack did not carry the {what} {oid}");
+    }
+    if let Some(why) = recorded_refusal(l) {
+        return Ok(l.outcome(Verdict::Refused, Some(REFUSED), &why));
     }
     // THE CACHE RULE: [`CARRIED`] carries only from a landing that LANDED — the gate passed AND the
     // runner moved its commit in, which is when that commit is in this landing's base. A landing

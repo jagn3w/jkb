@@ -4,7 +4,7 @@
 # object database, see step 1) + fast-forward (linear history, no merge commit, no branch-name
 # artifact), then run the gate. NO agent, NO reasoning — a merge train.
 #
-#   ./scripts/merge-queue.sh [--gate fast|full] <branch> <base> <worktree>
+#   ./scripts/merge-queue.sh [--gate fast|full|recorded] <branch> <base> <worktree>
 #
 # --gate (default `full`) chooses the gate step 2 runs on the graft: `full` is the build, every test,
 # every shell suite and the ui half; `fast` is `check.sh --fast --base <the pre-graft base tip>` (this
@@ -13,6 +13,10 @@
 # lands on `fast`: jkb's land runner passes the tier jkb wrote at admission, and on the run-request path
 # `jkb task landed --check --gate fast` refuses a fast landing onto a staging branch whose CI is red
 # (exit 9 below) however this argv was written.
+#
+# `recorded` runs no build or test: jkb admitted it on a recorded, passing fast-tier run of exactly the
+# approved head, whose base the land gate checked. The queue grafts, counts the shell-suite floor and
+# fast-forwards. It is honoured only with `MQ_RECORDS=caller`.
 #
 # Run inside the integration worktree (checked out to <base>). Exit codes:
 #   0  landed  — either <base> was fast-forwarded onto the gated commit, or <base> already had
@@ -397,12 +401,12 @@ _shell_suites_pass() {
 GATE=full
 if [ "${1:-}" = --gate ]; then
   case "${2:-}" in
-    fast | full) GATE="$2"; shift 2 ;;
-    *) echo "usage: merge-queue.sh [--gate fast|full] <branch> <base> <worktree> (got --gate '${2:-}')" >&2
+    fast | full | recorded) GATE="$2"; shift 2 ;;
+    *) echo "usage: merge-queue.sh [--gate fast|full|recorded] <branch> <base> <worktree> (got --gate '${2:-}')" >&2
        exit 2 ;;
   esac
 fi
-BRANCH="${1:?usage: merge-queue.sh [--gate fast|full] <branch> <base> <worktree>}"
+BRANCH="${1:?usage: merge-queue.sh [--gate fast|full|recorded] <branch> <base> <worktree>}"
 BASE="${2:?missing <base>}"
 WT="${3:?missing <worktree>}"
 
@@ -523,6 +527,7 @@ if [ -n "$KIND" ] || [ -n "$GATE_CMD" ] || [ -n "$PREPARE" ] || [ -n "$FETCHED" 
     esac
   done
 fi
+[ "$GATE" = recorded ] && { [ "$RECORDS" = caller ] && [ -z "$KIND" ] || { echo "error: --gate recorded is honoured only when jkb runs the queue (MQ_RECORDS=caller) with jkb's own profile"; finish 3; }; }
 # THE TEST STEP'S TWO LIMITS, in seconds (the runner above). MQ_TEST_QUIET: how long a binary with a
 # test libtest has reported as running over a minute may then stay silent before it is a hang; a
 # passing run prints every few seconds, so five minutes of silence after that line is not slowness.
@@ -848,7 +853,7 @@ BEGIN {
 }
 { L[++n] = $0 }
 END {
-  if (step == "fast") { fast(); exit }
+  if (step == "fast" || step == "recorded") { fast(); exit }
   step_recs(step, 1, n)
   if (!choose()) { out("U", 0, step, lastline(1, n)); exit }
   out(CT ? "T" : "N", CK, step, CQ)
@@ -861,6 +866,7 @@ _gate_eject() {
   fi
   log="$LOGS/$_step.log"
   [ "$_step" = fast ] && log="$LOGS/check-fast.log"
+  [ "$_step" = recorded ] && log="$LOGS/check-recorded.log"
   # The parser's own stderr, and its exit status as the substitution's last line: AN AWK THAT FAILS
   # IS NAMED, never read as an empty log (see `_EJECT_AWK`). `pipefail` cannot give it, as `sed` on a
   # missing log fails too; PIPESTATUS[3] is the awk alone.
@@ -902,6 +908,7 @@ _tier_note() {
     return 0
   fi
   [ "$GATE" = fast ] && printf ' (gate: fast; the full set is CI'"'"'s)'
+  [ "$GATE" = recorded ] && printf ' (gate: recorded — a fast-tier pass on the head; the full set is CI'"'"'s)'
 }
 # _tips — for a caller that records: the base tip before the graft and after, on one line, printed
 # before the detail line so the detail stays the line before the outcome. For a person reading the
@@ -1315,7 +1322,7 @@ _fetch_crates() {
   _gate_eject "$(( $(date +%s) - t0 ))"
   finish 2
 }
-if [ "$RECORDS" = caller ] && [ "$FETCHED" != 1 ]; then
+if [ "$RECORDS" = caller ] && [ "$FETCHED" != 1 ] && [ "$GATE" != recorded ]; then
   _fetch_crates
 fi
 start=$(date +%s)
@@ -1343,21 +1350,34 @@ _step=""
 # diff. Recorded as a check run through `jkb check run` when jkb is reachable and not the land
 # runner's (which records the landing itself and holds no credential); its steps come from check.sh's
 # own ledger.
-_fast_gate() {
+# _suite_floor_check — the shell-suite floor as a COUNT, without running the suites: the first check of
+# the fast and the recorded gate alike.
+_suite_floor_check() {
   local n=0 floor t
-  _step=fast
   floor="$(_suite_floor "$BASE_REF")"
   for t in ./scripts/tests/*.test.sh; do [ -f "$t" ] && n=$((n + 1)); done
   if [ "$n" -lt "$floor" ]; then
     echo "gate: found $n shell suite(s) under scripts/tests; ${BASE} carries $floor. Removing a suite is an operator action, outside the queue."
     return 1
   fi
+}
+_fast_gate() {
+  _step=fast
+  _suite_floor_check || return 1
   [ -f ./scripts/check.sh ] || { echo "gate: scripts/check.sh is missing"; _fast_missing=1; return 1; }
   if [ "$RECORDS" != caller ] && command -v "$JKB" >/dev/null 2>&1; then
     "$JKB" check run --base "$PRE" -- ./scripts/check.sh --fast --base "$PRE"
   else
     ./scripts/check.sh --fast --base "$PRE"
   fi
+}
+# _recorded_gate — the RECORDED tier (`--gate recorded`, `MQ_RECORDS=caller` only): jkb admitted the
+# landing on a recorded fast-tier pass of exactly this head and the land gate checked its base, so
+# nothing builds or runs here; only the shell-suite floor is counted, which a pass measured from an
+# older base could not have seen.
+_recorded_gate() {
+  _step=recorded
+  _suite_floor_check
 }
 _full_gate() {
   { _step=build; ./scripts/build.sh >"$LOGS/build.log" 2>&1 9>&-; } \
@@ -1399,6 +1419,8 @@ if [ "$KIND" = command ]; then
   _command_gate
 elif [ "$KIND" = none ]; then
   echo "gate: none — this landing is UNVERIFIED (the operator's profile)"
+elif [ "$GATE" = recorded ]; then
+  _recorded_gate >"$LOGS/check-recorded.log" 2>&1 9>&-
 elif [ "$GATE" = fast ]; then
   _fast_gate >"$LOGS/check-fast.log" 2>&1 9>&-
 else

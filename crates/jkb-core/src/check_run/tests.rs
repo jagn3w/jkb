@@ -1316,3 +1316,186 @@ proptest! {
         }
     }
 }
+
+// ---- landing_pass --------------------------------------------------------------------------------
+
+/// A run that vouches for a landing of `C1`: every clause of [`super::landing_refusal`] satisfied.
+fn vouching() -> CheckRunReport {
+    CheckRunReport {
+        scope: Some(vec![step("rustfmt (check)", StepStatus::Pass, None)]),
+        ..local(CheckOutcome::Pass)
+    }
+}
+
+fn pass_of(db: &Db, head: &str) -> Option<i64> {
+    let head = head.to_owned();
+    db.read(move |c| super::landing_pass(c, "jkb", &head))
+        .unwrap()
+        .map(|r| r.id)
+}
+
+fn why_not(db: &Db, head: &str) -> Option<String> {
+    let head = head.to_owned();
+    db.read(move |c| super::no_landing_pass(c, "jkb", &head))
+        .unwrap()
+}
+
+#[test]
+fn a_landing_pass_is_the_newest_passing_clean_fast_tier_run_of_exactly_the_head() {
+    let db = Db::open_in_memory().unwrap();
+    assert_eq!(pass_of(&db, C1), None);
+    assert!(why_not(&db, C1).unwrap().contains("no check run"));
+    let older = put(&db, vouching(), RecorderRole::Implementer).unwrap();
+    assert_eq!(pass_of(&db, C1), Some(older));
+    assert_eq!(why_not(&db, C1), None);
+    // The newest qualifying row wins; an env prefix before check.sh is read through.
+    let newer = put(
+        &db,
+        CheckRunReport {
+            command: "env CARGO_TARGET_DIR=/p ./scripts/check.sh --fast --base fleet/next".into(),
+            started_at: "2026-12-21T09:33:29.789Z".into(),
+            ..vouching()
+        },
+        RecorderRole::Reviewer,
+    )
+    .unwrap();
+    assert_eq!(pass_of(&db, C1), Some(newer));
+    // A later run that fails a clause does not hide the qualifying one.
+    put(
+        &db,
+        CheckRunReport {
+            started_at: "2026-12-22T09:33:29.789Z".into(),
+            ..local(CheckOutcome::Fail)
+        },
+        RecorderRole::Implementer,
+    )
+    .unwrap();
+    assert_eq!(pass_of(&db, C1), Some(newer));
+    // Upper-case is the same commit; another commit is not.
+    assert_eq!(pass_of(&db, &C1.to_ascii_uppercase()), Some(newer));
+    assert_eq!(pass_of(&db, C2), None);
+    // Every role but the coordinator's vouches.
+    for role in [
+        RecorderRole::Operator,
+        RecorderRole::Implementer,
+        RecorderRole::Reviewer,
+        RecorderRole::LandRunner,
+    ] {
+        let db = Db::open_in_memory().unwrap();
+        let id = put(&db, vouching(), role).unwrap();
+        assert_eq!(pass_of(&db, C1), Some(id), "{role:?}");
+    }
+}
+
+/// Each clause alone: a fresh database holding one row that satisfies every clause but one.
+#[test]
+fn a_run_failing_any_one_clause_does_not_vouch_for_a_landing() {
+    let mut cases: Vec<(&str, CheckRunReport, RecorderRole)> = vec![
+        (
+            "ran on commit",
+            CheckRunReport {
+                commit_sha: C2.into(),
+                ..vouching()
+            },
+            RecorderRole::Implementer,
+        ),
+        (
+            "recorded by a coordinator",
+            vouching(),
+            RecorderRole::Coordinator,
+        ),
+        (
+            "not clean",
+            CheckRunReport {
+                clean: false,
+                ..vouching()
+            },
+            RecorderRole::Implementer,
+        ),
+        (
+            "did not pass",
+            CheckRunReport {
+                scope: vouching().scope,
+                ..local(CheckOutcome::Fail)
+            },
+            RecorderRole::Implementer,
+        ),
+        (
+            "no exit 0",
+            CheckRunReport {
+                exit_code: None,
+                ..vouching()
+            },
+            RecorderRole::Implementer,
+        ),
+        (
+            "no base",
+            CheckRunReport {
+                base: None,
+                ..vouching()
+            },
+            RecorderRole::Implementer,
+        ),
+        (
+            "no scope",
+            CheckRunReport {
+                scope: None,
+                ..vouching()
+            },
+            RecorderRole::Implementer,
+        ),
+    ];
+    for command in [
+        "./scripts/check.sh --base main",
+        "./scripts/test.sh --fast",
+        "sh -c './scripts/check.sh --fast && true'",
+        "./scripts/check.sh \"--fast\"",
+    ] {
+        let report = CheckRunReport {
+            command: command.into(),
+            ..vouching()
+        };
+        cases.push(("fast tier", report, RecorderRole::Implementer));
+    }
+    for (why, report, role) in cases {
+        let db = Db::open_in_memory().unwrap();
+        put(&db, report.clone(), role).unwrap();
+        assert_eq!(pass_of(&db, C1), None, "{why}: {report:?}");
+        if report.commit_sha == C1 {
+            let said = why_not(&db, C1).unwrap();
+            assert!(said.contains(why), "{why}: {said}");
+        }
+    }
+    // A CI job on the head never vouches.
+    let db = Db::open_in_memory().unwrap();
+    put(
+        &db,
+        ci(CheckOutcome::Pass, "https://ci/job/1"),
+        RecorderRole::Operator,
+    )
+    .unwrap();
+    assert_eq!(pass_of(&db, C1), None);
+    assert!(why_not(&db, C1).unwrap().contains("CI job"));
+}
+
+#[test]
+fn a_running_or_abandoned_run_does_not_vouch_for_a_landing() {
+    let db = Db::open_in_memory().unwrap();
+    alloc(&db, head_at(&ago(0)));
+    assert_eq!(pass_of(&db, C1), None);
+    assert!(why_not(&db, C1).unwrap().contains("running"));
+    let db = Db::open_in_memory().unwrap();
+    alloc(&db, head_at(&ago(25 * HOUR)));
+    db.write_txn("t", |c, m| abandon_expired(c, m)).unwrap();
+    assert_eq!(pass_of(&db, C1), None);
+    assert!(why_not(&db, C1).unwrap().contains("abandoned"));
+    // Filled with a pass and a scope, the same allocation vouches.
+    let db = Db::open_in_memory().unwrap();
+    let (id, key) = alloc(&db, head_at(&ago(0)));
+    let tail = CheckRunTail {
+        scope: Some(vec![step("rustfmt (check)", StepStatus::Pass, None)]),
+        ..pass_tail()
+    };
+    fill(&db, id, &key, tail, FinishedVia::Post).unwrap();
+    assert_eq!(pass_of(&db, C1), Some(id));
+}

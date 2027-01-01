@@ -42,13 +42,28 @@ pub struct Labels {
     pub ref_commit: Option<String>,
     /// The pull request that proved an external landing.
     pub pr_number: Option<i64>,
-    /// A graft's gate tier (`fast`/`full`), on a landing row; `None` elsewhere, and on a landing
+    /// A graft's gate tier (`fast`/`full`/`recorded`), on a landing row; `None` elsewhere, and on a landing
     /// recorded before tiers existed (read as `full`: [`jkb_types::Gate::stored`]).
     pub gate: Option<jkb_types::Gate>,
     /// The commit a graft left the staging branch at, on a landing row that names it.
     pub post: Option<String>,
     /// How long the graft's gate ran, in seconds, when the lander measured it.
     pub gate_secs: Option<u64>,
+    /// The check run that vouched for a [`jkb_types::Gate::Recorded`] landing; `None` on every other
+    /// row.
+    pub check_run: Option<i64>,
+}
+
+impl Labels {
+    /// The word the V047 `gate` column stores for the tier: `recorded`, which its CHECK does not
+    /// take, is stored there as `fast` (the nearest tier, which ran less than the full gate), and as
+    /// itself in `gate_tier` (work's V2).
+    fn legacy_gate(&self) -> Option<&'static str> {
+        self.gate.map(|g| match g {
+            jkb_types::Gate::Recorded => jkb_types::Gate::Fast.as_str(),
+            other => other.as_str(),
+        })
+    }
 }
 
 /// One entry of a task's history.
@@ -229,9 +244,10 @@ fn record(
     conn.prepare_cached(
         "INSERT INTO task_transitions
              (txn_id, item_id, at, event, from_status, to_status,
-              agent_id, branch, onto, ref_commit, pr_number, evidence, gate, post, gate_secs)
+              agent_id, branch, onto, ref_commit, pr_number, evidence, gate, post, gate_secs,
+              gate_tier, check_run)
          VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
-                 ?12, ?13, ?14)",
+                 ?12, ?13, ?14, ?15, ?16)",
     )?
     .execute(params![
         meta.txn_id,
@@ -245,9 +261,11 @@ fn record(
         labels.ref_commit,
         labels.pr_number,
         evidence(facts),
-        labels.gate.map(jkb_types::Gate::as_str),
+        labels.legacy_gate(),
         labels.post,
         labels.gate_secs.map(|s| i64::try_from(s).unwrap_or(i64::MAX)),
+        labels.gate.map(jkb_types::Gate::as_str),
+        labels.check_run,
     ])?;
     Ok(())
 }
@@ -286,7 +304,8 @@ pub fn history(conn: &Connection, task: ItemId) -> Result<Vec<TransitionRow>> {
     let rows = conn
         .prepare_cached(
             "SELECT id, txn_id, at, event, from_status, to_status, agent_id,
-                    branch, onto, ref_commit, pr_number, evidence, gate, post, gate_secs
+                    branch, onto, ref_commit, pr_number, evidence, coalesce(gate_tier, gate),
+                    post, gate_secs, check_run
                FROM task_transitions WHERE item_id = ?1 ORDER BY id",
         )?
         .query_map([task.get()], |row| {
@@ -314,6 +333,7 @@ pub fn history(conn: &Connection, task: ItemId) -> Result<Vec<TransitionRow>> {
                     gate_secs: row
                         .get::<_, Option<i64>>(14)?
                         .and_then(|s| u64::try_from(s).ok()),
+                    check_run: row.get(15)?,
                 },
                 evidence: row.get(11)?,
             })
@@ -1115,9 +1135,10 @@ fn append(
     conn.prepare_cached(
         "INSERT INTO task_transitions
              (txn_id, item_id, at, event, from_status, to_status,
-              agent_id, branch, onto, ref_commit, pr_number, evidence, gate, post, gate_secs)
+              agent_id, branch, onto, ref_commit, pr_number, evidence, gate, post, gate_secs,
+              gate_tier, check_run)
          VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                 ?11, ?12, ?13)",
+                 ?11, ?12, ?13, ?14, ?15)",
     )?
     .execute(params![
         meta.txn_id,
@@ -1134,11 +1155,13 @@ fn append(
         } else {
             evidence(facts)
         },
-        labels.gate.map(jkb_types::Gate::as_str),
+        labels.legacy_gate(),
         labels.post,
         labels
             .gate_secs
             .map(|s| i64::try_from(s).unwrap_or(i64::MAX)),
+        labels.gate.map(jkb_types::Gate::as_str),
+        labels.check_run,
     ])?;
     Ok(())
 }

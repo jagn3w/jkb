@@ -1471,6 +1471,106 @@ mod edges_namespaces_autoincrement_tests {
         assert_eq!(hits, 0, "FTS still indexes the note's old text");
     }
 
+    /// A transition row's id, its tier read back, `gate_tier` and `check_run`.
+    type TransitionTier = (i64, Option<String>, Option<String>, Option<i64>);
+
+    /// Work's V2 adds the landing tier `recorded` and the check run beside `task_transitions`' rows:
+    /// seeded at work's V1 with landing rows of every earlier tier, every row and index survives, an
+    /// old row reads its tier from `gate`, and the new columns take only what a recorded landing
+    /// writes (`gate = 'fast'`, `gate_tier = 'recorded'`, a run id on that row alone).
+    #[test]
+    fn work_v2_adds_the_recorded_tier_beside_a_populated_transition_log() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        embedded::migrations::runner().run(&mut conn).unwrap();
+        let registry = crate::in_tree_registry().unwrap();
+        for (name, runner) in super::extension_runners(&registry).unwrap() {
+            let runner = if name == "work" {
+                runner.set_target(Target::Version(1))
+            } else {
+                runner
+            };
+            runner.run(&mut conn).unwrap();
+        }
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(
+            "INSERT INTO items (id, uid, kind, content) VALUES (1, 'task:a', 'task', 'a');
+             INSERT INTO task_transitions (id, txn_id, item_id, at, event, to_status, onto, gate,
+                     post, gate_secs)
+                 VALUES (1, 't1', 1, '2026-12-20T00:00:00.000Z', 'start', 'in_progress', NULL,
+                         NULL, NULL, NULL),
+                        (2, 't2', 1, '2026-12-20T00:01:00.000Z', 'land', 'done', 'fleet/x',
+                         'fast', 'ab', 60),
+                        (3, 't3', 1, '2026-12-20T00:02:00.000Z', 'observed_landed', 'done',
+                         'fleet/x', 'full', 'cd', 600),
+                        (4, 't4', 1, '2026-12-20T00:03:00.000Z', 'observed_landed', 'done',
+                         'fleet/x', NULL, 'ef', NULL);",
+        )
+        .unwrap();
+        super::run(&mut conn).expect("work's V2 applied");
+        let rows: Vec<TransitionTier> = conn
+            .prepare(
+                "SELECT id, coalesce(gate_tier, gate), gate_tier, check_run FROM task_transitions
+                  ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (1, None, None, None),
+                (2, Some("fast".into()), None, None),
+                (3, Some("full".into()), None, None),
+                (4, None, None, None),
+            ]
+        );
+        let mut idx: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'task_transitions' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        idx.sort();
+        assert_eq!(
+            idx,
+            [
+                "idx_task_transitions_agent_at",
+                "idx_task_transitions_item",
+                "idx_task_transitions_landings"
+            ]
+        );
+        let put = |gate: Option<&str>, tier: Option<&str>, run: Option<i64>| {
+            conn.execute(
+                "INSERT INTO task_transitions (txn_id, item_id, at, event, to_status, onto, gate,
+                     gate_tier, check_run)
+                 VALUES ('t', 1, '2026-12-21T00:00:00.000Z', 'land', 'done', 'fleet/x', ?1, ?2,
+                     ?3)",
+                rusqlite::params![gate, tier, run],
+            )
+        };
+        put(Some("fast"), Some("recorded"), Some(5)).expect("a recorded landing");
+        put(Some("full"), Some("full"), None).expect("a full landing");
+        put(Some("fast"), Some("fast"), None).expect("a fast landing");
+        for (gate, tier, run) in [
+            (Some("full"), Some("recorded"), Some(5)),
+            (None, Some("recorded"), Some(5)),
+            (Some("fast"), Some("full"), None),
+            (Some("fast"), Some("bogus"), None),
+            (Some("fast"), Some("fast"), Some(5)),
+            (Some("fast"), None, Some(5)),
+            (Some("fast"), Some("recorded"), Some(0)),
+        ] {
+            assert!(
+                put(gate, tier, run).is_err(),
+                "{gate:?} {tier:?} {run:?} was admitted"
+            );
+        }
+    }
+
     /// V069 keys vector provenance by `(item_id, table_name)`. A store whose catalog names exactly
     /// one vec table has every vector in it, so its rows are attributed to that table and nothing
     /// re-embeds; a store whose catalog names two cannot say which table a row described, so its

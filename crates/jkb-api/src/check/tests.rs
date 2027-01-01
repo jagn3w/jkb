@@ -265,14 +265,17 @@ fn trusted_local_is_the_set_rbac_lets_write_local_rows() {
     assert_eq!(writers, trusted);
 }
 
-/// The coordinator's approval of the record held one condition: a local row is advisory, which is
-/// acceptable ONLY because no landing path reads one — the merge queue and the land runner always
-/// run their own gate. Pinned here: no file on a landing path names the record (its core module,
-/// its table, or its read ops). Every check-run read goes through `jkb_core::check_run`, because
-/// only that module (and its migration) names the table. The one exception is CI's verdict on a
-/// staging branch, which a fast landing onto it consults: that reaches a landing path only through
-/// `jkb_core::staging`, which reads CI rows alone (a local row never reddens or verifies a branch,
-/// pinned there by `a_local_check_run_on_a_post_neither_reddens_nor_verifies`).
+/// A local row decides exactly one thing on a landing path: a `recorded` landing (the operator's
+/// ruling of 2027-01-01, which retired "a local row is advisory"). Pinned here: the one read of the
+/// record on a landing path is [`jkb_core::check_run::landing_pass`] and its refusal,
+/// `no_landing_pass`, both called from `crates/jkb-api/src/land.rs`, whose qualifying clauses are
+/// that module's and are tested there. Every other file on a landing path names no read of the
+/// record (its core module, its table, its read ops or its row type): the landing carries only the
+/// chosen run's id and base, as `check_run`, a field. Every check-run read goes through
+/// `jkb_core::check_run`, because only that module (and its migrations) names the table. CI's
+/// verdict on a staging branch reaches a landing path only through `jkb_core::staging`, which reads
+/// CI rows alone (a local row never reddens or verifies a branch, pinned there by
+/// `a_local_check_run_on_a_post_neither_reddens_nor_verifies`).
 #[test]
 fn no_landing_path_reads_a_check_run() {
     let root = crate::manifest_dir().join("../..");
@@ -294,14 +297,21 @@ fn no_landing_path_reads_a_check_run() {
         "crates/jkb-cli/src/exec_cli/land_runner",
         "scripts/merge-queue.sh",
     ];
-    let names = [
-        "check_run",
-        "check_runs",
-        "CheckShow",
-        "CheckReuse",
-        "CheckRun",
+    let names = ["check_runs", "CheckShow", "CheckReuse", "CheckRun"];
+    let phrases = [
+        "check.show",
+        "check.reuse",
+        "check show",
+        "check reuse",
+        "check_run::",
     ];
-    let phrases = ["check.show", "check.reuse", "check show", "check reuse"];
+    // The one landing-path read, and the only file allowed it.
+    let reads = [
+        "jkb_core::check_run::landing_pass(",
+        "jkb_core::check_run::no_landing_pass(",
+    ];
+    let reader = root.join("crates/jkb-api/src/land.rs");
+    let mut read_seen = [false; 2];
     let mut files = Vec::new();
     for p in landing {
         let path = root.join(p);
@@ -312,7 +322,15 @@ fn no_landing_path_reads_a_check_run() {
         walk(&path, &mut files);
     }
     for f in &files {
-        let text = std::fs::read_to_string(f).unwrap_or_default();
+        let mut text = std::fs::read_to_string(f).unwrap_or_default();
+        if *f == reader {
+            for (i, r) in reads.iter().enumerate() {
+                read_seen[i] = text.contains(r);
+                text = text.replace(r, "");
+            }
+            // Its doc links name the read, with no call.
+            text = text.replace("jkb_core::check_run::landing_pass`", "`");
+        }
         let tokens: Vec<&str> = text
             .split(|c: char| !(c.is_alphanumeric() || c == '_'))
             .collect();
@@ -323,6 +341,11 @@ fn no_landing_path_reads_a_check_run() {
             assert!(!text.contains(p), "{} names `{p}`", f.display());
         }
     }
+    assert_eq!(
+        read_seen,
+        [true, true],
+        "land.rs no longer makes the one landing-path read of a check run: update this test"
+    );
     // And the table is named only by its module and its migration.
     let mut all = Vec::new();
     walk(&root.join("crates"), &mut all);

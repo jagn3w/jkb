@@ -292,10 +292,13 @@ Raw `cargo build|test|clippy|fmt|check` is denied by a PreToolUse hook
   outside `crates/` (`.claude/commands`, `scripts/setup.sh`, `AGENTS.md`, `ui/` fixtures), so any
   change outside `crates/` except under `docs/`, `.github/` or `macos/` tests every crate. It
   prints the crates it covered and why.
-- **The full gate, `./scripts/check.sh`**, is `jkb task land`'s, the operator's before a PR, and
-  CI's (in its own jobs): everything, including `clippy --all-features`, doctests (their own
-  step), `cargo deny` and the ui. The merge queue runs its own gate (build, every test including
-  doctests, every shell suite). Implementers and reviewers do not run the full gate.
+- **The full gate, `./scripts/check.sh`**, is `jkb task land`'s and CI's (in its own jobs):
+  everything, including `clippy --all-features`, doctests (their own step), `cargo deny` and the
+  ui. The operator does not run it before a PR: the staging branch is brought up to date with main
+  and pushed, and the pull request's CI decides. The merge queue runs its own gate (build, every
+  test including doctests, every shell suite) for a `local` session's landing. A `ci` session's
+  landing reuses the fast-tier run recorded on its head (`jkb check run`) and runs no gate when
+  there is one, else the fast tier. Implementers and reviewers do not run the full gate.
 
 Both tiers run **every** step and end with a summary of each (PASS, FAIL or SKIP, with its time),
 exiting 1 if any step failed: a failing step no longer hides the ones after it. A skip names its

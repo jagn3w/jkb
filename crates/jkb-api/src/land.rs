@@ -18,8 +18,11 @@
 //!    waiver of it ([`crate::review_gate::landing`]) — asked of the operator too, because the queue
 //!    jkb runs skips its own approval question for the head admitted here.
 //! 5. **The gate**: the tier the requester's session setting gives ([`gate_of`]), written on the row
-//!    for the land runner; a fast landing is refused while its staging branch's CI is red, here and
-//!    again at claim ([`red_at_claim`]).
+//!    for the land runner. A `fast` landing of a jkb-profile repository that asked for no tier is
+//!    `recorded` instead when the head carries a recorded, passing fast-tier run
+//!    ([`jkb_core::check_run::landing_pass`]), which the row then names ([`Landing::check_run`]); an
+//!    explicit `recorded` needs one. Every landing but a full one is refused while its staging
+//!    branch's CI is red, here and again at claim ([`red_at_claim`]).
 //! 6. **One landing per repository**: the schema's ([`jkb_core::exec::land::request`]).
 //! 7. **The advisory scan**, for a repository the operator switched on ([`jkb_core::land_scrub`]):
 //!    before this transaction, and outside it, the host's scanner reads what the landing brings
@@ -73,8 +76,10 @@ pub struct LandAsk {
     /// How long the landing may run: 45 minutes when absent, two hours at most.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<i64>,
-    /// The gate asked for: `full` always; `fast` only for a session whose landing gate is `ci`, or
-    /// the operator. Absent, the requester's session setting decides ([`gate_of`]).
+    /// The gate asked for: `full` always; `fast` or `recorded` only for a session whose landing gate
+    /// is `ci`, or the operator, and `recorded` only when the head carries a run that vouches for it.
+    /// Absent, the requester's session setting decides ([`gate_of`]), and a `fast` one is `recorded`
+    /// when such a run exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<jkb_types::Gate>,
 }
@@ -286,12 +291,14 @@ pub fn set_target(
 }
 
 /// The gate a landing asked by `principal` runs ([`jkb_core::staging::landing_gate`]), refused while
-/// `ask.onto` is red and it would run the fast one ([`jkb_core::staging::refuse_fast_if_red`]). The
-/// tier is the daemon's, written on the row: nothing the land runner's sandbox can write chooses it.
+/// `ask.onto` is red and it would run less than the full one
+/// ([`jkb_core::staging::refuse_unverified_if_red`]). The tier is the daemon's, written on the row:
+/// nothing the land runner's sandbox can write chooses it. Whether a fast one is recorded instead is
+/// [`recorded_of`]'s.
 ///
 /// # Errors
-/// [`ErrorCode::Forbidden`] for a fast gate the requester may not choose, or a red staging branch; a
-/// database error.
+/// [`ErrorCode::Forbidden`] for a fast or recorded gate the requester may not choose, or a red
+/// staging branch; a database error.
 pub fn gate_of(
     conn: &Connection,
     principal: &Principal,
@@ -309,15 +316,67 @@ pub fn gate_of(
         jkb_core::Error::Types(t) => forbidden(format!("`staging.land` refused: {t}")),
         other => other.into(),
     })?;
-    staging::refuse_fast_if_red(conn, &ask.repo, &ask.onto, gate).map_err(|e| match e {
+    staging::refuse_unverified_if_red(conn, &ask.repo, &ask.onto, gate).map_err(|e| match e {
         jkb_core::Error::Types(t) => forbidden(format!("`staging.land` refused: {t}")),
         other => other.into(),
     })?;
     Ok(gate)
 }
 
-/// Why pending landing `id` may not be claimed now: it runs the fast gate and its staging branch went
-/// red after admission. `None` when it may.
+/// The tier `gate` becomes for `ask`, and the check run that vouches for it: a `fast` gate nobody
+/// asked for, of a repository gated by jkb's own queue (no land profile, or the `jkb` kind), is
+/// `recorded` when [`jkb_core::check_run::landing_pass`] finds a run of exactly the head; an asked
+/// `recorded` needs the same, and is refused naming the clause that failed. Every other tier passes
+/// through with no run.
+///
+/// # Errors
+/// [`ErrorCode::Forbidden`] for a `recorded` gate asked of a repository not gated by jkb's own queue,
+/// or of a head no run vouches for; a database error.
+pub fn recorded_of(
+    conn: &Connection,
+    ask: &LandAsk,
+    gate: jkb_types::Gate,
+    profile: Option<&jkb_types::exec::land::LandProfile>,
+) -> Result<(jkb_types::Gate, Option<jkb_types::exec::land::LandCheckRun>), ApiError> {
+    use jkb_types::exec::land::{LandCheckRun, ProfileKind};
+    use jkb_types::Gate;
+    let jkb_profile = profile.is_none_or(|p| p.kind == ProfileKind::Jkb);
+    let wants = match (ask.gate, gate) {
+        (Some(Gate::Recorded), _) => true,
+        (None, Gate::Fast) => jkb_profile,
+        _ => false,
+    };
+    if !wants {
+        return Ok((gate, None));
+    }
+    if !jkb_profile {
+        return Err(forbidden(format!(
+            "`staging.land` refused: a recorded landing vouches by scripts/check.sh's fast tier, \
+             which is jkb's own gate, and {} is gated by its land profile's. Land it with `--gate \
+             fast` or `--gate full`",
+            ask.repo
+        )));
+    }
+    let head = ask.head.to_ascii_lowercase();
+    if let Some(run) = jkb_core::check_run::landing_pass(conn, &ask.repo, &head)? {
+        let base = run.report.base.clone().unwrap_or_default();
+        return Ok((Gate::Recorded, Some(LandCheckRun { id: run.id, base })));
+    }
+    if ask.gate == Some(Gate::Recorded) {
+        let why = jkb_core::check_run::no_landing_pass(conn, &ask.repo, &head)?
+            .unwrap_or_else(|| "no run qualifies".to_owned());
+        return Err(forbidden(format!(
+            "`staging.land` refused: no recorded fast-tier pass vouches for {head}: {why}. A \
+             recorded landing needs a finished, passing, clean `scripts/check.sh --fast` run of \
+             exactly the head, with its base and scope, recorded by an implementer, reviewer, land \
+             runner or the operator (`jkb check run`). Land it with `--gate fast` to run the gate"
+        )));
+    }
+    Ok((gate, None))
+}
+
+/// Why pending landing `id` may not be claimed now: it runs less than the full gate (fast or
+/// recorded) and its staging branch went red after admission. `None` when it may.
 ///
 /// # Errors
 /// A database error.
@@ -331,7 +390,7 @@ pub fn red_at_claim(conn: &Connection, id: i64) -> Result<Option<String>, ApiErr
     if row.state != exec::ExecState::Pending {
         return Ok(None);
     }
-    match jkb_core::staging::refuse_fast_if_red(conn, &l.repo, &l.onto, l.gate()) {
+    match jkb_core::staging::refuse_unverified_if_red(conn, &l.repo, &l.onto, l.gate()) {
         Ok(()) => Ok(None),
         Err(jkb_core::Error::Types(t)) => Ok(Some(format!("declined at claim: {t}"))),
         Err(e) => Err(e.into()),
@@ -533,6 +592,7 @@ pub fn admit(
     }
     let gate = gate_of(conn, principal, ask)?;
     let (profile, gate_command) = land_profile_of(conn, &ask.repo)?;
+    let (gate, check_run) = recorded_of(conn, ask, gate, profile.as_ref())?;
     let mut landing = Landing::admitted(
         &ask.repo,
         &ask.branch,
@@ -542,6 +602,7 @@ pub fn admit(
         admitted,
     );
     landing.gate = Some(gate);
+    landing.check_run = check_run;
     landing.profile = profile;
     landing.gate_command = gate_command;
     Ok(land::request(
@@ -621,7 +682,20 @@ pub fn actor_of(row: &ExecRow) -> String {
 /// [`ErrorCode::Invalid`] naming what is missing or extra.
 pub fn check_result(row: &ExecRow, result: Option<&LandResult>) -> Result<(), ApiError> {
     match (row.kind, result) {
-        (ExecKind::Land, Some(r)) => Ok(land::check_result(r)?),
+        (ExecKind::Land, Some(r)) => {
+            land::check_result(r)?;
+            let admitted = row.land.as_ref().and_then(|l| l.check_run.as_ref());
+            if r.check_run.is_some() && r.check_run != admitted.map(|c| c.id) {
+                return Err(invalid(format!(
+                    "`exec.finish` refused: {}'s result names check run #{}, and the landing was \
+                     admitted on {}",
+                    row.wire_id(),
+                    r.check_run.unwrap_or_default(),
+                    admitted.map_or_else(|| "none".to_owned(), |c| format!("#{}", c.id))
+                )));
+            }
+            Ok(())
+        }
         (ExecKind::Land, None) => Err(invalid(format!(
             "`exec.finish` refused: {} is a landing, and its finish carries the runner's structured \
              result (`land_result`): the daemon records a landing from that, never from the output",
@@ -746,6 +820,7 @@ fn record_one(
             uid,
             &Landed {
                 gate: Some(landing.gate()),
+                check_run: landing.check_run.as_ref().map(|c| c.id),
                 post: post.map(str::to_owned),
                 gate_secs: row
                     .started_at

@@ -777,6 +777,36 @@ fn a_queue_landing_is_recorded_as_the_lifecycle_allows() {
     assert_eq!(events(&open), before, "nothing recorded");
 }
 
+/// `recorded` is the daemon's own record of a landing it admitted on a check run: a caller of
+/// `task.landed` may not state it, and the check run is not a field a caller can send.
+#[test]
+fn a_queue_landing_may_not_claim_the_recorded_tier() {
+    let b = LocalBackend::new(Db::open_in_memory().unwrap());
+    let uid = add(&b, "in flight +tasks/x");
+    assert!(start(&b, &uid, "host:1", None).unwrap());
+    let e = landing(call(
+        &b,
+        json!({ "op": "task.landed", "uid": uid,
+                "landed": { "branch": "feat", "onto": "batch", "gate": "recorded" } }),
+    ))
+    .expect_err("a recorded tier from a caller");
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    assert!(e.message.contains("recorded by jkb's land runner"), "{e:?}");
+    let forged = json!({ "op": "task.landed", "uid": uid,
+        "landed": { "branch": "feat", "onto": "batch", "gate": "fast", "check_run": 7 } });
+    assert!(
+        serde_json::from_value::<crate::Request>(forged).is_err(),
+        "a check run is not a caller's field"
+    );
+    let l = landing(call(
+        &b,
+        json!({ "op": "task.landed", "uid": uid,
+                "landed": { "branch": "feat", "onto": "batch", "gate": "fast" } }),
+    ))
+    .unwrap();
+    assert!(l.moved, "{l:?}");
+}
+
 /// `task.review_findings` counts every finding, and the open must-fix ones apart, across every named
 /// review; a finished or lower-priority finding does not block.
 #[test]

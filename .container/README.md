@@ -1006,6 +1006,21 @@ alone, host git is a spawn whose argv and environment the jail module fixed, and
 when the repository registers it. `scripts/tests/land-bypass.test.sh` plants every bypass a review
 round found in a scratch copy and expects each refused, by the error or lint it must draw.
 
+**What a landing reads about the head.** One thing an agent wrote decides a landing, and it is a
+database row, not a path: a `recorded` landing (operator ruling, 2027-01-01) is admitted on a check run
+an attested implementer, reviewer or the operator recorded (`jkb check run`), and runs no gate. The
+daemon admits it only for a `ci` session and a `jkb` land profile, and only on the newest finished,
+passing, clean run of `check.sh --fast` on exactly the approved head, with its base and scope recorded
+(`jkb_core::check_run::landing_pass`); the row's id and base ride in the landing. The runner then checks,
+with its own git, that the base is an ancestor of the head and of the staging tip (status 125 when not,
+nothing ran), raises no firewall, and runs the queue with `--gate recorded`, whose gate jail has no
+network (`jail::plan`) and which runs no candidate code: it grafts, counts the shell-suite floor and
+fast-forwards. What it trades away is integration: a break between the head and the tip reaches the
+staging branch, and staging's CI finds it, pauses every landing but a full one and names the suspects.
+A `local` session, a `command` or `none` profile, and every landing onto a branch CI found red still run
+their gate. Before this ruling a local check-run row was advisory, acceptable because nothing that
+decided a landing read one.
+
 **The runner's code is treated as hostile** (the operator's choice): the boundary must hold against any
 code placed in `jkb-land`. What it guarantees is REACH — that code can touch nothing but what
 `jkb-land-trust` hands it, each capability fixed to its target. It does not, and cannot, make a hostile
@@ -1216,7 +1231,8 @@ same worktrees; moving the branch by compare-and-swap alone, because the holder'
 revert the landing at its next commit; and skipping the check for the coordinator's worktree,
 because that adds an identity claim the runner has no way to verify.
 
-**The firewall is re-raised before each gate, and the gate fetches its crates first.** The egress
+**The firewall is re-raised before each gate, and the gate fetches its crates first** (a `recorded`
+landing does neither: its gate has no network and builds nothing). The egress
 firewall pins the addresses it resolved when it was raised, and they go stale: measured 2026-12-22,
 `index.crates.io` and `static.crates.io` refused a connection (curl exit 7) until `sudo -n
 /usr/local/bin/init-firewall.sh` ran again, after which both answered 200. So after preflight and the
@@ -1259,7 +1275,8 @@ into its `fetch.log`, and that line belongs here.
 The GATE jail binds the area's `work/`, `target/`, `cargo/`, `pnpm-store/` and `cache/` writable and
 the object store and the queue's copy read-only; for a `jkb` land profile it shares the container's
 network (the firewall bounds it), and for a `command` or `none` profile it has none and also binds
-`gems/` read-only and `bundle/` writable ("Land profiles", below). The FETCH jail, a `command`
+`gems/` read-only and `bundle/` writable ("Land profiles", below). A `recorded` gate has no network for any
+profile: it runs only git plumbing and a file count. The FETCH jail, a `command`
 profile's only, is described there. The EXPORT jail binds `work/` and the object store read-only, no network. The REPO jail binds
 the real repository (and the worktree holding the staging branch) by descriptor (`--bind-fd`), no
 network; a planted `refs/heads` or `objects/pack` symlink resolves into its tmpfs instead of writing

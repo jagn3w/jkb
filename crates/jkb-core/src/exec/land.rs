@@ -108,6 +108,7 @@ fn check_landing(l: &Landing) -> Result<()> {
     }
     check_hex("head", &l.head, &[40, 64])?;
     check_hex("script hash", &l.script_blake3, &[64])?;
+    l.validate().map_err(validation)?;
     if l.tasks.is_empty() || l.tasks.len() > MAX_TASKS {
         return Err(validation(format!(
             "a landing records 1 to {MAX_TASKS} tasks; this one names {}",

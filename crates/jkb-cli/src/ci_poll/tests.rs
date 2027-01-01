@@ -2499,8 +2499,10 @@ fn no_run_closes_and_closed_watches_are_bounded() {
 fn a_red_branch_stays_refused_until_a_re_run_settles_green() {
     use jkb_types::Gate;
     let refused = |db: &Db| {
-        db.read(|c| Ok(jkb_core::staging::refuse_fast_if_red(c, "r", BR, Gate::Fast).is_err()))
-            .unwrap()
+        db.read(|c| {
+            Ok(jkb_core::staging::refuse_unverified_if_red(c, "r", BR, Gate::Fast).is_err())
+        })
+        .unwrap()
     };
     let (forge, dir) = (Arc::new(Canned::default()), tempfile::tempdir().unwrap());
     forge.answer(RUNS, 200, &runs(&[run_concluded(7, "failure")]));

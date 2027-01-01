@@ -722,7 +722,8 @@ pub struct Landed {
     /// namesake branch.
     #[serde(default)]
     pub head: Option<String>,
-    /// The gate the graft ran (`fast`/`full`); absent from a lander that predates tiers.
+    /// The gate the graft ran (`fast`/`full`, or `recorded` from the daemon's own record alone);
+    /// absent from a lander that predates tiers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<jkb_types::Gate>,
     /// The commit the graft left the staging branch at: what CI runs on when it is pushed. A full
@@ -732,6 +733,12 @@ pub struct Landed {
     /// How long the graft's gate ran, in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_secs: Option<u64>,
+    /// The check run that vouched for a [`jkb_types::Gate::Recorded`] landing. Never on the wire: only
+    /// the daemon's own record of a land runner's landing sets it, from the row it admitted
+    /// (`land::record_finish`), so a `task.landed` caller can state neither it nor, without it, the
+    /// `recorded` tier ([`Landed::check`]).
+    #[serde(skip)]
+    pub check_run: Option<i64>,
     /// The retired forge slug a client one build older still sends from its `origin`: accepted and
     /// ignored, never stored (the forge is the operator's pin, `repo.forge`), and never sent.
     #[serde(default, skip_serializing)]
@@ -820,6 +827,7 @@ impl Landed {
             gate: None,
             post: None,
             gate_secs: None,
+            check_run: None,
             forge: RetiredForge,
             bypass: LandBypass::default(),
             repo: None,
@@ -833,6 +841,24 @@ impl Landed {
         valid_ref(&self.onto)?;
         if let Some(repo) = &self.repo {
             check_name("repo key", repo)?;
+        }
+        // The tier and its vouching run come together: `recorded` is the daemon's own record of a
+        // landing it admitted on a check run, never a tier a caller states.
+        match (self.gate, self.check_run) {
+            (Some(jkb_types::Gate::Recorded), None) => {
+                return Err(ApiError::with_code(
+                    ErrorCode::Invalid,
+                    "a `recorded` landing is recorded by jkb's land runner, which names the check \
+                     run it was admitted on; state the gate the graft ran (`fast` or `full`)",
+                ))
+            }
+            (gate, Some(run)) if gate != Some(jkb_types::Gate::Recorded) => {
+                return Err(ApiError::with_code(
+                    ErrorCode::Invalid,
+                    format!("only a recorded landing names a check run, not #{run}"),
+                ))
+            }
+            _ => {}
         }
         if let Some(head) = &self.head {
             if !(4..=64).contains(&head.len()) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -861,6 +887,7 @@ impl Landed {
             gate: self.gate,
             post: self.post.as_deref().map(str::to_ascii_lowercase),
             gate_secs: self.gate_secs,
+            check_run: self.check_run,
             ..transition::Labels::default()
         }
     }
