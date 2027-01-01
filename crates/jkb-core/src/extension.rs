@@ -387,37 +387,7 @@ impl Registry {
         let ordered = topological(&by_name)?;
         let (kinds, predicates, namespace_types) = contributions(&ordered)?;
 
-        let mut owners: BTreeMap<&'static str, &'static str> = BTreeMap::new();
-        for ext in &ordered {
-            for table in ext.tables {
-                if let Some(other) = owners.insert(table.name, ext.name) {
-                    return Err(refuse(format!(
-                        "table `{}` is claimed by both `{other}` and `{}`: a table has exactly one owner",
-                        table.name, ext.name
-                    )));
-                }
-            }
-        }
-
-        let mut retired: BTreeMap<&'static str, &'static str> = BTreeMap::new();
-        for ext in &ordered {
-            for name in ext.retired {
-                if let Some(owner) = owners.get(name) {
-                    return Err(refuse(format!(
-                        "table `{name}` is retired by `{}` and declared by `{owner}`: a table is \
-                         declared or retired, never both",
-                        ext.name
-                    )));
-                }
-                if let Some(other) = retired.insert(name, ext.name) {
-                    return Err(refuse(format!(
-                        "table `{name}` is retired by both `{other}` and `{}`: a table is retired \
-                         by the one extension that owned it",
-                        ext.name
-                    )));
-                }
-            }
-        }
+        let (owners, retired) = table_owners(&ordered)?;
 
         let mut entities: BTreeMap<&'static str, Entity> = BTreeMap::new();
         let mut entity_owners: BTreeMap<&'static str, &'static str> = BTreeMap::new();
@@ -629,6 +599,46 @@ impl Registry {
         let any: &'static dyn Any = value;
         any.downcast_ref::<&'static T>().copied()
     }
+}
+
+/// A table name to an extension's name.
+type TableNames = BTreeMap<&'static str, &'static str>;
+
+/// Every table's owner and every retired table's retirer, by name: each table claimed by exactly
+/// one owner, and each retired name neither declared nor retired twice.
+fn table_owners(ordered: &[&'static Extension]) -> Result<(TableNames, TableNames)> {
+    let mut owners: BTreeMap<&'static str, &'static str> = BTreeMap::new();
+    for ext in ordered {
+        for table in ext.tables {
+            if let Some(other) = owners.insert(table.name, ext.name) {
+                return Err(refuse(format!(
+                    "table `{}` is claimed by both `{other}` and `{}`: a table has exactly one owner",
+                    table.name, ext.name
+                )));
+            }
+        }
+    }
+
+    let mut retired: BTreeMap<&'static str, &'static str> = BTreeMap::new();
+    for ext in ordered {
+        for name in ext.retired {
+            if let Some(owner) = owners.get(name) {
+                return Err(refuse(format!(
+                    "table `{name}` is retired by `{}` and declared by `{owner}`: a table is \
+                     declared or retired, never both",
+                    ext.name
+                )));
+            }
+            if let Some(other) = retired.insert(name, ext.name) {
+                return Err(refuse(format!(
+                    "table `{name}` is retired by both `{other}` and `{}`: a table is retired \
+                     by the one extension that owned it",
+                    ext.name
+                )));
+            }
+        }
+    }
+    Ok((owners, retired))
 }
 
 /// Every slot `ordered` fills, filled at most once.
