@@ -2565,3 +2565,50 @@ fn the_review_listing_is_far_cheaper_than_the_full_read_per_design() {
     println!("design.list review over {DESIGNS} designs x {SPANS} spans: new {new:?}, old {old:?}");
     assert!(new <= old / 4, "new {new:?} against old {old:?}");
 }
+
+/// New text no span covers carries its handle on the wire, and `design.request_changes` takes it;
+/// a passage a span covers carries none.
+#[test]
+fn new_text_s_handle_is_on_the_wire_and_names_it_to_a_push_back() {
+    let kb = Kb::new();
+    let uid = create(&kb.op, "Kept words. Fresh words. Loose words.");
+    for (find, approve) in [("Kept words.", true), ("Loose words.", false)] {
+        let span = written(ok(
+            &kb.op,
+            json!({ "op": "design.span", "uid": uid, "base": cat(&kb.op, &uid).version,
+                    "find": find }),
+        ))
+        .span
+        .unwrap();
+        if approve {
+            ok(
+                &kb.op,
+                json!({ "op": "design.approve", "span": span, "base": cat(&kb.op, &uid).version }),
+            );
+        }
+    }
+    let doc = cat(&kb.op, &uid);
+    let wire = serde_json::to_value(&doc).unwrap();
+    let rows = wire["unapproved"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let fresh = rows.iter().find(|r| r["text"] == "Fresh words.").unwrap();
+    let handle = fresh["handle"].as_str().unwrap().to_owned();
+    assert!(handle.starts_with("new."), "{fresh}");
+    let loose = rows.iter().find(|r| r["text"] == "Loose words.").unwrap();
+    assert!(loose.get("handle").is_none(), "{loose}");
+    assert!(loose["span"].is_string(), "{loose}");
+
+    assert_eq!(
+        super::push_target(Some(&handle), None, None).unwrap(),
+        Some(jkb_core::design::pushback::Target::NewWord {
+            word: handle["new.".len()..].to_owned()
+        })
+    );
+    let p = pushed(ok(
+        &kb.op,
+        json!({ "op": "design.request_changes", "uid": uid, "base": doc.version,
+                "change": handle, "note": "Why?" }),
+    ));
+    assert_eq!((p.already, p.threads.len()), (false, 1), "{p:?}");
+    assert_eq!(cat(&kb.op, &uid).text, doc.text);
+}

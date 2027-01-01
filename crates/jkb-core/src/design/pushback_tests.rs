@@ -378,3 +378,57 @@ fn beside_is_the_word_before_a_place_or_at_the_start_the_word_after() {
     // UTF-16: a crab before the place is one word of two units.
     assert_eq!(beside("a 🦀 b", 4).unwrap(), (2, 4));
 }
+
+/// The `new.…` handle's word of the one run of new text `cat` lists.
+fn new_word(db: &Db, uid: &str) -> Target {
+    let doc = cat(db, uid);
+    let handles: Vec<String> = doc
+        .unapproved
+        .into_iter()
+        .filter_map(|u| u.handle)
+        .collect();
+    let [handle] = &handles[..] else {
+        panic!("one run of new text: {handles:?}");
+    };
+    Target::NewWord {
+        word: handle.strip_prefix("new.").unwrap().to_owned(),
+    }
+}
+
+#[test]
+fn new_text_takes_a_request_for_changes_and_an_undo_by_its_handle() {
+    let db = db();
+    let uid = design(&db, "Approved words.");
+    approved_span(&db, &uid, "Approved words.");
+    insert_after(&db, &uid, "Approved words.", " Fresh tail.");
+    let doc = cat(&db, &uid);
+    let target = new_word(&db, &uid);
+
+    request(
+        &db,
+        &uid,
+        &doc.version.token(),
+        Some(target.clone()),
+        Some("Why?"),
+    )
+    .unwrap();
+    assert_eq!(cat(&db, &uid).text, doc.text);
+    let [t] = threads_of(&db, &uid).try_into().unwrap();
+    assert_eq!(t.quote, "Fresh tail.");
+
+    let read = token(&db, &uid);
+    let Settled::Now(done) = undo(&db, &uid, &read, target.clone(), None).unwrap() else {
+        panic!("undid nothing");
+    };
+    assert_eq!(done.thread, None);
+    assert_eq!(cat(&db, &uid).text, "Approved words. ");
+    // Undone: the same handle at the same read answers so, for either pushback.
+    assert_eq!(
+        undo(&db, &uid, &read, target.clone(), None).unwrap(),
+        Settled::Already
+    );
+    assert_eq!(
+        request(&db, &uid, &read, Some(target), None).unwrap(),
+        Settled::Already
+    );
+}

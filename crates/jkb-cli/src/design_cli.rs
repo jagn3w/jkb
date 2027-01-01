@@ -194,6 +194,17 @@ fn print_change(c: &jkb_api::designs::Change) {
     }
 }
 
+/// A run of new text no span covers, under `changes:` as [`print_change`] prints a span's change:
+/// its handle, and its first 60 characters.
+fn print_new_text(handle: &str, text: &str) {
+    println!("change:  {handle} — new text, PROPOSED until approved or sent back");
+    let mut shown: String = text.chars().take(60).collect();
+    if shown.len() < text.len() {
+        shown.push('…');
+    }
+    println!("  adds    {shown:?}");
+}
+
 /// `<start>..<end>`, UTF-16 offsets.
 fn parse_range(range: &str) -> Result<(u32, u32)> {
     let (start, end) = range
@@ -218,7 +229,12 @@ fn print_doc(ops: &Ops<'_>, d: &DesignDoc, plain: bool) -> Result<()> {
         println!();
         println!("{}", d.marked);
         let changes: Vec<_> = d.spans.iter().flat_map(|s| &s.changes).collect();
-        if !changes.is_empty() {
+        let new_text: Vec<_> = d
+            .unapproved
+            .iter()
+            .filter_map(|u| u.handle.as_deref().map(|h| (h, u.text.as_str())))
+            .collect();
+        if !changes.is_empty() || !new_text.is_empty() {
             println!();
             println!(
                 "changes: (approve one with `jkb design approve {} --base <version> --change \
@@ -227,6 +243,9 @@ fn print_doc(ops: &Ops<'_>, d: &DesignDoc, plain: bool) -> Result<()> {
             );
             for c in changes {
                 print_change(c);
+            }
+            for (handle, text) in new_text {
+                print_new_text(handle, text);
             }
         }
     }

@@ -6,7 +6,7 @@
 //!
 //! A change is named as the other change ops name it: a change to approved text by its span and
 //! first word ([`Target::Change`]), new text no approval covers by its UTF-16 range in the version
-//! read ([`Target::NewText`]). *Request changes on all* starts a thread on everything
+//! read ([`Target::NewText`]) or by its handle's word ([`Target::NewWord`]). *Request changes on all* starts a thread on everything
 //! [`super::approve_design`] would approve from the same read, in one transaction, or none.
 
 use rusqlite::Connection;
@@ -14,7 +14,7 @@ use yrs::Text as _;
 
 use jkb_types::ItemId;
 
-use super::by_change::{pending, Pending};
+use super::by_change::{new_text_run, pending, Pending};
 use super::{
     analyse, authorship, before_write, commit, crdt, design_id, find_change, invalid, load,
     load_base, resolve_picks, sent_back, span_or_gone, threads, Author, Change, Crdt, Settled,
@@ -42,6 +42,12 @@ pub enum Target {
         start: u32,
         /// End.
         end: u32,
+    },
+    /// A run of new text no span covers, by its handle ([`super::new_text_handle`]): its first
+    /// word's Yjs id, resolved against the version read ([`new_text_run`]).
+    NewWord {
+        /// Its first word's Yjs id, `<client>.<clock>`.
+        word: String,
     },
 }
 
@@ -147,6 +153,21 @@ fn new_text_in(
     Ok(range)
 }
 
+/// The UTF-16 range in `read` a new-text target names: a [`Target::NewText`]'s own range, or the
+/// run a [`Target::NewWord`] starts ([`new_text_run`]) — `None` when that run is settled since.
+fn new_range(
+    conn: &crate::Conn<'_>,
+    design: ItemId,
+    (now, read): (&Crdt, &Crdt),
+    target: &Target,
+) -> Result<Option<(u32, u32)>> {
+    match target {
+        Target::NewText { start, end } => Ok(Some((*start, *end))),
+        Target::NewWord { word } => new_text_run(conn, design, (now, read), word),
+        Target::Change { .. } => Err(invalid("a change to approved text is not new text")),
+    }
+}
+
 /// Whether `[s, e)` of `read` is in the text now: all of it (`Some(true)`), none of it — removed
 /// since, so nothing is left to push back on (`Some(false)`) — or part, which is refused.
 fn still_there(read: &Crdt, now: &Crdt, (s, e): (u32, u32)) -> Result<bool> {
@@ -216,8 +237,11 @@ pub fn request_changes(
                 .ok_or_else(|| invalid("the change is not in the version you read"))?;
             ranges.push(on_change(&text, &read_analysed[i].view.changes[k])?);
         }
-        Some(Target::NewText { start, end }) => {
-            let range = new_text_in(&reader, design, &read, (*start, *end), false)?;
+        Some(target @ (Target::NewText { .. } | Target::NewWord { .. })) => {
+            let Some((start, end)) = new_range(&reader, design, (&now, &read), target)? else {
+                return Ok(Settled::Already);
+            };
+            let range = new_text_in(&reader, design, &read, (start, end), false)?;
             if !still_there(&read, &now, range)? {
                 return Ok(Settled::Already);
             }
@@ -322,17 +346,15 @@ pub fn undo_change(
             };
             (s.written, s.read, s.now, s.restored)
         }
-        Target::NewText { start, end } => {
+        Target::NewText { .. } | Target::NewWord { .. } => {
             let version = Version::parse(base)?;
             let (now, _) = load(conn, design)?;
             let read = load_base(conn, design, &version, &now)?;
-            let (s, e) = new_text_in(
-                &crate::Conn::of(conn, meta),
-                design,
-                &read,
-                (*start, *end),
-                true,
-            )?;
+            let reader = crate::Conn::of(conn, meta);
+            let Some((start, end)) = new_range(&reader, design, (&now, &read), target)? else {
+                return Ok(Settled::Already);
+            };
+            let (s, e) = new_text_in(&reader, design, &read, (start, end), true)?;
             if !still_there(&read, &now, (s, e))? {
                 return Ok(Settled::Already);
             }

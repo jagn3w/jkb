@@ -6270,6 +6270,71 @@ fn a_design_is_approved_by_its_changes_through_the_cli() {
     );
 }
 
+/// Text inserted after a passage's last words is outside every span: `jkb design cat` lists it
+/// under `changes:` by a `new.` handle, and `jkb design approve --change` approves it by that handle.
+#[test]
+fn new_text_after_a_passage_is_listed_and_approved_by_its_handle_through_the_cli() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = jkb(&db).arg("--json").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let uid = json(&[
+        "design",
+        "create",
+        "Factory",
+        "--repo",
+        "jkb",
+        "--body",
+        "It writes via ops.",
+    ])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let version = || {
+        json(&["design", "cat", &uid])["version"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    jkb(&db)
+        .args(["design", "approve", &uid, "--base", &version()])
+        .assert()
+        .success();
+    jkb(&db)
+        .args(["design", "edit", &uid, "--base", &version()])
+        .args(["--insert-after", "via ops.", "--text", " More."])
+        .assert()
+        .success();
+    let read = version();
+    let shown = jkb(&db).args(["design", "cat", &uid]).output().unwrap();
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    assert!(shown.contains("changes:"), "{shown}");
+    let line = shown
+        .lines()
+        .find(|l| l.starts_with("change:  new."))
+        .unwrap_or_else(|| panic!("no new-text change: {shown}"));
+    let handle = line
+        .trim_start_matches("change:  ")
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(shown.contains("adds    \"More.\""), "{shown}");
+    jkb(&db)
+        .args([
+            "design", "approve", &uid, "--base", &read, "--change", &handle,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("approved:"));
+    let shown = jkb(&db).args(["design", "cat", &uid]).output().unwrap();
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    assert!(!shown.contains("change:"), "{shown}");
+}
+
 /// Execution plans (D53.6) through the CLI: a plan with steps, a span staged into a step, a task
 /// under it, and the *Play* prompts the app starts Claude with.
 #[test]

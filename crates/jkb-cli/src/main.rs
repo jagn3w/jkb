@@ -935,7 +935,9 @@ enum DesignCmd {
         /// changed since: an approval is of the words you read, never of the latest.
         #[arg(long)]
         base: String,
-        /// Approve this one change: its handle, as `jkb design cat` printed it under `changes:`.
+        /// Approve this one change: its handle, as `jkb design cat` printed it under `changes:` —
+        /// new text's (`new.<client>.<clock>`) included, which gives the text a span naming you as
+        /// its reviewer.
         #[arg(long, conflicts_with = "find")]
         change: Option<String>,
         /// Approve exactly these words of the design (the operator's alone): the span that is

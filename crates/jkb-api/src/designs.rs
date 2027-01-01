@@ -382,6 +382,10 @@ pub struct Unapproved {
     /// The span over it, when one covers it: what approving it whole names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<String>,
+    /// New text's handle (`new.<client>.<clock>`), when no span covers it: what approving it, or
+    /// pushing back on it, names. Absent for a passage a span covers, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
 }
 
 impl From<design::Unapproved> for Unapproved {
@@ -392,6 +396,7 @@ impl From<design::Unapproved> for Unapproved {
             text: u.text,
             edited: u.edited,
             span: u.span,
+            handle: u.handle,
         }
     }
 }
@@ -1065,10 +1070,10 @@ pub fn push_target(
     use design::pushback::Target;
     match (change, start, end) {
         (None, None, None) => Ok(None),
-        (Some(handle), None, None) => {
-            let (span, word) = design::parse_handle(handle)?;
-            Ok(Some(Target::Change { span, word }))
-        }
+        (Some(handle), None, None) => Ok(Some(match design::parse_handle(handle)? {
+            design::Handle::Change { span, word } => Target::Change { span, word },
+            design::Handle::NewText { word } => Target::NewWord { word },
+        })),
         (None, Some(start), Some(end)) => Ok(Some(Target::NewText { start, end })),
         _ => Err(invalid(
             "name the change once: `change` (its handle), or `start` and `end` for new text",

@@ -252,7 +252,9 @@ use crate::mq::{self, Draft, QueueError, TopicSpec};
 use crate::store::WriteMeta;
 use crate::{containment, edge, item, ns, placement, Error, Result};
 pub use authorship::{authors, designs_of_task, Author};
-pub use by_change::{approve_design, handle as change_handle, parse_handle};
+pub use by_change::{
+    approve_design, handle as change_handle, new_text_handle, parse_handle, Handle,
+};
 use crdt::{Crdt, PieceKind, RawChange, SpanDiff};
 pub use discuss::{discussion, Discussion, Touched, MAX_DISCUSS_UNITS};
 pub use export::{DesignMeta, Exported, Source};
@@ -601,6 +603,9 @@ pub struct Unapproved {
     pub edited: bool,
     /// The span over it, when one covers it: what approving it whole names.
     pub span: Option<String>,
+    /// New text's handle ([`new_text_handle`]), when no span covers it: what approving it, or
+    /// pushing back on it, names. `None` for a passage a span covers.
+    pub handle: Option<String>,
 }
 
 /// How much of a design's text is in each state: non-whitespace characters (UTF-16 units), so a
@@ -1504,13 +1509,20 @@ pub fn read(conn: &crate::Conn<'_>, uid: &str) -> Result<DesignText> {
             text: slice(&text, start, end),
             edited,
             span: Some(span),
+            handle: None,
         })
-        .chain(pending.runs.into_iter().map(|(start, end)| Unapproved {
-            start,
-            end,
-            text: slice(&text, start, end),
-            edited: false,
-            span: None,
+        .chain(pending.runs.into_iter().map(|(start, end)| {
+            Unapproved {
+                start,
+                end,
+                text: slice(&text, start, end),
+                edited: false,
+                span: None,
+                handle: doc
+                    .ids(start, start + 1)
+                    .first()
+                    .map(|id| new_text_handle(&crdt::word_of(id))),
+            }
         }))
         .collect();
     unapproved.sort_by_key(|u| (u.start, u.end));
