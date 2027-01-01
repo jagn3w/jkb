@@ -9237,6 +9237,69 @@ fn check_reuse_follows_the_tree_and_the_merge_base() {
     );
 }
 
+/// **A step that reads history is not reused across a rewritten history.** Reuse is keyed on the
+/// tree, and check.sh's `personal identifiers` step scans the messages of the commits since the
+/// merge-base, which the tree does not fix; so its scope states the commits it scans as its reach
+/// (the real emission is pinned by `scripts/tests/dev-scripts.test.sh` case 36). Here a planted
+/// `scripts/check.sh` states its reach the same way: a reworded HEAD with the same tree is refused,
+/// naming the step, while the history it scanned is still granted.
+#[test]
+fn a_reworded_commit_is_not_covered_by_a_run_that_scanned_the_old_message() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new();
+    let script = f.repo.join("scripts/check.sh");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+ids="$(git rev-list main..HEAD | awk '{ printf "%s\"%s\"", (NR > 1 ? "," : ""), $0 }')"
+printf '{"name":"personal identifiers (scripts/scrub-scan.sh)","status":"pass","secs":null,"detail":null,"reach":[%s]}\n' "$ids" >"$JKB_CHECK_PLAN"
+[ "$JKB_CHECK_PLAN_ONLY" = 1 ] && exit 0
+printf '{"name":"personal identifiers (scripts/scrub-scan.sh)","status":"pass","secs":1}\n' >>"$JKB_CHECK_STEPS"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(&f.repo, &["add", "scripts/check.sh"]);
+    git(&f.repo, &["commit", "-qm", "check"]);
+    git(&f.repo, &["switch", "-qc", "feat"]);
+    std::fs::write(f.repo.join("a.txt"), "a\n").unwrap();
+    git(&f.repo, &["add", "a.txt"]);
+    git(&f.repo, &["commit", "-qm", "a"]);
+    let check = ["./scripts/check.sh", "--fast", "--base", "main"];
+    let (code, _, err) = f.check_run(&["--base", "main"], &check);
+    assert_eq!(code, 0, "{err}");
+    let scanned = git(&f.repo, &["rev-parse", "HEAD"]);
+    let scope = f.check_runs()[0]["scope"].clone();
+    assert_eq!(scope[0]["reach"], serde_json::json!([scanned]), "{scope}");
+    assert_eq!(
+        f.check_reuse(&["--base", "main"], &check),
+        0,
+        "the same history"
+    );
+    git(&f.repo, &["commit", "-q", "--amend", "-m", "a, reworded"]);
+    let out = f
+        .jkb()
+        .args(["check", "reuse", "--base", "main", "--"])
+        .args(check)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "a reworded commit: {said}");
+    assert!(
+        said.contains(
+            "the recorded run ran personal identifiers (scripts/scrub-scan.sh) over only"
+        ) && said.contains(&scanned),
+        "{said}"
+    );
+    git(&f.repo, &["reset", "-q", "--hard", &scanned]);
+    assert_eq!(
+        f.check_reuse(&["--base", "main"], &check),
+        0,
+        "the scanned history again"
+    );
+}
+
 /// **A run outlives the harness ticket it started under.** The harness moves a long foreground
 /// call to the background and fires `PostToolUse`, which releases the call's ticket; every fast tier
 /// runs past that point, so a record presented with the ticket at the end was refused ("missing or

@@ -237,11 +237,47 @@ step_shell_syntax() {
 # is published by the history though the tree is clean — with the structural rules and, where the
 # machine has one, the operator's denylist. In both tiers and unscoped: it takes about two seconds, and a value can arrive
 # in any file. It never prints a matched value, so its output can be quoted anywhere.
+#
+# Its reach is the commits it scans, by full id. Reuse is keyed on the tree, and this step reads
+# history the tree does not fix: a reworded commit, or a rebase that keeps the tip's tree, is a new
+# id, so `jkb check reuse` does not let a run that scanned other messages stand in for this one.
+#
+# scrub_from — the commit the step scans the history from: the fast tier's merge-base, the full
+# tier's merge-base with JKB_CHECK_BASE (else main), or nothing when that names no merge-base here.
+# The step and its scope both ask it, so what is scanned and what the plan says was scanned agree.
+scrub_from() {
+    if [ "$mode" = fast ]; then
+        printf '%s\n' "$base_commit"
+    else
+        gate_base "$root" "${JKB_CHECK_BASE:-main}" 2>/dev/null || true
+    fi
+}
+
+#
+# A recorded step's reach holds at most 500 words (jkb-types' MAX_REACH; a run over more is refused
+# at recording), so past that many commits the reach is the one word `<base>..<tip>`, full ids: it
+# covers exactly the same range, and any other asking reach reruns.
+scope_scrub() {
+    local from ids n id
+    from="$(scrub_from)"
+    [ -n "$from" ] || return 0
+    ids="$(_git -C "$root" rev-list "$from..HEAD")"
+    n="$(sed '/^$/d' <<<"$ids" | wc -l | tr -d ' ')"
+    [ "$n" -gt 0 ] || return 0
+    if [ "$n" -gt 500 ]; then
+        gate_reach "$from..$(_git -C "$root" rev-parse HEAD)"
+    else
+        while IFS= read -r id; do
+            [ -z "$id" ] || gate_reach "$id"
+        done <<<"$ids"
+    fi
+    printf 'scans the messages and added lines of %s commit(s) since %s\n' "$n" "${from:0:12}"
+}
+
 step_scrub() {
     local from
-    if [ "$mode" = fast ]; then
-        from="$base_commit"
-    elif ! from="$(gate_base "$root" "${JKB_CHECK_BASE:-main}" 2>/dev/null)"; then
+    from="$(scrub_from)"
+    if [ -z "$from" ]; then
         echo "   the base '${JKB_CHECK_BASE:-main}' names no commit with a merge-base here: commit messages not scanned"
         (cd "$root" && bash ./scripts/scrub-scan.sh --tree)
         return
@@ -622,7 +658,7 @@ step_memory_link() {
 # Every step runs and is reported, whatever an earlier one did; the steps that need the jkb binary
 # say so with --needs, so a failed build makes them failures rather than skips.
 gate_step "shell syntax" step_shell_syntax
-gate_step "personal identifiers (scripts/scrub-scan.sh)" step_scrub
+gate_step --scope scope_scrub "personal identifiers (scripts/scrub-scan.sh)" step_scrub
 gate_step --scope scope_notifier "macos notifier (swift typecheck)" step_notifier
 gate_step "rustfmt (check)" step_fmt
 if [ "$mode" = fast ]; then

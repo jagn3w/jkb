@@ -4084,9 +4084,90 @@ STUB
         || fail "pool builds' priority" "$bad"
 }
 
+# --- 36. the personal-identifier step's reach is the commits it scans ---------------------------
+# `jkb check reuse` is keyed on the tree, and this step reads history the tree does not fix, so its
+# scope names every commit it scans, by full id, as the plan line's reach: a run that scanned other
+# commits (a reworded message, a rebase keeping the tip's tree) then covers nothing here. (a) A
+# plan of the quick tier reaches exactly `rev-list main..HEAD`; (b) a reworded HEAD with the same
+# tree is a different reach; (c) with HEAD at the merge-base there is no reach; (d) the full tier
+# with a base naming no merge-base has no reach and still scans the tree; (e) past jkb-types' MAX_REACH commits
+# the reach is the one word `<base>..<tip>`, so a recording is never refused for its size.
+case36() {
+    local h="$work/home36" r="$work/gate36" plan="$work/g36.plan" bad="" want got before line out
+    local step='{"name":"personal identifiers (scripts/scrub-scan.sh)"'
+    mkdir -p "$h/.cargo" "$work/bin36"
+    printf '%s\n' '#!/bin/sh' 'exit 1' >"$work/bin36/cargo"
+    chmod +x "$work/bin36/cargo"
+    printf 'export PATH="%s:$PATH"\n' "$work/bin36" >"$h/.cargo/env"
+    if ! _plant_gate_repo "$r" >/dev/null 2>&1; then
+        fail "scrub reach: plant" "could not plant a repository under $r"
+        return
+    fi
+    _plan36() {
+        : >"$plan"
+        # shellcheck disable=SC2086
+        (cd "$r" && env -i HOME="$h" PATH="/usr/bin:/bin" JKB_CONTAINER_MARKER="$work/not-a-container" \
+            JKB_CHECK_PLAN="$plan" JKB_CHECK_PLAN_ONLY=1 $2 bash "$r/scripts/check.sh" $1 >/dev/null 2>&1)
+    }
+    # _reach36 — the step's reach from the plan, one id per line, or nothing when it has none.
+    _reach36() {
+        grep -F "$step" "$plan" | sed -n 's/.*"reach":\[\(.*\)\].*/\1/p' | tr ',' '\n' | tr -d '"'
+    }
+    printf 'three\n' >"$r/docs/x.md" && git_q -C "$r" commit -qam second
+    _plan36 "--fast --base main" "" || bad="$bad [(a) plan-only exited $?]"
+    want="$(git -C "$r" rev-list main..HEAD)"
+    got="$(_reach36)"
+    [ "$(wc -l <<<"$want" | tr -d ' ')" = 2 ] || bad="$bad [(a) premise: $(wc -l <<<"$want") commits]"
+    [ -n "$got" ] && [ "$got" = "$want" ] || bad="$bad [(a) reach [$got], wanted [$want]]"
+    line="$(grep -F "$step" "$plan")"
+    case "$line" in
+        *'"status":"pass"'*'"detail":"scans the messages and added lines of 2 commit(s) since '*) ;;
+        *) bad="$bad [(a) the plan line does not say what it scans: $line]" ;;
+    esac
+    before="$got"
+    git_q -C "$r" commit -q --amend -m "second, reworded"
+    _plan36 "--fast --base main" "" || bad="$bad [(b) plan-only exited $?]"
+    got="$(_reach36)"
+    { [ -n "$got" ] && [ "$got" != "$before" ] && [ "$got" = "$(git -C "$r" rev-list main..HEAD)" ]; } \
+        || bad="$bad [(b) a reworded commit left the reach [$got], was [$before]]"
+    # (e) past MAX_REACH commits the reach is the one range word, which only the same range holds;
+    # check.sh's cap is jkb-types' own number.
+    grep -qxF 'pub const MAX_REACH: usize = 500;' "$repo_root/crates/jkb-types/src/check.rs" \
+        || bad="$bad [(e) jkb-types' MAX_REACH is no longer the 500 check.sh's scope_scrub assumes]"
+    local tip tree n=0 mb
+    tip="$(git -C "$r" rev-parse HEAD)" && tree="$(git -C "$r" rev-parse 'HEAD^{tree}')"
+    while [ "$n" -lt 499 ]; do
+        tip="$(git -C "$r" -c user.name=t -c user.email=t@t.invalid commit-tree "$tree" -p "$tip" -m "e$n")" || break
+        n=$((n + 1))
+    done
+    git_q -C "$r" reset -q --soft "$tip"
+    mb="$(git -C "$r" merge-base HEAD main)"
+    _plan36 "--fast --base main" "" || bad="$bad [(e) plan-only exited $?]"
+    got="$(_reach36)"
+    [ "$got" = "$mb..$tip" ] || bad="$bad [(e) 501 commits: reach [$(head -c 200 <<<"$got")], wanted [$mb..$tip]]"
+    grep -qF '"detail":"scans the messages and added lines of 501 commit(s) since ' <<<"$(grep -F "$step" "$plan")" \
+        || bad="$bad [(e) the detail does not count 501 commits]"
+    git_q -C "$r" branch -f main HEAD
+    _plan36 "--fast --base main" "" || bad="$bad [(c) plan-only exited $?]"
+    line="$(grep -F "$step" "$plan")"
+    [ "$line" = "$step"',"status":"pass","secs":null,"detail":null}' ] \
+        || bad="$bad [(c) HEAD at the merge-base: $line]"
+    _plan36 "" "JKB_CHECK_BASE=no-such-ref" || bad="$bad [(d) plan-only exited $?]"
+    line="$(grep -F "$step" "$plan")"
+    [ "$line" = "$step"',"status":"pass","secs":null,"detail":null}' ] \
+        || bad="$bad [(d) full tier, no merge-base: $line]"
+    out="$(cd "$r" && env -i HOME="$h" PATH="/usr/bin:/bin" JKB_CONTAINER_MARKER="$work/not-a-container" \
+        JKB_CHECK_BASE=no-such-ref bash "$r/scripts/check.sh" 2>&1)"
+    grep -qE '^PASS  personal identifiers \(scripts/scrub-scan\.sh\)' <<<"$out" \
+        && grep -qF "names no commit with a merge-base here: commit messages not scanned" <<<"$out" \
+        || bad="$bad [(d) the full tier with no merge-base did not scan the tree alone: $(grep -iE 'personal|scrub|merge-base' <<<"$out" | tr '\n' '|')]"
+    [ -z "$bad" ] && ok "the personal-identifier step's reach is the commits it scans, so a reworded history is a new reach" \
+        || fail "scrub reach: check.sh" "$bad: $(tr '\n' '|' <"$plan" | tail -c 600)"
+}
+
 run_cases case0 case1 case2 case3 case4 case5 case6 case7 case8 case9 case10 case11 case12 case13 case13_budget \
     case13_disks case13_report case13_affinity case13_unguarded case13_manifest case14 \
     case15 case16 case17 case18 case19 case20 case21 case22 case23 case24 case25 case26 case27 case28 case29 \
-    case30 case31 case32 case33 case34 case35
+    case30 case31 case32 case33 case34 case35 case36
 
 finish

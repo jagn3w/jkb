@@ -208,7 +208,7 @@ fn the_implementer_and_reviewer_run_the_fast_pre_review_check() {
     let get = |n: &str| agents.iter().find(|a| a.name == n).unwrap();
     let imp = get("swarm-implementer");
     let rev = get("swarm-reviewer");
-    assert_eq!((imp.version, rev.version), (9, 10));
+    assert_eq!((imp.version, rev.version), (9, 11));
     let t = &imp.def.template;
     let verify = &t[t.find("\n5. ").unwrap()..t.find("\n6. ").unwrap()];
     let checks = &rev.def.template[rev.def.template.find("\n3. ").unwrap()..];
@@ -347,6 +347,98 @@ fn the_packaged_templates_are_what_the_coordinators_fill() {
             "{r} includes the contract"
         );
     }
+}
+
+/// A change is its commits as well as its diff, and a pushed message is published for good, so the
+/// reviewers read the messages of the commits a change adds. The swarm's reviewer has a fourth
+/// check over them, read with two dots (only the branch's own commits); the code-review contract
+/// shows them through `{{messages_block}}`, which the review coordinator fills from the range it
+/// was given (no new var of its own, so `/review` fills it as it always has); and the subagent type
+/// every reviewer starts as says it without a rule of its own. A finding names the commit and the
+/// kind of thing, never the words.
+#[test]
+fn the_reviewers_read_the_commit_messages_a_change_adds() {
+    let agents = packaged().unwrap();
+    let get = |n: &str| agents.iter().find(|a| a.name == n).unwrap();
+    let rev = get("swarm-reviewer");
+    let t = &rev.def.template;
+    let log = "git log --format='commit\n%h%n%B' {{integration}}..{{branch}}`";
+    assert!(t.contains(log), "the setup reads the messages: {t}");
+    assert!(
+        !t.contains("{{integration}}...{{branch}}`, two dots"),
+        "{t}"
+    );
+    let four =
+        &t[t.find("\n4. Commit messages: ").expect("check 4")..t.find("\n\nFILING").unwrap()];
+    for want in [
+        "names\n   nothing outside this repository",
+        "must-fix even when the diff is clean",
+        "a reword of that commit, never a later\n   commit",
+        "never the words",
+        "\"commit <short sha>\"` with no line",
+    ] {
+        assert!(four.contains(want), "check 4: {want} in {four}");
+    }
+    assert!(t.contains("one of the four checks holding"));
+    assert!(t.contains("if all four hold"));
+    assert!(!t.contains("three"), "no count of three is left: {t}");
+
+    let contract = get("review-contract");
+    assert_eq!(contract.version, 3);
+    let c = &contract.def.template;
+    assert!(
+        c.contains("`{{diff_cmd}}`.\n{{messages_block}}\n{{focus_block}}"),
+        "{c}"
+    );
+    assert!(c.contains("When THE MESSAGES is given above"), "{c}");
+    assert!(c.contains("never quoting the words"), "{c}");
+    // A working-tree review leaves it empty, and the contract still renders whole.
+    let filled = render(
+        c,
+        &vars(&[
+            ("repo", "/r"),
+            ("stat_cmd", "git diff --stat HEAD"),
+            ("diff_cmd", "git diff HEAD"),
+            ("messages_block", ""),
+            ("focus_block", ""),
+        ]),
+    )
+    .unwrap();
+    assert!(!filled.contains("{{"), "{filled}");
+
+    // The coordinator passes every var the contract names, messages_block among them, and tells
+    // how to fill it from the range; it takes no messages_block of its own.
+    let coord = get("review-coordinator");
+    assert_eq!(coord.version, 5);
+    let k = &coord.def.template;
+    let cmd = &k[k.find("jkb workflow agent show review-contract").unwrap()..];
+    let cmd = &cmd[..cmd.find("> \"<scratch>").unwrap()];
+    let passed: Vec<String> = cmd
+        .split("--var ")
+        .skip(1)
+        .map(|v| v.split('=').next().unwrap().to_owned())
+        .collect();
+    let mut passed_sorted = passed.clone();
+    passed_sorted.sort();
+    assert_eq!(passed_sorted, placeholders(c).unwrap(), "{cmd}");
+    assert!(
+        !placeholders(k)
+            .unwrap()
+            .contains(&"messages_block".to_owned()),
+        "/review passes the coordinator no messages_block"
+    );
+    assert!(
+        k.contains("git log --format='commit %h%n%B' <base>..<head>")
+            && k.contains("two dots even when the range has three"),
+        "{k}"
+    );
+
+    let sub = get("jkb-reviewer");
+    assert_eq!(sub.version, 3);
+    assert!(sub
+        .def
+        .template
+        .contains("A change is its commits as well as its diff: read the messages of the commits"));
 }
 
 /// The swarm drives the task's workflow: the reviewer files and records its round (so it writes the
