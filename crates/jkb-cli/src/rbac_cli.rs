@@ -2654,13 +2654,6 @@ mod tests {
     fn test_bash() -> &'static (std::path::PathBuf, bool) {
         static FOUND: std::sync::OnceLock<(std::path::PathBuf, bool)> = std::sync::OnceLock::new();
         FOUND.get_or_init(|| {
-            let modern = |bash: &std::path::Path| {
-                std::process::Command::new(bash)
-                    .args(["-c", "[ \"${BASH_VERSINFO[0]}\" -ge 4 ]"])
-                    .env_clear()
-                    .status()
-                    .is_ok_and(|s| s.success())
-            };
             let mut candidates: Vec<std::path::PathBuf> = [
                 "/bin/bash",
                 "/opt/homebrew/bin/bash",
@@ -2673,14 +2666,102 @@ mod tests {
             if let Some(path) = std::env::var_os("PATH") {
                 candidates.extend(std::env::split_paths(&path).map(|d| d.join("bash")));
             }
-            candidates
-                .into_iter()
-                .find(|b| b.is_file() && modern(b))
-                .map_or_else(
-                    || (std::path::PathBuf::from("/bin/bash"), false),
-                    |b| (b, true),
-                )
+            resolve_bash(candidates)
         })
+    }
+
+    /// The first of `candidates` that is a file and reports a major version of 4 or more, with
+    /// `true`; else `/bin/bash` with `false`. The version is what the candidate itself prints for
+    /// `${BASH_VERSINFO[0]}` under an empty environment, parsed as a number, so a candidate that
+    /// fails to run, prints nothing or prints `3` is passed over alike.
+    fn resolve_bash(
+        candidates: impl IntoIterator<Item = std::path::PathBuf>,
+    ) -> (std::path::PathBuf, bool) {
+        let major = |bash: &std::path::Path| -> Option<u32> {
+            let out = std::process::Command::new(bash)
+                .args(["-c", "printf '%s' \"${BASH_VERSINFO[0]}\""])
+                .env_clear()
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()
+        };
+        candidates
+            .into_iter()
+            .find(|b| b.is_file() && major(b).is_some_and(|m| m >= 4))
+            .map_or_else(
+                || (std::path::PathBuf::from("/bin/bash"), false),
+                |b| (b, true),
+            )
+    }
+
+    /// Why bash's run of `cmd` is skipped under `bash` (as [`resolve_bash`] returns it), or `None`
+    /// when it runs. Only a row using bash-4 syntax (`&>>`) is ever skipped, and only without a
+    /// bash 4+.
+    fn bash_skip_reason(cmd: &str, bash: &(std::path::PathBuf, bool)) -> Option<String> {
+        (cmd.contains("&>>") && !bash.1).then(|| {
+            format!(
+                "skipped bash's run of {cmd:?}: no bash 4+ found ({} is older; macOS's /bin/bash is 3.2)",
+                bash.0.display()
+            )
+        })
+    }
+
+    /// A fake `bash` in `dir` that answers the version probe with `major`, as a real bash of that
+    /// version would.
+    fn fake_bash(dir: &std::path::Path, name: &str, major: u32) -> std::path::PathBuf {
+        let fake = dir.join(name);
+        std::fs::write(&fake, format!("#!/bin/sh\nprintf '{major}'\n")).expect("fake bash");
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod fake bash");
+        fake
+    }
+
+    /// The resolver passes over a bash older than 4 and takes the first modern one after it; with
+    /// only old ones it falls back to `/bin/bash` and says so, and then exactly the `&>>` row is
+    /// skipped, with a reason naming the bash. On Linux, where every runner has bash 5, the real
+    /// resolution must find one, so the skip can never quietly become the norm there.
+    #[test]
+    fn the_test_bash_resolver_skips_an_old_bash_and_only_the_bash4_row_without_one() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let old = fake_bash(dir.path(), "bash3", 3);
+        let new = fake_bash(dir.path(), "bash5", 5);
+        let missing = dir.path().join("no-such-bash");
+
+        assert_eq!(
+            resolve_bash([missing.clone(), old.clone(), new.clone()]),
+            (new.clone(), true)
+        );
+        let fallback = resolve_bash([missing, old]);
+        assert_eq!(fallback, (std::path::PathBuf::from("/bin/bash"), false));
+
+        let reason = bash_skip_reason("jkb task &>>out land x", &fallback)
+            .expect("the bash-4 row is skipped without a bash 4+");
+        assert!(
+            reason.contains("&>>") && reason.contains("/bin/bash"),
+            "{reason}"
+        );
+        for runs in [
+            "jkb task &>out land x",
+            "jkb task >>out land x",
+            "jkb task show x",
+        ] {
+            assert_eq!(bash_skip_reason(runs, &fallback), None, "{runs}");
+        }
+        assert_eq!(
+            bash_skip_reason("jkb task &>>out land x", &(new, true)),
+            None
+        );
+
+        if cfg!(target_os = "linux") {
+            assert!(
+                test_bash().1,
+                "no bash 4+ resolved on Linux: {}",
+                test_bash().0.display()
+            );
+        }
     }
 
     /// The words bash passes for a command, and how many times it ran `jkb`. `jkb` is installed as
@@ -2961,13 +3042,11 @@ mod tests {
                 Attestation::Defer,
                 "{cmd:?} may run differently from how it is read, so it is not approved"
             );
-            if cmd.contains("&>>") && !test_bash().1 {
+            if let Some(reason) = bash_skip_reason(cmd, test_bash()) {
                 // Classified above all the same; only bash's own run needs bash 4. The notice is
                 // seen only under `--nocapture` (a passing test's output is discarded); CI's Linux
                 // runners have bash 5, so the run is skipped only on a machine without one.
-                eprintln!(
-                    "skipped bash's run of {cmd:?}: no bash 4+ here (macOS's /bin/bash is 3.2)"
-                );
+                eprintln!("{reason}");
                 continue;
             }
             let (calls, _, _) = bash_argv(cmd, &[], cwd, false);

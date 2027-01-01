@@ -1,15 +1,27 @@
 //! The single-writer actor and the [`Db`] handle.
 //!
-//! `SQLite` allows many readers but only one writer. Rather than juggle locks, all
-//! database access goes through one background thread that owns the write
-//! `Connection` (design D8). Writes within a process are therefore serialized, and no `unsafe`
-//! or lock management is needed.
+//! `SQLite` allows many readers but only one writer. Each [`Db`] handle owns one `Connection` on
+//! one background thread, and every read and write through the handle (and its clones) is a job
+//! on that thread (design D8), so the handle's writes are serialized with no `unsafe` or lock
+//! management. [`Db::reader`] opens a second, `query_only` connection on its own thread, so a long
+//! read need not wait behind the writer; under WAL (`db::configure`) a reader never blocks on a
+//! writer.
 //!
-//! **Across processes they are not**: the `jkb sync --watch` service, `jkb serve` and interactive
-//! commands each have their own writer. Every write transaction is IMMEDIATE (see `write_txn_with`),
-//! so contention surfaces as `SQLITE_BUSY` on `BEGIN`, which the connection's 5 s `busy_timeout`
-//! (`db::configure`) waits out. That timeout is therefore load-bearing: a write held longer than
-//! it by another process fails with `SQLITE_BUSY` rather than waiting.
+//! **That serialization stops at the handle.** The `jkb sync --watch` service, `jkb serve` and
+//! interactive commands are separate processes, each with its own writer connection, and they do
+//! contend: callers can and do see `SQLITE_BUSY`. What jkb controls is where and how long:
+//!
+//! - Every write transaction is `BEGIN IMMEDIATE` (`write_txn_with`), so contention surfaces at
+//!   `BEGIN`, where `SQLite` invokes the busy handler. A deferred transaction that read first would
+//!   meet it at its first write as `SQLITE_BUSY_SNAPSHOT`, which bypasses the busy handler and
+//!   fails at once, whatever the timeout.
+//! - The busy handler is the connection's `PRAGMA busy_timeout = 5000` (`db::configure`, on the
+//!   writer and on every reader). It is **load-bearing**: it is the only wait there is. Nothing in
+//!   this module retries, so a write that finds another process holding the write lock for longer
+//!   than 5 s fails with `SQLITE_BUSY` (as [`Error::Sqlite`]), which `jkb-api` reports as its
+//!   `Busy` error code rather than an internal one. Shortening the timeout, or holding the write
+//!   lock across slow work inside a `write_txn`, turns ordinary cross-process contention into
+//!   failed writes.
 
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
