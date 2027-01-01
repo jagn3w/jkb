@@ -353,7 +353,7 @@ fn new_text_after_a_span_s_last_word_has_a_handle_and_is_approved_by_it() {
     assert!(handle.starts_with("new."), "{handle}");
 
     let base = doc.version.token();
-    let who = || Approver::Claude("coordinator".to_owned());
+    let who = || Approver::Claude("coordinator".to_owned()); // harness-leak: a reviewer kind, not the harness
     let Settled::Now(done) = approve_at(&db, &uid, &base, Some(&handle), who()).unwrap() else {
         panic!("approved nothing");
     };
@@ -364,7 +364,7 @@ fn new_text_after_a_span_s_last_word_has_a_handle_and_is_approved_by_it() {
     let v = views.iter().find(|v| &v.uid == made).unwrap();
     assert_eq!(
         (v.text.as_str(), v.reviewer, v.state),
-        ("Fresh tail.", Reviewer::Claude, SpanState::Approved)
+        ("Fresh tail.", Reviewer::Claude, SpanState::Approved) // harness-leak: a reviewer kind
     );
     // The operator's span is untouched: same words, same reviewer, still approved.
     let op = views.iter().find(|v| v.uid == first).unwrap();
