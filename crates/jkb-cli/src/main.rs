@@ -5673,6 +5673,9 @@ fn report_reap(
                 "kept_branches": r.kept_branches.iter()
                     .map(|(uid, why)| serde_json::json!({ "uid": uid, "reason": why }))
                     .collect::<Vec<_>>(),
+                "registrations_kept": r.registrations_kept.iter()
+                    .map(|(uid, remedy)| serde_json::json!({ "uid": uid, "remedy": remedy }))
+                    .collect::<Vec<_>>(),
                                 "skipped": r.skipped.as_ref().map(|h| serde_json::json!({
                     "lock": jkb_api::removals::SWEEP_LEASE,
                     "holder": h.holder,
@@ -5712,6 +5715,11 @@ fn report_reap(
     // rather than with the holds: the tree DID move, and only the branch survives.
     for (uid, why) in &r.kept_branches {
         println!("kept branch for {uid}: {why}");
+    }
+    // A registration git still holds for a checkout that did go: the tree moved, and only the
+    // registration (and the branch it pins) is left, with the host command that drops it.
+    for (uid, sentence) in &r.registrations_kept {
+        println!("registration kept for {uid}: {sentence}");
     }
     // Held is the normal state when this is run from the session that owns the worktree, so it
     // says what would move it rather than reading as a failure.
