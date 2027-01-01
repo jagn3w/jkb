@@ -470,6 +470,29 @@ test("(d) a card shows one agent, the one on it now or else the claim or the las
   assert.doesNotMatch(text(renderWith(shots(), undefined, { compact: true })), /\+11 earlier/, "compact has no +N");
 });
 
+test("a card title cut to two lines, or one in Compact, has the whole title in its hover card", () => {
+  const long = "Work tab shows current work first and folds away the stale history nobody has moved in days";
+  const f = floor();
+  f.repos[0].lanes[0].stages.building[0].title = long;
+  for (const compact of [false, true]) {
+    const html = renderWith(f, undefined, { compact });
+    const at = html.indexOf('data-task="t1"');
+    const c = html.slice(at, html.indexOf("</button>", at));
+    // The link stays the one control that takes the focus; the title's text inside it is the
+    // explained element (the clamp's box), out of the tab order, described by the whole title.
+    assert.match(
+      c,
+      new RegExp(`<button type="button" class="link floor-card-title"[^>]*><span class="explained floor-card-name" aria-describedby="([^"]+)">${long}<span id="\\1" class="explain-text" hidden="">The full name: ${long}\\.</span></span>$`),
+      compact ? "in Compact" : "in the normal card",
+    );
+    assert.doesNotMatch(c, /floor-card-name"[^>]*tabindex/, "the link takes the focus, not its text");
+  }
+  const sheet = fs.readFileSync(path.join(renderer, "styles", "floor.css"), "utf8");
+  assert.match(sheet, /\.floor-card-name \{[^}]*-webkit-line-clamp: 2;/, "the explained text is what is cut");
+  assert.match(sheet, /\.floor-card\[data-compact\] \.floor-card-name \{[^}]*-webkit-line-clamp: 1;/, "to one line in Compact");
+  assert.doesNotMatch(sheet, /\.floor-card-title \{[^}]*line-clamp/, "the link itself is never the cut");
+});
+
 test("(e) a branch with nothing to bring into trunk says only that, and an unrelated one is retired", () => {
   const read = shotReads().get("jkb");
   const ci = { landings: 96, verified_through: null, red: null };

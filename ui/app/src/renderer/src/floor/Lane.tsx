@@ -112,7 +112,10 @@ export function CardView({
   return (
     <li className="floor-card" data-task={card.uid} data-stage={card.stage} data-compact={compact || undefined}>
       <button type="button" className="link floor-card-title" onClick={() => onOpen(card.uid)} data-morph={card.uid}>
-        {card.title}
+        {/* Cut to two lines (one in Compact); the whole title on hover, as the board's rows do. */}
+        <Explained text={EXPLAIN.full.name(card.title)} focusable={false} className="floor-card-name">
+          {card.title}
+        </Explained>
       </button>
       {(age !== undefined || card.why_here !== null) && (
         <span className="floor-card-meta muted">

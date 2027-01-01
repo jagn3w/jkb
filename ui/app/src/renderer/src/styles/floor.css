@@ -140,11 +140,17 @@
 .floor-card-title {
   text-align: left;
   font-size: var(--text-sm);
+  min-width: 0;
+}
+
+/* The title's text, cut to two lines; it is the explained element, so its hover has the whole title. */
+.floor-card-name {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   line-clamp: 2;
   overflow: hidden;
+  white-space: normal;
 }
 
 /* A flag on a card whose bookkeeping drifted, with the action that settles it. */
@@ -180,10 +186,13 @@
 }
 
 .floor-card[data-compact] .floor-card-title {
-  -webkit-line-clamp: 1;
-  line-clamp: 1;
   flex: 1 1 8rem;
   min-width: 0;
+}
+
+.floor-card[data-compact] .floor-card-name {
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
 }
 
 .floor-card-meta {
