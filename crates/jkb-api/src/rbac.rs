@@ -3407,8 +3407,8 @@ pub struct WorkflowView {
     pub matrix: String,
     /// The history, oldest first: `at event from->to by actor (reason)`.
     pub history: Vec<String>,
-    /// Why only the operator may approve or send back the task's design, whatever its strategy lets
-    /// the coordinator do ([`jkb_core::workflow::store::Current::operator_only`]); empty when the
+    /// Why only the operator may approve the task's design, whatever its strategy lets the
+    /// coordinator do ([`jkb_core::workflow::store::Current::operator_only`]); empty when the
     /// strategy decides alone, and from a daemon that predates it.
     #[serde(default)]
     pub operator_only: Vec<OperatorKind>,

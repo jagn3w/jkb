@@ -330,7 +330,7 @@ pub struct Hold {
     /// How many review rounds are recorded for it. Absent when none, and from an older daemon.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub review_rounds: usize,
-    /// Why only the operator may approve or send back its design, while it waits in `design_review`
+    /// Why only the operator may approve its design, while it waits in `design_review`
     /// ([`wf::Current::operator_only`]: declared kinds, `undeclared`, a derived `reversal`, `revisit`):
     /// the kind names, in [`crate::workflow::decisions::Reason`] order (security, cost, reversal, flagged,
     /// revisit, undeclared). Empty in any other phase, when the strategy decides alone, and from an

@@ -556,7 +556,7 @@ pub fn workflow(b: &dyn Backend, cmd: WorkflowCmd, json_out: bool) -> Result<()>
                     println!("you may:   {}", w.may_fire.join(", "));
                 }
                 if !w.operator_only.is_empty() {
-                    println!("only the operator may approve or send back its design:");
+                    println!("only the operator may approve its design:");
                     for k in &w.operator_only {
                         println!("  {}: {}", k.kind, k.describe);
                     }

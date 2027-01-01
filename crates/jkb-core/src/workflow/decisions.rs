@@ -1,5 +1,7 @@
 //! Operator-only design kinds: the decisions a design may touch that only the operator approves,
-//! whatever the task's strategy lets the coordinator do.
+//! whatever the task's strategy lets the coordinator do. The coordinator may still send such a
+//! design back for revision, with a written reason; its send-back carries the kinds forward, so
+//! the revised design waits for the operator again.
 //!
 //! A designer declares the kinds its design touches when it submits (`submit_design --decisions`),
 //! and anyone acting on the workflow may add one later ([`super::store::declare`]). Both are rows of
@@ -219,12 +221,14 @@ pub fn is_operator_decision(row: &WorkflowRow) -> bool {
     is_design_decision(row) && is_operator_role(&row.role)
 }
 
-/// **The one rule**: why only the operator may approve or send back the design `history` belongs
-/// to, sorted and each once. Empty when the strategy decides alone.
+/// **The one rule**: why only the operator may approve the design `history` belongs to, sorted and
+/// each once. Empty when the strategy decides alone.
 ///
 /// * The **window** is the rows after the newest operator decision (all rows when there is none).
 /// * **Declared** kinds are the union of the `decisions` of every row in the window, so a kind
-///   sticks until the operator decides, and a resubmission declaring `none` cannot launder it.
+///   sticks until the operator decides, and a resubmission declaring `none` cannot launder it. A
+///   coordinator's send-back records the kinds this returned as its own `decisions`
+///   ([`super::store::fire`]), so an `undeclared` or derived `reversal` kind sticks the same way.
 /// * **Undeclared**: the row in the window that last *entered* `design_review` declared nothing (a
 ///   submission without `--decisions`, an override, a row written before declarations existed).
 /// * **Reversal** is also derived: the newest design decision in the whole history, whoever made it,
@@ -277,8 +281,8 @@ pub fn derived_reversal(history: &[WorkflowRow]) -> Option<&WorkflowRow> {
     (reopened || rejected).then_some(decision)
 }
 
-/// The refusal a non-operator's `approve_design` / `reject_design` meets on a design with `reasons`
-/// ([`operator_only`] over `history`), naming every kind.
+/// The refusal a non-operator's `approve_design` meets on a design with `reasons` ([`operator_only`]
+/// over `history`), naming every kind and saying the design may still be sent back.
 #[must_use]
 pub fn refusal(history: &[WorkflowRow], reasons: &[Reason]) -> String {
     let clauses: Vec<String> = reasons
@@ -298,8 +302,9 @@ pub fn refusal(history: &[WorkflowRow], reasons: &[Reason]) -> String {
         })
         .collect();
     format!(
-        "only the operator may approve or send back this design, whatever this task's strategy lets \
-         the coordinator do: {}",
+        "only the operator may approve this design, whatever this task's strategy lets the \
+         coordinator do: {}; the coordinator may still send it back for revision (`reject_design \
+         --reason …`)",
         clauses.join("; ")
     )
 }

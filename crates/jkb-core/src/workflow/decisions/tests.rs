@@ -191,3 +191,26 @@ fn a_declaration_parses_strictly() {
     assert!(p(&["revisit"]).is_err());
     assert!(p(&[]).is_err());
 }
+
+#[test]
+fn a_send_back_row_carrying_kinds_keeps_them_until_the_operator_decides() {
+    let h = H::default()
+        .submit(None)
+        .row(
+            "reject_design",
+            "design_review",
+            "design",
+            "coordinator",
+            Some(&["undeclared"]),
+        )
+        .submit(Some(&[]));
+    assert_eq!(h.only(), vec![Reason::Undeclared]);
+    // Without the carried kind the resubmission would launder it.
+    assert!(H::default()
+        .submit(None)
+        .reject("coordinator")
+        .submit(Some(&[]))
+        .only()
+        .is_empty());
+    assert!(h.approve("operator").only().is_empty());
+}

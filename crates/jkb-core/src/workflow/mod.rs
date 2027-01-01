@@ -293,7 +293,7 @@ pub struct MoveOption {
     pub event: WorkflowEvent,
     /// The phase it goes to.
     pub to: Phase,
-    /// Whether it must carry a written reason ([`WorkflowEvent::needs_reason`]).
+    /// Whether it must carry a written reason from this caller ([`store::Current::needs_reason`]).
     pub needs_reason: bool,
     /// Whether the caller's roles may fire it under the task's strategy.
     pub allowed: bool,
@@ -331,7 +331,7 @@ pub fn moves(current: &store::Current, roles: &[crate::roles::Role]) -> Vec<Move
             MoveOption {
                 event,
                 to,
-                needs_reason: event.needs_reason(),
+                needs_reason: current.needs_reason(roles, event),
                 allowed,
                 refusal,
             }

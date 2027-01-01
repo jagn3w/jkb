@@ -429,27 +429,28 @@ fn revisit_before_building_returns_the_design_to_the_operator() {
     assert_eq!(last.reason.as_deref(), Some("look again"));
     assert_eq!(last.decisions, Some(vec!["revisit".to_owned()]));
     assert_eq!(cur.operator_only(), vec![Reason::Revisit]);
-    // The coordinator cannot approve it again, nor send it back; the operator can.
-    for event in [WorkflowEvent::ApproveDesign, WorkflowEvent::RejectDesign] {
-        let Moved::Refused(why) = db
-            .write_txn("test", move |c, m| {
-                fire(
-                    c,
-                    m,
-                    a,
-                    event,
-                    &coordinator_session(SESSION),
-                    None,
-                    None,
-                    None,
-                )
-            })
-            .unwrap()
-        else {
-            panic!()
-        };
-        assert!(why.contains("asked to see this design again"), "{why}");
-    }
+    // The coordinator cannot approve it again; the operator can. The coordinator may still send it
+    // back, but only with a reason the operator reads.
+    let fire_coord = |event, reason: Option<&'static str>| {
+        db.write_txn("test", move |c, m| {
+            fire(
+                c,
+                m,
+                a,
+                event,
+                &coordinator_session(SESSION),
+                reason,
+                None,
+                None,
+            )
+        })
+    };
+    let Moved::Refused(why) = fire_coord(WorkflowEvent::ApproveDesign, None).unwrap() else {
+        panic!()
+    };
+    assert!(why.contains("asked to see this design again"), "{why}");
+    let e = fire_coord(WorkflowEvent::RejectDesign, None).unwrap_err();
+    assert!(e.to_string().contains("--reason"), "{e}");
     approve(&db, a, Actor::operator());
     // A revisit of an approval that is no longer the newest is refused as stale.
     let e = db
