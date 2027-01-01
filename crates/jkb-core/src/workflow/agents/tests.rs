@@ -2573,11 +2573,13 @@ fn a_record_edit_goes_to_a_designer_never_the_implementer() {
     }
 }
 
-/// The coordinator files each `RECORD` line as a record task under a sprint whose design admits a
-/// designer, and starts one; the designer writes the edit into the design as PROPOSED changes held
-/// to its task, and the coordinator files their approve lines for the operator.
+/// The coordinator files each `RECORD` line as a record task under the found-in task's sprint (or
+/// triage), grants it the line's design with `jkb design grant-record` (the grant, not the sprint or
+/// the tag, admits its designer), and starts one; the designer writes the edit into the design as
+/// PROPOSED changes, replacing approved words where it must, and the coordinator files their approve
+/// lines for the operator.
 #[test]
-fn a_record_task_is_filed_where_a_designer_may_write_it() {
+fn a_record_task_is_granted_its_design_and_given_a_designer() {
     let coord = packaged_template("swarm-coordinator");
     let at = |s: &str| coord.find(s).unwrap_or_else(|| panic!("{s}"));
     assert!(at("FILING FOLLOW-UPS\n") < at("FILING RECORD EDITS\n"));
@@ -2588,22 +2590,47 @@ fn a_record_task_is_filed_where_a_designer_may_write_it() {
         .expect("the swarm coordinator has a FILING RECORD EDITS section");
     for needle in [
         "never a FOLLOW-UP",
-        "(a) the sprint the line names",
-        "if `jkb design milestone ls` lists it for the line's design or for",
-        "a design that one is nested under",
-        "the `under <parent>` that `jkb design ls` prints for it",
-        "(b) otherwise the found-in task's own sprint",
+        "under the found-in task's own sprint",
         "place.step.uid",
-        "(c) otherwise the repository's triage sprint, `step:inbox@",
+        "the repository's triage sprint, `step:inbox@",
+        "Where it is filed does not decide its design: a grant does.",
+        "The tag admits no",
+        "Only a caller held to no task may grant",
+        "record edits jkb refused a",
         "gets NO designer",
-        "record edits needing a sprint of <design>",
         "start `swarm-designer` with subagent type `jkb-designer`",
         "designer budget",
     ] {
         assert!(section.contains(needle), "FILING RECORD EDITS: {needle}");
     }
+    // The sprint walk is gone: placement no longer decides the design.
+    for gone in [
+        "(a) the sprint",
+        "(b) otherwise",
+        "(c) otherwise",
+        "needing a sprint",
+    ] {
+        assert!(
+            !section.contains(gone),
+            "FILING RECORD EDITS still has: {gone}"
+        );
+        assert!(!coord.contains(gone), "swarm-coordinator still has: {gone}");
+    }
+    // The grant is its own line, after the filing and before the claim that starts a designer.
+    let lines = logical_lines(section);
+    let grants: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("jkb design grant-record"))
+        .collect();
+    assert_eq!(grants.len(), 1, "{grants:?}");
+    assert_eq!(
+        grants[0].trim(),
+        "jkb design grant-record <design uid> --task <new uid>"
+    );
     let pos = |s: &str| section.find(s).unwrap_or_else(|| panic!("{s}"));
-    assert!(pos("(a) the sprint") < pos("(b) otherwise") && pos("(b) otherwise") < pos("(c)"));
+    assert!(pos("jkb task add") < pos("jkb design grant-record"));
+    assert!(pos("jkb design grant-record") < pos("claim it, tag it"));
+    assert!(coord[at("\nREPORT\n")..].contains("the record edits jkb"));
     let filings: Vec<String> = logical_lines(section)
         .into_iter()
         .filter(|l| l.contains("jkb task add"))
@@ -2637,6 +2664,8 @@ fn a_record_task_is_filed_where_a_designer_may_write_it() {
         "jkb design edit <design> --task {{task_uid}} --base <v> --insert-after",
         "jkb design edit <design> --task {{task_uid}} --base <v> --find",
         "\"Remove on approval:\"",
+        "jkb lets you replace or remove any approved words of the design your task records, and words",
+        "(\"insert beside it instead\": another task's",
         "`jkb design approve <design> --base <v> --change <n>`",
         "`Record edits:`",
         "never says the implementer files it",

@@ -1105,6 +1105,30 @@ pub(crate) fn run(ops: &Ops<'_>, cmd: DesignCmd, global: bool) -> Result<()> {
             },
         ),
         DesignCmd::Source { uid, paths } => crate::design_export::source(ops, uid, &paths),
+        DesignCmd::GrantRecord { design, task } => {
+            let (design, task, granted) =
+                match ops.call(Request::DesignGrantRecord { design, task })? {
+                    Response::RecordGranted {
+                        design,
+                        task,
+                        granted,
+                    } => (design, task, granted),
+                    other => return unexpected("design.grant_record", &other),
+                };
+            if ops.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({ "design": design, "task": task, "granted": granted })
+                    )?
+                );
+            } else if granted {
+                println!("granted {design} to {task}");
+            } else {
+                println!("already granted {design} to {task}");
+            }
+            Ok(())
+        }
         DesignCmd::History { uid, off } => {
             let design = match ops.call(Request::DesignHistory { uid, history: !off })? {
                 Response::DesignMeta { design } => design,

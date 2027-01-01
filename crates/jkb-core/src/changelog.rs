@@ -762,6 +762,7 @@ mod tests {
         crate::exec::chain::EXEC_CHAINS,
         crate::assignments::TASK_ASSIGNMENTS,
         crate::autonomy::CLAUDE_SESSION_AUTONOMY,
+        crate::design::DESIGN_RECORD_GRANTS,
     ];
 
     /// Every entity a writer can name round-trips through the stored string form, which is what

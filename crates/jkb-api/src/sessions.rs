@@ -79,6 +79,10 @@ pub struct TaskState {
     /// landing: nothing is then reported already landed. Boxed: `TaskState` rides in `Response`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed: Option<Box<LiveLanding>>,
+    /// The designs granted to it as record edits (`design.grant_record`), by uid: what its designer
+    /// may write though they are not its sprint's. Absent when none, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub record_grants: Vec<String>,
 }
 
 /// Where a task's work landed, as far as its history says.
@@ -150,6 +154,7 @@ pub fn facts(
             )
             .map(Box::new),
         start_refusal: state_refusal(&observed, TaskEvent::Start),
+        record_grants: jkb_core::design::record_grant::grants_of(conn, id)?,
     })
 }
 

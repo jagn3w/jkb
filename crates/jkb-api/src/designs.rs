@@ -733,6 +733,25 @@ pub fn set_history(
     Ok(design::row(conn, uid)?.into())
 }
 
+/// `design.grant_record`: grant task `task` a record edit of design `design`
+/// ([`design::record_grant::grant`]). `true` when the grant was written, `false` when the task
+/// already held it.
+///
+/// # Errors
+/// The engine's refusal: an unknown design or task, a retired or history design, or one of another
+/// repository than the task's.
+pub fn grant_record(
+    conn: &Connection,
+    meta: &WriteMeta,
+    design: &str,
+    task: &str,
+) -> Result<bool, ApiError> {
+    Ok(
+        design::record_grant::grant(conn, meta, task, design)?
+            == design::record_grant::Granted::New,
+    )
+}
+
 /// `design.sources`: record files a design was made from.
 ///
 /// # Errors

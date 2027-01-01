@@ -2484,6 +2484,7 @@ mod tests {
                 open_subtasks: false,
                 writable: true,
                 landed: None,
+                record_grants: Vec::new(),
             };
         let e = super::refuse_unstartable("task:t", &state("needs_review", false, Some("no")))
             .unwrap_err();

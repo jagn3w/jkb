@@ -98,9 +98,9 @@ pub fn nest(
     let child = design_id(conn, uid)?;
     let parent = design_id(conn, under)?;
     // A held author restructures only its task's designs: the one it moves and the one it moves it
-    // under.
-    authorship::hold_design(&crate::Conn::of(conn, meta), child, author)?;
-    authorship::hold_design(&crate::Conn::of(conn, meta), parent, author)?;
+    // under — by placement, never by a record-edit grant, which admits a design's text alone.
+    authorship::hold_structure(&crate::Conn::of(conn, meta), child, author)?;
+    authorship::hold_structure(&crate::Conn::of(conn, meta), parent, author)?;
     if child == parent {
         return Err(invalid(format!(
             "design {uid} cannot be nested under itself"
@@ -364,7 +364,8 @@ pub fn split(
         )));
     }
     let id = design_id(conn, uid)?;
-    authorship::hold_design(&crate::Conn::of(conn, meta), id, author)?;
+    // A split restructures: held, as a nest is, to the task's designs by placement.
+    authorship::hold_structure(&crate::Conn::of(conn, meta), id, author)?;
     let base = Version::parse(base)?;
     let (now, version) = load(conn, id)?;
     if base != version {

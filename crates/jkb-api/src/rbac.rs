@@ -197,7 +197,8 @@ impl OpPermission {
             Self::Design => {
                 "Write design documents: create, move, split, edit and stage them and their parts, \
                  apply changes, reply to threads, and record plans, prompts, targets, history flags and sources; \
-                 propose a work queue's order."
+                 grant a task a record edit of a design, when held to no task; propose a work queue's \
+                 order."
             }
             Self::DesignApprove => "Approve a part of a design, when it names this reviewer.",
             Self::Grant => "Hand out and revoke role grants, of the roles it may grant.",
@@ -564,6 +565,9 @@ impl Request {
             | Self::DesignPromptRecord { .. }
             | Self::DesignTarget { .. }
             | Self::DesignHistory { .. }
+            // Granting a record edit: any `design` holder may, but its target is shared (below),
+            // so only one held to no task — the coordinator's session or the operator — ever does.
+            | Self::DesignGrantRecord { .. }
             | Self::QueuePropose { .. }
             | Self::DesignSources { .. } => OpPermission::Design,
             Self::DesignApprove { .. }
@@ -836,6 +840,7 @@ impl Request {
             | Self::DesignPromptRecord { .. }
             | Self::DesignTarget { .. }
             | Self::DesignHistory { .. }
+            | Self::DesignGrantRecord { .. }
             | Self::DesignSources { .. }
             | Self::DesignApprove { .. }
             | Self::DesignApproveChange { .. }
@@ -1070,6 +1075,9 @@ impl Request {
             | Self::DesignTarget { .. }
             | Self::DesignHistory { .. }
             | Self::DesignSources { .. }
+            // A record edit's grant widens what a task's designer may write, so no principal held
+            // to a task grants one — to its own task or any other.
+            | Self::DesignGrantRecord { .. }
             | Self::DesignCompact { .. }
             | Self::DesignRetire { .. }
             | Self::DesignRestore { .. }

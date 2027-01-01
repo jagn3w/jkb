@@ -3843,10 +3843,13 @@ mod tests {
     /// state (V069), like the vector it describes — the GC trigger deletes that vector with the item, so
     /// a restored item has neither and is pending. `task_assignments` (V050): a send was a request
     /// to a session at one moment, already delivered; restoring the task does not send it again, so
-    /// a restored task is unsent and the operator sends it anew.
-    const CASCADE_NOT_RESTORED: [&str; 10] = [
+    /// a restored task is unsent and the operator sends it anew. `design_record_grants`: a grant
+    /// widens what a task's designer may write, so, like a role grant scoped to a removed item, it
+    /// is not revived with the task: whoever granted it grants it again.
+    const CASCADE_NOT_RESTORED: [&str; 11] = [
         "task_transitions",
         "task_assignments",
+        "design_record_grants",
         "vector_provenance",
         "design_updates",
         "design_snapshots",

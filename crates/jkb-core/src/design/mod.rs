@@ -22,12 +22,21 @@
 //! text against them. STAGED (a `stages` edge to a plan step) and IMPLEMENTED (every staged step has
 //! tasks, all `done`) are read from the graph, never stored.
 
+// The design extension's own migration sequence, recorded in its own history table. It is
+// machine-generated, so the pedantic lints are relaxed for just this module (as `migrate.rs` does).
+#[allow(clippy::pedantic)]
+mod embedded {
+    refinery::embed_migrations!("src/design/migrations");
+}
+
 /// Designs as an extension: the CRDT update log and its compaction, export targets, sources,
-/// flagged history, self-approvals and authorship.
+/// flagged history, self-approvals, authorship and record-edit grants.
 pub static EXTENSION: crate::extension::Extension = crate::extension::Extension {
     name: "design",
     requires: &[&crate::mq::EXTENSION],
-    migrations: None,
+    migrations: Some(crate::extension::Migrations {
+        runner: embedded::migrations::runner,
+    }),
     tables: &[
         crate::extension::TableSpec::new("design_updates"),
         crate::extension::TableSpec::new("design_snapshots"),
@@ -36,6 +45,7 @@ pub static EXTENSION: crate::extension::Extension = crate::extension::Extension 
         crate::extension::TableSpec::new("design_history"),
         crate::extension::TableSpec::new("design_self_approvals"),
         crate::extension::TableSpec::new("design_authorship"),
+        crate::extension::TableSpec::new("design_record_grants"),
     ],
     retired: &[],
     entities: &[
@@ -45,6 +55,7 @@ pub static EXTENSION: crate::extension::Extension = crate::extension::Extension 
         &DESIGN_SOURCES_SPEC,
         &DESIGN_HISTORY_SPEC,
         &DESIGN_SELF_APPROVALS_SPEC,
+        &DESIGN_RECORD_GRANTS_SPEC,
     ],
     kinds: &KINDS,
     predicates: &[],
@@ -127,6 +138,18 @@ pub static DESIGN_SELF_APPROVALS_SPEC: crate::changelog::EntitySpec =
     };
 /// [`DESIGN_SELF_APPROVALS_SPEC`]'s entity.
 pub const DESIGN_SELF_APPROVALS: Entity = Entity::new(&DESIGN_SELF_APPROVALS_SPEC);
+
+/// A record edit's grant ([`record_grant`]), keyed by the row's rowid: written by an insert, which
+/// `jkb undo` reverts by deleting the row. Nothing updates or deletes one.
+pub static DESIGN_RECORD_GRANTS_SPEC: crate::changelog::EntitySpec = crate::changelog::EntitySpec {
+    table: "design_record_grants",
+    insert_inverse: crate::changelog::InsertInverse::DeleteRow,
+    inverses: &[],
+    selection: crate::changelog::Selection::Work,
+    bookkeeping: &[],
+};
+/// [`DESIGN_RECORD_GRANTS_SPEC`]'s entity.
+pub const DESIGN_RECORD_GRANTS: Entity = Entity::new(&DESIGN_RECORD_GRANTS_SPEC);
 
 /// A design update reverted by appending a **new** row that reverts it, deleting nothing (design
 /// D53.4): every peer that merged the row still holds it, so deleting one would make the table
@@ -233,6 +256,7 @@ pub mod export;
 pub mod lookup;
 pub mod prompts;
 pub mod pushback;
+pub mod record_grant;
 pub mod self_approval;
 pub mod threads;
 pub mod tree;
@@ -4180,3 +4204,6 @@ mod pushback_tests;
 
 #[cfg(test)]
 mod authorship_tests;
+
+#[cfg(test)]
+mod record_grant_tests;

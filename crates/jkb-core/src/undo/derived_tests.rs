@@ -131,6 +131,13 @@ const LEGACY: &[&str] = &[
     "design_history release - work",
     "design_history reclaim - work",
     "design_history undo - work",
+    "design_record_grants insert DeleteRow work",
+    "design_record_grants update - work",
+    "design_record_grants delete - work",
+    "design_record_grants claim - work",
+    "design_record_grants release - work",
+    "design_record_grants reclaim - work",
+    "design_record_grants undo - work",
     "exec_requests insert - work",
     "exec_requests update - work",
     "exec_requests delete - work",
@@ -239,6 +246,7 @@ const LEGACY: &[&str] = &[
     "design_doc_targets insert_inverse DeleteRow",
     "design_sources insert_inverse DeleteRow",
     "design_history insert_inverse DeleteRow",
+    "design_record_grants insert_inverse DeleteRow",
     "exec_requests insert_inverse Irreversible",
     "exec_chains insert_inverse Irreversible",
     "claude_session_strategies insert_inverse DeleteRow",
@@ -315,7 +323,8 @@ fn the_derived_undo_policy_equals_the_legacy_lists() {
 }
 
 /// The registry lists exactly the 28 tables the legacy entity list named — none lost in the move
-/// to per-extension specs, none gained — and the one entity added since (`branch_history`).
+/// to per-extension specs, none gained — and the entities added since (`branch_history`,
+/// `design_record_grants`).
 #[test]
 fn the_registry_lists_exactly_the_legacy_entities() {
     let registry = crate::in_tree_registry().unwrap();
@@ -329,5 +338,5 @@ fn the_registry_lists_exactly_the_legacy_entities() {
         .collect();
     legacy.sort_unstable();
     assert_eq!(listed, legacy);
-    assert_eq!(listed.len(), 29);
+    assert_eq!(listed.len(), 30);
 }

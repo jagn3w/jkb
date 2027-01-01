@@ -474,15 +474,16 @@ fn open_err(path: &Path, extensions: &[&'static Extension]) -> String {
 fn a_database_holding_an_extensions_rows_is_refused_without_it_and_opens_with_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("jkb.db");
-    // Built with `design` alone: an extension with a migration sequence of its own (`sessions`)
-    // leaves its history behind, and a history refuses an open without its extension.
-    let design = crate::extension::Registry::new(&[&crate::design::EXTENSION]).unwrap();
-    drop(crate::db::open(&path, &design).unwrap());
+    // Built by the kernel alone: `design` has a migration sequence of its own, and its history
+    // would refuse an open without it before its rows do. The frozen legacy sequence made
+    // `design_updates`, so a row can be in it all the same.
+    let kernel = crate::extension::Registry::new(&[]).unwrap();
+    drop(crate::db::open(&path, &kernel).unwrap());
 
     // Empty, its tables are no one's concern: the kernel alone opens it.
     drop(Db::open_with(&path, &[], &[]).unwrap());
 
-    let conn = crate::db::open(&path, &design).unwrap();
+    let conn = crate::db::open(&path, &kernel).unwrap();
     let mut seeder = Seeder::default();
     seeder.seed(&conn, "design_updates", &|_| true);
     drop(conn);

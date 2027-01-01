@@ -576,6 +576,11 @@ pub struct TaskDetail {
     /// older daemon's answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<jkb_core::message_board::TopicSummary>,
+    /// The designs granted to it as record edits (`design.grant_record`), by uid, in grant order:
+    /// what its designer may write though they are not its sprint's. Absent when none, and from an
+    /// older daemon's answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub record_grants: Vec<String>,
 }
 
 fn not_found(what: impl Into<String>) -> ApiError {
@@ -1427,6 +1432,7 @@ pub fn task_show(
         findings: Vec::new(),
         found_in: Vec::new(),
         board: jkb_core::message_board::task_summary(conn, id)?,
+        record_grants: jkb_core::design::record_grant::grants_of(conn, id)?,
     };
     // The task itself is not charged: it is what was asked for, and charging a large body marked the
     // answer cut when no subtask had been dropped at all.
@@ -1560,6 +1566,7 @@ mod tests {
             findings: Vec::new(),
             found_in: Vec::new(),
             board: None,
+            record_grants: Vec::new(),
         };
         let sent = serde_json::to_value(&detail).unwrap();
         assert!(sent.get("place").is_none(), "{sent}");

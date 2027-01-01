@@ -149,6 +149,10 @@ impl crate::design::authorship::TaskPassage for Provider {
         crate::roles::in_scope(conn, scope, target)
     }
 
+    fn repo_of_task(&self, conn: &crate::Conn<'_>, task: ItemId) -> Result<Option<String>> {
+        crate::plan::repo_of_task(conn, task)
+    }
+
     fn self_approval(
         &self,
         conn: &crate::Conn<'_>,

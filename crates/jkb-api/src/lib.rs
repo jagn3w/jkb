@@ -1748,6 +1748,16 @@ pub enum Request {
         /// `true` to flag it, `false` to clear the flag.
         history: bool,
     },
+    /// Grant a task a record edit of one design ([`designs::grant_record`]): the task's held
+    /// designer may then write that design and replace its approved words, as pending changes the
+    /// span's reviewer settles. Shared, so a principal held to a task never grants one.
+    #[serde(rename = "design.grant_record")]
+    DesignGrantRecord {
+        /// The design.
+        design: String,
+        /// The task.
+        task: String,
+    },
     /// Record files a design was made from ([`designs::add_sources`]).
     #[serde(rename = "design.sources")]
     DesignSources {
@@ -3288,6 +3298,7 @@ impl Request {
         "design.export",
         "design.target",
         "design.history",
+        "design.grant_record",
         "design.sources",
         "design.state",
         "design.spans",
@@ -3491,6 +3502,7 @@ impl Request {
             Self::DesignExport { .. } => "design.export",
             Self::DesignTarget { .. } => "design.target",
             Self::DesignHistory { .. } => "design.history",
+            Self::DesignGrantRecord { .. } => "design.grant_record",
             Self::DesignSources { .. } => "design.sources",
             Self::DesignState { .. } => "design.state",
             Self::DesignSpans { .. } => "design.spans",
@@ -3891,6 +3903,7 @@ impl Request {
             | Self::DesignPromptRecord { .. }
             | Self::DesignTarget { .. }
             | Self::DesignHistory { .. }
+            | Self::DesignGrantRecord { .. }
             | Self::DesignSources { .. }
             | Self::DesignCompact { .. }
             | Self::DesignRetire { .. }
@@ -4827,6 +4840,15 @@ pub enum Response {
         /// What it made.
         split: designs::Split,
     },
+    /// A `design.grant_record`.
+    RecordGranted {
+        /// The design.
+        design: String,
+        /// The task.
+        task: String,
+        /// `false` when the task already held the grant: nothing was written.
+        granted: bool,
+    },
     /// A `design.target`, `design.history`, `design.sources` or `design.move`: the design after it.
     DesignMeta {
         /// The design.
@@ -5187,6 +5209,7 @@ impl Response {
             | Self::DesignSplit { .. }
             | Self::DesignExports { .. }
             | Self::DesignMeta { .. }
+            | Self::RecordGranted { .. }
             | Self::DesignText { .. }
             | Self::DesignUpdate { .. }
             | Self::DesignSpans { .. }
@@ -5420,6 +5443,7 @@ impl Response {
             | Self::Designs { .. }
             | Self::DesignExports { .. }
             | Self::DesignMeta { .. }
+            | Self::RecordGranted { .. }
             | Self::DesignText { .. }
             | Self::DesignUpdate { .. }
             | Self::DesignSpans { .. }
@@ -8222,6 +8246,16 @@ impl LocalBackend {
                 design: db
                     .write_txn_with(actor, move |c, m| designs::set_history(c, m, &uid, history))?,
             },
+            Request::DesignGrantRecord { design, task } => {
+                let (d, t) = (design.clone(), task.clone());
+                let granted =
+                    db.write_txn_with(actor, move |c, m| designs::grant_record(c, m, &d, &t))?;
+                Response::RecordGranted {
+                    design,
+                    task,
+                    granted,
+                }
+            }
             Request::DesignSources { uid, sources } => Response::DesignMeta {
                 design: db
                     .write_txn_with(actor, move |c, m| designs::add_sources(c, m, &uid, sources))?,

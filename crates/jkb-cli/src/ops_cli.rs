@@ -1286,6 +1286,8 @@ fn task_json(task: &TaskDetail) -> serde_json::Value {
         "found_in": task.found_in,
         // Additive: its message-board topic, summarized; null when it has none.
         "board": task.board,
+        // Additive: the designs granted to it as record edits, by uid.
+        "record_grants": task.record_grants,
     })
 }
 
@@ -1367,6 +1369,9 @@ fn print_task(task: &TaskDetail, truncated: bool, json: bool) -> Result<()> {
     }
     for line in place_lines(task.place.as_ref()) {
         println!("{line}");
+    }
+    for design in &task.record_grants {
+        println!("record edit: {design}");
     }
     if let Some(board) = &task.board {
         println!("board:     {}", board.line());
@@ -1557,6 +1562,7 @@ mod tests {
                         findings: Vec::new(),
                         found_in: Vec::new(),
                         board: None,
+                        record_grants: Vec::new(),
                     }),
                     truncated: true,
                 },

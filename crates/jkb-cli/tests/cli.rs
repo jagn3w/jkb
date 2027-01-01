@@ -8434,3 +8434,57 @@ fn suggest_sprint_names_the_milestone_to_extend_when_every_match_is_full() {
             "jkb design milestone split {full}"
         )));
 }
+
+/// `jkb design grant-record` grants a task a record edit of one design, says so once (a second grant
+/// is `already granted`), and `jkb task show` lists it as `record edit:` beside the tag it sets.
+#[test]
+fn a_record_edit_is_granted_through_the_cli_and_task_show_lists_it() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = jkb(&db).arg("--json").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let step = a_step(&db);
+    let task = json(&["task", "add", "Record the rule", "--under", &step])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let recorded = json(&["design", "create", "Recorded", "--repo", "t"])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    jkb(&db)
+        .args(["design", "grant-record", &recorded, "--task", &task])
+        .assert()
+        .success()
+        .stdout(format!("granted {recorded} to {task}\n"));
+    jkb(&db)
+        .args(["design", "grant-record", &recorded, "--task", &task])
+        .assert()
+        .success()
+        .stdout(format!("already granted {recorded} to {task}\n"));
+    jkb(&db)
+        .args(["task", "show", &task])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "record edit: {recorded}\n"
+        )))
+        .stdout(predicate::str::contains(format!("record={recorded}")));
+    assert_eq!(
+        json(&["task", "show", &task])["record_grants"],
+        serde_json::json!([recorded])
+    );
+    // Another repository's design is refused, naming both.
+    let elsewhere = json(&["design", "create", "Elsewhere", "--repo", "u"])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    jkb(&db)
+        .args(["design", "grant-record", &elsewhere, "--task", &task])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("within one repository"));
+}

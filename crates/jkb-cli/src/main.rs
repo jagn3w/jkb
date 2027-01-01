@@ -855,6 +855,18 @@ enum DesignCmd {
         #[arg(long)]
         off: bool,
     },
+    /// Grant a task a record edit of one design: the task's designer may then write that design,
+    /// replacing its approved words as pending changes the span's reviewer settles. Only a caller
+    /// held to no task may grant (the coordinator's session or the operator), and only within one
+    /// repository. It also tags the task `record=<design>`; the tag alone confers nothing. `jkb
+    /// undo` takes a grant back.
+    GrantRecord {
+        /// The design that holds the passage (nested or not): exactly this design is granted.
+        design: String,
+        /// The task to grant it to.
+        #[arg(long)]
+        task: String,
+    },
     /// Record files a design was made from, each with the blake3 of its content now (D55.5).
     Source {
         /// The design.

@@ -475,6 +475,7 @@ fn the_design_text_writes_are_exactly_the_ones_the_design_names() {
         json!({ "op": "design.plan_step", "plan": "p", "text": "x" }),
         json!({ "op": "design.plan_split_step", "step": "s", "text": "x", "uids": ["t"] }),
         json!({ "op": "design.target", "uid": "d", "path": "docs/x.md" }),
+        json!({ "op": "design.grant_record", "design": "d", "task": "task:t" }),
     ];
     for r in text {
         let req: Request = serde_json::from_value(r.clone()).unwrap();
@@ -487,5 +488,72 @@ fn the_design_text_writes_are_exactly_the_ones_the_design_names() {
     for r in not_text {
         let req: Request = serde_json::from_value(r.clone()).unwrap();
         assert_eq!(req.design_text_task(), None, "{r}");
+    }
+}
+
+/// A record edit's grant widens what a task's designer may write, so it is a shared op: the one
+/// dispatch refuses it to every principal held to a task — an attested designer bound to the very
+/// task, a task-scoped grant token, a session registered as a designer of the design — and admits
+/// the coordinator's unscoped session, after which the task's designer writes the granted design.
+#[test]
+fn only_a_principal_held_to_no_task_grants_a_record_edit() {
+    let kb = Kb::new();
+    let sprint = kb.design("jkb", "Hello sprint.", None);
+    let recorded = kb.design("jkb", "Hello record.", None);
+    let t = kb.task(&sprint);
+    let grant = json!({ "op": "design.grant_record", "design": recorded, "task": t });
+    // The designer held to T: bound by a write to its own design, then refused the grant, and
+    // still refused the recorded design.
+    ok(
+        &kb.ticket("s1", Some(("ag1", "jkb-designer")), "d0"),
+        kb.insert(&sprint, Some(&t)),
+    );
+    let designer = || kb.ticket("s1", Some(("ag1", "jkb-designer")), "d1");
+    let e = refused(&designer(), grant.clone());
+    assert!(e.message.contains("held to one task"), "{e:?}");
+    let e = call(&designer(), kb.insert(&recorded, None)).unwrap_err();
+    assert!(e.message.contains("is not its design"), "{e:?}");
+    // A task-scoped grant token, of a role that holds `design`.
+    for role in ["designer", "coordinator"] {
+        let scoped = match ok(
+            &kb.op,
+            json!({ "op": "role.grant", "role": role, "task": t, "agent": "x" }),
+        ) {
+            Response::Granted { token, .. } => kb.as_token(&token),
+            other => panic!("{other:?}"),
+        };
+        let e = refused(&scoped, grant.clone());
+        assert!(e.message.contains("held to one task"), "{role}: {e:?}");
+    }
+    // A session the operator registered as the recorded design's designer.
+    kb.register("sess-d", &json!({ "design": recorded }));
+    refused(&kb.ticket("sess-d", None, "x"), grant.clone());
+    // Roles without `design`.
+    for role in ["implementer", "reviewer"] {
+        refused(&kb.grant(role), grant.clone());
+    }
+    // The coordinator's own session grants it; a second grant writes nothing.
+    let coord = kb.ticket("s1", None, "c1");
+    match ok(&coord, grant.clone()) {
+        Response::RecordGranted { granted, .. } => assert!(granted),
+        other => panic!("{other:?}"),
+    }
+    match ok(&kb.ticket("s1", None, "c2"), grant) {
+        Response::RecordGranted { granted, .. } => assert!(!granted),
+        other => panic!("{other:?}"),
+    }
+    // The designer now writes the recorded design, and nothing beside it.
+    ok(&designer(), kb.insert(&recorded, None));
+    let other = kb.design("jkb", "Hello other.", None);
+    let e = call(&designer(), kb.insert(&other, None)).unwrap_err();
+    assert!(e.message.contains("is not its design"), "{e:?}");
+    // `task.show` and `task.facts` name the grant.
+    match ok(&kb.op, json!({ "op": "task.show", "uid": t })) {
+        Response::Task { task, .. } => assert_eq!(task.record_grants, vec![recorded.clone()]),
+        other => panic!("{other:?}"),
+    }
+    match ok(&kb.op, json!({ "op": "task.facts", "uid": t })) {
+        Response::TaskState { state } => assert_eq!(state.record_grants, vec![recorded]),
+        other => panic!("{other:?}"),
     }
 }
