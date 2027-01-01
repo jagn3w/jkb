@@ -36,6 +36,9 @@ pub use summary::{
     StrategyFacts, ToggleFacts, FACET_SWARM_LEAD, MAX_SUMMARY_SESSIONS,
     ROLE_FROM_CONTAINER_DEFAULT, ROLE_FROM_CREDENTIAL,
 };
+/// The pinned cross-layer statements of [`summary`], for the layering check.
+#[cfg(test)]
+pub(crate) use summary::{ACTIVITY_RUNS_SQL, FILED_AGENTS_SQL};
 
 /// How long a session holding a claim may go without an event before it is shown as stalled
 /// (operator decision, 2026-10-16): 30 minutes.
@@ -501,7 +504,7 @@ type Key = (i64, Source, i64);
 /// Which rows a source read takes. Each is its own statement, so each can use the index it needs:
 /// a task's rows are an indexed `item_id = ?` search; a session's are its actors' rows.
 #[derive(Debug, Clone, Copy)]
-enum Rows<'a> {
+pub(crate) enum Rows<'a> {
     /// One task's whole history: a search of the source's `(item_id, id)` index, in id order.
     Task(ItemId),
     /// The rows a session's own actors wrote, after `after`, at most `limit` — the cursor and the cap
@@ -1019,7 +1022,7 @@ fn session_page(
 /// what it finds; a backward walk of `idx_exec_requests_created` (exec migration V4) would give the
 /// order unsorted but read every session's requests to find this one's, so a plan pin holds it to
 /// the session index.
-fn exec_sql(rows: Rows<'_>) -> String {
+pub(crate) fn exec_sql(rows: Rows<'_>) -> String {
     format!(
         "SELECT e.id, e.created_at, i.uid, e.state, e.session, e.agent_type, e.role, e.reason,
                 e.target, e.dir, e.argv, e.outcome, e.refuse_reason, e.exit_status, e.note,

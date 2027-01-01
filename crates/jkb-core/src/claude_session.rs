@@ -1057,6 +1057,33 @@ pub fn gone(conn: &Connection, _meta: &WriteMeta, p: &Process<'_>, now: i64) -> 
     Ok(changed > 0)
 }
 
+/// What [`end_open_subagents`] runs: one `INSERT … SELECT` of the session's subagents to end.
+pub(crate) const END_OPEN_SUBAGENTS_SQL: &str =
+    "INSERT INTO claude_subagent_ends (session, agent_id, ended_at) \
+         SELECT ?1, c.agent_id, ?2 FROM ( \
+             SELECT agent_id FROM agent_bindings WHERE session = ?1 \
+             UNION \
+             SELECT d.agent_id FROM exec_delivery d JOIN exec_requests r ON r.id = d.request_id \
+              WHERE r.session = ?1 AND d.agent_id IS NOT NULL \
+             UNION \
+             SELECT agent_id FROM claude_subagent_activity WHERE session = ?1 \
+         ) c WHERE length(c.agent_id) > 0 \
+           AND (NOT EXISTS (SELECT 1 FROM claude_sessions l \
+                             WHERE l.session = ?1 AND l.ended_at IS NULL) \
+                OR (NOT EXISTS (SELECT 1 FROM claude_sessions l \
+                                 WHERE l.session = ?1 AND l.ended_at IS NULL \
+                                   AND (l.pid = '' OR l.process_started_at IS NULL)) \
+                    AND EXISTS (SELECT 1 FROM claude_subagent_activity a \
+                                 WHERE a.session = ?1 AND a.agent_id = c.agent_id \
+                                   AND a.last_active < (SELECT min(l.process_started_at) \
+                                         FROM claude_sessions l \
+                                        WHERE l.session = ?1 AND l.ended_at IS NULL)))) \
+         ON CONFLICT(session, agent_id) DO UPDATE \
+             SET ended_at = max(claude_subagent_ends.ended_at, excluded.ended_at) \
+           WHERE claude_subagent_ends.ended_at < ( \
+               SELECT a.last_active FROM claude_subagent_activity a \
+                WHERE a.session = ?1 AND a.agent_id = claude_subagent_ends.agent_id)";
+
 /// Process `p` of a session ended at `now`: every subagent of the session it may have run has ended
 /// with it — one with no recorded end, and one active again since its latest end
 /// ([`subagent_active`]). A subagent never outlives the process that ran it. Its `SubagentStop`
@@ -1089,33 +1116,8 @@ fn end_open_subagents(conn: &Connection, p: &Process<'_>, now: i64) -> Result<()
     if p.pid.is_empty() {
         return Ok(());
     }
-    conn.prepare_cached(
-        "INSERT INTO claude_subagent_ends (session, agent_id, ended_at) \
-         SELECT ?1, c.agent_id, ?2 FROM ( \
-             SELECT agent_id FROM agent_bindings WHERE session = ?1 \
-             UNION \
-             SELECT d.agent_id FROM exec_delivery d JOIN exec_requests r ON r.id = d.request_id \
-              WHERE r.session = ?1 AND d.agent_id IS NOT NULL \
-             UNION \
-             SELECT agent_id FROM claude_subagent_activity WHERE session = ?1 \
-         ) c WHERE length(c.agent_id) > 0 \
-           AND (NOT EXISTS (SELECT 1 FROM claude_sessions l \
-                             WHERE l.session = ?1 AND l.ended_at IS NULL) \
-                OR (NOT EXISTS (SELECT 1 FROM claude_sessions l \
-                                 WHERE l.session = ?1 AND l.ended_at IS NULL \
-                                   AND (l.pid = '' OR l.process_started_at IS NULL)) \
-                    AND EXISTS (SELECT 1 FROM claude_subagent_activity a \
-                                 WHERE a.session = ?1 AND a.agent_id = c.agent_id \
-                                   AND a.last_active < (SELECT min(l.process_started_at) \
-                                         FROM claude_sessions l \
-                                        WHERE l.session = ?1 AND l.ended_at IS NULL)))) \
-         ON CONFLICT(session, agent_id) DO UPDATE \
-             SET ended_at = max(claude_subagent_ends.ended_at, excluded.ended_at) \
-           WHERE claude_subagent_ends.ended_at < ( \
-               SELECT a.last_active FROM claude_subagent_activity a \
-                WHERE a.session = ?1 AND a.agent_id = claude_subagent_ends.agent_id)",
-    )?
-    .execute(params![p.session, now])?;
+    conn.prepare_cached(END_OPEN_SUBAGENTS_SQL)?
+        .execute(params![p.session, now])?;
     Ok(())
 }
 

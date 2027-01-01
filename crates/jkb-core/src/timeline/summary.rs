@@ -1930,14 +1930,15 @@ impl Ends {
     }
 }
 
-/// Every subagent that filed a run request in `session`, with the type its newest request recorded.
-fn filed_agents(conn: &Connection, session: &str) -> Result<Vec<(String, Option<String>)>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT d.agent_id, r.agent_type FROM exec_requests r
+/// What [`filed_agents`] runs: each request's filing subagent and type, newest first.
+pub(crate) const FILED_AGENTS_SQL: &str = "SELECT d.agent_id, r.agent_type FROM exec_requests r
            JOIN exec_delivery d ON d.request_id = r.id
           WHERE r.session = ?1 AND d.agent_id IS NOT NULL
-          ORDER BY r.id DESC",
-    )?;
+          ORDER BY r.id DESC";
+
+/// Every subagent that filed a run request in `session`, with the type its newest request recorded.
+fn filed_agents(conn: &Connection, session: &str) -> Result<Vec<(String, Option<String>)>> {
+    let mut stmt = conn.prepare_cached(FILED_AGENTS_SQL)?;
     let rows = stmt
         .query_map([session], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
@@ -1949,6 +1950,13 @@ fn filed_agents(conn: &Connection, session: &str) -> Result<Vec<(String, Option<
         .filter(|(a, _)| seen.insert(a.clone()))
         .collect())
 }
+
+/// [`Activity::read`]'s run-request read: each session's, subagent's and untyped request's newest
+/// creation, grouped.
+pub(crate) const ACTIVITY_RUNS_SQL: &str =
+    "SELECT r.session, d.agent_id, r.agent_type IS NULL, max(r.created_at)
+                   FROM exec_requests r LEFT JOIN exec_delivery d ON d.request_id = r.id
+                  GROUP BY r.session, d.agent_id, r.agent_type IS NULL";
 
 /// Every agent's newest event and recorded type, read once per [`summaries`] call: one grouped read of
 /// each source, which [`agents`] looks up per agent.
@@ -2007,11 +2015,7 @@ impl Activity {
             })?
             .collect::<rusqlite::Result<HashMap<_, _>>>()?;
         let runs = conn
-            .prepare_cached(
-                "SELECT r.session, d.agent_id, r.agent_type IS NULL, max(r.created_at)
-                   FROM exec_requests r LEFT JOIN exec_delivery d ON d.request_id = r.id
-                  GROUP BY r.session, d.agent_id, r.agent_type IS NULL",
-            )?
+            .prepare_cached(ACTIVITY_RUNS_SQL)?
             .query_map([], |r| {
                 Ok((
                     (

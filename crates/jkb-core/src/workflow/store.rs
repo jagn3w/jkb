@@ -1164,6 +1164,16 @@ pub fn observe_facts(conn: &Connection, task: ItemId, current: &Current) -> Resu
     })
 }
 
+/// What [`building_since`] runs: the first implementer binding or lifecycle transition since `?2`.
+pub(crate) const BUILDING_SINCE_SQL: &str = "SELECT min(t) FROM (
+                 SELECT b.bound_at AS t FROM agent_bindings b
+                 JOIN claude_subagent_activity a ON a.session = b.session AND a.agent_id = b.agent_id
+                 JOIN agent_role_map m ON m.agent_type = a.agent_type
+                 WHERE b.item_id = ?1 AND m.role = ?3 AND (?2 IS NULL OR b.bound_at >= ?2)
+                 UNION ALL
+                 SELECT t.at FROM task_transitions t
+                 WHERE t.item_id = ?1 AND (?2 IS NULL OR t.at >= ?2))";
+
 /// When building began on `task` since `since` (its newest design approval; `None`: ever), or `None`
 /// when it has not: the first time an attested subagent whose type the operator maps to
 /// `implementer` was bound to it, or its lifecycle recorded a transition. **The one definition** the
@@ -1178,21 +1188,10 @@ pub fn building_since(
     task: ItemId,
     since: Option<&str>,
 ) -> Result<Option<String>> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT min(t) FROM (
-                 SELECT b.bound_at AS t FROM agent_bindings b
-                 JOIN claude_subagent_activity a ON a.session = b.session AND a.agent_id = b.agent_id
-                 JOIN agent_role_map m ON m.agent_type = a.agent_type
-                 WHERE b.item_id = ?1 AND m.role = ?3 AND (?2 IS NULL OR b.bound_at >= ?2)
-                 UNION ALL
-                 SELECT t.at FROM task_transitions t
-                 WHERE t.item_id = ?1 AND (?2 IS NULL OR t.at >= ?2))",
-        )?
-        .query_row(
-            params![task.get(), since, Role::Implementer.as_str()],
-            |r| r.get(0),
-        )?)
+    Ok(conn.prepare_cached(BUILDING_SINCE_SQL)?.query_row(
+        params![task.get(), since, Role::Implementer.as_str()],
+        |r| r.get(0),
+    )?)
 }
 
 fn evidence(f: &WorkflowFacts) -> String {

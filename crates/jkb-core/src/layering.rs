@@ -6,11 +6,19 @@
 //! - **code edges:** every `crate::<module>` path, grouped imports included and comments
 //!   stripped, points at the same level or lower; the only exceptions are the in-tree defaults of
 //!   `Db::open` and `Db::open_in_memory` ([`ALLOWED`]), which S1 cuts;
-//! - **SQL edges:** every statement names only tables (and, through `INDEXED BY`, indexes on
-//!   tables) owned at its level or lower, read from the live registry. The exceptions are the
-//!   pinned cross-layer reads of [`CROSS_READS`]: each a `SELECT` of tables the frozen legacy
-//!   migrations created, forcing only legacy indexes, and each row must still match its statement
-//!   (a stale pin fails too).
+//! - **SQL edges, where:** a production string literal that contains, as a whole word (ASCII case
+//!   folded), the name of a table owned above its level (read from the live registry) or of an
+//!   index on one is a cross-layer read, refused unless it lies in a pinned read of
+//!   [`CROSS_READS`]. This scan reads no SQL, so it cannot be lexed around: it only finds where a
+//!   pin is needed.
+//! - **SQL edges, what:** what a pinned read does is what `SQLite` reports preparing it. Each pin
+//!   supplies the statements its item runs, as production assembles them; each is prepared (never
+//!   stepped) on a head database under an authorizer that records the tables it reads and writes
+//!   and denies every other action, and an index it forces is one whose drop makes it fail to
+//!   prepare. A pin writes no table above its level; it lists exactly the higher-owned tables its
+//!   statements read and the indexes on them they force (a stale pin fails too); its statements
+//!   hold every literal of its item that mentions one; and it reads only tables, and forces only
+//!   indexes, that the frozen legacy migrations created.
 //!
 //! **T6 `migration-ownership`.** Every migration outside the frozen legacy set (the kernel's V067
 //! on and every extension's own sequence) may create, alter or drop only objects on its own
@@ -149,7 +157,10 @@ const PLACED: &[(&str, Layer, Build)] = &[
 /// these entries. `(file, enclosing item)`.
 const ALLOWED: &[(&str, &str)] = &[("store.rs", "Db::open"), ("store.rs", "Db::open_in_memory")];
 
-/// A production `SELECT` that reads tables owned above its level, pinned by name.
+/// What builds a pin's statements.
+type Statements = fn() -> Vec<String>;
+
+/// A production statement that reads tables owned above its level, pinned by name.
 struct CrossRead {
     /// The file, from `src/`.
     file: &'static str,
@@ -159,6 +170,9 @@ struct CrossRead {
     tables: &'static [&'static str],
     /// The indexes it forces through `INDEXED BY`, each on one of `tables`.
     indexes: &'static [&'static str],
+    /// Every statement `item` runs, built by calling the production const or fn once per variant,
+    /// so `SQLite` is handed the very text production prepares.
+    statements: Statements,
     /// Why it is one statement rather than a slot method.
     why: &'static str,
 }
@@ -170,9 +184,13 @@ struct CrossRead {
 const CROSS_READS: &[CrossRead] = &[
     CrossRead {
         file: "claude_session.rs", // harness-leak: the sessions module, pinned by file
-        item: "end_open_subagents",
+        item: "END_OPEN_SUBAGENTS_SQL",
         tables: &["exec_delivery", "exec_requests"],
         indexes: &[],
+        statements: || {
+            let sql = crate::claude_session::END_OPEN_SUBAGENTS_SQL; // harness-leak: its statement
+            vec![sql.to_owned()]
+        },
         why: "one UNION of a session's agents: bindings, filed requests, activity",
     },
     CrossRead {
@@ -180,20 +198,39 @@ const CROSS_READS: &[CrossRead] = &[
         item: "exec_sql",
         tables: &["exec_requests"],
         indexes: &[],
+        statements: || {
+            use crate::timeline::{exec_sql, Rows};
+            let id = jkb_types::ItemId::new(1);
+            vec![
+                exec_sql(Rows::Task(id)),
+                exec_sql(Rows::Session {
+                    session: "s",
+                    after: None,
+                    limit: 1,
+                }),
+                exec_sql(Rows::Newest {
+                    session: "s",
+                    before: None,
+                    limit: 1,
+                }),
+            ]
+        },
         why: "the timeline's Exec source, a windowed statement per source by design",
     },
     CrossRead {
         file: "timeline/summary.rs",
-        item: "filed_agents",
+        item: "FILED_AGENTS_SQL",
         tables: &["exec_requests", "exec_delivery"],
         indexes: &[],
+        statements: || vec![crate::timeline::FILED_AGENTS_SQL.to_owned()],
         why: "the subagents that filed requests",
     },
     CrossRead {
         file: "timeline/summary.rs",
-        item: "Activity::read",
+        item: "ACTIVITY_RUNS_SQL",
         tables: &["exec_requests", "exec_delivery"],
         indexes: &[],
+        statements: || vec![crate::timeline::ACTIVITY_RUNS_SQL.to_owned()],
         why: "the cards' run index: one grouped read for every card",
     },
     CrossRead {
@@ -201,6 +238,18 @@ const CROSS_READS: &[CrossRead] = &[
         item: "run_requests_sql",
         tables: &["exec_requests"],
         indexes: &[],
+        statements: || {
+            use crate::trace::fold::{run_requests_sql, RunFilter};
+            [
+                RunFilter::Task(1),
+                RunFilter::Session("s"),
+                RunFilter::Since(0),
+                RunFilter::Pending,
+            ]
+            .into_iter()
+            .map(run_requests_sql)
+            .collect()
+        },
         why: "the trace's run-request spans",
     },
     CrossRead {
@@ -208,6 +257,7 @@ const CROSS_READS: &[CrossRead] = &[
         item: "RUNNING_RUNS_SQL",
         tables: &["exec_requests"],
         indexes: &["idx_exec_requests_running_task"],
+        statements: || vec![crate::work_state::RUNNING_RUNS_SQL.to_owned()],
         why: "running requests as work evidence, an arm of the one-pass evidence read",
     },
     CrossRead {
@@ -215,13 +265,15 @@ const CROSS_READS: &[CrossRead] = &[
         item: "IDLE_RUNS_SQL",
         tables: &["exec_requests"],
         indexes: &["idx_exec_requests_task"],
+        statements: || vec![crate::work_state::IDLE_RUNS_SQL.to_owned()],
         why: "an arm of the one UNION ALL of a task's newest activity",
     },
     CrossRead {
         file: "workflow/store.rs",
-        item: "building_since",
+        item: "BUILDING_SINCE_SQL",
         tables: &["claude_subagent_activity"], // harness-leak: a sessions table, pinned by name
         indexes: &[],
+        statements: || vec![crate::workflow::store::BUILDING_SINCE_SQL.to_owned()],
         why: "work joining agent_bindings to sessions' subagent activity",
     },
 ];
@@ -736,79 +788,10 @@ fn strip_comments_only(raw: &str) -> String {
         .join("\n")
 }
 
-// ---- reading SQL ---------------------------------------------------------------------------------
-
-/// One SQL reference in a string literal: the keyword before it and the name.
-fn sql_refs(text: &str) -> Vec<(String, String)> {
-    let words: Vec<&str> = text
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty())
-        .collect();
-    let mut out = Vec::new();
-    for (i, w) in words.iter().enumerate() {
-        let upper = w.to_ascii_uppercase();
-        let next = |k: usize| words.get(i + k).map(|s| (*s).to_owned());
-        match upper.as_str() {
-            "FROM" | "JOIN" | "INTO" | "UPDATE" => {
-                let deleting =
-                    upper == "FROM" && i > 0 && words[i - 1].eq_ignore_ascii_case("DELETE");
-                if let Some(n) = next(1) {
-                    out.push((
-                        if deleting {
-                            "DELETE FROM".to_owned()
-                        } else {
-                            upper
-                        },
-                        n,
-                    ));
-                }
-            }
-            "INDEXED"
-                if words
-                    .get(i + 1)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("BY")) =>
-            {
-                if let Some(n) = next(2) {
-                    out.push(("INDEXED BY".to_owned(), n));
-                }
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-/// Whether a literal defines schema, which no pin may.
-fn defines(text: &str) -> bool {
-    let upper = text.to_ascii_uppercase();
-    let words: BTreeSet<&str> = upper
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .collect();
-    ["CREATE", "DROP", "ALTER"]
-        .iter()
-        .any(|w| words.contains(w))
-}
-
-/// Every index of a fresh database, with the table it is on.
-fn index_tables() -> BTreeMap<String, String> {
-    let db = crate::Db::open_in_memory().unwrap();
-    db.read(|c| {
-        let rows = c
-            .prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'")?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-        Ok(rows)
-    })
-    .unwrap()
-}
-
 /// The registry the real database is opened with.
 fn registry() -> std::sync::Arc<Registry> {
     crate::in_tree_registry().unwrap()
 }
-
-/// What each pin's statement was found to read: its higher-owned tables and forced indexes.
-type PinReads = BTreeMap<(&'static str, &'static str), (BTreeSet<String>, BTreeSet<String>)>;
 
 /// Every lib.rs declaration is placed, with its marker; every placed name is declared.
 fn placement_problems(declared: &BTreeMap<String, Build>) -> Vec<String> {
@@ -860,88 +843,176 @@ fn code_problems(
     problems
 }
 
-/// What the scan knows of the schema: each index's table, and each table's level.
+/// What a name in the schema is, for the mention scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Mention {
+    Table,
+    /// An index, on the table named.
+    Index {
+        table: String,
+    },
+}
+
+/// What the scan knows of the schema: every owned table, and every index on one, by folded name,
+/// with the level of the table's owner.
 struct Schema {
-    indexes: BTreeMap<String, String>,
-    registry: std::sync::Arc<Registry>,
+    names: BTreeMap<String, (Layer, Mention)>,
 }
 
 impl Schema {
-    fn table_level(&self, table: &str) -> Option<Layer> {
-        self.registry.owner_of(table).map(layer_of_extension)
+    /// The registry's owners' tables, and the index rows of `head` on them.
+    fn new(registry: &Registry, head: &Snapshot) -> Self {
+        let mut names = BTreeMap::new();
+        for extension in registry.extensions() {
+            let level = layer_of_extension(extension.name);
+            for table in extension.tables {
+                names.insert(fold(table.name), (level, Mention::Table));
+            }
+        }
+        for row in head.values().filter(|r| r.kind == "index") {
+            let table = fold(&row.table);
+            if let Some((level, Mention::Table)) = names.get(&table).cloned() {
+                names.insert(fold(&row.name), (level, Mention::Index { table }));
+            }
+        }
+        Self { names }
+    }
+
+    /// The schema of a head database: [`Bench::at`] `Head`'s.
+    fn head(bench: &Bench) -> Self {
+        Self::new(&bench.registry, &snapshot(&bench.conn))
+    }
+
+    /// The level of table `name` (folded), if an extension owns it.
+    fn table_level(&self, name: &str) -> Option<Layer> {
+        match self.names.get(name) {
+            Some((level, Mention::Table)) => Some(*level),
+            _ => None,
+        }
+    }
+
+    /// The level of index `name` (folded), if it is on an owned table.
+    fn index_level(&self, name: &str) -> Option<Layer> {
+        match self.names.get(name) {
+            Some((level, Mention::Index { .. })) => Some(*level),
+            _ => None,
+        }
     }
 }
 
-/// The SQL edges of one production file at level `here`, recording what each pin's statement
-/// reads into `seen`.
+/// The words of `text`: its `[A-Za-z0-9_]+` runs, ASCII case folded. No grammar.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .map(fold)
+        .collect()
+}
+
+/// The words of each piece of `text` between `{…}` placeholders, so a `format!` literal can be
+/// found in the statement it is spliced into.
+fn pieces(text: &str) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    loop {
+        let Some(open) = rest.find('{') else {
+            out.push(words(rest));
+            break;
+        };
+        out.push(words(&rest[..open]));
+        let Some(close) = rest[open..].find('}') else {
+            break;
+        };
+        rest = &rest[open + close + 1..];
+    }
+    out.retain(|p| !p.is_empty());
+    out
+}
+
+/// Whether `piece` occurs in `statement` as a contiguous word sequence: containment, not a
+/// reading of SQL, so whitespace, escapes and line continuations cannot make it drift.
+fn holds(statement: &[String], piece: &[String]) -> bool {
+    piece.is_empty() || statement.windows(piece.len()).any(|w| w == piece)
+}
+
+/// One literal of a pinned item that mentions a higher-owned name.
+#[derive(Debug, Clone)]
+struct Mentioned {
+    line: usize,
+    /// The higher-owned tables and indexes it names, folded.
+    names: BTreeSet<String>,
+    /// Its word sequences between `{…}` placeholders.
+    pieces: Vec<Vec<String>>,
+}
+
+/// What the mention scan found in each pinned item, by `(file, item)`.
+type PinMentions = BTreeMap<(&'static str, &'static str), Vec<Mentioned>>;
+
+/// The mention scan of one production file at level `here`: a literal naming a table owned above
+/// `here`, or an index on one, is an unpinned cross-layer read unless it lies in an item `pins`
+/// names, whose mentions are recorded into `mentions` for the pin judge. It reads no SQL.
 fn sql_problems(
     rel: &str,
     here: Layer,
     source: &Source,
     items: &[(usize, usize, String)],
     schema: &Schema,
-    seen: &mut PinReads,
+    pins: &[CrossRead],
+    mentions: &mut PinMentions,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     for (at, text) in &source.strings {
-        let item = Source::item_at(items, *at).unwrap_or("").to_owned();
-        let pin = CROSS_READS.iter().find(|r| r.file == rel && r.item == item);
+        let item = Source::item_at(items, *at).unwrap_or("");
+        let pin = pins.iter().find(|r| r.file == rel && r.item == item);
         let line = source.line_of(*at);
-        for (keyword, name) in sql_refs(text) {
-            let is_index = keyword == "INDEXED BY";
-            let target = if is_index {
-                let Some(table) = schema.indexes.get(&name) else {
-                    problems.push(format!(
-                        "{rel}:{line}: `INDEXED BY {name}` names no index of a fresh database"
-                    ));
-                    continue;
-                };
-                table.clone()
-            } else {
-                name.clone()
-            };
-            let Some(to) = schema.table_level(&target) else {
+        let mut higher = BTreeSet::new();
+        for word in words(text).into_iter().collect::<BTreeSet<_>>() {
+            let Some((to, mention)) = schema.names.get(&word) else {
                 continue;
             };
-            if to <= here {
+            if *to <= here {
                 continue;
             }
-            let Some(pin) = pin else {
-                problems.push(if is_index {
-                    format!(
-                        "{rel}:{line}: {here:?} SQL forces `{name}` on `{target}`, which is \
+            if pin.is_none() {
+                problems.push(match mention {
+                    Mention::Table => format!(
+                        "{rel}:{line}: {here:?} SQL names `{word}`, which is {to:?}: an unpinned \
+                         cross-layer read"
+                    ),
+                    Mention::Index { table } => format!(
+                        "{rel}:{line}: {here:?} SQL forces `{word}` on `{table}`, which is \
                          {to:?}: an unpinned cross-layer read"
-                    )
-                } else {
-                    format!(
-                        "{rel}:{line}: {here:?} SQL names `{target}`, which is {to:?}: an \
-                         unpinned cross-layer read"
-                    )
+                    ),
                 });
-                continue;
-            };
-            // A pin reads the higher table: it may write its own (an `INSERT … SELECT` into a
-            // table of its level), never the higher one, and never defines schema.
-            if matches!(keyword.as_str(), "INTO" | "UPDATE" | "DELETE FROM") || defines(text) {
-                problems.push(format!(
-                    "{rel}:{line}: the pinned read `{}` writes `{target}`, so it is not a \
-                     SELECT: a pin only reads",
-                    pin.item
-                ));
             }
-            let entry = seen.entry((pin.file, pin.item)).or_default();
-            if is_index {
-                entry.1.insert(name);
-            } else {
-                entry.0.insert(target);
-            }
+            higher.insert(word);
+        }
+        if let Some(pin) = pin.filter(|_| !higher.is_empty()) {
+            mentions
+                .entry((pin.file, pin.item))
+                .or_default()
+                .push(Mentioned {
+                    line,
+                    names: higher,
+                    pieces: pieces(text),
+                });
         }
     }
     problems
 }
 
-/// What the layering scan finds wrong in the tree `src` (the crate's `src/`).
-fn layering_problems(src: &Path) -> Vec<String> {
+/// The level a production file `rel` is placed at, or `None` when its module is not placed.
+fn level_of_file(rel: &str) -> Option<(Layer, Build)> {
+    let module = module_of(rel);
+    if module == "lib" {
+        Some((Distribution, Production))
+    } else {
+        placed(module)
+    }
+}
+
+/// The layering scan of the tree `src` (the crate's `src/`) against `pins`: its problems, and what
+/// it found in each pinned item.
+fn scan(src: &Path, schema: &Schema, pins: &[CrossRead]) -> (Vec<String>, PinMentions) {
     let lib_raw = std::fs::read_to_string(src.join("lib.rs")).unwrap();
     let lib = Source::lex(&lib_raw);
     let mut problems = placement_problems(&lib_declarations(&lib_raw));
@@ -951,26 +1022,16 @@ fn layering_problems(src: &Path) -> Vec<String> {
             .map(|(l, _)| l)
             .or_else(|| reexports.get(name).and_then(|m| placed(m)).map(|(l, _)| l))
     };
-    let schema = Schema {
-        indexes: index_tables(),
-        registry: registry(),
-    };
     let mut files = Vec::new();
     sources(src, src, &mut files);
     files.sort();
-    let mut seen = PinReads::new();
+    let mut mentions = PinMentions::new();
     for (rel, raw) in &files {
         if is_test_file(rel) {
             continue;
         }
-        let module = module_of(rel);
-        let here = if module == "lib" {
-            Some((Distribution, Production))
-        } else {
-            placed(module)
-        };
-        let Some((here, build)) = here else {
-            problems.push(format!("{rel}: module `{module}` is not placed"));
+        let Some((here, build)) = level_of_file(rel) else {
+            problems.push(format!("{rel}: module `{}` is not placed", module_of(rel)));
             continue;
         };
         if build == TestOnly {
@@ -979,41 +1040,279 @@ fn layering_problems(src: &Path) -> Vec<String> {
         let source = Source::lex(raw);
         let items = source.items();
         problems.extend(code_problems(rel, here, &source, &items, &level));
-        problems.extend(sql_problems(rel, here, &source, &items, &schema, &mut seen));
+        problems.extend(sql_problems(
+            rel,
+            here,
+            &source,
+            &items,
+            schema,
+            pins,
+            &mut mentions,
+        ));
     }
+    (problems, mentions)
+}
 
-    // Each row still matches its statement, in both directions.
-    for pin in CROSS_READS {
-        let (tables, forced) = seen.remove(&(pin.file, pin.item)).unwrap_or_default();
-        let want: BTreeSet<String> = pin.tables.iter().map(|t| (*t).to_owned()).collect();
-        if tables != want {
-            problems.push(format!(
-                "the pin of {}::{} lists tables {want:?}, and its statement reads {tables:?}: a \
-                 stale pin",
-                pin.file, pin.item
-            ));
+/// What the layering scan finds wrong in the tree `src`: code edges and unpinned SQL mentions.
+fn layering_problems(src: &Path) -> Vec<String> {
+    let schema = Schema::head(&Bench::at(&At::Head));
+    scan(src, &schema, CROSS_READS).0
+}
+
+/// What the statement authorizer saw, names as `SQLite` reported them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StmtSeen {
+    Read(String),
+    Write(String),
+    Refused(String),
+}
+
+/// The authorizer's verdict on one action reported while a pinned statement is prepared. It fails
+/// closed like [`classify`]: a row read or write of `main` is recorded and allowed (`SQLite`
+/// reports no database for a read of no column, `count(*)`'s); a select, a function and a
+/// recursive CTE are allowed unrecorded; every other action is denied and recorded.
+fn classify_statement(
+    ctx: &rusqlite::hooks::AuthContext<'_>,
+) -> (Option<StmtSeen>, rusqlite::hooks::Authorization) {
+    use rusqlite::hooks::{AuthAction as A, Authorization};
+    let db = ctx.database_name;
+    let row = |seen: StmtSeen, what: &str, table: &str| {
+        if matches!(db, None | Some("main")) {
+            (Some(seen), Authorization::Allow)
+        } else {
+            (
+                Some(StmtSeen::Refused(format!(
+                    "{what} `{table}` in database `{}`: a pin reads only `main`",
+                    db.unwrap_or("")
+                ))),
+                Authorization::Deny,
+            )
         }
-        let want: BTreeSet<String> = pin.indexes.iter().map(|t| (*t).to_owned()).collect();
-        if forced != want {
-            problems.push(format!(
-                "the pin of {}::{} lists forced indexes {want:?}, and its statement forces \
-                 {forced:?}: a stale pin",
-                pin.file, pin.item
-            ));
+    };
+    match ctx.action {
+        A::Read { table_name, .. } => row(
+            StmtSeen::Read(table_name.to_owned()),
+            "a read of",
+            table_name,
+        ),
+        A::Insert { table_name } => row(
+            StmtSeen::Write(table_name.to_owned()),
+            "an insert into",
+            table_name,
+        ),
+        A::Update { table_name, .. } => row(
+            StmtSeen::Write(table_name.to_owned()),
+            "an update of",
+            table_name,
+        ),
+        A::Delete { table_name } => row(
+            StmtSeen::Write(table_name.to_owned()),
+            "a delete from",
+            table_name,
+        ),
+        A::Select | A::Function { .. } | A::Recursive => (None, Authorization::Allow),
+        other => (
+            Some(StmtSeen::Refused(format!(
+                "`{other:?}`: a pinned statement only reads and writes rows"
+            ))),
+            Authorization::Deny,
+        ),
+    }
+}
+
+/// What `SQLite` said preparing one pinned statement, names folded.
+#[derive(Debug, Default)]
+struct PinFacts {
+    reads: BTreeSet<String>,
+    writes: BTreeSet<String>,
+    /// The indexes whose drop makes it fail to prepare with `no such index:`.
+    forced: BTreeSet<String>,
+    problems: BTreeSet<String>,
+}
+
+/// Prepare `sql` (never step it) on `conn`, a head database, under [`classify_statement`], then
+/// probe each index on a table it reads or writes: inside a savepoint, drop it and prepare again;
+/// `no such index:` marks it forced. An index `SQLite` will not drop (a constraint's autoindex)
+/// goes with its table alone, which T6 holds a pinned table to, so it is not probed. `label` names
+/// the pin.
+fn pin_statement(conn: &mut rusqlite::Connection, label: &str, sql: &str) -> PinFacts {
+    use rusqlite::hooks::{AuthContext, Authorization};
+    let head = snapshot(conn);
+    let sink: std::sync::Arc<std::sync::Mutex<Vec<StmtSeen>>> = std::sync::Arc::default();
+    let hook = std::sync::Arc::clone(&sink);
+    conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        let (seen, verdict) = classify_statement(&ctx);
+        if let Some(seen) = seen {
+            hook.lock().unwrap().push(seen);
+        }
+        verdict
+    }))
+    .unwrap();
+    let prepared = conn.prepare(sql).map(drop).map_err(|e| e.to_string());
+    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .unwrap();
+    let mut facts = PinFacts::default();
+    for seen in std::mem::take(&mut *sink.lock().unwrap()) {
+        match seen {
+            StmtSeen::Read(t) => {
+                facts.reads.insert(fold(&t));
+            }
+            StmtSeen::Write(t) => {
+                facts.writes.insert(fold(&t));
+            }
+            StmtSeen::Refused(what) => {
+                facts
+                    .problems
+                    .insert(format!("the pinned read {label}: denied {what}"));
+            }
         }
     }
-    problems
+    if let Err(e) = prepared {
+        if facts.problems.is_empty() {
+            facts.problems.insert(format!(
+                "the pinned read {label} does not prepare on a head database: {e}"
+            ));
+        }
+        return facts;
+    }
+    for row in head.values().filter(|r| r.kind == "index") {
+        let table = fold(&row.table);
+        if !(facts.reads.contains(&table) || facts.writes.contains(&table)) {
+            continue;
+        }
+        conn.execute_batch("SAVEPOINT t7").unwrap();
+        let drop = format!("DROP INDEX {}", crate::extension::quoted(&row.name));
+        if conn.execute_batch(&drop).is_ok() {
+            if let Err(e) = conn.prepare(sql) {
+                if e.to_string().starts_with("no such index:") {
+                    facts.forced.insert(fold(&row.name));
+                }
+            }
+        }
+        conn.execute_batch("ROLLBACK TO t7; RELEASE t7").unwrap();
+    }
+    facts
+}
+
+/// What the pin judge found, and how much it judged.
+struct PinReport {
+    problems: Vec<String>,
+    pins: usize,
+    statements: usize,
+}
+
+/// The one pin judge, on `bench` at head: each pin's statements, as `SQLite` reports preparing
+/// them, against its row and against what the mention scan found in its item.
+///
+/// - **Reads only:** no statement writes a table above the pin's level (an `INSERT … SELECT` into
+///   its own level's table is its own), and none is refused an action.
+/// - **Stale, both ways:** the higher-owned tables its statements read are its `tables`, and the
+///   indexes on them they force are its `indexes`.
+/// - **Cover:** every higher name its item's literals mention is read or forced by a statement,
+///   and every such literal, split at `{…}`, occurs word for word in one, so `statements` cannot
+///   omit a branch.
+fn judge_pins(
+    bench: &mut Bench,
+    schema: &Schema,
+    pins: &[CrossRead],
+    mentions: &PinMentions,
+) -> PinReport {
+    let mut problems = Vec::new();
+    let mut statements = 0;
+    for pin in pins {
+        let label = format!("{}::{}", pin.file, pin.item);
+        let Some((here, _)) = level_of_file(pin.file) else {
+            problems.push(format!("the pin of {label} is in a module no level places"));
+            continue;
+        };
+        let (mut reads, mut writes, mut forced) =
+            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let mut texts = Vec::new();
+        for sql in (pin.statements)() {
+            let facts = pin_statement(&mut bench.conn, &label, &sql);
+            statements += 1;
+            problems.extend(facts.problems);
+            reads.extend(facts.reads);
+            writes.extend(facts.writes);
+            forced.extend(facts.forced);
+            texts.push(words(&sql));
+        }
+        for table in &writes {
+            if let Some(to) = schema.table_level(table).filter(|to| *to > here) {
+                problems.push(format!(
+                    "the pinned read {label} writes `{table}`, which is {to:?}: a pin only reads"
+                ));
+            }
+        }
+        let higher_reads: BTreeSet<String> = reads
+            .iter()
+            .filter(|t| schema.table_level(t).is_some_and(|to| to > here))
+            .cloned()
+            .collect();
+        let want: BTreeSet<String> = pin.tables.iter().map(|t| fold(t)).collect();
+        if higher_reads != want {
+            problems.push(format!(
+                "the pin of {label} lists tables {want:?}, and SQLite reports its statements read \
+                 {higher_reads:?}: a stale pin"
+            ));
+        }
+        let higher_forced: BTreeSet<String> = forced
+            .iter()
+            .filter(|i| schema.index_level(i).is_some_and(|to| to > here))
+            .cloned()
+            .collect();
+        let want: BTreeSet<String> = pin.indexes.iter().map(|i| fold(i)).collect();
+        if higher_forced != want {
+            problems.push(format!(
+                "the pin of {label} lists forced indexes {want:?}, and its statements force \
+                 {higher_forced:?}: a stale pin"
+            ));
+        }
+        let Some(literals) = mentions.get(&(pin.file, pin.item)) else {
+            problems.push(format!(
+                "the pin of {label} names an item with no literal that mentions a name above \
+                 {here:?}: a stale pin"
+            ));
+            continue;
+        };
+        for literal in literals {
+            let line = literal.line;
+            for name in &literal.names {
+                if !(reads.contains(name) || writes.contains(name) || forced.contains(name)) {
+                    problems.push(format!(
+                        "the pin of {label}: its literal at line {line} names `{name}`, which none \
+                         of its statements reads or forces: `statements` misses a branch"
+                    ));
+                }
+            }
+            for piece in &literal.pieces {
+                if !texts.iter().any(|t| holds(t, piece)) {
+                    let shown: Vec<&str> = piece.iter().take(8).map(String::as_str).collect();
+                    problems.push(format!(
+                        "the pin of {label}: its literal at line {line} (`{} …`) occurs in none of \
+                         its statements: `statements` misses a branch",
+                        shown.join(" ")
+                    ));
+                }
+            }
+        }
+    }
+    PinReport {
+        problems,
+        pins: pins.len(),
+        statements,
+    }
 }
 
 /// Every pin reads only tables, and forces only indexes on them, that the frozen legacy
 /// migrations created: what exists in every database whatever its registry, read from the
 /// replay's schema once the legacy set has run.
-fn pin_problems() -> Vec<String> {
-    let replay = replay(&registry(), CROSS_READS);
+fn legacy_problems(pins: &[CrossRead]) -> Vec<String> {
+    let replay = replay(&registry(), pins);
     let legacy = &replay.legacy_schema;
     let created = |kind: &str, name: &str| legacy.get(&fold(name)).filter(|r| r.kind == kind);
     let mut problems = Vec::new();
-    for pin in CROSS_READS {
+    for pin in pins {
         for table in pin.tables {
             if created("table", table).is_none() {
                 problems.push(format!(
@@ -1039,6 +1338,17 @@ fn pin_problems() -> Vec<String> {
         }
     }
     problems
+}
+
+/// The pin judge over the real tree and [`CROSS_READS`], on one head database, with the legacy
+/// check after it.
+fn pin_problems() -> PinReport {
+    let mut bench = Bench::at(&At::Head);
+    let schema = Schema::head(&bench);
+    let (_, mentions) = scan(&src(), &schema, CROSS_READS);
+    let mut report = judge_pins(&mut bench, &schema, CROSS_READS, &mentions);
+    report.problems.extend(legacy_problems(CROSS_READS));
+    report
 }
 
 // ---- T6: migration ownership ---------------------------------------------------------------------
@@ -1653,11 +1963,426 @@ fn every_module_names_only_its_level_or_lower() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// T7: each pin reads legacy tables and forces legacy indexes on them.
+/// T7: each pin's statements read what its row lists, as `SQLite` reports preparing them, hold
+/// every literal of its item that mentions a higher-owned name, and read legacy tables and force
+/// legacy indexes on them.
 #[test]
-fn every_pinned_read_is_of_legacy_tables_and_indexes() {
-    let problems = pin_problems();
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
+fn every_pinned_read_is_what_sqlite_says_it_reads() {
+    let report = pin_problems();
+    assert!(report.problems.is_empty(), "{}", report.problems.join("\n"));
+    assert!(report.pins >= 8, "only {} pins were judged", report.pins);
+    assert!(
+        report.statements >= 13,
+        "only {} statements were judged: the pass must not be vacuous",
+        report.statements
+    );
+}
+
+/// A fixture pin.
+fn fixture(
+    file: &'static str,
+    item: &'static str,
+    tables: &'static [&'static str],
+    indexes: &'static [&'static str],
+    statements: Statements,
+) -> CrossRead {
+    CrossRead {
+        file,
+        item,
+        tables,
+        indexes,
+        statements,
+        why: "a fixture",
+    }
+}
+
+/// The mention scan of fixture file `rel`, holding `text`, against `pins`.
+fn scanned(
+    schema: &Schema,
+    rel: &str,
+    text: &str,
+    pins: &[CrossRead],
+) -> (Vec<String>, PinMentions) {
+    let (here, _) = level_of_file(rel).unwrap();
+    let source = Source::lex(text);
+    let items = source.items();
+    let mut mentions = PinMentions::new();
+    let problems = sql_problems(rel, here, &source, &items, schema, pins, &mut mentions);
+    (problems, mentions)
+}
+
+/// The pin judge's problems with fixture `pin`, whose item is read from `text` in its file.
+fn judged_pin(bench: &mut Bench, schema: &Schema, pin: &CrossRead, text: &str) -> Vec<String> {
+    let pins = std::slice::from_ref(pin);
+    let (problems, mentions) = scanned(schema, pin.file, text, pins);
+    assert!(
+        problems.is_empty(),
+        "the pinned item is no unpinned read: {problems:?}"
+    );
+    judge_pins(bench, schema, pins, &mentions).problems
+}
+
+/// `const <item>: &str = <sql>;`, the Rust source of a pin's item holding one literal.
+fn const_source(item: &str, sql: &str) -> String {
+    format!("const {item}: &str = {sql:?};")
+}
+
+fn set(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|n| (*n).to_owned()).collect()
+}
+
+/// T7 fixture: a higher-owned name is a mention however the SQL around it is spelled, since the
+/// scan reads words, never grammar: a comma join, a schema prefix, a quoted name in other letters,
+/// a name after a comment or a subquery, and a bare name in a `const` spliced in later. A literal
+/// naming no higher-owned name is not one.
+#[test]
+fn a_mention_of_a_higher_owned_name_in_any_spelling_needs_a_pin() {
+    let schema = Schema::head(&Bench::at(&At::Head));
+    let unpinned = "item.rs:1: Kernel SQL names `exec_requests`, which is Exec: an unpinned \
+                    cross-layer read";
+    for text in [
+        r#"fn f() { q("SELECT 1 FROM items, exec_requests"); }"#,
+        r#"fn f() { q("SELECT 1 FROM main.exec_requests"); }"#,
+        r#"fn f() { q("SELECT 1 FROM \"EXEC_Requests\""); }"#,
+        r#"fn f() { q("SELECT 1 FROM /* x */ exec_requests"); }"#,
+        r#"fn f() { q("SELECT 1 FROM (SELECT 2) s, exec_requests"); }"#,
+        r#"const T: &str = "exec_requests";"#,
+    ] {
+        let (problems, _) = scanned(&schema, "item.rs", text, CROSS_READS);
+        assert_eq!(problems, [unpinned], "{text}");
+    }
+    let (problems, _) = scanned(
+        &schema,
+        "item.rs",
+        r#"fn f() { q("SELECT 1 FROM x INDEXED BY Idx_Exec_Requests_Task"); }"#,
+        CROSS_READS,
+    );
+    assert_eq!(
+        problems,
+        [
+            "item.rs:1: Kernel SQL forces `idx_exec_requests_task` on `exec_requests`, which is \
+          Exec: an unpinned cross-layer read"
+        ]
+    );
+    for text in [
+        r#"fn f() { q("the request was refused: no table named"); }"#,
+        r#"fn f() { q("SELECT 1 FROM items JOIN tags ON tags.item_id = items.id"); }"#,
+        // Exec names its own tables.
+        r#"fn f() { q("SELECT 1 FROM exec_requests"); }"#,
+    ] {
+        let rel = if text.contains("exec_requests") {
+            "exec.rs"
+        } else {
+            "item.rs"
+        };
+        let (problems, _) = scanned(&schema, rel, text, CROSS_READS);
+        assert!(problems.is_empty(), "{text}: {problems:?}");
+    }
+}
+
+/// T7 unit: the statement authorizer records row reads and writes of `main` (and a read with no
+/// database, which `SQLite` reports for `count(*)`), allows a select, a function and a recursive
+/// CTE unrecorded, and denies everything else.
+#[test]
+fn classify_statement_records_rows_and_denies_the_rest() {
+    use rusqlite::hooks::{AuthAction as A, AuthContext, Authorization, TransactionOperation};
+    let ctx = |action, database_name| AuthContext {
+        action,
+        database_name,
+        accessor: None,
+    };
+    let read = |db| {
+        ctx(
+            A::Read {
+                table_name: "t",
+                column_name: "",
+            },
+            db,
+        )
+    };
+    for db in [None, Some("main")] {
+        assert_eq!(
+            classify_statement(&read(db)),
+            (Some(StmtSeen::Read("t".to_owned())), Authorization::Allow)
+        );
+    }
+    assert!(matches!(
+        classify_statement(&read(Some("temp"))),
+        (Some(StmtSeen::Refused(_)), Authorization::Deny)
+    ));
+    for action in [
+        A::Insert { table_name: "t" },
+        A::Update {
+            table_name: "t",
+            column_name: "c",
+        },
+        A::Delete { table_name: "t" },
+    ] {
+        assert_eq!(
+            classify_statement(&ctx(action, Some("main"))),
+            (Some(StmtSeen::Write("t".to_owned())), Authorization::Allow),
+            "{action:?}"
+        );
+        assert!(matches!(
+            classify_statement(&ctx(action, Some("aux"))),
+            (Some(StmtSeen::Refused(_)), Authorization::Deny)
+        ));
+    }
+    for action in [
+        A::Select,
+        A::Function {
+            function_name: "max",
+        },
+        A::Recursive,
+    ] {
+        assert_eq!(
+            classify_statement(&ctx(action, None)),
+            (None, Authorization::Allow),
+            "{action:?}"
+        );
+    }
+    for action in [
+        A::CreateTable { table_name: "t" },
+        A::Pragma {
+            pragma_name: "foreign_keys",
+            pragma_value: None,
+        },
+        A::Attach {
+            filename: ":memory:",
+        },
+        A::Savepoint {
+            operation: TransactionOperation::Begin,
+            savepoint_name: "s",
+        },
+        A::CreateVtable {
+            table_name: "f",
+            module_name: "fts5",
+        },
+        A::Unknown {
+            code: 0,
+            arg1: None,
+            arg2: None,
+        },
+    ] {
+        assert!(
+            matches!(
+                classify_statement(&ctx(action, Some("main"))),
+                (Some(StmtSeen::Refused(_)), Authorization::Deny)
+            ),
+            "{action:?}"
+        );
+    }
+}
+
+/// T7 fixture: a pinned statement is judged by what `SQLite` reports preparing it. A `count(*)`
+/// reads its table (reported with no column and no database); an update or a delete of a higher
+/// table is a write no pin may make; an `INSERT … SELECT` into its own level's table passes; a
+/// schema statement is denied; a syntax error reports `SQLite`'s message.
+#[test]
+fn a_pinned_statement_is_judged_by_what_sqlite_reports() {
+    const COUNT: &str = "SELECT count(*) FROM exec_requests";
+    const UPDATE: &str = "UPDATE exec_requests SET note = NULL WHERE id = 1";
+    const DELETE: &str = "DELETE FROM exec_requests WHERE id = 1";
+    const OWN: &str = "INSERT INTO claude_subagent_ends (session, agent_id, ended_at) SELECT session, '', 0 FROM exec_requests"; // harness-leak: a sessions table, as the real pin writes
+    let mut bench = Bench::at(&At::Head);
+    let schema = Schema::head(&bench);
+
+    let facts = pin_statement(&mut bench.conn, "p", COUNT);
+    assert!(facts.problems.is_empty(), "{:?}", facts.problems);
+    assert_eq!(facts.reads, set(&["exec_requests"]));
+    assert!(facts.writes.is_empty() && facts.forced.is_empty());
+    let pin = fixture("timeline.rs", "P", &["exec_requests"], &[], || {
+        vec![COUNT.to_owned()]
+    });
+    let problems = judged_pin(&mut bench, &schema, &pin, &const_source("P", COUNT));
+    assert!(problems.is_empty(), "{problems:?}");
+
+    let writes: [(&str, Statements); 2] = [
+        (UPDATE, || vec![UPDATE.to_owned()]),
+        (DELETE, || vec![DELETE.to_owned()]),
+    ];
+    for (sql, statements) in writes {
+        let facts = pin_statement(&mut bench.conn, "p", sql);
+        assert!(facts.problems.is_empty(), "{sql}: {:?}", facts.problems);
+        assert!(facts.writes.contains("exec_requests"), "{sql}");
+        let pin = fixture("timeline.rs", "P", &["exec_requests"], &[], statements);
+        let problems = judged_pin(&mut bench, &schema, &pin, &const_source("P", sql));
+        assert!(
+            problems.contains(
+                &"the pinned read timeline.rs::P writes `exec_requests`, which is Exec: a pin \
+                  only reads"
+                    .to_owned()
+            ),
+            "{sql}: {problems:?}"
+        );
+    }
+
+    let pin = fixture("timeline.rs", "P", &["exec_requests"], &[], || {
+        vec![OWN.to_owned()]
+    });
+    let problems = judged_pin(&mut bench, &schema, &pin, &const_source("P", OWN));
+    assert!(problems.is_empty(), "{problems:?}");
+
+    let facts = pin_statement(&mut bench.conn, "p", "CREATE TABLE t7_x (a)");
+    assert!(
+        facts
+            .problems
+            .iter()
+            .any(|p| p.starts_with("the pinned read p: denied `CreateTable")),
+        "{:?}",
+        facts.problems
+    );
+    assert!(!snapshot(&bench.conn).contains_key("t7_x"));
+
+    let facts = pin_statement(&mut bench.conn, "p", "SELEC 1 FROM exec_requests");
+    let problems: Vec<&String> = facts.problems.iter().collect();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].starts_with("the pinned read p does not prepare on a head database: ")
+            && problems[0].contains("syntax error"),
+        "{problems:?}"
+    );
+}
+
+/// T7 fixture: an index is forced when dropping it makes the statement fail to prepare with
+/// `no such index:`, `SQLite`'s error for a missing `INDEXED BY` target. The same statement
+/// without `INDEXED BY` forces nothing, so a pin listing the index is stale; the probe leaves every
+/// index in place.
+#[test]
+fn a_forced_index_is_the_one_whose_drop_fails_the_prepare() {
+    const PLAIN: &str = "SELECT task_id, session, agent_type, role, started_at
+       FROM exec_requests
+      WHERE state = 'running' AND task_id IS NOT NULL";
+    let forced = crate::work_state::RUNNING_RUNS_SQL;
+    let hint = ["indexed", "by", "idx_exec_requests_running_task"];
+    let unforced: Vec<String> = words(forced)
+        .into_iter()
+        .filter(|w| !hint.contains(&w.as_str()))
+        .collect();
+    assert_eq!(
+        unforced,
+        words(PLAIN),
+        "PLAIN is the statement less its hint"
+    );
+    let mut bench = Bench::at(&At::Head);
+    let schema = Schema::head(&bench);
+    let before = snapshot(&bench.conn);
+
+    let facts = pin_statement(&mut bench.conn, "p", forced);
+    assert!(facts.problems.is_empty(), "{:?}", facts.problems);
+    assert_eq!(facts.forced, set(&["idx_exec_requests_running_task"]));
+    let facts = pin_statement(&mut bench.conn, "p", PLAIN);
+    assert!(facts.problems.is_empty(), "{:?}", facts.problems);
+    assert!(facts.forced.is_empty(), "{:?}", facts.forced);
+    assert_eq!(
+        snapshot(&bench.conn),
+        before,
+        "the probe rolls every drop back"
+    );
+
+    let pin = fixture(
+        "work_state.rs",
+        "P",
+        &["exec_requests"],
+        &["idx_exec_requests_running_task"],
+        || vec![PLAIN.to_owned()],
+    );
+    let problems = judged_pin(&mut bench, &schema, &pin, &const_source("P", PLAIN));
+    assert_eq!(
+        problems,
+        ["the pin of work_state.rs::P lists forced indexes {\"idx_exec_requests_running_task\"}, \
+          and its statements force {}: a stale pin"]
+    );
+}
+
+/// T7 fixture: a pin is stale in either direction: listing a table its statements do not read, or
+/// missing one they do, or naming an item with no literal that mentions a higher-owned name.
+#[test]
+fn a_stale_pin_fails_both_ways() {
+    const ONE: &str = "SELECT id FROM exec_requests";
+    const TWO: &str =
+        "SELECT d.agent_id FROM exec_requests r JOIN exec_delivery d ON d.request_id = r.id";
+    let mut bench = Bench::at(&At::Head);
+    let schema = Schema::head(&bench);
+    let extra = fixture(
+        "timeline.rs",
+        "P",
+        &["exec_requests", "exec_delivery"],
+        &[],
+        || vec![ONE.to_owned()],
+    );
+    assert_eq!(
+        judged_pin(&mut bench, &schema, &extra, &const_source("P", ONE)),
+        [
+            "the pin of timeline.rs::P lists tables {\"exec_delivery\", \"exec_requests\"}, and \
+          SQLite reports its statements read {\"exec_requests\"}: a stale pin"
+        ]
+    );
+    let missing = fixture("timeline.rs", "P", &["exec_requests"], &[], || {
+        vec![TWO.to_owned()]
+    });
+    assert_eq!(
+        judged_pin(&mut bench, &schema, &missing, &const_source("P", TWO)),
+        [
+            "the pin of timeline.rs::P lists tables {\"exec_requests\"}, and SQLite reports its \
+          statements read {\"exec_delivery\", \"exec_requests\"}: a stale pin"
+        ]
+    );
+    let gone = fixture("timeline.rs", "Q", &["exec_requests"], &[], || {
+        vec![ONE.to_owned()]
+    });
+    assert_eq!(
+        judged_pin(&mut bench, &schema, &gone, &const_source("P", "SELECT 1")),
+        [
+            "the pin of timeline.rs::Q names an item with no literal that mentions a name above \
+          Sessions: a stale pin"
+        ]
+    );
+}
+
+/// T7 fixture: a pin's statements hold every literal of its item that mentions a higher-owned
+/// name, so `statements` cannot omit a branch: one omitted branch reading another table fails by
+/// the name, one reading the same table by its words; with both supplied the pin passes.
+#[test]
+fn a_pin_omitting_a_branch_fails_naming_the_literal() {
+    const TEXT: &str = r#"fn two(c: &C, a: u8) {
+    match a {
+        0 => c.prepare("SELECT id FROM exec_requests"),
+        1 => c.prepare("SELECT state FROM exec_requests WHERE id = 1"),
+        _ => c.prepare("SELECT request_id FROM exec_delivery"),
+    }
+}"#;
+    let mut bench = Bench::at(&At::Head);
+    let schema = Schema::head(&bench);
+    let short = fixture("timeline.rs", "two", &["exec_requests"], &[], || {
+        vec!["SELECT id FROM exec_requests".to_owned()]
+    });
+    let problems = judged_pin(&mut bench, &schema, &short, TEXT);
+    for want in [
+        "the pin of timeline.rs::two: its literal at line 4 (`select state from exec_requests \
+         where id 1 …`) occurs in none of its statements: `statements` misses a branch",
+        "the pin of timeline.rs::two: its literal at line 5 names `exec_delivery`, which none of \
+         its statements reads or forces: `statements` misses a branch",
+        "the pin of timeline.rs::two: its literal at line 5 (`select request_id from \
+         exec_delivery …`) occurs in none of its statements: `statements` misses a branch",
+    ] {
+        assert!(problems.contains(&want.to_owned()), "{want}: {problems:#?}");
+    }
+    let whole = fixture(
+        "timeline.rs",
+        "two",
+        &["exec_requests", "exec_delivery"],
+        &[],
+        || {
+            vec![
+                "SELECT id FROM exec_requests".to_owned(),
+                "SELECT state\n FROM exec_requests WHERE id = 1".to_owned(),
+                "SELECT request_id FROM exec_delivery".to_owned(),
+            ]
+        },
+    );
+    let problems = judged_pin(&mut bench, &schema, &whole, TEXT);
+    assert!(problems.is_empty(), "{problems:#?}");
 }
 
 /// T6: no migration outside the frozen legacy set touches another owner's table or what a pin
@@ -2209,6 +2934,7 @@ fn copy(p: &CrossRead) -> CrossRead {
         item: p.item,
         tables: p.tables,
         indexes: p.indexes,
+        statements: p.statements,
         why: p.why,
     }
 }
