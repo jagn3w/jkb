@@ -233,6 +233,26 @@ fn newest(runner: &refinery::Runner) -> i64 {
 /// [`crate::Error::ForeignKeyViolation`] if a migration left a dangling foreign-key
 /// reference, or [`crate::Error::Sqlite`] if a PRAGMA or the version marker fails.
 pub fn run_registered(conn: &mut Connection, registry: &Registry) -> Result<()> {
+    let sequences: Vec<refinery::Runner> = extension_runners(registry)?
+        .into_iter()
+        .map(|(_, runner)| runner)
+        .collect();
+    run_sequences(
+        conn,
+        &embedded::migrations::runner(),
+        embedded_numbering(),
+        &sequences,
+        registry,
+    )
+}
+
+/// Each registered extension's migration runner, by its name, in the order [`run_registered`]
+/// runs them after the kernel's: the registry's dependency order, each numbering checked and its
+/// history table set to `jkb_migrations_<name>`.
+///
+/// # Errors
+/// [`crate::Error::MigrationNumbering`] when an extension's migrations are misnumbered.
+fn extension_runners(registry: &Registry) -> Result<Vec<(&'static str, refinery::Runner)>> {
     let mut sequences = Vec::new();
     for ext in registry.extensions() {
         let Some(migrations) = &ext.migrations else {
@@ -244,15 +264,58 @@ pub fn run_registered(conn: &mut Connection, registry: &Registry) -> Result<()> 
         // The name is validated `[a-z][a-z0-9_]*` by the registry, so it is never empty and
         // refinery's empty-name panic is unreachable.
         runner.set_migration_table_name(history_table(ext.name));
-        sequences.push(runner);
+        sequences.push((ext.name, runner));
     }
-    run_sequences(
-        conn,
-        &embedded::migrations::runner(),
-        embedded_numbering(),
-        &sequences,
-        registry,
-    )
+    Ok(sequences)
+}
+
+/// One migration as [`run_registered`] applies it: its sequence's owner, its file (`V067__x.sql`
+/// for the kernel's, `exec/V001__x.sql` for an extension's), its SQL, and whether it is in the
+/// frozen legacy set.
+#[cfg(test)]
+pub(crate) struct Planned {
+    pub owner: &'static str,
+    pub file: String,
+    pub sql: String,
+    pub legacy: bool,
+}
+
+/// Every migration `registry`'s open runs, in the order it runs them: the kernel runner's, then
+/// each extension's from [`extension_runners`], each sequence by version. The one order the
+/// migration-ownership check replays, so the replay and the real open cannot disagree on it.
+#[cfg(test)]
+pub(crate) fn sequence(registry: &Registry) -> Vec<Planned> {
+    let legacy: std::collections::BTreeSet<&str> = crate::extension::tests::LEGACY
+        .lines()
+        .filter_map(|l| l.split_once("  ").map(|(_, n)| n))
+        .collect();
+    let sorted = |runner: &refinery::Runner| {
+        let mut list: Vec<refinery::Migration> = runner.get_migrations().clone();
+        list.sort_by_key(refinery::Migration::version);
+        list
+    };
+    let mut out = Vec::new();
+    for m in sorted(&embedded::migrations::runner()) {
+        let file = format!("V{:03}__{}.sql", m.version(), m.name());
+        out.push(Planned {
+            owner: KERNEL.name,
+            legacy: legacy.contains(file.as_str()),
+            file,
+            sql: m.sql().unwrap_or_default().to_owned(),
+        });
+    }
+    let runners = extension_runners(registry).unwrap_or_else(|e| panic!("{e}"));
+    for (owner, runner) in runners {
+        for m in sorted(&runner) {
+            out.push(Planned {
+                owner,
+                file: format!("{owner}/V{:03}__{}.sql", m.version(), m.name()),
+                sql: m.sql().unwrap_or_default().to_owned(),
+                legacy: false,
+            });
+        }
+    }
+    out
 }
 
 /// [`run_registered`] with every in-tree extension, as [`crate::Db::open`] migrates.

@@ -15,10 +15,13 @@
 //! **T6 `migration-ownership`.** Every migration outside the frozen legacy set (the kernel's V067
 //! on and every extension's own sequence) may create, alter or drop only objects on its own
 //! owner's tables, never alter or drop a table a pinned read names, and never drop or re-create
-//! an index one forces. To change one, first replace the read with a slot. An index or trigger
-//! whose table the check cannot find is refused rather than skipped, and a `RENAME TO` is judged
-//! by its target. A table its owner retired (`Extension::retired`) may be named only by that
-//! owner's exact `DROP TABLE [IF EXISTS] <name>` statement.
+//! an index one forces. To change one, first replace the read with a slot. No rule reads SQL
+//! text: the migrations are replayed in the order the open runs them, and each non-legacy one is
+//! judged by the CREATE, DROP and ALTER actions `SQLite`'s authorizer reports (resolved names,
+//! each index's and trigger's table, the database) and by the `sqlite_schema` rows it added,
+//! removed or rewrote, which show a rename's target, the dependants it rewrites, and implicit
+//! drops. An action the check does not recognise is denied before it runs. A table its owner
+//! retired (`Extension::retired`) allows only that owner's drop, and its name never comes back.
 //!
 //! Test code is out of scope: tests move with their domain in S1 to S6.
 
@@ -804,7 +807,7 @@ fn registry() -> std::sync::Arc<Registry> {
 }
 
 /// What each pin's statement was found to read: its higher-owned tables and forced indexes.
-type Seen = BTreeMap<(&'static str, &'static str), (BTreeSet<String>, BTreeSet<String>)>;
+type PinReads = BTreeMap<(&'static str, &'static str), (BTreeSet<String>, BTreeSet<String>)>;
 
 /// Every lib.rs declaration is placed, with its marker; every placed name is declared.
 fn placement_problems(declared: &BTreeMap<String, Build>) -> Vec<String> {
@@ -876,7 +879,7 @@ fn sql_problems(
     source: &Source,
     items: &[(usize, usize, String)],
     schema: &Schema,
-    seen: &mut Seen,
+    seen: &mut PinReads,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     for (at, text) in &source.strings {
@@ -954,7 +957,7 @@ fn layering_problems(src: &Path) -> Vec<String> {
     let mut files = Vec::new();
     sources(src, src, &mut files);
     files.sort();
-    let mut seen = Seen::new();
+    let mut seen = PinReads::new();
     for (rel, raw) in &files {
         if is_test_file(rel) {
             continue;
@@ -1002,21 +1005,16 @@ fn layering_problems(src: &Path) -> Vec<String> {
 }
 
 /// Every pin reads only tables, and forces only indexes on them, that the frozen legacy
-/// migrations created: what exists in every database whatever its registry.
+/// migrations created: what exists in every database whatever its registry, read from the
+/// replay's schema once the legacy set has run.
 fn pin_problems() -> Vec<String> {
-    let legacy = legacy_sql();
-    let created = |kind: &str, name: &str| {
-        legacy.iter().any(|sql| {
-            ddl(sql).iter().any(|d| {
-                d.verb == "CREATE" && d.object.eq_ignore_ascii_case(kind) && d.name == name
-            })
-        })
-    };
-    let indexes = index_tables();
+    let replay = replay(&registry(), CROSS_READS, &At::Head);
+    let legacy = &replay.legacy_schema;
+    let created = |kind: &str, name: &str| legacy.get(&fold(name)).filter(|r| r.kind == kind);
     let mut problems = Vec::new();
     for pin in CROSS_READS {
         for table in pin.tables {
-            if !created("TABLE", table) {
+            if created("table", table).is_none() {
                 problems.push(format!(
                     "the pin of {}::{} reads `{table}`, which no legacy migration created",
                     pin.file, pin.item
@@ -1024,20 +1022,18 @@ fn pin_problems() -> Vec<String> {
             }
         }
         for index in pin.indexes {
-            if !created("INDEX", index) {
-                problems.push(format!(
+            match created("index", index) {
+                None => problems.push(format!(
                     "the pin of {}::{} forces `{index}`, which no legacy migration created",
                     pin.file, pin.item
-                ));
-            }
-            if !indexes
-                .get(*index)
-                .is_some_and(|t| pin.tables.contains(&t.as_str()))
-            {
-                problems.push(format!(
-                    "the pin of {}::{} forces `{index}`, which is on none of its tables",
-                    pin.file, pin.item
-                ));
+                )),
+                Some(row) if !pin.tables.iter().any(|t| fold(t) == fold(&row.table)) => {
+                    problems.push(format!(
+                        "the pin of {}::{} forces `{index}`, which is on none of its tables",
+                        pin.file, pin.item
+                    ));
+                }
+                Some(_) => {}
             }
         }
     }
@@ -1045,200 +1041,284 @@ fn pin_problems() -> Vec<String> {
 }
 
 // ---- T6: migration ownership ---------------------------------------------------------------------
+//
+// No rule here reads SQL text. Every migration is replayed in the order the open runs it, and each
+// non-legacy one is judged by what `SQLite` reports doing: the actions its authorizer sees, and the
+// rows of `sqlite_schema` it added, removed or rewrote.
 
-/// One DDL statement: `CREATE INDEX name ON table` is `{ verb: CREATE, object: INDEX, name, on }`.
-///
-/// `ALTER TABLE name RENAME TO target` carries `renamed_to: Some(target)`, judged like the name.
-#[derive(Debug)]
-struct Ddl {
-    verb: String,
-    object: String,
+/// A name as `SQLite` compares identifiers: ASCII case folded.
+fn fold(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
+/// One row of `sqlite_schema`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Row {
+    kind: String,
     name: String,
-    on: Option<String>,
-    renamed_to: Option<String>,
+    table: String,
+    sql: Option<String>,
 }
 
-/// `sql` with its `--` comments removed.
-fn strip_comments(sql: &str) -> String {
-    sql.lines()
-        .map(|l| l.find("--").map_or(l, |i| &l[..i]))
-        .collect::<Vec<_>>()
-        .join("\n")
+/// `main`'s `sqlite_schema`, by folded name.
+type Snapshot = BTreeMap<String, Row>;
+
+fn snapshot(conn: &rusqlite::Connection) -> Snapshot {
+    let mut stmt = conn
+        .prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema")
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok(Row {
+            kind: r.get(0)?,
+            name: r.get(1)?,
+            table: r.get(2)?,
+            sql: r.get(3)?,
+        })
+    })
+    .unwrap()
+    .map(|r| {
+        let r = r.unwrap();
+        (fold(&r.name), r)
+    })
+    .collect()
 }
 
-/// Whether `statement` is exactly `DROP TABLE [IF EXISTS] <table>`: keywords in any case, the
-/// name exactly as given, unquoted and unqualified, nothing else.
-fn is_exact_drop(statement: &str, table: &str) -> bool {
-    let words: Vec<&str> = statement.split_whitespace().collect();
-    let keywords = |want: &[&str]| {
-        words.len() == want.len() + 1
-            && words
-                .iter()
-                .zip(want)
-                .all(|(w, k)| w.eq_ignore_ascii_case(k))
-    };
-    words.last() == Some(&table)
-        && (keywords(&["DROP", "TABLE"]) || keywords(&["DROP", "TABLE", "IF", "EXISTS"]))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verb {
+    Create,
+    Drop,
+    Alter,
 }
 
-/// The DDL statements of a migration's SQL.
-fn ddl(sql: &str) -> Vec<Ddl> {
-    let text = strip_comments(sql);
-    let words: Vec<String> = text
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
-    let mut out = Vec::new();
-    for i in 0..words.len() {
-        let verb = upper[i].as_str();
-        if !matches!(verb, "CREATE" | "ALTER" | "DROP") {
-            continue;
-        }
-        let mut j = i + 1;
-        while upper
-            .get(j)
-            .is_some_and(|w| matches!(w.as_str(), "UNIQUE" | "TEMP" | "TEMPORARY" | "VIRTUAL"))
-        {
-            j += 1;
-        }
-        let Some(object) = upper.get(j) else { continue };
-        if !matches!(object.as_str(), "TABLE" | "INDEX" | "TRIGGER" | "VIEW") {
-            continue;
-        }
-        j += 1;
-        // IF [NOT] EXISTS
-        while upper
-            .get(j)
-            .is_some_and(|w| matches!(w.as_str(), "IF" | "NOT" | "EXISTS"))
-        {
-            j += 1;
-        }
-        let Some(name) = words.get(j) else { continue };
-        let on = upper[j..]
-            .iter()
-            .position(|w| w == "ON")
-            .filter(|_| matches!(object.as_str(), "INDEX" | "TRIGGER"))
-            .and_then(|k| words.get(j + k + 1).cloned());
-        // `RENAME TO`, not `RENAME COLUMN … TO`.
-        let renamed_to = (verb == "ALTER"
-            && object == "TABLE"
-            && upper.get(j + 1).is_some_and(|w| w == "RENAME")
-            && upper.get(j + 2).is_some_and(|w| w == "TO"))
-        .then(|| words.get(j + 3).cloned())
-        .flatten();
-        out.push(Ddl {
-            verb: verb.to_owned(),
-            object: object.clone(),
-            name: name.clone(),
-            on,
-            renamed_to,
-        });
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Object {
+    Table,
+    Index,
+    Trigger,
+    View,
+}
+
+/// One schema action `SQLite` reported: `table` is the object itself for a table or view, and the
+/// table `SQLite` names for an index or trigger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Act {
+    verb: Verb,
+    object: Object,
+    name: String,
+    table: String,
+    db: String,
+}
+
+impl std::fmt::Display for Act {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let verb = match self.verb {
+            Verb::Create => "CREATE",
+            Verb::Drop => "DROP",
+            Verb::Alter => "ALTER",
+        };
+        let object = match self.object {
+            Object::Table => "TABLE",
+            Object::Index => "INDEX",
+            Object::Trigger => "TRIGGER",
+            Object::View => "VIEW",
+        };
+        write!(f, "`{verb} {object} {}`", self.name)
     }
-    out
 }
 
-/// Every frozen legacy migration's SQL, named by the pin `LEGACY`.
-fn legacy_sql() -> Vec<String> {
-    crate::migrate::kernel_runner()
-        .get_migrations()
-        .iter()
-        .filter(|m| legacy_names().contains(&format!("V{:03}__{}.sql", m.version(), m.name())))
-        .map(|m| m.sql().unwrap_or_default().to_owned())
-        .collect()
+/// What the authorizer saw: a schema action it let run, or what it denied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seen {
+    Act(Act),
+    Refused(String),
 }
 
-/// The frozen legacy set's file names, read from the one pin.
-fn legacy_names() -> BTreeSet<String> {
-    crate::extension::tests::LEGACY
-        .lines()
-        .filter_map(|l| l.split_once("  ").map(|(_, n)| n.to_owned()))
-        .collect()
+/// The authorizer's verdict on one reported action. It fails closed: an action this check does
+/// not recognise is denied, so the statement never runs.
+// One arm per action SQLite can report, so the list is checkable at a glance.
+#[allow(clippy::too_many_lines)]
+fn classify(
+    ctx: &rusqlite::hooks::AuthContext<'_>,
+) -> (Option<Seen>, rusqlite::hooks::Authorization) {
+    use rusqlite::hooks::{AuthAction as A, Authorization};
+    let db = ctx.database_name.unwrap_or("");
+    let refuse = |what: String| (Some(Seen::Refused(what)), Authorization::Deny);
+    let ddl = |verb: Verb, object: Object, name: &str, table: &str, db: &str| {
+        let act = Act {
+            verb,
+            object,
+            name: name.to_owned(),
+            table: table.to_owned(),
+            db: db.to_owned(),
+        };
+        if db == "main" {
+            (Some(Seen::Act(act)), Authorization::Allow)
+        } else {
+            refuse(format!(
+                "{act} in database `{db}`: a migration changes only `main`"
+            ))
+        }
+    };
+    // SQLite's own schema bookkeeping is allowed in any database: the diff judges its effect.
+    let dml = |table: &str, what: &str| {
+        if db == "main" || matches!(fold(table).as_str(), "sqlite_master" | "sqlite_temp_master") {
+            (None, Authorization::Allow)
+        } else {
+            refuse(format!(
+                "{what} `{table}` in database `{db}`: a migration reads and writes only `main`"
+            ))
+        }
+    };
+    let temp = |what: &str, name: &str| {
+        refuse(format!(
+            "`{what} {name}`: a migration changes only `main`, never `temp`"
+        ))
+    };
+    match ctx.action {
+        A::CreateTable { table_name } => ddl(Verb::Create, Object::Table, table_name, table_name, db),
+        A::CreateIndex {
+            index_name,
+            table_name,
+        } => ddl(Verb::Create, Object::Index, index_name, table_name, db),
+        A::CreateTrigger {
+            trigger_name,
+            table_name,
+        } => ddl(Verb::Create, Object::Trigger, trigger_name, table_name, db),
+        A::CreateView { view_name } => ddl(Verb::Create, Object::View, view_name, view_name, db),
+        A::DropTable { table_name } => ddl(Verb::Drop, Object::Table, table_name, table_name, db),
+        A::DropIndex {
+            index_name,
+            table_name,
+        } => ddl(Verb::Drop, Object::Index, index_name, table_name, db),
+        A::DropTrigger {
+            trigger_name,
+            table_name,
+        } => ddl(Verb::Drop, Object::Trigger, trigger_name, table_name, db),
+        A::DropView { view_name } => ddl(Verb::Drop, Object::View, view_name, view_name, db),
+        // `ALTER TABLE` carries its database in the action, and the context's is then `None`.
+        A::AlterTable {
+            database_name,
+            table_name,
+        } => ddl(Verb::Alter, Object::Table, table_name, table_name, database_name),
+        A::Read { table_name, .. } => dml(table_name, "a read of"),
+        A::Insert { table_name } => dml(table_name, "an insert into"),
+        A::Update { table_name, .. } => dml(table_name, "an update of"),
+        A::Delete { table_name } => dml(table_name, "a delete from"),
+        // A reindex rebuilds an index and changes no schema.
+        A::Select | A::Function { .. } | A::Recursive | A::Reindex { .. } => {
+            (None, Authorization::Allow)
+        }
+        A::CreateTempTable { table_name } => temp("CREATE TEMP TABLE", table_name),
+        A::CreateTempIndex { index_name, .. } => temp("CREATE TEMP INDEX", index_name),
+        A::CreateTempTrigger { trigger_name, .. } => temp("CREATE TEMP TRIGGER", trigger_name),
+        A::CreateTempView { view_name } => temp("CREATE TEMP VIEW", view_name),
+        A::DropTempTable { table_name } => temp("DROP TEMP TABLE", table_name),
+        A::DropTempIndex { index_name, .. } => temp("DROP TEMP INDEX", index_name),
+        A::DropTempTrigger { trigger_name, .. } => temp("DROP TEMP TRIGGER", trigger_name),
+        A::DropTempView { view_name } => temp("DROP TEMP VIEW", view_name),
+        A::Attach { filename } => refuse(format!(
+            "`ATTACH '{filename}'`: a migration changes only `main`"
+        )),
+        A::Detach { database_name } => refuse(format!(
+            "`DETACH {database_name}`: a migration changes only `main`"
+        )),
+        // `ALTER TABLE … ADD COLUMN` with a CHECK or NOT NULL constraint has `SQLite` verify the
+        // table through `pragma_quick_check`, a read that changes nothing. Measured on exec V1.
+        A::Pragma {
+            pragma_name: "quick_check",
+            ..
+        } => (None, Authorization::Allow),
+        A::Pragma { pragma_name, .. } => refuse(format!(
+            "`PRAGMA {pragma_name}`: the migration runner owns the connection's pragmas"
+        )),
+        A::Transaction { operation } => refuse(format!(
+            "a transaction's {operation:?}: the migration runner owns the transaction"
+        )),
+        A::Savepoint {
+            operation,
+            savepoint_name,
+        } => refuse(format!(
+            "savepoint `{savepoint_name}`'s {operation:?}: the migration runner owns the transaction"
+        )),
+        A::Analyze { table_name } => refuse(format!(
+            "`ANALYZE {table_name}`: it creates `sqlite_stat` tables no extension owns"
+        )),
+        A::CreateVtable {
+            table_name,
+            module_name,
+        } => refuse(format!(
+            "`CREATE VIRTUAL TABLE {table_name} USING {module_name}`: this check does not judge a \
+             virtual table's shadow tables"
+        )),
+        A::DropVtable {
+            table_name,
+            module_name,
+        } => refuse(format!(
+            "`DROP TABLE {table_name}` of a `{module_name}` virtual table: this check does not \
+             judge a virtual table's shadow tables"
+        )),
+        A::Unknown { code, .. } => refuse(format!(
+            "an action `SQLite` reported as code {code}, which this check does not know"
+        )),
+        other => refuse(format!("`{other:?}`, an action this check does not know")),
+    }
 }
 
-/// What T6 refuses in one non-legacy migration of `owner`'s sequence.
-fn migration_problems(
+/// The action judge: what the reported actions of `owner`'s migration `file` do that T6 refuses.
+fn action_problems(
+    acts: &[Act],
     owner: &str,
     file: &str,
-    sql: &str,
     registry: &Registry,
     pins: &[CrossRead],
-) -> Vec<String> {
-    let indexes = index_tables();
-    let mut problems = Vec::new();
-    // Statement by statement, so a retired table's drop is judged by its own statement's text.
-    let text = strip_comments(sql);
-    for (statement, d) in text
-        .split(';')
-        .flat_map(|st| ddl(st).into_iter().map(move |d| (st, d)))
-    {
-        if let Some(target) = &d.renamed_to {
-            let target_owner = registry.owner_of(target);
-            if target_owner != Some(owner) {
-                problems.push(format!(
-                    "{file}: `ALTER TABLE {} RENAME TO {target}` names `{target}`, which is {}'s, \
-                     not {owner}'s",
-                    d.name,
-                    target_owner.unwrap_or("no extension")
-                ));
-            }
-        }
-        let table = match d.object.as_str() {
-            "TABLE" | "VIEW" => Some(d.name.clone()),
-            "INDEX" => d.on.clone().or_else(|| indexes.get(&d.name).cloned()),
-            "TRIGGER" => d.on.clone(),
-            _ => None,
-        };
-        // An index or trigger whose table cannot be told is refused, not skipped: a name this
-        // reader does not resolve exactly (`IDX_X` for `idx_x`, or `main.idx_x`, read as `main`)
-        // would otherwise pass every rule below unjudged.
-        if table.is_none() {
-            problems.push(format!(
-                "{file}: `{} {} {}` names no table this check can find: name the index as it \
-                 was created, lowercase and unqualified",
-                d.verb, d.object, d.name
+) -> BTreeSet<String> {
+    let mut problems = BTreeSet::new();
+    for act in acts {
+        let table = fold(&act.table);
+        let retirer = registry.retired_by(&table);
+        // (a) A retired table: its owner's drop, in whatever spelling SQLite resolved, and nothing else.
+        let own_drop =
+            act.verb == Verb::Drop && act.object == Object::Table && retirer == Some(owner);
+        if let Some(retirer) = retirer.filter(|_| !own_drop) {
+            problems.insert(format!(
+                "{file}: {act} names `{table}`, which `{retirer}` retired: the only DDL on a \
+                 retired table is its owner's drop"
             ));
-        }
-        if let Some(table) = &table {
-            let table_owner = registry.owner_of(table);
-            // A table its owner retired: its exact drop, and nothing else.
-            let retired_drop = table_owner.is_none()
-                && registry.retired_by(table) == Some(owner)
-                && d.verb == "DROP"
-                && d.object == "TABLE"
-                && is_exact_drop(statement, table);
-            if let Some(retirer) = registry.retired_by(table).filter(|_| !retired_drop) {
-                problems.push(format!(
-                    "{file}: `{} {} {}` names `{table}`, which `{retirer}` retired: the only DDL \
-                     allowed on a retired table is its owner's `DROP TABLE {table}`",
-                    d.verb, d.object, d.name
-                ));
-            } else if table_owner != Some(owner) && !retired_drop {
-                problems.push(format!(
-                    "{file}: `{} {} {}` is DDL on `{table}`, which is {}'s, not {owner}'s",
-                    d.verb,
-                    d.object,
-                    d.name,
+        } else if !own_drop {
+            // (b) Ownership: a table nobody owns (a scratch table) is refused like another's.
+            let table_owner = registry.owner_of(&table);
+            if table_owner != Some(owner) {
+                problems.insert(format!(
+                    "{file}: {act} is DDL on `{table}`, which is {}'s, not {owner}'s",
                     table_owner.unwrap_or("no extension")
                 ));
             }
-            if d.object == "TABLE" && matches!(d.verb.as_str(), "ALTER" | "DROP") {
-                for pin in pins.iter().filter(|p| p.tables.contains(&table.as_str())) {
-                    problems.push(format!(
-                        "{file}: `{} TABLE {table}` changes a table the pinned read {}::{} names: \
-                         replace the read with a slot first",
-                        d.verb, pin.file, pin.item
-                    ));
-                }
+        }
+        // (c) A table a pin names is never altered or dropped.
+        if act.object == Object::Table && matches!(act.verb, Verb::Alter | Verb::Drop) {
+            for pin in pins
+                .iter()
+                .filter(|p| p.tables.iter().any(|t| fold(t) == table))
+            {
+                problems.insert(format!(
+                    "{file}: {act} changes a table the pinned read {}::{} names: replace the read \
+                     with a slot first",
+                    pin.file, pin.item
+                ));
             }
         }
-        if d.object == "INDEX" && matches!(d.verb.as_str(), "DROP" | "CREATE") {
-            for pin in pins.iter().filter(|p| p.indexes.contains(&d.name.as_str())) {
-                problems.push(format!(
-                    "{file}: `{} INDEX {}` changes an index the pinned read {}::{} forces: \
-                     replace the read with a slot first",
-                    d.verb, d.name, pin.file, pin.item
+        // (d) An index a pin forces is never dropped or re-created: a byte-identical re-create
+        // leaves no diff, so only this rule sees it.
+        if act.object == Object::Index && matches!(act.verb, Verb::Create | Verb::Drop) {
+            let index = fold(&act.name);
+            for pin in pins
+                .iter()
+                .filter(|p| p.indexes.iter().any(|i| fold(i) == index))
+            {
+                problems.insert(format!(
+                    "{file}: {act} changes an index the pinned read {}::{} forces: replace the \
+                     read with a slot first",
+                    pin.file, pin.item
                 ));
             }
         }
@@ -1246,32 +1326,260 @@ fn migration_problems(
     problems
 }
 
-/// Every non-legacy migration of every sequence, with its owner.
-fn non_legacy_migrations() -> Vec<(String, String, String)> {
-    let legacy = legacy_names();
-    let mut out = Vec::new();
-    for m in crate::migrate::kernel_runner().get_migrations() {
-        let name = format!("V{:03}__{}.sql", m.version(), m.name());
-        if !legacy.contains(&name) {
-            out.push((
-                "kernel".to_owned(),
-                name,
-                m.sql().unwrap_or_default().to_owned(),
-            ));
+/// Every schema row that differs between `before` and `after`, as (before, after).
+fn changed_rows<'a>(
+    before: &'a Snapshot,
+    after: &'a Snapshot,
+) -> Vec<(Option<&'a Row>, Option<&'a Row>)> {
+    let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    names
+        .into_iter()
+        // SQLite creates it for an owner's AUTOINCREMENT table, and the legacy set made it anyway.
+        .filter(|name| name.as_str() != "sqlite_sequence")
+        .map(|name| (before.get(name), after.get(name)))
+        .filter(|(b, a)| b != a)
+        .collect()
+}
+
+/// The diff judge: what the schema rows `owner`'s migration `file` added, removed or rewrote do
+/// that T6 refuses. It sees what no action reports: a rename's target, the dependants a rename
+/// rewrites, and implicit drops.
+fn diff_problems(
+    before: &Snapshot,
+    after: &Snapshot,
+    owner: &str,
+    file: &str,
+    registry: &Registry,
+    pins: &[CrossRead],
+) -> BTreeSet<String> {
+    let mut problems = BTreeSet::new();
+    for (b, a) in changed_rows(before, after) {
+        let Some(row) = a.or(b) else { continue };
+        let how = match (b, a) {
+            (None, _) => "adds",
+            (_, None) => "removes",
+            _ => "rewrites",
+        };
+        let what = format!("the schema row `{} {}`", row.kind, row.name);
+        let tables: BTreeSet<String> = b.iter().chain(a.iter()).map(|r| fold(&r.table)).collect();
+        // (e) Every row it touches is on one of its owner's tables, except a row leaving with a
+        // table its owner retired and dropped here.
+        for table in &tables {
+            let table_owner = registry.owner_of(table);
+            let retired_drop = a.is_none()
+                && registry.retired_by(table) == Some(owner)
+                && !after.contains_key(table);
+            if table_owner != Some(owner) && !retired_drop {
+                problems.insert(format!(
+                    "{file}: it {how} {what} on `{table}`, which is {}'s, not {owner}'s",
+                    table_owner.unwrap_or("no extension")
+                ));
+            }
         }
-    }
-    for ext in registry().extensions() {
-        if let Some(migrations) = &ext.migrations {
-            for m in (migrations.runner)().get_migrations() {
-                out.push((
-                    ext.name.to_owned(),
-                    format!("{}/V{:03}__{}.sql", ext.name, m.version(), m.name()),
-                    m.sql().unwrap_or_default().to_owned(),
+        // (f) A retired name never comes back, by a create or a rename to it.
+        if let Some(a) = a {
+            let names: BTreeSet<String> = [fold(&a.name), fold(&a.table)].into_iter().collect();
+            for name in names {
+                if let Some(retirer) = registry.retired_by(&name) {
+                    problems.insert(format!(
+                        "{file}: it {how} {what}, which brings back `{name}`, which `{retirer}` \
+                         retired: a retired name is never re-created"
+                    ));
+                }
+            }
+        }
+        // (g) A pinned table's own row, or a forced index, is never changed.
+        let name = fold(&row.name);
+        for pin in pins {
+            if row.kind == "table" && pin.tables.iter().any(|t| fold(t) == name) {
+                problems.insert(format!(
+                    "{file}: it {how} {what}, a table the pinned read {}::{} names: replace the \
+                     read with a slot first",
+                    pin.file, pin.item
+                ));
+            }
+            if row.kind == "index" && pin.indexes.iter().any(|i| fold(i) == name) {
+                problems.insert(format!(
+                    "{file}: it {how} {what}, an index the pinned read {}::{} forces: replace the \
+                     read with a slot first",
+                    pin.file, pin.item
                 ));
             }
         }
     }
-    out
+    problems
+}
+
+/// What judging one migration found.
+struct Verdict {
+    /// Whether `SQLite` applied it: false when the authorizer denied an action or it failed.
+    applied: bool,
+    problems: BTreeSet<String>,
+    /// How many schema rows it added, removed or rewrote.
+    changed: usize,
+}
+
+/// Judge `owner`'s migration `file` on `conn`, inside `SAVEPOINT t6`: kept when `keep` and it
+/// applied, rolled back otherwise.
+fn judged(
+    conn: &mut rusqlite::Connection,
+    migration: (&str, &str, &str),
+    registry: &Registry,
+    pins: &[CrossRead],
+    keep: bool,
+) -> Verdict {
+    use rusqlite::hooks::{AuthContext, Authorization};
+    let (owner, file, sql) = migration;
+    let before = snapshot(conn);
+    // Issued before the authorizer is set, which would deny it.
+    conn.execute_batch("SAVEPOINT t6").unwrap();
+    let sink: std::sync::Arc<std::sync::Mutex<Vec<Seen>>> = std::sync::Arc::default();
+    let hook = std::sync::Arc::clone(&sink);
+    conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        let (seen, verdict) = classify(&ctx);
+        if let Some(seen) = seen {
+            hook.lock().unwrap().push(seen);
+        }
+        verdict
+    }))
+    .unwrap();
+    let applied = conn.execute_batch(sql);
+    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .unwrap();
+    let after = snapshot(conn);
+    let seen = std::mem::take(&mut *sink.lock().unwrap());
+
+    let mut acts = Vec::new();
+    let mut problems = BTreeSet::new();
+    for s in seen {
+        match s {
+            Seen::Act(act) => acts.push(act),
+            Seen::Refused(what) => {
+                problems.insert(format!("{file}: denied {what}"));
+            }
+        }
+    }
+    let verdict = if let Err(e) = applied {
+        if problems.is_empty() {
+            problems.insert(format!("{file}: SQLite refused it: {e}"));
+        }
+        Verdict {
+            applied: false,
+            problems,
+            changed: 0,
+        }
+    } else {
+        problems.extend(action_problems(&acts, owner, file, registry, pins));
+        problems.extend(diff_problems(&before, &after, owner, file, registry, pins));
+        Verdict {
+            applied: true,
+            problems,
+            changed: changed_rows(&before, &after).len(),
+        }
+    };
+    if !(keep && verdict.applied) {
+        conn.execute_batch("ROLLBACK TO t6").unwrap();
+    }
+    conn.execute_batch("RELEASE t6").unwrap();
+    verdict
+}
+
+/// Where a replay stops.
+enum At {
+    /// After every migration.
+    Head,
+    /// Just before the migration file named, so a fixture can stand in for it.
+    Before(&'static str),
+}
+
+/// A replay of the migrations the open runs, with what T6 found in them.
+struct Replay {
+    conn: rusqlite::Connection,
+    /// The schema once the frozen legacy set has run: what exists in every database whatever its
+    /// registry.
+    legacy_schema: Snapshot,
+    /// How many legacy migrations ran, unjudged.
+    legacy: usize,
+    /// How many non-legacy migrations were judged.
+    judged: usize,
+    problems: BTreeSet<String>,
+}
+
+/// Replay `registry`'s migrations in the order its open runs them ([`crate::migrate::sequence`]),
+/// on a raw in-memory connection with foreign keys off as the runner holds them. A legacy
+/// migration runs unjudged; each other is judged and kept.
+fn replay(registry: &Registry, pins: &[CrossRead], stop: &At) -> Replay {
+    // Not through `Db`: the authorizer needs `&mut Connection`, and `Db` owns its connection on
+    // the writer thread.
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    let mut legacy_schema = None;
+    let (mut legacy, mut judged_count) = (0, 0);
+    let mut problems = BTreeSet::new();
+    for m in crate::migrate::sequence(registry) {
+        if matches!(stop, At::Before(file) if m.file == *file) {
+            break;
+        }
+        if m.legacy {
+            conn.execute_batch(&m.sql)
+                .unwrap_or_else(|e| panic!("legacy {}: {e}", m.file));
+            legacy += 1;
+            continue;
+        }
+        legacy_schema.get_or_insert_with(|| snapshot(&conn));
+        let verdict = judged(&mut conn, (m.owner, &m.file, &m.sql), registry, pins, true);
+        judged_count += 1;
+        problems.extend(verdict.problems);
+    }
+    let legacy_schema = legacy_schema.unwrap_or_else(|| snapshot(&conn));
+    Replay {
+        conn,
+        legacy_schema,
+        legacy,
+        judged: judged_count,
+        problems,
+    }
+}
+
+/// One test's database, replayed to `At` once, on which each fixture case is judged and rolled
+/// back.
+struct Bench {
+    replay: Replay,
+    registry: std::sync::Arc<Registry>,
+}
+
+impl Bench {
+    fn at(stop: &At) -> Self {
+        let registry = registry();
+        let replay = replay(&registry, CROSS_READS, stop);
+        assert!(replay.problems.is_empty(), "{:?}", replay.problems);
+        Self { replay, registry }
+    }
+
+    /// Judge `sql` as `owner`'s migration `file`, then roll it back.
+    fn judge(&mut self, owner: &str, file: &str, sql: &str, pins: &[CrossRead]) -> Verdict {
+        judged(
+            &mut self.replay.conn,
+            (owner, file, sql),
+            &self.registry,
+            pins,
+            false,
+        )
+    }
+
+    /// [`Bench::judge`], asserting `SQLite` applied it, so a refusal is the rule's and never a
+    /// syntax error's.
+    fn problems(
+        &mut self,
+        owner: &str,
+        file: &str,
+        sql: &str,
+        pins: &[CrossRead],
+    ) -> BTreeSet<String> {
+        let verdict = self.judge(owner, file, sql, pins);
+        assert!(verdict.applied, "{sql}: {:?}", verdict.problems);
+        verdict.problems
+    }
 }
 
 // ---- the tests -----------------------------------------------------------------------------------
@@ -1295,31 +1603,78 @@ fn every_pinned_read_is_of_legacy_tables_and_indexes() {
 }
 
 /// T6: no migration outside the frozen legacy set touches another owner's table or what a pin
-/// reads. Today there is none; the fixtures below show what each rule refuses.
+/// reads, judged by what `SQLite` reports it doing. The fixtures below show what each rule refuses.
 #[test]
 fn every_non_legacy_migration_touches_only_its_owners_tables() {
-    let registry = registry();
-    let mut problems = Vec::new();
-    for (owner, file, sql) in non_legacy_migrations() {
-        problems.extend(migration_problems(
-            &owner,
-            &file,
-            &sql,
-            &registry,
-            CROSS_READS,
-        ));
-    }
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
-    assert_eq!(legacy_names().len(), 66, "the exemption is the frozen pin");
+    let replay = replay(&registry(), CROSS_READS, &At::Head);
+    assert!(
+        replay.problems.is_empty(),
+        "{}",
+        replay
+            .problems
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert_eq!(replay.legacy, 66, "the exemption is the frozen pin");
+    assert!(
+        replay.judged >= 11,
+        "only {} migrations were judged: the pass must not be vacuous",
+        replay.judged
+    );
 }
 
-/// T6 fixture: a kernel V067 creating an index on an exec table is domain DDL; the same migration
+/// T6: the replay is the open. Its schema at head is the one `Db::open_in_memory` builds, the
+/// migration histories aside, so a replay that drifts from the real open fails by name.
+#[test]
+fn the_replay_reaches_the_schema_the_open_builds() {
+    let replay = replay(&registry(), CROSS_READS, &At::Head);
+    let db = crate::Db::open_in_memory().unwrap();
+    let opened: Snapshot = db
+        .read(|c| Ok(snapshot(c)))
+        .unwrap()
+        .into_iter()
+        .filter(|(_, r)| {
+            r.table != "refinery_schema_history"
+                && !r.table.starts_with(crate::extension::HISTORY_PREFIX)
+        })
+        .collect();
+    let head = snapshot(&replay.conn);
+    let drift = changed_rows(&opened, &head);
+    assert!(drift.is_empty(), "(open, replay): {drift:#?}");
+    assert!(
+        head.contains_key("vector_provenance"),
+        "the replay reached head"
+    );
+}
+
+/// T6: the frozen legacy set is the kernel sequence's first migrations, which the replay's
+/// legacy snapshot assumes.
+#[test]
+fn legacy_is_the_kernel_sequences_prefix() {
+    let legacy: Vec<&str> = crate::extension::tests::LEGACY
+        .lines()
+        .filter_map(|l| l.split_once("  ").map(|(_, n)| n))
+        .collect();
+    assert_eq!(legacy.len(), 66);
+    let sequence = crate::migrate::sequence(&registry());
+    let (head, rest) = sequence.split_at(legacy.len());
+    assert_eq!(
+        head.iter().map(|m| m.file.as_str()).collect::<Vec<_>>(),
+        legacy
+    );
+    assert!(head.iter().all(|m| m.legacy && m.owner == "kernel"));
+    assert!(rest.iter().all(|m| !m.legacy));
+}
+
+/// T6 fixture: a kernel V070 creating an index on an exec table is domain DDL; the same migration
 /// on a kernel table passes.
 #[test]
 fn a_kernel_migration_indexing_a_domain_table_is_refused() {
-    let registry = registry();
+    let mut bench = Bench::at(&At::Head);
     let bad = "CREATE INDEX idx_exec_requests_kind ON exec_requests (kind);";
-    let problems = migration_problems("kernel", "V067__x.sql", bad, &registry, CROSS_READS);
+    let problems = bench.problems("kernel", "V070__x.sql", bad, CROSS_READS);
     assert!(
         problems
             .iter()
@@ -1327,136 +1682,414 @@ fn a_kernel_migration_indexing_a_domain_table_is_refused() {
         "{problems:?}"
     );
     let good = "CREATE INDEX idx_items_kind_uid ON items (kind, uid);";
-    assert!(migration_problems("kernel", "V067__x.sql", good, &registry, CROSS_READS).is_empty());
+    let problems = bench.problems("kernel", "V070__x.sql", good, CROSS_READS);
+    assert!(problems.is_empty(), "{problems:?}");
 }
 
 /// T6 fixture: exec altering a table a pinned read names is refused, naming the read; without the
 /// pin it passes.
 #[test]
 fn an_extension_altering_a_pinned_table_is_refused_naming_the_read() {
-    let registry = registry();
-    let sql = "ALTER TABLE exec_requests ADD COLUMN note TEXT;";
-    let problems = migration_problems("exec", "exec/V001__x.sql", sql, &registry, CROSS_READS);
-    assert!(
-        problems.iter().any(|p| p.contains("timeline.rs::exec_sql")),
-        "{problems:?}"
-    );
+    let mut bench = Bench::at(&At::Head);
+    let sql = "ALTER TABLE exec_requests ADD COLUMN t6_note TEXT;";
+    let problems = bench.problems("exec", "exec/V005__x.sql", sql, CROSS_READS);
+    // Each judge names the read: the action, and the rewritten row.
+    for want in [
+        "`ALTER TABLE exec_requests` changes a table the pinned read timeline.rs::exec_sql names",
+        "rewrites the schema row `table exec_requests`, a table the pinned read \
+         timeline.rs::exec_sql names",
+    ] {
+        assert!(
+            problems.iter().any(|p| p.contains(want)),
+            "{want}: {problems:?}"
+        );
+    }
     let unpinned: Vec<CrossRead> = CROSS_READS
         .iter()
         .filter(|p| !p.tables.contains(&"exec_requests"))
         .map(copy)
         .collect();
-    assert!(migration_problems("exec", "exec/V001__x.sql", sql, &registry, &unpinned).is_empty());
+    let problems = bench.problems("exec", "exec/V005__x.sql", sql, &unpinned);
+    assert!(problems.is_empty(), "{problems:?}");
 }
 
 /// T6 fixture: exec dropping or re-creating an index a pin forces is refused, naming the read;
-/// without the pin it passes.
+/// without the pin it passes. A byte-identical drop and re-create leaves no schema diff, so only
+/// the reported actions see it.
 #[test]
 fn an_extension_changing_a_forced_index_is_refused_naming_the_read() {
-    let registry = registry();
+    let mut bench = Bench::at(&At::Head);
+    let stored = snapshot(&bench.replay.conn)["idx_exec_requests_task"]
+        .sql
+        .clone()
+        .unwrap();
+    let identical = format!("DROP INDEX idx_exec_requests_task;\n{stored};");
+    let unpinned: Vec<CrossRead> = CROSS_READS
+        .iter()
+        .filter(|p| p.item != "IDLE_RUNS_SQL")
+        .map(copy)
+        .collect();
     for sql in [
         "DROP INDEX idx_exec_requests_task;",
         "DROP INDEX IF EXISTS idx_exec_requests_task;\n\
          CREATE INDEX idx_exec_requests_task ON exec_requests (task_id, created_at);",
+        identical.as_str(),
     ] {
-        let problems = migration_problems("exec", "exec/V001__x.sql", sql, &registry, CROSS_READS);
+        let problems = bench.problems("exec", "exec/V005__x.sql", sql, CROSS_READS);
         assert!(
             problems
                 .iter()
                 .any(|p| p.contains("work_state.rs::IDLE_RUNS_SQL")),
             "{sql}: {problems:?}"
         );
-        let unpinned: Vec<CrossRead> = CROSS_READS
-            .iter()
-            .filter(|p| p.item != "IDLE_RUNS_SQL")
-            .map(copy)
-            .collect();
+        let problems = bench.problems("exec", "exec/V005__x.sql", sql, &unpinned);
+        assert!(problems.is_empty(), "{sql}: {problems:?}");
+    }
+    // Each judge names the read: the reported drop, and the removed row.
+    let problems = bench.problems(
+        "exec",
+        "exec/V005__x.sql",
+        "DROP INDEX idx_exec_requests_task;",
+        CROSS_READS,
+    );
+    for want in [
+        "`DROP INDEX idx_exec_requests_task` changes an index the pinned read \
+         work_state.rs::IDLE_RUNS_SQL forces",
+        "removes the schema row `index idx_exec_requests_task`, an index the pinned read \
+         work_state.rs::IDLE_RUNS_SQL forces",
+    ] {
         assert!(
-            migration_problems("exec", "exec/V001__x.sql", sql, &registry, &unpinned).is_empty(),
-            "{sql}"
+            problems.iter().any(|p| p.contains(want)),
+            "{want}: {problems:?}"
         );
     }
+    let verdict = bench.judge("exec", "exec/V005__x.sql", &identical, CROSS_READS);
+    assert_eq!(verdict.changed, 0, "the identical re-create leaves no diff");
+    assert!(!verdict.problems.is_empty());
 }
 
-/// T6 fixture: an index DDL whose table cannot be found is refused, not skipped. A name in other
-/// letters, or schema-qualified (read as its schema, `main`), used to find no table and pass every
-/// rule unjudged, so any owner could drop a pinned index of another's.
+/// T6 fixture: an index named in other letters, or schema-qualified, is the same index to
+/// `SQLite`, so it is judged as itself: each spelling is refused exactly as the exact one is.
 #[test]
-fn an_index_named_in_other_letters_or_qualified_is_refused() {
-    let registry = registry();
-    for (owner, file) in [("kernel", "V069__x.sql"), ("exec", "exec/V001__x.sql")] {
+fn an_index_in_any_spelling_is_judged_as_itself() {
+    let mut bench = Bench::at(&At::Head);
+    for (owner, file) in [("kernel", "V070__x.sql"), ("exec", "exec/V005__x.sql")] {
+        let exact = bench.problems(
+            owner,
+            file,
+            "DROP INDEX idx_exec_requests_task;",
+            CROSS_READS,
+        );
+        if owner == "kernel" {
+            assert!(
+                exact
+                    .iter()
+                    .any(|p| p.contains("which is exec's, not kernel's")),
+                "{exact:?}"
+            );
+        } else {
+            assert!(
+                exact
+                    .iter()
+                    .all(|p| p.contains("work_state.rs::IDLE_RUNS_SQL"))
+                    && !exact.is_empty(),
+                "{exact:?}"
+            );
+        }
         for sql in [
             "DROP INDEX IDX_EXEC_REQUESTS_TASK;",
             "DROP INDEX main.idx_exec_requests_task;",
             "DROP INDEX IF EXISTS \"Idx_Exec_Requests_Task\";",
         ] {
-            let problems = migration_problems(owner, file, sql, &registry, CROSS_READS);
-            assert!(
-                problems.iter().any(|p| p.contains("names no table")),
-                "{owner} {sql}: {problems:?}"
-            );
+            let problems = bench.problems(owner, file, sql, CROSS_READS);
+            assert_eq!(problems, exact, "{owner} {sql}");
         }
+        let temp = bench.judge(
+            owner,
+            file,
+            "DROP INDEX temp.idx_exec_requests_task;",
+            CROSS_READS,
+        );
+        assert!(!temp.applied, "{owner}: {:?}", temp.problems);
+        assert!(
+            temp.problems
+                .iter()
+                .any(|p| p.contains("SQLite refused it")),
+            "{owner}: {:?}",
+            temp.problems
+        );
     }
-    let exact = "DROP INDEX idx_exec_requests_task;";
-    let problems = migration_problems("kernel", "V069__x.sql", exact, &registry, CROSS_READS);
-    assert!(
-        problems.iter().all(|p| !p.contains("names no table")),
-        "{problems:?}"
-    );
 }
 
-/// T6 fixture: a table its owner retired may be named only by that owner's exact `DROP TABLE`.
-/// Its `CREATE`, an `ALTER`, a `RENAME TO` it, a drop of it by another owner, and a drop in any
-/// other spelling are all refused.
+/// T6 fixture: a table its owner retired allows only that owner's drop, in any spelling `SQLite`
+/// resolves to it. Its `CREATE`, an `ALTER`, an index on it, a `RENAME TO` it, and a drop of it by
+/// another owner are all refused.
 #[test]
-fn a_retired_table_allows_only_its_owners_exact_drop() {
+fn a_retired_table_allows_only_its_owners_drop() {
     let registry = registry();
     assert_eq!(registry.retired_by("vector_sources"), Some("kernel"));
+    let mut bench = Bench::at(&At::Before("V069__vector_provenance_per_table.sql"));
     for sql in [
         "DROP TABLE vector_sources;",
         "drop table if exists vector_sources;",
         "DROP TABLE\n    vector_sources",
+        "DROP TABLE \"vector_sources\";",
+        "DROP TABLE Vector_Sources;",
     ] {
-        let problems = migration_problems("kernel", "V070__x.sql", sql, &registry, CROSS_READS);
+        let problems = bench.problems("kernel", "V069__x.sql", sql, CROSS_READS);
         assert!(problems.is_empty(), "{sql}: {problems:?}");
     }
     for (owner, sql) in [
-        ("kernel", "CREATE TABLE vector_sources (id INTEGER);"),
-        (
-            "kernel",
-            "CREATE TABLE IF NOT EXISTS vector_sources (id INTEGER);",
-        ),
         ("kernel", "ALTER TABLE vector_sources ADD COLUMN x TEXT;"),
-        (
-            "kernel",
-            "ALTER TABLE vector_provenance RENAME TO vector_sources;",
-        ),
         ("kernel", "CREATE INDEX idx_x ON vector_sources (seq);"),
-        ("kernel", "DROP TABLE \"vector_sources\";"),
-        ("kernel", "DROP TABLE Vector_Sources;"),
-        ("kernel", "DROP TABLE vector_sources.exec_requests;"),
         ("exec", "DROP TABLE vector_sources;"),
     ] {
-        let problems = migration_problems(owner, "V070__x.sql", sql, &registry, CROSS_READS);
-        assert!(!problems.is_empty(), "{owner}: {sql} was let through");
+        let problems = bench.problems(owner, "V069__x.sql", sql, CROSS_READS);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("which `kernel` retired")),
+            "{owner}: {sql}: {problems:?}"
+        );
     }
-}
-
-/// T6 fixture: a `RENAME TO` is judged by its target too, so a migration cannot rename its own
-/// table over another owner's name.
-#[test]
-fn a_rename_onto_another_owners_table_is_refused() {
-    let registry = registry();
-    let sql = "ALTER TABLE vector_provenance RENAME TO exec_requests;";
-    let problems = migration_problems("kernel", "V070__x.sql", sql, &registry, CROSS_READS);
+    let mut bench = Bench::at(&At::Head);
+    for sql in [
+        "CREATE TABLE vector_sources (id INTEGER);",
+        "CREATE TABLE IF NOT EXISTS vector_sources (id INTEGER);",
+        "CREATE TABLE Vector_Sources (id INTEGER);",
+    ] {
+        let problems = bench.problems("kernel", "V070__x.sql", sql, CROSS_READS);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("which `kernel` retired")),
+            "{sql}: {problems:?}"
+        );
+    }
+    // No action names the target of a rename: the diff's rule sees it come back.
+    let sql = "ALTER TABLE vector_provenance RENAME TO vector_sources;";
+    let problems = bench.problems("kernel", "V070__x.sql", sql, CROSS_READS);
     assert!(
         problems
             .iter()
-            .any(|p| p.contains("RENAME TO exec_requests") && p.contains("exec's, not kernel's")),
+            .any(|p| p.contains("brings back `vector_sources`")),
+        "{problems:?}"
+    );
+}
+
+/// T6 fixture: a `RENAME TO` is judged by its target, which only the schema diff shows, so a
+/// migration cannot rename its own table onto a name it does not own; renaming its own column
+/// passes.
+#[test]
+fn a_rename_onto_another_owners_table_is_refused() {
+    let mut bench = Bench::at(&At::Head);
+    let sql = "ALTER TABLE vector_provenance RENAME TO provenance_v2;";
+    let problems = bench.problems("kernel", "V070__x.sql", sql, CROSS_READS);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("`provenance_v2`, which is no extension's, not kernel's")),
         "{problems:?}"
     );
     let own = "ALTER TABLE vector_provenance RENAME COLUMN seq TO written;";
-    assert!(migration_problems("kernel", "V070__x.sql", own, &registry, CROSS_READS).is_empty());
+    let problems = bench.problems("kernel", "V070__x.sql", own, CROSS_READS);
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+/// T6 unit: a rename that rewrites another owner's trigger is refused, naming the trigger and its
+/// owner, though no action reported touching it.
+#[test]
+fn a_rename_rewriting_another_owners_trigger_is_refused() {
+    let row = |kind: &str, name: &str, table: &str, sql: &str| {
+        (
+            name.to_owned(),
+            Row {
+                kind: kind.to_owned(),
+                name: name.to_owned(),
+                table: table.to_owned(),
+                sql: Some(sql.to_owned()),
+            },
+        )
+    };
+    let before: Snapshot = [
+        row(
+            "table",
+            "items",
+            "items",
+            "CREATE TABLE items (id INTEGER, kind TEXT)",
+        ),
+        row(
+            "trigger",
+            "exec_t",
+            "exec_requests",
+            "CREATE TRIGGER exec_t AFTER INSERT ON exec_requests BEGIN SELECT kind FROM items; END",
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let after: Snapshot = [
+        row(
+            "table",
+            "items",
+            "items",
+            "CREATE TABLE items (id INTEGER, sort TEXT)",
+        ),
+        row(
+            "trigger",
+            "exec_t",
+            "exec_requests",
+            "CREATE TRIGGER exec_t AFTER INSERT ON exec_requests BEGIN SELECT sort FROM items; END",
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let problems = diff_problems(
+        &before,
+        &after,
+        "kernel",
+        "V070__x.sql",
+        &registry(),
+        CROSS_READS,
+    );
+    assert_eq!(
+        problems.into_iter().collect::<Vec<_>>(),
+        ["V070__x.sql: it rewrites the schema row `trigger exec_t` on `exec_requests`, which is \
+          exec's, not kernel's"]
+    );
+}
+
+/// T6 fixture: the open finding's inputs, a `--` inside a string and one inside a block comment,
+/// used to hide a foreign drop from the text reader. `SQLite` reports the drop it will run.
+#[test]
+fn a_foreign_drop_hidden_from_text_is_refused() {
+    let mut bench = Bench::at(&At::Head);
+    for sql in [
+        "SELECT '--'; DROP TABLE exec_requests;",
+        "/* --x */ DROP TABLE exec_requests;",
+        "DROP/**/TABLE exec_requests",
+        "DROP TABLE [exec_requests]",
+    ] {
+        let problems = bench.problems("kernel", "V070__x.sql", sql, CROSS_READS);
+        assert!(
+            problems.iter().any(|p| p.contains(
+                "`DROP TABLE exec_requests` is DDL on `exec_requests`, which is exec's, not kernel's"
+            )),
+            "{sql}: {problems:?}"
+        );
+    }
+}
+
+/// T6 fixture: what the check cannot judge is denied before it runs, and leaves the schema as it
+/// was.
+#[test]
+fn what_sqlite_cannot_be_trusted_with_is_denied() {
+    let mut bench = Bench::at(&At::Head);
+    for sql in [
+        "CREATE TEMP TABLE t(x);",
+        "CREATE TABLE temp.t(x);",
+        "ATTACH ':memory:' AS aux;",
+        "PRAGMA foreign_keys = ON;",
+        "BEGIN; COMMIT;",
+        "SAVEPOINT s;",
+        "ANALYZE;",
+        "CREATE VIRTUAL TABLE f USING fts5(a);",
+    ] {
+        let before = snapshot(&bench.replay.conn);
+        let verdict = bench.judge("kernel", "V070__x.sql", sql, CROSS_READS);
+        assert!(!verdict.applied, "{sql}");
+        assert!(
+            verdict.problems.iter().any(|p| p.contains(": denied ")),
+            "{sql}: {:?}",
+            verdict.problems
+        );
+        assert_eq!(snapshot(&bench.replay.conn), before, "{sql}");
+    }
+    let fks: i64 = bench
+        .replay
+        .conn
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(fks, 0, "the denied pragma never ran");
+}
+
+/// T6 unit: the authorizer fails closed on an action it does not know, and tells `main` from the
+/// other databases.
+#[test]
+fn classify_refuses_an_unknown_action() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let ctx = |action, database_name| AuthContext {
+        action,
+        database_name,
+        accessor: None,
+    };
+    let unknown = ctx(
+        AuthAction::Unknown {
+            code: 0,
+            arg1: None,
+            arg2: None,
+        },
+        None,
+    );
+    assert!(matches!(
+        classify(&unknown),
+        (Some(Seen::Refused(_)), Authorization::Deny)
+    ));
+    let create = |db| ctx(AuthAction::CreateTable { table_name: "t" }, Some(db));
+    assert!(matches!(
+        classify(&create("main")),
+        (
+            Some(Seen::Act(Act {
+                verb: Verb::Create,
+                object: Object::Table,
+                ..
+            })),
+            Authorization::Allow
+        )
+    ));
+    assert!(matches!(
+        classify(&create("aux")),
+        (Some(Seen::Refused(_)), Authorization::Deny)
+    ));
+    let bookkeeping = ctx(
+        AuthAction::Update {
+            table_name: "sqlite_temp_master",
+            column_name: "sql",
+        },
+        Some("temp"),
+    );
+    assert!(matches!(
+        classify(&bookkeeping),
+        (None, Authorization::Allow)
+    ));
+    let foreign = ctx(AuthAction::Insert { table_name: "t" }, Some("temp"));
+    assert!(matches!(
+        classify(&foreign),
+        (Some(Seen::Refused(_)), Authorization::Deny)
+    ));
+}
+
+/// T6 fixture: an owner's drop takes the table's indexes with it, which no action reports and the
+/// diff allows.
+#[test]
+fn an_owners_implicit_drops_pass() {
+    let mut bench = Bench::at(&At::Head);
+    assert!(snapshot(&bench.replay.conn).contains_key("idx_vector_provenance_seq"));
+    let verdict = bench.judge(
+        "kernel",
+        "V070__x.sql",
+        "DROP TABLE vector_provenance;",
+        CROSS_READS,
+    );
+    assert!(
+        verdict.applied && verdict.problems.is_empty(),
+        "{:?}",
+        verdict.problems
+    );
+    assert!(
+        verdict.changed >= 2,
+        "the table and its index left: {}",
+        verdict.changed
+    );
 }
 
 fn copy(p: &CrossRead) -> CrossRead {

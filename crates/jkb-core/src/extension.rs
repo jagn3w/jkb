@@ -50,7 +50,7 @@ pub struct Extension {
     /// Every table it owns, including ones the legacy kernel sequence created.
     pub tables: &'static [TableSpec],
     /// Tables it once owned and one of its migrations drops. The only DDL the migration-ownership
-    /// check lets name one is its owner's exact `DROP TABLE [IF EXISTS] <name>`, and the open
+    /// check lets name one is its owner's drop, and the open
     /// refuses a database that still holds one, so a migration that forgets the drop fails. A name
     /// is never both declared and retired, nor retired by two extensions.
     pub retired: &'static [&'static str],
