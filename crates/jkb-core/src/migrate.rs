@@ -1408,6 +1408,95 @@ mod edges_namespaces_autoincrement_tests {
         assert_eq!(hits, 0, "FTS still indexes the note's old text");
     }
 
+    /// V069 keys vector provenance by `(item_id, table_name)`. A store whose catalog names exactly
+    /// one vec table has every vector in it, so its rows are attributed to that table and nothing
+    /// re-embeds; a store whose catalog names two cannot say which table a row described, so its
+    /// rows are dropped and it re-embeds once; with no catalog row there is nothing to attribute.
+    /// Afterwards an item holds one row per table, and a delete still cascades to all of them.
+    #[test]
+    fn v069_attributes_provenance_to_the_only_table_or_drops_it() {
+        let migrate_with = |catalog: &[(&str, i64, &str)]| -> Vec<(i64, String, i64, i64)> {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            embedded::migrations::runner()
+                .set_target(Target::Version(68))
+                .run(&mut conn)
+                .unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            conn.execute_batch(
+                "INSERT INTO items (id, uid, kind, content) VALUES
+                     (1, 'n:a', 'note', 'a'), (2, 'n:b', 'note', 'b');
+                 INSERT INTO vector_sources (item_id, content_rev, seq) VALUES (1, 0, 1), (2, 3, 2);",
+            )
+            .unwrap();
+            for (model, dim, table) in catalog {
+                conn.execute(
+                    "INSERT INTO embeddings_meta (model, dim, table_name) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![model, dim, table],
+                )
+                .unwrap();
+            }
+            super::run(&mut conn).expect("V069 applied, with no dangling foreign key");
+            let rows = conn
+                .prepare(
+                    "SELECT item_id, table_name, content_rev, seq FROM vector_sources
+                      ORDER BY item_id, table_name",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+
+            if rows.is_empty() {
+                return rows;
+            }
+            // One row per table: a second table's row sits beside the first, and a delete of the
+            // item cascades to both.
+            conn.execute(
+                "INSERT INTO vector_sources (item_id, table_name, content_rev, seq)
+                 VALUES (1, 'vec_items_8', 0, 3)",
+                [],
+            )
+            .unwrap();
+            let duplicate = conn.execute(
+                "INSERT INTO vector_sources (item_id, table_name, content_rev, seq)
+                 VALUES (1, 'vec_items_8', 0, 4)",
+                [],
+            );
+            assert!(duplicate.is_err(), "two rows for one item in one table");
+            conn.execute("DELETE FROM items WHERE id = 1", []).unwrap();
+            let left: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM vector_sources WHERE item_id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, 0, "a delete did not cascade to every table's row");
+            rows
+        };
+
+        assert_eq!(
+            migrate_with(&[("m", 16, "vec_items_16")]),
+            [
+                (1, "vec_items_16".to_owned(), 0, 1),
+                (2, "vec_items_16".to_owned(), 3, 2)
+            ],
+            "the one table's rows are kept"
+        );
+        assert_eq!(
+            migrate_with(&[("m", 16, "vec_items_16"), ("n", 8, "vec_items_8")]),
+            [],
+            "rows no one table can claim are dropped"
+        );
+        assert_eq!(
+            migrate_with(&[]),
+            [],
+            "no catalog, no table to attribute to"
+        );
+    }
+
     /// V033 tags every review finding filed before `task.review_file` tagged them: what a filing
     /// recorded, and a task placed under a repository's `codereviews/` (a mounted round), and nothing
     /// else — not a task under `tasks/`, nor one under a `codereviews` that is not a repository's.

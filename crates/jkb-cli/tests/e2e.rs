@@ -321,6 +321,173 @@ fn end_to_end_full_flow() {
     assert!(unplanned(&db).is_empty(), "{:?}", unplanned(&db));
 }
 
+/// `document`'s chunks as `(id, uid, content)`, in position order.
+fn chunks_of(db: &Db, document: ItemId) -> Vec<(ItemId, String, String)> {
+    db.read(move |conn| {
+        Ok(item::derived_children(conn, document, "chunk")?
+            .into_iter()
+            .map(|m| (m.id, m.uid, m.content.unwrap_or_default()))
+            .collect())
+    })
+    .unwrap()
+}
+
+/// The FTS route's hits for `word`, over the whole store.
+fn fts_hits(db: &Db, word: &str) -> Vec<ItemId> {
+    let query = Query {
+        scope: Scope::All,
+        fts: Some(word.to_owned()),
+        ..Query::default()
+    };
+    Searcher::new(embedder())
+        .search(db, &query, Route::Fts, 50)
+        .unwrap()
+        .hits
+        .into_iter()
+        .map(|h| h.item)
+        .collect()
+}
+
+/// Assert `document`'s chunks are cut from `text`, are what `get_context` and keyword search
+/// return, and that its vector is their centroid; `gone` is a word only the replaced text held.
+fn assert_chunks_follow(
+    db: &Db,
+    document: ItemId,
+    text: &str,
+    chunking: &jkb_ingest::chunk::ChunkConfig,
+    gone: &str,
+) {
+    let chunks = chunks_of(db, document);
+    assert_eq!(
+        chunks.iter().map(|c| c.2.clone()).collect::<Vec<_>>(),
+        jkb_ingest::chunk::chunk_text(text, chunking),
+        "the chunks are not cut from the document's text"
+    );
+
+    let context = Searcher::new(embedder())
+        .get_context(db, chunks[0].0, chunks.len())
+        .unwrap();
+    assert_eq!(context.len(), chunks.len(), "{context:?}");
+    for c in &context {
+        assert!(
+            text.contains(&c.content) && !c.content.contains(gone),
+            "get_context returned text the document no longer holds: {:?}",
+            c.content
+        );
+    }
+
+    let chunk_ids: Vec<ItemId> = chunks.iter().map(|c| c.0).collect();
+    let stale: Vec<ItemId> = fts_hits(db, gone)
+        .into_iter()
+        .filter(|hit| *hit == document || chunk_ids.contains(hit))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "keyword search still finds {gone:?} in {stale:?}"
+    );
+    let other: Vec<ItemId> = fts_hits(db, first_word(text))
+        .into_iter()
+        .filter(|hit| chunk_ids.contains(hit))
+        .collect();
+    assert!(
+        !other.is_empty(),
+        "keyword search does not find the new text's chunks"
+    );
+
+    let vector = jkb_index::VectorIndexer::new(embedder());
+    let mut ids = chunk_ids.clone();
+    ids.push(document);
+    let mut vectors = db
+        .read(move |conn| Ok(vector.vectors_for(conn, &ids).unwrap()))
+        .unwrap();
+    let doc_vector = vectors
+        .remove(&document)
+        .expect("the document has a vector");
+    assert_eq!(vectors.len(), chunk_ids.len(), "a chunk has no vector");
+    #[allow(clippy::cast_precision_loss)]
+    let n = vectors.len() as f32;
+    for (i, component) in doc_vector.iter().enumerate() {
+        let mean = vectors.values().map(|v| v[i]).sum::<f32>() / n;
+        assert!(
+            (component - mean).abs() < 1e-3,
+            "component {i}: {component} is not the mean {mean} of the chunks' vectors"
+        );
+    }
+}
+
+/// The first word of `text`.
+fn first_word(text: &str) -> &str {
+    text.split_whitespace().next().unwrap_or_default()
+}
+
+/// Editing an ingested document's text through the edit op's own function (`item::edit_content`,
+/// behind `jkb task edit` and `jkb item edit`) replaces its chunks at the next index pass: none of
+/// the captured chunks survives, the new ones are cut from the new text, `get_context` and keyword
+/// search return only the new text, and the document's vector is the centroid of the new chunks'.
+/// Undoing the edit brings chunks of the restored text back in step.
+#[test]
+fn an_edited_document_is_re_chunked_through_the_edit_op() {
+    const CAPTURED: &str = "lambda rivers carve the valley floor while lambda winds shape \
+                            the ridges above, and the lambda lake fills every spring";
+    const EDITED: &str = "zebra crossings need fresh paint every spring and the council \
+                          argues about the budget for zebra crossings every autumn";
+    let db = db();
+    let chunking = jkb_ingest::chunk::ChunkConfig::new(40, 10, 10).expect("valid chunk config");
+    let pipeline = Pipeline::new(embedder()).with_chunking(chunking);
+    let src = tempfile::tempdir().unwrap();
+    let path = src.path().join("valley.md");
+    std::fs::write(&path, CAPTURED).unwrap();
+    let document = pipeline
+        .ingest_path(&db, &path, "docs/edited")
+        .unwrap()
+        .document;
+    pipeline.index_pending(&db).unwrap();
+    let captured = chunks_of(&db, document);
+    assert!(captured.len() > 1, "need several chunks to replace");
+    assert!(
+        captured.iter().all(|c| c.1.starts_with("b3:")),
+        "{captured:?}"
+    );
+    let captured_text = db
+        .read(move |conn| item::get_content(conn, document))
+        .unwrap()
+        .unwrap();
+    assert_chunks_follow(&db, document, &captured_text, &chunking, "zebra");
+
+    let edit = db
+        .write_txn("cli", move |conn, meta| {
+            item::edit_content(
+                conn,
+                meta,
+                document,
+                &item::ContentEdit::Replace {
+                    text: EDITED,
+                    expected: None,
+                },
+                None,
+            )?;
+            Ok(meta.txn_id)
+        })
+        .unwrap();
+    pipeline.index_pending(&db).unwrap();
+
+    for (_, uid, _) in &captured {
+        let uid = uid.clone();
+        let left = db.read(move |conn| item::id_for_uid(conn, &uid)).unwrap();
+        assert!(left.is_none(), "a captured chunk survived the edit");
+    }
+    assert_chunks_follow(&db, document, EDITED, &chunking, "lambda");
+    assert_eq!(pipeline.unembedded_count(&db).unwrap(), 0);
+
+    db.write_txn("cli", move |conn, meta| {
+        jkb_core::undo::undo(conn, meta, edit)
+    })
+    .unwrap();
+    pipeline.index_pending(&db).unwrap();
+    assert_chunks_follow(&db, document, &captured_text, &chunking, "zebra");
+    assert_eq!(pipeline.unembedded_count(&db).unwrap(), 0);
+}
+
 /// 14.3 — re-running ingest and sync are no-ops, and the changelog grows only when
 /// something actually changes.
 #[test]

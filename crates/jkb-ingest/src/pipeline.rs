@@ -434,7 +434,7 @@ impl Pipeline {
                   WHERE ({pending})
                      OR (i.kind = '{KIND_DOCUMENT}' AND i.content IS NOT NULL AND ({rule}))",
                 pending = jkb_index::pending_predicate(conn, &vector, "i")?,
-                rule = document_rule("i"),
+                rule = document_rule("i", &vector),
                 rechunk = needs_rechunk_sql("i"),
             );
             let mut stmt = conn.prepare_cached(&sql)?;
@@ -722,23 +722,29 @@ fn is_blank(text: &str) -> bool {
     text.trim().is_empty()
 }
 
-/// The SQL condition under which document `alias` must be re-derived even if its own vector's
-/// provenance matches: its chunks were cut from an earlier revision of its text, or a chunk's
-/// vector was written after its own (`vector_sources.seq`), so its centroid predates it.
+/// The SQL condition under which document `alias` must be re-derived from `vector`'s table even if
+/// its own vector's provenance matches: its chunks were cut from an earlier revision of its text,
+/// or a chunk's vector in that table was written after its own there (`vector_sources.seq`), so
+/// its centroid predates it.
+///
+/// Both `seq`s are read from the one table the centroid is taken in: a chunk embedded by another
+/// model, into another table, says nothing about this table's centroid.
 ///
 /// [`jkb_index::pending_predicate`] covers the document's own row; this is the rule a document
 /// adds because its vector derives from its chunks rather than its text. `alias` is one of this
-/// crate's identifiers, never input.
-fn document_rule(alias: &str) -> String {
+/// crate's identifiers and the table name is the indexer's own, never input.
+fn document_rule(alias: &str, vector: &VectorIndexer) -> String {
     format!(
         "({rechunk})
          OR EXISTS (SELECT 1 FROM edges e
                       JOIN items c ON c.id = e.src_item_id AND c.kind = 'chunk'
-                      JOIN vector_sources cs ON cs.item_id = c.id
+                      JOIN vector_sources cs ON cs.item_id = c.id AND cs.table_name = '{table}'
                      WHERE e.dst_item_id = {alias}.id AND e.type = 'derived_from'
                        AND cs.seq > (SELECT ds.seq FROM vector_sources ds
-                                      WHERE ds.item_id = {alias}.id))",
+                                      WHERE ds.item_id = {alias}.id
+                                        AND ds.table_name = '{table}'))",
         rechunk = needs_rechunk_sql(alias),
+        table = vector.table_name(),
     )
 }
 
@@ -826,7 +832,7 @@ fn derivation(conn: &Connection, vector: &VectorIndexer, document: ItemId) -> Re
         "SELECT d.content, d.content_rev, ({pending}) OR ({rule})
            FROM items d WHERE d.id = ?1",
         pending = jkb_index::pending_predicate(conn, vector, "d")?,
-        rule = document_rule("d"),
+        rule = document_rule("d", vector),
     );
     let row: Option<(Option<String>, i64, bool)> = conn
         .prepare_cached(&sql)?
