@@ -15,7 +15,8 @@
 //! **T6 `migration-ownership`.** Every migration outside the frozen legacy set (the kernel's V067
 //! on and every extension's own sequence) may create, alter or drop only objects on its own
 //! owner's tables, never alter or drop a table a pinned read names, and never drop or re-create
-//! an index one forces. To change one, first replace the read with a slot.
+//! an index one forces. To change one, first replace the read with a slot. An index or trigger
+//! whose table the check cannot find is refused rather than skipped.
 //!
 //! Test code is out of scope: tests move with their domain in S1 to S6.
 
@@ -1141,6 +1142,16 @@ fn migration_problems(
             "TRIGGER" => d.on.clone(),
             _ => None,
         };
+        // An index or trigger whose table cannot be told is refused, not skipped: a name this
+        // reader does not resolve exactly (`IDX_X` for `idx_x`, or `main.idx_x`, read as `main`)
+        // would otherwise pass every rule below unjudged.
+        if table.is_none() {
+            problems.push(format!(
+                "{file}: `{} {} {}` names no table this check can find: name the index as it \
+                 was created, lowercase and unqualified",
+                d.verb, d.object, d.name
+            ));
+        }
         if let Some(table) = &table {
             let table_owner = registry.owner_of(table);
             if table_owner != Some(owner) {
@@ -1305,6 +1316,33 @@ fn an_extension_changing_a_forced_index_is_refused_naming_the_read() {
             "{sql}"
         );
     }
+}
+
+/// T6 fixture: an index DDL whose table cannot be found is refused, not skipped. A name in other
+/// letters, or schema-qualified (read as its schema, `main`), used to find no table and pass every
+/// rule unjudged, so any owner could drop a pinned index of another's.
+#[test]
+fn an_index_named_in_other_letters_or_qualified_is_refused() {
+    let registry = registry();
+    for (owner, file) in [("kernel", "V069__x.sql"), ("exec", "exec/V001__x.sql")] {
+        for sql in [
+            "DROP INDEX IDX_EXEC_REQUESTS_TASK;",
+            "DROP INDEX main.idx_exec_requests_task;",
+            "DROP INDEX IF EXISTS \"Idx_Exec_Requests_Task\";",
+        ] {
+            let problems = migration_problems(owner, file, sql, &registry, CROSS_READS);
+            assert!(
+                problems.iter().any(|p| p.contains("names no table")),
+                "{owner} {sql}: {problems:?}"
+            );
+        }
+    }
+    let exact = "DROP INDEX idx_exec_requests_task;";
+    let problems = migration_problems("kernel", "V069__x.sql", exact, &registry, CROSS_READS);
+    assert!(
+        problems.iter().all(|p| !p.contains("names no table")),
+        "{problems:?}"
+    );
 }
 
 fn copy(p: &CrossRead) -> CrossRead {
