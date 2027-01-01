@@ -1070,6 +1070,38 @@ fn state_change(
     }
 }
 
+/// The unfinished members of `lead`'s swarm group, in id order: every task other than `lead`
+/// whose `swarm-lead=` facet names `lead`'s uid. The lead itself is excluded (the swarm tags the
+/// lead with its own uid), and so is a finished task — a cancelled one keeps its facets, and
+/// starting it again would revive it. A member carrying a second `swarm-lead=` value is still
+/// listed: the caller decides what a contradiction means for it.
+///
+/// # Errors
+/// [`jkb_types::Error::NotFound`] if `lead` does not exist, or a database error.
+pub fn group_members(conn: &Connection, lead: ItemId) -> Result<Vec<ItemId>> {
+    let lead_uid = item::get(conn, lead)?
+        .ok_or_else(|| Error::Types(TypeError::NotFound(format!("task {lead}"))))?
+        .uid;
+    let mut out = Vec::new();
+    for id in tag::items_with(conn, crate::location::FACET_SWARM_LEAD, &lead_uid)? {
+        if id == lead {
+            continue;
+        }
+        let Some(meta) = item::get(conn, id)? else {
+            continue;
+        };
+        let finished = meta
+            .status
+            .as_deref()
+            .and_then(TaskStatus::from_db_str)
+            .is_some_and(TaskStatus::is_terminal);
+        if meta.kind == "task" && !finished {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
 /// The facts about a task that can be read from the database alone.
 ///
 /// Everything the outside world knows — git, the filesystem, GitHub — is left
@@ -2510,3 +2542,7 @@ mod home_repo_tests;
 #[cfg(test)]
 #[path = "task_frontier_tests.rs"]
 mod frontier_tests;
+
+#[cfg(test)]
+#[path = "task_group_tests.rs"]
+mod group_tests;

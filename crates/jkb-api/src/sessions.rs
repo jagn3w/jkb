@@ -17,13 +17,15 @@
 use std::collections::BTreeMap;
 
 use jkb_core::lifecycle::{self, TaskEvent};
-use jkb_core::location::{set_location_facets, valid_ref, Location, FACET_BRANCH};
+use jkb_core::location::{
+    set_location_facets, valid_ref, Location, FACET_BRANCH, FACET_SWARM_LEAD,
+};
 use jkb_core::{claim, item, ns, tag, task, transition, WriteMeta};
 use jkb_types::AgentId;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::tasks::{check_new_owner, check_owner, no_item, writable, FileRoots};
+use crate::tasks::{check_new_owner, check_owner, no_item, writable, writable_id, FileRoots};
 use crate::{ApiError, ErrorCode};
 
 /// The longest branch, repo key or land target a session op accepts, in bytes. Each is stored as a
@@ -356,9 +358,15 @@ pub struct StartAsk {
 /// agent and `from == to`, and `jkb task why` showed one start as two entries. The `note` is written
 /// only when no transition row was: a kept claim, or a re-start the machine found idempotent.
 ///
+/// **Starting a lead starts its group** ([`start_group`]): every unfinished task whose
+/// `swarm-lead=` names this one is started in the same transaction with the same owner and place,
+/// or nothing is written. An ad-hoc swarm run that skipped the per-task starts landed its non-leads
+/// unrecorded twice (2027-01-01); a rule every caller must remember is now the callee's.
+///
 /// # Errors
 /// [`ErrorCode::NotFound`]/[`ErrorCode::Forbidden`] for the task, [`ErrorCode::Invalid`] for a
-/// malformed field or a task the lifecycle will not start, or a failed write.
+/// malformed field, a task the lifecycle will not start, or a group member that cannot be started
+/// with it, or a failed write.
 pub fn start(
     conn: &Connection,
     meta: &WriteMeta,
@@ -368,21 +376,22 @@ pub fn start(
     ask.place.check()?;
     let id = writable(conn, &ask.uid, roots)?;
     let labels = ask.place.labels();
-    let recorded = match (&ask.take, &ask.keep) {
+    let (recorded, owner) = match (&ask.take, &ask.keep) {
         (Some(take), None) => {
             check_new_owner(&take.owner)?;
-            match swap(conn, meta, id, take, &labels)? {
+            let recorded = match swap(conn, meta, id, take, &labels)? {
                 Swapped::Lost => return Ok(false),
                 Swapped::Recorded => true,
                 Swapped::Unmoved => false,
-            }
+            };
+            (recorded, take.owner.as_str())
         }
         (None, Some(kept)) => {
             check_owner(kept)?;
             if claim::holder(conn, id)?.as_deref() != Some(kept.as_str()) {
                 return Ok(false);
             }
-            false
+            (false, kept.as_str())
         }
         _ => {
             return Err(ApiError::with_code(
@@ -398,7 +407,73 @@ pub fn start(
         let facts = task::observe(&jkb_core::Conn::of(conn, meta), id)?;
         transition::note(conn, meta, id, &facts, &labels)?;
     }
+    start_group(conn, meta, id, &ask.uid, owner, &ask.place, roots)?;
     Ok(true)
+}
+
+/// Start every unfinished member of `lead`'s swarm group ([`task::group_members`]) as the lead was
+/// started: claimed by `owner`, at `place`, through the lifecycle's `start`, with a `note` where the
+/// member was already started by that owner — so a member's history reads as if it had been started
+/// by hand. **All or nothing**: a member held by another owner, filed outside `roots`, naming two
+/// leads, or refused by the lifecycle fails the whole op with [`ErrorCode::Invalid`], and the op's
+/// transaction rolls back, the lead's own start with it. A group is never half-started.
+///
+/// The members are written under the authorization of the lead's start: the one dispatch checked the
+/// caller against the lead and the owner against the caller, and a member is in the group only by
+/// naming that lead. No claim is displaced: a member some other owner holds refuses the start.
+fn start_group(
+    conn: &Connection,
+    meta: &WriteMeta,
+    lead: jkb_types::ItemId,
+    lead_ref: &str,
+    owner: &str,
+    place: &Place,
+    roots: Option<&FileRoots>,
+) -> Result<(), ApiError> {
+    let labels = place.labels();
+    let take = Take {
+        owner: owner.to_owned(),
+        displace: None,
+    };
+    for member in task::group_members(conn, lead)? {
+        let uid = item::get(conn, member)?.map(|m| m.uid).unwrap_or_default();
+        let refuse = |why: &str| {
+            ApiError::with_code(
+                ErrorCode::Invalid,
+                format!(
+                    "task {uid} is in {lead_ref}'s group ({FACET_SWARM_LEAD}=) but {why}; nothing \
+                     was changed"
+                ),
+            )
+        };
+        let leads = tag::applications(conn, member)?
+            .into_iter()
+            .filter(|(facet, _)| facet == FACET_SWARM_LEAD)
+            .count();
+        if leads > 1 {
+            return Err(refuse(&format!(
+                "names {leads} group leads, and a task is in one group"
+            )));
+        }
+        if let Err(e) = writable_id(conn, member, &uid, roots) {
+            return Err(refuse(&format!("cannot be written here: {}", e.message)));
+        }
+        if let Some(holder) = claim::holder(conn, member)?.filter(|h| h != owner) {
+            return Err(refuse(&format!("is held by `{holder}`")));
+        }
+        let recorded = match swap(conn, meta, member, &take, &labels) {
+            Ok(Swapped::Recorded) => true,
+            Ok(Swapped::Unmoved) => false,
+            Ok(Swapped::Lost) => return Err(refuse("its claim changed hands")),
+            Err(e) => return Err(refuse(&format!("cannot be started: {}", e.message))),
+        };
+        locate_id(conn, meta, member, place)?;
+        if !recorded {
+            let facts = task::observe(&jkb_core::Conn::of(conn, meta), member)?;
+            transition::note(conn, meta, member, &facts, &labels)?;
+        }
+    }
+    Ok(())
 }
 
 /// What `task.take` was asked.

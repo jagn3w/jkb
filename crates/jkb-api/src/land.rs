@@ -757,10 +757,15 @@ fn record_one(
             roots,
             via.as_ref(),
         )?;
-        Ok::<_, ApiError>(
-            done.refusal
-                .map(|why| format!("recorded, but not closed: {why}")),
-        )
+        // An `open` task has no landing in its history: the lifecycle defines none from `open`, so
+        // nothing was recorded, and "recorded, but not closed" would say the opposite.
+        Ok::<_, ApiError>(done.refusal.map(|why| {
+            if done.status == "open" {
+                format!("not recorded: it was never started (or was abandoned): {why}")
+            } else {
+                format!("recorded, but not closed: {why}")
+            }
+        }))
     })();
     let end = if out.is_ok() {
         "RELEASE land_record"

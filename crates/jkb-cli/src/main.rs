@@ -2055,7 +2055,8 @@ enum TaskCmd {
     },
     /// Start work: claim the task and record the branch and repo it is being done on, so
     /// `jkb task close-merged` can close it once that branch lands. Both default from the
-    /// git repo in the current directory.
+    /// git repo in the current directory. Starting a swarm group's lead (`swarm-lead=`) starts
+    /// every unfinished task of the group with the same owner and branch, or nothing.
     Start {
         /// The task uid.
         uid: String,
@@ -2197,6 +2198,9 @@ enum TaskCmd {
     /// `observed_landed` and not `land`, whose guard asks whether jkb *may perform* a graft that
     /// here has already happened. Run by hand for work that did not land, it records a falsehood,
     /// so it is the merge queue's verb rather than a general one.
+    ///
+    /// A task on the branch that was never started, or was abandoned, has no landing recorded:
+    /// it is named on stderr, and the verb exits non-zero after recording the rest.
     Landed {
         /// The branch that was grafted.
         branch: String,
@@ -3842,7 +3846,7 @@ pub(crate) fn cmd_task_landed(
 
     let mut recorded = Vec::new();
     let mut not_closed = Vec::new();
-    let mut refused = 0;
+    let mut refused = Vec::new();
     let mut already = Vec::new();
     for uid in &uids {
         // `task.landed` states `landed_elsewhere` — the merge queue performed and gated the graft
@@ -3865,7 +3869,7 @@ pub(crate) fn cmd_task_landed(
             session_cli::Verdict::Held(why) => not_closed.push((uid.clone(), why)),
             session_cli::Verdict::Already => already.push(uid.clone()),
             session_cli::Verdict::Refused(why) => {
-                refused += 1;
+                refused.push(uid.clone());
                 not_closed.push((uid.clone(), why));
             }
         }
@@ -3907,8 +3911,43 @@ pub(crate) fn cmd_task_landed(
     // nothing at all, and is a failure to say so, not `recorded:` over nothing (review round 5). A
     // guard's refusal still recorded the landing, so a branch of held parents is not this.
     anyhow::ensure!(
-        refused < uids.len(),
+        refused.len() < uids.len(),
         "nothing on {branch} was recorded as landed on {onto}: every one of its tasks was refused (the reasons are above)"
+    );
+    fail_on_unrecorded(kb, &not_closed, &refused, branch, onto)
+}
+
+/// Fail `jkb task landed` for every held task (`not_closed` but not `refused`, which has its own
+/// failure above) still `open` after its answer: nothing at all was
+/// recorded for it. The lifecycle defines no landing from `open`, so `transition::observed` wrote no
+/// row — a task on this branch that was never started (an ad-hoc group's non-lead, twice on
+/// 2027-01-01) or was abandoned, which the queue's caller would otherwise believe landed. Asked after
+/// the others are recorded; a held parent (its refused row is in its history) is not this.
+fn fail_on_unrecorded(
+    kb: &session_cli::Kb<'_>,
+    not_closed: &[(String, String)],
+    refused: &[String],
+    branch: &str,
+    onto: &str,
+) -> Result<()> {
+    let mut unrecorded = Vec::new();
+    for (uid, _) in not_closed.iter().filter(|(uid, _)| !refused.contains(uid)) {
+        if kb.facts(uid)?.status == "open" {
+            unrecorded.push(uid.as_str());
+        }
+    }
+    for uid in &unrecorded {
+        eprintln!(
+            "{uid} not recorded: it carries branch={branch} but was never started (or was \
+             abandoned), so this landing does not speak for it. If its work is on {branch}, start \
+             it (`jkb task start {uid} --branch {branch} --onto {onto}`) and run this again; \
+             otherwise remove its branch= tag"
+        );
+    }
+    anyhow::ensure!(
+        unrecorded.is_empty(),
+        "{} task(s) on {branch} recorded nothing; see above",
+        unrecorded.len()
     );
     Ok(())
 }

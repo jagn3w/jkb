@@ -9788,3 +9788,139 @@ fn reconcile_judges_against_a_default_branch_with_no_default_name() {
     );
     assert!(err.contains("git remote set-head origin"), "{err}");
 }
+
+impl Fixture {
+    /// Add `facet=value` to a task.
+    fn tag(&self, uid: &str, facet_value: &str) {
+        self.jkb()
+            .args(["--global", "task", "tag", "add", uid, facet_value])
+            .assert()
+            .success();
+    }
+
+    /// The task's `facet` value, as `task show --json` lists it.
+    fn facet_of(&self, uid: &str, facet: &str) -> Option<String> {
+        let out = self
+            .jkb()
+            .args(["--global", "task", "show", uid, "--json"])
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["tags"]
+            .as_array()?
+            .iter()
+            .find(|t| t["facet"] == facet)
+            .and_then(|t| t["value"].as_str())
+            .map(str::to_owned)
+    }
+}
+
+/// **The incident, end to end.** A swarm group of three on one branch, whose members were never
+/// claimed or started by hand: starting the lead starts them, so the queue's landing of the branch
+/// records every one of them, and exits 0. Before, the members were `open`, the lifecycle defines no
+/// landing from there, and only the lead was recorded (exec-1094, 2027-01-01).
+#[test]
+fn a_group_started_by_its_lead_lands_whole() {
+    let f = Fixture::new();
+    // The members are filed before the lead, so the landing asks them first.
+    let first = f.add_task("first member");
+    let lead = f.add_task("the lead");
+    let second = f.add_task("second member");
+    for uid in [&lead, &first, &second] {
+        f.tag(uid, &format!("swarm-lead={lead}"));
+    }
+    git(&f.repo, &["checkout", "-q", "-b", "group"]);
+    commit_in(&f.repo, "g.txt", "group work\n", "group work");
+    git(&f.repo, &["checkout", "-q", "main"]);
+    f.jkb()
+        .args([
+            "task", "start", &lead, "--branch", "group", "--onto", "main",
+        ])
+        .assert()
+        .success();
+    for uid in [&first, &second] {
+        assert_eq!(f.status_of(uid), "in_progress", "{uid} was not started");
+        assert_eq!(f.facet_of(uid, "branch").as_deref(), Some("group"));
+    }
+
+    git(&f.repo, &["merge", "-q", "--ff-only", "group"]);
+    let out = f
+        .jkb()
+        .args(["--json", "task", "landed", "group", "--onto", "main"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mut landed: Vec<&str> = v["landed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|u| u.as_str())
+        .collect();
+    landed.sort_unstable();
+    let mut all = vec![lead.as_str(), first.as_str(), second.as_str()];
+    all.sort_unstable();
+    assert_eq!(landed, all, "{v}");
+    assert!(v["held"].as_array().unwrap().is_empty(), "{v}");
+    for uid in [&lead, &first, &second] {
+        assert_eq!(f.status_of(uid), "done", "{uid}");
+    }
+}
+
+/// A task carrying a landed branch that was never started has no landing recorded — the lifecycle
+/// defines none from `open` — so `task landed` records the rest, names it with the remedy, and exits
+/// non-zero rather than letting the queue's caller believe it landed. The open task is left as it
+/// was, with no new row.
+#[test]
+fn a_landing_leaving_an_open_task_on_the_branch_fails() {
+    let f = Fixture::new();
+    let started = f.add_task("started on the branch");
+    let stray = f.add_task("never started");
+    git(&f.repo, &["checkout", "-q", "-b", "feat"]);
+    commit_in(&f.repo, "f.txt", "work\n", "feature work");
+    git(&f.repo, &["checkout", "-q", "main"]);
+    f.jkb()
+        .args([
+            "task", "start", &started, "--branch", "feat", "--onto", "main",
+        ])
+        .assert()
+        .success();
+    let repo = f
+        .facet_of(&started, "repo")
+        .expect("start records the repo");
+    f.tag(&stray, "branch=feat");
+    f.tag(&stray, &format!("repo={repo}"));
+    let rows = f.history_of(&stray).len();
+
+    git(&f.repo, &["merge", "-q", "--ff-only", "feat"]);
+    let out = f
+        .jkb()
+        .args(["task", "landed", "feat", "--onto", "main"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!("{stray} not recorded")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("jkb task start {stray} --branch feat --onto main")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("1 task(s) on feat recorded nothing"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&format!("{started} not recorded")),
+        "{stderr}"
+    );
+    assert_eq!(f.status_of(&started), "done", "the rest is still recorded");
+    assert_eq!(f.status_of(&stray), "open");
+    assert_eq!(
+        f.history_of(&stray).len(),
+        rows,
+        "nothing was recorded for it"
+    );
+}

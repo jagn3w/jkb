@@ -796,7 +796,7 @@ fn is_zero(n: &usize) -> bool {
 }
 
 /// The facet naming a task's swarm group by its lead task (the coordinator's `swarm-lead=`).
-pub const FACET_SWARM_LEAD: &str = "swarm-lead";
+pub use crate::location::FACET_SWARM_LEAD;
 
 /// One agent acting in a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

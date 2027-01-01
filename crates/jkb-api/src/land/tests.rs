@@ -608,6 +608,32 @@ fn the_runner_s_landed_finish_records_exactly_the_branch_s_tasks_in_the_requeste
     assert_eq!(kb.status_of(&uid), "done");
 }
 
+/// A task abandoned after the landing was requested is `open` at the finish: the lifecycle defines no
+/// landing from `open`, so nothing is in its history, and the note says "not recorded", never
+/// "recorded, but not closed".
+#[test]
+fn an_open_task_at_the_finish_is_reported_not_recorded() {
+    let (kb, uid) = landable();
+    let r = requested(ok(&kb.coordinator(), &land("staging")));
+    claim(&kb, &r.id);
+    ok(
+        &kb.op,
+        &json!({ "op": "task.abandon", "uid": uid, "observed": "box:1" }),
+    );
+    assert_eq!(kb.status_of(&uid), "open");
+    let done = view(finish(&kb, &r.id, &landed_tail(), 0, &landed_result()).unwrap());
+    let l = done.land.unwrap();
+    assert!(l.recorded.is_empty(), "{l:?}");
+    assert_eq!(l.unrecorded.len(), 1, "{l:?}");
+    let why = &l.unrecorded[0].why;
+    assert!(
+        why.starts_with("not recorded: it was never started (or was abandoned)"),
+        "{why}"
+    );
+    assert!(!why.contains("recorded, but"), "{why}");
+    assert_eq!(kb.status_of(&uid), "open");
+}
+
 #[test]
 fn a_strategy_changed_before_the_finish_gets_the_graft_but_no_record() {
     let (kb, uid) = landable();
