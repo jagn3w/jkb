@@ -796,6 +796,8 @@ pub fn refuse_worktree_ops(p: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::test_bash::test_bash;
 
     fn decision(command: &str) -> Option<String> {
         let p = json!({ "hook_event_name": "PreToolUse", "session_id": "s1", "tool_name": "Bash",
@@ -1106,7 +1108,7 @@ mod tests {
         std::fs::write(&local_cat, "#!/bin/sh\nexec /bin/sh\n").expect("./cat");
         std::fs::set_permissions(&local_cat, std::fs::Permissions::from_mode(0o755))
             .expect("chmod ./cat");
-        std::os::unix::fs::symlink(test_bash(), bin.path().join("bash")).expect("bash");
+        std::os::unix::fs::symlink(&test_bash().0, bin.path().join("bash")).expect("bash");
         for tool in LINKED {
             if let Some(found) = system_tool(tool) {
                 std::os::unix::fs::symlink(found, bin.path().join(tool)).expect("link");
@@ -1143,31 +1145,6 @@ mod tests {
             .find(|p| p.is_file())
     }
 
-    /// A bash 4 or newer if there is one (macOS's `/bin/bash` is 3.2), else `/bin/bash`.
-    #[cfg(unix)]
-    fn test_bash() -> &'static std::path::PathBuf {
-        static FOUND: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-        FOUND.get_or_init(|| {
-            let modern = |bash: &std::path::Path| {
-                std::process::Command::new(bash)
-                    .args(["-c", "[ \"${BASH_VERSINFO[0]}\" -ge 4 ]"])
-                    .env_clear()
-                    .status()
-                    .is_ok_and(|s| s.success())
-            };
-            [
-                "/bin/bash",
-                "/opt/homebrew/bin/bash",
-                "/usr/local/bin/bash",
-                "/usr/bin/bash",
-            ]
-            .iter()
-            .map(std::path::PathBuf::from)
-            .find(|b| b.is_file() && modern(b))
-            .unwrap_or_else(|| std::path::PathBuf::from("/bin/bash"))
-        })
-    }
-
     /// Whether a logged `git` call (its arguments) is one the hook refuses.
     fn refused_call(logged: &[String]) -> bool {
         let call: Vec<String> = std::iter::once("git".to_owned())
@@ -1191,7 +1168,7 @@ mod tests {
     #[cfg(unix)]
     fn oracle_shells() -> Vec<(std::path::PathBuf, &'static [&'static str])> {
         let mut shells: Vec<(std::path::PathBuf, &'static [&'static str])> =
-            vec![(test_bash().clone(), &[])];
+            vec![(test_bash().0.clone(), &[])];
         shells.extend(zsh_shell());
         shells
     }

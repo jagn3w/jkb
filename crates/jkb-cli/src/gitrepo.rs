@@ -5325,7 +5325,7 @@ mod tests {
              `/usr/bin:/bin` -- so no row reaches a repository-resolving tool",
         ),
         (
-            "src/rbac_cli.rs",
+            "src/test_bash.rs",
             "resolve_bash",
             "spawns each candidate `bash` only to print `BASH_VERSINFO`; it calls `env_clear` and \
              runs no command, so it is never asked about a repository",
@@ -5337,12 +5337,6 @@ mod tests {
              calls `env_clear`, so it inherits no `GIT_*` variable to be scrubbed of, and its `PATH` \
              holds only a fake `git` that logs its arguments, fake `cat`/`tee`/`jkb`, and links to \
              `bash`, `sh` and the wrapper programs -- so no row reaches a real git or repository",
-        ),
-        (
-            "src/worktree_ops.rs",
-            "test_bash",
-            "spawns each candidate `bash` only to test `BASH_VERSINFO`; it calls `env_clear` and \
-             runs no command, so it is never asked about a repository",
         ),
         (
             "jkb-land-trust/src/jail.rs",

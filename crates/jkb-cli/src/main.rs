@@ -55,6 +55,9 @@ mod staging;
 mod staging_ready;
 mod stop;
 mod task_cli;
+// The bash the shell-oracle tests run in, shared by `rbac_cli` and `worktree_ops`.
+#[cfg(test)]
+mod test_bash;
 mod timeline_cli;
 mod trace_cli;
 mod transcripts;

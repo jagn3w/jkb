@@ -2245,6 +2245,7 @@ mod tests {
         runs_jkb, shell_commands, workflow, Attestation, Drive, WorkflowCmd, BREAKS, FATAL,
         HARMLESS, SEPARATORS, UNQUOTABLE,
     };
+    use crate::test_bash::{resolve_bash, test_bash};
     use jkb_api::{rbac::StrategyInfo, ApiError, Backend, Request, Response};
     use proptest::strategy::Strategy as _;
     use serde_json::{json, Value};
@@ -2644,57 +2645,6 @@ mod tests {
         for skip in MENTIONS {
             assert_eq!(attestation(skip), Attestation::Skip, "{skip}");
         }
-    }
-
-    /// A bash new enough for every fixture (4+: `&>>` is bash-4 syntax), else `/bin/bash`, with
-    /// whether it is. macOS ships bash 3.2 as `/bin/bash`, where `jkb task &>>out land x` is a syntax
-    /// error that never reaches `jkb`: the row then measured nothing and failed `check.sh` on every Mac.
-    /// Homebrew's bash and one on the caller's `PATH` are tried after it; the test's own run of bash
-    /// still clears its environment, so which bash is found is the only thing taken from the caller.
-    fn test_bash() -> &'static (std::path::PathBuf, bool) {
-        static FOUND: std::sync::OnceLock<(std::path::PathBuf, bool)> = std::sync::OnceLock::new();
-        FOUND.get_or_init(|| {
-            let mut candidates: Vec<std::path::PathBuf> = [
-                "/bin/bash",
-                "/opt/homebrew/bin/bash",
-                "/usr/local/bin/bash",
-                "/usr/bin/bash",
-            ]
-            .iter()
-            .map(std::path::PathBuf::from)
-            .collect();
-            if let Some(path) = std::env::var_os("PATH") {
-                candidates.extend(std::env::split_paths(&path).map(|d| d.join("bash")));
-            }
-            resolve_bash(candidates)
-        })
-    }
-
-    /// The first of `candidates` that is a file and reports a major version of 4 or more, with
-    /// `true`; else `/bin/bash` with `false`. The version is what the candidate itself prints for
-    /// `${BASH_VERSINFO[0]}` under an empty environment, parsed as a number, so a candidate that
-    /// fails to run, prints nothing or prints `3` is passed over alike.
-    fn resolve_bash(
-        candidates: impl IntoIterator<Item = std::path::PathBuf>,
-    ) -> (std::path::PathBuf, bool) {
-        let major = |bash: &std::path::Path| -> Option<u32> {
-            let out = std::process::Command::new(bash)
-                .args(["-c", "printf '%s' \"${BASH_VERSINFO[0]}\""])
-                .env_clear()
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()
-        };
-        candidates
-            .into_iter()
-            .find(|b| b.is_file() && major(b).is_some_and(|m| m >= 4))
-            .map_or_else(
-                || (std::path::PathBuf::from("/bin/bash"), false),
-                |b| (b, true),
-            )
     }
 
     /// Why bash's run of `cmd` is skipped under `bash` (as [`resolve_bash`] returns it), or `None`
