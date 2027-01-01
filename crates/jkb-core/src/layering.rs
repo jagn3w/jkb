@@ -32,8 +32,8 @@
 //! retired (`Extension::retired`) allows only that owner's drop, and its name never comes back.
 //! The body of a view or trigger it adds or rewrites reads and writes only tables owned at its
 //! owner's level or lower; `SQLite` reports no body action at `CREATE`, so each is judged by
-//! preparing statements that use it, and one that does not prepare (it names what does not exist
-//! yet) is refused.
+//! preparing statements that use it; one that does not prepare (it names what does not exist
+//! yet), and a trigger none of them fires, is refused.
 //!
 //! Test code is out of scope: tests move with their domain in S1 to S6.
 
@@ -1723,8 +1723,11 @@ fn diff_problems(
 /// added or rewrote read and write, which `SQLite` reports only when a statement using one is
 /// compiled, never at its `CREATE`. Each is probed on `conn`, the migrated database, by preparing
 /// (never stepping) statements under [`classify_statement`]: `SELECT *` of a view, and for a
-/// trigger an `INSERT`, an `UPDATE` of every assignable column and a `DELETE` of its table, which
-/// between them fire every trigger on it. Nothing is read from a body's SQL. Every table a probe
+/// trigger an `INSERT`, an `UPDATE` of every assignable column (and of `rowid`, on a rowid table)
+/// and a `DELETE` of its table. Those fire every trigger whose `UPDATE OF` names a column that
+/// exists, but not one naming a column that does not exist yet, which a later `ADD COLUMN` makes
+/// live without rewriting the trigger's row: so a trigger is refused unless dropping it changes
+/// the program of at least one probe ([`fires`]). Nothing is read from a body's SQL. Every table a probe
 /// reports is judged, whichever object's body it came from, so nested views and triggers are held
 /// too; a table owned above `owner`'s level is refused, and so is a probe that does not prepare (a
 /// body naming what does not exist yet, as a lower level's view over a higher one's tables does in
@@ -1773,11 +1776,23 @@ fn body_problems(
                 })
                 .collect();
             drop(stmt);
+            let mut columns = columns;
+            // `pragma_table_xinfo` omits the rowid, which `UPDATE OF rowid` fires on.
+            let rowid_table = conn.prepare(&format!("SELECT rowid FROM {table}")).is_ok();
+            if rowid_table && !columns.iter().any(|c| fold(c).starts_with("\"rowid\" ")) {
+                columns.push("rowid = rowid".to_owned());
+            }
             let mut statements = vec![format!("INSERT INTO {table} DEFAULT VALUES")];
             if !columns.is_empty() {
                 statements.push(format!("UPDATE {table} SET {}", columns.join(", ")));
             }
             statements.push(format!("DELETE FROM {table}"));
+            if !fires(conn, name, &statements) {
+                problems.insert(format!(
+                    "{file}: the trigger `{name}`: its probes never fire it, so its body cannot be \
+                     judged"
+                ));
+            }
             statements
         };
         for probe in probes {
@@ -1816,6 +1831,36 @@ fn body_problems(
         }
     }
     (problems, bodies)
+}
+
+/// Whether any of `statements` compiles the trigger `name`: its program (`EXPLAIN`'s opcodes, or
+/// the error preparing it) differs once the trigger is dropped, inside a savepoint rolled back
+/// after. Judged from the program, not the authorizer, because a body that reads no table (`SELECT
+/// 1`) reports no action.
+fn fires(conn: &rusqlite::Connection, name: &str, statements: &[String]) -> bool {
+    let programs = |conn: &rusqlite::Connection| -> Vec<Result<Vec<String>, String>> {
+        statements
+            .iter()
+            .map(|sql| {
+                let mut stmt = conn
+                    .prepare(&format!("EXPLAIN {sql}"))
+                    .map_err(|e| e.to_string())?;
+                let opcodes = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|e| e.to_string())?;
+                opcodes
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())
+            })
+            .collect()
+    };
+    let with = programs(conn);
+    conn.execute_batch("SAVEPOINT t6h").unwrap();
+    conn.execute_batch(&format!("DROP TRIGGER {}", crate::extension::quoted(name)))
+        .unwrap();
+    let without = programs(conn);
+    conn.execute_batch("ROLLBACK TO t6h; RELEASE t6h").unwrap();
+    with != without
 }
 
 /// What judging one migration found.
@@ -3228,4 +3273,40 @@ fn a_trigger_on_a_view_is_refused() {
         ["V070__x.sql: the trigger `t6_instead` is on the view `undo_watermark`: this check does \
           not judge a trigger on a view"]
     );
+}
+
+/// T6 rule (h) fixture: `pragma_table_xinfo` omits the rowid, so the `UPDATE` probe sets it too,
+/// and a kernel trigger `UPDATE OF rowid` writing an exec table is judged by its body like any
+/// other.
+#[test]
+fn a_trigger_on_update_of_rowid_is_judged() {
+    let mut bench = Bench::at(&At::Head);
+    let sql = "CREATE TRIGGER t6_rowid AFTER UPDATE OF rowid ON undo_watermark \
+               BEGIN INSERT INTO operator_notices (session) VALUES ('s'); END;";
+    let problems = bench.problems("kernel", "V070__x.sql", sql, CROSS_READS);
+    assert_eq!(
+        problems.into_iter().collect::<Vec<_>>(),
+        ["V070__x.sql: the trigger `t6_rowid`'s body writes `operator_notices`, which is exec's \
+          (Exec), above kernel's (Kernel)"]
+    );
+}
+
+/// T6 rule (h) fixture: a trigger its probes never fire is refused, since its body is never
+/// compiled: a dormant `UPDATE OF` a column that does not exist yet, which a later `ADD COLUMN`
+/// would make live without rewriting the trigger's row. A trigger whose body reads no table is
+/// still seen to fire, from its program: it passes.
+#[test]
+fn a_trigger_no_probe_fires_is_refused() {
+    let mut bench = Bench::at(&At::Head);
+    let dormant = "CREATE TRIGGER t6_dormant AFTER UPDATE OF later_col ON undo_watermark \
+                   BEGIN INSERT INTO operator_notices (session) SELECT x FROM no_such_table; END;";
+    let problems = bench.problems("kernel", "V070__x.sql", dormant, CROSS_READS);
+    assert_eq!(
+        problems.into_iter().collect::<Vec<_>>(),
+        ["V070__x.sql: the trigger `t6_dormant`: its probes never fire it, so its body cannot be \
+          judged"]
+    );
+    let empty = "CREATE TRIGGER t6_empty AFTER INSERT ON undo_watermark BEGIN SELECT 1; END;";
+    let problems = bench.problems("kernel", "V070__x.sql", empty, CROSS_READS);
+    assert!(problems.is_empty(), "{problems:?}");
 }
