@@ -5326,8 +5326,8 @@ mod tests {
         ),
         (
             "src/rbac_cli.rs",
-            "test_bash",
-            "spawns each candidate `bash` only to test `BASH_VERSINFO`; it calls `env_clear` and \
+            "resolve_bash",
+            "spawns each candidate `bash` only to print `BASH_VERSINFO`; it calls `env_clear` and \
              runs no command, so it is never asked about a repository",
         ),
         (
