@@ -6,7 +6,7 @@ use jkb_types::ItemId;
 use proptest::prelude::*;
 use rusqlite::{params, Connection};
 
-use super::fold::{self, partition, Category, RunFilter};
+use super::fold::{self, partition, Category, RunFilter, RunFilterShape};
 use super::{report, spool};
 use crate::task::{create, NewTask};
 use crate::Db;
@@ -869,43 +869,52 @@ fn the_run_request_reads_search_their_indexes_and_the_window_scans_without_its_o
             let plan = |f: RunFilter<'_>| {
                 crate::tracer::plan_lines(c, &fold::run_requests_sql(f)).unwrap()
             };
-            let with = [
-                ("task", plan(RunFilter::Task(1))),
-                ("session", plan(RunFilter::Session("s"))),
-                ("window", plan(RunFilter::Since(0))),
-                ("pending", plan(RunFilter::Pending)),
-            ];
+            let with: Vec<(RunFilterShape, Vec<String>)> = RunFilter::every()
+                .into_iter()
+                .map(|f| (f.shape(), plan(f)))
+                .collect();
             c.execute_batch("DROP INDEX idx_exec_requests_created;")?;
-            Ok((with, plan(RunFilter::Since(0))))
+            Ok((with, plan(RunFilterShape::Since.sample())))
         })
         .unwrap();
     let ledger =
         |l: &String| l == "SCAN e" || (l.starts_with("SCAN e ") && !l.contains("COVERING"));
-    for (what, plan) in &with {
-        let (op, index) = match *what {
-            "task" => (
+    for (shape, plan) in &with {
+        // No `_` arm: a new shape must name its own expected plan here.
+        let (op, index, may_scan_ledger) = match shape {
+            RunFilterShape::Task => (
                 "SEARCH e USING ",
                 "INDEX idx_exec_requests_task (task_id=?)",
+                false,
             ),
-            "session" => ("SEARCH e USING ", "INDEX exec_requests_session (session=?)"),
-            "window" => (
+            RunFilterShape::Session => (
+                "SEARCH e USING ",
+                "INDEX exec_requests_session (session=?)",
+                false,
+            ),
+            RunFilterShape::Since => (
                 "SEARCH e USING ",
                 "INDEX idx_exec_requests_created (created_at>?)",
+                false,
             ),
-            _ => ("SCAN e USING ", "INDEX exec_requests_pending"),
+            RunFilterShape::Pending => ("SCAN e USING ", "INDEX exec_requests_pending", true),
         };
         assert!(
             plan.iter().any(|l| l.starts_with(op) && l.ends_with(index)),
-            "{what}: {plan:#?}"
+            "{shape:?}: {plan:#?}"
         );
-        if *what != "pending" {
+        if !may_scan_ledger {
             assert!(
                 !plan.iter().any(ledger),
-                "{what} scans the ledger: {plan:#?}"
+                "{shape:?} scans the ledger: {plan:#?}"
             );
         }
     }
-    let window = &with[2].1;
+    let window = &with
+        .iter()
+        .find(|(s, _)| *s == RunFilterShape::Since)
+        .expect("every() holds the window")
+        .1;
     assert!(
         !window.iter().any(|l| l.contains("TEMP B-TREE")),
         "the window sorts: {window:#?}"
@@ -1015,7 +1024,6 @@ fn the_run_request_reads_answer_as_before_exec_v4_on_mixed_rows() {
 
 #[test]
 fn every_run_filter_shape_samples_itself() {
-    use super::fold::RunFilterShape;
     for &s in RunFilterShape::ALL {
         assert_eq!(s.sample().shape(), s, "{s:?}'s sample is another shape");
     }
