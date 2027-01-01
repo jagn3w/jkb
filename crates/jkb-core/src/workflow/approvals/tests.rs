@@ -5,8 +5,8 @@ use proptest::prelude::*;
 use rusqlite::params;
 
 use super::{
-    change_title, decide, diff, digest_of, governing, list, operator_decisions, rows, sections,
-    summary_of, DiffKind, Filter, Outcome, MAX_DIFF_LINES, SUMMARY_CHARS,
+    brief_gaps, change_title, decide, diff, digest_of, governing, list, operator_decisions, rows,
+    sections, summary_of, DiffKind, Filter, Outcome, BRIEF, BUILD, MAX_DIFF_LINES, SUMMARY_CHARS,
 };
 use crate::roles::Role;
 use crate::task::{create, NewTask};
@@ -312,6 +312,118 @@ fn a_summary_is_cut_at_a_word_boundary() {
         "one long word is cut mid-word"
     );
     assert!(cut.ends_with('…'));
+}
+
+const ASK: &str = "Approve: read the config once, at start-up.";
+
+/// A design section headed `heading` whose parts are `labels`, in the order given, each with a line
+/// of prose under it, then its build detail.
+fn briefed_with(heading: &str, labels: &[&str]) -> String {
+    let mut text = format!("{heading}\n\n");
+    for label in labels {
+        text.push_str(label);
+        text.push_str("\nWhat the part says.\n\n");
+    }
+    text.push_str(BUILD);
+    text.push_str("\nThe files.\n\nOperator decisions:\n- flagged: x\n");
+    text
+}
+
+fn briefed() -> String {
+    briefed_with(&format!("Design: {ASK}"), BRIEF)
+}
+
+#[test]
+fn a_design_with_every_brief_part_in_order_has_no_gaps() {
+    assert_eq!(brief_gaps(&briefed()), Vec::<String>::new());
+    // A revised heading carries its ask the same way, and a part's text may follow its label.
+    let revised = briefed_with(&format!("Design (revised; after review): {ASK}"), BRIEF).replace(
+        "Background:\n",
+        "Background: the problem, on the label's line.\n",
+    );
+    assert_eq!(brief_gaps(&revised), Vec::<String>::new());
+    // A design with no build detail has nothing for its parts to come before.
+    let no_build = briefed().replace(BUILD, "The files:");
+    assert_eq!(brief_gaps(&no_build), Vec::<String>::new());
+}
+
+#[test]
+fn brief_gaps_names_each_missing_part_in_order() {
+    let without =
+        |gone: &str| -> Vec<&str> { BRIEF.iter().copied().filter(|l| *l != gone).collect() };
+    let mut cases: Vec<(String, Vec<String>)> = vec![
+        (
+            briefed_with("Design:", BRIEF),
+            vec!["the ask on the `Design:` line: the decision and your recommendation (`Approve: …`, \
+                  `Reject: …` or `Pick A: …`)"
+                .to_owned()],
+        ),
+        (
+            briefed_with(&format!("Design: {}", "a".repeat(212)), BRIEF),
+            vec![format!(
+                "the ask on the `Design:` line, at most {SUMMARY_CHARS} characters (it has 212)"
+            )],
+        ),
+        (
+            briefed_with(&format!("Design: {}", "é".repeat(SUMMARY_CHARS)), BRIEF),
+            vec![],
+        ),
+    ];
+    for label in BRIEF {
+        cases.push((
+            briefed_with(&format!("Design: {ASK}"), &without(label)),
+            vec![format!("`{label}` at the start of a line")],
+        ));
+    }
+    // Two parts swapped: the one found out of order is named, once.
+    let mut swapped = BRIEF.to_vec();
+    swapped.swap(2, 3);
+    cases.push((
+        briefed_with(&format!("Design: {ASK}"), &swapped),
+        vec!["`Options considered:` after `What changes for you:`".to_owned()],
+    ));
+    // A part under the build detail is not part of the brief.
+    let after_build = format!(
+        "{}\nOptions considered:\nLate.\n",
+        briefed_with(&format!("Design: {ASK}"), &without("Options considered:"))
+    );
+    cases.push((
+        after_build,
+        vec![format!("`Options considered:` before `{BUILD}`")],
+    ));
+    // A label indented, in a list item or inside a fence is not a part.
+    for hidden in [
+        "  Background:\n",
+        "- Background:\n",
+        "```\nBackground:\n```\n",
+        "  ```text\nBackground:\n  ```\n",
+    ] {
+        cases.push((
+            briefed().replace("Background:\n", hidden),
+            vec!["`Background:` at the start of a line".to_owned()],
+        ));
+    }
+    // A build line inside a fence is not the build detail: parts after it still count.
+    let fenced_build = briefed_with(&format!("Design: {ASK}\n```\n{BUILD}\n```"), BRIEF);
+    cases.push((fenced_build, vec![]));
+    for (section, want) in cases {
+        assert_eq!(brief_gaps(&section), want, "{section}");
+    }
+    // Nothing at all: the ask and every part.
+    assert_eq!(brief_gaps("Design:").len(), BRIEF.len() + 1);
+}
+
+#[test]
+fn a_briefed_designs_ask_is_its_card_summary_whole() {
+    assert_eq!(summary_of(&briefed()), ASK);
+    let longest = format!("Approve: {}", "word ".repeat(40));
+    let longest: String = longest.chars().take(SUMMARY_CHARS).collect();
+    let longest = longest.trim_end();
+    let section = briefed_with(&format!("Design: {longest}"), BRIEF);
+    assert!(brief_gaps(&section).is_empty());
+    let summary = summary_of(&section);
+    assert_eq!(summary, longest);
+    assert!(!summary.contains('…'), "{summary}");
 }
 
 #[test]
@@ -729,7 +841,10 @@ fn submitted_by(
         let id = create(
             c,
             m,
-            &NewTask::new(uid, uid, crate::task::Under::inbox_of("t")),
+            &NewTask {
+                body: Some(super::briefed("Design: Approve: read it once.")),
+                ..NewTask::new(uid, uid, crate::task::Under::inbox_of("t"))
+            },
         )?;
         if let Some(s) = strategy {
             set_strategy(c, m, id, s, &Actor::operator())?;

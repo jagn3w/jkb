@@ -1373,9 +1373,10 @@ fn settle(
 /// the operator decides).
 ///
 /// # Errors
-/// [`Error::Types`] for a missing reason ([`Current::needs_reason`]), a declaration on any event but `submit_design`, or an
-/// unreadable strategy, or a database error. A refusal — by permission or by the graph — is not an
-/// error: it is [`Moved::Refused`].
+/// [`Error::Types`] for a missing reason ([`Current::needs_reason`]), a declaration on any event but
+/// `submit_design`, a `submit_design` declaring an operator decision whose design lacks the decision
+/// brief ([`super::approvals::brief_gaps`]), or an unreadable strategy, or a database error. A
+/// refusal — by permission or by the graph — is not an error: it is [`Moved::Refused`].
 #[allow(clippy::too_many_arguments)]
 pub fn fire(
     conn: &Connection,
@@ -1389,6 +1390,9 @@ pub fn fire(
 ) -> Result<Moved> {
     if declared.is_some() {
         decisions::check_declaring_event(event)?;
+    }
+    if event == WorkflowEvent::SubmitDesign && declared.is_some_and(|kinds| !kinds.is_empty()) {
+        check_brief(conn, task)?;
     }
     let caller = Caller {
         session: actor.session.as_deref(),
@@ -1453,6 +1457,24 @@ pub fn fire(
         )?;
     }
     Ok(moved)
+}
+
+/// Refuses a `submit_design` that declares an operator decision when the design governing `task`
+/// lacks the decision brief ([`super::approvals::brief_gaps`]), or when the task has no design: the
+/// operator reads the brief first, and an instruction nothing checks decays.
+fn check_brief(conn: &Connection, task: ItemId) -> Result<()> {
+    let body = item::get_content(conn, task)?.unwrap_or_default();
+    let gaps = super::approvals::governing(&body).map_or_else(
+        || vec!["a `Design:` section in the task's body".to_owned()],
+        |design| super::approvals::brief_gaps(&design.text),
+    );
+    if gaps.is_empty() {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "a design the operator decides opens with the decision brief; this one lacks: {}",
+        gaps.join("; ")
+    )))
 }
 
 /// `refusal`, followed by why the caller's session grant did not admit it, when the caller's session

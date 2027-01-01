@@ -6,6 +6,7 @@ use jkb_types::ItemId;
 use super::{current, declare, fire, set_strategy, Actor, Moved};
 use crate::roles::Role;
 use crate::task::{create, NewTask};
+use crate::workflow::approvals::briefed;
 use crate::workflow::decisions::Reason;
 use crate::workflow::{moves, Phase, WorkflowEvent};
 use crate::Db;
@@ -18,13 +19,48 @@ fn as_role(role: Role) -> Actor {
     }
 }
 
-/// A task under `strategy`, submitted by its designer with `declared`.
+/// A task under `strategy` whose body is `body`, at `design`.
+fn task_with(
+    c: &rusqlite::Connection,
+    m: &crate::store::WriteMeta,
+    strategy: &str,
+    body: Option<String>,
+) -> crate::Result<ItemId> {
+    let mut spec = NewTask::new("task:k", "K", crate::task::Under::inbox_of("t"));
+    spec.body = body;
+    let id = create(c, m, &spec)?;
+    set_strategy(c, m, id, strategy, &Actor::operator())?;
+    Ok(id)
+}
+
+fn submit(
+    c: &rusqlite::Connection,
+    m: &crate::store::WriteMeta,
+    id: ItemId,
+    declared: Option<&[Reason]>,
+) -> crate::Result<Moved> {
+    fire(
+        c,
+        m,
+        id,
+        WorkflowEvent::SubmitDesign,
+        &as_role(Role::Designer),
+        None,
+        None,
+        declared,
+    )
+}
+
+/// A task under `strategy`, its briefed design submitted by its designer with `declared`.
 fn submitted(db: &Db, strategy: &'static str, declared: Option<Vec<Reason>>) -> ItemId {
     db.write_txn("test", move |c, m| {
         let id = create(
             c,
             m,
-            &NewTask::new("task:k", "K", crate::task::Under::inbox_of("t")),
+            &NewTask {
+                body: Some(briefed("Design: Approve: read it once.")),
+                ..NewTask::new("task:k", "K", crate::task::Under::inbox_of("t"))
+            },
         )?;
         set_strategy(c, m, id, strategy, &Actor::operator())?;
         let moved = fire(
@@ -584,5 +620,131 @@ fn a_reasonless_send_back_the_graph_does_not_take_gets_the_graphs_answer() {
     assert_eq!(
         fire_as(&db, id, WorkflowEvent::RejectDesign, Role::Coordinator),
         Moved::AlreadyThere(Phase::Design)
+    );
+}
+
+#[test]
+fn submit_design_declaring_a_kind_needs_the_brief() {
+    let db = Db::open_in_memory().unwrap();
+    let id = db
+        .write_txn("test", |c, m| {
+            task_with(
+                c,
+                m,
+                "coordinated",
+                Some("Design:\nRead it once.\n\nOperator decisions:\n- flagged: x\n".into()),
+            )
+        })
+        .unwrap();
+    let e = db
+        .write_txn("test", move |c, m| {
+            submit(c, m, id, Some(&[Reason::Flagged]))
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("a design the operator decides opens with the decision brief; this one lacks:"),
+        "{e}"
+    );
+    for gap in [
+        "the ask on the `Design:` line",
+        "`Background:`",
+        "`Open questions:`",
+    ] {
+        assert!(e.contains(gap), "{gap}: {e}");
+    }
+    let cur = db.read(move |c| current(c, id)).unwrap();
+    assert_eq!(cur.phase, Phase::Design, "nothing moved");
+    assert!(
+        cur.history.iter().all(|r| r.event == "set_strategy"),
+        "no workflow row: {:?}",
+        cur.history
+    );
+    // A task with no design at all is refused the same way.
+    let bare = db
+        .write_txn("test", |c, m| {
+            let id = create(
+                c,
+                m,
+                &NewTask::new("task:b", "B", crate::task::Under::inbox_of("t")),
+            )?;
+            set_strategy(c, m, id, "coordinated", &Actor::operator())?;
+            Ok(id)
+        })
+        .unwrap();
+    let e = db
+        .write_txn("test", move |c, m| {
+            submit(c, m, bare, Some(&[Reason::Security]))
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("a `Design:` section"), "{e}");
+    // The revised design carries the brief, and the same fire moves it.
+    db.write_txn("test", move |c, m| {
+        let body = crate::item::get_content(c, id)?.unwrap_or_default();
+        let revised = briefed(
+            "Design (revised; it replaces every earlier Design section above): Approve: read it once.",
+        );
+        crate::item::set_content(c, m, id, &format!("{body}\n\n{revised}"), None)
+    })
+    .unwrap();
+    let moved = db
+        .write_txn("test", move |c, m| {
+            submit(c, m, id, Some(&[Reason::Flagged]))
+        })
+        .unwrap();
+    assert!(
+        matches!(
+            moved,
+            Moved::To {
+                to: Phase::DesignReview,
+                ..
+            }
+        ),
+        "{moved:?}"
+    );
+}
+
+#[test]
+fn submit_design_declaring_none_or_nothing_needs_no_brief() {
+    for declared in [Some(Vec::new()), None] {
+        let db = Db::open_in_memory().unwrap();
+        let given = declared.clone();
+        let moved = db
+            .write_txn("test", move |c, m| {
+                let id = task_with(c, m, "coordinated", Some("Design:\nRead it once.\n".into()))?;
+                submit(c, m, id, given.as_deref())
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                moved,
+                Moved::To {
+                    to: Phase::DesignReview,
+                    ..
+                }
+            ),
+            "{declared:?}: {moved:?}"
+        );
+    }
+}
+
+#[test]
+fn only_the_governing_section_is_checked() {
+    let db = Db::open_in_memory().unwrap();
+    let body = format!(
+        "{}\n\nDesign (revised; it replaces every earlier Design section above):\nRead it twice.\n",
+        briefed("Design: Approve: read it once.")
+    );
+    let e = db
+        .write_txn("test", move |c, m| {
+            let id = task_with(c, m, "coordinated", Some(body))?;
+            submit(c, m, id, Some(&[Reason::Cost]))
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("`Background:`"),
+        "the revision is what is read: {e}"
     );
 }

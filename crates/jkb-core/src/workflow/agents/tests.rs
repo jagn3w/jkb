@@ -560,7 +560,7 @@ fn the_swarm_designs_what_the_gate_holds_back_and_leaves_it_to_the_operator() {
     assert!(at_in(des, "jkb role attach") < at_in(des, "jkb task edit"));
     assert!(at_in(des, "jkb task edit") < at_in(des, "submit_design --decisions"));
     assert!(
-        des.contains("OPEN QUESTIONS"),
+        des.contains("`Open questions:` (every\n   question you would have asked"),
         "a headless designer asks in the design"
     );
 
@@ -629,6 +629,58 @@ fn the_swarm_designs_what_the_gate_holds_back_and_leaves_it_to_the_operator() {
         .contains("the LAST governs"));
     // The coordinator writes no design: the NEVER rule it is not held to by jkb.
     assert!(coord.contains("- Edit code or a task's design"));
+}
+
+/// Every design the operator decides opens with the decision brief: the designer's template names
+/// each part the submission check ([`crate::workflow::approvals::brief_gaps`]) requires, read from
+/// the check's own list, so the two cannot drift apart.
+#[test]
+fn the_designer_opens_every_operator_design_with_the_brief() {
+    use crate::workflow::approvals::{BRIEF, BUILD};
+    let agents = packaged().unwrap();
+    let get = |n: &str| agents.iter().find(|a| a.name == n).unwrap();
+    assert_eq!(get("swarm-designer").version, 9);
+    assert_eq!(get("jkb-designer").version, 5);
+    let des = &get("swarm-designer").def.template;
+    let at = |s: &str| des.find(s).unwrap_or_else(|| panic!("swarm-designer: {s}"));
+    let decisions = at("End it with an `Operator decisions:` section");
+    let mut prev = at("It opens with a decision brief");
+    for label in BRIEF.iter().chain([&BUILD]) {
+        let here = at(&format!("`{label}`"));
+        assert!(prev < here, "{label} follows the part before it");
+        assert!(
+            here < decisions,
+            "{label} comes before `Operator decisions:`"
+        );
+        prev = here;
+    }
+    let flat = des.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "First the ask, on the `Design:` line itself: one sentence of at most 160 characters",
+        "`submit_design` refuses one without it and names what is missing",
+        "which is not a failure",
+        "Only a RECORD TASK recording built behaviour, declared `none`, skips the brief.",
+        "never to a record edit",
+    ] {
+        assert!(flat.contains(needle), "swarm-designer: {needle}");
+    }
+    assert!(
+        flat.contains(&format!(
+            "at most {} characters",
+            crate::workflow::approvals::SUMMARY_CHARS
+        )),
+        "the template states the check's limit"
+    );
+    let jkb = get("jkb-designer")
+        .def
+        .template
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        jkb.contains("It opens with the decision brief your coordinator's prompt spells out"),
+        "{jkb}"
+    );
 }
 
 /// The frontier is read by phase, approved work first: a broad scope's few approved tasks sorted past

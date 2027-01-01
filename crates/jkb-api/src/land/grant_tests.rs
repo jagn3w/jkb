@@ -7,6 +7,20 @@ use super::{call, claim, finish, land, landed_result, landed_tail, ok, refused, 
 use super::{Kb, HEAD};
 use crate::{ErrorCode, LocalBackend, Response};
 
+/// A Design section carrying the decision brief: each of jkb's brief labels in order, then the build
+/// detail.
+fn briefed() -> String {
+    use jkb_core::workflow::approvals::{BRIEF, BUILD};
+    let mut text = String::from("Design: Approve: read it once.\n");
+    for label in BRIEF {
+        text.push_str(label);
+        text.push_str("\nWhat the part says.\n");
+    }
+    text.push_str(BUILD);
+    text.push_str("\nThe files.\n");
+    text
+}
+
 /// The operator's definition the session grants here: the coordinator approves designs and lands.
 const WIDE: &str = "agent-designs-agent-lands";
 
@@ -35,6 +49,11 @@ impl Kb {
             Response::Added { added } => added.uid,
             other => panic!("{other:?}"),
         };
+        // A design that declares an operator decision opens with the decision brief.
+        ok(
+            &self.op,
+            &json!({ "op": "task.edit", "uid": uid, "text": briefed(), "append": true }),
+        );
         let mut submit = json!({ "op": "workflow.fire", "uid": uid, "event": "submit_design" });
         if let Some(d) = decisions {
             submit["decisions"] = json!(d);

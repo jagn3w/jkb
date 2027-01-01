@@ -16,6 +16,11 @@ fn submitted(decisions: Option<&[&str]>) -> Swarm {
     );
     let des = || s.as_agent(Some(("d1", "jkb-designer")));
     ok(&des(), json!({ "op": "role.bind", "uid": s.lead }));
+    // A design that declares an operator decision opens with the decision brief.
+    ok(
+        &s.kb.op,
+        json!({ "op": "task.edit", "uid": s.lead, "text": briefed(), "append": true }),
+    );
     let mut fire = json!({ "op": "workflow.fire", "uid": s.lead, "event": "submit_design" });
     if let Some(d) = decisions {
         fire["decisions"] = json!(d);
@@ -23,6 +28,20 @@ fn submitted(decisions: Option<&[&str]>) -> Swarm {
     let m = Swarm::moved(ok(&des(), fire));
     assert!(m.moved && m.phase == "design_review", "{m:?}");
     s
+}
+
+/// A Design section carrying the decision brief: each of jkb's brief labels in order, then the build
+/// detail.
+fn briefed() -> String {
+    use jkb_core::workflow::approvals::{BRIEF, BUILD};
+    let mut text = String::from("Design: Approve: read it once.\n");
+    for label in BRIEF {
+        text.push_str(label);
+        text.push_str("\nWhat the part says.\n");
+    }
+    text.push_str(BUILD);
+    text.push_str("\nThe files.\n");
+    text
 }
 
 fn show(b: &LocalBackend, uid: &str) -> crate::rbac::WorkflowView {
