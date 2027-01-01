@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::extension::Registry;
+use crate::migrate::Planned;
 
 /// The levels of the approved crate graph, lowest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1008,7 +1009,7 @@ fn layering_problems(src: &Path) -> Vec<String> {
 /// migrations created: what exists in every database whatever its registry, read from the
 /// replay's schema once the legacy set has run.
 fn pin_problems() -> Vec<String> {
-    let replay = replay(&registry(), CROSS_READS, &At::Head);
+    let replay = replay(&registry(), CROSS_READS);
     let legacy = &replay.legacy_schema;
     let created = |kind: &str, name: &str| legacy.get(&fold(name)).filter(|r| r.kind == kind);
     let mut problems = Vec::new();
@@ -1484,7 +1485,7 @@ fn judged(
     verdict
 }
 
-/// Where a replay stops.
+/// Where a fixture's database stands.
 enum At {
     /// After every migration.
     Head,
@@ -1492,34 +1493,48 @@ enum At {
     Before(&'static str),
 }
 
-/// A replay of the migrations the open runs, with what T6 found in them.
+/// What T6 found replaying the migrations the open runs.
 struct Replay {
+    /// The database the fresh-order pass built.
     conn: rusqlite::Connection,
     /// The schema once the frozen legacy set has run: what exists in every database whatever its
     /// registry.
     legacy_schema: Snapshot,
     /// How many legacy migrations ran, unjudged.
     legacy: usize,
-    /// How many non-legacy migrations were judged.
+    /// How many non-legacy migrations the fresh-order pass judged.
     judged: usize,
     problems: BTreeSet<String>,
 }
 
-/// Replay `registry`'s migrations in the order its open runs them ([`crate::migrate::sequence`]),
-/// on a raw in-memory connection with foreign keys off as the runner holds them. A legacy
-/// migration runs unjudged; each other is judged and kept.
-fn replay(registry: &Registry, pins: &[CrossRead], stop: &At) -> Replay {
-    // Not through `Db`: the authorizer needs `&mut Connection`, and `Db` owns its connection on
-    // the writer thread.
-    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+/// A raw in-memory connection with foreign keys off, as the runner holds them. Not through `Db`:
+/// the authorizer needs `&mut Connection`, and `Db` owns its connection on the writer thread.
+fn replay_connection() -> rusqlite::Connection {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    conn
+}
+
+/// [`replay_sequence`] over the migrations `registry`'s open runs ([`crate::migrate::sequence`]).
+fn replay(registry: &Registry, pins: &[CrossRead]) -> Replay {
+    replay_sequence(&crate::migrate::sequence(registry), registry, pins)
+}
+
+/// Judge every non-legacy migration of `sequence` in both orders a database runs it in. A legacy
+/// migration runs unjudged.
+///
+/// - **Fresh order:** the whole sequence in run order, as a new database is opened.
+/// - **Upgrade order:** for each owner O, every other sequence at head and then O's own, as a
+///   database opened by an older build meets O's newer migrations. Only here does a migration
+///   meet objects a sequence that runs after it creates, and `SQLite` reports nothing for a
+///   `DROP … IF EXISTS` of a missing object, so a fresh-order pass alone lets a kernel migration
+///   drop an extension's table on every upgraded database.
+fn replay_sequence(sequence: &[Planned], registry: &Registry, pins: &[CrossRead]) -> Replay {
+    let mut conn = replay_connection();
     let mut legacy_schema = None;
     let (mut legacy, mut judged_count) = (0, 0);
     let mut problems = BTreeSet::new();
-    for m in crate::migrate::sequence(registry) {
-        if matches!(stop, At::Before(file) if m.file == *file) {
-            break;
-        }
+    for m in sequence {
         if m.legacy {
             conn.execute_batch(&m.sql)
                 .unwrap_or_else(|e| panic!("legacy {}: {e}", m.file));
@@ -1532,6 +1547,43 @@ fn replay(registry: &Registry, pins: &[CrossRead], stop: &At) -> Replay {
         problems.extend(verdict.problems);
     }
     let legacy_schema = legacy_schema.unwrap_or_else(|| snapshot(&conn));
+
+    let mut owners: Vec<&str> = Vec::new();
+    for m in sequence.iter().filter(|m| !m.legacy) {
+        if !owners.contains(&m.owner) {
+            owners.push(m.owner);
+        }
+    }
+    for owner in owners {
+        let mut upgraded = replay_connection();
+        for m in sequence.iter().filter(|m| m.legacy) {
+            upgraded.execute_batch(&m.sql).unwrap();
+        }
+        for m in sequence.iter().filter(|m| !m.legacy && m.owner != owner) {
+            // A migration that cannot run before `owner`'s newer ones needs them, so no
+            // database holds that state: it is left out, not judged.
+            upgraded.execute_batch("SAVEPOINT other").unwrap();
+            if upgraded.execute_batch(&m.sql).is_err() {
+                upgraded.execute_batch("ROLLBACK TO other").unwrap();
+            }
+            upgraded.execute_batch("RELEASE other").unwrap();
+        }
+        for m in sequence.iter().filter(|m| !m.legacy && m.owner == owner) {
+            let verdict = judged(
+                &mut upgraded,
+                (m.owner, &m.file, &m.sql),
+                registry,
+                pins,
+                true,
+            );
+            problems.extend(
+                verdict
+                    .problems
+                    .into_iter()
+                    .map(|p| format!("{p} (upgrade order: every other sequence at head)")),
+            );
+        }
+    }
     Replay {
         conn,
         legacy_schema,
@@ -1541,25 +1593,31 @@ fn replay(registry: &Registry, pins: &[CrossRead], stop: &At) -> Replay {
     }
 }
 
-/// One test's database, replayed to `At` once, on which each fixture case is judged and rolled
-/// back.
+/// One test's database, migrated to `At` once, on which each fixture case is judged and rolled
+/// back. The migrations before it are the ones [`replay`] judges; here they only run.
 struct Bench {
-    replay: Replay,
+    conn: rusqlite::Connection,
     registry: std::sync::Arc<Registry>,
 }
 
 impl Bench {
     fn at(stop: &At) -> Self {
         let registry = registry();
-        let replay = replay(&registry, CROSS_READS, stop);
-        assert!(replay.problems.is_empty(), "{:?}", replay.problems);
-        Self { replay, registry }
+        let conn = replay_connection();
+        for m in crate::migrate::sequence(&registry) {
+            if matches!(stop, At::Before(file) if m.file == *file) {
+                break;
+            }
+            conn.execute_batch(&m.sql)
+                .unwrap_or_else(|e| panic!("{}: {e}", m.file));
+        }
+        Self { conn, registry }
     }
 
     /// Judge `sql` as `owner`'s migration `file`, then roll it back.
     fn judge(&mut self, owner: &str, file: &str, sql: &str, pins: &[CrossRead]) -> Verdict {
         judged(
-            &mut self.replay.conn,
+            &mut self.conn,
             (owner, file, sql),
             &self.registry,
             pins,
@@ -1606,7 +1664,7 @@ fn every_pinned_read_is_of_legacy_tables_and_indexes() {
 /// reads, judged by what `SQLite` reports it doing. The fixtures below show what each rule refuses.
 #[test]
 fn every_non_legacy_migration_touches_only_its_owners_tables() {
-    let replay = replay(&registry(), CROSS_READS, &At::Head);
+    let replay = replay(&registry(), CROSS_READS);
     assert!(
         replay.problems.is_empty(),
         "{}",
@@ -1625,11 +1683,65 @@ fn every_non_legacy_migration_touches_only_its_owners_tables() {
     );
 }
 
+/// T6 fixture: a `DROP … IF EXISTS` of another owner's object that a later sequence creates
+/// reports nothing in fresh order, where the object does not exist yet, and drops it on every
+/// upgraded database. Judged at its real place in the real pass, the upgrade order refuses it:
+/// a kernel migration against exec's table and index, and an earlier-registered extension's
+/// (work's) against a later one's (exec's) table.
+#[test]
+fn a_drop_if_exists_of_a_later_sequences_object_is_refused() {
+    let registry = registry();
+    let mut sequence = crate::migrate::sequence(&registry);
+    let after_last = |sequence: &[Planned], owner: &str| {
+        sequence.iter().rposition(|m| m.owner == owner).unwrap() + 1
+    };
+    let at = after_last(&sequence, "kernel");
+    sequence.insert(
+        at,
+        Planned {
+            owner: "kernel",
+            file: "V070__x.sql".to_owned(),
+            sql: "DROP TABLE IF EXISTS operator_notices;\n\
+                  DROP INDEX IF EXISTS idx_exec_requests_created;"
+                .to_owned(),
+            legacy: false,
+        },
+    );
+    let at = after_last(&sequence, "work");
+    assert!(
+        at < after_last(&sequence, "exec"),
+        "work's sequence runs before exec's"
+    );
+    sequence.insert(
+        at,
+        Planned {
+            owner: "work",
+            file: "work/V002__x.sql".to_owned(),
+            sql: "DROP TABLE IF EXISTS operator_notices;".to_owned(),
+            legacy: false,
+        },
+    );
+    let problems = replay_sequence(&sequence, &registry, CROSS_READS).problems;
+    for want in [
+        "V070__x.sql: `DROP TABLE operator_notices` is DDL on `operator_notices`, which is exec's, \
+         not kernel's",
+        "V070__x.sql: `DROP INDEX idx_exec_requests_created` is DDL on `exec_requests`, which is \
+         exec's, not kernel's",
+        "work/V002__x.sql: `DROP TABLE operator_notices` is DDL on `operator_notices`, which is \
+         exec's, not work's",
+    ] {
+        assert!(
+            problems.iter().any(|p| p.starts_with(want)),
+            "{want}: {problems:#?}"
+        );
+    }
+}
+
 /// T6: the replay is the open. Its schema at head is the one `Db::open_in_memory` builds, the
 /// migration histories aside, so a replay that drifts from the real open fails by name.
 #[test]
 fn the_replay_reaches_the_schema_the_open_builds() {
-    let replay = replay(&registry(), CROSS_READS, &At::Head);
+    let replay = replay(&registry(), CROSS_READS);
     let db = crate::Db::open_in_memory().unwrap();
     let opened: Snapshot = db
         .read(|c| Ok(snapshot(c)))
@@ -1719,7 +1831,7 @@ fn an_extension_altering_a_pinned_table_is_refused_naming_the_read() {
 #[test]
 fn an_extension_changing_a_forced_index_is_refused_naming_the_read() {
     let mut bench = Bench::at(&At::Head);
-    let stored = snapshot(&bench.replay.conn)["idx_exec_requests_task"]
+    let stored = snapshot(&bench.conn)["idx_exec_requests_task"]
         .sql
         .clone()
         .unwrap();
@@ -1994,7 +2106,7 @@ fn what_sqlite_cannot_be_trusted_with_is_denied() {
         "ANALYZE;",
         "CREATE VIRTUAL TABLE f USING fts5(a);",
     ] {
-        let before = snapshot(&bench.replay.conn);
+        let before = snapshot(&bench.conn);
         let verdict = bench.judge("kernel", "V070__x.sql", sql, CROSS_READS);
         assert!(!verdict.applied, "{sql}");
         assert!(
@@ -2002,10 +2114,9 @@ fn what_sqlite_cannot_be_trusted_with_is_denied() {
             "{sql}: {:?}",
             verdict.problems
         );
-        assert_eq!(snapshot(&bench.replay.conn), before, "{sql}");
+        assert_eq!(snapshot(&bench.conn), before, "{sql}");
     }
     let fks: i64 = bench
-        .replay
         .conn
         .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
         .unwrap();
@@ -2073,7 +2184,7 @@ fn classify_refuses_an_unknown_action() {
 #[test]
 fn an_owners_implicit_drops_pass() {
     let mut bench = Bench::at(&At::Head);
-    assert!(snapshot(&bench.replay.conn).contains_key("idx_vector_provenance_seq"));
+    assert!(snapshot(&bench.conn).contains_key("idx_vector_provenance_seq"));
     let verdict = bench.judge(
         "kernel",
         "V070__x.sql",
