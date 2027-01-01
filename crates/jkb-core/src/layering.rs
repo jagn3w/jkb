@@ -15,7 +15,10 @@
 //! **T6 `migration-ownership`.** Every migration outside the frozen legacy set (the kernel's V067
 //! on and every extension's own sequence) may create, alter or drop only objects on its own
 //! owner's tables, never alter or drop a table a pinned read names, and never drop or re-create
-//! an index one forces. To change one, first replace the read with a slot.
+//! an index one forces. To change one, first replace the read with a slot. A table a migration
+//! creates under a name no extension owns and removes again before it ends — dropped, or renamed
+//! to its owner's table, the one way `SQLite` changes a table's key — is that migration's scratch,
+//! nobody's table, so DDL on it is not judged; the rename's target is.
 //!
 //! Test code is out of scope: tests move with their domain in S1 to S6.
 
@@ -1043,13 +1046,15 @@ fn pin_problems() -> Vec<String> {
 
 // ---- T6: migration ownership ---------------------------------------------------------------------
 
-/// One DDL statement: `CREATE INDEX name ON table` is `{ verb: CREATE, object: INDEX, name, on }`.
+/// One DDL statement: `CREATE INDEX name ON table` is `{ verb: CREATE, object: INDEX, name, on }`,
+/// and `ALTER TABLE name RENAME TO target` carries `renamed_to: Some(target)`.
 #[derive(Debug)]
 struct Ddl {
     verb: String,
     object: String,
     name: String,
     on: Option<String>,
+    renamed_to: Option<String>,
 }
 
 /// The DDL statements of a migration's SQL.
@@ -1096,11 +1101,19 @@ fn ddl(sql: &str) -> Vec<Ddl> {
             .position(|w| w == "ON")
             .filter(|_| matches!(object.as_str(), "INDEX" | "TRIGGER"))
             .and_then(|k| words.get(j + k + 1).cloned());
+        // `RENAME TO`, not `RENAME COLUMN … TO`.
+        let renamed_to = (verb == "ALTER"
+            && object == "TABLE"
+            && upper.get(j + 1).is_some_and(|w| w == "RENAME")
+            && upper.get(j + 2).is_some_and(|w| w == "TO"))
+        .then(|| words.get(j + 3).cloned())
+        .flatten();
         out.push(Ddl {
             verb: verb.to_owned(),
             object: object.clone(),
             name: name.clone(),
             on,
+            renamed_to,
         });
     }
     out
@@ -1133,15 +1146,28 @@ fn migration_problems(
     pins: &[CrossRead],
 ) -> Vec<String> {
     let indexes = index_tables();
+    let statements = ddl(sql);
+    let scratch = scratch_tables(&statements, registry);
     let mut problems = Vec::new();
-    for d in ddl(sql) {
+    for d in statements {
+        if let Some(target) = &d.renamed_to {
+            let target_owner = registry.owner_of(target);
+            if target_owner != Some(owner) {
+                problems.push(format!(
+                    "{file}: `ALTER TABLE {} RENAME TO {target}` names `{target}`, which is {}'s, \
+                     not {owner}'s",
+                    d.name,
+                    target_owner.unwrap_or("no extension")
+                ));
+            }
+        }
         let table = match d.object.as_str() {
             "TABLE" | "VIEW" => Some(d.name.clone()),
             "INDEX" => d.on.clone().or_else(|| indexes.get(&d.name).cloned()),
             "TRIGGER" => d.on.clone(),
             _ => None,
         };
-        if let Some(table) = &table {
+        if let Some(table) = table.as_ref().filter(|t| !scratch.contains(*t)) {
             let table_owner = registry.owner_of(table);
             if table_owner != Some(owner) {
                 problems.push(format!(
@@ -1173,6 +1199,25 @@ fn migration_problems(
         }
     }
     problems
+}
+
+/// The tables `statements` create under a name no extension owns and remove again — the last DDL on
+/// the name drops it or renames it away — so none outlives the migration: its scratch, as a rebuild
+/// that changes a table's key needs (create the new shape, copy, drop the old, rename).
+fn scratch_tables(statements: &[Ddl], registry: &Registry) -> BTreeSet<String> {
+    statements
+        .iter()
+        .filter(|d| d.object == "TABLE" && d.verb == "CREATE")
+        .map(|d| d.name.clone())
+        .filter(|name| registry.owner_of(name).is_none())
+        .filter(|name| {
+            statements
+                .iter()
+                .rev()
+                .find(|d| d.object == "TABLE" && &d.name == name)
+                .is_some_and(|d| d.verb == "DROP" || d.renamed_to.is_some())
+        })
+        .collect()
 }
 
 /// Every non-legacy migration of every sequence, with its owner.
@@ -1257,6 +1302,77 @@ fn a_kernel_migration_indexing_a_domain_table_is_refused() {
     );
     let good = "CREATE INDEX idx_items_kind_uid ON items (kind, uid);";
     assert!(migration_problems("kernel", "V067__x.sql", good, &registry, CROSS_READS).is_empty());
+}
+
+/// T6 fixture: a kernel rebuild of its own table through a scratch table passes — created, copied,
+/// the old dropped, the scratch renamed over it. A scratch table left behind is refused, as is one
+/// renamed to another owner's table, and a scratch name that is another owner's table is judged as
+/// that table.
+#[test]
+fn a_rebuild_through_a_scratch_table_passes_only_when_it_leaves_none() {
+    let registry = registry();
+    let rebuild = "CREATE TABLE vector_sources_new (item_id INTEGER, table_name TEXT);\n\
+                   INSERT INTO vector_sources_new SELECT item_id, 't' FROM vector_sources;\n\
+                   DROP TABLE vector_sources;\n\
+                   ALTER TABLE vector_sources_new RENAME TO vector_sources;\n\
+                   CREATE INDEX idx_vector_sources_seq ON vector_sources (seq);";
+    let problems = migration_problems("kernel", "V069__x.sql", rebuild, &registry, CROSS_READS);
+    assert!(problems.is_empty(), "{problems:?}");
+
+    let dropped = "CREATE TABLE scratch_rows (id INTEGER);\nDROP TABLE scratch_rows;";
+    assert!(
+        migration_problems("kernel", "V069__x.sql", dropped, &registry, CROSS_READS).is_empty()
+    );
+
+    let left = "CREATE TABLE vector_sources_new (item_id INTEGER);";
+    let problems = migration_problems("kernel", "V069__x.sql", left, &registry, CROSS_READS);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("which is no extension's")),
+        "{problems:?}"
+    );
+
+    let recreated = "CREATE TABLE scratch_rows (id INTEGER);\nDROP TABLE scratch_rows;\n\
+                     CREATE TABLE scratch_rows (id INTEGER);";
+    let problems = migration_problems("kernel", "V069__x.sql", recreated, &registry, CROSS_READS);
+    assert!(
+        !problems.is_empty(),
+        "a scratch table re-created at the end was let through"
+    );
+
+    let onto_another = "CREATE TABLE exec_scratch (id INTEGER);\n\
+                        ALTER TABLE exec_scratch RENAME TO exec_requests;";
+    let problems = migration_problems(
+        "kernel",
+        "V069__x.sql",
+        onto_another,
+        &registry,
+        CROSS_READS,
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("RENAME TO exec_requests") && p.contains("exec's, not kernel's")),
+        "{problems:?}"
+    );
+
+    let owned_name = "CREATE TABLE exec_requests (id INTEGER);\nDROP TABLE exec_requests;";
+    let problems = migration_problems("kernel", "V069__x.sql", owned_name, &registry, CROSS_READS);
+    assert!(
+        problems.iter().any(|p| p.contains("exec's, not kernel's")),
+        "{problems:?}"
+    );
+
+    let rename_column = "ALTER TABLE vector_sources RENAME COLUMN seq TO written;";
+    assert!(migration_problems(
+        "kernel",
+        "V069__x.sql",
+        rename_column,
+        &registry,
+        CROSS_READS
+    )
+    .is_empty());
 }
 
 /// T6 fixture: exec altering a table a pinned read names is refused, naming the read; without the
