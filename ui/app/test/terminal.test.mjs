@@ -800,17 +800,75 @@ test("a fast producer is held near the high watermark until its output is acknow
   await h.close(1, id);
 });
 
+const FAST_2000 = "i=0; while [ $i -lt 2000 ]; do echo line$i; i=$((i+1)); done";
+
 test("output is gathered into few messages", async () => {
   const { h, events, until } = host();
-  // The pause before the exit: node-pty can drop a fast program's last output at its exit (D53.10,
-  // the measured flake), which is not what this test is about.
-  const id = h.open(1, spec({ target: "host", cwd: work, argv: ["/bin/sh", "-c", "i=0; while [ $i -lt 2000 ]; do echo line$i; i=$((i+1)); done; sleep 0.2"] }), 80, 24).value.id;
+  const id = h.open(1, spec({ target: "host", cwd: work, argv: ["/bin/sh", "-c", FAST_2000] }), 80, 24).value.id;
   await until((ev) => ev.some((e) => e.id === id && e.kind === "exit"), "the exit");
   const text = output(events, id);
   assert.match(text, /line1999/);
   const messages = events.filter((e) => e.kind === "data").length;
   // Measured: 2-3 messages gathered, 469 when every PTY read is sent as it comes.
   assert.ok(messages < 50, `2000 lines arrived in ${messages} messages`);
+});
+
+test("a fast program's whole output arrives at its exit", async () => {
+  // Evidence, not the pin: serially the early end hit about 1 run in 60 (the test below pins it).
+  for (let run = 0; run < 10; run++) {
+    const { h, events, until } = host();
+    const id = h.open(1, spec({ target: "host", cwd: work, argv: ["/bin/sh", "-c", FAST_2000] }), 80, 24).value.id;
+    await until((ev) => ev.some((e) => e.id === id && e.kind === "exit"), "the exit");
+    assert.match(output(events, id), /line1999/, `run ${run}: the last line arrived`);
+  }
+});
+
+test("a PTY's stream ending early is read through to the end first", async () => {
+  // libuv's early end, staged: a real Readable decoding UTF-8 feeds onData, its `_fd` still holds a
+  // tail (here a file, where node-pty's is the PTY master), and the stream is ended with it unread.
+  const { Readable } = await import("node:stream");
+  const tailFile = path.join(work, "early-end-tail");
+  fs.writeFileSync(tailFile, "TAIL é€");
+  const fd = fs.openSync(tailFile, "r");
+  try {
+    const socket = new Readable({ read() {} });
+    socket.setEncoding("utf8");
+    let exit;
+    const p = {
+      pid: 1,
+      _fd: fd,
+      _socket: socket,
+      onData: (l) => (socket.on("data", l), { dispose() {} }),
+      onExit: (l) => ((exit = l), { dispose() {} }),
+      write() {},
+      resize() {},
+      kill() {},
+      pause() {},
+      resume() {},
+    };
+    const sent = [];
+    const h = new main.TerminalHost(() => p, environment(), (_o, e) => sent.push(e));
+    const id = h.open(1, spec(), 80, 24).value.id;
+    socket.push("HEAD ");
+    socket.push(null);
+    await new Promise((resolve) => socket.on("end", resolve));
+    exit({ exitCode: 0 });
+    const text = sent.filter((e) => e.id === id && e.kind === "data").map((e) => e.data).join("");
+    assert.equal(text, "HEAD TAIL é€", "the tail the stream ended on was read, whole characters");
+    assert.deepEqual(sent.at(-1), { id, kind: "exit", exitCode: 0 }, "and sent before the exit");
+  } finally {
+    fs.closeSync(fd);
+  }
+});
+
+test("node-pty still exposes what the end-of-stream read relies on", async () => {
+  const p = pty.spawn("/bin/true", [], { cols: 80, rows: 24, cwd: work, env: process.env });
+  try {
+    assert.equal(typeof p._fd, "number", "UnixTerminal._fd, the master readToTheEnd reads");
+    assert.equal(typeof p._socket?.push, "function", "UnixTerminal._socket.push, the end it wraps");
+  } finally {
+    await new Promise((resolve) => p.onExit(resolve));
+  }
 });
 
 test("a container terminal enters the container run.sh names: its own ${JKB_CONTAINER_NAME:-jkb-dev}", () => {
