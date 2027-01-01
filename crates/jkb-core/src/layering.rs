@@ -30,6 +30,10 @@
 //! removed or rewrote, which show a rename's target, the dependants it rewrites, and implicit
 //! drops. An action the check does not recognise is denied before it runs. A table its owner
 //! retired (`Extension::retired`) allows only that owner's drop, and its name never comes back.
+//! The body of a view or trigger it adds or rewrites reads and writes only tables owned at its
+//! owner's level or lower; `SQLite` reports no body action at `CREATE`, so each is judged by
+//! preparing statements that use it, and one that does not prepare (it names what does not exist
+//! yet) is refused.
 //!
 //! Test code is out of scope: tests move with their domain in S1 to S6.
 
@@ -1113,14 +1117,13 @@ struct PinFacts {
     problems: BTreeSet<String>,
 }
 
-/// Prepare `sql` (never step it) on `conn`, a head database, under [`classify_statement`], then
-/// probe each index on a table it reads or writes: inside a savepoint, drop it and prepare again;
-/// `no such index:` marks it forced. An index `SQLite` will not drop (a constraint's autoindex)
-/// goes with its table alone, which T6 holds a pinned table to, so it is not probed. `label` names
-/// the pin.
-fn pin_statement(conn: &mut rusqlite::Connection, label: &str, sql: &str) -> PinFacts {
+/// Prepare `sql` (never step it) on `conn` under [`classify_statement`], and say what it reported
+/// and whether it prepared. The authorizer is cleared again before it returns.
+fn prepared_seen(
+    conn: &mut rusqlite::Connection,
+    sql: &str,
+) -> (Vec<StmtSeen>, Result<(), String>) {
     use rusqlite::hooks::{AuthContext, Authorization};
-    let head = snapshot(conn);
     let sink: std::sync::Arc<std::sync::Mutex<Vec<StmtSeen>>> = std::sync::Arc::default();
     let hook = std::sync::Arc::clone(&sink);
     conn.authorizer(Some(move |ctx: AuthContext<'_>| {
@@ -1134,8 +1137,20 @@ fn pin_statement(conn: &mut rusqlite::Connection, label: &str, sql: &str) -> Pin
     let prepared = conn.prepare(sql).map(drop).map_err(|e| e.to_string());
     conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
         .unwrap();
+    let seen = std::mem::take(&mut *sink.lock().unwrap());
+    (seen, prepared)
+}
+
+/// Prepare `sql` (never step it) on `conn`, a head database, under [`classify_statement`], then
+/// probe each index on a table it reads or writes: inside a savepoint, drop it and prepare again;
+/// `no such index:` marks it forced. An index `SQLite` will not drop (a constraint's autoindex)
+/// goes with its table alone, which T6 holds a pinned table to, so it is not probed. `label` names
+/// the pin.
+fn pin_statement(conn: &mut rusqlite::Connection, label: &str, sql: &str) -> PinFacts {
+    let head = snapshot(conn);
+    let (seen, prepared) = prepared_seen(conn, sql);
     let mut facts = PinFacts::default();
-    for seen in std::mem::take(&mut *sink.lock().unwrap()) {
+    for seen in seen {
         match seen {
             StmtSeen::Read(t) => {
                 facts.reads.insert(fold(&t));
@@ -1704,6 +1719,105 @@ fn diff_problems(
     problems
 }
 
+/// The body judge, rule (h): what the bodies of the views and triggers `owner`'s migration `file`
+/// added or rewrote read and write, which `SQLite` reports only when a statement using one is
+/// compiled, never at its `CREATE`. Each is probed on `conn`, the migrated database, by preparing
+/// (never stepping) statements under [`classify_statement`]: `SELECT *` of a view, and for a
+/// trigger an `INSERT`, an `UPDATE` of every assignable column and a `DELETE` of its table, which
+/// between them fire every trigger on it. Nothing is read from a body's SQL. Every table a probe
+/// reports is judged, whichever object's body it came from, so nested views and triggers are held
+/// too; a table owned above `owner`'s level is refused, and so is a probe that does not prepare (a
+/// body naming what does not exist yet, as a lower level's view over a higher one's tables does in
+/// fresh order). A trigger on a view is refused: its probe could not tell a missing `INSTEAD OF`
+/// trigger from a broken body. Returns the problems and how many objects were probed.
+fn body_problems(
+    conn: &mut rusqlite::Connection,
+    before: &Snapshot,
+    after: &Snapshot,
+    owner: &str,
+    file: &str,
+    registry: &Registry,
+) -> (BTreeSet<String>, usize) {
+    let level = layer_of_extension(owner);
+    let mut problems = BTreeSet::new();
+    let mut bodies = 0;
+    for (_, a) in changed_rows(before, after) {
+        let Some(row) = a.filter(|r| matches!(r.kind.as_str(), "view" | "trigger")) else {
+            continue;
+        };
+        bodies += 1;
+        let (kind, name) = (row.kind.as_str(), &row.name);
+        let probes = if kind == "view" {
+            vec![format!("SELECT * FROM {}", crate::extension::quoted(name))]
+        } else if after
+            .get(&fold(&row.table))
+            .is_some_and(|t| t.kind == "view")
+        {
+            problems.insert(format!(
+                "{file}: the trigger `{name}` is on the view `{}`: this check does not judge a \
+                 trigger on a view",
+                row.table
+            ));
+            continue;
+        } else {
+            let table = crate::extension::quoted(&row.table);
+            let mut stmt = conn
+                .prepare("SELECT name FROM pragma_table_xinfo(?1) WHERE hidden = 0")
+                .unwrap();
+            let columns: Vec<String> = stmt
+                .query_map([&row.table], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|c| {
+                    let c = crate::extension::quoted(&c.unwrap());
+                    format!("{c} = {c}")
+                })
+                .collect();
+            drop(stmt);
+            let mut statements = vec![format!("INSERT INTO {table} DEFAULT VALUES")];
+            if !columns.is_empty() {
+                statements.push(format!("UPDATE {table} SET {}", columns.join(", ")));
+            }
+            statements.push(format!("DELETE FROM {table}"));
+            statements
+        };
+        for probe in probes {
+            let (seen, prepared) = prepared_seen(conn, &probe);
+            let mut refused = false;
+            for seen in seen {
+                let (verb, table) = match seen {
+                    StmtSeen::Read(t) => ("reads", fold(&t)),
+                    StmtSeen::Write(t) => ("writes", fold(&t)),
+                    StmtSeen::Refused(what) => {
+                        refused = true;
+                        problems
+                            .insert(format!("{file}: the {kind} `{name}`'s body: denied {what}"));
+                        continue;
+                    }
+                };
+                let Some(o) = registry.owner_of(&table) else {
+                    continue;
+                };
+                if layer_of_extension(o) > level {
+                    problems.insert(format!(
+                        "{file}: the {kind} `{name}`'s body {verb} `{table}`, which is {o}'s \
+                         ({:?}), above {owner}'s ({level:?})",
+                        layer_of_extension(o)
+                    ));
+                }
+            }
+            if let Err(e) = prepared {
+                if !refused {
+                    problems.insert(format!(
+                        "{file}: the {kind} `{name}` does not prepare after its migration: {e}: a \
+                         body names only what exists when it is created"
+                    ));
+                }
+            }
+        }
+    }
+    (problems, bodies)
+}
+
 /// What judging one migration found.
 struct Verdict {
     /// Whether `SQLite` applied it: false when the authorizer denied an action or it failed.
@@ -1711,6 +1825,8 @@ struct Verdict {
     problems: BTreeSet<String>,
     /// How many schema rows it added, removed or rewrote.
     changed: usize,
+    /// How many views and triggers it added or rewrote, each probed by rule (h).
+    bodies: usize,
 }
 
 /// Judge `owner`'s migration `file` on `conn`, inside `SAVEPOINT t6`: kept when `keep` and it
@@ -1761,14 +1877,18 @@ fn judged(
             applied: false,
             problems,
             changed: 0,
+            bodies: 0,
         }
     } else {
         problems.extend(action_problems(&acts, owner, file, registry, pins));
         problems.extend(diff_problems(&before, &after, owner, file, registry, pins));
+        let (body, bodies) = body_problems(conn, &before, &after, owner, file, registry);
+        problems.extend(body);
         Verdict {
             applied: true,
             problems,
             changed: changed_rows(&before, &after).len(),
+            bodies,
         }
     };
     if !(keep && verdict.applied) {
@@ -1797,6 +1917,8 @@ struct Replay {
     legacy: usize,
     /// How many non-legacy migrations the fresh-order pass judged.
     judged: usize,
+    /// How many views and triggers rule (h) probed in the fresh order, and in the upgrade order.
+    bodies: (usize, usize),
     problems: BTreeSet<String>,
 }
 
@@ -1826,6 +1948,7 @@ fn replay_sequence(sequence: &[Planned], registry: &Registry, pins: &[CrossRead]
     let mut conn = replay_connection();
     let mut legacy_schema = None;
     let (mut legacy, mut judged_count) = (0, 0);
+    let mut bodies = (0, 0);
     let mut problems = BTreeSet::new();
     for m in sequence {
         if m.legacy {
@@ -1837,6 +1960,7 @@ fn replay_sequence(sequence: &[Planned], registry: &Registry, pins: &[CrossRead]
         legacy_schema.get_or_insert_with(|| snapshot(&conn));
         let verdict = judged(&mut conn, (m.owner, &m.file, &m.sql), registry, pins, true);
         judged_count += 1;
+        bodies.0 += verdict.bodies;
         problems.extend(verdict.problems);
     }
     let legacy_schema = legacy_schema.unwrap_or_else(|| snapshot(&conn));
@@ -1869,6 +1993,7 @@ fn replay_sequence(sequence: &[Planned], registry: &Registry, pins: &[CrossRead]
                 pins,
                 true,
             );
+            bodies.1 += verdict.bodies;
             problems.extend(
                 verdict
                     .problems
@@ -1882,6 +2007,7 @@ fn replay_sequence(sequence: &[Planned], registry: &Registry, pins: &[CrossRead]
         legacy_schema,
         legacy,
         judged: judged_count,
+        bodies,
         problems,
     }
 }
@@ -2388,6 +2514,12 @@ fn every_non_legacy_migration_touches_only_its_owners_tables() {
         replay.judged >= 11,
         "only {} migrations were judged: the pass must not be vacuous",
         replay.judged
+    );
+    // Exec V1's four repin triggers, at least, in each order: a probe that judged nothing fails.
+    let (fresh, upgrade) = replay.bodies;
+    assert!(
+        fresh >= 4 && upgrade >= 4,
+        "rule (h) probed {fresh} bodies in fresh order and {upgrade} in upgrade order"
     );
 }
 
@@ -2926,4 +3058,174 @@ fn copy(p: &CrossRead) -> CrossRead {
 #[test]
 fn every_pin_says_why() {
     assert!(CROSS_READS.iter().all(|p| !p.why.is_empty()));
+}
+
+/// T6 rule (h), the measurement it rests on, pinned on the bundled `SQLite`: creating a view or
+/// trigger reports no action of its body, and a body over a missing table is created all the
+/// same. If `SQLite` ever reports body reads at create time, this fails, and the probe in
+/// [`body_problems`] can give way to the create's own actions.
+#[test]
+fn sqlite_reports_no_body_action_creating_a_view_or_trigger() {
+    use rusqlite::hooks::{AuthAction as A, AuthContext, Authorization};
+    let mut bench = Bench::at(&At::Head);
+    let mut run = |sql: &str| {
+        let sink: std::sync::Arc<std::sync::Mutex<(Vec<Act>, Vec<String>)>> =
+            std::sync::Arc::default();
+        let hook = std::sync::Arc::clone(&sink);
+        bench.conn.execute_batch("SAVEPOINT m").unwrap();
+        bench
+            .conn
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                let mut seen = hook.lock().unwrap();
+                if let A::Read { table_name, .. } = ctx.action {
+                    seen.1.push(fold(table_name));
+                }
+                let (act, verdict) = classify(&ctx);
+                if let Some(Seen::Act(act)) = act {
+                    seen.0.push(act);
+                }
+                verdict
+            }))
+            .unwrap();
+        let applied = bench.conn.execute_batch(sql).map_err(|e| e.to_string());
+        bench
+            .conn
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        bench
+            .conn
+            .execute_batch("ROLLBACK TO m; RELEASE m")
+            .unwrap();
+        let seen = std::mem::take(&mut *sink.lock().unwrap());
+        (applied, seen.0, seen.1)
+    };
+    for (sql, object) in [
+        (
+            "CREATE VIEW t6_v AS SELECT id FROM exec_requests;",
+            Object::View,
+        ),
+        (
+            "CREATE TRIGGER t6_t AFTER INSERT ON items \
+             WHEN EXISTS (SELECT id FROM exec_requests) \
+             BEGIN SELECT id FROM exec_requests; END;",
+            Object::Trigger,
+        ),
+        (
+            "CREATE VIEW t6_v AS SELECT x FROM no_such_table;",
+            Object::View,
+        ),
+    ] {
+        let (applied, acts, reads) = run(sql);
+        assert_eq!(applied, Ok(()), "{sql}");
+        assert!(
+            matches!(acts.as_slice(), [a] if a.verb == Verb::Create && a.object == object),
+            "{sql}: {acts:?}"
+        );
+        assert!(
+            !reads.iter().any(|t| t == "exec_requests"),
+            "SQLite now reports a body's reads at create time ({sql}): {reads:?}"
+        );
+    }
+}
+
+/// T6 rule (h) fixture: a kernel migration re-creating one of its own tables' names as a view over
+/// an exec table passes (b) and (e), since the name is the kernel's, and (h) refuses it by what the
+/// view's body reads. The same view over a kernel table passes.
+#[test]
+fn a_view_reading_a_higher_table_is_refused() {
+    let mut bench = Bench::at(&At::Head);
+    let bad =
+        "DROP TABLE undo_watermark; CREATE VIEW undo_watermark AS SELECT id FROM exec_requests;";
+    let verdict = bench.judge("kernel", "V070__x.sql", bad, CROSS_READS);
+    assert!(verdict.applied, "{:?}", verdict.problems);
+    assert_eq!(verdict.bodies, 1);
+    assert_eq!(
+        verdict.problems.into_iter().collect::<Vec<_>>(),
+        [
+            "V070__x.sql: the view `undo_watermark`'s body reads `exec_requests`, which is exec's \
+          (Exec), above kernel's (Kernel)"
+        ]
+    );
+    let good = "DROP TABLE undo_watermark; CREATE VIEW undo_watermark AS SELECT id FROM items;";
+    let problems = bench.problems("kernel", "V070__x.sql", good, CROSS_READS);
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+/// T6 rule (h) fixture: a kernel trigger on a kernel table whose `WHEN` reads an exec table, whose
+/// body writes one, or whose body reads a kernel view over one, is refused naming the exec table.
+/// An exec trigger on an exec table reading the kernel's `items` passes: a lower read is allowed.
+#[test]
+fn a_trigger_body_reading_or_writing_a_higher_table_is_refused() {
+    let mut bench = Bench::at(&At::Head);
+    for (sql, want) in [
+        (
+            "CREATE TRIGGER t6_when AFTER INSERT ON undo_watermark \
+             WHEN EXISTS (SELECT id FROM exec_requests) BEGIN SELECT 1; END;",
+            "V070__x.sql: the trigger `t6_when`'s body reads `exec_requests`, which is exec's \
+             (Exec), above kernel's (Kernel)",
+        ),
+        (
+            "CREATE TRIGGER t6_write AFTER DELETE ON undo_watermark \
+             BEGIN INSERT INTO operator_notices (session) VALUES ('s'); END;",
+            "V070__x.sql: the trigger `t6_write`'s body writes `operator_notices`, which is exec's \
+             (Exec), above kernel's (Kernel)",
+        ),
+        (
+            "DROP TABLE sync_state; CREATE VIEW sync_state AS SELECT id FROM exec_requests; \
+             CREATE TRIGGER t6_nested AFTER UPDATE ON undo_watermark \
+             BEGIN SELECT id FROM sync_state; END;",
+            "V070__x.sql: the trigger `t6_nested`'s body reads `exec_requests`, which is exec's \
+             (Exec), above kernel's (Kernel)",
+        ),
+    ] {
+        let problems = bench.problems("kernel", "V070__x.sql", sql, CROSS_READS);
+        assert!(problems.contains(want), "{sql}: {problems:#?}");
+    }
+    let good =
+        "CREATE TRIGGER t6_ok AFTER INSERT ON exec_output BEGIN SELECT kind FROM items; END;";
+    let problems = bench.problems("exec", "exec/V005__x.sql", good, CROSS_READS);
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+/// T6 rule (h) fixture: a body naming what does not exist does not prepare, and is refused. This
+/// is what holds the fresh order, where a lower level's body over a higher level's tables runs
+/// before they exist.
+#[test]
+fn a_body_naming_what_does_not_exist_yet_is_refused() {
+    let mut bench = Bench::at(&At::Head);
+    for (sql, want) in [
+        (
+            "DROP TABLE undo_watermark; \
+             CREATE VIEW undo_watermark AS SELECT x FROM no_such_table;",
+            "V070__x.sql: the view `undo_watermark` does not prepare after its migration: ",
+        ),
+        (
+            "CREATE TRIGGER t6_missing AFTER INSERT ON undo_watermark \
+             BEGIN SELECT x FROM no_such_table; END;",
+            "V070__x.sql: the trigger `t6_missing` does not prepare after its migration: ",
+        ),
+    ] {
+        let problems = bench.problems("kernel", "V070__x.sql", sql, CROSS_READS);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with(want) && p.contains("no such table")),
+            "{sql}: {problems:#?}"
+        );
+    }
+}
+
+/// T6 rule (h) fixture: a trigger on a view is refused outright, since its probe could not tell a
+/// missing `INSTEAD OF` trigger from a broken body.
+#[test]
+fn a_trigger_on_a_view_is_refused() {
+    let mut bench = Bench::at(&At::Head);
+    let sql = "DROP TABLE undo_watermark; CREATE VIEW undo_watermark AS SELECT id FROM items; \
+               CREATE TRIGGER t6_instead INSTEAD OF INSERT ON undo_watermark BEGIN SELECT 1; END;";
+    let problems = bench.problems("kernel", "V070__x.sql", sql, CROSS_READS);
+    assert_eq!(
+        problems.into_iter().collect::<Vec<_>>(),
+        ["V070__x.sql: the trigger `t6_instead` is on the view `undo_watermark`: this check does \
+          not judge a trigger on a view"]
+    );
 }
