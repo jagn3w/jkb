@@ -1500,44 +1500,46 @@ fn a_running_or_abandoned_run_does_not_vouch_for_a_landing() {
     assert_eq!(pass_of(&db, C1), Some(id));
 }
 
+/// Every `.rs`, `.sh` and `.sql` file under `path`, skipping build output.
+fn walk_sources(path: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    if path.is_file() {
+        if path
+            .extension()
+            .is_some_and(|e| e == "rs" || e == "sh" || e == "sql")
+        {
+            out.push(path.to_path_buf());
+        }
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.file_name()
+            .is_some_and(|n| n == "target" || n == "node_modules")
+        {
+            continue;
+        }
+        walk_sources(&p, out);
+    }
+}
+
 /// A local row decides exactly one thing on a landing path: a `recorded` landing (the operator's
-/// ruling of 2027-01-01, which retired "a local row is advisory"). Pinned here, for the Rust: the one
-/// read of the record on a landing path is [`super::landing_pass`] and its refusal,
+/// ruling of 2027-01-01, which retired "a local row is advisory"). Pinned here, for the Rust: the
+/// one read of the record on a landing path is [`super::landing_pass`] and its refusal,
 /// [`super::no_landing_pass`], both called from `crates/jkb-api/src/land.rs`, whose qualifying
 /// clauses are this module's and are tested above. Every other file on a landing path names no read
-/// of the record (its core module, its table, its read ops or its row type): the landing carries only
-/// the chosen run's id and base, as `check_run`, a field. Only this module (and its migrations) names
-/// the table, so every check-run read goes through `check_run`. CI's verdict on a staging branch
-/// reaches a landing path only through `staging`, which reads CI rows alone (a local row never
-/// reddens or verifies a branch, pinned there by
-/// `a_local_check_run_on_a_post_neither_reddens_nor_verifies`). It lives in this crate because the
-/// fast tier tests it on every change, and it walks every crate; `jkb-api`'s
+/// of the record (its core module, its table, its read ops or its row type): the landing carries
+/// only the chosen run's id and base, as `check_run`, a field. Only this module (and its
+/// migrations) names the table (`only_the_check_run_module_names_its_table`), so every check-run
+/// read goes through `check_run`. CI's verdict on a staging branch reaches a landing path only
+/// through `staging`, which reads CI rows alone (a local row never reddens or verifies a branch,
+/// pinned there by `a_local_check_run_on_a_post_neither_reddens_nor_verifies`). It lives in this
+/// crate because the fast tier tests it on every change, and it walks every crate; `jkb-api`'s
 /// `no_landing_script_reads_a_check_run` is the scripts half.
 #[test]
 fn no_landing_crate_reads_a_check_run() {
-    fn walk(path: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        if path.is_file() {
-            if path
-                .extension()
-                .is_some_and(|e| e == "rs" || e == "sh" || e == "sql")
-            {
-                out.push(path.to_path_buf());
-            }
-            return;
-        }
-        let Ok(entries) = std::fs::read_dir(path) else {
-            return;
-        };
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.file_name()
-                .is_some_and(|n| n == "target" || n == "node_modules")
-            {
-                continue;
-            }
-            walk(&p, out);
-        }
-    }
     let crates = crate::crates_scan();
     let landing = [
         "jkb-land",
@@ -1563,7 +1565,7 @@ fn no_landing_crate_reads_a_check_run() {
             path.exists(),
             "crates/{p} is gone: update this list to where landing lives now"
         );
-        walk(&path, &mut files);
+        walk_sources(&path, &mut files);
     }
     let names = ["check_runs", "CheckShow", "CheckReuse", "CheckRun"];
     let phrases = [
@@ -1605,9 +1607,15 @@ fn no_landing_crate_reads_a_check_run() {
         [true, true],
         "land.rs no longer makes the one landing-path read of a check run: update this test"
     );
-    // And the table is named only by its module and its migrations.
+}
+
+/// The half of `no_landing_crate_reads_a_check_run` that keeps every read of the record going
+/// through this module: only it (and its migrations) names the table.
+#[test]
+fn only_the_check_run_module_names_its_table() {
+    let crates = crate::crates_scan();
     let mut all = Vec::new();
-    walk(&crates, &mut all);
+    walk_sources(&crates, &mut all);
     for f in &all {
         let rel = format!(
             "crates/{}",
