@@ -771,9 +771,213 @@ pub fn tail(text: &str, max: usize) -> &str {
     &text[start..]
 }
 
+/// The argv as one string a shell would read back as the same words: each word kept as it is when
+/// it holds only characters no shell treats specially, single-quoted otherwise. How a local run's
+/// `command` is stored; [`shell_split`] reads it back.
+#[must_use]
+pub fn shell_join(argv: &[String]) -> String {
+    argv.iter()
+        .map(|w| {
+            let plain = !w.is_empty() && w.bytes().all(is_plain_byte);
+            if plain {
+                w.clone()
+            } else {
+                format!("'{}'", w.replace('\'', r"'\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A byte [`shell_join`] leaves unquoted.
+fn is_plain_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"_-./=:,+@%^".contains(&b)
+}
+
+/// The words of a command [`shell_join`] wrote, or `None` for a string it could not have written: a
+/// word separated by anything but one space, an unclosed quote, or an unquoted character it would
+/// have quoted (`"`, `$`, a backslash not before `'`, …). A stored command that does not read back
+/// is no argv, so nothing that decides by one ([`is_fast_tier`]) can be fooled by a shell's reading
+/// of it.
+#[must_use]
+pub fn shell_split(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' => {
+                if !started {
+                    return None;
+                }
+                words.push(std::mem::take(&mut word));
+                started = false;
+            }
+            '\'' => {
+                started = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        q => word.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                if chars.next()? != '\'' {
+                    return None;
+                }
+                started = true;
+                word.push('\'');
+            }
+            c if c.is_ascii() && is_plain_byte(c as u8) => {
+                started = true;
+                word.push(c);
+            }
+            _ => return None,
+        }
+    }
+    if !started {
+        return None;
+    }
+    words.push(word);
+    Some(words)
+}
+
+/// The program an argv runs once a leading `env` and its `NAME=value` words are set aside:
+/// `env CARGO_TARGET_DIR=… ./scripts/check.sh --fast` runs `./scripts/check.sh`. `None` for an argv
+/// of only those, or one whose `env` takes a flag (`env -i …`), which this does not read. With the
+/// index of the program's word.
+fn program_at(argv: &[String]) -> Option<(usize, &str)> {
+    let first = argv.first()?;
+    let is_env = std::path::Path::new(first)
+        .file_name()
+        .is_some_and(|n| n == "env");
+    if !is_env {
+        return Some((0, first));
+    }
+    let (i, word) = argv
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, w)| !is_assignment(w))?;
+    if word.starts_with('-') {
+        return None;
+    }
+    Some((i, word))
+}
+
+/// [`program_at`]'s program.
+#[must_use]
+pub fn program_of(argv: &[String]) -> Option<&str> {
+    program_at(argv).map(|(_, p)| p)
+}
+
+/// Whether `word` is an `env` assignment, `NAME=value` with a shell-variable name.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+/// Whether `argv` runs a `scripts/check.sh` ([`program_of`]): the check jkb asks for a plan-only
+/// run, and the one whose fast tier may vouch for a landing.
+#[must_use]
+pub fn runs_check_sh(argv: &[String]) -> bool {
+    program_of(argv).is_some_and(|p| {
+        let p = std::path::Path::new(p);
+        p.file_name().is_some_and(|n| n == "check.sh")
+            && p.parent()
+                .and_then(std::path::Path::file_name)
+                .is_some_and(|d| d == "scripts")
+    })
+}
+
+/// Whether `argv` runs `scripts/check.sh`'s fast tier: [`runs_check_sh`], with `--fast` among the
+/// words after the program.
+#[must_use]
+pub fn is_fast_tier(argv: &[String]) -> bool {
+    runs_check_sh(argv)
+        && program_at(argv).is_some_and(|(i, _)| argv[i + 1..].iter().any(|w| w == "--fast"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn words(w: &[&str]) -> Vec<String> {
+        w.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_joined_argv_reads_back_as_the_same_words() {
+        for argv in [
+            &["./scripts/check.sh", "--fast", "--base", "fleet/x"][..],
+            &["sh", "-c", "exit 3"][..],
+            &["echo", "it's", ""][..],
+            &["a b", "'", "''", "\\", "$HOME", "x\"y"][..],
+        ] {
+            let joined = shell_join(&words(argv));
+            assert_eq!(shell_split(&joined), Some(words(argv)), "{joined}");
+        }
+        assert_eq!(
+            shell_join(&words(&["echo", "it's", ""])),
+            r"echo 'it'\''s' ''"
+        );
+        // What shell_join never writes does not read back.
+        for bad in [
+            "", " a", "a ", "a  b", "'open", "a\"b", "$HOME", "a\\b", "a;b", "a\tb", "é",
+        ] {
+            assert_eq!(shell_split(bad), None, "{bad:?}");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn any_argv_round_trips(argv in proptest::collection::vec(".*", 1..6)) {
+            proptest::prop_assert_eq!(shell_split(&shell_join(&argv)), Some(argv));
+        }
+    }
+
+    #[test]
+    fn only_a_check_script_runs_check_sh_and_only_with_fast_is_the_fast_tier() {
+        for (argv, runs, fast) in [
+            (&["./scripts/check.sh", "--fast"][..], true, true),
+            (&["scripts/check.sh"][..], true, false),
+            (
+                &["env", "CARGO_TARGET_DIR=/p", "./scripts/check.sh", "--fast"][..],
+                true,
+                true,
+            ),
+            (
+                &["/usr/bin/env", "A=1", "B_2=x=y", "/r/scripts/check.sh"][..],
+                true,
+                false,
+            ),
+            // `--fast` is the check's word, not env's.
+            (&["env", "A=--fast", "./scripts/check.sh"][..], true, false),
+            (
+                &["sh", "-c", "./scripts/check.sh --fast && ./scripts/test.sh"][..],
+                false,
+                false,
+            ),
+            (
+                &["env", "-i", "./scripts/check.sh", "--fast"][..],
+                false,
+                false,
+            ),
+            (&["env", "A=1"][..], false, false),
+            (&["./check.sh", "--fast"][..], false, false),
+            (&["./scripts/test.sh", "--fast"][..], false, false),
+            (&["./other/check.sh", "--fast"][..], false, false),
+            (&[][..], false, false),
+        ] {
+            assert_eq!(runs_check_sh(&words(argv)), runs, "{argv:?}");
+            assert_eq!(is_fast_tier(&words(argv)), fast, "{argv:?}");
+        }
+    }
 
     #[test]
     fn timestamps_match_sqlite_strftime() {

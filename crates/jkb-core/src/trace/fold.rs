@@ -354,25 +354,99 @@ pub enum RunFilter<'a> {
     Pending,
 }
 
+impl RunFilter<'_> {
+    /// The `WHERE` clause of [`run_requests`] for this filter, which binds `?1`, and its value. A
+    /// task's and a session's search their indexes (`idx_exec_requests_task`,
+    /// `exec_requests_session`), and a window searches `idx_exec_requests_created` (exec migration
+    /// V4) in the read's order. The pending ones walk `exec_requests_pending`, the partial index of
+    /// the pending rows alone: a request expires unanswered within a day, so that walk reads what is
+    /// waiting, never the ledger.
+    fn clause(self) -> (&'static str, rusqlite::types::Value) {
+        match self {
+            RunFilter::Task(id) => ("e.task_id = ?1", id.into()),
+            RunFilter::Session(s) => ("e.session = ?1", s.to_owned().into()),
+            RunFilter::Since(ms) => ("e.created_at >= ?1", ms.into()),
+            RunFilter::Pending => (
+                "e.state = 'pending' AND ?1 IS NULL",
+                rusqlite::types::Value::Null,
+            ),
+        }
+    }
+
+    /// The `ORDER BY` of [`run_requests`] for this filter: time, then id. Only the window orders by
+    /// plain `e.created_at`, which `idx_exec_requests_created` gives; the others order by
+    /// `+e.created_at`, the same order but one no index gives, so each sorts the rows its own index
+    /// found. By plain `e.created_at` the pending read walked the whole window index instead, to skip
+    /// sorting a handful of rows.
+    fn order(self) -> &'static str {
+        match self {
+            RunFilter::Since(_) => "e.created_at, e.id",
+            _ => "+e.created_at, e.id",
+        }
+    }
+}
+
+#[cfg(test)]
+shapes! {
+    /// A [`RunFilter`] with its data dropped: one per variant, so a test can take one read of each.
+    RunFilterShape { Task, Session, Since, Pending }
+}
+
+#[cfg(test)]
+impl RunFilter<'_> {
+    /// Its shape: the one match a new variant must pass, with no `_` arm. Map a new variant to a
+    /// new shape, never an existing one, or [`RunFilter::every`] silently skips it.
+    pub(crate) const fn shape(self) -> RunFilterShape {
+        match self {
+            Self::Task(_) => RunFilterShape::Task,
+            Self::Session(_) => RunFilterShape::Session,
+            Self::Since(_) => RunFilterShape::Since,
+            Self::Pending => RunFilterShape::Pending,
+        }
+    }
+}
+
+#[cfg(test)]
+impl RunFilterShape {
+    /// One filter of this shape. Its statement ([`run_requests_sql`]) depends only on the shape,
+    /// never the data: [`RunFilter::clause`] and [`RunFilter::order`] branch on the variant alone.
+    /// A variant whose text came to depend on its data would need a sample per branch.
+    pub(crate) fn sample(self) -> RunFilter<'static> {
+        match self {
+            Self::Task => RunFilter::Task(1),
+            Self::Session => RunFilter::Session("s"),
+            Self::Since => RunFilter::Since(0),
+            Self::Pending => RunFilter::Pending,
+        }
+    }
+}
+
+#[cfg(test)]
+impl RunFilter<'static> {
+    /// One filter of every shape, in [`RunFilterShape::ALL`]'s order.
+    pub(crate) fn every() -> Vec<Self> {
+        RunFilterShape::ALL.iter().map(|s| s.sample()).collect()
+    }
+}
+
+/// The statement [`run_requests`] runs for `filter`.
+pub(crate) fn run_requests_sql(filter: RunFilter<'_>) -> String {
+    format!(
+        "SELECT e.id, e.session, e.agent_type, i.uid, e.state, e.created_at, e.started_at, e.ended_at
+           FROM exec_requests e LEFT JOIN items i ON i.id = e.task_id
+          WHERE {clause} ORDER BY {order}",
+        clause = filter.clause().0,
+        order = filter.order()
+    )
+}
+
 /// Run requests, oldest first.
 ///
 /// # Errors
 /// A database error.
 pub fn run_requests(conn: &Connection, filter: RunFilter<'_>) -> Result<Vec<RunRequestSpan>> {
-    let (clause, bound): (&str, rusqlite::types::Value) = match filter {
-        RunFilter::Task(id) => ("e.task_id = ?1", id.into()),
-        RunFilter::Session(s) => ("e.session = ?1", s.to_owned().into()),
-        RunFilter::Since(ms) => ("e.created_at >= ?1", ms.into()),
-        RunFilter::Pending => (
-            "e.state = 'pending' AND ?1 IS NULL",
-            rusqlite::types::Value::Null,
-        ),
-    };
-    let sql = format!(
-        "SELECT e.id, e.session, e.agent_type, i.uid, e.state, e.created_at, e.started_at, e.ended_at
-           FROM exec_requests e LEFT JOIN items i ON i.id = e.task_id
-          WHERE {clause} ORDER BY e.created_at, e.id"
-    );
+    let bound = filter.clause().1;
+    let sql = run_requests_sql(filter);
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt
         .query_map([bound], |r| {
@@ -418,21 +492,79 @@ pub struct AgentTrace {
     pub breakdown: Breakdown,
 }
 
-/// Every subagent's type jkb heard from the attest hook (`claude_subagent_activity`), by agent.
+/// Agent keys as the JSON array of `[session, agent_id]` pairs the per-agent reads below take.
+fn pairs_json<'a>(keys: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    serde_json::Value::Array(
+        keys.into_iter()
+            .map(|(s, a)| serde_json::json!([s, a]))
+            .collect(),
+    )
+    .to_string()
+}
+
+/// The types of the subagents named by `?1` (a JSON array of `[session, agent_id]` pairs): a
+/// primary-key search per pair, so the read grows with the agents asked about, never with the
+/// registry. It read every row of the activity table once, the type of every subagent ever seen,
+/// for a trace or report that names a window's few. `CROSS JOIN` keeps the pairs the outer
+/// loop.
+pub(crate) const AGENT_TYPES_SQL: &str = "SELECT a.session, a.agent_id, a.agent_type
+       FROM json_each(?1) k CROSS JOIN claude_subagent_activity a
+         ON a.session = k.value ->> 0 AND a.agent_id = k.value ->> 1
+      WHERE a.agent_type IS NOT NULL";
+
+/// The type jkb heard from the attest hook (`claude_subagent_activity`) of each subagent that
+/// speaks in `records`, by agent. A subagent it never heard has none.
 ///
 /// # Errors
 /// A database error.
-pub fn known_agent_types(conn: &Connection) -> Result<HashMap<AgentKey, String>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT session, agent_id, agent_type FROM claude_subagent_activity
-          WHERE agent_type IS NOT NULL",
-    )?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                (r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?)),
-                r.get::<_, String>(2)?,
-            ))
+pub fn known_agent_types(
+    conn: &Connection,
+    records: &[Record],
+) -> Result<HashMap<AgentKey, String>> {
+    let keys: std::collections::BTreeSet<(String, String)> = records
+        .iter()
+        .filter_map(agent_of)
+        .filter_map(|(s, a)| Some((s, a?)))
+        .collect();
+    let rows = conn
+        .prepare_cached(AGENT_TYPES_SQL)?
+        .query_map(
+            [pairs_json(
+                keys.iter().map(|(s, a)| (s.as_str(), a.as_str())),
+            )],
+            |r| {
+                Ok((
+                    (r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?)),
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    Ok(rows)
+}
+
+/// The tasks bound to the subagents named by `?1` (a JSON array of `[session, agent_id]` pairs), by
+/// uid: a primary-key search of `agent_bindings` per pair. It joined every binding ever made, the
+/// whole registry, for the few agents a report or the running-agents view names. `CROSS JOIN` keeps
+/// the pairs the outer loop.
+pub(crate) const BOUND_TASKS_SQL: &str = "SELECT b.session, b.agent_id, i.uid
+       FROM json_each(?1) k CROSS JOIN agent_bindings b
+         ON b.session = k.value ->> 0 AND b.agent_id = k.value ->> 1
+       JOIN items i ON i.id = b.item_id";
+
+/// The task each of `keys` (session, subagent) is bound to, by uid; a subagent bound to none is
+/// absent.
+///
+/// # Errors
+/// A database error.
+pub fn bound_tasks<'a>(
+    conn: &Connection,
+    keys: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<HashMap<(String, String), String>> {
+    let rows = conn
+        .prepare_cached(BOUND_TASKS_SQL)?
+        .query_map([pairs_json(keys)], |r| {
+            Ok(((r.get(0)?, r.get(1)?), r.get(2)?))
         })?
         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
     Ok(rows)
@@ -673,7 +805,7 @@ pub fn task_trace(
     let (phases, first, landed) = phases_of(conn, &meta.uid)?;
     let speakers = timeline::task_agents(conn, &meta.uid)?;
     let runs = run_requests(conn, RunFilter::Task(id.get()))?;
-    let types = known_agent_types(conn)?;
+    let types = known_agent_types(conn, records)?;
     let mut attributed = attribute(records);
     let window_end = landed.unwrap_or(now);
     let inputs = AgentInputs {
@@ -732,7 +864,7 @@ pub fn session_trace(
     now: i64,
 ) -> Result<Trace> {
     let runs = run_requests(conn, RunFilter::Session(session))?;
-    let types = known_agent_types(conn)?;
+    let types = known_agent_types(conn, records)?;
     let mut attributed = attribute(records);
     let inputs = AgentInputs {
         attributed: &attributed,

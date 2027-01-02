@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use jkb_api::{Backend, ErrorCode, Request, Response, SpecInput};
 use jkb_core::Db;
 use jkb_daemon::client::RemoteBackend;
-use jkb_daemon::server::{spawn, ServeConfig, ServeError};
+use jkb_daemon::server::{spawn, spawn_listening, ServeConfig, ServeError};
 use serde_json::json;
 
 struct Fixture {
@@ -241,10 +241,28 @@ fn a_wrong_or_missing_token_is_unauthorized_and_a_rotated_one_is_picked_up() {
     assert_ne!(token_a, token_b, "each start rotates the token");
     jkb_daemon::token::write(&f.token, &token_a).unwrap();
     let client_b = RemoteBackend::new(&format!("http://{}", b.addr), f.token.clone()).unwrap();
+    let stale = client_b.call(Request::MqInspect {}).unwrap_err();
     assert_eq!(
-        client_b.call(Request::MqInspect {}).unwrap_err().code,
+        stale.code,
         ErrorCode::Unauthorized,
         "a stale token, still stale on re-read, is refused (once — not retried in a loop)"
+    );
+    assert!(
+        stale.message.contains(&format!(
+            "the token file {} holds no newer token to retry with",
+            f.token.display()
+        )),
+        "the refusal says the one source it re-reads had nothing newer: {stale:?}"
+    );
+    // A newer token that is wrong too: re-read, sent once, and its refusal is the answer.
+    jkb_daemon::token::write(&f.token, &"f".repeat(64)).unwrap();
+    let wrong = client_b.call(Request::MqInspect {}).unwrap_err();
+    assert_eq!(wrong.code, ErrorCode::Unauthorized);
+    assert!(
+        wrong
+            .message
+            .contains("was re-read, and its token was refused too"),
+        "{wrong:?}"
     );
     jkb_daemon::token::write(&f.token, &token_b).unwrap();
     client_b
@@ -570,6 +588,74 @@ fn an_unspecified_address_is_refused() {
         .expect("refused");
         assert!(matches!(err, ServeError::Unspecified(_)), "{err}");
     }
+}
+
+/// A listener the caller holds is never closed between two daemons, so nothing else can take its
+/// port in the gap a shutdown-then-rebind leaves open: the gap the exec wait tests' restarts lost
+/// their port in, to another test's bind or outgoing connect.
+#[test]
+fn a_held_listener_keeps_its_port_across_a_restart() {
+    let f = Fixture::new();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = held.local_addr().unwrap();
+    let cfg = ServeConfig::new(addr, f.token.clone());
+    let a = spawn_listening(f.db.clone(), held.try_clone().unwrap(), &cfg).unwrap();
+    assert_eq!(a.addr, addr, "the daemon serves on the held socket");
+    let token_a = std::fs::read_to_string(&f.token).unwrap();
+    let base = format!("http://{addr}");
+    RemoteBackend::new(&base, f.token.clone())
+        .unwrap()
+        .call(Request::MqInspect {})
+        .expect("the first daemon answers an authenticated call");
+    a.shutdown().unwrap();
+
+    let rebind =
+        std::net::TcpListener::bind(addr).expect_err("the port was free between the two daemons");
+    assert_eq!(
+        rebind.kind(),
+        std::io::ErrorKind::AddrInUse,
+        "between the daemons the held socket still owns the port: {rebind}"
+    );
+
+    let b = spawn_listening(f.db.clone(), held.try_clone().unwrap(), &cfg).unwrap();
+    assert_eq!(b.addr, addr, "the second daemon serves at the same address");
+    let token_b = std::fs::read_to_string(&f.token).unwrap();
+    assert_ne!(token_a, token_b, "each start rotates the token");
+    RemoteBackend::new(&base, f.token.clone())
+        .unwrap()
+        .call(Request::MqInspect {})
+        .expect("the second daemon answers with the new token at the same address");
+    b.shutdown().unwrap();
+}
+
+/// A held socket gets the refusal an address to bind gets: serving on one bound to every interface
+/// would expose the knowledge base as `spawn` on `0.0.0.0` would.
+#[test]
+fn a_held_listener_on_an_unspecified_address_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path().join("jkb.db")).unwrap();
+    let token = dir.path().join("daemon/token");
+    let mut refused = 0;
+    for addr in ["0.0.0.0:0", "[::]:0"] {
+        // A host without IPv6 cannot bind `::`; the IPv4 case still holds the rule.
+        let Ok(held) = std::net::TcpListener::bind(addr) else {
+            continue;
+        };
+        let err = spawn_listening(
+            db.clone(),
+            held,
+            &ServeConfig::new("127.0.0.1:0".parse().unwrap(), token.clone()),
+        )
+        .err()
+        .expect("refused");
+        assert!(matches!(err, ServeError::Unspecified(_)), "{err}");
+        refused += 1;
+    }
+    assert!(refused > 0, "no unspecified address could be bound to test");
+    assert!(
+        !token.exists(),
+        "a token was written for a daemon that refused to serve"
+    );
 }
 
 // The Mac failure of 2026-09-14: something else held the port, and the daemon said only "Address
@@ -1735,9 +1821,11 @@ fn a_role_token_and_a_ticket_are_served_as_their_principal_over_http() {
 
     // A token naming nothing is unauthorized — and not retried, having nothing fresher to try.
     let nobody = f.client().with_token("0".repeat(64));
-    assert_eq!(
-        call(&nobody, json!({ "op": "kb.ls" })).unwrap_err().code,
-        ErrorCode::Unauthorized
+    let e = call(&nobody, json!({ "op": "kb.ls" })).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Unauthorized);
+    assert!(
+        e.message.starts_with("missing or wrong bearer token"),
+        "a bearer that is not a ticket keeps the generic refusal: {e:?}"
     );
 
     // The container credential mints a ticket; the ticket authenticates; released, it does not.
@@ -1762,10 +1850,24 @@ fn a_role_token_and_a_ticket_are_served_as_their_principal_over_http() {
         json!({ "op": "attest.release", "session": "s", "tool_use_id": "t1" }),
     )
     .unwrap();
-    assert_eq!(
-        call(&main, json!({ "op": "kb.ls" })).unwrap_err().code,
-        ErrorCode::Unauthorized
-    );
+    let e = call(&main, json!({ "op": "kb.ls" })).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Unauthorized);
+    // It says how a ticket dies — its tool call, its backstop — not that jkb serve rotated a token:
+    // a waiter that outlived its ticket went looking for a restart that never happened.
+    assert_eq!(e.message, jkb_api::rbac::dead_ticket(), "{e:?}");
+    assert!(e.message.contains("at most 10 minutes"), "{e:?}");
+    // Decided from the prefix alone: a ticket that never was gets the same words, so they tell
+    // nothing about which tickets exist.
+    let e = call(
+        &f.client().with_token(format!(
+            "{}{}",
+            jkb_api::rbac::TICKET_PREFIX,
+            "0".repeat(64)
+        )),
+        json!({ "op": "kb.ls" }),
+    )
+    .unwrap_err();
+    assert_eq!(e.message, jkb_api::rbac::dead_ticket(), "{e:?}");
 
     // A revoked grant is refused on its very next request, cache or no cache.
     let Response::Grants { listing } = call(&op, json!({ "op": "role.list" })).unwrap() else {

@@ -94,9 +94,9 @@ fn the_toolchain_pin_is_read_and_only_an_exact_release_is_one() {
     }
 }
 
-#[test]
-fn the_gate_s_header_is_checked_as_untrusted_input() {
-    let ok = gate::Header {
+/// A well-formed header for a fast landing of `swarm-task/x` onto `staging`.
+fn good_header() -> gate::Header {
+    gate::Header {
         id: "exec-12".to_owned(),
         repo: "jkb".to_owned(),
         branch: "swarm-task/x".to_owned(),
@@ -108,7 +108,13 @@ fn the_gate_s_header_is_checked_as_untrusted_input() {
         timeout_ms: 60_000,
         profile: None,
         command: None,
-    };
+        check_run: None,
+    }
+}
+
+#[test]
+fn the_gate_s_header_is_checked_as_untrusted_input() {
+    let ok = good_header();
     assert!(ok.check().is_ok());
     let bad = |f: &dyn Fn(&mut gate::Header)| {
         let mut h = ok.clone();
@@ -180,6 +186,44 @@ fn the_gate_s_header_is_checked_as_untrusted_input() {
     let old = r#"{"id":"exec-1","repo":"jkb","branch":"b","onto":"staging","head":"HEAD","pre":"PRE","script_blake3":"S","gate":"full","timeout_ms":1}"#;
     let h: gate::Header = serde_json::from_str(old).unwrap();
     assert_eq!((h.profile, h.command), (None, None));
+}
+
+/// A check run rides only a recorded gate, and names a full commit id as its base. A recorded
+/// header naming none is well formed: the gate refuses it (125) once it runs.
+#[test]
+fn a_recorded_header_carries_its_check_run_and_no_other_tier_does() {
+    let ok = good_header();
+    let run = |base: &str| {
+        Some(land::LandCheckRun {
+            id: 3,
+            base: base.to_owned(),
+        })
+    };
+    let recorded = gate::Header {
+        gate: jkb_types::Gate::Recorded,
+        check_run: run(&"ef".repeat(20)),
+        ..ok.clone()
+    };
+    assert!(recorded.check().is_ok());
+    assert!(gate::Header {
+        check_run: None,
+        ..recorded.clone()
+    }
+    .check()
+    .is_ok());
+    for (gate, base) in [
+        (jkb_types::Gate::Fast, "ef".repeat(20)),
+        (jkb_types::Gate::Full, "ef".repeat(20)),
+        (jkb_types::Gate::Recorded, "ef".to_owned()),
+        (jkb_types::Gate::Recorded, "EF".repeat(20)),
+    ] {
+        let h = gate::Header {
+            gate,
+            check_run: run(&base),
+            ..ok.clone()
+        };
+        assert!(h.check().is_err(), "{h:?}");
+    }
 }
 
 /// The pin files of the repositories the design measured, and the refusals' wording.

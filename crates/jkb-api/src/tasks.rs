@@ -1788,7 +1788,7 @@ mod board_wire {
             } },
             "workflow": Response::Workflow { workflow: Box::new(workflow()) },
         });
-        let file = crate::manifest_dir().join("../../ui/core/test/fixtures/board-wire.json");
+        let file = crate::repo_file("ui/core/test/fixtures/board-wire.json");
         if std::env::var_os(WRITE_FIXTURE).is_some() {
             let text = serde_json::to_string_pretty(&answers).unwrap() + "\n";
             std::fs::write(&file, text).unwrap();

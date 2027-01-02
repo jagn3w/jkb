@@ -63,6 +63,8 @@ jkb-core = { version = "0.1.0", path = "../jkb-core", features = ["plan-audit"] 
 # The land runner's end-to-end tests: each jail's program without `bwrap`, the gate on a thread.
 jkb-land = { version = "0.1.0", path = "../jkb-land", features = ["testing"] }
 jkb-land-host = { version = "0.1.0", path = "../jkb-land-host", features = ["testing"] }
+# `testing::HeldPort`: the tests' `jkb serve` ports and closed-port probes, held for the whole test.
+jkb-daemon = { version = "0.1.0", path = "../jkb-daemon", features = ["testing"] }
 assert_cmd = "2.2.2"
 predicates = "3.1.4"
 # The attest hook's shell reader: nothing before a line hides a prune (src/worktree_ops.rs).

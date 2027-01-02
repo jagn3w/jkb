@@ -142,7 +142,7 @@ fn a_finding_in_the_writer_reaches_the_caller_not_the_thread() {
 /// Every allowance names a statement some crate still runs, and says why.
 #[test]
 fn every_suite_allowance_is_live_and_reasoned() {
-    let crates = crate::manifest_dir().join("..");
+    let crates = crate::crates_scan();
     let mut sources = Vec::new();
     let mut stack = vec![crates];
     while let Some(dir) = stack.pop() {
@@ -182,7 +182,7 @@ fn every_suite_allowance_is_live_and_reasoned() {
 /// its tests run is audited too.
 #[test]
 fn every_crate_that_tests_the_store_turns_the_audit_on() {
-    let crates = crate::manifest_dir().join("..");
+    let crates = crate::crates_scan();
     let mut checked = 0;
     for entry in std::fs::read_dir(&crates).unwrap() {
         let manifest = entry.unwrap().path().join("Cargo.toml");

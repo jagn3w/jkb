@@ -213,6 +213,8 @@ export interface FloorCard {
   readonly group: string;
   readonly branch: string | null;
   readonly status: string;
+  /** Its claim's owner id, what `task.release` names; `null` unclaimed, or from an older daemon. */
+  readonly claimant: string | null;
   readonly workers: readonly FloorWorker[];
 }
 
@@ -333,9 +335,10 @@ function decodeCard(v: unknown): FloorCard | undefined {
   const branch = optStr(v["branch"]);
   const why = v["why_here"];
   const why_here = why === null || why === undefined ? null : isWhy(why) ? why : undefined;
+  const claimant = optStr(v["claimant"]);
   const workers = every(v["workers"] ?? [], decodeFloorWorker);
-  if (stage_since_ms === undefined || branch === undefined || why_here === undefined || workers === undefined) return undefined;
-  return { uid: v["uid"], title: v["title"], stage: v["stage"], stage_since_ms, why_here, group: v["group"], branch, status: v["status"], workers };
+  if (stage_since_ms === undefined || branch === undefined || why_here === undefined || claimant === undefined || workers === undefined) return undefined;
+  return { uid: v["uid"], title: v["title"], stage: v["stage"], stage_since_ms, why_here, group: v["group"], branch, status: v["status"], claimant, workers };
 }
 
 function decodeLaneCi(v: unknown): LaneCi | null | undefined {

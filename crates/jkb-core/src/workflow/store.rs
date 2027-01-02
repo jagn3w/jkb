@@ -920,14 +920,15 @@ impl Current {
             return (
                 Role::Operator,
                 "read the design, then `jkb workflow fire <uid> approve_design` (or \
-                 `reject_design`): it touches operator decisions, so it is the operator's alone",
+                 `reject_design`): it touches operator decisions, so approving it is the operator's \
+                 alone",
             );
         }
         self.spec.next_actor(self.phase)
     }
 
-    /// Why only the operator may approve or send back this task's design
-    /// ([`decisions::operator_only`] over its history). Empty when the strategy decides alone.
+    /// Why only the operator may approve this task's design ([`decisions::operator_only`] over its
+    /// history). Empty when the strategy decides alone.
     #[must_use]
     pub fn operator_only(&self) -> Vec<Reason> {
         decisions::operator_only(&self.history)
@@ -935,18 +936,17 @@ impl Current {
 
     /// May a holder of `roles` fire `event` on this task? The strategy's answer
     /// ([`StrategySpec::authorize`]), then one more check no strategy can turn off: an
-    /// `approve_design` or `reject_design` on a design that touches an operator decision
-    /// ([`Self::operator_only`]) is the operator's alone. **The one rule**: [`fire`], the move preview
-    /// ([`super::moves`]) and [`Self::next_actor`] all read it.
+    /// `approve_design` on a design that touches an operator decision ([`Self::operator_only`]) is
+    /// the operator's alone. A `reject_design` on one gets the strategy's answer alone: whoever the
+    /// strategy lets decide designs may send it back for revision, and [`fire`] carries its reasons
+    /// forward so the revised design still waits for the operator. **The one rule**: [`fire`], the
+    /// move preview ([`super::moves`]) and [`Self::next_actor`] all read it.
     #[must_use]
     pub fn authorize(&self, roles: &[Role], event: WorkflowEvent) -> Decision {
         let decision = self.spec.authorize(roles, event);
         if !decision.is_allowed()
             || roles.contains(&Role::Operator)
-            || !matches!(
-                event,
-                WorkflowEvent::ApproveDesign | WorkflowEvent::RejectDesign
-            )
+            || event != WorkflowEvent::ApproveDesign
         {
             return decision;
         }
@@ -958,6 +958,26 @@ impl Current {
             reason: decisions::refusal(&self.history, &reasons),
             allowed_roles: vec![Role::Operator.as_str()],
         })
+    }
+
+    /// Whether a holder of `roles` firing `event` here must give a written reason: the event's own
+    /// rule ([`WorkflowEvent::needs_reason`]), or a non-operator's `reject_design` on a design that
+    /// touches an operator decision ([`Self::operator_only`]), since the operator reads why it came
+    /// back. The second asks only of a send-back that would move: one the strategy refuses
+    /// ([`Self::authorize`]), or the graph does not take from this phase, meets that refusal
+    /// instead of being asked for a reason. **The one rule**: [`fire`] and the move preview
+    /// ([`super::moves`]) both read it.
+    #[must_use]
+    pub fn needs_reason(&self, roles: &[Role], event: WorkflowEvent) -> bool {
+        event.needs_reason()
+            || (event == WorkflowEvent::RejectDesign
+                && !roles.contains(&Role::Operator)
+                && matches!(
+                    self.spec.graph.machine().accepts(self.phase, event),
+                    jkb_fsm::Acceptance::Moves(_)
+                )
+                && self.authorize(roles, event).is_allowed()
+                && !self.operator_only().is_empty())
     }
 
     /// Whether a row of the task's history pinned its strategy.
@@ -1144,6 +1164,16 @@ pub fn observe_facts(conn: &Connection, task: ItemId, current: &Current) -> Resu
     })
 }
 
+/// What [`building_since`] runs: the first implementer binding or lifecycle transition since `?2`.
+pub(crate) const BUILDING_SINCE_SQL: &str = "SELECT min(t) FROM (
+                 SELECT b.bound_at AS t FROM agent_bindings b
+                 JOIN claude_subagent_activity a ON a.session = b.session AND a.agent_id = b.agent_id
+                 JOIN agent_role_map m ON m.agent_type = a.agent_type
+                 WHERE b.item_id = ?1 AND m.role = ?3 AND (?2 IS NULL OR b.bound_at >= ?2)
+                 UNION ALL
+                 SELECT t.at FROM task_transitions t
+                 WHERE t.item_id = ?1 AND (?2 IS NULL OR t.at >= ?2))";
+
 /// When building began on `task` since `since` (its newest design approval; `None`: ever), or `None`
 /// when it has not: the first time an attested subagent whose type the operator maps to
 /// `implementer` was bound to it, or its lifecycle recorded a transition. **The one definition** the
@@ -1158,21 +1188,10 @@ pub fn building_since(
     task: ItemId,
     since: Option<&str>,
 ) -> Result<Option<String>> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT min(t) FROM (
-                 SELECT b.bound_at AS t FROM agent_bindings b
-                 JOIN claude_subagent_activity a ON a.session = b.session AND a.agent_id = b.agent_id
-                 JOIN agent_role_map m ON m.agent_type = a.agent_type
-                 WHERE b.item_id = ?1 AND m.role = ?3 AND (?2 IS NULL OR b.bound_at >= ?2)
-                 UNION ALL
-                 SELECT t.at FROM task_transitions t
-                 WHERE t.item_id = ?1 AND (?2 IS NULL OR t.at >= ?2))",
-        )?
-        .query_row(
-            params![task.get(), since, Role::Implementer.as_str()],
-            |r| r.get(0),
-        )?)
+    Ok(conn.prepare_cached(BUILDING_SINCE_SQL)?.query_row(
+        params![task.get(), since, Role::Implementer.as_str()],
+        |r| r.get(0),
+    )?)
 }
 
 fn evidence(f: &WorkflowFacts) -> String {
@@ -1248,12 +1267,21 @@ pub enum Moved {
     Refused(String),
 }
 
-fn check_reason(event: WorkflowEvent, reason: Option<&str>) -> Result<()> {
-    if event.needs_reason() && reason.is_none_or(|r| r.trim().is_empty()) {
-        return Err(invalid(format!(
-            "`{}` needs a written reason (`--reason …`): it decides who sees the work next",
-            event.as_str()
-        )));
+/// Refuse a missing or oversized reason. `needed` is [`Current::needs_reason`]'s answer.
+fn check_reason(event: WorkflowEvent, reason: Option<&str>, needed: bool) -> Result<()> {
+    if needed && reason.is_none_or(|r| r.trim().is_empty()) {
+        return Err(invalid(if event.needs_reason() {
+            format!(
+                "`{}` needs a written reason (`--reason …`): it decides who sees the work next",
+                event.as_str()
+            )
+        } else {
+            format!(
+                "`{}` on a design the operator decides needs a written reason (`--reason …`): the \
+                 operator reads it",
+                event.as_str()
+            )
+        }));
     }
     if reason.is_some_and(|r| r.len() > 4096) {
         return Err(invalid("a reason of at most 4096 bytes"));
@@ -1339,12 +1367,16 @@ fn settle(
 ///
 /// `stated` is the phase an `override` names. `declared` is the operator decisions a
 /// `submit_design` declares ([`decisions::parse_declared`]); `None` declares nothing, which counts as
-/// touching them ([`decisions::operator_only`]).
+/// touching them ([`decisions::operator_only`]). A non-operator's `reject_design` on a design only
+/// the operator may approve records the kinds that made it so as its own declaration, so the
+/// revised design still waits for the operator ([`decisions::operator_only`]'s window runs until
+/// the operator decides).
 ///
 /// # Errors
-/// [`Error::Types`] for a missing reason, a declaration on any event but `submit_design`, or an
-/// unreadable strategy, or a database error. A refusal — by permission or by the graph — is not an
-/// error: it is [`Moved::Refused`].
+/// [`Error::Types`] for a missing reason ([`Current::needs_reason`]), a declaration on any event but
+/// `submit_design`, a `submit_design` declaring an operator decision whose design lacks the decision
+/// brief ([`super::approvals::brief_gaps`]), or an unreadable strategy, or a database error. A
+/// refusal — by permission or by the graph — is not an error: it is [`Moved::Refused`].
 #[allow(clippy::too_many_arguments)]
 pub fn fire(
     conn: &Connection,
@@ -1356,22 +1388,36 @@ pub fn fire(
     stated: Option<Phase>,
     declared: Option<&[Reason]>,
 ) -> Result<Moved> {
-    check_reason(event, reason)?;
     if declared.is_some() {
         decisions::check_declaring_event(event)?;
     }
-    // A revisit always records itself, so the design it sends back is the operator's to decide
-    // however it was fired ([`decisions::operator_only`]).
-    let declared = if event == WorkflowEvent::RevisitDesign {
-        Some(&[Reason::Revisit][..])
-    } else {
-        declared
-    };
+    if event == WorkflowEvent::SubmitDesign && declared.is_some_and(|kinds| !kinds.is_empty()) {
+        check_brief(conn, task)?;
+    }
     let caller = Caller {
         session: actor.session.as_deref(),
         landing_repo: None,
     };
     let current = current_for(&crate::Conn::of(conn, meta), task, &caller)?;
+    check_reason(event, reason, current.needs_reason(&actor.roles, event))?;
+    // A revisit always records itself, so the design it sends back is the operator's to decide
+    // however it was fired ([`decisions::operator_only`]). A non-operator's send-back of a design
+    // only the operator may approve carries the kinds that made it so: the row stays in the window
+    // until the operator decides, so a resubmission declaring `none` cannot launder an undeclared
+    // submission or a derived reversal.
+    let carried;
+    let declared = if event == WorkflowEvent::RevisitDesign {
+        Some(&[Reason::Revisit][..])
+    } else if event == WorkflowEvent::RejectDesign && !actor.roles.contains(&Role::Operator) {
+        carried = current.operator_only();
+        if carried.is_empty() {
+            declared
+        } else {
+            Some(&carried[..])
+        }
+    } else {
+        declared
+    };
     if let Decision::Deny(no) = current.authorize(&actor.roles, event) {
         return Ok(Moved::Refused(grant_refusal(&current, &no.to_string())));
     }
@@ -1411,6 +1457,24 @@ pub fn fire(
         )?;
     }
     Ok(moved)
+}
+
+/// Refuses a `submit_design` that declares an operator decision when the design governing `task`
+/// lacks the decision brief ([`super::approvals::brief_gaps`]), or when the task has no design: the
+/// operator reads the brief first, and an instruction nothing checks decays.
+fn check_brief(conn: &Connection, task: ItemId) -> Result<()> {
+    let body = item::get_content(conn, task)?.unwrap_or_default();
+    let gaps = super::approvals::governing(&body).map_or_else(
+        || vec!["a `Design:` section in the task's body".to_owned()],
+        |design| super::approvals::brief_gaps(&design.text),
+    );
+    if gaps.is_empty() {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "a design the operator decides opens with the decision brief; this one lacks: {}",
+        gaps.join("; ")
+    )))
 }
 
 /// `refusal`, followed by why the caller's session grant did not admit it, when the caller's session

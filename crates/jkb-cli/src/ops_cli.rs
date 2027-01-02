@@ -1286,6 +1286,10 @@ fn task_json(task: &TaskDetail) -> serde_json::Value {
         "found_in": task.found_in,
         // Additive: its message-board topic, summarized; null when it has none.
         "board": task.board,
+        // Additive: the designs granted to it as record edits, by uid.
+        "record_grants": task.record_grants,
+        // Additive: who holds its claim (owner, claimed_at, sessions, agent); null when unclaimed.
+        "claim": task.claim,
     })
 }
 
@@ -1339,6 +1343,9 @@ fn print_task(task: &TaskDetail, truncated: bool, json: bool) -> Result<()> {
     if let Some(ns) = &item.namespace {
         println!("namespace: {ns}");
     }
+    if let Some(line) = claim_line(task.claim.as_ref()) {
+        println!("claimed:   {line}");
+    }
     if !item.tags.is_empty() {
         let pairs: Vec<String> = item
             .tags
@@ -1367,6 +1374,9 @@ fn print_task(task: &TaskDetail, truncated: bool, json: bool) -> Result<()> {
     }
     for line in place_lines(task.place.as_ref()) {
         println!("{line}");
+    }
+    for design in &task.record_grants {
+        println!("record edit: {design}");
     }
     if let Some(board) = &task.board {
         println!("board:     {}", board.line());
@@ -1421,6 +1431,29 @@ fn print_task(task: &TaskDetail, truncated: bool, json: bool) -> Result<()> {
         println!("{line}");
     }
     Ok(())
+}
+
+/// `task show`'s `claimed:` line: the owner as stored, then the agent and sessions it names and
+/// when it was taken — `None` for an unclaimed task, which prints no line.
+fn claim_line(claim: Option<&jkb_core::claim::Claimant>) -> Option<String> {
+    let c = claim?;
+    let mut line = c.owner.clone();
+    if let Some(a) = &c.agent {
+        let _ = write!(line, " · agent {a}");
+    }
+    match c.sessions.as_slice() {
+        [] => {}
+        [one] => {
+            let _ = write!(line, " · session {one}");
+        }
+        many => {
+            let _ = write!(line, " · sessions {}", many.join(", "));
+        }
+    }
+    if let Some(at) = &c.claimed_at {
+        let _ = write!(line, " · since {at}");
+    }
+    Some(line)
 }
 
 /// `task show`'s `found in:` line: for a review finding, the tasks it was found in.
@@ -1557,6 +1590,8 @@ mod tests {
                         findings: Vec::new(),
                         found_in: Vec::new(),
                         board: None,
+                        record_grants: Vec::new(),
+                        claim: None,
                     }),
                     truncated: true,
                 },

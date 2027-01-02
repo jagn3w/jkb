@@ -10,7 +10,7 @@ use super::{
 use crate::claude_session::{self, Inbox, Process};
 use crate::exec::{
     self, Ask, ExecState, ExecTarget, Finished, Outcome, Requester, EXPIRES_AFTER_MS,
-    LATEST_END_MS, RUN_GRACE_MS,
+    LATEST_END_MS, RUN_GRACE_MS, SETTLED_INTERRUPT,
 };
 use crate::Db;
 
@@ -708,4 +708,351 @@ fn a_results_text_never_carries_the_operator_request_header() {
             && text.contains("[quoted jkb operator request send-9]"),
         "{text}"
     );
+}
+
+// ---- The sweep's plans --------------------------------------------------------------------------
+
+/// The query plan's detail lines of `sql`, its parameters bound NULL.
+fn plan_lines(c: &rusqlite::Connection, sql: &str) -> Vec<String> {
+    crate::tracer::plan_lines(c, sql).unwrap()
+}
+
+/// Every statement a delivery sweep runs on the run-request tables that once scanned them, with the
+/// exec V3 index it now searches.
+fn sweep_reads() -> [(&'static str, String, &'static str); 5] {
+    [
+        (
+            "settle's overdue runs",
+            exec::OVERDUE_SQL.to_owned(),
+            "idx_exec_requests_running_deadline",
+        ),
+        (
+            "the lapsed operator requests",
+            crate::assignments::EXPIRED_SENDS_SQL.to_owned(),
+            "idx_exec_delivery_open_kind",
+        ),
+        (
+            "the due results",
+            super::due_results_sql(),
+            "idx_exec_requests_ended",
+        ),
+        (
+            "the due operator requests",
+            super::due_requests_sql(),
+            "idx_exec_delivery_open_kind",
+        ),
+        (
+            "the due nudges",
+            super::due_nudges_sql(),
+            "idx_exec_delivery_open_kind",
+        ),
+    ]
+}
+
+/// A plan line reading a run-request table whole: a `SCAN` of it (by name or by the sweep's aliases)
+/// that is not through a covering index.
+fn scans_the_ledger(line: &str) -> bool {
+    [
+        "SCAN exec_requests",
+        "SCAN exec_delivery",
+        "SCAN r",
+        "SCAN d",
+    ]
+    .iter()
+    .any(|p| line == *p || line.starts_with(&format!("{p} ")))
+        && !line.contains("COVERING INDEX")
+}
+
+/// **The plan pins** of the sweep's reads: each uses its exec V3 index and none reads the request
+/// or delivery ledger whole; with the indexes dropped, each scans it, so the pins can fail.
+#[test]
+fn the_sweep_reads_search_their_indexes_and_scan_without_them() {
+    let db = Db::open_in_memory().unwrap();
+    let (with, without) = db
+        .read(|c| {
+            let with: Vec<_> = sweep_reads()
+                .into_iter()
+                .map(|(what, sql, index)| (what, index, plan_lines(c, &sql)))
+                .collect();
+            c.execute_batch(V3_INDEXES)?;
+            let without: Vec<_> = sweep_reads()
+                .into_iter()
+                .map(|(what, sql, _)| (what, plan_lines(c, &sql)))
+                .collect();
+            Ok((with, without))
+        })
+        .unwrap();
+    for (what, index, plan) in &with {
+        assert!(
+            plan.iter().any(|l| l.contains(index)),
+            "{what} does not use {index}: {plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|l| scans_the_ledger(l)),
+            "{what} scans the ledger: {plan:#?}"
+        );
+    }
+    for (what, plan) in &without {
+        assert!(
+            plan.iter().any(|l| scans_the_ledger(l)),
+            "{what} does not scan without its index, so its pin proves nothing: {plan:#?}"
+        );
+    }
+}
+
+/// The exec V3 indexes, dropped to read a statement as it planned before them.
+const V3_INDEXES: &str = "DROP INDEX idx_exec_requests_running_deadline; \
+     DROP INDEX idx_exec_requests_ended; \
+     DROP INDEX idx_exec_delivery_open_kind;";
+
+/// A store of mixed run requests, results, operator requests and nudges for session `s1`, whose
+/// process has a live inbox in [`BOOT`]: every state, ends and makes inside and outside each window,
+/// delivered and not, leased, failed, a subagent's and the session's, a nudge made before and after
+/// the session was switched on. Written as rows, since no op makes most of these mixes at will.
+fn mixed_store(now: i64) -> Db {
+    let db = Db::open_in_memory().unwrap();
+    start_inbox(&db, "7", T0);
+    db.read(move |c| {
+        c.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        mixed_requests(c, now)?;
+        mixed_sends(c, now)?;
+        // Session `s1` switched to work autonomously: the table the nudge read joins.
+        let autonomy = "claude_session_autonomy"; // harness-leak: the sessions table the nudge read joins
+        c.execute(
+            &format!(
+                "INSERT INTO {autonomy} (session, repo, idle_after_ms, since, set_by) \
+                 VALUES ('s1', 'jkb', 300000, ?1, 'operator')"
+            ),
+            [now - crate::autonomy::NUDGE_TTL_MS / 2],
+        )?;
+        c.execute_batch("PRAGMA foreign_keys = ON;")?;
+        Ok(())
+    })
+    .unwrap();
+    db
+}
+
+/// The delivery states every mixed row cycles through.
+const DELIVERY_STATES: [&str; 4] = ["waiting", "sending", "delivered", "failed"];
+
+/// [`mixed_store`]'s run requests, each with its result's delivery row.
+fn mixed_requests(c: &rusqlite::Connection, now: i64) -> rusqlite::Result<()> {
+    let ends = [
+        Some(now - 1),
+        Some(now - SUBAGENT_GRACE_MS - 1),
+        Some(now - WINDOW_MS + 1),
+        Some(now - WINDOW_MS),
+        Some(now - 2 * WINDOW_MS),
+        Some(now + 1),
+        None,
+    ];
+    let request_states = [
+        "pending", "running", "finished", "declined", "refused", "expired",
+    ];
+    let mut n: i64 = 0;
+    for (i, state) in request_states.iter().cycle().take(6 * 14).enumerate() {
+        n += 1;
+        let i = i64::try_from(i).unwrap();
+        let ended = ends[usize::try_from(i % 7).unwrap()];
+        let started = (*state != "pending").then_some(now - (i % 5) * 4 * RUN_GRACE_MS);
+        let timeout = 60_000 * (1 + i % 3);
+        let (ended, outcome, exit, note, refuse) = match *state {
+            "pending" | "running" => (None, None, None, None, None),
+            "finished" if i % 4 == 0 => (
+                ended.or(Some(now - 1)),
+                Some("interrupted"),
+                None,
+                Some(SETTLED_INTERRUPT),
+                None,
+            ),
+            "finished" => (ended.or(Some(now - 1)), Some("exited"), Some(0), None, None),
+            "refused" => (ended, None, None, None, Some("tree_changed")),
+            _ => (ended, None, None, None, None),
+        };
+        let created = ended.unwrap_or(now) - LATEST_END_MS * (i % 2);
+        c.execute(
+                "INSERT INTO exec_requests (id, created_at, expires_at, session, role, target, dir, \
+                     dir_side, argv, reason, timeout_ms, state, refuse_reason, note, runner, \
+                     started_at, ended_at, exit_status, outcome) \
+                 VALUES (?1, ?2, ?2 + 1, 's1', 'implementer', 'host', '/w', 'host', json_array(?1), \
+                         'r', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                rusqlite::params![
+                    n,
+                    created,
+                    timeout,
+                    state,
+                    refuse,
+                    note,
+                    started.map(|_| "app"),
+                    started,
+                    ended,
+                    exit,
+                    outcome
+                ],
+            )?;
+        let d = DELIVERY_STATES[usize::try_from(i % 4).unwrap()];
+        c.execute(
+            "INSERT INTO exec_delivery (kind, request_id, agent_id, agent_gone_at, state, \
+                     lease_until, via, delivered_at, attempts, last_attempt_at) \
+                 VALUES ('exec_result', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                n,
+                (i % 3 == 1).then_some("a1"),
+                (i % 6 == 1).then_some(now - 1),
+                d,
+                (d == "sending").then_some(if i % 8 < 4 { now + 1 } else { now - 1 }),
+                (d == "delivered").then_some("socket"),
+                (d == "delivered").then_some(now - 1),
+                if d == "failed" { i % 7 } else { 0 },
+                (d == "failed").then_some(if i % 2 == 0 { T0 - 1 } else { T0 + 1 }),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// [`mixed_store`]'s operator requests (most with a task, sent or taken) and nudges, for `s1` and
+/// for `s2`, which has no inbox.
+fn mixed_sends(c: &rusqlite::Connection, now: i64) -> rusqlite::Result<()> {
+    let made = [
+        now - 1,
+        now - crate::autonomy::NUDGE_TTL_MS + 1,
+        now - crate::autonomy::NUDGE_TTL_MS,
+        now - WINDOW_MS + 1,
+        now - WINDOW_MS,
+        now - 2 * WINDOW_MS,
+    ];
+    for kind in ["operator_request", "autonomy_nudge"] {
+        for i in 0..36_i64 {
+            let d = DELIVERY_STATES[usize::try_from(i % 4).unwrap()];
+            let id: i64 = c.query_row(
+                "INSERT INTO exec_delivery (kind, session, body, created_at, state, lease_until, \
+                         via, delivered_at, attempts, last_attempt_at) \
+                     VALUES (?1, ?2, 'b', ?3, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id",
+                rusqlite::params![
+                    kind,
+                    if i % 9 == 8 { "s2" } else { "s1" },
+                    made[usize::try_from(i % 6).unwrap()],
+                    d,
+                    (d == "sending").then_some(if i % 8 < 4 { now + 1 } else { now - 1 }),
+                    (d == "delivered").then_some("socket"),
+                    (d == "delivered").then_some(now - 1),
+                    if d == "failed" { i % 7 } else { 0 },
+                    (d == "failed").then_some(T0 - 1),
+                ],
+                |r| r.get(0),
+            )?;
+            if kind == "operator_request" && i % 5 != 4 {
+                c.execute(
+                    "INSERT INTO task_assignments (task_id, session, assigned_at, assigned_by, \
+                             state, delivery_id) VALUES (?1, 's1', ?2, 'operator', ?3, ?4)",
+                    rusqlite::params![
+                        1000 + id,
+                        now,
+                        if i % 3 == 2 { "taken" } else { "sent" },
+                        id
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The ids `sql` reads at `now` from `c`, with `limit` where it takes one: each read's parameters
+/// as its caller binds them.
+fn read_ids(c: &rusqlite::Connection, what: &str, sql: &str, now: i64, limit: i64) -> Vec<i64> {
+    use rusqlite::types::Value::{Integer, Text};
+    let params = match what {
+        "settle's overdue runs" => vec![Integer(now), Integer(RUN_GRACE_MS)],
+        "the lapsed operator requests" => vec![Integer(now), Integer(WINDOW_MS)],
+        "the due results" => vec![
+            Integer(now),
+            Integer(WINDOW_MS),
+            Text(SETTLED_INTERRUPT.to_owned()),
+            Integer(LATEST_END_MS),
+            Integer(SUBAGENT_GRACE_MS),
+            Integer(MAX_ATTEMPTS),
+            Text(BOOT.to_owned()),
+            Integer(limit),
+        ],
+        "the due operator requests" | "the due nudges" => vec![
+            Integer(now),
+            Integer(if what == "the due nudges" {
+                crate::autonomy::NUDGE_TTL_MS
+            } else {
+                WINDOW_MS
+            }),
+            Integer(limit),
+            Integer(0),
+            Integer(0),
+            Integer(MAX_ATTEMPTS),
+            Text(BOOT.to_owned()),
+        ],
+        other => panic!("no parameters for {other}"),
+    };
+    c.prepare(sql)
+        .unwrap()
+        .query_map(rusqlite::params_from_iter(params), |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// **The sweep's reads answer as they did before their indexes**: on a store of mixed rows, at
+/// several times and limits, each statement reads exactly the ids, in the order, that its text
+/// before exec V3 (the due results ordered by plain `r.id`) read without the V3 indexes.
+#[test]
+fn the_sweep_reads_answer_as_before_their_indexes_on_mixed_rows() {
+    /// Every sweep read at `at`, by limit; `old`: as its text read before exec V3.
+    fn read_all(c: &rusqlite::Connection, at: i64, old: bool) -> Vec<(String, Vec<i64>)> {
+        let mut out = Vec::new();
+        for (what, sql, _) in sweep_reads() {
+            let sql = if old {
+                sql.replace("ORDER BY +r.id", "ORDER BY r.id")
+            } else {
+                sql
+            };
+            let limits: &[i64] = if what.starts_with("the due") {
+                &[100, 3]
+            } else {
+                &[100]
+            };
+            for &limit in limits {
+                out.push((
+                    format!("{what}, limit {limit}"),
+                    read_ids(c, what, &sql, at, limit),
+                ));
+            }
+        }
+        out
+    }
+    let now = T0 + 30 * 24 * 60 * 60 * 1000;
+    for at in [
+        now,
+        now - 1,
+        now + SUBAGENT_GRACE_MS,
+        now + RUN_GRACE_MS * 3,
+        now + WINDOW_MS / 2,
+    ] {
+        let db = mixed_store(now);
+        let with = db.read(move |c| Ok(read_all(c, at, false))).unwrap();
+        // The reference reads scan, by design: the suite audit allows this label's scans.
+        let (before, _) = crate::activity::labelled(crate::plan_audit::suite::TABLE_DUMP, || {
+            db.read(move |c| {
+                c.execute_batch(V3_INDEXES)?;
+                Ok(read_all(c, at, true))
+            })
+            .unwrap()
+        });
+        assert_eq!(with, before, "at {at}");
+        if at == now {
+            for (what, ids) in &with {
+                assert!(
+                    !ids.is_empty(),
+                    "{what} reads nothing at {at}, so it proves nothing"
+                );
+            }
+        }
+    }
 }

@@ -5,14 +5,17 @@
 //!
 //! - [`landing_gate`]: which gate a landing runs, from what it asked for and its requester's session
 //!   setting ([`crate::session_gate`]). Stricter is always allowed; only the session's `ci` setting,
-//!   or the operator for their own landing, selects [`Gate::Fast`].
+//!   or the operator for their own landing, selects [`Gate::Fast`] or [`Gate::Recorded`] (which
+//!   also needs a qualifying check run: `crate::check_run::landing_pass`, asked by the api's
+//!   admission).
 //! - [`ci_state`]: what CI has said about a staging branch, derived (never stored) from the landing
 //!   transitions that record a `post` commit and the `ci` rows of the check-run record
-//!   ([`crate::check_run`]). While the branch is red, a fast landing onto it is refused
-//!   ([`refuse_fast_if_red`]); a full landing (the fix) still lands.
+//!   ([`crate::check_run`]). While the branch is red, every landing onto it but a full one is
+//!   refused ([`refuse_unverified_if_red`]); a full landing (the fix) still lands.
 //!
 //! **A local check-run row never reaches either.** Only `ci` rows decide red and green, and only the
-//! operator writes those (`jkb-api`'s `check` module).
+//! operator writes those (`jkb-api`'s `check` module). A local row decides only whether a landing
+//! that is already granted the unverified tiers runs a gate at all (`check_run::landing_pass`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,11 +42,13 @@ fn refused(why: impl Into<String>) -> Error {
 }
 
 /// The gate a landing asked for by `requester` runs: `asked` [`Gate::Full`] is always granted;
-/// `asked` [`Gate::Fast`] only when the requester's session is set to `ci` or the requester is the
-/// operator; nothing asked, the session's setting decides, and no session gives [`Gate::Full`].
+/// `asked` [`Gate::Fast`] or [`Gate::Recorded`] only when the requester's session is set to `ci` or
+/// the requester is the operator; nothing asked, the session's setting decides, and no session gives
+/// [`Gate::Full`]. Whether a recorded landing has the run it needs is the admission's question, not
+/// this one's.
 ///
 /// # Errors
-/// A refusal for a fast gate the requester may not choose; a database error.
+/// A refusal for a fast or recorded gate the requester may not choose; a database error.
 pub fn landing_gate(
     conn: &Connection,
     requester: Requester<'_>,
@@ -55,16 +60,20 @@ pub fn landing_gate(
     };
     match (asked, requester, setting) {
         (Some(Gate::Full), _, _) | (None, _, None) => Ok(Gate::Full),
-        (Some(Gate::Fast), Requester::Operator, _)
-        | (Some(Gate::Fast), _, Some(SessionGate::Ci)) => Ok(Gate::Fast),
-        (Some(Gate::Fast), Requester::Session(s), _) => Err(refused(format!(
-            "a fast landing gate is refused: session {s}'s landing gate is `local`, and only the \
-             operator sets it to `ci` (`jkb session gate --session {s} ci`)"
-        ))),
-        (Some(Gate::Fast), _, _) => Err(refused(
-            "a fast landing gate is refused: the caller has no session whose landing gate is `ci`, \
+        (Some(g @ (Gate::Fast | Gate::Recorded)), Requester::Operator, _)
+        | (Some(g @ (Gate::Fast | Gate::Recorded)), _, Some(SessionGate::Ci)) => Ok(g),
+        (Some(g @ (Gate::Fast | Gate::Recorded)), Requester::Session(s), _) => {
+            Err(refused(format!(
+            "a {} landing gate is refused: session {s}'s landing gate is `local`, and only the \
+             operator sets it to `ci` (`jkb session gate --session {s} ci`)",
+            g.as_str()
+        )))
+        }
+        (Some(g @ (Gate::Fast | Gate::Recorded)), _, _) => Err(refused(format!(
+            "a {} landing gate is refused: the caller has no session whose landing gate is `ci`, \
              and is not the operator",
-        )),
+            g.as_str()
+        ))),
         (None, _, Some(s)) => Ok(s.gate()),
     }
 }
@@ -397,8 +406,8 @@ impl CiState {
         self.landings.iter().filter(|l| !l.verified).collect()
     }
 
-    /// The suspects for the red `post`: the unverified fast landings up to it, oldest first (every
-    /// unverified landing up to it when none ran the fast gate). `changed` gives a landing's changed
+    /// The suspects for the red `post`: the unverified landings up to it that ran less than the full
+    /// gate (fast or recorded), oldest first (every unverified landing up to it when none did). `changed` gives a landing's changed
     /// paths, when known, to say whether it touched the failing job's area. Empty when not red.
     #[must_use]
     pub fn suspects(&self, changed: impl Fn(&LandingRow) -> Option<Vec<String>>) -> Vec<Suspect> {
@@ -410,12 +419,16 @@ impl CiState {
             .iter()
             .filter(|l| !l.verified && l.seq <= red.seq)
             .collect();
-        let fast: Vec<&LandingRow> = window
+        let unchecked: Vec<&LandingRow> = window
             .iter()
             .copied()
-            .filter(|l| l.gate == Gate::Fast)
+            .filter(|l| l.gate != Gate::Full)
             .collect();
-        let picked = if fast.is_empty() { window } else { fast };
+        let picked = if unchecked.is_empty() {
+            window
+        } else {
+            unchecked
+        };
         let areas: Vec<Option<&str>> = red
             .failing
             .iter()
@@ -439,6 +452,14 @@ impl CiState {
     }
 }
 
+/// Every landing onto `?1`, oldest first, through the partial index of landings (work's V1): its
+/// predicate repeats the index's word for word, and `INDEXED BY` makes a dropped index an error. With
+/// no index on `onto` it scanned every transition ever logged.
+pub(crate) const LANDINGS_ONTO_SQL: &str =
+    "SELECT id, item_id, ref_commit, post, coalesce(gate_tier, gate), gate_secs, at, branch
+       FROM task_transitions INDEXED BY idx_task_transitions_landings
+      WHERE onto = ?1 AND event IN ('land', 'observed_landed') ORDER BY id";
+
 /// `branch`'s CI state in `repo`, as the module docs describe: derived from the landing transitions
 /// onto it of the repo's tasks and the `ci` check-run rows of their `post` commits.
 ///
@@ -450,11 +471,8 @@ pub fn ci_state(conn: &Connection, repo: &str, branch: &str) -> Result<CiState> 
         .into_iter()
         .collect();
     // Every graft onto `branch` — moved or held on a guard, whichever recorded it — oldest first.
-    let rows: Vec<GraftRow> =
-        conn.prepare_cached(
-            "SELECT id, item_id, ref_commit, post, gate, gate_secs, at, branch FROM task_transitions
-              WHERE onto = ?1 AND event IN ('land', 'observed_landed') ORDER BY id",
-        )?
+    let rows: Vec<GraftRow> = conn
+        .prepare_cached(LANDINGS_ONTO_SQL)?
         .query_map(params![branch], |r| {
             Ok((
                 r.get(0)?,
@@ -585,13 +603,19 @@ pub fn trunk_of(conn: &Connection, repo: &str) -> Result<String> {
         .map_or_else(|| "main".to_owned(), str::to_owned))
 }
 
-/// Refuse a [`Gate::Fast`] landing onto `branch` while its CI is red: the fix lands on the full gate.
-/// A full landing is never refused here.
+/// Refuse every landing onto `branch` but a [`Gate::Full`] one while its CI is red — a fast one, and
+/// a recorded one, which runs no gate at all: the fix lands on the full gate. A full landing is never
+/// refused here.
 ///
 /// # Errors
 /// A refusal naming the failing jobs; a database error.
-pub fn refuse_fast_if_red(conn: &Connection, repo: &str, branch: &str, gate: Gate) -> Result<()> {
-    if gate != Gate::Fast {
+pub fn refuse_unverified_if_red(
+    conn: &Connection,
+    repo: &str,
+    branch: &str,
+    gate: Gate,
+) -> Result<()> {
+    if gate == Gate::Full {
         return Ok(());
     }
     let state = ci_state(conn, repo, branch)?;
@@ -611,8 +635,9 @@ pub fn red_reason(branch: &str, red: &Red) -> String {
         .chain(red.failed_runs.iter().map(String::as_str))
         .collect();
     format!(
-        "staging `{branch}` is red: CI failed in {} at {} (landing {}), so fast landings onto it are \
-         paused. Land the fix with `--gate full`, or the operator waives the failure",
+        "staging `{branch}` is red: CI failed in {} at {} (landing {}), so fast and recorded \
+         landings onto it are paused. Land the fix with `--gate full`, or the operator waives the \
+         failure",
         jobs.join(", "),
         red.post.get(..12).unwrap_or(&red.post),
         red.seq

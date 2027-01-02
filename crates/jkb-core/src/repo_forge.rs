@@ -889,7 +889,7 @@ mod tests {
             }
         }
         let mut files = Vec::new();
-        walk(&crate::manifest_dir().join(".."), &mut files);
+        walk(&crate::crates_scan(), &mut files);
         assert!(files.len() > 50, "the walk is broken");
         let needle = format!("{}::new(", "PinnedForge");
         let allowed = [

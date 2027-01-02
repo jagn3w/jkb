@@ -160,6 +160,10 @@ pub struct LandResult {
     /// One line saying what happened.
     #[serde(default)]
     pub detail: String,
+    /// The check run that vouched for a [`crate::Gate::Recorded`] landing, as the gate read it from
+    /// its header; the daemon refuses one that is not the row's own ([`Landing::check_run`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_run: Option<i64>,
 }
 
 impl LandResult {
@@ -174,6 +178,7 @@ impl LandResult {
             post: None,
             moved: false,
             detail: detail.into(),
+            check_run: None,
         }
     }
 
@@ -193,6 +198,19 @@ impl LandResult {
             None => self.verdict.as_str().to_owned(),
         }
     }
+}
+
+/// The check run a [`crate::Gate::Recorded`] landing was admitted on: a recorded, passing fast-tier
+/// run of exactly the admitted head (`jkb_core::check_run::landing_pass`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LandCheckRun {
+    /// Its id in the check-run record.
+    pub id: i64,
+    /// The merge-base it measured its change from, a full commit id: the land gate checks it is an
+    /// ancestor of both the head and the staging tip it grafts onto, so the change the run measured
+    /// holds the branch's whole change against staging.
+    pub base: String,
 }
 
 /// A landing, as admitted and then as it ended: the `land` column.
@@ -221,6 +239,10 @@ pub struct Landing {
     /// full gate ([`Landing::gate`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<crate::Gate>,
+    /// The check run that vouched for it: present exactly when [`Landing::gate`] is
+    /// [`crate::Gate::Recorded`] ([`Landing::validate`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_run: Option<LandCheckRun>,
     /// The repository's land profile at admission ([`LandProfile`]), read from `repos/<repo>`;
     /// absent when it stores none, which means [`ProfileKind::Jkb`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,6 +297,7 @@ impl Landing {
             tasks,
             script_blake3: script_blake3(),
             gate: None,
+            check_run: None,
             profile: None,
             gate_command: None,
             pre: None,
@@ -304,6 +327,44 @@ impl Landing {
     #[must_use]
     pub fn gate(&self) -> crate::Gate {
         self.gate.unwrap_or(crate::Gate::Full)
+    }
+
+    /// Refuse a landing whose tier and vouching run disagree: a [`crate::Gate::Recorded`] gate names
+    /// the check run it was admitted on, and no other tier names one. Held here, in the type, so
+    /// neither half can be written without the other; the daemon asks it of every landing it queues.
+    ///
+    /// # Errors
+    /// Why the two halves disagree.
+    pub fn validate(&self) -> Result<(), String> {
+        match (self.gate, &self.check_run) {
+            (Some(crate::Gate::Recorded), None) => Err(
+                "a recorded landing names the check run it was admitted on, and this one names none"
+                    .to_owned(),
+            ),
+            (Some(crate::Gate::Recorded), Some(run)) => {
+                let hex = matches!(run.base.len(), 40 | 64)
+                    && run
+                        .base
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+                if run.id <= 0 {
+                    Err(format!("check run #{} is not a run id", run.id))
+                } else if hex {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "check run #{}'s base `{}` is not a full lower-case commit id",
+                        run.id, run.base
+                    ))
+                }
+            }
+            (gate, Some(run)) => Err(format!(
+                "only a recorded landing names a check run, and this one (gate {}) names #{}",
+                gate.unwrap_or(crate::Gate::Full).as_str(),
+                run.id
+            )),
+            (_, None) => Ok(()),
+        }
     }
 
     /// Whether the runner reported it landed.
@@ -364,4 +425,63 @@ pub fn name_problem(onto: &str) -> Option<String> {
         return Some(format!("`{onto}` is not a branch name git accepts"));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LandCheckRun, Landing};
+    use crate::Gate;
+
+    fn landing(gate: Option<Gate>, check_run: Option<LandCheckRun>) -> Landing {
+        let mut l = Landing::admitted("t", "b", "staging", "/r", &"a".repeat(40), Vec::new());
+        l.gate = gate;
+        l.check_run = check_run;
+        l
+    }
+
+    fn run(base: &str) -> LandCheckRun {
+        LandCheckRun {
+            id: 7,
+            base: base.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_recorded_gate_and_its_check_run_come_together_or_not_at_all() {
+        let base = "b".repeat(40);
+        assert_eq!(
+            landing(Some(Gate::Recorded), Some(run(&base))).validate(),
+            Ok(())
+        );
+        for (gate, r) in [
+            (Some(Gate::Recorded), None),
+            (Some(Gate::Fast), Some(run(&base))),
+            (Some(Gate::Full), Some(run(&base))),
+            (None, Some(run(&base))),
+            (Some(Gate::Recorded), Some(run("abc"))),
+            (Some(Gate::Recorded), Some(run(&"B".repeat(40)))),
+        ] {
+            assert!(
+                landing(gate, r.clone()).validate().is_err(),
+                "{gate:?} {r:?}"
+            );
+        }
+        for gate in [None, Some(Gate::Fast), Some(Gate::Full)] {
+            assert_eq!(landing(gate, None).validate(), Ok(()), "{gate:?}");
+        }
+        let mut bad = Some(run(&base));
+        bad.as_mut().unwrap().id = 0;
+        assert!(landing(Some(Gate::Recorded), bad).validate().is_err());
+    }
+
+    #[test]
+    fn a_landing_s_check_run_round_trips_and_is_absent_when_none() {
+        let l = landing(Some(Gate::Recorded), Some(run(&"b".repeat(40))));
+        let text = serde_json::to_string(&l).unwrap();
+        assert!(text.contains(r#""gate":"recorded""#), "{text}");
+        assert!(text.contains(r#""check_run":{"id":7,"#), "{text}");
+        assert_eq!(serde_json::from_str::<Landing>(&text).unwrap(), l);
+        let plain = serde_json::to_string(&landing(Some(Gate::Fast), None)).unwrap();
+        assert!(!plain.contains("check_run"), "{plain}");
+    }
 }

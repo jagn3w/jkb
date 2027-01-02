@@ -576,6 +576,16 @@ pub struct TaskDetail {
     /// older daemon's answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<jkb_core::message_board::TopicSummary>,
+    /// The designs granted to it as record edits (`design.grant_record`), by uid, in grant order:
+    /// what its designer may write though they are not its sprint's. Absent when none, and from an
+    /// older daemon's answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub record_grants: Vec<String>,
+    /// Who holds its claim: the owner as stored, when it was taken, and the sessions and agent the
+    /// owner names ([`jkb_core::claim::claimant`]). Absent when it is unclaimed, and from an older
+    /// daemon's answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<jkb_core::claim::Claimant>,
 }
 
 fn not_found(what: impl Into<String>) -> ApiError {
@@ -1378,7 +1388,7 @@ impl Embedder for NoEmbedder {
 /// # Errors
 /// [`ErrorCode::NotFound`] when the reference names no item; else a failed read.
 pub fn task_show(
-    conn: &Connection,
+    conn: &jkb_core::Conn<'_>,
     reference: &str,
     budget: &mut Budget,
 ) -> Result<TaskDetail, ApiError> {
@@ -1427,6 +1437,8 @@ pub fn task_show(
         findings: Vec::new(),
         found_in: Vec::new(),
         board: jkb_core::message_board::task_summary(conn, id)?,
+        record_grants: jkb_core::design::record_grant::grants_of(conn, id)?,
+        claim: jkb_core::claim::claimant(conn, id)?,
     };
     // The task itself is not charged: it is what was asked for, and charging a large body marked the
     // answer cut when no subtask had been dropped at all.
@@ -1560,6 +1572,8 @@ mod tests {
             findings: Vec::new(),
             found_in: Vec::new(),
             board: None,
+            record_grants: Vec::new(),
+            claim: None,
         };
         let sent = serde_json::to_value(&detail).unwrap();
         assert!(sent.get("place").is_none(), "{sent}");
@@ -1576,6 +1590,31 @@ mod tests {
         });
         let sent = serde_json::to_value(&detail).unwrap();
         assert_eq!(sent["place"]["design"]["uid"], "design:d");
+        assert_eq!(serde_json::from_value::<TaskDetail>(sent).unwrap(), detail);
+    }
+
+    /// `claim` is additive too: an unclaimed task sends none, and a claimed one round-trips.
+    #[test]
+    fn a_task_detail_sends_its_claim_only_when_claimed() {
+        let mut detail: TaskDetail = serde_json::from_value(serde_json::json!({
+            "item": { "id": 1, "uid": "task:t", "kind": "task", "status": null, "priority": null,
+                      "due": null, "namespace": null, "content": null, "tags": [] },
+            "transitions": [], "subtasks": [],
+        }))
+        .unwrap();
+        assert_eq!(detail.claim, None);
+        assert!(serde_json::to_value(&detail)
+            .unwrap()
+            .get("claim")
+            .is_none());
+        detail.claim = Some(jkb_core::claim::Claimant {
+            owner: "agent:a".into(),
+            claimed_at: Some("2027-01-01T00:00:00.000Z".into()),
+            sessions: vec!["s".into()],
+            agent: Some("a".into()),
+        });
+        let sent = serde_json::to_value(&detail).unwrap();
+        assert_eq!(sent["claim"]["owner"], "agent:a");
         assert_eq!(serde_json::from_value::<TaskDetail>(sent).unwrap(), detail);
     }
 

@@ -323,3 +323,147 @@ fn a_never_approved_span_is_approved_whole() {
     assert_eq!(done.spans[0].uid, span);
     assert_eq!(done.spans[0].state, SpanState::Approved);
 }
+
+/// The handles of the runs of new text `jkb design cat` lists, with their text.
+fn new_text(db: &Db, uid: &str) -> Vec<(String, String)> {
+    cat(db, uid)
+        .unapproved
+        .into_iter()
+        .filter_map(|u| u.handle.map(|h| (h, u.text)))
+        .collect()
+}
+
+#[test]
+fn new_text_after_a_span_s_last_word_has_a_handle_and_is_approved_by_it() {
+    let db = db();
+    let uid = design(&db, "Approved words.\n\nOther.");
+    let first = approved_span(&db, &uid, "Approved words.", Reviewer::Operator);
+    approved_span(&db, &uid, "Other.", Reviewer::Operator);
+    assert_eq!(proposed(&db, &uid), 0);
+    // Typed at the span's end: the end anchor sticks to the span's last character, so the text is
+    // outside every span, with no change of a span to name it.
+    insert_after(&db, &uid, "Approved words.", " Fresh tail.");
+    assert!(changes(&db, &uid).is_empty());
+    let doc = cat(&db, &uid);
+    let [u] = &doc.unapproved[..] else {
+        panic!("one passage of new text: {:?}", doc.unapproved);
+    };
+    assert_eq!((u.span.as_deref(), u.text.as_str()), (None, "Fresh tail."));
+    let handle = u.handle.clone().expect("new text has a handle");
+    assert!(handle.starts_with("new."), "{handle}");
+
+    let base = doc.version.token();
+    let who = || Approver::Claude("coordinator".to_owned()); // harness-leak: a reviewer kind, not the harness
+    let Settled::Now(done) = approve_at(&db, &uid, &base, Some(&handle), who()).unwrap() else {
+        panic!("approved nothing");
+    };
+    let [made] = &done.made[..] else {
+        panic!("one span made: {done:?}");
+    };
+    let views = cat(&db, &uid).spans;
+    let v = views.iter().find(|v| &v.uid == made).unwrap();
+    assert_eq!(
+        (v.text.as_str(), v.reviewer, v.state),
+        ("Fresh tail.", Reviewer::Claude, SpanState::Approved) // harness-leak: a reviewer kind
+    );
+    // The operator's span is untouched: same words, same reviewer, still approved.
+    let op = views.iter().find(|v| v.uid == first).unwrap();
+    assert_eq!(
+        (op.text.as_str(), op.reviewer, op.state),
+        ("Approved words.", Reviewer::Operator, SpanState::Approved)
+    );
+    assert_eq!(proposed(&db, &uid), 0);
+    assert!(new_text(&db, &uid).is_empty());
+    assert_eq!(
+        approve_at(&db, &uid, &base, Some(&handle), who()).unwrap(),
+        Settled::Already,
+        "a settled handle answers so"
+    );
+}
+
+#[test]
+fn approving_one_run_of_new_text_leaves_the_other_under_the_same_handle() {
+    let db = db();
+    let uid = design(&db, "First.\n\nSecond.");
+    approved_span(&db, &uid, "First.", Reviewer::Operator);
+    approved_span(&db, &uid, "Second.", Reviewer::Operator);
+    insert_after(&db, &uid, "First.", " One more.");
+    insert_after(&db, &uid, "Second.", " Two more.");
+    let listed = new_text(&db, &uid);
+    let [(one, one_text), (two, two_text)] = &listed[..] else {
+        panic!("two runs: {listed:?}");
+    };
+    assert_eq!(
+        (one_text.as_str(), two_text.as_str()),
+        ("One more.", "Two more.")
+    );
+    assert_ne!(one, two);
+    let base = token(&db, &uid);
+    approve_at(&db, &uid, &base, Some(one), Approver::Operator).unwrap();
+    assert_eq!(new_text(&db, &uid), [(two.clone(), two_text.clone())]);
+    approve_at(&db, &uid, &base, Some(two), Approver::Operator).unwrap();
+    assert_eq!(proposed(&db, &uid), 0);
+}
+
+#[test]
+fn a_new_text_handle_is_held_to_the_version_read() {
+    let db = db();
+    let uid = design(&db, "Approved words.");
+    let span = approved_span(&db, &uid, "Approved words.", Reviewer::Operator);
+    insert_after(&db, &uid, "Approved words.", " Fresh tail.");
+    let base = token(&db, &uid);
+    let [(handle, _)] = &new_text(&db, &uid)[..] else {
+        panic!("one run");
+    };
+    let handle = handle.clone();
+
+    // Typed into after the read: stale, and no span is made.
+    insert_after(&db, &uid, "Fresh ", "unread ");
+    let before = cat(&db, &uid).spans.len();
+    let err = approve_at(&db, &uid, &base, Some(&handle), Approver::Operator).unwrap_err();
+    assert!(err.to_string().contains("version you read"), "{err}");
+    assert_eq!(cat(&db, &uid).spans.len(), before);
+
+    // A word of approved text names no new text.
+    let doc = cat(&db, &uid);
+    let at = doc.spans.iter().find(|v| v.uid == span).unwrap().start;
+    let uid2 = uid.clone();
+    let word = db
+        .read(move |c| {
+            let (now, _) = super::load(c, super::design_id(c, &uid2)?)?;
+            Ok(super::crdt::word_of(&now.ids(at, at + 1)[0]))
+        })
+        .unwrap();
+    let err = approve_at(
+        &db,
+        &uid,
+        &doc.version.token(),
+        Some(&super::new_text_handle(&word)),
+        Approver::Operator,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("no new text"), "{err}");
+    // A made-up word names none either.
+    let err = approve_at(
+        &db,
+        &uid,
+        &doc.version.token(),
+        Some("new.424242.7"),
+        Approver::Operator,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("no new text"), "{err}");
+
+    // Deleted since the read: settled, nothing to approve.
+    let base = token(&db, &uid);
+    let [(handle, text)] = &new_text(&db, &uid)[..] else {
+        panic!("one run");
+    };
+    assert_eq!(text, "Fresh unread tail.");
+    let handle = handle.clone();
+    replace(&db, &uid, " Fresh unread tail.", "");
+    assert_eq!(
+        approve_at(&db, &uid, &base, Some(&handle), Approver::Operator).unwrap(),
+        Settled::Already
+    );
+}

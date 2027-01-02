@@ -555,6 +555,39 @@ const SOCKET_DUE: &str = concat!(
 /// [`SOCKET_DUE`] for an operator request: due at once, to the session it was sent to.
 const REQUEST_SOCKET_DUE: &str = inbox_due!("d.session");
 
+/// The results due at `?1` for the socket of the forwarder of boot `?7`, oldest first, at most `?8`
+/// ([`due`]'s first arm). Its `r.ended_at` terms search `idx_exec_requests_ended` (exec V3), the
+/// delivery window's rows, never the ledger. It is ordered by `+r.id`, the same order as `r.id`
+/// but one no index gives: by plain `r.id`, `SQLite` walked every undelivered row of
+/// `exec_delivery_open` (which keeps a result that lapsed undelivered for good), or, with the
+/// requests forced outer, every request in rowid order to skip the sort.
+fn due_results_sql() -> String {
+    format!(
+        "SELECT r.id FROM exec_requests r JOIN exec_delivery d ON d.request_id = r.id \
+         WHERE d.state <> 'delivered' AND {DELIVERABLE} AND {SOCKET_DUE} \
+         ORDER BY +r.id LIMIT ?8"
+    )
+}
+
+/// The operator requests due at `?1` for the socket of the forwarder of boot `?7`, oldest first, at
+/// most `?3` ([`due`]'s requests arm). Its `kind` and `created_at` terms search
+/// `idx_exec_delivery_open_kind` (exec V3), whose predicate [`REQUEST_DELIVERABLE`] repeats.
+fn due_requests_sql() -> String {
+    format!(
+        "SELECT d.id FROM exec_delivery d \
+         WHERE {REQUEST_DELIVERABLE} AND {REQUEST_SOCKET_DUE} ORDER BY d.id LIMIT ?3"
+    )
+}
+
+/// The autonomy nudges due at `?1` for the socket of the forwarder of boot `?7`, oldest first, at
+/// most `?3` ([`due`]'s nudges arm): as [`due_requests_sql`], over [`NUDGE_DELIVERABLE`].
+fn due_nudges_sql() -> String {
+    format!(
+        "SELECT d.id FROM exec_delivery d \
+         WHERE {NUDGE_DELIVERABLE} AND {REQUEST_SOCKET_DUE} ORDER BY d.id LIMIT ?3"
+    )
+}
+
 /// The deliveries due at `now` for the socket of the forwarder of container boot `host_boot`, results
 /// then chains, requests, notices and nudges, oldest first, at most `max` (capped at [`MAX_DUE`]). What the forwarder sweeps: no
 /// token, no text. Settles expiries first, as every exec function taking `meta` does, so an expired
@@ -575,11 +608,7 @@ pub fn due(
     crate::autonomy::evaluate(conn, meta, host_boot, now)?;
     let max = i64::try_from(max.min(MAX_DUE)).unwrap_or(0);
     let mut out: Vec<Ref> = conn
-        .prepare_cached(&format!(
-            "SELECT r.id FROM exec_requests r JOIN exec_delivery d ON d.request_id = r.id \
-             WHERE d.state <> 'delivered' AND {DELIVERABLE} AND {SOCKET_DUE} \
-             ORDER BY r.id LIMIT ?8"
-        ))?
+        .prepare_cached(&due_results_sql())?
         .query_map(
             params![
                 now,
@@ -621,15 +650,12 @@ pub fn due(
     let left = max - i64::try_from(out.len()).unwrap_or(max);
     if left > 0 {
         out.extend(
-            conn.prepare_cached(&format!(
-                "SELECT d.id FROM exec_delivery d \
-                 WHERE {REQUEST_DELIVERABLE} AND {REQUEST_SOCKET_DUE} ORDER BY d.id LIMIT ?3"
-            ))?
-            .query_map(
-                params![now, WINDOW_MS, left, 0, 0, MAX_ATTEMPTS, host_boot],
-                |r| r.get(0).map(Ref::Request),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
+            conn.prepare_cached(&due_requests_sql())?
+                .query_map(
+                    params![now, WINDOW_MS, left, 0, 0, MAX_ATTEMPTS, host_boot],
+                    |r| r.get(0).map(Ref::Request),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
         );
     }
     // Notices are bounded here, by the sweep that hands them over: one past its time to live is
@@ -653,23 +679,20 @@ pub fn due(
     let left = max - i64::try_from(out.len()).unwrap_or(max);
     if left > 0 {
         out.extend(
-            conn.prepare_cached(&format!(
-                "SELECT d.id FROM exec_delivery d \
-                 WHERE {NUDGE_DELIVERABLE} AND {REQUEST_SOCKET_DUE} ORDER BY d.id LIMIT ?3"
-            ))?
-            .query_map(
-                params![
-                    now,
-                    crate::autonomy::NUDGE_TTL_MS,
-                    left,
-                    0,
-                    0,
-                    MAX_ATTEMPTS,
-                    host_boot
-                ],
-                |r| r.get(0).map(Ref::Nudge),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?,
+            conn.prepare_cached(&due_nudges_sql())?
+                .query_map(
+                    params![
+                        now,
+                        crate::autonomy::NUDGE_TTL_MS,
+                        left,
+                        0,
+                        0,
+                        MAX_ATTEMPTS,
+                        host_boot
+                    ],
+                    |r| r.get(0).map(Ref::Nudge),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
         );
     }
     Ok(out)

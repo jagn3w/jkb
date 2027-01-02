@@ -155,10 +155,11 @@ test("a rail row waiting on your design approval opens the design; one waiting o
   assert.equal(w.railOpens({ right: { kind: "you", what: "something else", key: "approve_design" } }), "design");
   assert.equal(w.railOpens({ right: { kind: "you", what: "approve its design", key: "land" } }), "task");
   assert.deepEqual(w.decisionOf(hold("a", { phase: "design_review" })), { key: "approve_design", what: "approve its design" });
-  // The rail branches on railOpens, and its design rows carry *Read & decide*.
+  // The rail's task rows open through openRow; its designs are Read & decide's rows, which carry *Read & decide*.
   const pane = fs.readFileSync(path.join(renderer, "executions", "RequestsPane.tsx"), "utf8");
-  assert.match(pane, /const design = railOpens\(t\) === "design";\s*const open = \(\): void => openRow\(t, \{ onDesign, onTask \}\);/);
-  assert.match(pane, /aria-description=\{EXPLAIN\.sessions\.decideDesign\} onClick=\{open\}>\s*Read &amp; decide/);
+  assert.match(pane, /const open = \(\): void => openRow\(t, \{ onDesign, onTask \}\);/);
+  assert.match(pane, /<WaitingRow key=\{d\.task\.uid\} design=\{d\}/);
+  assert.match(read("sessions", "WaitingForYou.tsx"), /aria-description=\{EXPLAIN\.sessions\.decideDesign\} onClick=\{open\}>\s*Read &amp; decide/);
   const tab = read("tabs", "SessionsTab.tsx");
   assert.match(tab, /onDesign=\{openDesign\}/);
   assert.match(tab, /nav\.openSession\(row\.session, \{ request: \{ kind: "design", id: uid, title \} \}\)/, "opening a design is a jump through navigation.ts");
@@ -391,11 +392,12 @@ test("the rail holds pending requests, tasks waiting on you and unseen failures 
   const card = { agents: [MAIN], holds: [hold("a"), hold("b", { phase: "landable" }), hold("c", { phase: "design_review" })] };
   const rail = w.railOf({ session: S, open, ended, unseen: (v) => v.unseen === true, card });
   assert.deepEqual(rail.requests.map((v) => v.id), ["exec-3", "exec-4"], "pending only: a running request needs nothing of you");
-  assert.deepEqual(rail.tasks.map((r) => [r.uid, r.right.what]), [["b", "land it"], ["c", "approve its design"]]);
+  assert.deepEqual(rail.tasks.map((r) => [r.uid, r.right.what]), [["b", "land it"]], "its landings waiting on you");
+  assert.deepEqual(rail.designs.map((r) => [r.uid, r.right.what]), [["c", "approve its design"]], "its designs waiting on you, split out for Read & decide");
   assert.deepEqual(rail.failures.map((v) => v.id), ["exec-9", "exec-6"], "unseen failures, newest first, once each");
-  assert.equal(rail.count, 6);
+  assert.equal(rail.count, 6, "the count is unchanged by the split: the header and the badges read the same number");
   const quiet = w.railOf({ session: S, open: [], ended: [], unseen: () => false, card: { agents: [MAIN], holds: [hold("a")] } });
-  assert.deepEqual([quiet.requests, quiet.tasks, quiet.failures, quiet.count], [[], [], [], 0]);
+  assert.deepEqual([quiet.requests, quiet.tasks, quiet.designs, quiet.failures, quiet.count], [[], [], [], [], 0]);
   assert.equal(w.railOf({ session: S, open, ended: [], unseen: () => false, card: undefined }).tasks.length, 0, "no card yet: no tasks");
 });
 
@@ -414,17 +416,72 @@ test("a pending landing sits in the rail's landings, and neither the rail's coun
 });
 
 test("the sub-tab row's badges, only where something waits: the rail's count on Terminal, waiting tasks on Work, a dot on History", () => {
-  const rail = { requests: [{}], tasks: [{}], failures: [{}], count: 3 };
+  const rail = { requests: [{}], tasks: [{}], designs: [{}], failures: [{}], count: 4 };
   assert.deepEqual(w.subTabBadges(rail), {
-    terminal: { kind: "count", n: 3, alert: true },
-    work: { kind: "count", n: 1, alert: true },
+    terminal: { kind: "count", n: 4, alert: true },
+    work: { kind: "count", n: 2, alert: true },
     history: { kind: "dot" },
-  });
-  assert.deepEqual(w.subTabBadges({ requests: [], tasks: [], failures: [], count: 0 }), {}, "work merely in flight is not news");
+  }, "Work counts its landings and its designs waiting on you, as before the rail split them");
+  assert.deepEqual(w.subTabBadges({ requests: [], tasks: [], designs: [], failures: [], count: 0 }), {}, "work merely in flight is not news");
+});
+
+test("the rail's switch: Run requests when both positions hold something, Read & decide when only designs wait, the picked one when set", () => {
+  const rail = (over = {}) => ({ requests: [], tasks: [], designs: [], failures: [], ...over });
+  const wd = (uid) => ({ task: { uid } });
+  const both = w.railSwitch({ rail: rail({ requests: [{}] }), waiting: [wd("d")], elsewhere: [], picked: undefined });
+  assert.deepEqual(both, { shown: "requests", requestsCount: 1, decideCount: 1 }, "a session blocked on a run request cannot move");
+  assert.equal(w.railSwitch({ rail: rail(), waiting: [wd("d")], elsewhere: [], picked: undefined }).shown, "decide", "only designs wait");
+  assert.equal(w.railSwitch({ rail: rail(), waiting: [], elsewhere: [], picked: undefined }).shown, "requests", "nothing waits: Run requests");
+  assert.equal(w.railSwitch({ rail: rail({ requests: [{}] }), waiting: [wd("d")], elsewhere: [], picked: "decide" }).shown, "decide", "the picked position wins");
+  assert.equal(w.railSwitch({ rail: rail(), waiting: [wd("d")], elsewhere: [], picked: "requests" }).shown, "requests", "even over an empty one");
+  const counted = w.railSwitch({ rail: rail({ requests: [{}], tasks: [{}], failures: [{}] }), waiting: [], elsewhere: [{}, {}], picked: undefined });
+  assert.equal(counted.requestsCount, 5, "this session's requests, landings and failures, and the requests in other sessions");
+  assert.equal(w.railSwitch({ rail: rail(), waiting: [], elsewhere: [{}], picked: undefined }).shown, "requests", "a request in another session is under Run requests");
+});
+
+test("Read & decide counts a design held here and listed by workflow.waiting once", () => {
+  const held = { uid: "d1", title: "Held", hold: hold("d1", { phase: "design_review" }) };
+  const sw = w.railSwitch({ rail: { requests: [], tasks: [], designs: [held], failures: [] }, waiting: [{ task: { uid: "d1" } }, { task: { uid: "d2" } }], elsewhere: [], picked: undefined });
+  assert.equal(sw.decideCount, 2);
+});
+
+test("the switch's position, per window: none on a session not visited, kept once opened, and a pick moves every visited session", () => {
+  let at = new Map();
+  assert.equal(w.railPicked(at, "a"), undefined, "not visited: it opens where something waits");
+  at = w.railOpened(at, "a", "decide");
+  assert.equal(w.railPicked(at, "a"), "decide", "kept: a request arriving only moves a count");
+  assert.equal(w.railOpened(at, "a", "requests"), at, "a second opening does not move it");
+  at = w.railOpened(at, "b", "requests");
+  at = w.railPickedIn(at, "b", "decide");
+  assert.deepEqual([w.railPicked(at, "a"), w.railPicked(at, "b")], ["decide", "decide"], "the one last picked, wherever you go");
+  assert.equal(w.railPicked(at, "c"), undefined, "a pick does not decide a session not yet visited");
+  const one = w.railPickedIn(new Map(), "c", "requests");
+  assert.deepEqual([...one], [["c", "requests"]]);
+});
+
+test("Read & decide's rows: this session's first, then newest submission first, each design once", () => {
+  const S = "s";
+  const held = { uid: "h1", title: "Held here", hold: hold("h1", { phase: "design_review", operator_only: ["security"] }) };
+  const heldListed = { uid: "h2", title: "Held and listed", hold: hold("h2", { phase: "design_review" }) };
+  const wd = (uid, at, session, over = {}) => ({ task: { uid, title: `T ${uid}` }, repo: "jkb", submitted_at: at, submitted_by: "x", session, operator_only: [], ...over });
+  const waiting = [
+    wd("o1", "2027-01-02T10:00:00Z", "other"),
+    wd("n1", "2027-01-02T09:00:00Z", null),
+    wd("h2", "2027-01-01T08:00:00Z", "other", { repo: "site" }),
+    wd("m1", "2027-01-02T07:00:00Z", S),
+    wd("o2", "2027-01-02T11:00:00Z", "other"),
+  ];
+  const rows = w.decideRows([held, heldListed], waiting, S);
+  assert.deepEqual(rows.map((r) => r.task.uid), ["m1", "h2", "h1", "o2", "o1", "n1"]);
+  assert.deepEqual(rows.map((r) => r.here), [true, true, true, false, false, false]);
+  const h2 = rows.find((r) => r.task.uid === "h2");
+  assert.deepEqual([h2.repo, h2.session, h2.submitted_at], ["site", "other", "2027-01-01T08:00:00Z"], "a held design workflow.waiting names takes its facts from there");
+  const h1 = rows.find((r) => r.task.uid === "h1");
+  assert.deepEqual([h1.submitted_at, h1.session, h1.operator_only], [null, S, ["security"]], "held only: the card's facts");
 });
 
 test("Decisions counts the approvals you have not seen, alert-coloured; Settings carries a dot while its draft is dirty; Agents nothing", () => {
-  const quiet = { requests: [], tasks: [], failures: [], count: 0 };
+  const quiet = { requests: [], tasks: [], designs: [], failures: [], count: 0 };
   assert.deepEqual(w.subTabBadges(quiet, { approvedUnseen: 2, settingsDirty: true }), {
     decisions: { kind: "count", n: 2, alert: true },
     settings: { kind: "dot" },
@@ -543,7 +600,7 @@ test("the rail keeps its width when empty: the body's columns are the stage and 
   // The rail is drawn for every state — no session, an empty rail — so the column never collapses.
   assert.match(tab, /<aside className="needs-rail" aria-label="Needs you" inert=\{covered\}>\s*\{row === undefined \|\| rail === undefined \? \(\s*<p className="muted rail-empty">No pending requests<\/p>/);
   const pane = read("executions", "RequestsPane.tsx");
-  assert.match(pane, /rail\.count === 0 && <p className="muted rail-empty">No pending requests<\/p>/);
+  assert.match(pane, /own === 0 && <p className="muted rail-empty">No pending requests<\/p>/);
 });
 
 test("a jump into a session's task goes through navigation.ts and opens the Work sub-tab; a run opens its output", () => {

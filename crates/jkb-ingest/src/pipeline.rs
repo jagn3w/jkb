@@ -434,7 +434,7 @@ impl Pipeline {
                   WHERE ({pending})
                      OR (i.kind = '{KIND_DOCUMENT}' AND i.content IS NOT NULL AND ({rule}))",
                 pending = jkb_index::pending_predicate(conn, &vector, "i")?,
-                rule = document_rule("i"),
+                rule = document_rule("i", &vector),
                 rechunk = needs_rechunk_sql("i"),
             );
             let mut stmt = conn.prepare_cached(&sql)?;
@@ -617,7 +617,7 @@ impl Pipeline {
     /// ([`needs_rechunk`]). Returns whether it did.
     ///
     /// One write transaction with no model call: the old chunk items are removed (and their
-    /// vectors with them, by the GC trigger and `vector_sources`' cascade), new ones are cut from
+    /// vectors with them, by the GC trigger and `vector_provenance`'s cascade), new ones are cut from
     /// the current text, and `chunked_rev` is set beside them. Read and cut inside the transaction,
     /// so no edit can land between the text read and the rev recorded for it.
     ///
@@ -722,23 +722,29 @@ fn is_blank(text: &str) -> bool {
     text.trim().is_empty()
 }
 
-/// The SQL condition under which document `alias` must be re-derived even if its own vector's
-/// provenance matches: its chunks were cut from an earlier revision of its text, or a chunk's
-/// vector was written after its own (`vector_sources.seq`), so its centroid predates it.
+/// The SQL condition under which document `alias` must be re-derived from `vector`'s table even if
+/// its own vector's provenance matches: its chunks were cut from an earlier revision of its text,
+/// or a chunk's vector in that table was written after its own there (`vector_provenance.seq`), so
+/// its centroid predates it.
+///
+/// Both `seq`s are read from the one table the centroid is taken in: a chunk embedded by another
+/// model, into another table, says nothing about this table's centroid.
 ///
 /// [`jkb_index::pending_predicate`] covers the document's own row; this is the rule a document
 /// adds because its vector derives from its chunks rather than its text. `alias` is one of this
-/// crate's identifiers, never input.
-fn document_rule(alias: &str) -> String {
+/// crate's identifiers and the table name is the indexer's own, never input.
+fn document_rule(alias: &str, vector: &VectorIndexer) -> String {
     format!(
         "({rechunk})
          OR EXISTS (SELECT 1 FROM edges e
                       JOIN items c ON c.id = e.src_item_id AND c.kind = 'chunk'
-                      JOIN vector_sources cs ON cs.item_id = c.id
+                      JOIN vector_provenance cs ON cs.item_id = c.id AND cs.table_name = '{table}'
                      WHERE e.dst_item_id = {alias}.id AND e.type = 'derived_from'
-                       AND cs.seq > (SELECT ds.seq FROM vector_sources ds
-                                      WHERE ds.item_id = {alias}.id))",
+                       AND cs.seq > (SELECT ds.seq FROM vector_provenance ds
+                                      WHERE ds.item_id = {alias}.id
+                                        AND ds.table_name = '{table}'))",
         rechunk = needs_rechunk_sql(alias),
+        table = vector.table_name(),
     )
 }
 
@@ -826,7 +832,7 @@ fn derivation(conn: &Connection, vector: &VectorIndexer, document: ItemId) -> Re
         "SELECT d.content, d.content_rev, ({pending}) OR ({rule})
            FROM items d WHERE d.id = ?1",
         pending = jkb_index::pending_predicate(conn, vector, "d")?,
-        rule = document_rule("d"),
+        rule = document_rule("d", vector),
     );
     let row: Option<(Option<String>, i64, bool)> = conn
         .prepare_cached(&sql)?
@@ -1075,27 +1081,34 @@ fn document_id(conn: &Connection, hash: &str) -> Result<ItemId> {
     Ok(ItemId::new(id))
 }
 
-/// The `GLOB` pattern matching every chunk uid of `hash` (`b3:<hash>:<idx>`); bind it to
-/// `uid GLOB ?`.
+/// The uid range holding every chunk uid of `hash` (`b3:<hash>:<idx>`); bind it to
+/// `uid >= ? AND uid < ?`.
 ///
-/// `hash` is blake3 hex today (`blob::hash_bytes` or [`text_address`]), which holds no `GLOB`
-/// metacharacter, so the escape is a no-op for every value ingest produces. It is escaped anyway,
-/// through the same [`jkb_core::sql::prefix_glob`] every other prefix match uses, so that safety
-/// is a property of this one function rather than of what each caller happens to pass, and these
-/// sites read like their siblings instead of like the unescaped patterns that were bugs.
-fn chunk_uid_glob(hash: &str) -> String {
-    jkb_core::sql::prefix_glob(&format!("b3:{hash}"), ':')
+/// A range, not `uid GLOB ?`: a bound `GLOB` pattern plans as a scan of every item, where the range
+/// is a search of the uid index. It is [`jkb_core::sql::prefix_range`], the bounds of exactly what
+/// [`jkb_core::sql::prefix_glob`] matches on the case-exact uid column, so `hash` is taken
+/// literally: a `?` or `*` in it is a character, not a wildcard, and its case is not folded.
+fn chunk_uid_range(hash: &str) -> (String, String) {
+    jkb_core::sql::prefix_range(&format!("b3:{hash}"), ':')
 }
+
+/// [`surviving_fragments`]'s statement: the document (`?1`) and its chunks, newest first. Two
+/// searches of the uid index, never a scan.
+const SURVIVING_FRAGMENTS_SQL: &str =
+    "SELECT id FROM items WHERE uid = ?1 OR (uid >= ?2 AND uid < ?3) ORDER BY id DESC";
+
+/// [`count_chunks`]'s statement: how many items are chunks of one ingestion ([`chunk_uid_range`]).
+/// A search of the uid index.
+const COUNT_CHUNKS_SQL: &str = "SELECT count(*) FROM items WHERE uid >= ?1 AND uid < ?2";
 
 /// Items left over from a previous ingestion of `hash` — its chunks, and the document if it
 /// is somehow still there — so a re-capture can start from nothing.
 fn surviving_fragments(conn: &Connection, hash: &str) -> Result<Vec<ItemId>> {
-    let mut stmt =
-        conn.prepare_cached("SELECT id FROM items WHERE uid = ?1 OR uid GLOB ?2 ORDER BY id DESC")?;
-    let rows = stmt.query_map(
-        rusqlite::params![format!("b3:{hash}"), chunk_uid_glob(hash)],
-        |r| r.get::<_, i64>(0),
-    )?;
+    let (lo, hi) = chunk_uid_range(hash);
+    let mut stmt = conn.prepare_cached(SURVIVING_FRAGMENTS_SQL)?;
+    let rows = stmt.query_map(rusqlite::params![format!("b3:{hash}"), lo, hi], |r| {
+        r.get::<_, i64>(0)
+    })?;
     Ok(rows
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
@@ -1105,9 +1118,10 @@ fn surviving_fragments(conn: &Connection, hash: &str) -> Result<Vec<ItemId>> {
 
 /// The number of chunk items for `hash` (uid `b3:<hash>:<idx>`).
 fn count_chunks(conn: &Connection, hash: &str) -> Result<usize> {
+    let (lo, hi) = chunk_uid_range(hash);
     let n: i64 = conn
-        .prepare_cached("SELECT count(*) FROM items WHERE uid GLOB ?1")?
-        .query_row([chunk_uid_glob(hash)], |r| r.get(0))?;
+        .prepare_cached(COUNT_CHUNKS_SQL)?
+        .query_row(rusqlite::params![lo, hi], |r| r.get(0))?;
     Ok(usize::try_from(n).unwrap_or(0))
 }
 
@@ -1126,7 +1140,7 @@ mod tests {
     }
 
     /// A chunk-uid prefix match takes `hash` literally. Ingest only ever passes blake3 hex, so
-    /// this pins the property of [`chunk_uid_glob`] rather than a reachable input: a `?` in
+    /// this pins the property of [`chunk_uid_range`] rather than a reachable input: a `?` in
     /// `hash` must not act as a one-character wildcard, nor its case fold, and pull in a sibling
     /// document's chunks, which would let a re-capture delete them and a resume embed them as its
     /// own.
@@ -1153,5 +1167,118 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// [`SURVIVING_FRAGMENTS_SQL`] and [`COUNT_CHUNKS_SQL`] as they were: a bound `GLOB` pattern.
+    const OLD_SURVIVING_FRAGMENTS_SQL: &str =
+        "SELECT id FROM items WHERE uid = ?1 OR uid GLOB ?2 ORDER BY id DESC";
+    const OLD_COUNT_CHUNKS_SQL: &str = "SELECT count(*) FROM items WHERE uid GLOB ?1";
+
+    fn plan_of(conn: &Connection, sql: &str) -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let nulls = std::iter::repeat_n(rusqlite::types::Null, stmt.parameter_count());
+        stmt.query_map(rusqlite::params_from_iter(nulls), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// **The plan pin**: both chunk reads search the uid index, where the `GLOB` text they replace
+    /// scanned every item (the plan audit's finding, allowed until now as a baseline).
+    #[test]
+    fn the_chunk_reads_search_the_uid_index() {
+        let db = Db::open_in_memory().unwrap();
+        db.read(|conn| {
+            for sql in [SURVIVING_FRAGMENTS_SQL, COUNT_CHUNKS_SQL] {
+                let plan = plan_of(conn, sql);
+                assert!(
+                    plan.iter()
+                        .all(|l| !l.starts_with("SCAN") && !l.contains("SCAN items")),
+                    "{sql}: {plan:#?}"
+                );
+                assert!(
+                    plan.iter().any(|l| l
+                        .contains("SEARCH items USING COVERING INDEX sqlite_autoindex_items_1")
+                        || l.contains("SEARCH items USING INDEX sqlite_autoindex_items_1")),
+                    "{sql}: {plan:#?}"
+                );
+            }
+            for sql in [OLD_SURVIVING_FRAGMENTS_SQL, OLD_COUNT_CHUNKS_SQL] {
+                let plan = plan_of(conn, sql);
+                assert!(
+                    plan.iter().any(|l| l.starts_with("SCAN items")),
+                    "the old text scanned: {sql}: {plan:#?}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// **The range answers what the `GLOB` answered**: over uids that share a prefix, differ only in
+    /// case, stop at the separator, run past it into the next character, or hold every `GLOB`
+    /// metacharacter, both reads find exactly the items, in the order, the old text found.
+    #[test]
+    fn the_chunk_reads_answer_as_the_glob_did_on_mixed_uids() {
+        let hashes = ["abc", "a?c", "a*", "a[b]c", "ab", "ABC", "\u{e9}t\u{e9}"];
+        let db = Db::open_in_memory().unwrap();
+        db.write_txn("t", move |conn, meta| {
+            for h in hashes {
+                for uid in [
+                    format!("b3:{h}"),
+                    format!("b3:{h}:0"),
+                    format!("b3:{h}:12"),
+                    format!("b3:{h}:"),
+                    format!("b3:{h};0"),
+                    format!("b3:{h}0:0"),
+                    format!("b3:{h}::0"),
+                    format!("B3:{h}:0"),
+                ] {
+                    item::upsert(conn, meta, &note(&uid, "x"))?;
+                }
+            }
+            item::upsert(conn, meta, &note("b3:a", "x"))?;
+            item::upsert(conn, meta, &note("b3:", "x"))?;
+            Ok(())
+        })
+        .unwrap();
+        // The reference reads scan, by design: the suite audit allows this label's scans.
+        let (old, _) = jkb_core::activity::labelled("test.table_dump", || {
+            db.read(move |conn| {
+                let mut out = Vec::new();
+                for h in hashes {
+                    let glob = jkb_core::sql::prefix_glob(&format!("b3:{h}"), ':');
+                    let ids: Vec<i64> = conn
+                        .prepare(OLD_SURVIVING_FRAGMENTS_SQL)?
+                        .query_map(rusqlite::params![format!("b3:{h}"), glob], |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    let n: i64 = conn
+                        .prepare(OLD_COUNT_CHUNKS_SQL)?
+                        .query_row([glob], |r| r.get(0))?;
+                    out.push((ids, usize::try_from(n).unwrap()));
+                }
+                Ok(out)
+            })
+            .unwrap()
+        });
+        let new = db
+            .read(move |conn| {
+                let mut out = Vec::new();
+                for h in hashes {
+                    let ids = surviving_fragments(conn, h)
+                        .unwrap()
+                        .into_iter()
+                        .map(ItemId::get)
+                        .collect();
+                    out.push((ids, count_chunks(conn, h).unwrap()));
+                }
+                Ok(out)
+            })
+            .unwrap();
+        assert_eq!(new, old);
+        assert!(
+            new.iter().all(|(ids, n)| ids.len() == 5 && *n == 4),
+            "each hash's document and its four chunks: {new:?}"
+        );
     }
 }

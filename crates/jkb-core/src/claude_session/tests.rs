@@ -422,6 +422,85 @@ fn rows_sharing_a_seen_at_across_the_cut_are_each_listed_once_in_order() {
     }
 }
 
+/// The registry's table, for the listing tests' own reads and plan checks.
+const REGISTRY: &str = "claude_sessions"; // harness-leak: the registry table the listing reads
+
+/// **A first page is the live rows or every row, in the listing's order, whatever their `seen_at`**,
+/// down to rows seen at the extremes of `i64`. Checked against an unbounded reference read of a
+/// registry of live and ended rows, in both orders.
+#[test]
+fn a_first_page_lists_every_row_its_order_names_and_nothing_else() {
+    let db = Db::open_in_memory().unwrap();
+    db.write_txn("t", |c, _| {
+        for i in 0..40_i64 {
+            let ended = i % 3 == 1;
+            let seen = match i {
+                0 | 1 => i64::MIN,
+                2 | 3 => i64::MAX,
+                _ => T0 + (i * 13) % 7,
+            };
+            c.execute(
+                &format!(
+                    "INSERT INTO {REGISTRY} (session, pid, instance, cwd, seen_at, ended_at, \
+                     end_reason) VALUES (?1, ?2, 'h', '', ?3, ?4, ?5)"
+                ),
+                rusqlite::params![
+                    format!("s{:02}", (i * 17) % 40),
+                    (i % 2).to_string(),
+                    seen,
+                    ended.then_some(T0),
+                    ended.then_some("other"),
+                ],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    for all in [false, true] {
+        let page = db.read(move |c| list(c, all, None)).unwrap();
+        assert_eq!(page.next, None, "all={all}");
+        let got: Vec<(i64, String, String, bool)> = page
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    r.seen_at,
+                    r.session.clone(),
+                    r.pid.clone(),
+                    r.ended_at.is_none(),
+                )
+            })
+            .collect();
+        // Whole by design: the suite audit allows this label's scans (`plan_audit::suite`).
+        let mut want: Vec<(i64, String, String, bool)> =
+            crate::activity::labelled(crate::plan_audit::suite::TABLE_DUMP, || {
+                db.read(move |c| {
+                    let filter = if all { "1" } else { "ended_at IS NULL" };
+                    let rows = c
+                        .prepare(&format!(
+                            "SELECT seen_at, session, pid, ended_at IS NULL FROM {REGISTRY} \
+                             WHERE {filter}"
+                        ))?
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    Ok(rows)
+                })
+                .unwrap()
+            })
+            .0;
+        want.sort();
+        if all {
+            want.reverse();
+        }
+        assert_eq!(want.len(), if all { 40 } else { 27 }, "all={all}");
+        assert!(
+            want.iter().any(|w| w.0 == i64::MIN) && want.iter().any(|w| w.0 == i64::MAX),
+            "the extremes are listed, all={all}"
+        );
+        assert_eq!(got, want, "all={all}");
+    }
+}
+
 /// The texts [`list`] runs, through the one fn that composes them.
 fn listing_texts() -> Vec<((bool, bool), String)> {
     [(false, false), (false, true), (true, false), (true, true)]
@@ -430,17 +509,19 @@ fn listing_texts() -> Vec<((bool, bool), String)> {
         .collect()
 }
 
-/// **Every listing page is a range seek on an index, with no sort**: before the indexes every page read
-/// and sorted the whole registry on the writer, which held it 0.4-8.3 s under load. Runs the exact
-/// texts `list` runs, so an edit to the statement that loses the index (an `OR` escape, a changed
-/// filter) fails here.
+/// **Every listing page reads an index in order, with no sort, and is bounded**: before the indexes
+/// every page read and sorted the whole registry on the writer, which held it 0.4-8.3 s under load. A
+/// resumed page is a range seek from its cursor; a first page is an index walk its `LIMIT` stops.
+/// Runs the exact texts `list` runs, so an edit to the statement that loses the index (an `OR` escape,
+/// a changed filter) or drops a first page's `LIMIT` fails here.
 #[test]
 fn every_listing_page_seeks_an_index_and_never_sorts() {
     let db = Db::open_in_memory().unwrap();
     for ((all, resumed), sql) in listing_texts() {
+        let text = sql.clone();
         let plan: Vec<String> = db
             .read(move |c| {
-                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {text}"))?;
                 // The plan does not depend on the values, only on the text.
                 let nulls = vec![rusqlite::types::Null; stmt.parameter_count()];
                 let rows = stmt
@@ -461,9 +542,23 @@ fn every_listing_page_seeks_an_index_and_never_sorts() {
         );
         if resumed {
             assert!(
-                plan.iter().any(|d| d.starts_with("SEARCH claude_sessions")
-                    && d.contains(&format!("USING INDEX {index} ("))),
+                plan.iter()
+                    .any(|d| d.starts_with(&format!("SEARCH {REGISTRY}"))
+                        && d.contains(&format!("USING INDEX {index} ("))),
                 "a resumed page must seek its cursor, all={all}: {plan:#?}"
+            );
+        } else {
+            // A first page walks the index from its start, which the suite audit allows
+            // (`plan_audit::suite`) because its `LIMIT` stops the walk: drop the `LIMIT` and the
+            // page reads the whole registry, so the `LIMIT` is pinned here.
+            assert!(
+                sql.ends_with(" LIMIT ?1"),
+                "a first page must be bounded by its LIMIT, all={all}: {sql}"
+            );
+            assert_eq!(
+                plan,
+                [format!("SCAN {REGISTRY} USING INDEX {index}")],
+                "a first page walks {index} in order and nothing else, all={all}"
             );
         }
         assert!(

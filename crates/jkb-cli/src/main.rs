@@ -55,6 +55,9 @@ mod staging;
 mod staging_ready;
 mod stop;
 mod task_cli;
+// The bash the shell-oracle tests run in, shared by `rbac_cli` and `worktree_ops`.
+#[cfg(test)]
+mod test_bash;
 mod timeline_cli;
 mod trace_cli;
 mod transcripts;
@@ -700,8 +703,9 @@ enum TimelineCmd {
 #[derive(Subcommand)]
 enum SessionCmd {
     /// Show a session's landing gate, or (the operator) set it: `local` runs the full gate on every
-    /// landing (the default); `ci` runs the fast gate locally and leaves the full set to CI when the
-    /// staging branch is pushed. A fast landing onto a staging branch whose CI is red is refused.
+    /// landing (the default); `ci` runs the fast gate locally, or none when the head carries a
+    /// recorded, passing fast-tier run, and leaves the full set to CI when the staging branch is
+    /// pushed. Every landing but a full one onto a staging branch whose CI is red is refused.
     Gate {
         /// The Claude Code session id; omitted, a session's own call reads its own gate.
         #[arg(long)]
@@ -852,6 +856,18 @@ enum DesignCmd {
         #[arg(long)]
         off: bool,
     },
+    /// Grant a task a record edit of one design: the task's designer may then write that design,
+    /// replacing its approved words as pending changes the span's reviewer settles. Only a caller
+    /// held to no task may grant (the coordinator's session or the operator), and only within one
+    /// repository. It also tags the task `record=<design>`; the tag alone confers nothing. `jkb
+    /// undo` takes a grant back.
+    GrantRecord {
+        /// The design that holds the passage (nested or not): exactly this design is granted.
+        design: String,
+        /// The task to grant it to.
+        #[arg(long)]
+        task: String,
+    },
     /// Record files a design was made from, each with the blake3 of its content now (D55.5).
     Source {
         /// The design.
@@ -932,7 +948,9 @@ enum DesignCmd {
         /// changed since: an approval is of the words you read, never of the latest.
         #[arg(long)]
         base: String,
-        /// Approve this one change: its handle, as `jkb design cat` printed it under `changes:`.
+        /// Approve this one change: its handle, as `jkb design cat` printed it under `changes:` —
+        /// new text's (`new.<client>.<clock>`) included, which gives the text a span naming you as
+        /// its reviewer.
         #[arg(long, conflicts_with = "find")]
         change: Option<String>,
         /// Approve exactly these words of the design (the operator's alone): the span that is
@@ -1535,9 +1553,12 @@ enum StagingCmd {
         /// Print the landing's id and return at once; the session is told the result when it ends.
         #[arg(long)]
         no_wait: bool,
-        /// The gate to run: `full` (always allowed) or `fast` (only for a session whose landing gate
-        /// is `ci`, or the operator). Default: the session's landing gate decides.
-        #[arg(long, value_parser = ["fast", "full"])]
+        /// The gate to run: `full` (always allowed), `fast` (only for a session whose landing gate
+        /// is `ci`, or the operator), or `recorded` (as `fast`, and only when the head carries a
+        /// recorded, passing fast-tier run: no gate runs). Default: the session's landing gate
+        /// decides, and a `ci` session's landing is `recorded` when such a run exists, `fast`
+        /// otherwise.
+        #[arg(long, value_parser = ["fast", "full", "recorded"])]
         gate: Option<String>,
     },
     /// Whether a staging branch, as the forge has it, contains the repository's default branch as
@@ -2050,7 +2071,8 @@ enum TaskCmd {
     },
     /// Start work: claim the task and record the branch and repo it is being done on, so
     /// `jkb task close-merged` can close it once that branch lands. Both default from the
-    /// git repo in the current directory.
+    /// git repo in the current directory. Starting a swarm group's lead (`swarm-lead=`) starts
+    /// every unfinished task of the group with the same owner and branch, or nothing.
     Start {
         /// The task uid.
         uid: String,
@@ -2192,6 +2214,9 @@ enum TaskCmd {
     /// `observed_landed` and not `land`, whose guard asks whether jkb *may perform* a graft that
     /// here has already happened. Run by hand for work that did not land, it records a falsehood,
     /// so it is the merge queue's verb rather than a general one.
+    ///
+    /// A task on the branch that was never started, or was abandoned, has no landing recorded:
+    /// it is named on stderr, and the verb exits non-zero after recording the rest.
     Landed {
         /// The branch that was grafted.
         branch: String,
@@ -3837,7 +3862,7 @@ pub(crate) fn cmd_task_landed(
 
     let mut recorded = Vec::new();
     let mut not_closed = Vec::new();
-    let mut refused = 0;
+    let mut refused = Vec::new();
     let mut already = Vec::new();
     for uid in &uids {
         // `task.landed` states `landed_elsewhere` — the merge queue performed and gated the graft
@@ -3860,7 +3885,7 @@ pub(crate) fn cmd_task_landed(
             session_cli::Verdict::Held(why) => not_closed.push((uid.clone(), why)),
             session_cli::Verdict::Already => already.push(uid.clone()),
             session_cli::Verdict::Refused(why) => {
-                refused += 1;
+                refused.push(uid.clone());
                 not_closed.push((uid.clone(), why));
             }
         }
@@ -3902,8 +3927,43 @@ pub(crate) fn cmd_task_landed(
     // nothing at all, and is a failure to say so, not `recorded:` over nothing (review round 5). A
     // guard's refusal still recorded the landing, so a branch of held parents is not this.
     anyhow::ensure!(
-        refused < uids.len(),
+        refused.len() < uids.len(),
         "nothing on {branch} was recorded as landed on {onto}: every one of its tasks was refused (the reasons are above)"
+    );
+    fail_on_unrecorded(kb, &not_closed, &refused, branch, onto)
+}
+
+/// Fail `jkb task landed` for every held task (`not_closed` but not `refused`, which has its own
+/// failure above) still `open` after its answer: nothing at all was
+/// recorded for it. The lifecycle defines no landing from `open`, so `transition::observed` wrote no
+/// row — a task on this branch that was never started (an ad-hoc group's non-lead, twice on
+/// 2027-01-01) or was abandoned, which the queue's caller would otherwise believe landed. Asked after
+/// the others are recorded; a held parent (its refused row is in its history) is not this.
+fn fail_on_unrecorded(
+    kb: &session_cli::Kb<'_>,
+    not_closed: &[(String, String)],
+    refused: &[String],
+    branch: &str,
+    onto: &str,
+) -> Result<()> {
+    let mut unrecorded = Vec::new();
+    for (uid, _) in not_closed.iter().filter(|(uid, _)| !refused.contains(uid)) {
+        if kb.facts(uid)?.status == "open" {
+            unrecorded.push(uid.as_str());
+        }
+    }
+    for uid in &unrecorded {
+        eprintln!(
+            "{uid} not recorded: it carries branch={branch} but was never started (or was \
+             abandoned), so this landing does not speak for it. If its work is on {branch}, start \
+             it (`jkb task start {uid} --branch {branch} --onto {onto}`) and run this again; \
+             otherwise remove its branch= tag"
+        );
+    }
+    anyhow::ensure!(
+        unrecorded.is_empty(),
+        "{} task(s) on {branch} recorded nothing; see above",
+        unrecorded.len()
     );
     Ok(())
 }
@@ -3956,9 +4016,10 @@ fn check_landing(
     if let Some(why) = refusal {
         anyhow::bail!("{branch} may not land on {onto}: {why}");
     }
-    // A fast landing onto a staging branch CI found red is paused: its own exit status, so the merge
-    // queue tells it apart from an unapproved head. A full landing (the fix) is never refused here.
-    if pending && gate == Some(jkb_types::Gate::Fast) {
+    // A landing that runs less than the full gate onto a staging branch CI found red is paused: its
+    // own exit status, so the merge queue tells it apart from an unapproved head. A full landing (the
+    // fix) is never refused here, nor one that names no tier (the queue always names one).
+    if pending && gate.is_some_and(|g| g != jkb_types::Gate::Full) {
         let state = match kb.call(jkb_api::Request::StagingCiState {
             repo: repo.to_owned(),
             branch: onto.to_owned(),
@@ -5670,6 +5731,9 @@ fn report_reap(
                 "kept_branches": r.kept_branches.iter()
                     .map(|(uid, why)| serde_json::json!({ "uid": uid, "reason": why }))
                     .collect::<Vec<_>>(),
+                "registrations_kept": r.registrations_kept.iter()
+                    .map(|(uid, remedy)| serde_json::json!({ "uid": uid, "remedy": remedy }))
+                    .collect::<Vec<_>>(),
                                 "skipped": r.skipped.as_ref().map(|h| serde_json::json!({
                     "lock": jkb_api::removals::SWEEP_LEASE,
                     "holder": h.holder,
@@ -5709,6 +5773,11 @@ fn report_reap(
     // rather than with the holds: the tree DID move, and only the branch survives.
     for (uid, why) in &r.kept_branches {
         println!("kept branch for {uid}: {why}");
+    }
+    // A registration git still holds for a checkout that did go: the tree moved, and only the
+    // registration (and the branch it pins) is left, with the host command that drops it.
+    for (uid, sentence) in &r.registrations_kept {
+        println!("registration kept for {uid}: {sentence}");
     }
     // Held is the normal state when this is run from the session that owns the worktree, so it
     // says what would move it rather than reading as a failure.
@@ -6719,6 +6788,21 @@ pub(crate) fn manifest_dir() -> std::path::PathBuf {
     )
 }
 
+/// A file of the repository, by its path from the repository root: the one way this crate's tests
+/// read outside its directory. Pass a string literal: `dev-scripts.test.sh` case22 reads every call
+/// and holds `crates/fast-tier-inputs` to them, so the fast tier tests this crate when one changes.
+#[cfg(test)]
+pub(crate) fn repo_file(path: &str) -> std::path::PathBuf {
+    manifest_dir().join("../..").join(path)
+}
+
+/// A directory inside this checkout, to run git in: the crate's own, named so `dev-scripts.test.sh`
+/// case22 can tell it from a read of the repository.
+#[cfg(test)]
+pub(crate) fn git_checkout() -> std::path::PathBuf {
+    manifest_dir()
+}
+
 /// An in-memory database that knows repo `t` — its `repos/t` namespace exists, as a mount of it would
 /// make — for the tests that add tasks homed in `t`.
 #[cfg(test)]
@@ -7025,7 +7109,7 @@ mod tests {
             .collect();
         assert!(verbs.contains(&"why") && verbs.contains(&"pr"), "{verbs:?}");
 
-        let agents = std::fs::read_to_string(crate::manifest_dir().join("../../AGENTS.md"))
+        let agents = std::fs::read_to_string(crate::repo_file("AGENTS.md"))
             .expect("AGENTS.md sits at the repo root");
         // Matched **anywhere on the line**, not at its start. Anchoring it to the start read
         // every one of `GUIDE`'s bare command lines and none of AGENTS.md's, where the same
@@ -7077,7 +7161,7 @@ mod tests {
     /// adding a status fails here rather than shipping a verb an agent never learns about.
     #[test]
     fn both_status_enumerations_name_every_status_the_cli_accepts() {
-        let agents = std::fs::read_to_string(crate::manifest_dir().join("../../AGENTS.md"))
+        let agents = std::fs::read_to_string(crate::repo_file("AGENTS.md"))
             .expect("AGENTS.md sits at the repo root");
         for (surface, text) in [("jkb guide", GUIDE), ("AGENTS.md", agents.as_str())] {
             // Anchored on the verb, not on `--status`: `jkb find --status S` is a different line

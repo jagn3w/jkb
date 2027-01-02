@@ -160,6 +160,27 @@ test("questions is the last open-questions part; decisions is jkb's suffix exact
   assert.deepEqual(d?.lines, [{ kind: "text", text: "none, it moves nothing.", indent: 0 }]);
 });
 
+/**
+ * The decision brief's labels, in order, then the build detail's: jkb's `approvals::BRIEF` and
+ * `approvals::BUILD`, which `submit_design` holds a design the operator decides to.
+ */
+const BRIEF = ["Background:", "Goals and non-goals:", "What changes for you:", "Options considered:", "Risks, security and cost:", "Open questions:"];
+const BUILD = "How it is built:";
+
+test("a briefed design outlines to its brief's parts in order, the questions its own part", () => {
+  const [brief, build] = [BRIEF, BUILD];
+  const text =
+    "Design: Approve: read the config once.\n\n" +
+    brief.map((label) => `${label}\nWhat the part says, in plain words.\n- a point\n\n`).join("") +
+    `${build}\nThe files and the tests.\n\nOperator decisions:\n- flagged: x`;
+  const o = designOutline(text, decisionsOf(text));
+  assert.equal(whole(o), text);
+  assert.equal(headText(o.head), "Approve: read the config once.");
+  assert.deepEqual(headings(o), [...brief, build, "Operator decisions"].map((l) => l.replace(/:$/, "")));
+  assert.equal(o.questions?.heading, "Open questions");
+  assert.ok(o.questions?.source.startsWith("Open questions:\n"));
+});
+
 test("the head line: kept, and its words read; a text without one has an empty head", () => {
   assert.equal(headText("Design: do the thing\n"), "do the thing");
   assert.equal(headText("Design (revised; after a note): the rest\n"), "the rest");

@@ -108,6 +108,7 @@ fn check_landing(l: &Landing) -> Result<()> {
     }
     check_hex("head", &l.head, &[40, 64])?;
     check_hex("script hash", &l.script_blake3, &[64])?;
+    l.validate().map_err(validation)?;
     if l.tasks.is_empty() || l.tasks.len() > MAX_TASKS {
         return Err(validation(format!(
             "a landing records 1 to {MAX_TASKS} tasks; this one names {}",
@@ -158,6 +159,22 @@ impl RunnerSeen {
     }
 }
 
+/// The oldest landing running, if any ([`runner_alive`]). It searches `idx_exec_requests_land_state`
+/// (exec migration V4), whose predicate `kind = 'land'` it repeats, in id order.
+pub(crate) const RUNNING_SQL: &str =
+    "SELECT id FROM exec_requests WHERE kind = 'land' AND state = 'running' ORDER BY id LIMIT 1";
+
+/// The pending landings, oldest first, at most `?1` ([`due`], every land runner poll). It searches
+/// `idx_exec_requests_land_state`, as [`RUNNING_SQL`] does: with none pending, it reads nothing.
+pub(crate) const PENDING_SQL: &str =
+    "SELECT id FROM exec_requests WHERE kind = 'land' AND state = 'pending' ORDER BY id LIMIT ?1";
+
+/// The landings running on a runner named with the prefix `?1` ([`recover`]): a search of
+/// `idx_exec_requests_land_state`'s running landings, each runner checked on its row.
+pub(crate) const RECOVER_SQL: &str =
+    "SELECT id FROM exec_requests WHERE kind = 'land' AND state = 'running' \
+       AND substr(runner, 1, length(?1)) = ?1 ORDER BY id";
+
 /// Whether a land runner is alive at `now`: one polled within [`RUNNER_LIVE_MS`] (the latest poll of
 /// any host), or a landing is running. A runner checks in while it runs a landing, whose gate can take
 /// up to [`MAX_TIMEOUT_MS`]; a running landing counts too, for an older runner binary that does not and
@@ -181,10 +198,7 @@ pub fn runner_alive(conn: &Connection, now: i64) -> Result<RunnerSeen> {
         }
     }
     let running: Option<i64> = conn
-        .prepare_cached(
-            "SELECT id FROM exec_requests WHERE kind = 'land' AND state = 'running' \
-             ORDER BY id LIMIT 1",
-        )?
+        .prepare_cached(RUNNING_SQL)?
         .query_row([], |r| r.get(0))
         .optional()?;
     Ok(match (running, latest) {
@@ -353,10 +367,7 @@ pub fn due(
     settle(conn, meta, now)?;
     let max = i64::try_from(max).unwrap_or(i64::MAX);
     Ok(conn
-        .prepare_cached(
-            "SELECT id FROM exec_requests WHERE kind = 'land' AND state = 'pending' \
-             ORDER BY id LIMIT ?1",
-        )?
+        .prepare_cached(PENDING_SQL)?
         .query_map([max], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
@@ -377,10 +388,7 @@ pub fn recover(conn: &Connection, meta: &WriteMeta, host: &str, now: i64) -> Res
     settle(conn, meta, now)?;
     let pattern = format!("{RUNNER_PREFIX}{host}#");
     let ids: Vec<i64> = conn
-        .prepare_cached(
-            "SELECT id FROM exec_requests WHERE kind = 'land' AND state = 'running' \
-               AND substr(runner, 1, length(?1)) = ?1 ORDER BY id",
-        )?
+        .prepare_cached(RECOVER_SQL)?
         .query_map([&pattern], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut out = Vec::new();

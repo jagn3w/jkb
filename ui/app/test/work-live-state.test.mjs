@@ -341,7 +341,8 @@ test("the page numbers ready work with reasons, links what a row holds up, opens
   assert.match(html, /class="explained explained-mark task-lag"/, "the lagged row's mark");
   // Each new term is an explanation, never bare text.
   for (const k of ["position", "landingReason(", "holdsUp", "waitsLink", "time(", "lag(", "adopted(", "inTrunk(", "recordLanded", "historyLink"]) {
-    const src = fs.readFileSync(path.join(renderer, "sessions", k === "position" || k === "landingReason(" || k === "adopted(" || k === "inTrunk(" || k === "recordLanded" || k === "historyLink" ? "WorkPage.tsx" : "TaskRows.tsx"), "utf8");
+    const file = k === "recordLanded" ? ["floor", "RecordLanded.tsx"] : ["sessions", k === "position" || k === "landingReason(" || k === "adopted(" || k === "inTrunk(" || k === "historyLink" ? "WorkPage.tsx" : "TaskRows.tsx"];
+    const src = fs.readFileSync(path.join(renderer, ...file), "utf8");
     assert.ok(src.includes(`EXPLAIN.work.${k}`), `EXPLAIN.work.${k} is drawn`);
   }
   const tab = fs.readFileSync(path.join(renderer, "tabs", "SessionsTab.tsx"), "utf8");

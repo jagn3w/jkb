@@ -122,6 +122,14 @@ pub(crate) const SUITE: &[Allowed] = &[
         rule: Rule::Scan,
         why: "Activity::read: every session's newest run request, a whole-history group-by read once a summary (not once a card); bounding it to the named sessions is deferred until the op log shows it matters",
     },
+    // jkb-core/src/trace/fold.rs `RunFilter::clause`
+    Allowed {
+        op: "*",
+        fragment: "e.state = 'pending' AND ?1 IS NULL",
+        table: "exec_requests",
+        rule: Rule::Scan,
+        why: "the pending run requests (`trace.status`): a walk of `exec_requests_pending`, the partial index of pending rows alone, which expire unanswered within a day; bounded by what is waiting, never the ledger",
+    },
     // jkb-index/src/vector.rs:36
     Allowed {
         op: "*",
@@ -136,7 +144,7 @@ pub(crate) const SUITE: &[Allowed] = &[
         fragment: "SELECT i.id FROM items i",
         table: "items",
         rule: Rule::Scan,
-        why: "the query engine (`Query::evaluate`): a structural query is a filter over items, and one no index serves (match-all, `due:today`, a negation, the ready frontier's anti-joins) reads every item. Its hot callers (the ready frontier, the unplanned view) are tasks of their own",
+        why: "the query engine (`Query::evaluate`): a structural query is a filter over items, and one no index serves (match-all, `due:today`, a negation, `is:ready` over every kind) reads every item. The task frontier (`kind:task is:ready`) reads its own index under its own head, `SELECT i.id FROM items AS i`, which this fragment does not match, so a scan of it is never excused here",
     },
     // jkb-core/src/timeline.rs:599
     Allowed {
@@ -165,7 +173,7 @@ pub(crate) const SUITE: &[Allowed] = &[
     // jkb-core/src/item.rs:169
     Allowed {
         op: "*",
-        fragment: "OR NOT EXISTS (SELECT 1 FROM vector_sources vs",
+        fragment: "OR NOT EXISTS (SELECT 1 FROM vector_provenance vs",
         table: "items",
         rule: Rule::Scan,
         why: "the embed pass's backlog (items with no current vector): the index stage's sweep after a capture, never on a poll",
@@ -427,133 +435,29 @@ pub(crate) const SUITE: &[Allowed] = &[
         rule: Rule::Scan,
         why: "a test's own fixture or inspection, never run by jkb",
     },
+    // jkb-core/src/claude_session.rs `list_sql` (harness-leak: the registry it names)
+    Allowed {
+        op: "*",
+        fragment: "ORDER BY seen_at ",
+        table: "claude_sessions", // harness-leak: the session registry the allowance names
+        rule: Rule::RegistryScan,
+        why: "the session listing's first page: an index walk in order, bounded by LIMIT ?; resumed pages are range seeks (the listing's plan test pins both)",
+    },
+    // jkb-core/src/claude_session.rs `list_sql` (harness-leak: the registry it names)
+    Allowed {
+        op: "*",
+        fragment: "ORDER BY seen_at ",
+        table: "claude_sessions", // harness-leak: the session registry the allowance names
+        rule: Rule::Scan,
+        why: "the session listing's first page: an index walk in order, bounded by LIMIT ?; resumed pages are range seeks (the listing's plan test pins both)",
+    },
     // Found when the audit began and not yet reviewed: each is a scan on a path that may be hot, and a task to fix.
-    // jkb-core/src/claim.rs:341
-    Allowed {
-        op: "*",
-        fragment: "SELECT id, uid, claimant_id, claimed_at FROM items",
-        table: "items",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/exec.rs:1161
-    Allowed {
-        op: "*",
-        fragment: "AND started_at + timeout_ms + ?2 <= ?1 ORDER BY id",
-        table: "exec_requests",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/exec_delivery.rs:454
-    Allowed {
-        op: "*",
-        fragment: "AND EXISTS (SELECT 1 FROM task_assignments a WHERE a.delivery_id = d.id AND a.state =",
-        table: "exec_delivery",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/exec_delivery.rs:488
-    Allowed {
-        op: "*",
-        fragment: "(d.agent_id IS NULL OR d.agent_gone_at IS NOT NULL OR r.ended_at + ?5 <= ?1)",
-        table: "exec_requests",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/exec_delivery.rs:477
-    Allowed {
-        op: "*",
-        fragment: "AND s.ended_at IS NULL AND s.inbox_socket IS NOT NULL AND s.inbox_token IS NOT NULL",
-        table: "exec_delivery",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/claude_session.rs:333 (harness-leak: the registry it names)
-    Allowed {
-        op: "*",
-        fragment: "session, pid, instance, cwd, started_at, start_source, seen_at, ended_at,",
-        table: "claude_sessions", // harness-leak: the session registry the allowance names
-        rule: Rule::RegistryScan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/claude_session.rs:333 (harness-leak: the registry it names)
-    Allowed {
-        op: "*",
-        fragment: "session, pid, instance, cwd, started_at, start_source, seen_at, ended_at,",
-        table: "claude_sessions", // harness-leak: the session registry the allowance names
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/exec/land.rs:357
-    Allowed {
-        op: "*",
-        fragment: "SELECT id FROM exec_requests WHERE kind = 'land' AND state = 'pending'",
-        table: "exec_requests",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/staging.rs:456
-    Allowed {
-        op: "*",
-        fragment: "WHERE onto = ?1 AND event IN ('land', 'observed_landed') ORDER BY id",
-        table: "task_transitions",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/exec/land.rs:185
-    Allowed {
-        op: "*",
-        fragment: "SELECT id FROM exec_requests WHERE kind = 'land' AND state = 'running'",
-        table: "exec_requests",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/trace/fold.rs:427
-    Allowed {
-        op: "*",
-        fragment: "SELECT session, agent_id, agent_type FROM claude_subagent_activity", // harness-leak: the session registry the allowance names
-        table: "claude_subagent_activity", // harness-leak: the session registry the allowance names
-        rule: Rule::RegistryScan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/trace/report.rs:205
-    Allowed {
-        op: "*",
-        fragment: "SELECT b.session, b.agent_id, i.uid FROM agent_bindings b JOIN items i ON i.id = b.item_id",
-        table: "agent_bindings",
-        rule: Rule::RegistryScan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/timeline.rs:1027
-    Allowed {
-        op: "*",
-        fragment: "FROM exec_requests e LEFT JOIN items i ON i.id = e.task_id",
-        table: "exec_requests",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-ingest/src/pipeline.rs:1094
-    Allowed {
-        op: "*",
-        fragment: "SELECT id FROM items WHERE uid = ?1 OR uid GLOB ?2 ORDER BY",
-        table: "items",
-        rule: Rule::Scan,
-        why: "baseline, unreviewed",
-    },
     // jkb-core/src/operator_notice.rs:166
     Allowed {
         op: "*",
         fragment: "ORDER BY session LIMIT ?1",
         table: "claude_sessions", // harness-leak: the session registry the allowance names
         rule: Rule::RegistryScan,
-        why: "baseline, unreviewed",
-    },
-    // jkb-core/src/work_floor.rs:617
-    Allowed {
-        op: "*",
-        fragment: "SELECT land FROM exec_requests WHERE kind = 'land'",
-        table: "exec_requests",
-        rule: Rule::Scan,
         why: "baseline, unreviewed",
     },
     // jkb-core/src/work_floor.rs:641

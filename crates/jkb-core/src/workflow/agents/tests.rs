@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use super::{
     agent_sets, copy, export, list, packaged, packaged_base, parse_file, placeholders, render,
@@ -208,7 +209,7 @@ fn the_implementer_and_reviewer_run_the_fast_pre_review_check() {
     let get = |n: &str| agents.iter().find(|a| a.name == n).unwrap();
     let imp = get("swarm-implementer");
     let rev = get("swarm-reviewer");
-    assert_eq!((imp.version, rev.version), (9, 10));
+    assert_eq!((imp.version, rev.version), (9, 11));
     let t = &imp.def.template;
     let verify = &t[t.find("\n5. ").unwrap()..t.find("\n6. ").unwrap()];
     let checks = &rev.def.template[rev.def.template.find("\n3. ").unwrap()..];
@@ -349,6 +350,98 @@ fn the_packaged_templates_are_what_the_coordinators_fill() {
     }
 }
 
+/// A change is its commits as well as its diff, and a pushed message is published for good, so the
+/// reviewers read the messages of the commits a change adds. The swarm's reviewer has a fourth
+/// check over them, read with two dots (only the branch's own commits); the code-review contract
+/// shows them through `{{messages_block}}`, which the review coordinator fills from the range it
+/// was given (no new var of its own, so `/review` fills it as it always has); and the subagent type
+/// every reviewer starts as says it without a rule of its own. A finding names the commit and the
+/// kind of thing, never the words.
+#[test]
+fn the_reviewers_read_the_commit_messages_a_change_adds() {
+    let agents = packaged().unwrap();
+    let get = |n: &str| agents.iter().find(|a| a.name == n).unwrap();
+    let rev = get("swarm-reviewer");
+    let t = &rev.def.template;
+    let log = "git log --format='commit\n%h%n%B' {{integration}}..{{branch}}`";
+    assert!(t.contains(log), "the setup reads the messages: {t}");
+    assert!(
+        !t.contains("{{integration}}...{{branch}}`, two dots"),
+        "{t}"
+    );
+    let four =
+        &t[t.find("\n4. Commit messages: ").expect("check 4")..t.find("\n\nFILING").unwrap()];
+    for want in [
+        "names\n   nothing outside this repository",
+        "must-fix even when the diff is clean",
+        "a reword of that commit, never a later\n   commit",
+        "never the words",
+        "\"commit <short sha>\"` with no line",
+    ] {
+        assert!(four.contains(want), "check 4: {want} in {four}");
+    }
+    assert!(t.contains("one of the four checks holding"));
+    assert!(t.contains("if all four hold"));
+    assert!(!t.contains("three"), "no count of three is left: {t}");
+
+    let contract = get("review-contract");
+    assert_eq!(contract.version, 3);
+    let c = &contract.def.template;
+    assert!(
+        c.contains("`{{diff_cmd}}`.\n{{messages_block}}\n{{focus_block}}"),
+        "{c}"
+    );
+    assert!(c.contains("When THE MESSAGES is given above"), "{c}");
+    assert!(c.contains("never quoting the words"), "{c}");
+    // A working-tree review leaves it empty, and the contract still renders whole.
+    let filled = render(
+        c,
+        &vars(&[
+            ("repo", "/r"),
+            ("stat_cmd", "git diff --stat HEAD"),
+            ("diff_cmd", "git diff HEAD"),
+            ("messages_block", ""),
+            ("focus_block", ""),
+        ]),
+    )
+    .unwrap();
+    assert!(!filled.contains("{{"), "{filled}");
+
+    // The coordinator passes every var the contract names, messages_block among them, and tells
+    // how to fill it from the range; it takes no messages_block of its own.
+    let coord = get("review-coordinator");
+    assert_eq!(coord.version, 5);
+    let k = &coord.def.template;
+    let cmd = &k[k.find("jkb workflow agent show review-contract").unwrap()..];
+    let cmd = &cmd[..cmd.find("> \"<scratch>").unwrap()];
+    let passed: Vec<String> = cmd
+        .split("--var ")
+        .skip(1)
+        .map(|v| v.split('=').next().unwrap().to_owned())
+        .collect();
+    let mut passed_sorted = passed.clone();
+    passed_sorted.sort();
+    assert_eq!(passed_sorted, placeholders(c).unwrap(), "{cmd}");
+    assert!(
+        !placeholders(k)
+            .unwrap()
+            .contains(&"messages_block".to_owned()),
+        "/review passes the coordinator no messages_block"
+    );
+    assert!(
+        k.contains("git log --format='commit %h%n%B' <base>..<head>")
+            && k.contains("two dots even when the range has three"),
+        "{k}"
+    );
+
+    let sub = get("jkb-reviewer");
+    assert_eq!(sub.version, 3);
+    assert!(sub
+        .def
+        .template
+        .contains("A change is its commits as well as its diff: read the messages of the commits"));
+}
+
 /// The swarm drives the task's workflow: the reviewer files and records its round (so it writes the
 /// KB), and the coordinator fires `submit_work` before a review and observes after it, routing on the
 /// phase. The calls are the ones `jkb-api`'s swarm-loop test makes, as the same principals.
@@ -468,7 +561,7 @@ fn the_swarm_designs_what_the_gate_holds_back_and_leaves_it_to_the_operator() {
     assert!(at_in(des, "jkb role attach") < at_in(des, "jkb task edit"));
     assert!(at_in(des, "jkb task edit") < at_in(des, "submit_design --decisions"));
     assert!(
-        des.contains("OPEN QUESTIONS"),
+        des.contains("`Open questions:` (every\n   question you would have asked"),
         "a headless designer asks in the design"
     );
 
@@ -537,6 +630,58 @@ fn the_swarm_designs_what_the_gate_holds_back_and_leaves_it_to_the_operator() {
         .contains("the LAST governs"));
     // The coordinator writes no design: the NEVER rule it is not held to by jkb.
     assert!(coord.contains("- Edit code or a task's design"));
+}
+
+/// Every design the operator decides opens with the decision brief: the designer's template names
+/// each part the submission check ([`crate::workflow::approvals::brief_gaps`]) requires, read from
+/// the check's own list, so the two cannot drift apart.
+#[test]
+fn the_designer_opens_every_operator_design_with_the_brief() {
+    use crate::workflow::approvals::{BRIEF, BUILD};
+    let agents = packaged().unwrap();
+    let get = |n: &str| agents.iter().find(|a| a.name == n).unwrap();
+    assert_eq!(get("swarm-designer").version, 9);
+    assert_eq!(get("jkb-designer").version, 5);
+    let des = &get("swarm-designer").def.template;
+    let at = |s: &str| des.find(s).unwrap_or_else(|| panic!("swarm-designer: {s}"));
+    let decisions = at("End it with an `Operator decisions:` section");
+    let mut prev = at("It opens with a decision brief");
+    for label in BRIEF.iter().chain([&BUILD]) {
+        let here = at(&format!("`{label}`"));
+        assert!(prev < here, "{label} follows the part before it");
+        assert!(
+            here < decisions,
+            "{label} comes before `Operator decisions:`"
+        );
+        prev = here;
+    }
+    let flat = des.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "First the ask, on the `Design:` line itself: one sentence of at most 160 characters",
+        "`submit_design` refuses one without it and names what is missing",
+        "which is not a failure",
+        "Only a RECORD TASK recording built behaviour, declared `none`, skips the brief.",
+        "never to a record edit",
+    ] {
+        assert!(flat.contains(needle), "swarm-designer: {needle}");
+    }
+    assert!(
+        flat.contains(&format!(
+            "at most {} characters",
+            crate::workflow::approvals::SUMMARY_CHARS
+        )),
+        "the template states the check's limit"
+    );
+    let jkb = get("jkb-designer")
+        .def
+        .template
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        jkb.contains("It opens with the decision brief your coordinator's prompt spells out"),
+        "{jkb}"
+    );
 }
 
 /// The frontier is read by phase, approved work first: a broad scope's few approved tasks sorted past
@@ -1034,9 +1179,7 @@ fn the_scope_rule_carves_out_exactly_the_findings_the_coordinator_closes() {
 /// is a flag passed to the template, and nothing parks a task by tag any more.
 #[test]
 fn the_slash_command_reads_the_frontier_by_phase_with_a_designer_budget() {
-    let md =
-        std::fs::read_to_string(crate::manifest_dir().join("../../.claude/commands/task-swarm.md"))
-            .unwrap();
+    let md = std::fs::read_to_string(crate::repo_file(".claude/commands/task-swarm.md")).unwrap();
     assert!(
         !md.contains("<GATE>"),
         "a frontier query still gates on the tag"
@@ -1172,10 +1315,7 @@ fn logical_lines(text: &str) -> Vec<String> {
 /// `FOLLOW-UP` lines instead, and their coordinators file them.
 #[test]
 fn every_filing_instruction_names_a_step() {
-    let root = crate::manifest_dir().join("../..");
-    let read = |rel: &str| {
-        std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
-    };
+    let read = |f: PathBuf| std::fs::read_to_string(&f).unwrap_or_else(|e| panic!("{f:?}: {e}"));
     let agents = packaged().unwrap();
     let template = |n: &str| {
         agents
@@ -1191,12 +1331,13 @@ fn every_filing_instruction_names_a_step() {
         .iter()
         .map(|a| (a.name.clone(), a.def.template.clone(), true))
         .collect();
+    let commands = crate::repo_file(".claude/commands/"); // harness-leak: the commands directory
     for cmd in ["review", "task-swarm", "next-task", "design-pass"] {
         let rel = format!(".claude/commands/{cmd}.md");
-        texts.push((rel.clone(), read(&rel), true));
+        texts.push((rel, read(commands.join(format!("{cmd}.md"))), true));
     }
-    texts.push(("CLAUDE.md".to_owned(), read("CLAUDE.md"), false));
-
+    let rules = read(crate::repo_file("CLAUDE.md"));
+    texts.push(("CLAUDE.md".to_owned(), rules, false));
     for (name, text, prompt) in &texts {
         for line in logical_lines(text) {
             // 2. `--backlog` sets a home, never the step, so it never stands alone.
@@ -1273,14 +1414,14 @@ fn every_filing_instruction_names_a_step() {
     assert!(placeholders(&review)
         .unwrap()
         .contains(&"triage_step".to_owned()));
-    assert!(read(".claude/commands/review.md").contains("--var triage_step=\"step:inbox@$repo\""));
+    assert!(read(commands.join("review.md")).contains("--var triage_step=\"step:inbox@$repo\""));
     for cmd in ["next-task", "design-pass"] {
         assert!(
-            read(&format!(".claude/commands/{cmd}.md")).contains("jkb task add --under"),
+            read(commands.join(format!("{cmd}.md"))).contains("jkb task add --under"),
             "{cmd}"
         );
     }
-    assert!(read("CLAUDE.md").contains("--under <sprint>"));
+    assert!(read(crate::repo_file("CLAUDE.md")).contains("--under <sprint>"));
 }
 
 /// The templates speak of sprints and milestones, as people are shown them: none says "plan step"
@@ -1288,10 +1429,6 @@ fn every_filing_instruction_names_a_step() {
 /// (`step:inbox@…`) and the `--json` keys (`place.step.uid`) keep their names and are not words.
 #[test]
 fn no_template_says_plan_step() {
-    let root = crate::manifest_dir().join("../..");
-    let read = |rel: &str| {
-        std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
-    };
     let agents = packaged().unwrap();
     for a in agents {
         let text = a.def.template.to_lowercase();
@@ -1317,7 +1454,8 @@ fn no_template_says_plan_step() {
     ] {
         assert!(coord.contains(needle), "swarm-coordinator: {needle}");
     }
-    let rules = read("CLAUDE.md"); // harness-leak: the agent instructions file, by its file name
+    let rules_file = crate::repo_file("CLAUDE.md"); // harness-leak: the agent instructions file
+    let rules = std::fs::read_to_string(rules_file).unwrap();
     assert!(
         rules.contains("milestone") && rules.contains("refuses the 11th"),
         "the repository's agent instructions state the hierarchy and the size rule"
@@ -2134,8 +2272,7 @@ fn a_subagent_template_cannot_be_copied() {
 /// would attest as the wrong one. Read from the script, so the two cannot drift.
 #[test]
 fn setup_maps_every_subagent_type_to_its_templates_role() {
-    let setup =
-        std::fs::read_to_string(crate::manifest_dir().join("../../scripts/setup.sh")).unwrap();
+    let setup = std::fs::read_to_string(crate::repo_file("scripts/setup.sh")).unwrap();
     let defs = packaged().unwrap();
     let subagents: Vec<_> = defs
         .iter()
@@ -2573,11 +2710,13 @@ fn a_record_edit_goes_to_a_designer_never_the_implementer() {
     }
 }
 
-/// The coordinator files each `RECORD` line as a record task under a sprint whose design admits a
-/// designer, and starts one; the designer writes the edit into the design as PROPOSED changes held
-/// to its task, and the coordinator files their approve lines for the operator.
+/// The coordinator files each `RECORD` line as a record task under the found-in task's sprint (or
+/// triage), grants it the line's design with `jkb design grant-record` (the grant, not the sprint or
+/// the tag, admits its designer), and starts one; the designer writes the edit into the design as
+/// PROPOSED changes, replacing approved words where it must, and the coordinator files their approve
+/// lines for the operator.
 #[test]
-fn a_record_task_is_filed_where_a_designer_may_write_it() {
+fn a_record_task_is_granted_its_design_and_given_a_designer() {
     let coord = packaged_template("swarm-coordinator");
     let at = |s: &str| coord.find(s).unwrap_or_else(|| panic!("{s}"));
     assert!(at("FILING FOLLOW-UPS\n") < at("FILING RECORD EDITS\n"));
@@ -2588,22 +2727,47 @@ fn a_record_task_is_filed_where_a_designer_may_write_it() {
         .expect("the swarm coordinator has a FILING RECORD EDITS section");
     for needle in [
         "never a FOLLOW-UP",
-        "(a) the sprint the line names",
-        "if `jkb design milestone ls` lists it for the line's design or for",
-        "a design that one is nested under",
-        "the `under <parent>` that `jkb design ls` prints for it",
-        "(b) otherwise the found-in task's own sprint",
+        "under the found-in task's own sprint",
         "place.step.uid",
-        "(c) otherwise the repository's triage sprint, `step:inbox@",
+        "the repository's triage sprint, `step:inbox@",
+        "Where it is filed does not decide its design: a grant does.",
+        "The tag admits no",
+        "Only a caller held to no task may grant",
+        "record edits jkb refused a",
         "gets NO designer",
-        "record edits needing a sprint of <design>",
         "start `swarm-designer` with subagent type `jkb-designer`",
         "designer budget",
     ] {
         assert!(section.contains(needle), "FILING RECORD EDITS: {needle}");
     }
+    // The sprint walk is gone: placement no longer decides the design.
+    for gone in [
+        "(a) the sprint",
+        "(b) otherwise",
+        "(c) otherwise",
+        "needing a sprint",
+    ] {
+        assert!(
+            !section.contains(gone),
+            "FILING RECORD EDITS still has: {gone}"
+        );
+        assert!(!coord.contains(gone), "swarm-coordinator still has: {gone}");
+    }
+    // The grant is its own line, after the filing and before the claim that starts a designer.
+    let lines = logical_lines(section);
+    let grants: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("jkb design grant-record"))
+        .collect();
+    assert_eq!(grants.len(), 1, "{grants:?}");
+    assert_eq!(
+        grants[0].trim(),
+        "jkb design grant-record <design uid> --task <new uid>"
+    );
     let pos = |s: &str| section.find(s).unwrap_or_else(|| panic!("{s}"));
-    assert!(pos("(a) the sprint") < pos("(b) otherwise") && pos("(b) otherwise") < pos("(c)"));
+    assert!(pos("jkb task add") < pos("jkb design grant-record"));
+    assert!(pos("jkb design grant-record") < pos("claim it, tag it"));
+    assert!(coord[at("\nREPORT\n")..].contains("the record edits jkb"));
     let filings: Vec<String> = logical_lines(section)
         .into_iter()
         .filter(|l| l.contains("jkb task add"))
@@ -2637,6 +2801,8 @@ fn a_record_task_is_filed_where_a_designer_may_write_it() {
         "jkb design edit <design> --task {{task_uid}} --base <v> --insert-after",
         "jkb design edit <design> --task {{task_uid}} --base <v> --find",
         "\"Remove on approval:\"",
+        "jkb lets you replace or remove any approved words of the design your task records, and words",
+        "(\"insert beside it instead\": another task's",
         "`jkb design approve <design> --base <v> --change <n>`",
         "`Record edits:`",
         "never says the implementer files it",

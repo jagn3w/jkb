@@ -1006,6 +1006,21 @@ alone, host git is a spawn whose argv and environment the jail module fixed, and
 when the repository registers it. `scripts/tests/land-bypass.test.sh` plants every bypass a review
 round found in a scratch copy and expects each refused, by the error or lint it must draw.
 
+**What a landing reads about the head.** One thing an agent wrote decides a landing, and it is a
+database row, not a path: a `recorded` landing (operator ruling, 2027-01-01) is admitted on a check run
+an attested implementer, reviewer or the operator recorded (`jkb check run`), and runs no gate. The
+daemon admits it only for a `ci` session and a `jkb` land profile, and only on the newest finished,
+passing, clean run of `check.sh --fast` on exactly the approved head, with its base and scope recorded
+(`jkb_core::check_run::landing_pass`); the row's id and base ride in the landing. The runner then checks,
+with its own git, that the base is an ancestor of the head and of the staging tip (status 125 when not,
+nothing ran), raises no firewall, and runs the queue with `--gate recorded`, whose gate jail has no
+network (`jail::plan`) and which runs no candidate code: it grafts, counts the shell-suite floor and
+fast-forwards. What it trades away is integration: a break between the head and the tip reaches the
+staging branch, and staging's CI finds it, pauses every landing but a full one and names the suspects.
+A `local` session, a `command` or `none` profile, and every landing onto a branch CI found red still run
+their gate. Before this ruling a local check-run row was advisory, acceptable because nothing that
+decided a landing read one.
+
 **The runner's code is treated as hostile** (the operator's choice): the boundary must hold against any
 code placed in `jkb-land`. What it guarantees is REACH — that code can touch nothing but what
 `jkb-land-trust` hands it, each capability fixed to its target. It does not, and cannot, make a hostile
@@ -1216,7 +1231,8 @@ same worktrees; moving the branch by compare-and-swap alone, because the holder'
 revert the landing at its next commit; and skipping the check for the coordinator's worktree,
 because that adds an identity claim the runner has no way to verify.
 
-**The firewall is re-raised before each gate, and the gate fetches its crates first.** The egress
+**The firewall is re-raised before each gate, and the gate fetches its crates first** (a `recorded`
+landing does neither: its gate has no network and builds nothing). The egress
 firewall pins the addresses it resolved when it was raised, and they go stale: measured 2026-12-22,
 `index.crates.io` and `static.crates.io` refused a connection (curl exit 7) until `sudo -n
 /usr/local/bin/init-firewall.sh` ran again, after which both answered 200. So after preflight and the
@@ -1259,7 +1275,8 @@ into its `fetch.log`, and that line belongs here.
 The GATE jail binds the area's `work/`, `target/`, `cargo/`, `pnpm-store/` and `cache/` writable and
 the object store and the queue's copy read-only; for a `jkb` land profile it shares the container's
 network (the firewall bounds it), and for a `command` or `none` profile it has none and also binds
-`gems/` read-only and `bundle/` writable ("Land profiles", below). The FETCH jail, a `command`
+`gems/` read-only and `bundle/` writable ("Land profiles", below). A `recorded` gate has no network for any
+profile: it runs only git plumbing and a file count. The FETCH jail, a `command`
 profile's only, is described there. The EXPORT jail binds `work/` and the object store read-only, no network. The REPO jail binds
 the real repository (and the worktree holding the staging branch) by descriptor (`--bind-fd`), no
 network; a planted `refs/heads` or `objects/pack` symlink resolves into its tmpfs instead of writing
@@ -1494,7 +1511,7 @@ and the Dockerfile's pins.
 
 **In the land gate's jail** the Electron and pnpm under `/opt/jkb-land`, and Xvfb under `/usr`, are seen
 through the read-only root; the jail adds a writable `/dev/shm` of its own, `JKB_ELECTRON_BINARY`,
-`ELECTRON_SKIP_BINARY_DOWNLOAD=1`, the area's own pnpm store, `npm_config_nodedir=/usr` (node-pty builds
+`ELECTRON_SKIP_BINARY_DOWNLOAD=1`, the area's own pnpm store (`npm_config_store_dir` and `pnpm_config_store_dir`: pnpm 11 reads only the second, measured with 11.17.0 `pnpm store path`, and without it the jail's `/tmp/home` store was used, so every landing installed cold), `npm_config_nodedir=/usr` (node-pty builds
 against the headers the image's Node.js ships, so node-gyp fetches nothing) and no corepack download.
 The display is `Xvfb -displayfd`, started by `ui-gate.sh` itself rather than `xvfb-run`: the jail's
 `/tmp` is private, so `xvfb-run -a` would always pick one number while the X server's abstract socket
@@ -1888,6 +1905,16 @@ concrete names so that the firewall, which skips wildcards, allows them too. On 
 `./scripts/auto-mode.sh install` after pulling this, or `auto-mode.sh run` refuses on posture drift.
 Once installed, host sessions can reach RubyGems as well. That is intended: it is a package
 registry, like `registry.npmjs.org` and `crates.io` beside it.
+
+**Four documentation hosts, by exact name.** `caprover.com`, `docs.aws.amazon.com`, `opentofu.org`
+and `tailscale.com` are in the same posture list. They are read-only documentation sites the
+operator approved on 2026-12-30, and they are concrete names so that the firewall resolves and pins
+them; `check-config.sh` fails if one is missing or a wildcard in the list covers one. Being in the
+shared posture, they reach the Mac's sessions too once `./scripts/auto-mode.sh install` is re-run
+there. They take effect in the container only after a recreate, never a restart: the firewall
+snapshots the workspace posture at create, and the sandbox list comes from the kit. So land the
+change in `~/repos/jkb`, run `./.container/run.sh --install-kit`, then the kit's `run.sh --rm` and
+the kit's `run.sh`. Until then the raise prints its "differs from the snapshot" NOTE.
 
 **Postgres is per user, and the agent cannot reach yours.** Nothing here can start a system
 service, so you run a cluster yourself with `initdb` + `pg_ctl`. The agent's Bash runs each command

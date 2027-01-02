@@ -263,6 +263,9 @@ pub struct Card {
     pub branch: Option<String>,
     /// Its status, as stored.
     pub status: String,
+    /// Its claim's owner id, when it is claimed: what `task.release` names to free it.
+    #[serde(default)]
+    pub claimant: Option<String>,
     /// Who is on it.
     pub workers: Vec<FloorWorker>,
 }
@@ -609,14 +612,17 @@ fn pulses(
     Ok(out)
 }
 
+/// The landings queued or running, as their `land` objects ([`landings`]). It searches
+/// `idx_exec_requests_land_state` (exec migration V4), whose predicate `kind = 'land'` it repeats,
+/// once for each state.
+pub(crate) const LANDINGS_SQL: &str = "SELECT land FROM exec_requests WHERE kind = 'land' \
+       AND state IN ('pending', 'running') AND land IS NOT NULL";
+
 /// The tasks of the landings queued or running, by uid: their landing's repository, branch and
 /// target.
 fn landings(conn: &Connection) -> Result<HashMap<String, (String, String)>> {
     let rows: Vec<String> = conn
-        .prepare_cached(
-            "SELECT land FROM exec_requests WHERE kind = 'land' \
-               AND state IN ('pending', 'running') AND land IS NOT NULL",
-        )?
+        .prepare_cached(LANDINGS_SQL)?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut out = HashMap::new();
@@ -986,6 +992,7 @@ fn build(conn: &crate::Conn<'_>, ask: &FloorAsk, live: &[LiveAgent], now_ms: i64
                             group: group_key(&meta.uid, lead.as_deref(), branch.as_deref()),
                             branch: branch.clone(),
                             status: status.clone(),
+                            claimant: claimant.clone(),
                             workers,
                         };
                         repos
@@ -1008,6 +1015,7 @@ fn build(conn: &crate::Conn<'_>, ask: &FloorAsk, live: &[LiveAgent], now_ms: i64
             group: group_key(&meta.uid, lead.as_deref(), branch.as_deref()),
             branch: branch.clone(),
             status: status.clone(),
+            claimant: claimant.clone(),
             workers,
         };
         let floor = repos

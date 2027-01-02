@@ -49,6 +49,10 @@ pub fn tasks_in_repo(repo_key: &str) -> crate::query::Query {
 /// in. Plain tags (design D34.1): no migration, and queryable as `tag:branch=<name>`.
 pub const FACET_BRANCH: &str = "branch";
 pub const FACET_REPO: &str = "repo";
+/// The facet naming a task's swarm group by its lead task (the coordinator's `swarm-lead=`). Here,
+/// beside the other location facets, so the work-level group read (`task::group_members`) and the
+/// session summaries name one spelling.
+pub const FACET_SWARM_LEAD: &str = "swarm-lead";
 
 /// Set a facet to exactly one value, removing any others it already had.
 ///

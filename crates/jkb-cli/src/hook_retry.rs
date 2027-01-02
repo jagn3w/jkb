@@ -230,7 +230,7 @@ pub(crate) mod tests {
     /// edit check's answer is lost).
     #[test]
     fn the_retries_fit_inside_each_hooks_timeout() {
-        let path = crate::manifest_dir().join("../../.container/managed-settings.json");
+        let path = crate::repo_file(".container/managed-settings.json");
         let settings: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let attest_timeouts = |covers: &dyn Fn(&str) -> bool| -> Vec<u64> {

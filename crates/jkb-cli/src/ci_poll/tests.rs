@@ -620,7 +620,7 @@ fn a_landing_writes_no_forge_metadata() {
 fn live_a_real_run_is_read() {
     let home = PathBuf::from(std::env::var("HOME").unwrap()).join(".jkb");
     let p = Poller::host(&home);
-    let origin = crate::gitrepo::remote_url(&crate::manifest_dir(), "origin")
+    let origin = crate::gitrepo::remote_url(&crate::git_checkout(), "origin")
         .unwrap()
         .expect("an origin");
     let id = jkb_types::forge::github_slug(&origin).expect("origin is on GitHub");
@@ -2499,8 +2499,10 @@ fn no_run_closes_and_closed_watches_are_bounded() {
 fn a_red_branch_stays_refused_until_a_re_run_settles_green() {
     use jkb_types::Gate;
     let refused = |db: &Db| {
-        db.read(|c| Ok(jkb_core::staging::refuse_fast_if_red(c, "r", BR, Gate::Fast).is_err()))
-            .unwrap()
+        db.read(|c| {
+            Ok(jkb_core::staging::refuse_unverified_if_red(c, "r", BR, Gate::Fast).is_err())
+        })
+        .unwrap()
     };
     let (forge, dir) = (Arc::new(Canned::default()), tempfile::tempdir().unwrap());
     forge.answer(RUNS, 200, &runs(&[run_concluded(7, "failure")]));

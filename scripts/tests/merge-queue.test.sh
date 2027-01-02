@@ -1559,7 +1559,7 @@ case_gate_usage() {
     local r out rc; r="$(mkrepo gateusage)"
     out="$(cd "$r" && PATH="$work/bin:$PATH" JKB=jkb JKB_CALLS="$r/.jkb-calls" \
         bash scripts/merge-queue.sh --gate quick feat trunk "$r" 2>&1)"; rc=$?
-    if [ "$rc" = 2 ] && grep -q '^usage: merge-queue.sh \[--gate fast|full\]' <<<"$out" \
+    if [ "$rc" = 2 ] && grep -q '^usage: merge-queue.sh \[--gate fast|full|recorded\]' <<<"$out" \
         && ! grep -q '^merge-queue: ' <<<"$out"; then
         ok "an unknown --gate value is a usage error, with no outcome line"
     else
@@ -1818,6 +1818,69 @@ case_fetched_skips_crates() {   # jkb's own gate, told the caches are filled: no
         || fail "queue: fetched skips" "the build did not run: $(cat "$r.gate" 2>/dev/null)"
 }
 
+# `--gate recorded` RUNS NO BUILD OR TEST: jkb admitted the landing on a recorded fast-tier pass of
+# the head, and the land gate checked the run's base. Honoured only when jkb runs the queue
+# (`MQ_RECORDS=caller`) with its own profile; there it grafts, counts the suite floor, and lands.
+recorded_check() {
+    local label="$1" r="$2" rc="$3" mv="$4" tip; shift 4
+    tip="$(git -C "$r" rev-parse refs/heads/feat)"
+    rm -f "$r.fetch" "$r.gate" "$r.ui"
+    QUEUE_GATE=recorded check "$label" "$r" "$rc" "$mv" 0 JKB="$work/bin/jkb-forbidden" \
+        MQ_APPROVED_HEAD="$tip" MQ_RECORDS=caller MQ_FETCH_PAUSES="0 0" FETCH_RECORD="$r.fetch" \
+        GATE_RECORD="$r.gate" UI_RECORD="$r.ui" "$@"
+}
+
+case_recorded_gate_needs_caller() {
+    local r tip; r="$(_fetch_repo recordedusage)"
+    tip="$(git -C "$r" rev-parse refs/heads/feat)"
+    QUEUE_GATE=recorded check "--gate recorded outside MQ_RECORDS=caller is a usage error" "$r" 3 still 0 \
+        GATE_RECORD="$r.gate"
+    grep -q '^error: --gate recorded is honoured only when jkb runs the queue (MQ_RECORDS=caller)' "$r.out" \
+        && ok "...naming the rule" || fail "queue: recorded usage" "$(queue_detail "$r")"
+    [ ! -s "$r.gate" ] && ok "...with nothing run" || fail "queue: recorded usage" "$(cat "$r.gate")"
+    recorded_check "--gate recorded with a command profile is a usage error" "$r" 3 still \
+        MQ_KIND=command MQ_GATE_CMD=bin/check
+    grep -q "with jkb's own profile" "$r.out" \
+        && ok "...naming jkb's own profile" || fail "queue: recorded kind" "$(queue_detail "$r")"
+    recorded_check "--gate recorded with a none profile is a usage error" "$r" 3 still MQ_KIND=none
+}
+
+case_recorded_gate() {
+    local r; r="$(_fetch_repo recordedgate)"
+    recorded_check "a recorded landing lands on a clean graft" "$r" 0 moved
+    [ ! -s "$r.gate" ] && ok "...running no check.sh, build, test or suite" \
+        || fail "queue: recorded gate" "the gate ran: [$(tr '\n' '|' <"$r.gate")]"
+    [ ! -s "$r.ui" ] && ok "...nor the ui half" || fail "queue: recorded ui" "$(cat "$r.ui")"
+    [ ! -s "$r.fetch" ] && ok "...and fetched no crates (no cargo fetch, no probe)" \
+        || fail "queue: recorded fetch" "$(cat "$r.fetch")"
+    case "$(queue_detail "$r")" in
+        "landed: feat → trunk in "*"s (gate: recorded — a fast-tier pass on the head; the full set is CI's)") \
+            ok "...and the landed line names the tier" ;;
+        *) fail "queue: recorded landed line" "$(queue_detail "$r")" ;;
+    esac
+}
+
+case_recorded_gate_conflict() {
+    local r; r="$(mkrepo recordedconflict)"
+    forbidden_jkb
+    git -C "$r" checkout -qb feat; echo THEIRS >"$r/f"; git -C "$r" commit -qam theirs
+    git -C "$r" checkout -q trunk; echo OURS >"$r/f"; git -C "$r" commit -qam ours
+    recorded_check "a recorded landing that conflicts is handed back and the base never moves" "$r" 1 still
+    detail_is "...naming the conflict" "$r" "^eject: rebase conflict onto trunk"
+}
+
+case_recorded_gate_suite_deleted() {
+    local r; r="$(mkrepo recordedsuite)"
+    forbidden_jkb
+    git -C "$r" checkout -qb feat; git -C "$r" rm -q scripts/tests/s5.test.sh
+    echo x >>"$r/f"; git -C "$r" commit -qam "work, and one suite fewer"
+    git -C "$r" checkout -q trunk
+    recorded_check "a recorded landing that deletes a suite ejects at the count" "$r" 2 still
+    [ ! -s "$r.gate" ] && ok "...running nothing" || fail "queue: recorded suite" "$(cat "$r.gate")"
+    detail_is "...and its eject names the suite floor" "$r" \
+        "^eject: the recorded gate failed at the shell-suite floor after " "gate: found 4 shell suite(s)"
+}
+
 run_cases case_fast_gate case_fast_gate_suite_deleted case_staging_red case_gate_usage case_lock_busy case_lock_released_on_kill case_no_flock case_no_tmp_paths case_disk case_pool_affinity \
           case_signalled case_land case_claude_code_worktree case_unapproved case_moved_after_approval \
           case_caller_records case_caller_controls_do_not_reach_the_gate case_caller_graft_line_precedes_the_gate case_ui_gate case_ui_gate_missing case_caller_moved_head case_caller_half case_red_gate case_red_suite case_eject_under_each_awk case_eject_parser_fails_loudly case_hung_test case_nothing_ahead case_empty_work \
@@ -1830,6 +1893,8 @@ run_cases case_fast_gate case_fast_gate_suite_deleted case_staging_red case_gate
           case_fetch_offline case_fetch_unreachable case_fetch_candidate_fails case_fetch_network_lost \
           case_fetch_retried case_fetch_not_outside_caller \
           case_command_gate case_command_gate_root case_command_gate_eject case_command_gate_script_changed case_none_gate \
-          case_kind_needs_caller case_fetched_skips_crates
+          case_kind_needs_caller case_fetched_skips_crates \
+          case_recorded_gate_needs_caller case_recorded_gate case_recorded_gate_conflict \
+          case_recorded_gate_suite_deleted
 
 finish

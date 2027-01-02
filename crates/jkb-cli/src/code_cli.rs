@@ -470,7 +470,7 @@ mod tests {
     /// field alone.
     #[test]
     fn the_json_is_the_wire_the_app_parses() {
-        let file = crate::manifest_dir().join("../../ui/core/test/fixtures/code-wire.json");
+        let file = crate::repo_file("ui/core/test/fixtures/code-wire.json");
         let wire: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
         let (head, changes, tip, base) = (
@@ -555,7 +555,7 @@ mod tests {
     /// `jkb code branches --json`, held to the same wire file (`code.test.mjs`'s branches case).
     #[test]
     fn the_branches_json_is_the_wire_the_app_parses() {
-        let file = crate::manifest_dir().join("../../ui/core/test/fixtures/code-wire.json");
+        let file = crate::repo_file("ui/core/test/fixtures/code-wire.json");
         let wire: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
         let dir = Path::new("/r/jkb");

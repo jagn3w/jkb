@@ -563,7 +563,10 @@ fn inherit_a_deleted_items_vector(db: &Db, pipe: &Pipeline, content: Option<&str
             "INSERT INTO items (id, uid, kind, content) VALUES (?1, 'note:b', 'note', ?2)",
             rusqlite::params![a.get(), content],
         )?;
-        conn.execute("DELETE FROM vector_sources WHERE item_id = ?1", [a.get()])?;
+        conn.execute(
+            "DELETE FROM vector_provenance WHERE item_id = ?1",
+            [a.get()],
+        )?;
         Ok(())
     })
     .unwrap();
@@ -1168,6 +1171,84 @@ fn an_edited_chunk_re_centres_its_document() {
     assert_eq!(revs(&db, document), (0, Some(0)));
 }
 
+/// A second model, of another dimension, so its vectors live in another table (`vec_items_8`).
+struct OtherModel;
+
+impl Embedder for OtherModel {
+    #[allow(clippy::unnecessary_literal_bound)] // trait fixes the `-> &str` signature
+    fn model(&self) -> &str {
+        "fake-8"
+    }
+    fn dim(&self) -> usize {
+        8
+    }
+    fn embed(&self, text: &str) -> TypesResult<Vec<f32>> {
+        let wide = FakeEmbedder::arc(true).embed(text)?;
+        Ok((0..8).map(|i| wide[i] + wide[i + 8]).collect())
+    }
+    fn health_check(&self) -> TypesResult<()> {
+        Ok(())
+    }
+    fn resolved_version(&self) -> TypesResult<Option<String>> {
+        Ok(Some("fake-8:v1".to_owned()))
+    }
+}
+
+/// Switching back to a model re-embeds what was edited while another model was in use. Model A
+/// embeds a note and a document; model B (another dimension, so another vec table) embeds them too;
+/// the note and one of the document's chunks are edited and B embeds the new text; back on A, both
+/// are pending — A's vectors are of their old text — and the document is re-centred in A's table
+/// from its chunks' A vectors. With provenance kept per item, B's writes named the new revisions for
+/// both tables, and A went on serving the old text as current.
+#[test]
+fn switching_back_to_a_model_re_embeds_what_was_edited_under_another() {
+    let db = open_db();
+    let a = pipeline(true);
+    let b = Pipeline::new(Arc::new(OtherModel))
+        .with_chunking(ChunkConfig::new(40, 10, 10).expect("valid chunk config"));
+    let document = a
+        .ingest(&db, Some(OLD_TEXT.as_bytes()), &doc(OLD_TEXT), "docs")
+        .unwrap()
+        .document;
+    let note = new_item(&db, "note:switched", "note", "a note of the first model");
+    a.index_pending(&db).unwrap();
+    assert_eq!(a.unembedded_count(&db).unwrap(), 0);
+    b.index_pending(&db).unwrap();
+    assert_eq!(b.unembedded_count(&db).unwrap(), 0);
+    assert_eq!(
+        a.unembedded_count(&db).unwrap(),
+        0,
+        "B left A's table current"
+    );
+
+    let first = chunks_of(&db, document)[0].0;
+    edit(&db, note, "a note rewritten under the second model");
+    edit(&db, first, "an entirely different opening");
+    b.index_pending(&db).unwrap();
+    assert_eq!(b.unembedded_count(&db).unwrap(), 0);
+
+    assert_eq!(
+        a.unembedded_count(&db).unwrap(),
+        2,
+        "A's vectors of the note and the chunk are of their old text"
+    );
+    let report = a.index_pending(&db).unwrap();
+    assert_eq!((report.embedded, report.derived), (2, 1), "{report:?}");
+    let fake = FakeEmbedder::arc(true);
+    assert_eq!(
+        vector_by_id(&db, note).unwrap(),
+        fake.embed("a note rewritten under the second model")
+            .unwrap()
+    );
+    assert_eq!(
+        vector_by_id(&db, first).unwrap(),
+        fake.embed("an entirely different opening").unwrap()
+    );
+    assert_is_centroid_of_its_chunks(&db, document);
+    assert_eq!(a.unembedded_count(&db).unwrap(), 0);
+    assert_eq!(b.unembedded_count(&db).unwrap(), 0);
+}
+
 /// (f) Undo restores content through its generic column restore, not through `set_content`, and
 /// that write counts too — the revision is kept by the schema. Undoing a document's edit re-chunks
 /// it back from the restored text.
@@ -1351,7 +1432,7 @@ fn pre_upgrade_vectors_are_pending_and_re_embedded_resumably() {
 
     // What V030 leaves a V029 store with: vectors, and no provenance for any of them.
     db.write_txn("t", |c, _| {
-        c.execute("DELETE FROM vector_sources", [])?;
+        c.execute("DELETE FROM vector_provenance", [])?;
         Ok(())
     })
     .unwrap();
@@ -1453,7 +1534,7 @@ fn a_document_edited_before_the_upgrade_is_re_cut_by_the_upgrade_re_embed() {
             "UPDATE items SET chunked_rev = -1 WHERE id = ?1",
             [document.get()],
         )?;
-        c.execute("DELETE FROM vector_sources", [])?;
+        c.execute("DELETE FROM vector_provenance", [])?;
         Ok(())
     })
     .unwrap();

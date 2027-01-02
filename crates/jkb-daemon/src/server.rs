@@ -431,7 +431,25 @@ const GRANT_REFRESH: Duration = Duration::from_secs(1);
 /// [`ServeError::Unspecified`] for `0.0.0.0`/`::`, [`ServeError::AddrInUse`] when another process
 /// holds the address, another I/O error binding, or a token write failure.
 pub fn spawn(db: Db, cfg: &ServeConfig) -> Result<Handle, ServeError> {
-    start(Source::Db(db), cfg)
+    start(Source::Db(db), Listen::Addr(cfg.addr), cfg)
+}
+
+/// Like [`spawn`], serving on `listener`, a socket the caller has already bound; `cfg.addr` is
+/// ignored. A caller that keeps a [`std::net::TcpListener::try_clone`] of `listener` holds the port
+/// across [`Handle::shutdown`] and a later `spawn_listening` on another clone: the socket is never
+/// closed, so no other process can take the port in between, and a connection that arrives between
+/// the two daemons waits in the backlog for the second.
+///
+/// # Errors
+/// [`ServeError::Unspecified`] when `listener` is bound to `0.0.0.0`/`::` (the refusal [`spawn`]
+/// applies), an I/O error reading its address or handing it to the runtime, or a token write
+/// failure.
+pub fn spawn_listening(
+    db: Db,
+    listener: std::net::TcpListener,
+    cfg: &ServeConfig,
+) -> Result<Handle, ServeError> {
+    start(Source::Db(db), Listen::Held(listener), cfg)
 }
 
 /// Like [`spawn`], opening the database with `open` — and serving even when that fails. Exiting
@@ -446,7 +464,30 @@ pub fn spawn(db: Db, cfg: &ServeConfig) -> Result<Handle, ServeError> {
 /// # Errors
 /// As [`spawn`]; a failed open is not one.
 pub fn spawn_opening(open: Opener, cfg: &ServeConfig) -> Result<Handle, ServeError> {
-    start(Source::Opener(open), cfg)
+    start(Source::Opener(open), Listen::Addr(cfg.addr), cfg)
+}
+
+/// Where the daemon listens.
+enum Listen {
+    /// Bind this address ([`spawn`], [`spawn_opening`]).
+    Addr(SocketAddr),
+    /// Serve on a socket the caller already bound ([`spawn_listening`]).
+    Held(std::net::TcpListener),
+}
+
+impl Listen {
+    /// [`ServeError::Unspecified`] for `0.0.0.0`/`::`, whether it is the address to bind or the one
+    /// a held socket is bound to: a held socket cannot expose more than a bound one.
+    fn refuse_unspecified(&self) -> Result<(), ServeError> {
+        let asked = match self {
+            Self::Addr(addr) => *addr,
+            Self::Held(held) => held.local_addr()?,
+        };
+        if asked.ip().is_unspecified() {
+            return Err(ServeError::Unspecified(asked));
+        }
+        Ok(())
+    }
 }
 
 /// Where the database being served comes from.
@@ -651,17 +692,25 @@ fn initial(source: Source, cfg: &ServeConfig) -> (Serving, Option<Opener>, Optio
     (serving, opener, ops_log)
 }
 
-/// Listen on `addr` on `runtime`: the listener, and the address it holds (a port 0 resolved).
+/// Listen as `listen` says on `runtime`: the listener, and the address it holds (a port 0
+/// resolved).
 fn bind(
     runtime: &tokio::runtime::Runtime,
-    addr: SocketAddr,
+    listen: Listen,
 ) -> Result<(tokio::net::TcpListener, SocketAddr), ServeError> {
-    let listener = runtime
-        .block_on(tokio::net::TcpListener::bind(addr))
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::AddrInUse => ServeError::AddrInUse(addr),
-            _ => ServeError::Io(e),
-        })?;
+    let listener = match listen {
+        Listen::Addr(addr) => runtime
+            .block_on(tokio::net::TcpListener::bind(addr))
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::AddrInUse => ServeError::AddrInUse(addr),
+                _ => ServeError::Io(e),
+            })?,
+        Listen::Held(held) => {
+            held.set_nonblocking(true)?;
+            // `from_std` registers the socket with the runtime's reactor, so it must run inside it.
+            runtime.block_on(async { tokio::net::TcpListener::from_std(held) })?
+        }
+    };
     let bound = listener.local_addr()?;
     Ok((listener, bound))
 }
@@ -670,15 +719,13 @@ fn bind(
 /// daemon that cannot listen (another process on the port, restarted by its supervisor for as long
 /// as that lasts) must not open and migrate the database on every attempt, nor log a "retrying on
 /// requests" it will never serve.
-fn start(source: Source, cfg: &ServeConfig) -> Result<Handle, ServeError> {
-    if cfg.addr.ip().is_unspecified() {
-        return Err(ServeError::Unspecified(cfg.addr));
-    }
+fn start(source: Source, listen: Listen, cfg: &ServeConfig) -> Result<Handle, ServeError> {
+    listen.refuse_unspecified()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("jkb-serve")
         .build()?;
-    let (listener, addr) = bind(&runtime, cfg.addr)?;
+    let (listener, addr) = bind(&runtime, listen)?;
     let (serving, opener, ops_log) = initial(source, cfg);
     let token = token::mint()?;
     token::write(&cfg.token_path, &token)?;
@@ -1700,12 +1747,21 @@ async fn handle(
 const WRONG_BEARER: &str = "missing or wrong bearer token (it is rotated each time jkb serve \
                             starts; a role token may have been revoked, a ticket released)";
 
-/// The refusal of a check run's finish key that no longer authenticates, which says what to do; `None`
-/// for any other bearer, which keeps the generic text. It discloses nothing about any row.
+/// The refusal of a check run's finish key or a ticket that no longer authenticates, which says what
+/// to do; `None` for any other bearer, which keeps the generic text. Decided from the prefix alone, so
+/// it discloses nothing about any row or ticket.
 fn dead_bearer(given: &str) -> Option<ApiError> {
+    if given.starts_with(jkb_api::rbac::CHECK_RECORD_PREFIX) {
+        return Some(ApiError::with_code(
+            ErrorCode::Unauthorized,
+            jkb_api::rbac::DEAD_FINISH_KEY,
+        ));
+    }
+    // A ticket dies with its tool call or at its backstop, never by `jkb serve` rotating its own
+    // token, so the generic text sent whoever lost one looking for a restart that did not happen.
     given
-        .starts_with(jkb_api::rbac::CHECK_RECORD_PREFIX)
-        .then(|| ApiError::with_code(ErrorCode::Unauthorized, jkb_api::rbac::DEAD_FINISH_KEY))
+        .starts_with(jkb_api::rbac::TICKET_PREFIX)
+        .then(|| ApiError::with_code(ErrorCode::Unauthorized, jkb_api::rbac::dead_ticket()))
 }
 
 /// The recorded key a request whose bearer did not authenticate may be answered from, replay-only

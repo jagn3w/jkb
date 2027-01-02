@@ -16,6 +16,11 @@ fn submitted(decisions: Option<&[&str]>) -> Swarm {
     );
     let des = || s.as_agent(Some(("d1", "jkb-designer")));
     ok(&des(), json!({ "op": "role.bind", "uid": s.lead }));
+    // A design that declares an operator decision opens with the decision brief.
+    ok(
+        &s.kb.op,
+        json!({ "op": "task.edit", "uid": s.lead, "text": briefed(), "append": true }),
+    );
     let mut fire = json!({ "op": "workflow.fire", "uid": s.lead, "event": "submit_design" });
     if let Some(d) = decisions {
         fire["decisions"] = json!(d);
@@ -23,6 +28,20 @@ fn submitted(decisions: Option<&[&str]>) -> Swarm {
     let m = Swarm::moved(ok(&des(), fire));
     assert!(m.moved && m.phase == "design_review", "{m:?}");
     s
+}
+
+/// A Design section carrying the decision brief: each of jkb's brief labels in order, then the build
+/// detail.
+fn briefed() -> String {
+    use jkb_core::workflow::approvals::{BRIEF, BUILD};
+    let mut text = String::from("Design: Approve: read it once.\n");
+    for label in BRIEF {
+        text.push_str(label);
+        text.push_str("\nWhat the part says.\n");
+    }
+    text.push_str(BUILD);
+    text.push_str("\nThe files.\n");
+    text
 }
 
 fn show(b: &LocalBackend, uid: &str) -> crate::rbac::WorkflowView {
@@ -83,6 +102,58 @@ fn a_declared_kind_waits_for_the_operator_whatever_the_strategy_lets_the_coordin
         &s.as_agent(None),
         json!({ "op": "task.tag", "uid": s.lead, "facet_value": "operator-decision=none", "mode": "set" }),
     );
+    let m = Swarm::moved(
+        s.coordinator(json!({ "op": "workflow.fire", "uid": s.lead, "event": "approve_design" })),
+    );
+    assert!(!m.moved, "{m:?}");
+    s.operator_fires("approve_design", None);
+}
+
+#[test]
+fn a_coordinator_sends_back_a_declared_design_and_the_operator_still_approves() {
+    let s = submitted(Some(&["security", "flagged"]));
+    let v = show(&s.as_agent(None), &s.lead);
+    assert!(
+        v.may_fire.contains(&"reject_design".to_owned()),
+        "{:?}",
+        v.may_fire
+    );
+    assert!(
+        !v.may_fire.contains(&"approve_design".to_owned()),
+        "{:?}",
+        v.may_fire
+    );
+    // A send-back without a reason is refused before anything moves: the operator reads it.
+    let e = call(
+        &s.as_agent(None),
+        json!({ "op": "workflow.fire", "uid": s.lead, "event": "reject_design" }),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    assert!(e.message.contains("--reason"), "{e:?}");
+    assert_eq!(s.phase(), "design_review");
+    let m = Swarm::moved(s.coordinator(json!({ "op": "workflow.fire", "uid": s.lead,
+        "event": "reject_design", "reason": "split the firewall change out" })));
+    assert!(m.moved && m.phase == "design", "{m:?}");
+    // The operator sees the send-back, its reason and the kinds it carries.
+    let last = show(&s.kb.op, &s.lead).history.pop().unwrap();
+    assert!(last.contains("reject_design"), "{last}");
+    assert!(last.contains("split the firewall change out"), "{last}");
+    assert!(
+        last.contains("[operator decisions: security, flagged]"),
+        "{last}"
+    );
+    // The revised design declares none, and still waits for the operator.
+    let m = Swarm::moved(ok(
+        &s.as_agent(Some(("d1", "jkb-designer"))),
+        json!({ "op": "workflow.fire", "uid": s.lead, "event": "submit_design",
+                "decisions": ["none"] }),
+    ));
+    assert!(m.moved && m.phase == "design_review", "{m:?}");
+    let v = show(&s.as_agent(None), &s.lead);
+    assert_eq!(v.next_role, "operator");
+    let kinds: Vec<_> = v.operator_only.iter().map(|k| k.kind.as_str()).collect();
+    assert_eq!(kinds, ["security", "flagged"]);
     let m = Swarm::moved(
         s.coordinator(json!({ "op": "workflow.fire", "uid": s.lead, "event": "approve_design" })),
     );

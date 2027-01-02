@@ -3204,6 +3204,75 @@ fn a_ticketed_start_keeps_only_its_own_sessions_claim_and_binds_the_subagent() {
     assert_eq!(at.holder(&member).as_deref(), Some("claude-session:sess-1"));
 }
 
+/// A swarm implementer held to its lead starts the lead's whole group in that one authorized call —
+/// the members are claimed by the kept owner and placed — while its own direct start of a member is
+/// still refused: the hold is unchanged, and the group is carried only by the callee.
+#[test]
+fn a_held_implementer_starting_its_lead_starts_the_group_but_not_a_member_directly() {
+    let at = Attested::new();
+    let op = &at.kb.op;
+    let owner = "claude-session:sess-1"; // harness-leak: the owner an attested ticket claims as
+    let place = json!({ "branch": "swarm-task/g", "repo": "proj", "onto": "fleet/batch" });
+    let main = at.mint("sess-1", None, "t-1");
+    let (lead, member) = (add(op, "lead"), add(op, "member"));
+    for uid in [&lead, &member] {
+        ok(
+            op,
+            json!({ "op": "task.tag", "uid": uid, "facet_value": format!("swarm-lead={lead}"),
+                    "mode": "set" }),
+        );
+    }
+    ok(
+        &main,
+        json!({ "op": "task.claim", "uid": lead, "owner": owner }),
+    );
+    let place_of = |uid: &str| {
+        let uid = uid.to_owned();
+        at.kb
+            .db
+            .read(move |c| {
+                let id = jkb_core::item::id_for_uid(c, &uid)?.expect("task");
+                let branch: Vec<String> = jkb_core::tag::applications(c, id)?
+                    .into_iter()
+                    .filter(|(f, _)| f == "branch")
+                    .map(|(_, v)| v)
+                    .collect();
+                Ok((branch, jkb_core::transition::land_target(c, id)?))
+            })
+            .unwrap()
+    };
+
+    let sub = at.mint("sess-1", Some("impl-1"), "t-2");
+    // Bound to the lead by a first write, as the implementer's template binds it.
+    match ok(
+        &sub,
+        json!({ "op": "task.start", "uid": lead, "keep": owner,
+                "place": place }),
+    ) {
+        Response::Taken { taken } => assert!(taken),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        at.holder(&member).as_deref(),
+        Some(owner),
+        "the member is claimed by the kept owner"
+    );
+    assert_eq!(
+        place_of(&member),
+        (
+            vec!["swarm-task/g".to_owned()],
+            Some("fleet/batch".to_owned())
+        )
+    );
+    // The hold is unchanged: the implementer does not start a member on its own.
+    refused(
+        &sub,
+        json!({ "op": "task.start", "uid": member, "keep": owner,
+                "place": { "branch": "swarm-task/other", "repo": "proj", "onto": "fleet/batch" } }),
+    );
+    assert_eq!(place_of(&member).0, vec!["swarm-task/g".to_owned()]);
+}
+
 /// Switching a session to work autonomously is the operator's alone: the container's credential, a
 /// coordinator's grant, the session's own main agent and its subagents are all refused it, on and off
 /// alike, so no session switches itself or another on. Reading where it stands is open to the roles

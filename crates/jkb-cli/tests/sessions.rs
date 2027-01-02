@@ -98,6 +98,18 @@ impl Fixture {
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
+    /// The task's transition history, as `task why --json` reports it.
+    fn history_of(&self, uid: &str) -> Vec<serde_json::Value> {
+        let out = self
+            .jkb()
+            .args(["--global", "--json", "task", "why", uid])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["history"].as_array().cloned().unwrap_or_default()
+    }
+
     fn status_of(&self, uid: &str) -> String {
         let out = self
             .jkb()
@@ -5288,6 +5300,26 @@ fn start_and_the_gate_read_go_through_the_daemon() {
     assert_eq!(still["gate"], "make test", "the stored gate is untouched");
 }
 
+/// A `task work` run by `run` while a live sweep holds its lease: refused, and the session it would
+/// have resumed left as it was — still `in_progress`, with no transition written.
+fn refused_while_a_sweep_runs(f: &Fixture, uid: &str, run: impl FnOnce() -> std::process::Output) {
+    let before = f.history_of(uid).len();
+    sweep_lease(&f.db, Some("host:1 nonce"));
+    let blocked = run();
+    sweep_lease(&f.db, None);
+    assert!(!blocked.status.success(), "{blocked:?}");
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("sweep is running"),
+        "{blocked:?}"
+    );
+    assert_eq!(f.status_of(uid), "in_progress", "the session it refused");
+    assert_eq!(
+        f.history_of(uid).len(),
+        before,
+        "the refused run wrote no transition"
+    );
+}
+
 /// **A container session's deferred disposal is finished by the host** (tasks S6.4 stage 3). `work`,
 /// `sessions` and `abandon` run through the daemon; the record of a checkout the container could not
 /// move is written to the database with `~/repos` paths, which the daemon checks against its own home;
@@ -5332,14 +5364,7 @@ fn a_container_session_s_deferred_disposal_is_finished_by_the_host() {
     );
 
     // The host's sweep is in flight: the container cannot probe its holder, so it waits.
-    sweep_lease(&f.db, Some("host:1 nonce"));
-    let blocked = remote(&["task", "work", &uid]);
-    assert!(!blocked.status.success(), "{blocked:?}");
-    assert!(
-        String::from_utf8_lossy(&blocked.stderr).contains("sweep is running"),
-        "{blocked:?}"
-    );
-    sweep_lease(&f.db, None);
+    refused_while_a_sweep_runs(&f, &uid, || remote(&["task", "work", &uid]));
 
     // Nothing can be moved into a regular file, so the container defers.
     std::fs::write(f.repo.join(".jkb/archive"), b"in the way").unwrap();
@@ -5825,9 +5850,10 @@ fn a_session_that_cannot_be_opened_releases_its_claim() {
     );
 }
 
-/// **A session whose pending removal cannot be cancelled is not opened, and leaves no claim.** A sweep
+/// **A session whose pending removal cannot be cancelled is not opened, and writes nothing.** A sweep
 /// in flight (its lock held by a live process) may still be acting on the checkout, so `task work`
-/// refuses — and releases the claim it took, which nothing else would free.
+/// refuses — before the claim, so no claim is left for nothing else to free, and no `start` is left in
+/// the history of a task still `open`. The cancel came after the take, whose transition stayed.
 #[test]
 fn a_session_blocked_by_a_running_sweep_leaves_no_claim() {
     let f = Fixture::new();
@@ -5845,6 +5871,9 @@ fn a_session_blocked_by_a_running_sweep_leaves_no_claim() {
         .failure()
         .stderr(predicate::str::contains("sweep is running"));
     assert_eq!(claim_of(&f.db, &uid), None);
+    assert_eq!(f.status_of(&uid), "open", "the task was not started");
+    let history = f.history_of(&uid);
+    assert!(history.is_empty(), "no transition was written: {history:?}");
     let shown: serde_json::Value = serde_json::from_slice(
         &f.jkb()
             .args(["--global", "--json", "task", "show", &uid])
@@ -5952,6 +5981,7 @@ fn a_blocked_resume_of_a_claim_only_checkout_keeps_the_claim() {
         .success();
     let held = claim_of(&f.db, &uid);
     assert!(held.is_some());
+    let before = f.history_of(&uid).len();
     // pid 1 on this host always exists, so the sweep is live.
     sweep_lease(&f.db, Some("host:1 nonce"));
     f.jkb()
@@ -5960,6 +5990,11 @@ fn a_blocked_resume_of_a_claim_only_checkout_keeps_the_claim() {
         .failure()
         .stderr(predicate::str::contains("sweep is running"));
     assert!(claim_of(&f.db, &uid).is_some(), "the claim is kept");
+    assert_eq!(
+        f.history_of(&uid).len(),
+        before,
+        "the refused run wrote no transition"
+    );
 
     sweep_lease(&f.db, None);
     let again = f.work_onto(&uid, &onto);
@@ -9202,6 +9237,69 @@ fn check_reuse_follows_the_tree_and_the_merge_base() {
     );
 }
 
+/// **A step that reads history is not reused across a rewritten history.** Reuse is keyed on the
+/// tree, and check.sh's `personal identifiers` step scans the messages of the commits since the
+/// merge-base, which the tree does not fix; so its scope states the commits it scans as its reach
+/// (the real emission is pinned by `scripts/tests/dev-scripts.test.sh` case 36). Here a planted
+/// `scripts/check.sh` states its reach the same way: a reworded HEAD with the same tree is refused,
+/// naming the step, while the history it scanned is still granted.
+#[test]
+fn a_reworded_commit_is_not_covered_by_a_run_that_scanned_the_old_message() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new();
+    let script = f.repo.join("scripts/check.sh");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+ids="$(git rev-list main..HEAD | awk '{ printf "%s\"%s\"", (NR > 1 ? "," : ""), $0 }')"
+printf '{"name":"personal identifiers (scripts/scrub-scan.sh)","status":"pass","secs":null,"detail":null,"reach":[%s]}\n' "$ids" >"$JKB_CHECK_PLAN"
+[ "$JKB_CHECK_PLAN_ONLY" = 1 ] && exit 0
+printf '{"name":"personal identifiers (scripts/scrub-scan.sh)","status":"pass","secs":1}\n' >>"$JKB_CHECK_STEPS"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(&f.repo, &["add", "scripts/check.sh"]);
+    git(&f.repo, &["commit", "-qm", "check"]);
+    git(&f.repo, &["switch", "-qc", "feat"]);
+    std::fs::write(f.repo.join("a.txt"), "a\n").unwrap();
+    git(&f.repo, &["add", "a.txt"]);
+    git(&f.repo, &["commit", "-qm", "a"]);
+    let check = ["./scripts/check.sh", "--fast", "--base", "main"];
+    let (code, _, err) = f.check_run(&["--base", "main"], &check);
+    assert_eq!(code, 0, "{err}");
+    let scanned = git(&f.repo, &["rev-parse", "HEAD"]);
+    let scope = f.check_runs()[0]["scope"].clone();
+    assert_eq!(scope[0]["reach"], serde_json::json!([scanned]), "{scope}");
+    assert_eq!(
+        f.check_reuse(&["--base", "main"], &check),
+        0,
+        "the same history"
+    );
+    git(&f.repo, &["commit", "-q", "--amend", "-m", "a, reworded"]);
+    let out = f
+        .jkb()
+        .args(["check", "reuse", "--base", "main", "--"])
+        .args(check)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "a reworded commit: {said}");
+    assert!(
+        said.contains(
+            "the recorded run ran personal identifiers (scripts/scrub-scan.sh) over only"
+        ) && said.contains(&scanned),
+        "{said}"
+    );
+    git(&f.repo, &["reset", "-q", "--hard", &scanned]);
+    assert_eq!(
+        f.check_reuse(&["--base", "main"], &check),
+        0,
+        "the scanned history again"
+    );
+}
+
 /// **A run outlives the harness ticket it started under.** The harness moves a long foreground
 /// call to the background and fires `PostToolUse`, which releases the call's ticket; every fast tier
 /// runs past that point, so a record presented with the ticket at the end was refused ("missing or
@@ -9318,8 +9416,8 @@ fn a_check_run_records_after_its_ticket_is_released_mid_run() {
     assert_eq!(f.check_reuse(&[], &argv), 0, "the next round reuses it");
 }
 
-/// A `jkb serve` on a port chosen here (free when asked), so a test can stop it and start another
-/// on the same port: a client keys the drop directory by its daemon's port.
+/// A `jkb serve` on a port held by the caller (`jkb_daemon::testing::HeldPort`), so a test can stop it
+/// and start another on the same port: a client keys the drop directory by its daemon's port.
 fn serve_on(f: &Fixture, port: u16, token: &Path) -> Serve {
     use std::io::BufRead as _;
     let mut child = f
@@ -9346,24 +9444,23 @@ fn serve_on(f: &Fixture, port: u16, token: &Path) -> Serve {
     serve
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// **A run whose post fails is collected from its drop.** The daemon the run began on is gone by the
 /// run's end, so its `check.finish` cannot be sent: the run drops its result in the daemon's drop
 /// directory, says so, and keeps the command's exit status; the next `jkb serve` on that port
 /// collects it at its start, and the run reads as finished — collected from its drop file — and is
 /// reused.
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "jkb serve binds a port this test holds (jkb_daemon::testing::HeldPort), which only \
+              Linux's SO_REUSEADDR rule allows"
+)]
 fn a_run_whose_post_fails_is_collected_from_its_drop() {
     let f = Fixture::new();
     let token = f.home.path().join("daemon/token");
-    let port = free_port();
+    // Held for the whole test: both daemons bind it, and nothing else can take it between them.
+    let held = jkb_daemon::testing::HeldPort::new().unwrap();
+    let port = held.port();
     let first = serve_on(&f, port, &token);
     let url = format!("http://127.0.0.1:{port}");
     let gate = f.home.path().join("gate");
@@ -9752,4 +9849,140 @@ fn reconcile_judges_against_a_default_branch_with_no_default_name() {
         "{err}"
     );
     assert!(err.contains("git remote set-head origin"), "{err}");
+}
+
+impl Fixture {
+    /// Add `facet=value` to a task.
+    fn tag(&self, uid: &str, facet_value: &str) {
+        self.jkb()
+            .args(["--global", "task", "tag", "add", uid, facet_value])
+            .assert()
+            .success();
+    }
+
+    /// The task's `facet` value, as `task show --json` lists it.
+    fn facet_of(&self, uid: &str, facet: &str) -> Option<String> {
+        let out = self
+            .jkb()
+            .args(["--global", "task", "show", uid, "--json"])
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["tags"]
+            .as_array()?
+            .iter()
+            .find(|t| t["facet"] == facet)
+            .and_then(|t| t["value"].as_str())
+            .map(str::to_owned)
+    }
+}
+
+/// **The incident, end to end.** A swarm group of three on one branch, whose members were never
+/// claimed or started by hand: starting the lead starts them, so the queue's landing of the branch
+/// records every one of them, and exits 0. Before, the members were `open`, the lifecycle defines no
+/// landing from there, and only the lead was recorded (exec-1094, 2027-01-01).
+#[test]
+fn a_group_started_by_its_lead_lands_whole() {
+    let f = Fixture::new();
+    // The members are filed before the lead, so the landing asks them first.
+    let first = f.add_task("first member");
+    let lead = f.add_task("the lead");
+    let second = f.add_task("second member");
+    for uid in [&lead, &first, &second] {
+        f.tag(uid, &format!("swarm-lead={lead}"));
+    }
+    git(&f.repo, &["checkout", "-q", "-b", "group"]);
+    commit_in(&f.repo, "g.txt", "group work\n", "group work");
+    git(&f.repo, &["checkout", "-q", "main"]);
+    f.jkb()
+        .args([
+            "task", "start", &lead, "--branch", "group", "--onto", "main",
+        ])
+        .assert()
+        .success();
+    for uid in [&first, &second] {
+        assert_eq!(f.status_of(uid), "in_progress", "{uid} was not started");
+        assert_eq!(f.facet_of(uid, "branch").as_deref(), Some("group"));
+    }
+
+    git(&f.repo, &["merge", "-q", "--ff-only", "group"]);
+    let out = f
+        .jkb()
+        .args(["--json", "task", "landed", "group", "--onto", "main"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mut landed: Vec<&str> = v["landed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|u| u.as_str())
+        .collect();
+    landed.sort_unstable();
+    let mut all = vec![lead.as_str(), first.as_str(), second.as_str()];
+    all.sort_unstable();
+    assert_eq!(landed, all, "{v}");
+    assert!(v["held"].as_array().unwrap().is_empty(), "{v}");
+    for uid in [&lead, &first, &second] {
+        assert_eq!(f.status_of(uid), "done", "{uid}");
+    }
+}
+
+/// A task carrying a landed branch that was never started has no landing recorded — the lifecycle
+/// defines none from `open` — so `task landed` records the rest, names it with the remedy, and exits
+/// non-zero rather than letting the queue's caller believe it landed. The open task is left as it
+/// was, with no new row.
+#[test]
+fn a_landing_leaving_an_open_task_on_the_branch_fails() {
+    let f = Fixture::new();
+    let started = f.add_task("started on the branch");
+    let stray = f.add_task("never started");
+    git(&f.repo, &["checkout", "-q", "-b", "feat"]);
+    commit_in(&f.repo, "f.txt", "work\n", "feature work");
+    git(&f.repo, &["checkout", "-q", "main"]);
+    f.jkb()
+        .args([
+            "task", "start", &started, "--branch", "feat", "--onto", "main",
+        ])
+        .assert()
+        .success();
+    let repo = f
+        .facet_of(&started, "repo")
+        .expect("start records the repo");
+    f.tag(&stray, "branch=feat");
+    f.tag(&stray, &format!("repo={repo}"));
+    let rows = f.history_of(&stray).len();
+
+    git(&f.repo, &["merge", "-q", "--ff-only", "feat"]);
+    let out = f
+        .jkb()
+        .args(["task", "landed", "feat", "--onto", "main"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!("{stray} not recorded")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("jkb task start {stray} --branch feat --onto main")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("1 task(s) on feat recorded nothing"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&format!("{started} not recorded")),
+        "{stderr}"
+    );
+    assert_eq!(f.status_of(&started), "done", "the rest is still recorded");
+    assert_eq!(f.status_of(&stray), "open");
+    assert_eq!(
+        f.history_of(&stray).len(),
+        rows,
+        "nothing was recorded for it"
+    );
 }

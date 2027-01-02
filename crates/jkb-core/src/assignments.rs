@@ -378,6 +378,16 @@ pub(crate) fn withdraw_delivery(
     Ok(n)
 }
 
+/// The operator requests undelivered and sent before `?1 - ?2` with a task still `sent`, oldest
+/// first: what [`withdraw_expired`] withdraws. Its `kind` and `created_at` terms search
+/// `idx_exec_delivery_open_kind` (exec V3), whose predicate its `state` term repeats.
+pub(crate) const EXPIRED_SENDS_SQL: &str = "SELECT d.id FROM exec_delivery d \
+     WHERE d.kind = 'operator_request' AND d.state <> 'delivered' \
+       AND d.created_at <= ?1 - ?2 \
+       AND EXISTS (SELECT 1 FROM task_assignments a \
+                   WHERE a.delivery_id = d.id AND a.state = 'sent') \
+     ORDER BY d.id";
+
 /// Every operator request still undelivered past [`crate::exec_delivery::WINDOW_MS`] — no longer
 /// due on any path — has its `sent` tasks withdrawn, so nothing stays falsely sent. Run by
 /// [`crate::exec::settle`], which every delivery sweep and hook take runs first. Returns how many
@@ -387,14 +397,7 @@ pub(crate) fn withdraw_delivery(
 /// A database error.
 pub(crate) fn withdraw_expired(conn: &Connection, meta: &WriteMeta, now: i64) -> Result<usize> {
     let expired: Vec<i64> = conn
-        .prepare_cached(
-            "SELECT d.id FROM exec_delivery d \
-             WHERE d.kind = 'operator_request' AND d.state <> 'delivered' \
-               AND d.created_at <= ?1 - ?2 \
-               AND EXISTS (SELECT 1 FROM task_assignments a \
-                           WHERE a.delivery_id = d.id AND a.state = 'sent') \
-             ORDER BY d.id",
-        )?
+        .prepare_cached(EXPIRED_SENDS_SQL)?
         .query_map(params![now, crate::exec_delivery::WINDOW_MS], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut n = 0;

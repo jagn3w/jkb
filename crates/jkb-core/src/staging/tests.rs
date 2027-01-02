@@ -3,7 +3,7 @@ use jkb_types::{Gate, ItemId, SessionGate};
 use rusqlite::params;
 
 use super::{
-    ci_state, job_area, landing_gate, refuse_fast_if_red, touches_ci_only, CiState, Requester,
+    ci_state, job_area, landing_gate, refuse_unverified_if_red, touches_ci_only, CiState, Requester,
 };
 use crate::location::{set_facet, FACET_REPO};
 use crate::task::{create, NewTask};
@@ -39,12 +39,18 @@ fn task(db: &Db, uid: &str, repo: &str) -> ItemId {
 /// A landing row onto `BR` for `id`: head `n`, post `post` (or none), tier `gate`.
 fn landed(db: &Db, id: ItemId, n: u32, post: Option<u32>, gate: Option<&str>) {
     let (head, post, gate) = (sha(n), post.map(sha), gate.map(str::to_owned));
+    // As `transition` writes a tier: `recorded` is `fast` in V047's column, itself in `gate_tier`.
+    let legacy = gate
+        .as_deref()
+        .map(|g| if g == "recorded" { "fast" } else { g })
+        .map(str::to_owned);
     db.write_txn("t", move |c, m| {
         c.execute(
             "INSERT INTO task_transitions (txn_id, item_id, at, event, from_status, to_status,
-                 branch, onto, ref_commit, post, gate, gate_secs)
-             VALUES (?1, ?2, ?3, 'observed_landed', 'in_progress', 'done', 'w', ?4, ?5, ?6, ?7, 60)",
-            params![m.txn_id, id.get(), AT, BR, head, post, gate],
+                 branch, onto, ref_commit, post, gate, gate_secs, gate_tier)
+             VALUES (?1, ?2, ?3, 'observed_landed', 'in_progress', 'done', 'w', ?4, ?5, ?6, ?7, 60,
+                 ?8)",
+            params![m.txn_id, id.get(), AT, BR, head, post, legacy, gate],
         )?;
         Ok(())
     })
@@ -223,6 +229,16 @@ fn landing_gate_truth_table() {
     assert_eq!(ask(Requester::Operator, Some(Gate::Fast)), Ok(Gate::Fast));
     assert_eq!(ask(Requester::Operator, Some(Gate::Full)), Ok(Gate::Full));
     assert_eq!(ask(Requester::Operator, None), Ok(Gate::Full));
+    // Recorded is granted exactly where fast is, and never chosen when nothing is asked.
+    assert_eq!(ask(ci_r, Some(Gate::Recorded)), Ok(Gate::Recorded));
+    assert_eq!(
+        ask(Requester::Operator, Some(Gate::Recorded)),
+        Ok(Gate::Recorded)
+    );
+    for r in [local_r, none_r, Requester::Nobody] {
+        let e = ask(r, Some(Gate::Recorded)).unwrap_err();
+        assert!(e.contains("a recorded landing gate is refused"), "{e}");
+    }
 }
 
 #[test]
@@ -291,7 +307,7 @@ fn a_local_check_run_on_a_post_neither_reddens_nor_verifies() {
     let s = state(&db);
     assert!(s.red.is_none());
     assert_eq!(s.verified_through, None);
-    db.read(|c| refuse_fast_if_red(c, "jkb", BR, Gate::Fast))
+    db.read(|c| refuse_unverified_if_red(c, "jkb", BR, Gate::Fast))
         .unwrap();
 }
 
@@ -309,12 +325,15 @@ fn a_failing_job_makes_the_branch_red_and_pauses_fast_landings_only() {
     assert_eq!(red.failing.len(), 1);
     assert_eq!(red.failing[0].report.command, "CI/ui");
     assert_eq!(s.verified_through, Some(2));
-    let fast = db.read(|c| refuse_fast_if_red(c, "jkb", BR, Gate::Fast));
+    let fast = db.read(|c| refuse_unverified_if_red(c, "jkb", BR, Gate::Fast));
     assert!(fast.unwrap_err().to_string().contains("is red"));
-    db.read(|c| refuse_fast_if_red(c, "jkb", BR, Gate::Full))
+    // A recorded landing runs no gate at all: paused like a fast one.
+    let recorded = db.read(|c| refuse_unverified_if_red(c, "jkb", BR, Gate::Recorded));
+    assert!(recorded.unwrap_err().to_string().contains("is red"));
+    db.read(|c| refuse_unverified_if_red(c, "jkb", BR, Gate::Full))
         .unwrap();
     // Another staging branch is unaffected.
-    db.read(|c| refuse_fast_if_red(c, "jkb", "fleet/other", Gate::Fast))
+    db.read(|c| refuse_unverified_if_red(c, "jkb", "fleet/other", Gate::Fast))
         .unwrap();
 }
 
@@ -410,6 +429,24 @@ fn suspects_are_the_unverified_fast_landings_oldest_first_with_their_area() {
     assert!(!touches_ci_only(&["docs/x.md".to_owned()]));
 }
 
+#[test]
+fn a_recorded_landing_is_a_suspect_like_a_fast_one() {
+    let db = db();
+    for (n, gate) in [(1, "full"), (2, "recorded"), (3, "full"), (4, "fast")] {
+        let id = task(&db, &format!("task:t{n}"), "jkb");
+        landed(&db, id, n, Some(1000 + n), Some(gate));
+    }
+    ci(&db, 1004, "check", CheckOutcome::Fail);
+    let s = state(&db);
+    assert_eq!(s.landings[1].gate, Gate::Recorded);
+    let seqs: Vec<u32> = s.suspects(|_| None).iter().map(|x| x.landing.seq).collect();
+    assert_eq!(
+        seqs,
+        [2, 4],
+        "the landings that ran less than the full gate"
+    );
+}
+
 /// A CI row for `commit`'s job `job` in run `commit`, attempt `attempt`: its own page, started
 /// `attempt` minutes in; the run then finished on its newest attempt so far.
 fn ci_attempt(db: &Db, commit: u32, job: &str, attempt: u32, outcome: CheckOutcome) -> i64 {
@@ -441,7 +478,7 @@ fn a_passing_re_run_of_a_failed_job_clears_red() {
     let s = state(&db);
     assert!(s.red.is_none(), "{s:?}");
     assert_eq!(s.verified_through, Some(5));
-    db.read(|c| refuse_fast_if_red(c, "jkb", BR, Gate::Fast))
+    db.read(|c| refuse_unverified_if_red(c, "jkb", BR, Gate::Fast))
         .unwrap();
     // Attempt 3 fails; attempt 0 (an earlier start, recorded last) passing does not hide it.
     ci_attempt(&db, 1005, "check", 3, CheckOutcome::Fail);
@@ -808,4 +845,47 @@ fn undo_passes_over_the_ci_ledger_and_refuses_it_by_name() {
         .write_txn("t", move |c, m| crate::undo::undo(c, m, runs_txn))
         .unwrap_err();
     assert!(e.to_string().contains("ci_runs"), "{e}");
+}
+
+/// The landings read takes every `land` and `observed_landed` onto the branch, oldest first, and
+/// nothing else: not another event onto it, nor a landing onto another branch. It searches the
+/// partial index of landings, never scanning the transition log.
+#[test]
+fn the_landings_read_takes_only_landings_onto_the_branch_through_its_index() {
+    let db = db();
+    let a = task(&db, "task:a", "jkb");
+    let b = task(&db, "task:b", "jkb");
+    landed(&db, a, 1, Some(1001), Some("fast"));
+    db.write_txn("t", move |c, m| {
+        for (event, onto, head) in [
+            ("start", BR, 2),
+            ("land", "fleet/other", 3),
+            ("land", BR, 4),
+        ] {
+            c.execute(
+                "INSERT INTO task_transitions (txn_id, item_id, at, event, from_status, to_status,
+                     branch, onto, ref_commit, post, gate, gate_secs)
+                 VALUES (?1, ?2, ?3, ?4, 'open', 'in_progress', 'w', ?5, ?6, NULL, NULL, NULL)",
+                params![m.txn_id, b.get(), AT, event, onto, sha(head)],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let heads: Vec<Option<String>> = state(&db).landings.into_iter().map(|l| l.head).collect();
+    assert_eq!(heads, [Some(sha(1)), Some(sha(4))]);
+    let plan = db
+        .read(|c| {
+            let rows: Vec<String> = c
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", super::LANDINGS_ONTO_SQL))?
+                .query_map([BR], |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(
+        plan,
+        ["SEARCH task_transitions USING INDEX idx_task_transitions_landings (onto=?)"],
+        "the landings read no longer searches its index"
+    );
 }

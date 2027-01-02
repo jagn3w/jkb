@@ -197,7 +197,8 @@ impl OpPermission {
             Self::Design => {
                 "Write design documents: create, move, split, edit and stage them and their parts, \
                  apply changes, reply to threads, and record plans, prompts, targets, history flags and sources; \
-                 propose a work queue's order."
+                 grant a task a record edit of a design, when held to no task; propose a work queue's \
+                 order."
             }
             Self::DesignApprove => "Approve a part of a design, when it names this reviewer.",
             Self::Grant => "Hand out and revoke role grants, of the roles it may grant.",
@@ -564,6 +565,9 @@ impl Request {
             | Self::DesignPromptRecord { .. }
             | Self::DesignTarget { .. }
             | Self::DesignHistory { .. }
+            // Granting a record edit: any `design` holder may, but its target is shared (below),
+            // so only one held to no task — the coordinator's session or the operator — ever does.
+            | Self::DesignGrantRecord { .. }
             | Self::QueuePropose { .. }
             | Self::DesignSources { .. } => OpPermission::Design,
             Self::DesignApprove { .. }
@@ -836,6 +840,7 @@ impl Request {
             | Self::DesignPromptRecord { .. }
             | Self::DesignTarget { .. }
             | Self::DesignHistory { .. }
+            | Self::DesignGrantRecord { .. }
             | Self::DesignSources { .. }
             | Self::DesignApprove { .. }
             | Self::DesignApproveChange { .. }
@@ -1070,6 +1075,9 @@ impl Request {
             | Self::DesignTarget { .. }
             | Self::DesignHistory { .. }
             | Self::DesignSources { .. }
+            // A record edit's grant widens what a task's designer may write, so no principal held
+            // to a task grants one — to its own task or any other.
+            | Self::DesignGrantRecord { .. }
             | Self::DesignCompact { .. }
             | Self::DesignRetire { .. }
             | Self::DesignRestore { .. }
@@ -1294,6 +1302,25 @@ pub const TICKET_PREFIX: &str = "t_";
 /// How long a ticket lives if nothing releases it — the backstop for a Claude Code that crashed
 /// before its `PostToolUse`, `SubagentStop` or `SessionEnd` (D52.9). The Bash tool's own maximum.
 pub const TICKET_BACKSTOP: Duration = Duration::from_mins(10);
+
+/// The refusal of a ticket that authenticates nothing — released with its tool call, past
+/// [`TICKET_BACKSTOP`], or minted by a `jkb serve` that has since restarted. It says what to do and
+/// discloses nothing about any ticket, so the daemon gives it for any bearer with the
+/// [`TICKET_PREFIX`].
+///
+/// It names the backstop because that is what a long wait meets: on 2026-12-31 three `jkb staging
+/// land` waits stopped at ten minutes with the generic "rotated each time jkb serve starts", while
+/// one daemon served throughout, and the restart it pointed to was looked for and never found.
+#[must_use]
+pub fn dead_ticket() -> String {
+    format!(
+        "this tool call's attestation ticket is not live (released, expired, or minted by a jkb \
+         serve that has since restarted): a ticket lasts until its tool call ends, and at most {} \
+         minutes from when it was minted, so a wait longer than that loses it while what it waited \
+         for carries on — re-run the command",
+        TICKET_BACKSTOP.as_secs() / 60
+    )
+}
 
 /// What a ticket carries: what the harness reported, and the credential that minted it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2277,12 +2304,7 @@ pub fn resolve(
             .map(|t| t.get(token))
             .transpose()?
             .flatten()
-            .ok_or_else(|| {
-                unauthorized(
-                    "this tool call's attestation ticket is not live (released, expired, or minted \
-                     by a jkb serve that has since restarted) — re-run the command",
-                )
-            })?;
+            .ok_or_else(|| unauthorized(dead_ticket()))?;
         let minter = roles::get(conn, ticket.minted_by)?
             .filter(|g| g.revoked_at.is_none())
             .ok_or_else(|| unauthorized("the credential that minted this ticket was revoked"))?;
@@ -3393,8 +3415,8 @@ pub struct WorkflowView {
     pub matrix: String,
     /// The history, oldest first: `at event from->to by actor (reason)`.
     pub history: Vec<String>,
-    /// Why only the operator may approve or send back the task's design, whatever its strategy lets
-    /// the coordinator do ([`jkb_core::workflow::store::Current::operator_only`]); empty when the
+    /// Why only the operator may approve the task's design, whatever its strategy lets the
+    /// coordinator do ([`jkb_core::workflow::store::Current::operator_only`]); empty when the
     /// strategy decides alone, and from a daemon that predates it.
     #[serde(default)]
     pub operator_only: Vec<OperatorKind>,

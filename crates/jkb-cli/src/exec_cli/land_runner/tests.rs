@@ -1062,7 +1062,12 @@ fn gate_config(e: &E2e) -> GateConfig {
 
 /// A valid header for landing `feat` from `e`'s repository onto `staging`, as the runner sends it.
 fn gate_header(e: &E2e, id: &str) -> String {
-    let h = jkb_land::gate::Header {
+    gate_header_with(e, id, |_| ())
+}
+
+/// [`gate_header`], with `edit` applied first.
+fn gate_header_with(e: &E2e, id: &str, edit: impl FnOnce(&mut jkb_land::gate::Header)) -> String {
+    let mut h = jkb_land::gate::Header {
         id: id.to_owned(),
         repo: "t".to_owned(),
         branch: "feat".to_owned(),
@@ -1074,7 +1079,9 @@ fn gate_header(e: &E2e, id: &str) -> String {
         timeout_ms: 60_000,
         profile: None,
         command: None,
+        check_run: None,
     };
+    edit(&mut h);
     serde_json::to_string(&h).unwrap()
 }
 
@@ -1111,7 +1118,17 @@ fn real_pack(e: &E2e) -> Vec<u8> {
 /// it is open keeps one until its child execs (the descriptor is close-on-exec). That is a
 /// requeue, which the runner files again; here, the run is tried again.
 fn gate_pack(e: &E2e, id: &str, pack: &[u8]) -> jkb_land::gate::Outcome {
-    let mut input = gate_header(e, id).into_bytes();
+    gate_pack_with(e, id, pack, |_| ())
+}
+
+/// [`gate_pack`], the header edited by `edit` first.
+fn gate_pack_with(
+    e: &E2e,
+    id: &str,
+    pack: &[u8],
+    edit: impl FnOnce(&mut jkb_land::gate::Header),
+) -> jkb_land::gate::Outcome {
+    let mut input = gate_header_with(e, id, edit).into_bytes();
     input.push(b'\n');
     input.extend_from_slice(pack);
     let cfg = gate_config(e);
@@ -1124,6 +1141,27 @@ fn gate_pack(e: &E2e, id: &str, pack: &[u8]) -> jkb_land::gate::Outcome {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     panic!("the repository's gate lock stayed held for two seconds");
+}
+
+/// A recorded header that names no check run is refused after the pack is indexed and before
+/// anything runs; one naming a run whose base is an ancestor of both lands with no gate step.
+#[test]
+fn a_recorded_gate_names_its_check_run_and_runs_nothing() {
+    let e = recorded_e2e();
+    let pack = real_pack(&e);
+    let o = gate_pack_with(&e, "exec-1", &pack, |h| h.gate = jkb_types::Gate::Recorded);
+    assert_eq!(o.verdict, Verdict::Refused, "{}", o.detail);
+    assert!(o.detail.contains("names none"), "{}", o.detail);
+    let base = e.staging();
+    let o = gate_pack_with(&e, "exec-2", &pack, |h| {
+        h.gate = jkb_types::Gate::Recorded;
+        h.check_run = Some(jkb_types::exec::land::LandCheckRun { id: 9, base });
+    });
+    assert_eq!(o.verdict, Verdict::Landed, "{}", o.detail);
+    assert_eq!(o.check_run, Some(9));
+    assert!(o.graft.is_some(), "{}", o.detail);
+    let ran = std::fs::read_to_string(e.root.join("ran")).unwrap_or_default();
+    assert!(ran.is_empty(), "a gate step ran: {ran}");
 }
 
 /// Checked against the code before the spool: index-pack dies on the 12-byte header, while the gate
@@ -1408,6 +1446,126 @@ fn the_firewall_is_raised_once_per_landing_before_its_gate() {
     let s = e.land_branch("feat2");
     assert_eq!(s.exit_status, Some(0), "{}", E2e::output(&s));
     assert_eq!(e.order(), ["raise", "gate", "raise", "gate"]);
+}
+
+/// A recorded landing's E2e: every gate step the queue could run (build, test, the suite, check.sh,
+/// the ui half) appends its name to `<root>/ran`, so a test can say that none ran.
+fn recorded_e2e() -> E2e {
+    E2e::with(
+        |r| {
+            let ran = r.join("../../ran"); // fast-tier-inputs: climbs out of the test's temporary repository
+            let ran = ran.display();
+            for step in [
+                "scripts/build.sh",
+                "scripts/test.sh",
+                "scripts/tests/one.test.sh",
+                "scripts/check.sh",
+                "scripts/ui-gate.sh",
+            ] {
+                write_exec(
+                    &r.join(step),
+                    &format!("#!/bin/sh\necho {step} >>{ran}\nexit 0\n"),
+                );
+            }
+        },
+        |r| std::fs::write(r.join("f"), "base\nwork\n").unwrap(),
+    )
+}
+
+/// The operator's record of a passing fast-tier run of `branch`'s tip, measured against `base`.
+fn fast_pass_of(e: &E2e, branch: &str, base: &str) -> i64 {
+    let head = git(&e.repo, &["rev-parse", &format!("refs/heads/{branch}")]);
+    match ok(
+        &e.op,
+        &json!({ "op": "check.record", "repo": "t", "source": "local",
+                 "command": "./scripts/check.sh --fast --base staging",
+                 "commit_sha": head, "tree": "ef".repeat(20), "base": base, "clean": true,
+                 "outcome": "pass", "exit_code": 0, "duration_ms": 5,
+                 "scope": [{ "name": "rustfmt (check)", "status": "pass" }],
+                 "started_at": "2026-12-20T09:33:29.789Z" }),
+    ) {
+        Response::CheckRecorded { id } => id,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn file_recorded(e: &E2e, branch: &str) -> ExecView {
+    let head = git(&e.repo, &["rev-parse", &format!("refs/heads/{branch}")]);
+    let ask = json!({ "op": "staging.land", "repo": "t", "branch": branch, "onto": "staging",
+                      "repo_dir": e.repo.display().to_string(), "head": head,
+                      "gate": "recorded" });
+    match ok(&e.op, &ask) {
+        Response::ExecRequested { request, .. } => request,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A recorded landing lands on the graft alone: no firewall raised, no crate fetched, and no gate
+/// step run; the landing records the tier and the run it was admitted on.
+#[test]
+fn a_recorded_landing_lands_with_no_raise_no_fetch_and_no_gate_step() {
+    let e = recorded_e2e();
+    let before = e.staging();
+    let id = fast_pass_of(&e, "feat", &before);
+    let v = file_recorded(&e, "feat");
+    let admitted = v.land.clone().unwrap();
+    assert_eq!(admitted.gate, Some(jkb_types::Gate::Recorded));
+    assert_eq!(admitted.check_run.as_ref().map(|c| c.id), Some(id));
+    assert_eq!(e.run(), 1);
+    let s = e.status(&v.id);
+    let out = E2e::output(&s);
+    assert_eq!(s.exit_status, Some(0), "{out}");
+    assert_eq!(
+        s.land.as_ref().unwrap().verdict,
+        Some(Verdict::Landed),
+        "{out}"
+    );
+    assert_ne!(e.staging(), before, "the staging branch advanced");
+    assert_eq!(e.task_status(), "done");
+    assert!(
+        e.order().is_empty(),
+        "a raise or a fetch ran: {:?}",
+        e.order()
+    );
+    assert_eq!(e.raise.calls(), 0);
+    let ran = std::fs::read_to_string(e.root.join("ran")).unwrap_or_default();
+    assert!(ran.is_empty(), "a gate step ran: {ran}");
+    assert!(out.contains("gate: recorded"), "{out}");
+}
+
+/// A run whose base is not an ancestor of the head, or not of the staging tip, is refused before the
+/// gate runs: the change it measured may not hold the branch's change against the staging branch.
+#[test]
+fn a_recorded_landing_whose_run_base_is_not_an_ancestor_of_head_and_tip_is_refused() {
+    // The head itself: an ancestor of the head, not of the staging tip.
+    let e = recorded_e2e();
+    let before = e.staging();
+    let head = git(&e.repo, &["rev-parse", "refs/heads/feat"]);
+    fast_pass_of(&e, "feat", &head);
+    let v = file_recorded(&e, "feat");
+    assert_eq!(e.run(), 1);
+    let s = e.status(&v.id);
+    let out = E2e::output(&s);
+    assert_eq!(s.exit_status, Some(RUNNER_REFUSED), "{out}");
+    assert!(
+        out.contains("is not an ancestor of the staging tip"),
+        "{out}"
+    );
+    assert_eq!(e.staging(), before, "nothing moved");
+    assert_ne!(e.task_status(), "done");
+    let ran = std::fs::read_to_string(e.root.join("ran")).unwrap_or_default();
+    assert!(ran.is_empty(), "a gate step ran: {ran}");
+    // A commit on a side branch: an ancestor of neither.
+    let e = recorded_e2e();
+    e.branch("side", |r| std::fs::write(r.join("g"), "side\n").unwrap());
+    let side = git(&e.repo, &["rev-parse", "refs/heads/side"]);
+    fast_pass_of(&e, "feat", &side);
+    let v = file_recorded(&e, "feat");
+    assert_eq!(e.run(), 1);
+    let s = e.status(&v.id);
+    let out = E2e::output(&s);
+    assert_eq!(s.exit_status, Some(RUNNER_REFUSED), "{out}");
+    assert!(out.contains("is not an ancestor of the head"), "{out}");
 }
 
 #[test]
@@ -2264,8 +2422,7 @@ impl Rehearsal {
         let root = std::fs::canonicalize(t.path()).unwrap();
         std::fs::create_dir_all(root.join("repos")).unwrap();
         std::fs::create_dir_all(root.join("land")).unwrap();
-        let pin = std::fs::read_to_string(crate::manifest_dir().join("../../rust-toolchain.toml"))
-            .unwrap();
+        let pin = std::fs::read_to_string(crate::repo_file("rust-toolchain.toml")).unwrap();
         let channel = jkb_land::gate::rust_channel(&pin).unwrap();
         std::fs::create_dir_all(root.join(format!(
             "toolchain/rustup/toolchains/{channel}-{}-unknown-linux-gnu",

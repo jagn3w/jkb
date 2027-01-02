@@ -471,6 +471,25 @@ fn bound_agents_are_drawn_on_their_cards() {
     assert_eq!(ac.workers[0].session, S2);
 }
 
+/// A claimed card names its claim's owner, so a view can release that one claim; an unclaimed one none.
+#[test]
+fn a_claimed_card_names_its_claimant() {
+    let db = db();
+    let held = task(&db, "task:held", "repo-a", Some("fleet/x"), "in_progress");
+    task(&db, "task:free", "repo-a", Some("fleet/x"), "open");
+    with(&db, move |c| {
+        registry(c, S1, T0 - 10_000, None);
+        claim(c, held, S1, T0 - 5_000);
+    });
+    let f = read(&db, FloorAsk::default(), vec![], T0);
+    let owner = format!("claude-session:{S1}"); // harness-leak: a claim's owner as a session records it
+    assert_eq!(
+        card(&f, "task:held").2.claimant.as_deref(),
+        Some(owner.as_str())
+    );
+    assert_eq!(card(&f, "task:free").2.claimant, None);
+}
+
 /// A session's floor holds only its own work, each card saying why; its tasks with no land target are
 /// "not on a branch yet"; what its agents let go is "released".
 #[test]

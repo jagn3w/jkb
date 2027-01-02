@@ -883,7 +883,36 @@ pub(crate) fn work(
     session::ensure_excluded(&ctx.root)?;
     let onto = resolve_onto(kb, &ctx, &cwd, facts.land_target.as_deref(), onto, &name)?;
 
-    // Claim first: if someone else is on this task, stop before making a worktree they
+    // THE PENDING REMOVAL IS CANCELLED BEFORE THE CLAIM, and a refusal stops the verb.
+    //
+    // `revoke` is refused while a sweep runs, so a refusal means a sweep is in flight working from a
+    // snapshot that still lists this worktree — and its checks all pass, because the tree is
+    // registered, on the recorded HEAD and clean. Printing a note and handing the session back
+    // anyway licensed that sweep to archive the checkout the operator was just told to work in
+    // and force-delete its branch. `revoke`'s own doc already said the honest outcome is to
+    // refuse and have the operator re-run; this makes the caller obey it.
+    //
+    // BEFORE THE CLAIM, so a refusal comes while nothing is written: it used to come after the
+    // take, whose `start` transition then stayed in the history of a task left `in_progress` with
+    // its claim released. [`claim_session`] needs the [`archive::Revoked`] this returns, so the order
+    // is the type's, not this call site's. Cancelling first is safe against a sweep: one that
+    // finished before it is re-checked by `settle_gone_checkouts`, one running refuses it, and one
+    // starting after it finds no record for this checkout.
+    //
+    // Before `open_worktree` too, so a sweep sees either no worktree or no record — never a live
+    // checkout it still holds a licence for.
+    let revoked = archive::revoke(stores, &facts.uid, &worktree).with_context(|| {
+        format!(
+            "cannot open the session for {uid}: its pending removal could not be cancelled, \
+             and opening it anyway would let that sweep archive the checkout you were about \
+             to work in"
+        )
+    })?;
+    if revoked.cancelled() {
+        println!("cancelled the pending removal of {}", worktree.display());
+    }
+
+    // Claim next: if someone else is on this task, stop before making a worktree they
     // would have to clean up.
     //
     // The branch and its land target ride along **on the `start` transition**, because both are
@@ -902,45 +931,9 @@ pub(crate) fn work(
         repo: ctx.key.clone(),
         onto: Some(onto.clone()),
     };
-    let owner = claim_session(kb, judged, &facts, uid, &worktree, place.clone())?;
+    let owner = claim_session(kb, judged, revoked, &facts, uid, &worktree, place.clone())?;
 
-    // CANCELLED FIRST, and a refusal stops the verb.
-    //
-    // `revoke` is refused while a sweep runs, so a refusal means a sweep is in flight working from a
-    // snapshot that still lists this worktree — and its checks all pass, because the tree is
-    // registered, on the recorded HEAD and clean. Printing a note and handing the session back
-    // anyway licensed that sweep to archive the checkout the operator was just told to work in
-    // and force-delete its branch. `revoke`'s own doc already said the honest outcome is to
-    // refuse and have the operator re-run; this makes the caller obey it.
-    //
-    // Before `open_worktree`, so a sweep sees either no worktree or no record — never a live
-    // checkout it still holds a licence for.
-    //
-    // A refusal releases this run's claim, as a failed worktree add does: the verb stops, and a
-    // claim on a session nobody opened is a claim nothing else would free. **Unless the checkout is
-    // already there**: then the claim is alive by D27's rule, and it may be the only record of the
-    // checkout — a run stopped before its locate left nothing else — so releasing it would have the
-    // re-run fork a second session and `abandon` find neither (stage-2 review, round 7).
     let resumed = sessions.iter().any(|s| s.branch == branch);
-    archive::revoke(stores, &facts.uid, &worktree)
-        .inspect_err(|_| {
-            if !resumed {
-                let _ = kb.release(&facts.uid, &owner);
-            }
-        })
-        .map(|cancelled| {
-            if cancelled {
-                println!("cancelled the pending removal of {}", worktree.display());
-            }
-        })
-        .with_context(|| {
-            format!(
-                "cannot open the session for {uid}: its pending removal could not be cancelled, \
-                 and opening it anyway would let that sweep archive the checkout you were about \
-                 to work in"
-            )
-        })?;
-
     let resumed = settle_gone_checkouts(
         kb,
         &Gone {
@@ -1519,30 +1512,51 @@ fn judge_claim(kb: &Kb<'_>, facts: &TaskState, uid: &str, worktree: &Path) -> Re
 /// so a claim that changed hands since is refused rather than taken.
 ///
 /// Returns the owner the claim was taken as.
+///
+/// `revoked` is the proof that the checkout's pending removal was cancelled first
+/// ([`archive::revoke`]): a claim, and the `start` transition it writes, cannot be taken before it.
+/// A take lost after a cancel — a race with another run, or the task ending — writes nothing, but
+/// the cancel stays done, so the error says the checkout may now be kept.
 fn claim_session(
     kb: &Kb<'_>,
     judged: JudgedClaim,
+    revoked: archive::Revoked,
     facts: &TaskState,
     uid: &str,
     worktree: &Path,
     place: Place,
 ) -> Result<String> {
     let JudgedClaim { held } = judged;
-    let opener = opener_for(kb, held.as_deref(), worktree)?;
+    let cancelled = revoked.spend();
+    let lost = |e: anyhow::Error| {
+        if cancelled {
+            e.context(format!(
+                "the pending removal of {} was cancelled before the claim was lost; if nobody \
+                 resumes it, `jkb task abandon {uid}` or remove it by hand",
+                worktree.display()
+            ))
+        } else {
+            e
+        }
+    };
+    let opener = opener_for(kb, held.as_deref(), worktree).map_err(lost)?;
     let owner = owner::session_owner(worktree, opener.as_deref());
-    let ok = kb.take(TakeAsk {
-        uid: facts.uid.clone(),
-        take: Take {
-            owner: owner.clone(),
-            displace: held,
-        },
-        place,
-    })?;
-    anyhow::ensure!(
-        ok,
-        "{uid} was claimed by someone else while this command was checking — nothing was \
-         changed; run it again"
-    );
+    let ok = kb
+        .take(TakeAsk {
+            uid: facts.uid.clone(),
+            take: Take {
+                owner: owner.clone(),
+                displace: held,
+            },
+            place,
+        })
+        .map_err(lost)?;
+    if !ok {
+        return Err(lost(anyhow::anyhow!(
+            "{uid} was claimed by someone else while this command was checking — nothing was \
+             changed; run it again"
+        )));
+    }
     Ok(owner)
 }
 
@@ -2470,6 +2484,7 @@ mod tests {
                 open_subtasks: false,
                 writable: true,
                 landed: None,
+                record_grants: Vec::new(),
             };
         let e = super::refuse_unstartable("task:t", &state("needs_review", false, Some("no")))
             .unwrap_err();

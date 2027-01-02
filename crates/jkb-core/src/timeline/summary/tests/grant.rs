@@ -193,6 +193,9 @@ fn a_hold_carries_why_only_the_operator_may_decide_its_design() {
         ] {
             claim(c, id, S1, T0);
             bind(c, S1, agent, id);
+            let title = crate::item::get_content(c, id).unwrap().unwrap_or_default();
+            let design = crate::workflow::approvals::briefed("Design: Approve: read it once.");
+            crate::item::set_content(c, m, id, &format!("{title}\n\n{design}"), None).unwrap();
             let designer = Actor {
                 roles: vec![Role::Designer],
                 principal: format!("designer@{agent}"),

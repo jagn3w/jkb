@@ -47,6 +47,7 @@ import { hintOf, PlaceReader, PLACE_REREAD_MS, placeOf, SUMMARY_REREAD_MS, Summa
 import { TerminalArea } from "../sessions/TerminalArea";
 import { WorkPage } from "../sessions/WorkPage";
 import { readStrategies } from "../sessions/pageData";
+import { useWaitingDesigns } from "../sessions/waiting";
 import {
   branchWords,
   landsOnWords,
@@ -59,6 +60,9 @@ import {
   sessionPlaceExists,
   pageOf,
   railOf,
+  railOpened,
+  railPicked,
+  railPickedIn,
   requestIdOf,
   sessionWork,
   requestKey,
@@ -77,6 +81,8 @@ import {
   type Badge,
   type PageView,
   type Rail,
+  type RailPosition,
+  type RailPositions,
   type RequestTab,
   type SubTab,
 } from "../sessions/work";
@@ -607,6 +613,18 @@ export function SessionsTab(): React.JSX.Element {
     row === undefined
       ? undefined
       : railOf({ session: row.session, open: requests.open ?? [], ended: requests.ended, unseen: requests.unseen, card, finished: runs.rows, limit: railLimit, unread: runs.unread });
+  // Every design waiting on you, for the rail's Read & decide: read with the shown session's card
+  // (its re-reads and the request-triggered ones) and when the exec feed moves, and only while the
+  // Sessions tab is on screen.
+  const waiting = useWaitingDesigns(card, requests.version, shown);
+  // The switch's position, per window (`RailPositions`): the one last picked; a session not visited
+  // in this window opens where something waits, and keeps that until the operator picks.
+  const [railPositions, setRailPositions] = useState<RailPositions>(new Map());
+  const onRailOpened = useCallback((s: string, p: RailPosition): void => setRailPositions((was) => railOpened(was, s, p)), []);
+  const sessionName = (s: string): string => {
+    const r = named.find((x) => x.session === s);
+    return r === undefined ? s.slice(0, 8) : nameFor(r);
+  };
   // The Settings page's draft has unsaved changes: a dot on its sub-tab while it is on screen.
   const [settingsDirty, setSettingsDirty] = useState(false);
   const approvedUnseen = row === undefined || card === undefined ? 0 : unseenCount(seenApprovals, row.session, card.approved);
@@ -835,6 +853,17 @@ export function SessionsTab(): React.JSX.Element {
                   setPinned((p) => (p.includes(s) ? p : [...p, s]));
                 }}
                 onMore={() => setRailLimit(showMore)}
+                waiting={waiting}
+                kinds={strategies?.operator_kinds}
+                picked={railPicked(railPositions, row.session)}
+                onPick={(p) => setRailPositions((was) => railPickedIn(was, row.session, p))}
+                onOpened={(p) => onRailOpened(row.session, p)}
+                ready={card !== undefined}
+                sessionName={sessionName}
+                onReviewIn={(s, id) => {
+                  setPinned((p) => (p.includes(s) ? p : [...p, s]));
+                  nav.openSession(s, { request: { kind: "review", id } });
+                }}
               />
             )}
           </aside>

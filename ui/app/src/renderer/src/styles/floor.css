@@ -18,6 +18,56 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
+  max-width: 1600px;
+}
+
+/* The Now strip: who is moving a task right now, and what waits for you, above every repository. */
+.floor-now {
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: var(--space-2) var(--space-3);
+}
+
+.floor-now-head {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+  letter-spacing: var(--label-tracking);
+}
+
+.floor-now-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--text-sm);
+}
+
+.floor-now-item[data-verdict="waiting_on_you"],
+.floor-now-item[data-verdict="stuck"],
+.floor-now-item[data-kind="request"] {
+  color: var(--alert);
+}
+
+.floor-now-empty {
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+/* The folds: released work and what nobody moved in three days, closed by default. */
+.floor-fold > summary {
+  cursor: pointer;
+}
+
+.floor-fold[open] > summary {
+  margin-bottom: var(--space-2);
+}
+
+.floor-older > .floor-lane + .floor-lane,
+.floor-older > .floor-loose {
+  margin-top: var(--space-2);
 }
 
 .floor-repo {
@@ -90,6 +140,59 @@
 .floor-card-title {
   text-align: left;
   font-size: var(--text-sm);
+  min-width: 0;
+}
+
+/* The title's text, cut to two lines; it is the explained element, so its hover has the whole title. */
+.floor-card-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  white-space: normal;
+}
+
+/* A flag on a card whose bookkeeping drifted, with the action that settles it. */
+.floor-card-flag {
+  margin: 2px 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--alert);
+}
+
+.floor-card-flag .bar-button {
+  font-size: var(--text-xs);
+}
+
+.floor-earlier {
+  font-size: var(--text-xs);
+}
+
+/* Compact: each card on one line, its title clamped to one. */
+/* Centred, not on the baseline: a chip's sprite sits on the baseline and lifts its words above the title's. */
+.floor-card[data-compact] {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.floor-card[data-compact] .floor-card-flag {
+  margin: 0;
+}
+
+.floor-card[data-compact] .floor-card-title {
+  flex: 1 1 8rem;
+  min-width: 0;
+}
+
+.floor-card[data-compact] .floor-card-name {
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
 }
 
 .floor-card-meta {

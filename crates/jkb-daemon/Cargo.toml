@@ -38,6 +38,11 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "net", "macros", "time", "sync", "signal"] }
 
+[features]
+# `testing::HeldPort`, the loopback port a test holds for its whole run. Enabled only by test builds
+# (jkb-cli's dev-dependency); no product build turns it on.
+testing = []
+
 [dev-dependencies]
 # Every statement these tests run is plan-audited (jkb-core `src/plan_audit`): tests only.
 jkb-core = { version = "0.1.0", path = "../jkb-core", features = ["plan-audit"] }

@@ -265,88 +265,52 @@ fn trusted_local_is_the_set_rbac_lets_write_local_rows() {
     assert_eq!(writers, trusted);
 }
 
-/// The coordinator's approval of the record held one condition: a local row is advisory, which is
-/// acceptable ONLY because no landing path reads one — the merge queue and the land runner always
-/// run their own gate. Pinned here: no file on a landing path names the record (its core module,
-/// its table, or its read ops). Every check-run read goes through `jkb_core::check_run`, because
-/// only that module (and its migration) names the table. The one exception is CI's verdict on a
-/// staging branch, which a fast landing onto it consults: that reaches a landing path only through
-/// `jkb_core::staging`, which reads CI rows alone (a local row never reddens or verifies a branch,
-/// pinned there by `a_local_check_run_on_a_post_neither_reddens_nor_verifies`).
+/// A local row decides exactly one thing on a landing path: a `recorded` landing (the operator's
+/// ruling of 2027-01-01, which retired "a local row is advisory"). The Rust half is `jkb_core`'s
+/// `no_landing_crate_reads_a_check_run`, whose tests walk every crate already, and which pins the one
+/// landing-path read ([`jkb_core::check_run::landing_pass`] and `no_landing_pass`, from
+/// `crates/jkb-api/src/land.rs`). This is the scripts half: the merge queue names no read of the
+/// record (its core module, its table, its read ops or its row type), and no script reads its table
+/// directly.
 #[test]
-fn no_landing_path_reads_a_check_run() {
-    let root = crate::manifest_dir().join("../..");
-    let landing = [
-        "crates/jkb-land",
-        "crates/jkb-land-host",
-        "crates/jkb-land-trust",
-        "crates/jkb-api/src/land.rs",
-        "crates/jkb-api/src/land",
-        "crates/jkb-api/src/review_gate.rs",
-        "crates/jkb-api/src/sessions.rs",
-        "crates/jkb-core/src/exec/land.rs",
-        "crates/jkb-core/src/exec/land",
-        "crates/jkb-core/src/reviews.rs",
-        "crates/jkb-cli/src/land_cli.rs",
-        "crates/jkb-cli/src/session.rs",
-        "crates/jkb-cli/src/staging.rs",
-        "crates/jkb-cli/src/exec_cli/land_runner.rs",
-        "crates/jkb-cli/src/exec_cli/land_runner",
-        "scripts/merge-queue.sh",
-    ];
-    let names = [
-        "check_run",
-        "check_runs",
-        "CheckShow",
-        "CheckReuse",
-        "CheckRun",
-    ];
-    let phrases = ["check.show", "check.reuse", "check show", "check reuse"];
-    let mut files = Vec::new();
-    for p in landing {
-        let path = root.join(p);
-        assert!(
-            path.exists(),
-            "{p} is gone: update this list to where landing lives now"
-        );
-        walk(&path, &mut files);
+fn no_landing_script_reads_a_check_run() {
+    let queue = crate::repo_file("scripts/merge-queue.sh");
+    let text = std::fs::read_to_string(&queue).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}: update this test to where the merge queue lives now",
+            queue.display()
+        )
+    });
+    let tokens: Vec<&str> = text
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .collect();
+    for n in ["check_runs", "CheckShow", "CheckReuse", "CheckRun"] {
+        assert!(!tokens.contains(&n), "scripts/merge-queue.sh names `{n}`");
     }
-    for f in &files {
-        let text = std::fs::read_to_string(f).unwrap_or_default();
-        let tokens: Vec<&str> = text
-            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .collect();
-        for n in names {
-            assert!(!tokens.contains(&n), "{} names `{n}`", f.display());
-        }
-        for p in phrases {
-            assert!(!text.contains(p), "{} names `{p}`", f.display());
-        }
+    for p in [
+        "check.show",
+        "check.reuse",
+        "check show",
+        "check reuse",
+        "check_run::",
+    ] {
+        assert!(!text.contains(p), "scripts/merge-queue.sh names `{p}`");
     }
-    // And the table is named only by its module and its migration.
+    let scripts = crate::repo_file("scripts/");
     let mut all = Vec::new();
-    walk(&root.join("crates"), &mut all);
-    walk(&root.join("scripts"), &mut all);
+    walk(&scripts, &mut all);
+    assert!(
+        all.len() > 10,
+        "walked {} scripts; the walk is broken",
+        all.len()
+    );
     for f in &all {
-        let rel = f
-            .strip_prefix(&root)
-            .unwrap_or(f)
-            .to_string_lossy()
-            .into_owned();
-        if rel.starts_with("crates/jkb-core/src/check_run")
-            || rel.ends_with("V045__check_runs.sql")
-            || rel.ends_with("V063__ci_runs.sql")
-            || rel.ends_with("V065__check_run_allocation.sql")
-            || rel.starts_with("crates/jkb-core/src/changelog.rs")
-            || rel.starts_with("crates/jkb-api/src/check/tests.rs")
-        {
-            continue;
-        }
         let text = std::fs::read_to_string(f).unwrap_or_default();
         for sql in ["FROM check_runs", "JOIN check_runs", "UPDATE check_runs"] {
             assert!(
                 !text.contains(sql),
-                "{rel} reads the table directly: `{sql}`"
+                "{} reads the table directly: `{sql}`",
+                f.display()
             );
         }
     }

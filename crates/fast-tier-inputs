@@ -1,0 +1,74 @@
+# The files outside its own directory that a crate's build or tests read, one `<crate> <path>` per
+# line, the path relative to the repository root and ending in `/` for a whole directory: files
+# outside crates/, and other crates' files the crate reads as files rather than depends on.
+# scripts/check.sh's fast tier tests a crate when one of its paths changes, as it does for a change
+# to the crate itself (with every crate depending on it, and jkb-core), and tests no crate for a
+# changed path outside crates/ that no line names (lib.sh's gate_affected_crates).
+#
+# This list is checked, both ways: scripts/tests/dev-scripts.test.sh case22 runs crate-reads.py,
+# which finds every such read and fails when no line of that crate covers it, or when a line covers
+# no read. A crate's Rust reads outside its directory only through include_str!/include_bytes! of a
+# `../` literal or its `repo_file("<path from the root>")`, called with a literal; any other way of
+# reaching the root fails the case. So a test that starts reading a new file adds its line here in
+# the same change, and the guard names the file and the crate when it does not. jkb-core, which the
+# fast tier tests on every change, reads every crate through its `crates_scan()` and lists no
+# crates/ path. The build inputs every crate compiles from (Cargo.toml, Cargo.lock,
+# rust-toolchain.toml, .cargo/ and the lint configs) are lib.sh's _GATE_BUILD_INPUTS and never
+# listed; nor is anything under docs/, .github/ or macos/, which no crate may read.
+#
+# A change to this file tests every crate: it sits under crates/ and belongs to no crate.
+
+# The swarm's workflow graphs and roles the ui tests on, written and held by the workflows tests.
+jkb-api ui/app/test/fixtures/workflow-graphs.json
+jkb-api ui/app/test/fixtures/workflow-roles.json
+# The wire fixtures the ui decodes, written and held by tests.rs, tasks.rs and queue.rs.
+jkb-api ui/core/test/fixtures/api-wire.json
+jkb-api ui/core/test/fixtures/board-wire.json
+jkb-api ui/core/test/fixtures/queue-wire.json
+# check/tests.rs walks scripts/ for a reader of the check-run record (jkb-core's check_run tests
+# walk the crates); workflows/tests.rs reads setup.sh.
+jkb-api scripts/
+
+# commands.rs embeds the four swarm commands with include_str! and its tests read every
+# .claude/<kind>/ directory the embedded set must match.
+jkb-cli .claude/
+# hook_retry.rs's tests read the managed settings; transcripts.rs embeds the sweep script.
+jkb-cli .container/managed-settings.json
+jkb-cli .container/sweep-transcripts.sh
+# main.rs's tests read AGENTS.md.
+jkb-cli AGENTS.md
+# tests/cli.rs exports into a copy of the packaged agent templates.
+jkb-cli crates/jkb-core/src/workflow/agents.json
+# gitrepo.rs's spawn scan walks the land runner's two crates, whose spawns the binary runs.
+jkb-cli crates/jkb-land/
+jkb-cli crates/jkb-land-trust/
+# scrub.rs embeds the scanner it runs.
+jkb-cli scripts/scrub-scan.sh
+# ui_wire.rs generates the ui's wire module and code_cli.rs a wire fixture; each keeps it current.
+jkb-cli ui/core/src/generated/wire.ts
+jkb-cli ui/core/test/fixtures/code-wire.json
+
+# workflow/agents/tests.rs holds the packaged swarm templates to the commands, CLAUDE.md and the
+# scripts they name (cargo-pool.sh through include_str!).
+jkb-core .claude/commands/
+jkb-core CLAUDE.md
+jkb-core scripts/cargo-pool.sh
+jkb-core scripts/setup.sh
+
+# tests/boundary.rs holds the land runner's crates to their dependencies, lints and spawns, and
+# runs `cargo tree` in jkb-cli, the binary that builds them.
+jkb-land crates/jkb-cli/
+jkb-land crates/jkb-fsm/
+jkb-land crates/jkb-land-host/
+jkb-land crates/jkb-land-trust/
+jkb-land crates/jkb-types/
+
+# Operator-gated, so read the older way (crate-reads.py's exempt crate): jail/tests.rs reads the
+# image's Dockerfile; trust/tests.rs names .claude/worktrees/ paths as data to a path check, which
+# the guard cannot tell from a read (never tracked, so never a change).
+jkb-land-trust .container/Dockerfile
+jkb-land-trust .claude/worktrees/
+
+# exec/land.rs embeds the merge queue and its fetch script with include_str!.
+jkb-types scripts/land-fetch.sh
+jkb-types scripts/merge-queue.sh

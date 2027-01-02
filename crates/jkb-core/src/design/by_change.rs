@@ -31,16 +31,51 @@ pub fn handle(span: &str, word: &str) -> String {
     format!("{}.{word}", span.strip_prefix("span:").unwrap_or(span))
 }
 
-/// The span and word a change handle names ([`Change::handle`]).
+/// The handle of the run of new text whose first word is `word` (`<client>.<clock>`):
+/// `new.<client>.<clock>`. It cannot be read as a span's handle: a minted span id is lowercase hex,
+/// and `n` and `w` are not hex digits.
+#[must_use]
+pub fn new_text_handle(word: &str) -> String {
+    format!("{NEW_TEXT}{word}")
+}
+
+/// The prefix of a new-text handle ([`new_text_handle`]).
+const NEW_TEXT: &str = "new.";
+
+/// What a change handle names ([`parse_handle`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Handle {
+    /// A change to approved text: its span (`span:<id>`) and its first word's Yjs id.
+    Change {
+        /// The span it changes.
+        span: String,
+        /// Its first word's Yjs id, `<client>.<clock>`.
+        word: String,
+    },
+    /// A run of new text no span covers: its first word's Yjs id ([`new_text_handle`]).
+    NewText {
+        /// Its first word's Yjs id, `<client>.<clock>`.
+        word: String,
+    },
+}
+
+/// What a change handle names: a span's change ([`Change::handle`]) or a run of new text
+/// ([`new_text_handle`]).
 ///
 /// # Errors
-/// A token not of the shape [`handle`] writes.
-pub fn parse_handle(token: &str) -> Result<(String, String)> {
+/// A token not of the shape [`handle`] or [`new_text_handle`] writes.
+pub fn parse_handle(token: &str) -> Result<Handle> {
     let bad = || {
         invalid(format!(
             "`{token}` is not a change's handle — use one `jkb design cat` printed under `changes:`"
         ))
     };
+    if let Some(word) = token.strip_prefix(NEW_TEXT) {
+        crdt::parse_word(word).map_err(|_| bad())?;
+        return Ok(Handle::NewText {
+            word: word.to_owned(),
+        });
+    }
     let (span, word) = token.split_once('.').ok_or_else(bad)?;
     if span.is_empty()
         || !span
@@ -50,11 +85,15 @@ pub fn parse_handle(token: &str) -> Result<(String, String)> {
         return Err(bad());
     }
     crdt::parse_word(word).map_err(|_| bad())?;
-    Ok((format!("span:{span}"), word.to_owned()))
+    Ok(Handle::Change {
+        span: format!("span:{span}"),
+        word: word.to_owned(),
+    })
 }
 
 /// Approve design `uid` as the reviewer read it at `base`: the change `change` names (a handle,
-/// [`Change::handle`]), or — with `None` — **every change still pending of those read at `base`**:
+/// [`Change::handle`], or a run of new text's, [`new_text_handle`], which gives the run its span as
+/// below), or — with `None` — **every change still pending of those read at `base`**:
 ///
 /// - each pending change of an approved span ([`approve_change`], a move's two halves together);
 /// - each span reading PROPOSED in `base` (never approved, or its anchors moved off its words),
@@ -95,7 +134,13 @@ pub fn approve_design(
         {
             return with_confirmed(conn, meta, design, approver, Some(token), Settled::Already);
         }
-        let (span, word) = parse_handle(token)?;
+        let (span, word) = match parse_handle(token)? {
+            Handle::Change { span, word } => (span, word),
+            Handle::NewText { word } => {
+                let outcome = approve_new_word(conn, meta, (design, uid), base, &word, approver)?;
+                return with_confirmed(conn, meta, design, approver, Some(token), outcome);
+            }
+        };
         let Some((_, of, of_uid)) = span_or_gone(conn, &span)? else {
             return Ok(Settled::Already);
         };
@@ -175,6 +220,82 @@ pub fn approve_design(
     with_confirmed(conn, meta, design, approver, None, outcome)
 }
 
+/// Approve the run of new text whose first word is `word`, as read at `base` ([`new_text_run`]):
+/// give it a span naming the approver as its reviewer and approve it ([`approve_new_text`]). A run
+/// approved or undone since answers [`Settled::Already`].
+fn approve_new_word(
+    conn: &Connection,
+    meta: &WriteMeta,
+    (design, uid): (ItemId, &str),
+    base: &str,
+    word: &str,
+    approver: &Approver,
+) -> Result<Settled<ChangesApproved>> {
+    let version = Version::parse(base)?;
+    let (now, _) = load(conn, design)?;
+    let read = load_base(conn, design, &version, &now)?;
+    let reader = crate::Conn::of(conn, meta);
+    let Some(run) = new_text_run(&reader, design, (&now, &read), word)? else {
+        return Ok(Settled::Already);
+    };
+    let made = approve_new_text(conn, meta, (design, uid), (base, &read), &[run], approver)?;
+    let mut spans = Vec::new();
+    for span in &made {
+        if let Some((item, d, _)) = span_or_gone(conn, span)? {
+            spans.push(span_now(&reader, &item, d)?);
+        }
+    }
+    Ok(Settled::Now(ChangesApproved {
+        spans,
+        gone: Vec::new(),
+        made,
+        confirmed: 0,
+    }))
+}
+
+/// The run of new text in `read` (the version read, against `now`) whose first word is `word` —
+/// what a new-text handle ([`new_text_handle`]) names. `None` when it is settled: approved since
+/// (a span covers all of it now) or undone (none of it is left). Refused as stale when part of it
+/// was covered or removed since, and refused outright when `word` starts no run of new text in
+/// `read` (a word of approved text, a word inside a run, or a made-up one).
+///
+/// # Errors
+/// A malformed word, a word that names no new text in `read`, a run changed since, or a database
+/// error.
+pub(super) fn new_text_run(
+    conn: &crate::Conn<'_>,
+    design: ItemId,
+    (now, read): (&Crdt, &Crdt),
+    word: &str,
+) -> Result<Option<(u32, u32)>> {
+    let first = crdt::parse_word(word)?;
+    let analysed = analyse(conn, design, read)?;
+    let Some((start, end)) = read_runs(&analysed, read)
+        .into_iter()
+        .find(|(s, _)| read.ids(*s, *s + 1).first() == Some(&first))
+    else {
+        return Err(invalid(format!(
+            "change {} names no new text in the version you read — use a handle `jkb design cat` \
+             listed at that version",
+            new_text_handle(word)
+        )));
+    };
+    let ids = read.ids(start, end);
+    let covered = now_covered(conn, design, now)?;
+    let present = |id: &yrs::ID| now.all_present(std::slice::from_ref(id));
+    if ids.iter().all(|id| covered.contains(id)) || !ids.iter().any(present) {
+        return Ok(None);
+    }
+    if ids.iter().any(|id| covered.contains(id)) || !ids.iter().all(present) {
+        return Err(crate::Error::Stale(format!(
+            "the new text {:?} changed after the version you read — re-read with `jkb design \
+             cat` and approve the version you read",
+            slice(&read.text(), start, end)
+        )));
+    }
+    Ok(Some((start, end)))
+}
+
 /// `outcome`, with the marks `approver` confirms ([`super::self_approval::confirm`]) counted in —
 /// and a confirmation alone answered as settled now, not already.
 fn with_confirmed(
@@ -249,14 +370,24 @@ pub(super) fn pending(
 }
 
 /// The runs of new text in `read` (the version read): text no span covers there, less each move's
-/// insertion half (its move's approval gives it a span), trimmed ([`uncovered_runs`]).
+/// insertion half (its move's approval gives it a span), trimmed ([`uncovered_runs`]) — and less
+/// each run a span covers now ([`now_covered`]).
 fn new_text(
     conn: &Connection,
     design: ItemId,
     analysed: &[Analysed],
     (now, read): (&Crdt, &Crdt),
 ) -> Result<Vec<(u32, u32)>> {
-    // What no span covers: the text less every anchored span and every insertion half of a move.
+    let now_covered = now_covered(conn, design, now)?;
+    Ok(read_runs(analysed, read)
+        .into_iter()
+        .filter(|(s, e)| !read.ids(*s, *e).iter().all(|id| now_covered.contains(id)))
+        .collect())
+}
+
+/// The runs of text no span covers in `read` (`analysed` is its analysis): the text less every
+/// anchored span and every insertion half of a move, trimmed ([`uncovered_runs`]).
+fn read_runs(analysed: &[Analysed], read: &Crdt) -> Vec<(u32, u32)> {
     let mut covered: Vec<(u32, u32)> = analysed
         .iter()
         .filter(|a| a.view.anchored)
@@ -272,19 +403,25 @@ fn new_text(
         )
         .collect();
     covered.sort_unstable();
-    // A run some span covers now was given its span since the read — by an approval of this same
-    // read, or a span made over it — so it is settled, not new text. (Spans made after `base` are
-    // not anchored in it, which is why the read alone shows the run uncovered.)
-    let mut now_covered = std::collections::HashSet::new();
+    uncovered_runs(&read.text(), &covered)
+}
+
+/// The ids of every character some span covers in `now`. A run of the read covered now was given
+/// its span since the read — by an approval of this same read, or a span made over it — so it is
+/// settled, not new text. (Spans made after `base` are not anchored in it, which is why the read
+/// alone shows the run uncovered.)
+fn now_covered(
+    conn: &Connection,
+    design: ItemId,
+    now: &Crdt,
+) -> Result<std::collections::HashSet<yrs::ID>> {
+    let mut covered = std::collections::HashSet::new();
     for span in span_items(conn, design)? {
         if let Some((a, b)) = now.range(&span.uid) {
-            now_covered.extend(now.ids(a, b));
+            covered.extend(now.ids(a, b));
         }
     }
-    Ok(uncovered_runs(&read.text(), &covered)
-        .into_iter()
-        .filter(|(s, e)| !read.ids(*s, *e).iter().all(|id| now_covered.contains(id)))
-        .collect())
+    Ok(covered)
 }
 
 /// Give each run of new text in `runs` (UTF-16 offsets into `read`, the version read) a span naming
@@ -359,7 +496,7 @@ fn uncovered_runs(text: &str, covered: &[(u32, u32)]) -> Vec<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{handle, parse_handle, uncovered_runs};
+    use super::{handle, new_text_handle, parse_handle, uncovered_runs, Handle};
 
     #[test]
     fn a_handle_round_trips_and_refuses_anything_else() {
@@ -367,7 +504,10 @@ mod tests {
         assert_eq!(token, "18f0abc.123.45");
         assert_eq!(
             parse_handle(&token).unwrap(),
-            ("span:18f0abc".to_owned(), "123.45".to_owned())
+            Handle::Change {
+                span: "span:18f0abc".to_owned(),
+                word: "123.45".to_owned()
+            }
         );
         for bad in [
             "",
@@ -377,9 +517,31 @@ mod tests {
             "x-y.1.2",
             ".1.2",
             "a.b.c",
+            "new.",
+            "new.x",
+            "new.1",
+            "new.1.x",
+            "new",
         ] {
             assert!(parse_handle(bad).is_err(), "{bad:?} parsed");
         }
+    }
+
+    #[test]
+    fn a_new_text_handle_round_trips_as_new_text_and_never_as_a_span() {
+        let token = new_text_handle("123.45");
+        assert_eq!(token, "new.123.45");
+        assert_eq!(
+            parse_handle(&token).unwrap(),
+            Handle::NewText {
+                word: "123.45".to_owned()
+            }
+        );
+        // A span id of lowercase letters and digits is still a span's handle.
+        assert!(matches!(
+            parse_handle("18f0abc.1.2").unwrap(),
+            Handle::Change { .. }
+        ));
     }
 
     #[test]

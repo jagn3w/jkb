@@ -36,6 +36,9 @@ pub use summary::{
     StrategyFacts, ToggleFacts, FACET_SWARM_LEAD, MAX_SUMMARY_SESSIONS,
     ROLE_FROM_CONTAINER_DEFAULT, ROLE_FROM_CREDENTIAL,
 };
+/// The pinned cross-layer statements of [`summary`], for the layering check.
+#[cfg(test)]
+pub(crate) use summary::{ACTIVITY_RUNS_SQL, FILED_AGENTS_SQL};
 
 /// How long a session holding a claim may go without an event before it is shown as stalled
 /// (operator decision, 2026-10-16): 30 minutes.
@@ -501,7 +504,7 @@ type Key = (i64, Source, i64);
 /// Which rows a source read takes. Each is its own statement, so each can use the index it needs:
 /// a task's rows are an indexed `item_id = ?` search; a session's are its actors' rows.
 #[derive(Debug, Clone, Copy)]
-enum Rows<'a> {
+pub(crate) enum Rows<'a> {
     /// One task's whole history: a search of the source's `(item_id, id)` index, in id order.
     Task(ItemId),
     /// The rows a session's own actors wrote, after `after`, at most `limit` — the cursor and the cap
@@ -578,6 +581,55 @@ impl Rows<'_> {
                 ]
             }
         }
+    }
+}
+
+#[cfg(test)]
+shapes! {
+    /// A [`Rows`] with its data dropped: one per variant, so a test can take one read of each.
+    RowsShape { Task, Session, Newest }
+}
+
+#[cfg(test)]
+impl Rows<'_> {
+    /// Its shape: the one match a new variant must pass, with no `_` arm. Map a new variant to a
+    /// new shape, never an existing one, or [`Rows::every`] silently skips it.
+    pub(crate) const fn shape(self) -> RowsShape {
+        match self {
+            Self::Task(_) => RowsShape::Task,
+            Self::Session { .. } => RowsShape::Session,
+            Self::Newest { .. } => RowsShape::Newest,
+        }
+    }
+}
+
+#[cfg(test)]
+impl RowsShape {
+    /// One read of this shape. Its statement ([`exec_sql`]) depends only on the shape, never the
+    /// data: [`Rows::window`] branches on the variant alone. A variant whose text came to depend on
+    /// its data would need a sample per branch.
+    pub(crate) fn sample(self) -> Rows<'static> {
+        match self {
+            Self::Task => Rows::Task(ItemId::new(1)),
+            Self::Session => Rows::Session {
+                session: "s",
+                after: None,
+                limit: 1,
+            },
+            Self::Newest => Rows::Newest {
+                session: "s",
+                before: None,
+                limit: 1,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+impl Rows<'static> {
+    /// One read of every shape, in [`RowsShape::ALL`]'s order.
+    pub(crate) fn every() -> Vec<Self> {
+        RowsShape::ALL.iter().map(|s| s.sample()).collect()
     }
 }
 
@@ -1015,20 +1067,27 @@ fn session_page(
     Ok(finish_page(merged, bound, PAGE_CAP))
 }
 
-/// A session's run requests as events, newest first ([`Rows::Newest`] only): each at the time it was
-/// asked — a key that never moves, so a page's cursor holds while a run is waiting or running — with
-/// its state as the event and how it ended as its outcome and exit.
-fn exec_rows(conn: &Connection, rows: Rows<'_>) -> Result<Vec<Event>> {
-    debug_assert!(matches!(rows, Rows::Newest { .. }));
-    let sql = format!(
+/// The statement [`exec_rows`] runs. It searches `exec_requests_session` by the session and sorts
+/// what it finds; a backward walk of `idx_exec_requests_created` (exec migration V4) would give the
+/// order unsorted but read every session's requests to find this one's, so a plan pin holds it to
+/// the session index.
+pub(crate) fn exec_sql(rows: Rows<'_>) -> String {
+    format!(
         "SELECT e.id, e.created_at, i.uid, e.state, e.session, e.agent_type, e.role, e.reason,
                 e.target, e.dir, e.argv, e.outcome, e.refuse_reason, e.exit_status, e.note,
                 e.ended_at - e.started_at
            FROM exec_requests e LEFT JOIN items i ON i.id = e.task_id
          {window}",
         window = rows.window("e.created_at", "e.id", "e.task_id", "e.session = ?1")
-    );
-    let mut stmt = conn.prepare_cached(&sql)?;
+    )
+}
+
+/// A session's run requests as events, newest first ([`Rows::Newest`] only): each at the time it was
+/// asked — a key that never moves, so a page's cursor holds while a run is waiting or running — with
+/// its state as the event and how it ended as its outcome and exit.
+fn exec_rows(conn: &Connection, rows: Rows<'_>) -> Result<Vec<Event>> {
+    debug_assert!(matches!(rows, Rows::Newest { .. }));
+    let mut stmt = conn.prepare_cached(&exec_sql(rows))?;
     let read = stmt
         .query_map(rusqlite::params_from_iter(rows.bind(Source::Exec)), |r| {
             let mut e = Event::bare(r.get(1)?, Source::Exec, r.get(0)?, r.get::<_, String>(3)?);

@@ -62,6 +62,12 @@ fn manifest_dir() -> std::path::PathBuf {
     )
 }
 
+/// A file of the repository, by its path from the repository root: the one way these tests read
+/// outside the crate, so `dev-scripts.test.sh` case22 can hold `crates/fast-tier-inputs` to it.
+fn repo_file(path: &str) -> std::path::PathBuf {
+    manifest_dir().join("../..").join(path)
+}
+
 fn db_path(dir: &TempDir) -> std::path::PathBuf {
     dir.path().join("jkb.db")
 }
@@ -1100,6 +1106,77 @@ fn task_place_and_bind_are_orthogonal() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("pass --managed"));
+}
+
+/// `jkb task show` names who holds a claim, in both forms, and says nothing of one on an unclaimed
+/// task.
+#[test]
+fn task_show_names_the_claimant_in_both_forms() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let uid = add_task(&db, "held");
+    let show_json = |uid: &str| -> serde_json::Value {
+        let out = jkb(&db)
+            .args(["--json", "task", "show", uid])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // Unclaimed: a null `claim` and no `claimed:` line.
+    assert!(show_json(&uid)["claim"].is_null(), "{}", show_json(&uid));
+    jkb(&db)
+        .args(["task", "show", &uid])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("claimed:").not());
+
+    jkb(&db)
+        .args(["task", "claim", &uid, "--owner", "agent:ext-9"])
+        .assert()
+        .success();
+    let claim = &show_json(&uid)["claim"];
+    assert_eq!(claim["owner"], "agent:ext-9", "{claim}");
+    assert_eq!(claim["agent"], "ext-9", "{claim}");
+    assert!(claim["claimed_at"].is_string(), "{claim}");
+    jkb(&db)
+        .args(["task", "show", &uid])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "claimed:   agent:ext-9 · agent ext-9 · since ",
+        ));
+
+    // A process owner names no agent or session: the line is the owner and when.
+    let other = add_task(&db, "held by a process");
+    jkb(&db)
+        .args(["task", "claim", &other, "--owner", "host:1234"])
+        .assert()
+        .success();
+    let claim = &show_json(&other)["claim"];
+    assert_eq!(claim["owner"], "host:1234", "{claim}");
+    assert!(
+        claim.get("agent").is_none() && claim.get("sessions").is_none(),
+        "{claim}"
+    );
+    jkb(&db)
+        .args(["task", "show", &other])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("claimed:   host:1234 · since "));
+
+    // Released, the claim is gone from both forms again.
+    jkb(&db)
+        .args(["task", "release", &other, "--owner", "host:1234"])
+        .assert()
+        .success();
+    assert!(show_json(&other)["claim"].is_null());
+    jkb(&db)
+        .args(["task", "show", &other])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("claimed:").not());
 }
 
 #[test]
@@ -3546,17 +3623,14 @@ fn notify_needs_no_database() {
     let dir = TempDir::new().expect("tempdir");
     let not_a_db = dir.path().join("not-a-database");
     std::fs::write(&not_a_db, b"this is not a sqlite file").expect("write");
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let closed = jkb_daemon::testing::HeldPort::new().unwrap();
 
     // Wrapped in `assert_cmd::Command` because the payload arrives on stdin, but built by the
     // `jkb` fixture so the spawn inherits no repository selection.
     assert_cmd::Command::from_std(jkb(&not_a_db))
         .args(["notify", "hook"])
         .env("HOME", dir.path())
-        .env("JKB_REMOTE", closed.to_string())
+        .env("JKB_REMOTE", closed.addr().to_string())
         .write_stdin(r#"{"hook_event_name":"Stop","session_id":"s1"}"#)
         .assert()
         .success()
@@ -3584,10 +3658,7 @@ fn code_reads_need_no_database() {
     std::fs::write(&not_a_db, b"this is not a sqlite file").expect("write");
     let plain = dir.path().join("plain");
     std::fs::create_dir_all(&plain).unwrap();
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let closed = jkb_daemon::testing::HeldPort::new().unwrap();
     let base = "a".repeat(40);
     let verbs: [&[&str]; 3] = [
         &["worktrees"],
@@ -3598,7 +3669,7 @@ fn code_reads_need_no_database() {
         for remote in [false, true] {
             let mut cmd = if remote {
                 let mut c = jkb_bare();
-                c.env("JKB_REMOTE", closed.to_string());
+                c.env("JKB_REMOTE", closed.addr().to_string());
                 c
             } else {
                 jkb(&not_a_db)
@@ -4053,14 +4124,11 @@ fn notify_sweep_ends_and_prints_the_sessions_whose_process_is_gone() {
 #[test]
 fn notify_sweep_reports_an_unreachable_daemon() {
     let dir = TempDir::new().expect("tempdir");
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let closed = jkb_daemon::testing::HeldPort::new().unwrap();
     let out = assert_cmd::Command::from_std(jkb_bare())
         .args(["notify", "sweep"])
         .env("HOME", dir.path())
-        .env("JKB_REMOTE", closed.to_string())
+        .env("JKB_REMOTE", closed.addr().to_string())
         .env_remove("JKB_DB")
         .assert()
         .failure()
@@ -4625,6 +4693,11 @@ fn serve_under_nohup_keeps_sighup_ignored() {
 /// are checked against the real thing: every unit `install` wrote is listed at the path it was written
 /// to, and `jkb serve` with no `--token-file` writes its token exactly where `token-path` says.
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "jkb serve binds a port this test holds (jkb_daemon::testing::HeldPort), which only \
+              Linux's SO_REUSEADDR rule allows"
+)]
 fn service_units_and_token_path_name_what_install_and_serve_actually_write() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
@@ -4697,13 +4770,10 @@ fn service_units_and_token_path_name_what_install_and_serve_actually_write() {
         home.join(format!(".jkb/daemon/{default_port}/token"))
     );
     // ...and a daemon writes where that rule says for ITS port — so two in one home cannot overwrite
-    // each other's live token. The unit's own port is not bound here, so a free one is (port 0 has no
-    // default token path and is refused without --token-file).
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // each other's live token. The unit's own port is not bound here, so a held one is (port 0 has no
+    // default token path and is refused without --token-file), kept until the daemon stops.
+    let held = jkb_daemon::testing::HeldPort::new().unwrap();
+    let port = held.port();
     let mut cmd = jkb(&db);
     cmd.args(["serve", "--addr", &format!("127.0.0.1:{port}")])
         .env("HOME", &home)
@@ -6270,6 +6340,71 @@ fn a_design_is_approved_by_its_changes_through_the_cli() {
     );
 }
 
+/// Text inserted after a passage's last words is outside every span: `jkb design cat` lists it
+/// under `changes:` by a `new.` handle, and `jkb design approve --change` approves it by that handle.
+#[test]
+fn new_text_after_a_passage_is_listed_and_approved_by_its_handle_through_the_cli() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = jkb(&db).arg("--json").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let uid = json(&[
+        "design",
+        "create",
+        "Factory",
+        "--repo",
+        "jkb",
+        "--body",
+        "It writes via ops.",
+    ])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let version = || {
+        json(&["design", "cat", &uid])["version"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    jkb(&db)
+        .args(["design", "approve", &uid, "--base", &version()])
+        .assert()
+        .success();
+    jkb(&db)
+        .args(["design", "edit", &uid, "--base", &version()])
+        .args(["--insert-after", "via ops.", "--text", " More."])
+        .assert()
+        .success();
+    let read = version();
+    let shown = jkb(&db).args(["design", "cat", &uid]).output().unwrap();
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    assert!(shown.contains("changes:"), "{shown}");
+    let line = shown
+        .lines()
+        .find(|l| l.starts_with("change:  new."))
+        .unwrap_or_else(|| panic!("no new-text change: {shown}"));
+    let handle = line
+        .trim_start_matches("change:  ")
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(shown.contains("adds    \"More.\""), "{shown}");
+    jkb(&db)
+        .args([
+            "design", "approve", &uid, "--base", &read, "--change", &handle,
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("approved:"));
+    let shown = jkb(&db).args(["design", "cat", &uid]).output().unwrap();
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    assert!(!shown.contains("change:"), "{shown}");
+}
+
 /// Execution plans (D53.6) through the CLI: a plan with steps, a span staged into a step, a task
 /// under it, and the *Play* prompts the app starts Claude with.
 #[test]
@@ -6661,11 +6796,7 @@ fn workflow_agent_copy_set_show_and_export() {
 
     // Export into a copy of the packaged file: that entry moves to its next version.
     let file = dir.path().join("agents.json");
-    std::fs::copy(
-        manifest_dir().join("../jkb-core/src/workflow/agents.json"),
-        &file,
-    )
-    .unwrap();
+    std::fs::copy(repo_file("crates/jkb-core/src/workflow/agents.json"), &file).unwrap();
     jkb(&db)
         .args(["workflow", "agent", "export", "swarm-coordinator", "--file"])
         .arg(&file)
@@ -8368,4 +8499,58 @@ fn suggest_sprint_names_the_milestone_to_extend_when_every_match_is_full() {
         .stdout(predicate::str::contains(format!(
             "jkb design milestone split {full}"
         )));
+}
+
+/// `jkb design grant-record` grants a task a record edit of one design, says so once (a second grant
+/// is `already granted`), and `jkb task show` lists it as `record edit:` beside the tag it sets.
+#[test]
+fn a_record_edit_is_granted_through_the_cli_and_task_show_lists_it() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let json = |args: &[&str]| -> serde_json::Value {
+        let out = jkb(&db).arg("--json").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let step = a_step(&db);
+    let task = json(&["task", "add", "Record the rule", "--under", &step])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let recorded = json(&["design", "create", "Recorded", "--repo", "t"])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    jkb(&db)
+        .args(["design", "grant-record", &recorded, "--task", &task])
+        .assert()
+        .success()
+        .stdout(format!("granted {recorded} to {task}\n"));
+    jkb(&db)
+        .args(["design", "grant-record", &recorded, "--task", &task])
+        .assert()
+        .success()
+        .stdout(format!("already granted {recorded} to {task}\n"));
+    jkb(&db)
+        .args(["task", "show", &task])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "record edit: {recorded}\n"
+        )))
+        .stdout(predicate::str::contains(format!("record={recorded}")));
+    assert_eq!(
+        json(&["task", "show", &task])["record_grants"],
+        serde_json::json!([recorded])
+    );
+    // Another repository's design is refused, naming both.
+    let elsewhere = json(&["design", "create", "Elsewhere", "--repo", "u"])["uid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    jkb(&db)
+        .args(["design", "grant-record", &elsewhere, "--task", &task])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("within one repository"));
 }

@@ -1,15 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 
 import {
-  decodeCloseMerged,
   decodeLandTargetSet,
-  decodePrObserved,
   decodeTaskDetail,
-  describeArgv,
   planOps,
-  taskCloseMergedOp,
   taskLandTargetOp,
-  taskPrFactsOp,
   type ExecView,
   type Floor,
   type Hold,
@@ -19,6 +14,9 @@ import {
 } from "@jkb/core";
 
 import { Explained } from "../Explained";
+import { useCompact } from "../floor/compact";
+import { requestWords } from "../floor/floor";
+import { RecordLanded } from "../floor/RecordLanded";
 import { WorkFloor } from "../floor/WorkFloor";
 import { EXPLAIN } from "../explain";
 import { useShowFinished } from "../finished";
@@ -59,45 +57,6 @@ interface Going {
   readonly onGo: (uid: string) => void;
   readonly flash: string | undefined;
   readonly onTimeline: (uid: string) => void;
-}
-
-/**
- * Record a group's open tasks as landed, the operator's action on "already in main": for each, what
- * its landing history says now (`task.pr_facts`), then `task.close_merged` with the repository's proof.
- * A task jkb holds back (put back to work meanwhile) says why.
- */
-function RecordLanded({ group }: { readonly group: WorkGroup }): React.JSX.Element {
-  const [state, setState] = useState<{ readonly busy: boolean; readonly said?: string }>({ busy: false });
-  const proof = group.inTrunk ?? null;
-  // Only the tasks the proof names: each open and built itself, never a member not yet built.
-  const uids = proof?.tasks ?? [];
-  const take = async (): Promise<void> => {
-    setState({ busy: true });
-    const held: string[] = [];
-    for (const uid of uids) {
-      const facts = decodePrObserved(await window.jkb.op(taskPrFactsOp(uid)));
-      if (!facts.ok) {
-        setState({ busy: false, said: facts.error.message });
-        return;
-      }
-      const r = decodeCloseMerged(await window.jkb.op(taskCloseMergedOp(uid, facts.value, proof?.pr ?? facts.value.pr, proof?.commit ?? null)));
-      if (!r.ok) {
-        setState({ busy: false, said: r.error.message });
-        return;
-      }
-      if (r.value !== null) held.push(r.value);
-    }
-    setState({ busy: false, ...(held.length === 0 ? {} : { said: held.join("; ") }) });
-  };
-  return (
-    <>
-      {" "}
-      <button type="button" className="bar-button" aria-description={EXPLAIN.work.recordLanded} disabled={state.busy || uids.length === 0} onClick={() => void take()}>
-        Record as landed
-      </button>
-      {state.said !== undefined && <span className="error">{` ${state.said}`}</span>}
-    </>
-  );
 }
 
 function Group({
@@ -147,7 +106,7 @@ function Group({
       {inTrunk !== null && (
         <p className="work-in-trunk">
           <Explained text={EXPLAIN.work.inTrunk(inTrunk.pr)}>{`its branch is already in ${inTrunk.trunk ?? "the default branch"}${inTrunk.pr === null ? "" : ` (PR #${inTrunk.pr})`}, but jkb has not recorded it as landed`}</Explained>
-          <RecordLanded group={group} />
+          <RecordLanded uids={inTrunk.tasks} pr={inTrunk.pr} commit={inTrunk.commit} />
         </p>
       )}
       <ul className="task-rows">
@@ -348,10 +307,6 @@ function PrWords({ branch }: { readonly branch: StagingBranch }): React.JSX.Elem
   return <Explained text={EXPLAIN.work.noPr}>no pull request yet</Explained>;
 }
 
-/** A run request as one line: what it does, in words when a grammar knows it. */
-function requestWords(v: ExecView): string {
-  return describeArgv(v.argv)?.text ?? v.argv.join(" ");
-}
 
 /** One open, new, closed or unknown staging branch: its state, what is pending on it, what lands on it next. */
 function BranchSection({
@@ -613,6 +568,7 @@ export function WorkPage({
   readonly floor?: Floor;
 }): React.JSX.Element {
   const [show, setShow] = useShowFinished();
+  const [compact, setCompact] = useCompact();
   // The floor first, where the window can read it; "Everything as a list" keeps the tree as it was.
   const [asList, setAsList] = useState<boolean>(floor === undefined && (typeof window === "undefined" || window.jkb?.floor === undefined));
   // A row a link went to, highlighted for a moment.
@@ -673,6 +629,14 @@ export function WorkPage({
       <button type="button" className="bar-button" aria-pressed={asList} data-active={asList || undefined} onClick={() => setAsList(true)} aria-description={EXPLAIN.floor.list}>
         Everything as a list
       </button>
+      {!asList && (
+        <>
+          {" "}
+          <button type="button" className="bar-button" aria-pressed={compact} data-active={compact || undefined} onClick={() => setCompact(!compact)} aria-description={EXPLAIN.floor.compact}>
+            Compact
+          </button>
+        </>
+      )}
     </p>
   );
   if (!asList)
@@ -684,6 +648,9 @@ export function WorkPage({
             ask={{ session: card.summary.session }}
             {...(floor === undefined ? {} : { given: floor })}
             onOpen={onSelect}
+            requests={requests}
+            onRequest={onRequest}
+            selected={selected}
             emptyText="None of this session's work is open in a lane: it holds no task, and none of its agents is on one."
           />
         </div>

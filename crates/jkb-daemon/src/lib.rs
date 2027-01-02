@@ -21,6 +21,8 @@
 //! - `check_drops`: the results a check run dropped when it could not post them, collected into
 //!   their allocated rows through each row's own finish key.
 //! - `telemetry`: the op log and the writer watchdog — where a stalled op's time went.
+//! - `testing` (test builds only, the `testing` feature): `HeldPort`, a loopback port a test holds
+//!   for its whole run.
 
 mod check_drops;
 pub mod client;
@@ -28,6 +30,8 @@ mod idempotency;
 pub mod log;
 pub mod server;
 mod telemetry;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod token;
 
 /// The HTTP protocol version `GET /v1/hello` reports. Bumped only for an incompatible change; ops

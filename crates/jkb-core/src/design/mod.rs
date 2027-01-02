@@ -22,12 +22,21 @@
 //! text against them. STAGED (a `stages` edge to a plan step) and IMPLEMENTED (every staged step has
 //! tasks, all `done`) are read from the graph, never stored.
 
+// The design extension's own migration sequence, recorded in its own history table. It is
+// machine-generated, so the pedantic lints are relaxed for just this module (as `migrate.rs` does).
+#[allow(clippy::pedantic)]
+mod embedded {
+    refinery::embed_migrations!("src/design/migrations");
+}
+
 /// Designs as an extension: the CRDT update log and its compaction, export targets, sources,
-/// flagged history, self-approvals and authorship.
+/// flagged history, self-approvals, authorship and record-edit grants.
 pub static EXTENSION: crate::extension::Extension = crate::extension::Extension {
     name: "design",
     requires: &[&crate::mq::EXTENSION],
-    migrations: None,
+    migrations: Some(crate::extension::Migrations {
+        runner: embedded::migrations::runner,
+    }),
     tables: &[
         crate::extension::TableSpec::new("design_updates"),
         crate::extension::TableSpec::new("design_snapshots"),
@@ -36,7 +45,9 @@ pub static EXTENSION: crate::extension::Extension = crate::extension::Extension 
         crate::extension::TableSpec::new("design_history"),
         crate::extension::TableSpec::new("design_self_approvals"),
         crate::extension::TableSpec::new("design_authorship"),
+        crate::extension::TableSpec::new("design_record_grants"),
     ],
+    retired: &[],
     entities: &[
         &DESIGN_UPDATES_SPEC,
         &DESIGN_SNAPSHOTS_SPEC,
@@ -44,6 +55,7 @@ pub static EXTENSION: crate::extension::Extension = crate::extension::Extension 
         &DESIGN_SOURCES_SPEC,
         &DESIGN_HISTORY_SPEC,
         &DESIGN_SELF_APPROVALS_SPEC,
+        &DESIGN_RECORD_GRANTS_SPEC,
     ],
     kinds: &KINDS,
     predicates: &[],
@@ -126,6 +138,18 @@ pub static DESIGN_SELF_APPROVALS_SPEC: crate::changelog::EntitySpec =
     };
 /// [`DESIGN_SELF_APPROVALS_SPEC`]'s entity.
 pub const DESIGN_SELF_APPROVALS: Entity = Entity::new(&DESIGN_SELF_APPROVALS_SPEC);
+
+/// A record edit's grant ([`record_grant`]), keyed by the row's rowid: written by an insert, which
+/// `jkb undo` reverts by deleting the row. Nothing updates or deletes one.
+pub static DESIGN_RECORD_GRANTS_SPEC: crate::changelog::EntitySpec = crate::changelog::EntitySpec {
+    table: "design_record_grants",
+    insert_inverse: crate::changelog::InsertInverse::DeleteRow,
+    inverses: &[],
+    selection: crate::changelog::Selection::Work,
+    bookkeeping: &[],
+};
+/// [`DESIGN_RECORD_GRANTS_SPEC`]'s entity.
+pub const DESIGN_RECORD_GRANTS: Entity = Entity::new(&DESIGN_RECORD_GRANTS_SPEC);
 
 /// A design update reverted by appending a **new** row that reverts it, deleting nothing (design
 /// D53.4): every peer that merged the row still holds it, so deleting one would make the table
@@ -232,6 +256,7 @@ pub mod export;
 pub mod lookup;
 pub mod prompts;
 pub mod pushback;
+pub mod record_grant;
 pub mod self_approval;
 pub mod threads;
 pub mod tree;
@@ -251,7 +276,9 @@ use crate::mq::{self, Draft, QueueError, TopicSpec};
 use crate::store::WriteMeta;
 use crate::{containment, edge, item, ns, placement, Error, Result};
 pub use authorship::{authors, designs_of_task, Author};
-pub use by_change::{approve_design, handle as change_handle, parse_handle};
+pub use by_change::{
+    approve_design, handle as change_handle, new_text_handle, parse_handle, Handle,
+};
 use crdt::{Crdt, PieceKind, RawChange, SpanDiff};
 pub use discuss::{discussion, Discussion, Touched, MAX_DISCUSS_UNITS};
 pub use export::{DesignMeta, Exported, Source};
@@ -600,6 +627,9 @@ pub struct Unapproved {
     pub edited: bool,
     /// The span over it, when one covers it: what approving it whole names.
     pub span: Option<String>,
+    /// New text's handle ([`new_text_handle`]), when no span covers it: what approving it, or
+    /// pushing back on it, names. `None` for a passage a span covers.
+    pub handle: Option<String>,
 }
 
 /// How much of a design's text is in each state: non-whitespace characters (UTF-16 units), so a
@@ -1503,13 +1533,20 @@ pub fn read(conn: &crate::Conn<'_>, uid: &str) -> Result<DesignText> {
             text: slice(&text, start, end),
             edited,
             span: Some(span),
+            handle: None,
         })
-        .chain(pending.runs.into_iter().map(|(start, end)| Unapproved {
-            start,
-            end,
-            text: slice(&text, start, end),
-            edited: false,
-            span: None,
+        .chain(pending.runs.into_iter().map(|(start, end)| {
+            Unapproved {
+                start,
+                end,
+                text: slice(&text, start, end),
+                edited: false,
+                span: None,
+                handle: doc
+                    .ids(start, start + 1)
+                    .first()
+                    .map(|id| new_text_handle(&crdt::word_of(id))),
+            }
         }))
         .collect();
     unapproved.sort_by_key(|u| (u.start, u.end));
@@ -4167,3 +4204,6 @@ mod pushback_tests;
 
 #[cfg(test)]
 mod authorship_tests;
+
+#[cfg(test)]
+mod record_grant_tests;

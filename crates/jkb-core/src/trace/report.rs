@@ -2,7 +2,7 @@
 //! read time. Six tables, each answering one of the questions agent tracing was built for, and a
 //! footer counting what could not be read or attributed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use jkb_types::trace::{Body, Record};
@@ -200,21 +200,6 @@ fn flatten<'a>(nodes: &'a [ProcNode], out: &mut Vec<&'a ProcNode>) {
     }
 }
 
-fn subagent_tasks(conn: &Connection) -> Result<HashMap<fold::AgentKey, String>> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT b.session, b.agent_id, i.uid FROM agent_bindings b JOIN items i ON i.id = b.item_id",
-    )?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                (r.get::<_, String>(0)?, Some(r.get::<_, String>(1)?)),
-                r.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-    Ok(rows)
-}
-
 /// Record one reading of `pool` (its size, and the free space seen with it).
 fn reading<'m>(
     pools: &'m mut BTreeMap<String, PoolHistory>,
@@ -264,7 +249,7 @@ pub fn report(
     now: i64,
 ) -> Result<Report> {
     let runs = fold::run_requests(conn, RunFilter::Since(since_ms))?;
-    let types = fold::known_agent_types(conn)?;
+    let types = fold::known_agent_types(conn, records)?;
     let attributed = fold::attribute(records);
     let inputs = AgentInputs {
         attributed: &attributed,
@@ -394,10 +379,18 @@ pub fn report(
     let slowest_gates = step_rows("gate:");
 
     // 5. Builds per task, through the subagents bound to tasks.
-    let tasks = subagent_tasks(conn)?;
+    let tasks = fold::bound_tasks(
+        conn,
+        agents
+            .iter()
+            .filter_map(|a| Some((a.session.as_str(), a.agent_id.as_deref()?))),
+    )?;
     let mut per: BTreeMap<String, TaskBuilds> = BTreeMap::new();
     for a in &agents {
-        let Some(task) = tasks.get(&(a.session.clone(), a.agent_id.clone())) else {
+        let Some(agent_id) = &a.agent_id else {
+            continue;
+        };
+        let Some(task) = tasks.get(&(a.session.clone(), agent_id.clone())) else {
             continue;
         };
         let e = per.entry(task.clone()).or_insert_with(|| TaskBuilds {

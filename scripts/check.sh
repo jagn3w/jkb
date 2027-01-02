@@ -124,8 +124,9 @@ export JKB_CHECK_BIN JKB_REQUIRE_BUILT_JKB
 
 # --- what the fast tier covers ---------------------------------------------------------------------
 # changed: every path the change touches since the merge-base. crates: the workspace crates it
-# reaches (the ones holding a changed path, every crate depending on those, and the crates whose
-# tests scan every crate), `ALL` (any path outside crates/ that a crate might read), or nothing.
+# reaches (the ones holding a changed path or reading one, as crates/fast-tier-inputs declares,
+# every crate depending on those, and the crates whose tests scan every crate), `ALL` (a build input
+# every crate compiles from, or a selection that cannot be trusted), or nothing.
 # container_inputs: what the container and self-test group reads (lib.sh's gate_container_inputs).
 container_inputs=()
 while IFS= read -r p; do
@@ -185,16 +186,24 @@ phrase_changed_under() {
     gate_paths_phrase ${hits[@]+"${hits[@]}"}
 }
 
-# phrase_crate_paths — the changed paths that reach a crate: those not under a prefix no crate reads
-# (lib.sh's _GATE_UNREAD_BY_CRATES).
+# phrase_crate_paths — the changed paths that reach a crate: those under crates/, the build inputs
+# (lib.sh's _GATE_BUILD_INPUTS), and those crates/fast-tier-inputs names (every path outside crates/
+# and the prefixes no crate reads when that file cannot be read, as the selection then treats them).
 phrase_crate_paths() {
-    local p prefix unread hits=()
+    local p input owners reach hits=() list="${GATE_CRATE_INPUTS:-$root/crates/fast-tier-inputs}"
     for p in ${changed[@]+"${changed[@]}"}; do
-        unread=""
-        for prefix in $_GATE_UNREAD_BY_CRATES; do
-            case "$p" in "$prefix"*) unread=1 ;; esac
+        reach=""
+        case "$p" in crates/*) reach=1 ;; esac
+        for input in $_GATE_BUILD_INPUTS; do
+            ! _gate_input_covers "$input" "$p" || reach=1
         done
-        [ -n "$unread" ] || hits+=("$p")
+        for input in $_GATE_UNREAD_BY_CRATES; do
+            case "$p" in "$input"*) continue 2 ;; esac
+        done
+        if [ -z "$reach" ] && { ! owners="$(gate_crate_input_owners "$list" "$p")" || [ -n "$owners" ]; }; then
+            reach=1
+        fi
+        [ -z "$reach" ] || hits+=("$p")
     done
     gate_paths_phrase ${hits[@]+"${hits[@]}"}
 }
@@ -237,11 +246,47 @@ step_shell_syntax() {
 # is published by the history though the tree is clean — with the structural rules and, where the
 # machine has one, the operator's denylist. In both tiers and unscoped: it takes about two seconds, and a value can arrive
 # in any file. It never prints a matched value, so its output can be quoted anywhere.
+#
+# Its reach is the commits it scans, by full id. Reuse is keyed on the tree, and this step reads
+# history the tree does not fix: a reworded commit, or a rebase that keeps the tip's tree, is a new
+# id, so `jkb check reuse` does not let a run that scanned other messages stand in for this one.
+#
+# scrub_from — the commit the step scans the history from: the fast tier's merge-base, the full
+# tier's merge-base with JKB_CHECK_BASE (else main), or nothing when that names no merge-base here.
+# The step and its scope both ask it, so what is scanned and what the plan says was scanned agree.
+scrub_from() {
+    if [ "$mode" = fast ]; then
+        printf '%s\n' "$base_commit"
+    else
+        gate_base "$root" "${JKB_CHECK_BASE:-main}" 2>/dev/null || true
+    fi
+}
+
+#
+# A recorded step's reach holds at most 500 words (jkb-types' MAX_REACH; a run over more is refused
+# at recording), so past that many commits the reach is the one word `<base>..<tip>`, full ids: it
+# covers exactly the same range, and any other asking reach reruns.
+scope_scrub() {
+    local from ids n id
+    from="$(scrub_from)"
+    [ -n "$from" ] || return 0
+    ids="$(_git -C "$root" rev-list "$from..HEAD")"
+    n="$(sed '/^$/d' <<<"$ids" | wc -l | tr -d ' ')"
+    [ "$n" -gt 0 ] || return 0
+    if [ "$n" -gt 500 ]; then
+        gate_reach "$from..$(_git -C "$root" rev-parse HEAD)"
+    else
+        while IFS= read -r id; do
+            [ -z "$id" ] || gate_reach "$id"
+        done <<<"$ids"
+    fi
+    printf 'scans the messages and added lines of %s commit(s) since %s\n' "$n" "${from:0:12}"
+}
+
 step_scrub() {
     local from
-    if [ "$mode" = fast ]; then
-        from="$base_commit"
-    elif ! from="$(gate_base "$root" "${JKB_CHECK_BASE:-main}" 2>/dev/null)"; then
+    from="$(scrub_from)"
+    if [ -z "$from" ]; then
         echo "   the base '${JKB_CHECK_BASE:-main}' names no commit with a merge-base here: commit messages not scanned"
         (cd "$root" && bash ./scripts/scrub-scan.sh --tree)
         return
@@ -622,7 +667,7 @@ step_memory_link() {
 # Every step runs and is reported, whatever an earlier one did; the steps that need the jkb binary
 # say so with --needs, so a failed build makes them failures rather than skips.
 gate_step "shell syntax" step_shell_syntax
-gate_step "personal identifiers (scripts/scrub-scan.sh)" step_scrub
+gate_step --scope scope_scrub "personal identifiers (scripts/scrub-scan.sh)" step_scrub
 gate_step --scope scope_notifier "macos notifier (swift typecheck)" step_notifier
 gate_step "rustfmt (check)" step_fmt
 if [ "$mode" = fast ]; then

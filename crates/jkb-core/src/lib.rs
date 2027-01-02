@@ -5,6 +5,24 @@
 //! (see [`ns`], [`item`], [`placement`], [`edge`], [`tag`], [`binding`],
 //! [`mount`], [`task`], [`undo`]) composed inside [`Db::read`] / [`Db::write_txn`].
 
+/// A data-free mirror of an enum whose variants carry data: one unit variant per variant, and
+/// `ALL`, generated from the same list so it cannot miss one. The enum maps onto it with an
+/// exhaustive `shape()` and back with `sample()`, so a test can take one value of every variant
+/// (the layering pins prepare each variant's statement this way). Defined above the `mod` list,
+/// so it is in textual scope in every module.
+#[cfg(test)]
+macro_rules! shapes {
+    ($(#[$m:meta])* $name:ident { $($(#[$vm:meta])* $v:ident),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum $name { $($(#[$vm])* $v,)+ }
+        impl $name {
+            /// Every shape, from the one list the enum is generated from.
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$v,)+];
+        }
+    };
+}
+
 mod changelog;
 mod db;
 mod error;
@@ -159,6 +177,22 @@ pub(crate) fn manifest_dir() -> std::path::PathBuf {
     )
 }
 
+/// A file of the repository, by its path from the repository root: the one way this crate's tests
+/// read outside its directory. Pass a string literal: `dev-scripts.test.sh` case22 reads every call
+/// and holds `crates/fast-tier-inputs` to them, so the fast tier tests this crate when one changes.
+#[cfg(test)]
+pub(crate) fn repo_file(path: &str) -> std::path::PathBuf {
+    manifest_dir().join("../..").join(path)
+}
+
+/// The `crates/` directory, for a test that walks every crate's source. Only a crate the fast tier
+/// tests on every change may define this (`_GATE_SCANS_EVERY_CRATE` in `scripts/lib.sh`), which
+/// is why it is named rather than spelled `manifest_dir().join("..")`.
+#[cfg(test)]
+pub(crate) fn crates_scan() -> std::path::PathBuf {
+    manifest_dir().join("..")
+}
+
 /// Refuse a path on a filesystem shared with another kernel — the rule `Db::open` applies to a
 /// database, offered for the other file whose writer must be the host: `jkb serve`'s token, which
 /// the dev container sees through the `~/.jkb` bind. A daemon started in the container would
@@ -192,14 +226,14 @@ mod manifest_dir_tests {
             }
         }
         let mut files = Vec::new();
-        walk(&super::manifest_dir().join(".."), &mut files);
+        walk(&super::crates_scan(), &mut files);
         assert!(
             files.len() > 50,
             "scanned {} files; the walk is broken",
             files.len()
         );
         // Assembled, so this file does not match its own needle.
-        let needle = format!("env!(\"{}\")", "CARGO_MANIFEST_DIR");
+        let needle = format!("env!(\"{}_{}\")", "CARGO", "MANIFEST_DIR");
         let baked: Vec<_> = files
             .iter()
             .filter(|f| std::fs::read_to_string(f).unwrap().contains(&needle))

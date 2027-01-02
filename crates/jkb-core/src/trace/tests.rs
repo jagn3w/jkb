@@ -6,7 +6,7 @@ use jkb_types::ItemId;
 use proptest::prelude::*;
 use rusqlite::{params, Connection};
 
-use super::fold::{self, partition, Category, RunFilter};
+use super::fold::{self, partition, Category, RunFilter, RunFilterShape};
 use super::{report, spool};
 use crate::task::{create, NewTask};
 use crate::Db;
@@ -418,7 +418,7 @@ fn a_root_refuses_every_write_through_a_link_below_it() {
     assert!(root.read(Path::new("settings.json")).is_err());
     // A path that leaves the root.
     assert!(root
-        .append(Path::new("../victim/settings.json"), b"x")
+        .append(Path::new("../victim/settings.json"), b"x") // fast-tier-inputs: a traversal
         .is_err());
 
     assert_eq!(
@@ -768,4 +768,264 @@ fn run_requests_filter_by_task_and_pending() {
         .unwrap();
     assert_eq!(by_task.len(), 2);
     assert_eq!(pending.len(), 1);
+}
+
+/// `sql`'s plan, its first line (the scan of the pairs, whose index number is the JSON extension's
+/// own) checked and dropped.
+fn plan_of(db: &Db, sql: &'static str) -> Vec<String> {
+    let mut plan = db
+        .read(move |c| {
+            let rows: Vec<String> = c
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                .query_map(["[]"], |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert!(
+        plan.first()
+            .is_some_and(|l| l.starts_with("SCAN k VIRTUAL TABLE")),
+        "the pairs are not the outer loop: {plan:#?}"
+    );
+    plan.remove(0);
+    plan
+}
+
+/// The agent-type and bound-task reads answer only for the agents asked about, by a primary-key
+/// search per agent, never reading the registry's every row: a subagent the records do not name is
+/// absent, however much the registry holds.
+#[test]
+fn the_type_and_binding_reads_search_only_the_agents_asked_about() {
+    let (db, id) = fixture_db();
+    db.write_txn("test", move |c, _| {
+        let activity = "claude_subagent_activity"; // harness-leak: the session registry's table the fixture seeds
+        c.execute(
+            &format!(
+                "INSERT INTO {activity} (session, agent_id, agent_type, started_at, last_active)
+                 VALUES (?1, 'gone', 'jkb-reviewer', ?2, ?2), (?1, 'r1', NULL, ?2, ?2)"
+            ),
+            params![S1, T0],
+        )?;
+        c.execute(
+            "INSERT INTO agent_bindings (session, agent_id, item_id, bound_at) VALUES (?1, 'gone', ?2, 'x')",
+            params![S1, id.get()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let records = fixture_spool();
+    let types = db
+        .read(move |c| fold::known_agent_types(c, &records))
+        .unwrap();
+    assert_eq!(
+        types,
+        [(
+            (S1.to_owned(), Some("a1".to_owned())),
+            "jkb-implementer".to_owned()
+        )]
+        .into()
+    );
+    let tasks = db
+        .read(|c| fold::bound_tasks(c, [(S1, "a1"), (S1, "r1"), (S1, "zz")]))
+        .unwrap();
+    assert_eq!(
+        tasks,
+        [
+            ((S1.to_owned(), "a1".to_owned()), "task:t".to_owned()),
+            ((S1.to_owned(), "r1".to_owned()), "task:t".to_owned()),
+        ]
+        .into()
+    );
+    assert!(db
+        .read(|c| fold::bound_tasks(c, std::iter::empty()))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        plan_of(&db, fold::AGENT_TYPES_SQL),
+        ["SEARCH a USING PRIMARY KEY (session=? AND agent_id=?)"]
+    );
+    assert_eq!(
+        plan_of(&db, fold::BOUND_TASKS_SQL),
+        [
+            "SEARCH b USING INDEX sqlite_autoindex_agent_bindings_1 (session=? AND agent_id=?)",
+            "SEARCH i USING INTEGER PRIMARY KEY (rowid=?)"
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The run-request reads' plans
+// ---------------------------------------------------------------------------------------------
+
+/// **The run-request reads' plan pins**: a task's, a session's and a window's each search an index
+/// (the window `idx_exec_requests_created`, exec migration V4, in the read's order, with no sort),
+/// and the pending ones walk only `exec_requests_pending`, the partial index of the pending rows
+/// that the suite list allows. Without the V4 index the window scans the ledger, so its pin can fail.
+#[test]
+fn the_run_request_reads_search_their_indexes_and_the_window_scans_without_its_own() {
+    let db = Db::open_in_memory().unwrap();
+    let (with, without) = db
+        .read(|c| {
+            let plan = |f: RunFilter<'_>| {
+                crate::tracer::plan_lines(c, &fold::run_requests_sql(f)).unwrap()
+            };
+            let with: Vec<(RunFilterShape, Vec<String>)> = RunFilter::every()
+                .into_iter()
+                .map(|f| (f.shape(), plan(f)))
+                .collect();
+            c.execute_batch("DROP INDEX idx_exec_requests_created;")?;
+            Ok((with, plan(RunFilterShape::Since.sample())))
+        })
+        .unwrap();
+    let ledger =
+        |l: &String| l == "SCAN e" || (l.starts_with("SCAN e ") && !l.contains("COVERING"));
+    for (shape, plan) in &with {
+        // No `_` arm: a new shape must name its own expected plan here.
+        let (op, index, may_scan_ledger) = match shape {
+            RunFilterShape::Task => (
+                "SEARCH e USING ",
+                "INDEX idx_exec_requests_task (task_id=?)",
+                false,
+            ),
+            RunFilterShape::Session => (
+                "SEARCH e USING ",
+                "INDEX exec_requests_session (session=?)",
+                false,
+            ),
+            RunFilterShape::Since => (
+                "SEARCH e USING ",
+                "INDEX idx_exec_requests_created (created_at>?)",
+                false,
+            ),
+            RunFilterShape::Pending => ("SCAN e USING ", "INDEX exec_requests_pending", true),
+        };
+        assert!(
+            plan.iter().any(|l| l.starts_with(op) && l.ends_with(index)),
+            "{shape:?}: {plan:#?}"
+        );
+        if !may_scan_ledger {
+            assert!(
+                !plan.iter().any(ledger),
+                "{shape:?} scans the ledger: {plan:#?}"
+            );
+        }
+    }
+    let window = &with
+        .iter()
+        .find(|(s, _)| *s == RunFilterShape::Since)
+        .expect("every() holds the window")
+        .1;
+    assert!(
+        !window.iter().any(|l| l.contains("TEMP B-TREE")),
+        "the window sorts: {window:#?}"
+    );
+    assert!(
+        without.iter().any(ledger),
+        "the window does not scan without its index, so its pin proves nothing: {without:#?}"
+    );
+}
+
+/// **The run-request reads answer as they did before exec V4**: on mixed run requests, created out
+/// of id order and with ties, in several states, sessions and tasks, every filter reads the same
+/// requests in the same order as its text before V4 (plain `e.created_at` throughout) read without
+/// `idx_exec_requests_created`.
+#[test]
+fn the_run_request_reads_answer_as_before_exec_v4_on_mixed_rows() {
+    fn filters() -> Vec<RunFilter<'static>> {
+        let mut out = vec![RunFilter::Pending];
+        out.extend((1..=3).map(RunFilter::Task));
+        out.extend(["s0", "s1", "s2"].map(RunFilter::Session));
+        out.extend([T0 - 1, T0, T0 + 5 * MIN, T0 + 12 * MIN, T0 + 13 * MIN].map(RunFilter::Since));
+        out
+    }
+    let db = Db::open_in_memory().unwrap();
+    db.read(|c| {
+        let states = ["pending", "running", "finished", "declined", "expired"];
+        for n in 1..=40_i64 {
+            // Out of id order, with ties: the read's tiebreak is the id.
+            let created = T0 + (n * 7) % 13 * MIN;
+            let state = states[usize::try_from(n % 5).unwrap()];
+            let started = matches!(state, "running" | "finished").then_some(created + 1);
+            let finished = state == "finished";
+            c.execute(
+                "INSERT INTO exec_requests (id, created_at, expires_at, session, role, task_id, \
+                     target, dir, dir_side, argv, reason, timeout_ms, state, runner, started_at, \
+                     ended_at, exit_status, outcome) \
+                 VALUES (?1, ?2, ?2 + 1, ?3, 'implementer', ?4, 'host', '/w', 'host', \
+                         json_array(?1), 'r', 60000, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    n,
+                    created,
+                    format!("s{}", n % 3),
+                    (n % 4 != 0).then_some(n % 4),
+                    state,
+                    started.map(|_| "app"),
+                    started,
+                    finished.then_some(created + 2),
+                    finished.then_some(0),
+                    finished.then_some("exited"),
+                ],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let with: Vec<Vec<i64>> = db
+        .read(|c| {
+            Ok(filters()
+                .into_iter()
+                .map(|f| {
+                    fold::run_requests(c, f)
+                        .unwrap()
+                        .into_iter()
+                        .map(|r| r.id)
+                        .collect()
+                })
+                .collect())
+        })
+        .unwrap();
+    // The reference reads scan, by design: the suite audit allows this label's scans.
+    let (before, _) = crate::activity::labelled(crate::plan_audit::suite::TABLE_DUMP, || {
+        db.read(|c| {
+            c.execute_batch("DROP INDEX idx_exec_requests_created;")?;
+            Ok(filters()
+                .into_iter()
+                .map(|f| {
+                    let bound: rusqlite::types::Value = match f {
+                        RunFilter::Task(id) => id.into(),
+                        RunFilter::Session(s) => s.to_owned().into(),
+                        RunFilter::Since(ms) => ms.into(),
+                        RunFilter::Pending => rusqlite::types::Value::Null,
+                    };
+                    let old = fold::run_requests_sql(f).replace("+e.created_at", "e.created_at");
+                    c.prepare(&old)
+                        .unwrap()
+                        .query_map([bound], |r| r.get(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<i64>>>()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>())
+        })
+        .unwrap()
+    });
+    assert_eq!(with, before);
+    assert!(
+        with[..7].iter().all(|ids| !ids.is_empty()),
+        "a filter reads nothing, so it proves nothing: {with:?}"
+    );
+    let windows = &with[7..];
+    assert_eq!(windows[0].len(), 40);
+    assert!(
+        windows[3].len() < 40 && !windows[3].is_empty(),
+        "{windows:?}"
+    );
+}
+
+#[test]
+fn every_run_filter_shape_samples_itself() {
+    for &s in RunFilterShape::ALL {
+        assert_eq!(s.sample().shape(), s, "{s:?}'s sample is another shape");
+    }
+    assert_eq!(RunFilter::every().len(), RunFilterShape::ALL.len());
 }

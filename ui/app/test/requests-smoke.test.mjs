@@ -8,7 +8,7 @@
 //! from the failures to the recent runs.
 //
 // The app talks to a stand-in `jkb serve` on loopback (lifecycle-smoke.test.mjs's pattern) answering
-// `hello`, the registry (`session.list`, `notify.open_sessions`), `exec.list` (every session's, and one
+// `hello`, the registry (`session.list`, `notify.open_sessions`), `workflow.waiting`, `exec.list` (every session's, and one
 // session's), `exec.status`, `exec.decline` and the feeds' `mq.*`; anything else is refused, which the
 // tab survives (no names from `session.summary`, no designs' prompts). The skip, and where a skip is a
 // failure, are electron-harness.mjs's.
@@ -21,7 +21,7 @@ import * as path from "node:path";
 import test, { after, before } from "node:test";
 
 
-import { launch, mainEntry, quit, SMOKE_TEST_MS, smokeSkip } from "./electron-harness.mjs";
+import { launch, mainEntry, quit, shoot, SMOKE_TEST_MS, smokeSkip } from "./electron-harness.mjs";
 
 const skip = smokeSkip();
 // Every test's options: a stall fails as that test, by name, within the bound (electron-harness.mjs).
@@ -68,25 +68,40 @@ const CHAINS = () => [
   chainOf("exec-chain-2", CHAIN2),
   chainOf("exec-chain-3", CHAIN3, { state: "stopped", stopped_at_pos: 2, stop_reason: "step_failed", ended_at: NOW - 10_000 }),
 ];
-const ALL = [PENDING, FINISHED, FAILED, ...CHAIN1, ...CHAIN2, ...CHAIN3];
+const ALL_HERE = [PENDING, FINISHED, FAILED, ...CHAIN1, ...CHAIN2, ...CHAIN3];
+// Another session, for the rail's switch (the last test turns it on): a request waiting there, and a
+// design waiting on you that its designer submitted, held by no session the stand-in summarizes.
+const OTHER = { on: false };
+const OTHER_REQ = { ...base, id: "exec-20", topic: "exec/20", session: "sess-2", state: "pending", dir: "/nowhere/other", argv: ["make", "deploy"], reason: "deploy" };
+const OTHER_DESIGN = {
+  task: { uid: "task:other-design", title: "Design held by another session" },
+  repo: "jkb",
+  submitted_at: new Date(NOW - 600_000).toISOString(),
+  submitted_by: "designer@other",
+  session: "sess-2",
+  operator_only: [],
+};
+const allRequests = () => (OTHER.on ? [...ALL_HERE, OTHER_REQ] : ALL_HERE);
 const declines = [];
 
 const holder = { session: "sess-1", pid: "1", instance: "host#boot", cwd: "/nowhere/repo", started_at: NOW - 60_000, start_source: null, seen_at: NOW, ended_at: null, end_reason: null };
+const holder2 = { ...holder, session: "sess-2", pid: "2", cwd: "/nowhere/other", started_at: NOW - 120_000 };
 
 function answer(req) {
   switch (req.op) {
     case "session.list":
-      return { result: "claude_sessions", sessions: [holder], next: null };
+      return { result: "claude_sessions", sessions: OTHER.on ? [holder, holder2] : [holder], next: null };
     case "notify.open_sessions":
       return { result: "sessions", sessions: [] };
     case "exec.list": {
-      let rows = req.state === undefined ? ALL : ALL.filter((r) => r.state === req.state);
+      const all = allRequests();
+      let rows = req.state === undefined ? all : all.filter((r) => r.state === req.state);
       if (req.session !== undefined) rows = rows.filter((r) => r.session === req.session);
       if (req.newest_first === true) rows = [...rows].reverse();
       return { result: "exec_requests", requests: rows };
     }
     case "exec.status": {
-      const row = ALL.find((r) => r.id === req.id);
+      const row = allRequests().find((r) => r.id === req.id);
       return row === undefined ? undefined : { result: "exec_request", request: row };
     }
     case "exec.chain.status": {
@@ -95,6 +110,8 @@ function answer(req) {
     }
     case "exec.chain.list":
       return { result: "exec_chains", chains: CHAINS().filter((c) => req.state === undefined || c.state === req.state) };
+    case "workflow.waiting":
+      return OTHER.on ? { result: "waiting", designs: [OTHER_DESIGN] } : undefined;
     case "exec.decline":
       declines.push(req);
       return { result: "exec_request", request: { ...PENDING, state: "declined", note: req.note } };
@@ -295,4 +312,48 @@ test("the history draws a chain's steps as one row naming the step that stopped 
   assert.deepEqual(await steps.locator(".history-id").allInnerTexts(), ["exec-8", "exec-9", "exec-10"]);
   assert.match(await steps.getByRole("button", { name: "Output of exec-10" }).innerText(), /not run/);
   assert.match(await steps.getByRole("button", { name: "Output of exec-9" }).innerText(), /exit 101/);
+});
+
+test("the rail's switch: another session's request is a row under the fold, and Review & run opens it in that session; Read & decide lists a design another session holds", opts, async () => {
+  OTHER.on = true;
+  const pane = page.locator("#pane-sessions");
+  const chipOf = (s) => pane.locator(".session-chip", { has: page.locator(`[data-morph-land="session:${s}"]`) });
+  await pane.getByRole("button", { name: "Refresh", exact: true }).click();
+  await chipOf("sess-2").waitFor();
+  await chipOf("sess-1").getByRole("tab").click();
+  await pane.locator('.session-subtabs [role="tab"]').first().click();
+  const rail = pane.locator(".needs-rail");
+  const sw = rail.getByRole("radiogroup", { name: "What the rail shows" });
+  const requestsPos = sw.getByRole("radio", { name: /^Run requests/ });
+  const decidePos = sw.getByRole("radio", { name: /^Read & decide/ });
+  // The design is read on the feed's next move: wait for its count.
+  await page.waitForFunction(() => document.querySelector('.rail-switch [data-position="decide"] .rail-switch-count')?.textContent === "1");
+  assert.equal(await requestsPos.getAttribute("aria-checked"), "true", "this session waits on a run request: Run requests shows");
+  assert.equal(await decidePos.locator(".rail-switch-count").getAttribute("data-alert"), "true", "the hidden position's count is alert-coloured");
+  // The other session's request: folded, then a row naming its session.
+  const fold = rail.locator("details.rail-elsewhere");
+  await fold.locator("> summary", { hasText: "1 request waiting in another session" }).click();
+  const row = fold.locator('li[data-session="sess-2"]');
+  await row.getByRole("article", { name: "Run request exec-20" }).waitFor();
+  assert.equal(await row.locator(".rail-elsewhere-session button").count(), 1, "the row names its session");
+  await shoot(page, "sessions-rail-elsewhere");
+  await row.getByRole("button", { name: "Review & run" }).click();
+  await pane.getByRole("tab", { name: "exec-20 · review" }).waitFor();
+  assert.equal(await chipOf("sess-2").getByRole("tab").getAttribute("aria-selected"), "true", "its session is picked, its review opened there");
+  await pane.getByRole("tabpanel", { name: "exec-20 · review" }).getByRole("button", { name: "Close the review" }).click();
+  // Read & decide, back in the first session: the design another session holds, with Read & decide.
+  await chipOf("sess-1").getByRole("tab").click();
+  await pane.locator('.session-subtabs [role="tab"]').first().click();
+  await decidePos.click();
+  assert.equal(await decidePos.getAttribute("aria-checked"), "true");
+  const design = rail.locator('[data-waiting-task="task:other-design"]');
+  await design.waitFor();
+  assert.match(await design.innerText(), /Design held by another session[\s\S]*from another session/);
+  assert.equal(await rail.getByRole("article", { name: "Run request exec-1" }).count(), 0, "Run requests' cards are in the other position");
+  await shoot(page, "sessions-rail-decide-other");
+  await design.getByRole("button", { name: "Read & decide", exact: true }).click();
+  await pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: /· design$/ }).waitFor();
+  // The position is the window's: it stays where it was picked.
+  await pane.locator('.session-subtabs [role="tab"]').first().click();
+  assert.equal(await decidePos.getAttribute("aria-checked"), "true", "picked, it stays");
 });

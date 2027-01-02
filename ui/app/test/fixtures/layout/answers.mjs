@@ -7,7 +7,7 @@ import * as Y from "yjs";
 
 import { feedAnswer, FEED_OPS } from "../../standin-daemon.mjs";
 import { lanesFixture } from "../history-lanes.mjs";
-import { decideApprovals, decideCard, decideShown } from "./decide.mjs";
+import { decideApprovals, decideCard, decideShown, decideWaiting } from "./decide.mjs";
 import { workCard, workRequests } from "./work-frame.mjs";
 
 /**
@@ -187,6 +187,7 @@ export const SERVED = [
   "task.unplanned",
   "workflow.show",
   "workflow.approvals",
+  "workflow.waiting",
   ...FEED_OPS,
 ];
 
@@ -228,6 +229,8 @@ export function answer(req) {
       return decideShown(req.uid, DECIDE.long);
     case "workflow.approvals":
       return DECIDE.long ? decideApprovals(DRAWN_AT) : undefined;
+    case "workflow.waiting":
+      return DECIDE.on ? decideWaiting(SESSION, DRAWN_AT) : { result: "waiting", designs: [] };
     default:
       return feedAnswer(req);
   }

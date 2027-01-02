@@ -939,7 +939,7 @@ fn every_writer_names_the_formatter() {
         }
     }
     let mut files = Vec::new();
-    walk(&crate::manifest_dir().join(".."), &mut files);
+    walk(&crate::crates_scan(), &mut files);
     let mut writers = 0;
     for path in &files {
         let text = std::fs::read_to_string(path).unwrap();

@@ -1063,6 +1063,14 @@ seed; jq '.require.sandbox.network.allowedDomains |= map(select(. != "host.docke
     "$work/t/scripts/auto-mode-posture.json" > "$work/p.json" && mv "$work/p.json" "$work/t/scripts/auto-mode-posture.json"
 run "the posture stops naming the host daemon" "does not name host.docker.internal"
 
+seed; jq '.require.sandbox.network.allowedDomains |= map(select(. != "docs.aws.amazon.com"))' \
+    "$work/t/scripts/auto-mode-posture.json" > "$work/p.json" && mv "$work/p.json" "$work/t/scripts/auto-mode-posture.json"
+run "the posture stops naming an approved docs host" "does not name docs.aws.amazon.com"
+
+seed; jq '.require.sandbox.network.allowedDomains += ["*.amazon.com"]' \
+    "$work/t/scripts/auto-mode-posture.json" > "$work/p.json" && mv "$work/p.json" "$work/t/scripts/auto-mode-posture.json"
+run "the posture covers a docs host by a wildcard" "which covers the docs host docs.aws.amazon.com"
+
 seed; python3 - "$work/t/.container/egress-lib.sh" <<'PYX'
 import sys
 p = sys.argv[1]; s = open(p).read()
@@ -3035,7 +3043,7 @@ echo "==> coverage"
 settle
 bad_sites="$(sed 's/[[:space:]]#.*$//; s/^#.*$//' "$repo/.container/check-config.sh" \
     | grep -o 'bad "' | grep -c .)"
-PINNED_BAD_SITES=156
+PINNED_BAD_SITES=158
 if [ "$bad_sites" -ne "$PINNED_BAD_SITES" ]; then
     fails=$((fails+1))
     printf '  check-config.sh has %s failure paths, pinned at %s.\n' "$bad_sites" "$PINNED_BAD_SITES"

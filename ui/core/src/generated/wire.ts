@@ -215,6 +215,7 @@ export const SERVED_OPS = [
   "design.export",
   "design.target",
   "design.history",
+  "design.grant_record",
   "design.sources",
   "design.state",
   "design.spans",

@@ -546,6 +546,92 @@ pub fn summary_of(section: &str) -> String {
     cut_words(line, SUMMARY_CHARS)
 }
 
+/// The parts of a decision brief after its ask, each a label at the start of its own line, in this
+/// order. The designer's template names the same list, so the template and [`brief_gaps`] cannot
+/// drift apart.
+pub const BRIEF: &[&str] = &[
+    "Background:",
+    "Goals and non-goals:",
+    "What changes for you:",
+    "Options considered:",
+    "Risks, security and cost:",
+    "Open questions:",
+];
+
+/// The label that opens a design's build detail, for the implementer and reviewer: every [`BRIEF`]
+/// part comes before it.
+pub const BUILD: &str = "How it is built:";
+
+/// What the decision brief of `section` (a Design section, [`sections`]) lacks, in order: empty when
+/// it has one. The brief is the ask — the text on the `Design:` line, at most [`SUMMARY_CHARS`]
+/// characters so [`summary_of`] shows it whole — then each [`BRIEF`] label on a line of its own
+/// that starts with it, after the previous one and before the [`BUILD`] line when there is one. A
+/// label indented, in a list item or inside a fence (a line opening with three backticks) is not
+/// a part.
+#[must_use]
+pub fn brief_gaps(section: &str) -> Vec<String> {
+    let mut gaps = Vec::new();
+    let ask = heading_text(section.lines().next().unwrap_or_default());
+    let chars = ask.chars().count();
+    if ask.is_empty() {
+        gaps.push(
+            "the ask on the `Design:` line: the decision and your recommendation (`Approve: …`, \
+             `Reject: …` or `Pick A: …`)"
+                .to_owned(),
+        );
+    } else if chars > SUMMARY_CHARS {
+        gaps.push(format!(
+            "the ask on the `Design:` line, at most {SUMMARY_CHARS} characters (it has {chars})"
+        ));
+    }
+    // The lines that can be parts: those at column 0, outside a fence, numbered from the heading.
+    let mut fenced = false;
+    let mut parts: Vec<(usize, &str)> = Vec::new();
+    for (at, line) in section.lines().enumerate().skip(1) {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced {
+            parts.push((at, line));
+        }
+    }
+    let first = |label: &str, from: usize, to: usize| {
+        parts
+            .iter()
+            .find(|(at, l)| *at > from && *at < to && l.starts_with(label))
+            .map(|(at, _)| *at)
+    };
+    let build = first(BUILD, 0, usize::MAX).unwrap_or(usize::MAX);
+    let mut prev: Option<(usize, &str)> = None;
+    for label in BRIEF {
+        let from = prev.map_or(0, |(at, _)| at);
+        if let Some(at) = first(label, from, build) {
+            prev = Some((at, label));
+        } else if let (Some((_, before)), Some(_)) = (prev, first(label, 0, from + 1)) {
+            gaps.push(format!("`{label}` after `{before}`"));
+        } else if first(label, 0, usize::MAX).is_some() {
+            gaps.push(format!("`{label}` before `{BUILD}`"));
+        } else {
+            gaps.push(format!("`{label}` at the start of a line"));
+        }
+    }
+    gaps
+}
+
+/// A Design section headed `heading` that carries the decision brief: each [`BRIEF`] label in order
+/// with a line under it, then the [`BUILD`] detail. The fixture every test submitting a design that
+/// declares an operator decision writes.
+#[cfg(test)]
+pub(crate) fn briefed(heading: &str) -> String {
+    let mut text = format!("{heading}\n");
+    for label in BRIEF {
+        text.push_str(label);
+        text.push_str("\nWhat the part says.\n");
+    }
+    text.push_str(BUILD);
+    text.push_str("\nThe files.\n");
+    text
+}
+
 /// The text a Design heading line carries after its heading: `Design: <text>`, or
 /// `Design (revised; …): <text>`.
 fn heading_text(line: &str) -> &str {

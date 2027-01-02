@@ -174,6 +174,33 @@ const SUBTASK_CLAUSE: &str = concat!(
 const I_NOT_TERMINAL: &str = jkb_types::sql_not_terminal!("i.status");
 const D_NOT_TERMINAL: &str = jkb_types::sql_not_terminal!("d.status");
 
+/// What `is:ready` asks of the row itself: unclaimed (design D27.1) and not terminal. The rest of
+/// the ready clause is the anti-joins over its dependencies and subtasks.
+const READY_SELF: &str = concat!(
+    "i.claimant_id IS NULL AND ",
+    jkb_types::sql_not_terminal!("i.status")
+);
+
+/// **The task frontier's rows**: `idx_items_ready`'s predicate (V068) word for word, over `i`. A
+/// statement that names the index must repeat it, since `SQLite` uses a partial index only for a
+/// query whose `WHERE` implies the index's, and a bound `i.kind = ?` cannot: so the kind is a
+/// literal here. [`READY_SELF`] with the kind.
+pub(crate) const TASK_FRONTIER_ROWS: &str = concat!(
+    "i.kind = 'task' AND i.claimant_id IS NULL AND ",
+    jkb_types::sql_not_terminal!("i.status")
+);
+
+/// The head of every query over items: an item filter reads `items` and keeps the ids.
+const SELECT_ITEMS: &str = "SELECT i.id FROM items i";
+
+/// The head of a `kind:task is:ready` query: the frontier's own index (V068), which holds only the
+/// unclaimed, unfinished tasks, so its cost is the open work's, not every task ever filed's. Named,
+/// so a database without it fails the read rather than reading every task again. `AS i`, not
+/// [`SELECT_ITEMS`]'s `i`: the plan audit's allowance for the engine's whole-table filters names
+/// that head, and must never excuse this one (`plan_audit/suite.rs`).
+pub(crate) const SELECT_TASK_FRONTIER: &str =
+    "SELECT i.id FROM items AS i INDEXED BY idx_items_ready";
+
 /// The kernel's own predicate names: the `<name>:` keywords and the `is:<name>` terms. No
 /// extension may register a predicate under one of them.
 pub const KERNEL_PREDICATES: &[&str] = &[
@@ -249,7 +276,11 @@ impl Query {
 
         self.push_column_clauses(&mut clauses, &mut params);
         self.push_tag_clauses(&mut clauses, &mut params);
-        self.push_scope_clause(conn, &mut clauses, &mut params)?;
+        if !self.push_scope_clause(conn, &mut clauses, &mut params)? {
+            // A scope that resolves to no namespaces matches nothing, and a `1 = 0` in the
+            // statement would not stop `SQLite` scanning every item: no statement runs.
+            return Ok(Vec::new());
+        }
         self.push_graph_clauses(&mut clauses, &mut params);
         self.push_predicate_clauses(&mut clauses, &mut params);
         if let Some(term) = &self.fts {
@@ -258,7 +289,12 @@ impl Query {
             params.push(Value::Text(jkb_types::fts5_match_expr(term)));
         }
 
-        let mut sql = "SELECT i.id FROM items i".to_owned();
+        let mut sql = if self.is_task_frontier() {
+            SELECT_TASK_FRONTIER
+        } else {
+            SELECT_ITEMS
+        }
+        .to_owned();
         if !clauses.is_empty() {
             sql.push_str(" WHERE ");
             sql.push_str(&clauses.join(" AND "));
@@ -276,6 +312,13 @@ impl Query {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Whether this is the **task frontier**, `kind:task is:ready`: what [`Query::evaluate`] reads
+    /// from `idx_items_ready` (V068) rather than from every task. `is:ready` over any other kind, or
+    /// every kind, has no such index and filters every item of the kind it names.
+    fn is_task_frontier(&self) -> bool {
+        self.ready && self.kind.as_deref() == Some("task")
     }
 
     /// Predicates over `items`' own columns (kind, status, resolution, priority, due) and the
@@ -379,27 +422,26 @@ impl Query {
         }
     }
 
-    /// The namespace-scope predicate (via any placement).
+    /// The namespace-scope predicate (via any placement). `false` when the scope resolves to no
+    /// namespaces, so the query matches nothing and pushes no clause.
     fn push_scope_clause(
         &self,
         conn: &Connection,
         clauses: &mut Vec<String>,
         params: &mut Vec<Value>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if let Some(ids) = resolve_scope(conn, &self.scope)? {
             if ids.is_empty() {
-                // A scope that resolves to no namespaces matches nothing.
-                clauses.push("1 = 0".to_owned());
-            } else {
-                clauses.push(
-                    "i.id IN (SELECT item_id FROM placements
-                              WHERE namespace_id IN (SELECT value FROM json_each(?)))"
-                        .to_owned(),
-                );
-                params.push(Value::Text(crate::sql::json_ids(ids)));
+                return Ok(false);
             }
+            clauses.push(
+                "i.id IN (SELECT item_id FROM placements
+                          WHERE namespace_id IN (SELECT value FROM json_each(?)))"
+                    .to_owned(),
+            );
+            params.push(Value::Text(crate::sql::json_ids(ids)));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Predicates over the edge graph and claim state: `is:ready`, `is:frontier`,
@@ -424,9 +466,16 @@ impl Query {
             // leaves are the units of work. Handing out the parent would have an agent
             // claim work that is really several pieces, which is the situation subtasks
             // exist to split.
+            //
+            // The task frontier asks the same of the row in the words of its index's predicate
+            // ([`TASK_FRONTIER_ROWS`]), which adds only the literal kind its `kind:task` implies.
+            let own = if self.is_task_frontier() {
+                TASK_FRONTIER_ROWS
+            } else {
+                READY_SELF
+            };
             clauses.push(format!(
-                "i.claimant_id IS NULL
-                 AND {I_NOT_TERMINAL}
+                "{own}
                  AND NOT EXISTS (
                      SELECT 1 FROM edges e JOIN items d ON e.dst_item_id = d.id
                      WHERE e.src_item_id = i.id AND e.type = 'depends_on'
@@ -529,3 +578,6 @@ fn resolve_scope(conn: &Connection, scope: &Scope) -> Result<Option<Vec<i64>>> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

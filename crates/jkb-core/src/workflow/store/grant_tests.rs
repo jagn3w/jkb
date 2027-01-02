@@ -49,7 +49,16 @@ fn wide() -> StrategySpec {
 fn task(db: &Db, uid: &str, repo: &str) -> ItemId {
     let (uid, repo) = (uid.to_owned(), repo.to_owned());
     db.write_txn("test", move |c, m| {
-        create(c, m, &NewTask::new(uid.clone(), uid, Under::inbox_of(repo)))
+        create(
+            c,
+            m,
+            &NewTask {
+                body: Some(crate::workflow::approvals::briefed(
+                    "Design: Approve: read it once.",
+                )),
+                ..NewTask::new(uid.clone(), uid, Under::inbox_of(repo))
+            },
+        )
     })
     .unwrap()
 }

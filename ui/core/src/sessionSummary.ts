@@ -141,7 +141,7 @@ export interface Hold {
   /** How many review rounds are recorded for it. */
   readonly review_rounds: number;
   /**
-   * Why only you may approve or send back its design while it waits in design review (jkb's rule,
+   * Why only you may approve its design while it waits in design review (jkb's rule,
    * `Current::operator_only`): the kind names (`security`, `cost`, `reversal`, `flagged`, `revisit`,
    * `undeclared`, or one a newer jkb knows). Empty in any other phase, when the strategy decides
    * alone, and from an older daemon. No strategy or session grant widens past it.

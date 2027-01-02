@@ -52,6 +52,7 @@ pub static EXTENSION: Extension = Extension {
         TableSpec::new("mq_messages"),
         TableSpec::new("leases"),
     ],
+    retired: &[],
     entities: &[],
     kinds: &[],
     predicates: &[],

@@ -1451,3 +1451,52 @@ fn held_claims_order_and_rows_are_unchanged() {
     );
     assert!(one_free.is_empty());
 }
+
+/// **The session's run requests are read through `exec_requests_session`**: a newest-first page,
+/// first or after a cursor, searches the session index, and never walks `idx_exec_requests_created`
+/// (exec migration V4) backward, which gives the page's order unsorted but reads every session's
+/// requests to find this one's. Without the session index the plan changes, so the pin can fail.
+#[test]
+fn a_sessions_run_requests_search_the_session_index_and_not_the_time_index() {
+    let db = db();
+    let pages = [None, Some((T0, Source::Exec, 7))].map(|before| {
+        super::exec_sql(super::Rows::Newest {
+            session: S1,
+            before,
+            limit: 50,
+        })
+    });
+    let (with, without) = db
+        .read(move |c| {
+            let plan = |sql: &str| crate::tracer::plan_lines(c, sql).unwrap();
+            let with: Vec<Vec<String>> = pages.iter().map(|sql| plan(sql)).collect();
+            c.execute_batch("DROP INDEX exec_requests_session;")?;
+            let without: Vec<Vec<String>> = pages.iter().map(|sql| plan(sql)).collect();
+            Ok((with, without))
+        })
+        .unwrap();
+    for (plan, without) in with.iter().zip(&without) {
+        assert!(
+            plan.iter().any(|l| l.starts_with("SEARCH e USING ")
+                && l.ends_with("INDEX exec_requests_session (session=?)")),
+            "the page does not search the session index: {plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|l| l.contains("idx_exec_requests_created")),
+            "the page walks the time index: {plan:#?}"
+        );
+        assert_ne!(
+            plan, without,
+            "the plan does not change without the session index, so its pin proves nothing"
+        );
+    }
+}
+
+#[test]
+fn every_rows_shape_samples_itself() {
+    use super::{Rows, RowsShape};
+    for &s in RowsShape::ALL {
+        assert_eq!(s.sample().shape(), s, "{s:?}'s sample is another shape");
+    }
+    assert_eq!(Rows::every().len(), RowsShape::ALL.len());
+}

@@ -134,6 +134,12 @@ pub struct Report {
     /// they must be told about, and the alternative — a silently surviving branch — reads as a jkb
     /// bug rather than as a deliberate refusal.
     pub kept_branches: Vec<(String, String)>,
+    /// `(uid, the operator's sentence)` for a record this sweep finished — its checkout already
+    /// gone, or just archived — whose git registration could not be dropped from here (another
+    /// session's read-only `.git/worktrees` entry, inside the sandbox). The sentence names the
+    /// host-side command and, when the plan deletes the branch, that deletion too: a registration
+    /// still there still holds the branch, so the sweep did not attempt it ([`unregister`]).
+    pub registrations_kept: Vec<(String, String)>,
     /// Pending records replaced by a later disposal of the same worktree. Their decision was
     /// superseded, so applying it would carry out an instruction the operator withdrew.
     pub superseded: Vec<String>,
@@ -609,9 +615,12 @@ impl LegacyOutlook {
 /// Only a record that has not been archived yet can be cancelled: once the tree has been moved
 /// the record is what says where it went, and the retention sweep owns it.
 ///
+/// Returns the [`Revoked`] proof `task work`'s claim needs, so the claim cannot be taken for a
+/// checkout whose pending removal has not been cancelled.
+///
 /// # Errors
 /// Returns an error if a sweep is running, or the store cannot be read, or the cancel fails.
-pub fn revoke(stores: &Stores<'_>, uid: &str, worktree: &Path) -> Result<bool> {
+pub fn revoke(stores: &Stores<'_>, uid: &str, worktree: &Path) -> Result<Revoked> {
     // REFUSED WHILE A SWEEP RUNS. A sweep already in flight is working from a snapshot taken before
     // this removal: it archives the checkout `task work` is at that moment handing back, and
     // re-writes the record this deleted. Refusing is the honest outcome — the caller says so and the
@@ -696,7 +705,32 @@ pub fn revoke(stores: &Stores<'_>, uid: &str, worktree: &Path) -> Result<bool> {
             });
         }
     }
-    Ok(cancelled > 0)
+    Ok(Revoked { cancelled })
+}
+
+/// Proof that [`revoke`] ran and was not refused: every pending removal of the checkout it named
+/// is cancelled. Only `revoke` can make one (the field is private), and `task work` cannot take a
+/// session's claim without one, so the cancel — which a running sweep refuses — comes before the
+/// claim and its `start` transition, and a refusal writes nothing. It came after the take, and a
+/// refused cancel left the task `in_progress` with its claim released and a `start` in its history.
+#[derive(Debug)]
+#[must_use]
+pub struct Revoked {
+    cancelled: usize,
+}
+
+impl Revoked {
+    /// Whether any pending removal was cancelled, rather than none being recorded.
+    #[must_use]
+    pub fn cancelled(&self) -> bool {
+        self.cancelled > 0
+    }
+
+    /// [`Self::cancelled`], spending the proof: what the claim it licensed keeps of it.
+    #[must_use]
+    pub fn spend(self) -> bool {
+        self.cancelled()
+    }
 }
 
 /// Every record currently in the store, with the key each is known by, and the old file store's
@@ -2047,8 +2081,7 @@ fn sweep_pending(
     match pending_verdict(entry) {
         Verdict::DropRecord => {
             if !dry_run {
-                let _ = gitrepo::forget_worktree(&entry.repo_root, &entry.worktree);
-                delete_branch_if_any(entry, report);
+                release_registration(entry, "is gone", report);
             }
             drop_marker(stores, marker, dry_run, report, &entry.uid);
             return;
@@ -2090,8 +2123,11 @@ fn sweep_pending(
                 ));
                 return;
             }
-            let _ = gitrepo::forget_worktree(&entry.repo_root, &entry.worktree);
-            delete_branch_if_any(entry, report);
+            release_registration(
+                entry,
+                &format!("was archived to {}", dest.display()),
+                report,
+            );
             report.archived.push((entry.uid.clone(), dest));
         }
         // The verdict said stow and the rename refused — which is ORDINARY rather than an error:
@@ -2234,6 +2270,31 @@ fn drop_marker(stores: &Stores<'_>, marker: Key, dry_run: bool, report: &mut Rep
 /// nothing was deferred. Those two once ran a plain `git branch -D` on the argument that the
 /// operator asks and jkb acts in one moment; but "one moment" still had a read and a delete in
 /// it, and in `dispose` a whole `stow` between them.
+/// Drop git's registration of a record's checkout once the sweep has finished with its directory —
+/// gone, or just archived (`state` says which) — and then carry out the plan's branch deletion.
+///
+/// THROUGH [`unregister`], like every other disposal. The sweep used to `let _ =` the forget, so
+/// inside the sandbox, where another session's `.git/worktrees` entry is read-only, the
+/// registration stayed, still holding the branch; the branch deletion then met a branch checked
+/// out "elsewhere" and was kept silently, and `jkb task reap` printed only `cleared`. A
+/// registration still there is reported with the host-side command, and the branch deletion is
+/// NOT attempted: the registration blocks it, so it is the operator's after theirs, and
+/// [`unregister`] names it in the same sentence — the rule [`dispose`] follows.
+fn release_registration(entry: &Entry, state: &str, report: &mut Report) {
+    match unregister(
+        &entry.repo_root,
+        &entry.worktree,
+        &entry.branch,
+        entry.plan.delete_branch && !entry.branch.is_empty(),
+        state,
+    ) {
+        None => delete_branch_if_any(entry, report),
+        Some(sentence) => report
+            .registrations_kept
+            .push((entry.uid.clone(), sentence)),
+    }
+}
+
 fn delete_branch_if_any(entry: &Entry, report: &mut Report) {
     if !entry.plan.delete_branch || entry.branch.is_empty() {
         return;
@@ -2828,6 +2889,14 @@ pub(crate) mod tests {
             r.held
         );
         assert!(!wt.exists());
+        assert!(
+            r.registrations_kept.is_empty(),
+            "the registration was dropped, so nothing is reported kept: {r:?}"
+        );
+        assert!(
+            !git(&repo, &["worktree", "list", "--porcelain"]).contains(&wt.display().to_string()),
+            "and git no longer lists the checkout"
+        );
         let dest = r.archived[0].1.clone();
         assert!(dest.exists(), "and the archive is where the report says");
 
@@ -2878,7 +2947,7 @@ pub(crate) mod tests {
             );
             assert!(r.held.is_empty(), "and holds nothing: {r:?}");
         }
-        assert!(!revoke(&s, uid, &wt).expect("revoke"));
+        assert!(!revoke(&s, uid, &wt).expect("revoke").cancelled());
         assert!(marker.exists(), "nothing removed it");
         assert!(s.kb.removals().expect("rows").is_empty(), "nothing took it");
     }
@@ -2945,7 +3014,7 @@ pub(crate) mod tests {
         for _ in 0..=jkb_api::removals::MAX_CANCEL {
             record(&s, &entry(&wt, &t.path().join("repo"))).expect("record");
         }
-        assert!(revoke(&s, uid, &wt).expect("revoke"));
+        assert!(revoke(&s, uid, &wt).expect("revoke").cancelled());
         assert!(s.kb.removals().expect("rows").is_empty());
     }
 
@@ -3388,6 +3457,174 @@ pub(crate) mod tests {
             "the checked-out branch is kept"
         );
         assert!(r.kept_branches.is_empty(), "silently, as before: {r:?}");
+    }
+
+    /// A session whose branch the plan deletes, recorded for the sweep: `(worktree, branch, head)`,
+    /// with the record's uid `task:t`.
+    fn recorded_session_deleting_its_branch(
+        s: &Stores<'_>,
+        repo: &Path,
+    ) -> (PathBuf, String, String) {
+        let (wt, branch, head) = session(repo, "sess");
+        let e = Entry {
+            plan: Plan {
+                delete_branch: true,
+                accept_dirty: false,
+            },
+            ..session_entry(repo, &wt, &branch, &head)
+        };
+        record(s, &e).expect("record");
+        (wt, branch, head)
+    }
+
+    /// Set `.git/worktrees` and the session's entry in it to `mode` — `0o555` is the sandbox's shape
+    /// for another session's entry.
+    #[cfg(unix)]
+    fn registry_mode(repo: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let registry = repo.join(".git/worktrees");
+        for dir in [registry.join("sess"), registry] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).expect("chmod");
+        }
+    }
+
+    /// The assertions both kept-registration cases share: one operator sentence naming the host
+    /// command by path and the branch deletion after it, the entry left whole, and the branch
+    /// neither deleted nor reported as a declined plan.
+    #[cfg(unix)]
+    fn assert_registration_kept(r: &Report, repo: &Path, wt: &Path, branch: &str, head: &str) {
+        assert_eq!(r.registrations_kept.len(), 1, "reported: {r:?}");
+        let (uid, sentence) = &r.registrations_kept[0];
+        assert_eq!(uid, "task:t");
+        let remove = format!("git -C {} worktree remove {}", repo.display(), wt.display());
+        assert!(sentence.contains(&remove), "{sentence}");
+        assert!(
+            sentence.contains("never `git worktree prune`"),
+            "{sentence}"
+        );
+        assert!(
+            sentence.contains(&format!("branch -D {branch}")),
+            "{sentence}"
+        );
+        let entry = repo.join(".git/worktrees/sess");
+        assert!(
+            entry.join("gitdir").exists() && entry.join("HEAD").exists(),
+            "the registration is left whole"
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", &format!("refs/heads/{branch}")]),
+            head,
+            "the branch the registration still holds is kept"
+        );
+        assert!(
+            r.kept_branches.is_empty(),
+            "the deletion was not attempted, so no plan was declined: {r:?}"
+        );
+    }
+
+    /// **The sweep's already-gone arm names the host command** when the registration cannot be
+    /// dropped from here. It used to `let _ =` the forget: the registration stayed, holding the
+    /// branch, the planned deletion met a branch checked out "elsewhere" and was kept silently,
+    /// and `jkb task reap` printed only `cleared`.
+    #[cfg(unix)]
+    #[test]
+    fn a_gone_checkout_whose_registration_cannot_be_dropped_names_the_host_command() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let db = t.path().join("jkb.db");
+        let kb = TestKb::at(&db);
+        let s = kb.stores();
+        let repo = t.path().join("repo");
+        let (wt, branch, head) = recorded_session_deleting_its_branch(&s, &repo);
+        fs::remove_dir_all(&wt).expect("rm");
+
+        registry_mode(&repo, 0o555);
+        let r = reap(&s, RETAIN_DAYS, false);
+        registry_mode(&repo, 0o755);
+        let r = r.expect("reap");
+
+        assert_eq!(r.cleared, vec!["task:t".to_owned()], "{r:?}");
+        assert!(r.held.is_empty(), "{r:?}");
+        assert_registration_kept(&r, &repo, &wt, &branch, &head);
+    }
+
+    /// The post-stow arm, the same: the tree is archived, and the registration it could not drop
+    /// is reported with the host command rather than discarded.
+    #[cfg(unix)]
+    #[test]
+    fn a_stowed_checkout_whose_registration_cannot_be_dropped_names_the_host_command() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let db = t.path().join("jkb.db");
+        let kb = TestKb::at(&db);
+        let s = kb.stores();
+        let repo = t.path().join("repo");
+        let (wt, branch, head) = recorded_session_deleting_its_branch(&s, &repo);
+
+        registry_mode(&repo, 0o555);
+        let r = reap(&s, RETAIN_DAYS, false);
+        registry_mode(&repo, 0o755);
+        let r = r.expect("reap");
+
+        assert_eq!(r.archived.len(), 1, "{r:?}");
+        assert!(!wt.exists(), "the tree was archived");
+        assert!(
+            r.registrations_kept
+                .first()
+                .is_some_and(|(_, m)| m.contains("was archived to")),
+            "{r:?}"
+        );
+        assert_registration_kept(&r, &repo, &wt, &branch, &head);
+    }
+
+    /// The control: where the registration CAN be dropped, the gone checkout is unregistered and
+    /// its planned branch deleted, and nothing is reported kept.
+    #[test]
+    fn a_gone_checkout_is_unregistered_and_its_planned_branch_deleted() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let db = t.path().join("jkb.db");
+        let kb = TestKb::at(&db);
+        let s = kb.stores();
+        let repo = t.path().join("repo");
+        let (wt, branch, _) = recorded_session_deleting_its_branch(&s, &repo);
+        fs::remove_dir_all(&wt).expect("rm");
+
+        let r = reap(&s, RETAIN_DAYS, false).expect("reap");
+
+        assert_eq!(r.cleared, vec!["task:t".to_owned()], "{r:?}");
+        assert!(r.registrations_kept.is_empty(), "{r:?}");
+        assert!(r.kept_branches.is_empty(), "{r:?}");
+        assert!(
+            gitrepo::registers(&repo, &wt).expect("git").is_no(),
+            "the registration is dropped"
+        );
+        assert_eq!(
+            branch_tip(&repo, &branch),
+            Tip::Absent,
+            "and the planned branch deleted"
+        );
+    }
+
+    /// **Every registration the sweep drops goes through [`unregister`]**, which reports the one it
+    /// could not. A new arm that wants to drop one cannot `let _ =` the forget: this module calls
+    /// `forget_worktree` in exactly one place, and that place is `unregister`.
+    #[test]
+    fn the_sweep_drops_registrations_only_through_unregister() {
+        let src = include_str!("archive.rs");
+        let body = src
+            .split("#[cfg(test)]\npub(crate) mod tests")
+            .next()
+            .unwrap_or(src);
+        let code = crate::gitrepo::code_only(body);
+        assert_eq!(
+            code.matches("forget_worktree(").count(),
+            1,
+            "archive.rs drops a registration outside `unregister`"
+        );
+        let at = code.find("forget_worktree(").expect("the one call");
+        let owner = code[..at].rfind("fn ").expect("inside a function");
+        assert!(
+            code[owner..].starts_with("fn unregister("),
+            "the one call is not in `unregister`"
+        );
     }
 
     /// `dispose` deletes the branch at the head it read from the worktree, not wherever the branch
@@ -4856,7 +5093,7 @@ pub(crate) mod tests {
         record(&s, &session_entry(&repo, &wt, &branch, &head)).expect("record");
 
         assert!(
-            revoke(&s, uid, &wt).expect("revoke"),
+            revoke(&s, uid, &wt).expect("revoke").cancelled(),
             "a pending record is cancellable"
         );
         assert!(entries(&s).expect("entries").records.is_empty());
@@ -4869,7 +5106,7 @@ pub(crate) mod tests {
         record(&s, &session_entry(&repo, &wt, &branch, &head)).expect("record");
         reap(&s, RETAIN_DAYS, false).expect("reap");
         assert!(
-            !revoke(&s, uid, &wt).expect("revoke"),
+            !revoke(&s, uid, &wt).expect("revoke").cancelled(),
             "an archived record is not cancellable"
         );
         assert_eq!(entries(&s).expect("entries").records.len(), 1);
@@ -4891,9 +5128,9 @@ pub(crate) mod tests {
         // with" the archive root while naming somewhere else entirely. The first version of the
         // containment guard accepted it.
         let traversal = archive_root(&repo)
-            .join("..")
-            .join("..")
-            .join("..")
+            .join("..") // fast-tier-inputs: climbs out of a temporary archive root
+            .join("..") // fast-tier-inputs: climbs out of a temporary archive root
+            .join("..") // fast-tier-inputs: climbs out of a temporary archive root
             .join("Documents");
         let e = Entry {
             archive: Some(traversal),

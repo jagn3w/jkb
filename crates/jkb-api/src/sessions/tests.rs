@@ -777,6 +777,36 @@ fn a_queue_landing_is_recorded_as_the_lifecycle_allows() {
     assert_eq!(events(&open), before, "nothing recorded");
 }
 
+/// `recorded` is the daemon's own record of a landing it admitted on a check run: a caller of
+/// `task.landed` may not state it, and the check run is not a field a caller can send.
+#[test]
+fn a_queue_landing_may_not_claim_the_recorded_tier() {
+    let b = LocalBackend::new(Db::open_in_memory().unwrap());
+    let uid = add(&b, "in flight +tasks/x");
+    assert!(start(&b, &uid, "host:1", None).unwrap());
+    let e = landing(call(
+        &b,
+        json!({ "op": "task.landed", "uid": uid,
+                "landed": { "branch": "feat", "onto": "batch", "gate": "recorded" } }),
+    ))
+    .expect_err("a recorded tier from a caller");
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    assert!(e.message.contains("recorded by jkb's land runner"), "{e:?}");
+    let forged = json!({ "op": "task.landed", "uid": uid,
+        "landed": { "branch": "feat", "onto": "batch", "gate": "fast", "check_run": 7 } });
+    assert!(
+        serde_json::from_value::<crate::Request>(forged).is_err(),
+        "a check run is not a caller's field"
+    );
+    let l = landing(call(
+        &b,
+        json!({ "op": "task.landed", "uid": uid,
+                "landed": { "branch": "feat", "onto": "batch", "gate": "fast" } }),
+    ))
+    .unwrap();
+    assert!(l.moved, "{l:?}");
+}
+
 /// `task.review_findings` counts every finding, and the open must-fix ones apart, across every named
 /// review; a finished or lower-priority finding does not block.
 #[test]
@@ -1146,4 +1176,195 @@ fn a_landing_states_only_the_switches_it_was_run_with() {
         json!({ "branch": "b", "onto": "o", "head": null, "repo": "r",
                 "bypass": { "no_gate_found": true } })
     );
+}
+
+/// Tag `uid` with `facet=value`, adding to what it carries.
+fn tag(b: &LocalBackend, uid: &str, facet_value: &str) {
+    call(
+        b,
+        json!({ "op": "task.tag", "uid": uid, "facet_value": facet_value, "mode": "add" }),
+    )
+    .unwrap();
+}
+
+/// A lead tagged with its own uid, as the swarm tags it, and `n` open members naming it.
+fn group(b: &LocalBackend, n: usize) -> (String, Vec<String>) {
+    let lead = add(b, "the lead +tasks/x");
+    tag(b, &lead, &format!("swarm-lead={lead}"));
+    let members = (0..n)
+        .map(|i| {
+            let m = add(b, &format!("member {i} +tasks/x"));
+            tag(b, &m, &format!("swarm-lead={lead}"));
+            m
+        })
+        .collect();
+    (lead, members)
+}
+
+/// Everything a start writes on a task: status, claim, tags, land target and history length.
+type Written = (
+    String,
+    Option<String>,
+    std::collections::BTreeMap<String, Vec<String>>,
+    Option<String>,
+    usize,
+);
+
+/// [`Written`] for `uid`, to compare before and after a refused start.
+fn written(b: &LocalBackend, uid: &str) -> Written {
+    let f = facts(b, uid);
+    (f.status, f.claim, f.tags, f.land_target, why(b, uid).len())
+}
+
+/// **Starting a lead starts its group.** Every open member is claimed by the lead's owner, carries
+/// the lead's branch, repo and land target, and has one `start` row with them — as if started by hand.
+#[test]
+fn starting_a_lead_starts_its_group() {
+    let b = LocalBackend::new(Db::open_in_memory().unwrap());
+    let (lead, members) = group(&b, 2);
+    // Another group's task is not this one's.
+    let other = add(&b, "another group +tasks/x");
+    tag(&b, &other, "swarm-lead=task:someone-else");
+
+    assert!(start_on(&b, &lead, "host:1", None, "feat", "batch").unwrap());
+    for uid in std::iter::once(&lead).chain(&members) {
+        let f = facts(&b, uid);
+        assert_eq!(f.status, "in_progress", "{uid}");
+        assert_eq!(f.claim.as_deref(), Some("host:1"), "{uid}");
+        assert_eq!(f.tags["branch"], ["feat"], "{uid}");
+        assert_eq!(f.tags["repo"], ["proj"], "{uid}");
+        assert_eq!(f.land_target.as_deref(), Some("batch"), "{uid}");
+        let rows = why(&b, uid);
+        assert_eq!(rows.len(), 1, "{uid}: {rows:?}");
+        assert_eq!(
+            (
+                rows[0].event.as_str(),
+                rows[0].agent.as_deref(),
+                rows[0].branch.as_deref(),
+                rows[0].onto.as_deref()
+            ),
+            ("start", Some("host:1"), Some("feat"), Some("batch")),
+            "{uid}: {rows:?}"
+        );
+    }
+    let o = facts(&b, &other);
+    assert_eq!((o.status.as_str(), o.claim), ("open", None));
+
+    // A re-start of the lead re-starts the group exactly as a re-start by hand does: the same
+    // owner's `in_progress` self-loop, one more row each, at the new place.
+    assert!(start_on(&b, &lead, "host:1", None, "feat", "batch2").unwrap());
+    for uid in std::iter::once(&lead).chain(&members) {
+        assert_eq!(why(&b, uid).len(), 2, "{uid}");
+        assert_eq!(facts(&b, uid).land_target.as_deref(), Some("batch2"));
+    }
+}
+
+/// The implementer's path: the coordinator claimed the lead, and the implementer starts it keeping
+/// that claim. The members end claimed by the kept owner, each with its place recorded.
+#[test]
+fn starting_a_lead_keeps_the_kept_owner_for_its_group() {
+    let b = LocalBackend::new(Db::open_in_memory().unwrap());
+    let (lead, members) = group(&b, 2);
+    claim_for(&b, &lead, "coord:1");
+    // One member the coordinator already claimed, one it did not.
+    claim_for(&b, &members[0], "coord:1");
+    assert!(call(
+        &b,
+        json!({ "op": "task.start", "uid": lead, "keep": "coord:1",
+                "place": { "branch": "feat", "repo": "proj", "onto": "batch" } }),
+    )
+    .map(taken)
+    .unwrap());
+    for uid in &members {
+        let f = facts(&b, uid);
+        assert_eq!(
+            (f.status.as_str(), f.claim.as_deref()),
+            ("in_progress", Some("coord:1")),
+            "{uid}"
+        );
+        assert_eq!(f.tags["branch"], ["feat"], "{uid}");
+        assert_eq!(f.land_target.as_deref(), Some("batch"), "{uid}");
+    }
+}
+
+/// **All or nothing.** A member some other owner holds refuses the whole start, naming the member
+/// and its holder, and nothing is written: not on the lead, not on any member.
+#[test]
+fn a_member_held_elsewhere_refuses_the_whole_start() {
+    let b = LocalBackend::new(Db::open_in_memory().unwrap());
+    let (lead, members) = group(&b, 3);
+    claim_for(&b, &members[1], "host:9");
+    let all: Vec<&String> = std::iter::once(&lead).chain(&members).collect();
+    let before: Vec<_> = all.iter().map(|u| written(&b, u)).collect();
+
+    let e = start_on(&b, &lead, "host:1", None, "feat", "batch").unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    assert!(e.message.contains(members[1].as_str()), "{e:?}");
+    assert!(e.message.contains("host:9"), "{e:?}");
+    assert!(e.message.contains("nothing was changed"), "{e:?}");
+    let after: Vec<_> = all.iter().map(|u| written(&b, u)).collect();
+    assert_eq!(before, after, "a refused group start writes nothing");
+}
+
+/// A member naming two leads is a contradiction, and refuses the start with nothing written.
+#[test]
+fn a_member_with_two_leads_refuses_the_start() {
+    let b = LocalBackend::new(Db::open_in_memory().unwrap());
+    let (lead, members) = group(&b, 1);
+    tag(&b, &members[0], "swarm-lead=task:another-lead");
+    let before = (written(&b, &lead), written(&b, &members[0]));
+    let e = start_on(&b, &lead, "host:1", None, "feat", "batch").unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    assert!(e.message.contains(members[0].as_str()), "{e:?}");
+    assert_eq!(before, (written(&b, &lead), written(&b, &members[0])));
+}
+
+/// A finished member is left finished: a cancelled task keeps its facets, and starting it would
+/// revive it.
+#[test]
+fn a_finished_member_is_left_alone() {
+    let b = LocalBackend::new(Db::open_in_memory().unwrap());
+    let (lead, members) = group(&b, 2);
+    call(
+        &b,
+        json!({ "op": "task.set", "uid": members[0], "status": "cancelled" }),
+    )
+    .unwrap();
+    let before = written(&b, &members[0]);
+    assert!(start_on(&b, &lead, "host:1", None, "feat", "batch").unwrap());
+    assert_eq!(written(&b, &members[0]), before);
+    assert_eq!(facts(&b, &members[1]).status, "in_progress");
+}
+
+/// `task.start` through a file-rooted client refuses a member filed outside its roots with the
+/// whole start, as it would refuse the lead itself.
+#[test]
+fn a_member_a_rooted_client_may_not_write_refuses_the_start() {
+    let db = Db::open_in_memory().unwrap();
+    let b = LocalBackend::new(db.clone());
+    let (lead, members) = group(&b, 1);
+    let member = members[0].clone();
+    let uri = format!(
+        "file:///Users/u/Documents/out/tasks.md#{}",
+        member.trim_start_matches("task:")
+    );
+    db.write_txn("t", move |c, m| {
+        let id = jkb_core::item::id_for_uid(c, &member)?.expect("the member");
+        jkb_core::binding::set(
+            c,
+            m,
+            id,
+            &uri,
+            Some(jkb_types::SyncMode::Bidirectional),
+            None,
+        )
+    })
+    .unwrap();
+    let rooted = crate::tests::rooted(&db);
+    let before = (written(&b, &lead), written(&b, &members[0]));
+    let e = start_on(&rooted, &lead, "host:1", None, "feat", "batch").unwrap_err();
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    assert!(e.message.contains(members[0].as_str()), "{e:?}");
+    assert!(e.message.contains("Documents/out"), "{e:?}");
+    assert_eq!(before, (written(&b, &lead), written(&b, &members[0])));
 }

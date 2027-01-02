@@ -341,3 +341,68 @@ fn a_display_that_does_not_come_up_is_reported_with_the_tail_of_xvfb_s_stderr() 
     let none = String::from_utf8(none.stdout).unwrap();
     assert!(none.starts_with("no-display: no Xvfb on PATH"), "{none:?}");
 }
+
+/// A filesystem where every path is a root-owned `0755` directory: every path is trusted, so a test
+/// can build a gate run without an image.
+struct AllRoots;
+
+impl crate::trust::testing::Sealed for AllRoots {}
+
+impl crate::trust::testing::Meta for AllRoots {
+    fn lstat(&self, _: &std::path::Path) -> std::io::Result<crate::trust::Stat> {
+        Ok(crate::trust::Stat {
+            uid: 0,
+            mode: 0o755,
+            kind: crate::trust::Kind::Dir,
+        })
+    }
+
+    fn acl(&self, _: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+}
+
+/// A recorded gate runs only git plumbing and a file count, so its jail has no network; jkb's fast
+/// and full gates keep the container's.
+#[test]
+fn a_recorded_gate_jail_has_no_network_and_the_others_keep_theirs() {
+    let policy = crate::trust::Policy::custom(
+        1000,
+        vec![PathBuf::from("/")],
+        std::sync::Arc::new(AllRoots),
+    );
+    let t = |p: &str| crate::trust::Trusted::check(std::path::Path::new(p), &policy).unwrap();
+    let at = |s: &str| t(&format!("/var/lib/jkb-land/jkb/{s}"));
+    let area = super::RepoArea {
+        dir: t("/var/lib/jkb-land/jkb"),
+        objects: at("objects.git"),
+        work: at("work"),
+        target: at("target"),
+        cargo: at("cargo"),
+        pnpm_store: at("pnpm-store"),
+        gems: at("gems"),
+        bundle: at("bundle"),
+        fetch: at("fetch/exec-1"),
+        cache: at("cache"),
+        pnpm_cache: at("cache/pnpm"),
+    };
+    let run = |gate: jkb_types::Gate| super::GateRun {
+        script: at("run/exec-1.sh"),
+        branch: crate::git::Branch::new("b").unwrap(),
+        onto: crate::git::Branch::new("staging").unwrap(),
+        head: crate::git::Oid::new(&"ab".repeat(20)).unwrap(),
+        gate,
+        toolchain: t("/opt/jkb-land"),
+        profile: super::GateProfile::Jkb,
+    };
+    for (gate, net) in [
+        (jkb_types::Gate::Recorded, super::Net::Isolated),
+        (jkb_types::Gate::Fast, super::Net::Shared),
+        (jkb_types::Gate::Full, super::Net::Shared),
+    ] {
+        let r = run(gate);
+        let spec = super::gate(&area, &r).unwrap();
+        assert_eq!(spec.net, net, "{gate:?}");
+        assert_eq!(spec.program[3], gate.as_str());
+    }
+}

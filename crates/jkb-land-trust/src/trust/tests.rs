@@ -620,6 +620,7 @@ fn a_jkb_gate_jail_is_today_s() {
         "JKB_HOST_DISK_PATH=/var/lib/jkb-land/jkb/target",
         "XDG_CACHE_HOME=/var/lib/jkb-land/jkb/cache",
         "npm_config_store_dir=/var/lib/jkb-land/jkb/pnpm-store",
+        "pnpm_config_store_dir=/var/lib/jkb-land/jkb/pnpm-store",
         "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld",
         "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld",
         "GIT_CONFIG_GLOBAL=/dev/null",
@@ -892,6 +893,39 @@ fn the_fetch_and_the_gate_name_one_pnpm_store_and_cache() {
                 assert_eq!(&get(env, &format!("pnpm_config_{rest}")), v, "{k}");
             }
         }
+    }
+}
+
+/// The jkb gate names the land area's pnpm store in both spellings, since the ui's pnpm 11 reads only
+/// `pnpm_config_*`: the same directory the command gate uses, so one store per area whatever the
+/// profile. The jkb gate installs online, so it must not pick up the command gate's offline settings.
+#[test]
+fn the_jkb_gate_names_the_area_store_in_both_spellings() {
+    let t = image();
+    let p = policy(&t);
+    let a = area(&p);
+    let jkb_run = GateRun {
+        profile: jail::GateProfile::Jkb,
+        ..command_run(&p)
+    };
+    let jkb = jail::gate_env(&a, &jkb_run);
+    let command = jail::gate_env(&a, &command_run(&p));
+    let get = |env: &[(String, String)], k: &str| {
+        env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+    };
+    let store = get(&jkb, "pnpm_config_store_dir").expect("pnpm_config_store_dir unset");
+    assert_eq!(Some(&store), get(&jkb, "npm_config_store_dir").as_ref());
+    assert_eq!(
+        Some(&store),
+        get(&command, "pnpm_config_store_dir").as_ref()
+    );
+    assert!(Path::new(&store).starts_with(a.dir.path()), "{store}");
+    for k in [
+        "pnpm_config_offline",
+        "npm_config_offline",
+        "pnpm_config_cache_dir",
+    ] {
+        assert_eq!(get(&jkb, k), None, "the jkb gate sets {k}");
     }
 }
 

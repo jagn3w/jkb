@@ -1,9 +1,12 @@
 //! A landing's gate tier, and the session setting that chooses it.
 //!
-//! A landing onto a staging branch runs one of two gates in the merge queue: [`Gate::Full`] (the build,
-//! every test, every shell suite and the ui half) or [`Gate::Fast`] (the fast tier of `check.sh`
-//! against the pre-graft base, plus the shell-suite floor count), with the full set left to CI. Which
-//! one a coordinator's landings run is the operator's per-session choice, [`SessionGate`].
+//! A landing onto a staging branch runs one of three gates in the merge queue: [`Gate::Full`] (the
+//! build, every test, every shell suite and the ui half), [`Gate::Fast`] (the fast tier of `check.sh`
+//! against the pre-graft base, plus the shell-suite floor count), or [`Gate::Recorded`] (no build or
+//! test: the head already carries a recorded, passing fast-tier run, and the queue grafts, counts the
+//! shell-suite floor and fast-forwards). The full set of the last two is CI's. Which one a
+//! coordinator's landings run is the operator's per-session choice, [`SessionGate`]; a `ci` session's
+//! landing is `Recorded` when jkb finds a run that qualifies (`jkb_core::check_run::landing_pass`).
 
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +18,10 @@ pub enum Gate {
     Fast,
     /// The build, every test, every shell suite and the ui half: what the queue always ran.
     Full,
+    /// No build or test: jkb admitted it on a recorded, passing fast-tier run of exactly the admitted
+    /// head, whose base the land gate checked; the queue grafts, counts the suite floor and
+    /// fast-forwards. The full set is CI's.
+    Recorded,
 }
 
 impl Gate {
@@ -24,6 +31,7 @@ impl Gate {
         match self {
             Self::Fast => "fast",
             Self::Full => "full",
+            Self::Recorded => "recorded",
         }
     }
 
@@ -33,6 +41,7 @@ impl Gate {
         match s {
             "fast" => Some(Self::Fast),
             "full" => Some(Self::Full),
+            "recorded" => Some(Self::Recorded),
             _ => None,
         }
     }
@@ -52,7 +61,8 @@ pub enum SessionGate {
     /// The full gate, locally: the default, and what "no setting" means.
     #[default]
     Local,
-    /// The fast gate locally; the full set runs on CI when the staging branch is pushed.
+    /// The head's recorded fast-tier pass when there is one, else the fast gate locally; the full set
+    /// runs on CI when the staging branch is pushed.
     Ci,
 }
 
@@ -92,7 +102,7 @@ mod tests {
 
     #[test]
     fn words_round_trip() {
-        for g in [Gate::Fast, Gate::Full] {
+        for g in [Gate::Fast, Gate::Full, Gate::Recorded] {
             assert_eq!(Gate::parse(g.as_str()), Some(g));
             assert_eq!(
                 serde_json::to_string(&g).unwrap(),
@@ -115,6 +125,7 @@ mod tests {
         assert_eq!(Gate::stored(None), Gate::Full);
         assert_eq!(Gate::stored(Some("bogus")), Gate::Full);
         assert_eq!(Gate::stored(Some("fast")), Gate::Fast);
+        assert_eq!(Gate::stored(Some("recorded")), Gate::Recorded);
         assert_eq!(SessionGate::default(), SessionGate::Local);
         assert_eq!(SessionGate::Local.gate(), Gate::Full);
         assert_eq!(SessionGate::Ci.gate(), Gate::Fast);

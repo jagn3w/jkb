@@ -1112,6 +1112,82 @@ fn pending_follows_the_content_revision_and_a_stale_vector_is_refused() {
     assert!(pending_ids(&db, &embedder).is_empty());
 }
 
+/// Provenance is kept per vec table: a store that alternates two models of different dimensions
+/// does not, on switching back, serve a vector of since-edited text as current. Model A embeds an
+/// item; model B (another dimension, so another table) embeds it, the item is edited and B embeds
+/// the new text; back on A, the item is pending — A's vector is of the old text. Keyed per item
+/// alone, B's write named the current revision for both tables and A's stale vector read as fresh.
+#[test]
+fn switching_back_to_a_model_leaves_an_item_edited_meanwhile_pending_in_its_table() {
+    let db = open_db();
+    let a = FakeEmbedder::arc("model-a", 16);
+    let b = FakeEmbedder::arc("model-b", 8);
+    let (edited, steady) = db
+        .write_txn("test", |conn, meta| {
+            Ok((
+                add_item(conn, meta, "n:edited", "first words"),
+                add_item(conn, meta, "n:steady", "steady words"),
+            ))
+        })
+        .unwrap();
+    let embed_all =
+        |db: &Db, e: &Arc<dyn Embedder + Send + Sync>, items: Vec<(ItemId, &'static str)>| {
+            let e = e.clone();
+            db.write_txn("test", move |conn, _| {
+                let vector = VectorIndexer::new(e.clone());
+                vector.ensure_ready(conn).unwrap();
+                for (id, text) in items {
+                    let rev: i64 = conn.query_row(
+                        "SELECT content_rev FROM items WHERE id = ?1",
+                        [id.get()],
+                        |r| r.get(0),
+                    )?;
+                    assert!(vector
+                        .upsert_vector(conn, id, rev, &e.embed(text).unwrap())
+                        .unwrap());
+                }
+                Ok(())
+            })
+            .unwrap();
+        };
+
+    embed_all(
+        &db,
+        &a,
+        vec![(edited, "first words"), (steady, "steady words")],
+    );
+    assert!(pending_ids(&db, &a).is_empty());
+    assert_eq!(pending_ids(&db, &b), [edited, steady], "B's table is empty");
+
+    embed_all(
+        &db,
+        &b,
+        vec![(edited, "first words"), (steady, "steady words")],
+    );
+    assert!(pending_ids(&db, &b).is_empty());
+    assert!(
+        pending_ids(&db, &a).is_empty(),
+        "B's writes leave A's provenance alone"
+    );
+
+    db.write_txn("test", move |conn, meta| {
+        jkb_core::item::set_content(conn, meta, edited, "second words", None)
+    })
+    .unwrap();
+    assert_eq!(pending_ids(&db, &b), [edited]);
+    embed_all(&db, &b, vec![(edited, "second words")]);
+    assert!(pending_ids(&db, &b).is_empty());
+
+    assert_eq!(
+        pending_ids(&db, &a),
+        [edited],
+        "A's vector of the edited item is of its old text, so it is pending in A"
+    );
+    embed_all(&db, &a, vec![(edited, "second words")]);
+    assert!(pending_ids(&db, &a).is_empty());
+    assert!(pending_ids(&db, &b).is_empty());
+}
+
 /// `forget_sources` (`jkb index --all`) makes every item pending and deletes no vector: the old ones
 /// serve until replaced. `clear` (`jkb index --rebuild`) deletes them as well.
 #[test]

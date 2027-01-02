@@ -233,6 +233,26 @@ fn newest(runner: &refinery::Runner) -> i64 {
 /// [`crate::Error::ForeignKeyViolation`] if a migration left a dangling foreign-key
 /// reference, or [`crate::Error::Sqlite`] if a PRAGMA or the version marker fails.
 pub fn run_registered(conn: &mut Connection, registry: &Registry) -> Result<()> {
+    let sequences: Vec<refinery::Runner> = extension_runners(registry)?
+        .into_iter()
+        .map(|(_, runner)| runner)
+        .collect();
+    run_sequences(
+        conn,
+        &embedded::migrations::runner(),
+        embedded_numbering(),
+        &sequences,
+        registry,
+    )
+}
+
+/// Each registered extension's migration runner, by its name, in the order [`run_registered`]
+/// runs them after the kernel's: the registry's dependency order, each numbering checked and its
+/// history table set to `jkb_migrations_<name>`.
+///
+/// # Errors
+/// [`crate::Error::MigrationNumbering`] when an extension's migrations are misnumbered.
+fn extension_runners(registry: &Registry) -> Result<Vec<(&'static str, refinery::Runner)>> {
     let mut sequences = Vec::new();
     for ext in registry.extensions() {
         let Some(migrations) = &ext.migrations else {
@@ -244,15 +264,58 @@ pub fn run_registered(conn: &mut Connection, registry: &Registry) -> Result<()> 
         // The name is validated `[a-z][a-z0-9_]*` by the registry, so it is never empty and
         // refinery's empty-name panic is unreachable.
         runner.set_migration_table_name(history_table(ext.name));
-        sequences.push(runner);
+        sequences.push((ext.name, runner));
     }
-    run_sequences(
-        conn,
-        &embedded::migrations::runner(),
-        embedded_numbering(),
-        &sequences,
-        registry,
-    )
+    Ok(sequences)
+}
+
+/// One migration as [`run_registered`] applies it: its sequence's owner, its file (`V067__x.sql`
+/// for the kernel's, `exec/V001__x.sql` for an extension's), its SQL, and whether it is in the
+/// frozen legacy set.
+#[cfg(test)]
+pub(crate) struct Planned {
+    pub owner: &'static str,
+    pub file: String,
+    pub sql: String,
+    pub legacy: bool,
+}
+
+/// Every migration `registry`'s open runs, in the order it runs them: the kernel runner's, then
+/// each extension's from [`extension_runners`], each sequence by version. The one order the
+/// migration-ownership check replays, so the replay and the real open cannot disagree on it.
+#[cfg(test)]
+pub(crate) fn sequence(registry: &Registry) -> Vec<Planned> {
+    let legacy: std::collections::BTreeSet<&str> = crate::extension::tests::LEGACY
+        .lines()
+        .filter_map(|l| l.split_once("  ").map(|(_, n)| n))
+        .collect();
+    let sorted = |runner: &refinery::Runner| {
+        let mut list: Vec<refinery::Migration> = runner.get_migrations().clone();
+        list.sort_by_key(refinery::Migration::version);
+        list
+    };
+    let mut out = Vec::new();
+    for m in sorted(&embedded::migrations::runner()) {
+        let file = format!("V{:03}__{}.sql", m.version(), m.name());
+        out.push(Planned {
+            owner: KERNEL.name,
+            legacy: legacy.contains(file.as_str()),
+            file,
+            sql: m.sql().unwrap_or_default().to_owned(),
+        });
+    }
+    let runners = extension_runners(registry).unwrap_or_else(|e| panic!("{e}"));
+    for (owner, runner) in runners {
+        for m in sorted(&runner) {
+            out.push(Planned {
+                owner,
+                file: format!("{owner}/V{:03}__{}.sql", m.version(), m.name()),
+                sql: m.sql().unwrap_or_default().to_owned(),
+                legacy: false,
+            });
+        }
+    }
+    out
 }
 
 /// [`run_registered`] with every in-tree extension, as [`crate::Db::open`] migrates.
@@ -498,7 +561,7 @@ mod high_water_tests {
     }
 
     /// An id V010 reissued reaches head with no vector provenance, which is what repairs it: the
-    /// vector it inherited from the deleted item has no `vector_sources` row, so
+    /// vector it inherited from the deleted item has no `vector_provenance` row, so
     /// `jkb_index::pending_predicate` lists the item pending and the next `jkb index` replaces the
     /// inherited embedding with one of the item's own text (pinned with a real vec0 table in
     /// `jkb-ingest`'s pipeline tests). Plain SQL here: this crate cannot register `sqlite-vec`.
@@ -552,7 +615,7 @@ mod high_water_tests {
 
         let provenance: i64 = conn
             .query_row(
-                "SELECT count(*) FROM vector_sources WHERE item_id = ?1",
+                "SELECT count(*) FROM vector_provenance WHERE item_id = ?1",
                 [reused],
                 |r| r.get(0),
             )
@@ -998,7 +1061,7 @@ mod edges_namespaces_autoincrement_tests {
         super::run(&mut conn).expect("V027 applied, with no dangling foreign key");
 
         // The harness runs every later migration too, and one that adds a table of its own adds
-        // that table's foreign keys (V030's `vector_sources`); only the keys of tables that were
+        // that table's foreign keys (V069's `vector_provenance`); only the keys of tables that were
         // already there are V027's.
         let after = (
             rows(&conn, "edges"),
@@ -1127,12 +1190,14 @@ mod edges_namespaces_autoincrement_tests {
             .map(|(name, _)| name)
             .collect();
         names.sort();
-        // The history read's index, and V058's for each actor's newest event (a read V058 added).
+        // The history read's index, V058's for each actor's newest event (a read V058 added), and
+        // work's V1 for a branch's landings (`staging::ci_state`).
         assert_eq!(
             names,
             vec![
                 "idx_task_transitions_agent_at".to_owned(),
-                "idx_task_transitions_item".to_owned()
+                "idx_task_transitions_item".to_owned(),
+                "idx_task_transitions_landings".to_owned()
             ],
             "task_transitions should keep only the indexes its reads use"
         );
@@ -1354,7 +1419,7 @@ mod edges_namespaces_autoincrement_tests {
             ]
         );
         let sources: i64 = conn
-            .query_row("SELECT count(*) FROM vector_sources", [], |r| r.get(0))
+            .query_row("SELECT count(*) FROM vector_provenance", [], |r| r.get(0))
             .unwrap();
         assert_eq!(sources, 0, "a pre-upgrade vector must not read as current");
 
@@ -1404,6 +1469,195 @@ mod edges_namespaces_autoincrement_tests {
             )
             .unwrap();
         assert_eq!(hits, 0, "FTS still indexes the note's old text");
+    }
+
+    /// A transition row's id, its tier read back, `gate_tier` and `check_run`.
+    type TransitionTier = (i64, Option<String>, Option<String>, Option<i64>);
+
+    /// Work's V2 adds the landing tier `recorded` and the check run beside `task_transitions`' rows:
+    /// seeded at work's V1 with landing rows of every earlier tier, every row and index survives, an
+    /// old row reads its tier from `gate`, and the new columns take only what a recorded landing
+    /// writes (`gate = 'fast'`, `gate_tier = 'recorded'`, a run id on that row alone).
+    #[test]
+    fn work_v2_adds_the_recorded_tier_beside_a_populated_transition_log() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        embedded::migrations::runner().run(&mut conn).unwrap();
+        let registry = crate::in_tree_registry().unwrap();
+        for (name, runner) in super::extension_runners(&registry).unwrap() {
+            let runner = if name == "work" {
+                runner.set_target(Target::Version(1))
+            } else {
+                runner
+            };
+            runner.run(&mut conn).unwrap();
+        }
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(
+            "INSERT INTO items (id, uid, kind, content) VALUES (1, 'task:a', 'task', 'a');
+             INSERT INTO task_transitions (id, txn_id, item_id, at, event, to_status, onto, gate,
+                     post, gate_secs)
+                 VALUES (1, 't1', 1, '2026-12-20T00:00:00.000Z', 'start', 'in_progress', NULL,
+                         NULL, NULL, NULL),
+                        (2, 't2', 1, '2026-12-20T00:01:00.000Z', 'land', 'done', 'fleet/x',
+                         'fast', 'ab', 60),
+                        (3, 't3', 1, '2026-12-20T00:02:00.000Z', 'observed_landed', 'done',
+                         'fleet/x', 'full', 'cd', 600),
+                        (4, 't4', 1, '2026-12-20T00:03:00.000Z', 'observed_landed', 'done',
+                         'fleet/x', NULL, 'ef', NULL);",
+        )
+        .unwrap();
+        super::run(&mut conn).expect("work's V2 applied");
+        let rows: Vec<TransitionTier> = conn
+            .prepare(
+                "SELECT id, coalesce(gate_tier, gate), gate_tier, check_run FROM task_transitions
+                  ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (1, None, None, None),
+                (2, Some("fast".into()), None, None),
+                (3, Some("full".into()), None, None),
+                (4, None, None, None),
+            ]
+        );
+        let mut idx: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'task_transitions' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        idx.sort();
+        assert_eq!(
+            idx,
+            [
+                "idx_task_transitions_agent_at",
+                "idx_task_transitions_item",
+                "idx_task_transitions_landings"
+            ]
+        );
+        let put = |gate: Option<&str>, tier: Option<&str>, run: Option<i64>| {
+            conn.execute(
+                "INSERT INTO task_transitions (txn_id, item_id, at, event, to_status, onto, gate,
+                     gate_tier, check_run)
+                 VALUES ('t', 1, '2026-12-21T00:00:00.000Z', 'land', 'done', 'fleet/x', ?1, ?2,
+                     ?3)",
+                rusqlite::params![gate, tier, run],
+            )
+        };
+        put(Some("fast"), Some("recorded"), Some(5)).expect("a recorded landing");
+        put(Some("full"), Some("full"), None).expect("a full landing");
+        put(Some("fast"), Some("fast"), None).expect("a fast landing");
+        for (gate, tier, run) in [
+            (Some("full"), Some("recorded"), Some(5)),
+            (None, Some("recorded"), Some(5)),
+            (Some("fast"), Some("full"), None),
+            (Some("fast"), Some("bogus"), None),
+            (Some("fast"), Some("fast"), Some(5)),
+            (Some("fast"), None, Some(5)),
+            (Some("fast"), Some("recorded"), Some(0)),
+        ] {
+            assert!(
+                put(gate, tier, run).is_err(),
+                "{gate:?} {tier:?} {run:?} was admitted"
+            );
+        }
+    }
+
+    /// V069 keys vector provenance by `(item_id, table_name)`. A store whose catalog names exactly
+    /// one vec table has every vector in it, so its rows are attributed to that table and nothing
+    /// re-embeds; a store whose catalog names two cannot say which table a row described, so its
+    /// rows are dropped and it re-embeds once; with no catalog row there is nothing to attribute.
+    /// Afterwards an item holds one row per table, and a delete still cascades to all of them.
+    #[test]
+    fn v069_attributes_provenance_to_the_only_table_or_drops_it() {
+        let migrate_with = |catalog: &[(&str, i64, &str)]| -> Vec<(i64, String, i64, i64)> {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            embedded::migrations::runner()
+                .set_target(Target::Version(68))
+                .run(&mut conn)
+                .unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            conn.execute_batch(
+                "INSERT INTO items (id, uid, kind, content) VALUES
+                     (1, 'n:a', 'note', 'a'), (2, 'n:b', 'note', 'b');
+                 INSERT INTO vector_sources (item_id, content_rev, seq) VALUES (1, 0, 1), (2, 3, 2);",
+            )
+            .unwrap();
+            for (model, dim, table) in catalog {
+                conn.execute(
+                    "INSERT INTO embeddings_meta (model, dim, table_name) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![model, dim, table],
+                )
+                .unwrap();
+            }
+            super::run(&mut conn).expect("V069 applied, with no dangling foreign key");
+            let rows = conn
+                .prepare(
+                    "SELECT item_id, table_name, content_rev, seq FROM vector_provenance
+                      ORDER BY item_id, table_name",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+
+            if rows.is_empty() {
+                return rows;
+            }
+            // One row per table: a second table's row sits beside the first, and a delete of the
+            // item cascades to both.
+            conn.execute(
+                "INSERT INTO vector_provenance (item_id, table_name, content_rev, seq)
+                 VALUES (1, 'vec_items_8', 0, 3)",
+                [],
+            )
+            .unwrap();
+            let duplicate = conn.execute(
+                "INSERT INTO vector_provenance (item_id, table_name, content_rev, seq)
+                 VALUES (1, 'vec_items_8', 0, 4)",
+                [],
+            );
+            assert!(duplicate.is_err(), "two rows for one item in one table");
+            conn.execute("DELETE FROM items WHERE id = 1", []).unwrap();
+            let left: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM vector_provenance WHERE item_id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, 0, "a delete did not cascade to every table's row");
+            rows
+        };
+
+        assert_eq!(
+            migrate_with(&[("m", 16, "vec_items_16")]),
+            [
+                (1, "vec_items_16".to_owned(), 0, 1),
+                (2, "vec_items_16".to_owned(), 3, 2)
+            ],
+            "the one table's rows are kept"
+        );
+        assert_eq!(
+            migrate_with(&[("m", 16, "vec_items_16"), ("n", 8, "vec_items_8")]),
+            [],
+            "rows no one table can claim are dropped"
+        );
+        assert_eq!(
+            migrate_with(&[]),
+            [],
+            "no catalog, no table to attribute to"
+        );
     }
 
     /// V033 tags every review finding filed before `task.review_file` tagged them: what a filing

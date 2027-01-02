@@ -2476,9 +2476,17 @@ fn a_send_to_a_session_with_no_holds_is_refused_and_no_caller_repo_is_trusted() 
 
 /// `design.list` with `review` costs one document load and one span analysis per design plus one
 /// count query, not the full `design::read` and every plan view it once built per design (19-27 s
-/// over 128 designs on the operator's database, op log 2026-12-30). Timed against that old
-/// composition in the same process, each the fastest of three runs: a ratio holds under machine
-/// load where an absolute bound would flake.
+/// over 128 designs on the operator's database, op log 2026-12-30). Measured against that old
+/// composition in the same process: a ratio holds across machines where an absolute bound would
+/// flake.
+///
+/// What is measured is the CPU time the database thread spends in each composition
+/// ([`thread_cpu_time`]), the fastest of five runs, the two taken in turn. Wall-clock time, the
+/// fastest of three runs with every new run before every old one, failed on a two-core CI runner
+/// (new 440 ms against old 1.6 s, 3.6x) where this machine measures 6.8x: the other tests of the
+/// binary run on the same cores, so whichever composition ran while they were busiest was charged
+/// their time. A thread's CPU time is not charged for waiting on a core, and taking the two in turn
+/// gives both the same share of whatever load remains.
 #[test]
 fn the_review_listing_is_far_cheaper_than_the_full_read_per_design() {
     use jkb_core::design::{self, Approver, Author, Reviewer};
@@ -2536,32 +2544,104 @@ fn the_review_listing_is_far_cheaper_than_the_full_read_per_design() {
         Ok(())
     })
     .unwrap();
-    let fastest = |f: fn(&jkb_core::Conn<'_>)| {
-        (0..3)
-            .map(|_| {
-                let started = std::time::Instant::now();
-                db.read(move |c| {
-                    f(c);
-                    Ok(())
-                })
-                .unwrap();
-                started.elapsed()
-            })
-            .min()
-            .unwrap()
+    // The cost of one run of `f`, measured on the thread that runs it, around `f` alone. A clock
+    // that did not move is no clock: both runs read as zero would pass the bound below whatever
+    // the listing cost.
+    let cost = |f: fn(&jkb_core::Conn<'_>)| {
+        db.read(move |c| {
+            let before = thread_cpu_time();
+            f(c);
+            Ok(before
+                .and_then(|b| thread_cpu_time().map(|a| a.saturating_sub(b)))
+                .filter(|d| !d.is_zero()))
+        })
+        .unwrap()
     };
-    let new = fastest(|c| {
+    // The CPU time where the thread has a clock, else the wall-clock time around the read.
+    let measure = |f: fn(&jkb_core::Conn<'_>)| {
+        let started = std::time::Instant::now();
+        cost(f).unwrap_or_else(|| started.elapsed())
+    };
+    let new_listing: fn(&jkb_core::Conn<'_>) = |c| {
         let listed = super::list(c, None, true, false).unwrap();
         assert_eq!(listed.len(), DESIGNS);
-    });
-    let old = fastest(|c| {
+    };
+    let old_listing: fn(&jkb_core::Conn<'_>) = |c| {
         for row in design::list(c, None, false).unwrap() {
             let _ = jkb_core::plan::list(c, &row.uid, false)
                 .unwrap()
                 .open_tasks();
             let _ = design::read(c, &row.uid).unwrap().state_counts();
         }
-    });
-    println!("design.list review over {DESIGNS} designs x {SPANS} spans: new {new:?}, old {old:?}");
+    };
+    let (mut new, mut old) = (std::time::Duration::MAX, std::time::Duration::MAX);
+    for _ in 0..5 {
+        new = new.min(measure(new_listing));
+        old = old.min(measure(old_listing));
+    }
+    let clock = if thread_cpu_time().is_some() {
+        "the database thread's CPU time"
+    } else {
+        "wall-clock time (no thread CPU clock here)"
+    };
+    println!(
+        "design.list review over {DESIGNS} designs x {SPANS} spans, {clock}: new {new:?}, old {old:?}"
+    );
     assert!(new <= old / 4, "new {new:?} against old {old:?}");
+}
+
+/// The calling thread's CPU time so far: the first field of Linux's `/proc/thread-self/schedstat`,
+/// nanoseconds spent running. `None` where that file is missing or unreadable (another OS, or a
+/// kernel without scheduler statistics), and the caller falls back to wall-clock time.
+fn thread_cpu_time() -> Option<std::time::Duration> {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    let ns: u64 = stat.split_whitespace().next()?.parse().ok()?;
+    Some(std::time::Duration::from_nanos(ns))
+}
+
+/// New text no span covers carries its handle on the wire, and `design.request_changes` takes it;
+/// a passage a span covers carries none.
+#[test]
+fn new_text_s_handle_is_on_the_wire_and_names_it_to_a_push_back() {
+    let kb = Kb::new();
+    let uid = create(&kb.op, "Kept words. Fresh words. Loose words.");
+    for (find, approve) in [("Kept words.", true), ("Loose words.", false)] {
+        let span = written(ok(
+            &kb.op,
+            json!({ "op": "design.span", "uid": uid, "base": cat(&kb.op, &uid).version,
+                    "find": find }),
+        ))
+        .span
+        .unwrap();
+        if approve {
+            ok(
+                &kb.op,
+                json!({ "op": "design.approve", "span": span, "base": cat(&kb.op, &uid).version }),
+            );
+        }
+    }
+    let doc = cat(&kb.op, &uid);
+    let wire = serde_json::to_value(&doc).unwrap();
+    let rows = wire["unapproved"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let fresh = rows.iter().find(|r| r["text"] == "Fresh words.").unwrap();
+    let handle = fresh["handle"].as_str().unwrap().to_owned();
+    assert!(handle.starts_with("new."), "{fresh}");
+    let loose = rows.iter().find(|r| r["text"] == "Loose words.").unwrap();
+    assert!(loose.get("handle").is_none(), "{loose}");
+    assert!(loose["span"].is_string(), "{loose}");
+
+    assert_eq!(
+        super::push_target(Some(&handle), None, None).unwrap(),
+        Some(jkb_core::design::pushback::Target::NewWord {
+            word: handle["new.".len()..].to_owned()
+        })
+    );
+    let p = pushed(ok(
+        &kb.op,
+        json!({ "op": "design.request_changes", "uid": uid, "base": doc.version,
+                "change": handle, "note": "Why?" }),
+    ));
+    assert_eq!((p.already, p.threads.len()), (false, 1), "{p:?}");
+    assert_eq!(cat(&kb.op, &uid).text, doc.text);
 }

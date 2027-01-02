@@ -57,7 +57,7 @@ pub(crate) fn session_gate(ops: &Ops<'_>, session: Option<&str>, gate: Option<&s
         let what = match gate {
             SessionGate::Local => "the full gate runs locally on every landing",
             SessionGate::Ci => {
-                "landings run the fast gate locally; the full set runs on CI when the staging branch is pushed"
+                "landings reuse the head's recorded fast-tier pass when there is one, and run the fast gate locally otherwise; the full set runs on CI when the staging branch is pushed"
             }
         };
         println!("{session}: {} — {what}", gate.as_str());

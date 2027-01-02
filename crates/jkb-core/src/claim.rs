@@ -27,7 +27,8 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 
-use jkb_types::{Error as TypeError, ItemId};
+use jkb_types::{AgentId, Error as TypeError, ItemId};
+use serde::{Deserialize, Serialize};
 
 use crate::changelog::{Entity, Op};
 use crate::store::WriteMeta;
@@ -328,7 +329,69 @@ pub fn holder(conn: &Connection, item: ItemId) -> Result<Option<String>> {
     Ok(read_before(conn, item)?.and_then(|b| b.claimant_id))
 }
 
-/// Every task that currently holds a claim (`claimant_id IS NOT NULL`).
+/// Who holds a task's claim, as `jkb task show` names it: the owner as stored, when it was taken, and
+/// whatever the owner says about who is behind it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claimant {
+    /// The owner id, exactly as `items.claimant_id` stores it.
+    pub owner: String,
+    /// When the claim was taken (ISO-8601), if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at: Option<String>,
+    /// The harness sessions the owner speaks for, as sessions answers
+    /// [`SessionFacts::claimant_sessions`](crate::workflow::store::SessionFacts::claimant_sessions):
+    /// the one it names for a session's claim, the sessions an `agent:` id is bound to for a
+    /// subagent's. Empty when the owner names none (a `host:pid`, say), and on a database opened
+    /// without sessions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
+    /// The agent id the owner names: an attested subagent's, or an `agent:<id>` claim's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+/// Who holds `item`'s claim, or `None` when it is unclaimed (or does not exist). The sessions are
+/// asked of sessions through its [`SESSION_FACTS`](crate::workflow::store::SESSION_FACTS) slot,
+/// the one work reads a claim holder's sessions by.
+///
+/// # Errors
+/// A database error.
+pub fn claimant(conn: &crate::Conn<'_>, item: ItemId) -> Result<Option<Claimant>> {
+    let Some(Before {
+        claimant_id: Some(owner),
+        claimed_at,
+        ..
+    }) = read_before(conn, item)?
+    else {
+        return Ok(None);
+    };
+    let agent = match AgentId::parse(&owner) {
+        AgentId::ClaudeSession { agent, .. } => agent, // harness-leak: the attested owner shape names its subagent
+        AgentId::Agent { id } => Some(id),
+        AgentId::Process { .. } | AgentId::Session { .. } | AgentId::Unrecognized { .. } => None,
+    };
+    let sessions = match conn.registry().get(&crate::workflow::store::SESSION_FACTS) {
+        Some(facts) => facts.claimant_sessions(conn, &owner)?,
+        None => Vec::new(),
+    };
+    Ok(Some(Claimant {
+        owner,
+        claimed_at,
+        sessions,
+        agent,
+    }))
+}
+
+/// Every claimed item, by the partial index `idx_items_claimed` (V055): only the claimed rows are
+/// read. With an `ORDER BY id` the planner preferred walking the table in rowid order to sorting the
+/// few claimed rows, so it planned as `SCAN items` and walked every item's content overflow chain to
+/// reach `claimant_id`. `INDEXED BY` makes a dropped index an error, never a silent scan again, and
+/// [`claimed`] restores the order.
+pub(crate) const CLAIMED_SQL: &str =
+    "SELECT id, uid, claimant_id, claimed_at FROM items INDEXED BY idx_items_claimed
+      WHERE claimant_id IS NOT NULL";
+
+/// Every task that currently holds a claim (`claimant_id IS NOT NULL`), in id order.
 ///
 /// Used by `doctor` and the coordinator's reclaim scan to enumerate holders before
 /// probing owner liveness.
@@ -336,12 +399,8 @@ pub fn holder(conn: &Connection, item: ItemId) -> Result<Option<String>> {
 /// # Errors
 /// Returns a database error if the query fails.
 pub fn claimed(conn: &Connection) -> Result<Vec<ClaimInfo>> {
-    let rows = conn
-        .prepare_cached(
-            "SELECT id, uid, claimant_id, claimed_at FROM items
-              WHERE claimant_id IS NOT NULL
-              ORDER BY id",
-        )?
+    let mut rows = conn
+        .prepare_cached(CLAIMED_SQL)?
         .query_map([], |row| {
             Ok(ClaimInfo {
                 id: ItemId::new(row.get(0)?),
@@ -351,12 +410,13 @@ pub fn claimed(conn: &Connection) -> Result<Vec<ClaimInfo>> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.sort_by_key(|c: &ClaimInfo| c.id);
     Ok(rows)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{claim, claimed, release};
+    use super::{claim, claimant, claimed, release, Claimant};
     use crate::query::Scope;
     use crate::task::{create, ready, NewTask};
     use crate::Db;
@@ -406,6 +466,54 @@ mod tests {
             )
         })
         .unwrap()
+    }
+
+    /// An attested subagent's claim owner: session `sess-1`, subagent `agent-7`.
+    const ATTESTED: &str = "claude-session:sess-1:agent-7"; // harness-leak: the attested owner shape, as stored
+
+    fn claimant_now(db: &Db, id: jkb_types::ItemId) -> Option<Claimant> {
+        db.read(move |conn| claimant(conn, id)).unwrap()
+    }
+
+    #[test]
+    fn claimant_names_the_owner_and_what_it_speaks_for() {
+        let db = Db::open_in_memory().unwrap();
+        let id = make_task(&db, "task:a");
+        assert_eq!(
+            claimant_now(&db, id),
+            None,
+            "an unclaimed task has no claimant"
+        );
+
+        // A subagent's attested claim names its session and its agent straight from the owner.
+        db.write_txn("t", move |conn, meta| claim(conn, meta, id, ATTESTED))
+            .unwrap();
+        let held = claimant_now(&db, id).unwrap();
+        assert_eq!(held.owner, ATTESTED);
+        assert!(held.claimed_at.is_some(), "{held:?}");
+        assert_eq!(held.sessions, ["sess-1"]);
+        assert_eq!(held.agent.as_deref(), Some("agent-7"));
+
+        // An `agent:` claim speaks for the sessions its id is bound to.
+        let b = make_task(&db, "task:b");
+        db.write_txn("t", move |conn, meta| {
+            crate::roles::bind_agent(conn, meta, "sess-2", "ext-9", b)?;
+            claim(conn, meta, b, "agent:ext-9")
+        })
+        .unwrap();
+        let held = claimant_now(&db, b).unwrap();
+        assert_eq!(held.sessions, ["sess-2"]);
+        assert_eq!(held.agent.as_deref(), Some("ext-9"));
+
+        // A process owner names neither; released, the task has no claimant again.
+        let c = make_task(&db, "task:c");
+        db.write_txn("t", move |conn, meta| claim(conn, meta, c, "host:1"))
+            .unwrap();
+        let held = claimant_now(&db, c).unwrap();
+        assert_eq!((held.sessions.len(), held.agent), (0, None));
+        db.write_txn("t", move |conn, meta| release(conn, meta, c, "host:1"))
+            .unwrap();
+        assert_eq!(claimant_now(&db, c), None);
     }
 
     #[test]
@@ -553,6 +661,41 @@ mod tests {
         })
         .unwrap();
         assert_eq!(changelog_count(&db, "reclaim"), 1);
+    }
+
+    /// The claims read searches the partial index for the claimed rows, never scanning every item,
+    /// and still returns them in id order though the index holds them in owner order.
+    #[test]
+    fn the_claimed_read_uses_its_index_and_keeps_id_order() {
+        let db = Db::open_in_memory().unwrap();
+        let a = make_task(&db, "task:a");
+        let b = make_task(&db, "task:b");
+        let c = make_task(&db, "task:c");
+        db.write_txn("t", move |conn, meta| {
+            claim(conn, meta, a, "host:z")?;
+            claim(conn, meta, c, "host:a")
+        })
+        .unwrap();
+        let held = db.read(|conn| claimed(conn)).unwrap();
+        let got: Vec<_> = held.iter().map(|h| (h.id, h.owner.as_str())).collect();
+        assert_eq!(got, [(a, "host:z"), (c, "host:a")]);
+        assert!(held.iter().all(|h| h.id != b && h.claimed_at.is_some()));
+        let plan = db
+            .read(|conn| {
+                let rows: Vec<String> = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {}", super::CLAIMED_SQL))?
+                    .query_map([], |r| r.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            })
+            .unwrap();
+        assert!(
+            !plan.is_empty()
+                && plan
+                    .iter()
+                    .all(|d| d.starts_with("SEARCH items USING INDEX idx_items_claimed")),
+            "the claims read scans every item: {plan:#?}"
+        );
     }
 
     // ---- proptest: the CAS invariant under an arbitrary claim/release interleaving ----

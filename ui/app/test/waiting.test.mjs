@@ -121,11 +121,12 @@ test("the reported case: a released, submitted design touching your decisions la
   const card = { agents: [MAIN], holds: [reported, hold("task:other")] };
   const rail = w.railOf({ session: "s", open: [], ended: [], unseen: () => false, card });
   assert.deepEqual(
-    rail.tasks.map((r) => [r.uid, r.right.what]),
+    rail.designs.map((r) => [r.uid, r.right.what]),
     [["task:work-view", "approve its design"]],
   );
+  assert.deepEqual(rail.tasks, [], "a design is Read & decide's, not Run requests'");
   assert.equal(rail.count, 1, "the header's N need you");
-  assert.equal(w.railOpens(rail.tasks[0]), "design", "it opens the design");
+  assert.equal(w.railOpens(rail.designs[0]), "design", "it opens the design");
   assert.deepEqual(w.subTabBadges(rail).work, { kind: "count", n: 1, alert: true });
   assert.equal(w.taskRow(reported, [MAIN]).phase, "awaiting your design approval");
 });
@@ -182,11 +183,11 @@ test("workflow.waiting decodes, and a malformed row is refused", () => {
 });
 
 test("Designs waiting for you: each row's session words and hover, the empty state, and a title opens the design", async () => {
-  const { render, WaitingForYou } = await load(
+  const { render, WaitingForYou, WaitingRow } = await load(
     path.join(renderer, "waiting-entry.tsx"),
     `import { renderToString } from "react-dom/server";
-     import { WaitingForYou } from "./sessions/WaitingForYou";
-     export { WaitingForYou };
+     import { WaitingForYou, WaitingRow } from "./sessions/WaitingForYou";
+     export { WaitingForYou, WaitingRow };
      export const render = (p) => renderToString(<WaitingForYou {...p} />).replaceAll("<!-- -->", "");`,
   );
   const S = "5b0a2f3e-0000-4000-8000-00000000000a";
@@ -221,11 +222,42 @@ test("Designs waiting for you: each row's session words and hover, the empty sta
     if (pred(el)) return el;
     return find(el.props?.children, pred);
   };
+  // Each row is the shared WaitingRow, the one the rail's Read & decide draws.
   const tree = WaitingForYou(props);
-  const button = find(tree, (el) => el.type === "button" && el.props?.["data-morph"] === "task:theirs");
-  assert.notEqual(button, undefined);
-  button.props.onClick();
+  const row = find(tree, (el) => el.type === WaitingRow && el.props?.design?.task.uid === "task:theirs");
+  assert.notEqual(row, undefined, "the page's row is WaitingRow");
+  const drawn = WaitingRow(row.props);
+  const title = find(drawn, (el) => el.type === "button" && el.props?.className === "link task-link");
+  assert.notEqual(title, undefined);
+  title.props.onClick();
   assert.deepEqual(opened, [["design", "task:theirs", "Title task:theirs"]]);
+  const decide = find(drawn, (el) => el.type === "button" && el.props?.className === "bar-button primary");
+  assert.equal(decide?.props.children, "Read & decide");
+  decide.props.onClick();
+  assert.deepEqual(opened.at(-1), ["design", "task:theirs", "Title task:theirs"], "Read & decide opens the design too");
+});
+
+test("the rail's Read & decide draws the Decisions page's row: the same markup for the same design", async () => {
+  const { page, rail } = await load(
+    path.join(renderer, "waiting-row-entry.tsx"),
+    `import { renderToString } from "react-dom/server";
+     import { WaitingForYou, WaitingRow } from "./sessions/WaitingForYou";
+     const strip = (h) => h.replaceAll("<!-- -->", "");
+     export const page = (p) => strip(renderToString(<WaitingForYou {...p} />));
+     export const rail = (p) => strip(renderToString(<ul className="approved-list"><WaitingRow {...p} /></ul>));`,
+  );
+  const S = "5b0a2f3e-0000-4000-8000-00000000000a";
+  const NOW = Date.parse("2026-12-30T12:00:00Z");
+  const d = { task: { uid: "task:x", title: "Title x" }, repo: "jkb", submitted_at: "2026-12-30T11:00:00Z", submitted_by: "designer@d1", session: S, operator_only: ["security"] };
+  const common = { session: S, now: NOW, kinds: LISTED, onDesign: () => {}, onTask: () => {} };
+  const onPage = page({ ...common, designs: [d], error: undefined });
+  const onRail = rail({ ...common, design: { ...d, here: true } });
+  const li = (h) => h.match(/<li[\s\S]*<\/li>/)?.[0].replace(/_R_[A-Za-z0-9]+_/g, "id");
+  assert.equal(li(onRail), li(onPage));
+  assert.match(li(onRail), />Read &amp; decide</);
+  // Held here only: no submission time is known, and the row still reads.
+  const held = rail({ ...common, design: { task: { uid: "task:h", title: "Held" }, repo: null, submitted_at: null, session: S, operator_only: [] } });
+  assert.match(held, /Held<\/button><span class="muted"> · <span[^>]*>from this session/);
 });
 
 test("the Decisions page reads workflow.waiting on opening and after a Revisit, and passes onDesign from the tab", () => {

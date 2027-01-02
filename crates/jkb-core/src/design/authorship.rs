@@ -295,11 +295,25 @@ fn created_for(conn: &crate::Conn<'_>, task: ItemId) -> Result<Vec<ItemId>> {
 }
 
 /// The designs that are `task`'s to write: the design its nearest plan step belongs to, every design
-/// made for it ([`created_for`]), and every design nested under one of those.
+/// made for it ([`created_for`]), every design nested under one of those, and every design granted
+/// to it as a record edit ([`super::record_grant::granted_for`]) — exactly that design, never its
+/// descendants or its parent, since the grant names the design that holds the passage.
 ///
 /// # Errors
 /// A database error.
 pub fn designs_of_task(conn: &crate::Conn<'_>, task: ItemId) -> Result<Vec<ItemId>> {
+    let mut out = placed_designs(conn, task)?;
+    for granted in super::record_grant::granted_for(conn, task)? {
+        if !out.contains(&granted) {
+            out.push(granted);
+        }
+    }
+    Ok(out)
+}
+
+/// [`designs_of_task`] without the record-edit grants: the designs that are the task's by where it
+/// sits and what was made for it, each with the designs nested under it.
+fn placed_designs(conn: &crate::Conn<'_>, task: ItemId) -> Result<Vec<ItemId>> {
     let mut roots: Vec<ItemId> = created_for(conn, task)?;
     if let Some((design, _)) = home_of(conn, task)? {
         roots.push(design);
@@ -313,6 +327,19 @@ pub fn designs_of_task(conn: &crate::Conn<'_>, task: ItemId) -> Result<Vec<ItemI
             if !out.contains(&d) {
                 out.push(d);
             }
+        }
+    }
+    Ok(out)
+}
+
+/// The ids of the approved words of `design` (in `doc`): every word some span's approval attests,
+/// whatever the span's state (APPROVED, STAGED or IMPLEMENTED alike). What a record-edit grant lets a
+/// held author replace or remove — as a pending change its span's reviewer settles.
+fn approved_in(conn: &crate::Conn<'_>, design: ItemId) -> Result<IdSet> {
+    let mut out = IdSet::new();
+    for span in span_items(conn, design)? {
+        if let Some(attested) = span.attested() {
+            out.merge_with(Crdt::attested_words(&attested));
         }
     }
     Ok(out)
@@ -357,6 +384,12 @@ pub trait TaskPassage: Sync {
     /// A database error.
     fn in_scope(&self, conn: &crate::Conn<'_>, scope: ItemId, target: ItemId) -> Result<bool>;
 
+    /// The repository a task belongs to, `None` for a task under none.
+    ///
+    /// # Errors
+    /// A database error.
+    fn repo_of_task(&self, conn: &crate::Conn<'_>, task: ItemId) -> Result<Option<String>>;
+
     /// The self-approval policy of `task`'s strategy (the default strategy's for `None`), with the
     /// strategy's name.
     ///
@@ -371,7 +404,8 @@ pub trait TaskPassage: Sync {
 
 /// The task-passage slot, which design declares and work fills. **Absent, it fails closed:** no
 /// task has a plan home, a task's scope is itself alone (a held author keeps only the designs
-/// created for its own task), and every self-approval is refused, named "no workflow registered".
+/// created for or granted to its own task), no task has a repository (so no record edit is
+/// granted), and every self-approval is refused, named "no workflow registered".
 pub static TASK_PASSAGE: crate::extension::Slot<dyn TaskPassage> =
     crate::extension::Slot::new("task_passage");
 
@@ -383,8 +417,16 @@ fn home_of(conn: &crate::Conn<'_>, task: ItemId) -> Result<Option<(ItemId, Optio
     }
 }
 
+/// [`TaskPassage::repo_of_task`], or `None` with no provider.
+pub(super) fn repo_of_task(conn: &crate::Conn<'_>, task: ItemId) -> Result<Option<String>> {
+    match conn.registry().get(&TASK_PASSAGE) {
+        Some(passage) => passage.repo_of_task(conn, task),
+        None => Ok(None),
+    }
+}
+
 /// [`TaskPassage::in_scope`], or `scope == target` with no provider.
-fn in_scope(conn: &crate::Conn<'_>, scope: ItemId, target: ItemId) -> Result<bool> {
+pub(super) fn in_scope(conn: &crate::Conn<'_>, scope: ItemId, target: ItemId) -> Result<bool> {
     match conn.registry().get(&TASK_PASSAGE) {
         Some(passage) => passage.in_scope(conn, scope, target),
         None => Ok(scope == target),
@@ -416,16 +458,43 @@ pub fn hold_design(conn: &crate::Conn<'_>, design: ItemId, author: &Author) -> R
         .unwrap_or_default();
     Err(invalid(format!(
         "{} is held to {task_uid}, and {} is not its design: a task's design is the design of its \
-         sprint, one made for it, or one nested under either",
+         sprint, one made for it or granted to it as a record edit, or one nested under the first \
+         two",
+        author.label,
+        uid_of(conn, design)?
+    )))
+}
+
+/// Hold `author`'s restructuring of `design` (nesting it, or nesting another under it) to the
+/// designs that are its task's by placement: a design the task holds only by a record-edit grant is
+/// refused. The grant admits that one design's text, never its place in the tree — nesting it under
+/// the task's own design would bring every design under it into the task's reach.
+///
+/// # Errors
+/// A design that is not the task's by placement, or a database error.
+pub fn hold_structure(conn: &crate::Conn<'_>, design: ItemId, author: &Author) -> Result<()> {
+    hold_design(conn, design, author)?;
+    let Some(task) = author.held_to() else {
+        return Ok(());
+    };
+    if placed_designs(conn, task)?.contains(&design) {
+        return Ok(());
+    }
+    Err(invalid(format!(
+        "{} holds {} only as a record edit, which admits its text and not its place among designs: \
+         the operator or the coordinator moves it",
         author.label,
         uid_of(conn, design)?
     )))
 }
 
 /// Hold the words a held author's write replaces or removes (`targeted`, ids in `doc`, read in
-/// `text`) to its task: each one written for the task, or inside a span staged into its plan step.
-/// Anything else — another task's words, unattributed and unstaged ones — is refused, naming the
-/// quote. An insertion is no targeted word, and may go anywhere in the task's design.
+/// `text`) to its task: each one written for the task, inside a span staged into its plan step, or —
+/// in a design granted to the task as a record edit ([`super::record_grant`]) — approved
+/// ([`approved_in`]). Replacing approved words writes an ordinary pending change, which the span's
+/// reviewer settles. Anything else — another task's pending words, unattributed and unapproved ones,
+/// unstaged ones outside a grant — is refused, naming the quote. An insertion is no targeted word,
+/// and may go anywhere in the task's design.
 ///
 /// # Errors
 /// A targeted word that is not the task's, or a database error.
@@ -444,9 +513,14 @@ pub(super) fn hold_targeted(
     }
     let mine = written_for(conn, design, task, false)?;
     let staged = staged_for(conn, design, doc, task)?;
+    let approved = if super::record_grant::granted_for(conn, task)?.contains(&design) {
+        approved_in(conn, design)?
+    } else {
+        IdSet::new()
+    };
     let foreign: HashSet<ID> = targeted
         .iter()
-        .filter(|id| !mine.contains(id) && !staged.contains(id))
+        .filter(|id| !mine.contains(id) && !staged.contains(id) && !approved.contains(id))
         .copied()
         .collect();
     if foreign.is_empty() {
@@ -454,8 +528,9 @@ pub(super) fn hold_targeted(
     }
     Err(invalid(format!(
         "{} is held to its task's passage, and {} is not its task's: it was written for another \
-         task, or before authorship was recorded, and is not staged into this task's sprint — \
-         insert beside it instead, and the reviewer settles the change",
+         task, or before authorship was recorded, and is neither staged into this task's sprint \
+         nor approved text of a design granted to it as a record edit — insert beside it instead, \
+         and the reviewer settles the change",
         author.label,
         quoted(&words_of(doc, text, &foreign))
     )))

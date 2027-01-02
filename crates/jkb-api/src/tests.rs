@@ -610,6 +610,10 @@ pub(crate) fn samples() -> Vec<Request> {
             uid: "design:x".into(),
             history: true,
         },
+        Request::DesignGrantRecord {
+            design: "design:x".into(),
+            task: "task:x".into(),
+        },
         Request::DesignSources {
             uid: "design:x".into(),
             sources: vec![],
@@ -5292,6 +5296,7 @@ const OP_WORDS: &[(&str, &str)] = &[
     ("design.prompt_record", "prompts"),
     ("design.target", "targets"),
     ("design.history", "history flags"),
+    ("design.grant_record", "record edit"),
     ("design.sources", "sources"),
     ("design.approve", "approve a part of a design"),
     ("design.approve_change", "approve a part of a design"),
@@ -5953,7 +5958,7 @@ fn the_api_answers_are_the_wire_the_app_decodes() {
             },
         },
     });
-    let file = crate::manifest_dir().join("../../ui/core/test/fixtures/api-wire.json");
+    let file = crate::repo_file("ui/core/test/fixtures/api-wire.json");
     if std::env::var_os(WRITE_API_FIXTURE).is_some() {
         let text = serde_json::to_string_pretty(&answers).unwrap() + "\n";
         std::fs::write(&file, text).unwrap();
@@ -6106,6 +6111,7 @@ pub(crate) const fn notice_class(request: &Request) -> NoticeClass {
         | Request::DesignExport { .. }
         | Request::DesignTarget { .. }
         | Request::DesignHistory { .. }
+        | Request::DesignGrantRecord { .. }
         | Request::DesignSources { .. }
         | Request::DesignState { .. }
         | Request::DesignSpans { .. }

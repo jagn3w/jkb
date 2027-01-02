@@ -501,7 +501,26 @@ export const EXPLAIN = {
     unbranched:
       "Not on a branch yet: open tasks of this repository that record no staging branch to land on. They have no lane until a session starts them onto one.",
     released:
-      "Released without finishing: tasks this session worked on that it no longer holds and no agent of it is on, still open. Someone else may take them up; nothing here releases or changes them.",
+      "Released without finishing: tasks this session worked on that it no longer holds and no agent of it is on, still open. Someone else may take them up; nothing here releases or changes them. Folded, since nobody is moving them.",
+    now: "What is moving right now: each task an agent is working on, with who and for how long, and each run request waiting for you to answer it. A title opens that task; a request opens it for review.",
+    nowEmpty: "No agent is working on any task here, and no run request waits for you.",
+    nowRequest: "A run request from this session that waits for you to review it and press Run, or decline it.",
+    older:
+      "Branches and tasks nobody is working on and that have not moved for three days: no agent on them, no stage change, nothing landed in the last 24 hours. Folded so the work moving now comes first; nothing in here is changed.",
+    earlier:
+      "Every agent that worked on this task. The one shown first is the one on it now, or the last one.",
+    staleClaim:
+      "A session holds this task's claim, but no agent of it has been on the task for over a day. While the claim stands, no other agent can pick the task up.",
+    letGo:
+      "Release this claim, so another agent can take the task. The task itself is not changed, and the session can claim it again.",
+    letGoConfirm: "Free this task so another agent can claim it?",
+    merged:
+      "The repository's git says this task's own branch is already in trunk, but the task is still open as if it had not landed. Record as landed closes it as landed, with that proof.",
+    inTrunk:
+      "Every commit on this branch is already in trunk: nothing is left to bring in, so no pull request or CI run is still to come.",
+    unrelatedLane:
+      "Git says this branch shares no history with trunk: it was cut before trunk's history was rewritten, so nothing on it can land as it is. It is still drawn as a lane because an agent is working on it or a run request waits on it; otherwise it would be under Retired branches.",
+    compact: "Draw each task on one line: its title, its age and the one agent on it.",
     trunkStrip: (repo: string, trunk: string) =>
       `${repo}'s trunk, ${trunk}: where every lane of it lands in the end. It names the pull requests open from its staging branches into ${trunk}, and how many tasks landed straight onto ${trunk} in the last 24 hours.`,
     prsInto: (trunk: string) =>
@@ -519,7 +538,11 @@ export const EXPLAIN = {
     statePart: (p: { readonly kind: string; readonly state?: string; readonly why?: string; readonly ci?: "green" | "red" | "pending" }): string =>
       p.kind === "ahead"
         ? EXPLAIN.work.ahead
-        : p.kind === "unpushed"
+        : p.kind === "in_trunk"
+          ? EXPLAIN.floor.inTrunk
+          : p.kind === "unrelated"
+            ? EXPLAIN.floor.unrelatedLane
+          : p.kind === "unpushed"
           ? EXPLAIN.work.unpushed
           : p.kind === "pr"
             ? EXPLAIN.work.prState(p.state ?? "unknown")
@@ -771,7 +794,23 @@ export const EXPLAIN = {
       }
     },
     took: "How long the run took, from start to end.",
-    elsewhere: "Run requests other sessions are waiting on. The link opens the oldest one's session.",
+    elsewhere:
+      "Run requests other sessions are waiting on, folded here so they are one click away. Review & run on one picks its session and opens its review there; it runs only from that review.",
+    elsewhereSession: "The session that asked for this run request. Its name opens that session.",
+    /** A position of the rail's switch: what it shows. */
+    switchPosition: (p: "requests" | "decide"): string =>
+      p === "requests"
+        ? "Shows this session's run requests, its landings waiting on you and its failed runs you have not opened, then its running and recent runs and the requests waiting in other sessions."
+        : "Shows every design waiting for your approval, from this session, another session or none, this session's first. Read & decide opens one, with Approve and Reject.",
+    /** A position's count on the rail's switch. */
+    switchCount: (p: "requests" | "decide", n: number): string =>
+      p === "requests"
+        ? n === 0
+          ? "Nothing under Run requests needs you now."
+          : `${n} ${n === 1 ? "thing needs" : "things need"} you under Run requests: this session's run requests, landings and unopened failures, and the run requests waiting in other sessions.`
+        : n === 0
+          ? "No design is waiting for your approval."
+          : `${n} ${n === 1 ? "design is" : "designs are"} waiting for your approval, in every session. The header's "need you" counts only this session's.`,
     landingWaits:
       "A landing on a staging branch. The dev container's land runner takes it, runs the merge queue's checks, and moves the staging branch if they pass. You do not run it. Unclaimed, it expires in a day.",
     landingAge: "How long ago the session asked for this landing.",

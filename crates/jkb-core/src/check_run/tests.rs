@@ -1316,3 +1316,326 @@ proptest! {
         }
     }
 }
+
+// ---- landing_pass --------------------------------------------------------------------------------
+
+/// A run that vouches for a landing of `C1`: every clause of [`super::landing_refusal`] satisfied.
+fn vouching() -> CheckRunReport {
+    CheckRunReport {
+        scope: Some(vec![step("rustfmt (check)", StepStatus::Pass, None)]),
+        ..local(CheckOutcome::Pass)
+    }
+}
+
+fn pass_of(db: &Db, head: &str) -> Option<i64> {
+    let head = head.to_owned();
+    db.read(move |c| super::landing_pass(c, "jkb", &head))
+        .unwrap()
+        .map(|r| r.id)
+}
+
+fn why_not(db: &Db, head: &str) -> Option<String> {
+    let head = head.to_owned();
+    db.read(move |c| super::no_landing_pass(c, "jkb", &head))
+        .unwrap()
+}
+
+#[test]
+fn a_landing_pass_is_the_newest_passing_clean_fast_tier_run_of_exactly_the_head() {
+    let db = Db::open_in_memory().unwrap();
+    assert_eq!(pass_of(&db, C1), None);
+    assert!(why_not(&db, C1).unwrap().contains("no check run"));
+    let older = put(&db, vouching(), RecorderRole::Implementer).unwrap();
+    assert_eq!(pass_of(&db, C1), Some(older));
+    assert_eq!(why_not(&db, C1), None);
+    // The newest qualifying row wins; an env prefix before check.sh is read through.
+    let newer = put(
+        &db,
+        CheckRunReport {
+            command: "env CARGO_TARGET_DIR=/p ./scripts/check.sh --fast --base fleet/next".into(),
+            started_at: "2026-12-21T09:33:29.789Z".into(),
+            ..vouching()
+        },
+        RecorderRole::Reviewer,
+    )
+    .unwrap();
+    assert_eq!(pass_of(&db, C1), Some(newer));
+    // A later run that fails a clause does not hide the qualifying one.
+    put(
+        &db,
+        CheckRunReport {
+            started_at: "2026-12-22T09:33:29.789Z".into(),
+            ..local(CheckOutcome::Fail)
+        },
+        RecorderRole::Implementer,
+    )
+    .unwrap();
+    assert_eq!(pass_of(&db, C1), Some(newer));
+    // Upper-case is the same commit; another commit is not.
+    assert_eq!(pass_of(&db, &C1.to_ascii_uppercase()), Some(newer));
+    assert_eq!(pass_of(&db, C2), None);
+    // Every role but the coordinator's vouches.
+    for role in [
+        RecorderRole::Operator,
+        RecorderRole::Implementer,
+        RecorderRole::Reviewer,
+        RecorderRole::LandRunner,
+    ] {
+        let db = Db::open_in_memory().unwrap();
+        let id = put(&db, vouching(), role).unwrap();
+        assert_eq!(pass_of(&db, C1), Some(id), "{role:?}");
+    }
+}
+
+/// Each clause alone: a fresh database holding one row that satisfies every clause but one.
+#[test]
+fn a_run_failing_any_one_clause_does_not_vouch_for_a_landing() {
+    let mut cases: Vec<(&str, CheckRunReport, RecorderRole)> = vec![
+        (
+            "ran on commit",
+            CheckRunReport {
+                commit_sha: C2.into(),
+                ..vouching()
+            },
+            RecorderRole::Implementer,
+        ),
+        (
+            "recorded by a coordinator",
+            vouching(),
+            RecorderRole::Coordinator,
+        ),
+        (
+            "not clean",
+            CheckRunReport {
+                clean: false,
+                ..vouching()
+            },
+            RecorderRole::Implementer,
+        ),
+        (
+            "did not pass",
+            CheckRunReport {
+                scope: vouching().scope,
+                ..local(CheckOutcome::Fail)
+            },
+            RecorderRole::Implementer,
+        ),
+        (
+            "no exit 0",
+            CheckRunReport {
+                exit_code: None,
+                ..vouching()
+            },
+            RecorderRole::Implementer,
+        ),
+        (
+            "no base",
+            CheckRunReport {
+                base: None,
+                ..vouching()
+            },
+            RecorderRole::Implementer,
+        ),
+        (
+            "no scope",
+            CheckRunReport {
+                scope: None,
+                ..vouching()
+            },
+            RecorderRole::Implementer,
+        ),
+    ];
+    for command in [
+        "./scripts/check.sh --base main",
+        "./scripts/test.sh --fast",
+        "sh -c './scripts/check.sh --fast && true'",
+        "./scripts/check.sh \"--fast\"",
+    ] {
+        let report = CheckRunReport {
+            command: command.into(),
+            ..vouching()
+        };
+        cases.push(("fast tier", report, RecorderRole::Implementer));
+    }
+    for (why, report, role) in cases {
+        let db = Db::open_in_memory().unwrap();
+        put(&db, report.clone(), role).unwrap();
+        assert_eq!(pass_of(&db, C1), None, "{why}: {report:?}");
+        if report.commit_sha == C1 {
+            let said = why_not(&db, C1).unwrap();
+            assert!(said.contains(why), "{why}: {said}");
+        }
+    }
+    // A CI job on the head never vouches.
+    let db = Db::open_in_memory().unwrap();
+    put(
+        &db,
+        ci(CheckOutcome::Pass, "https://ci/job/1"),
+        RecorderRole::Operator,
+    )
+    .unwrap();
+    assert_eq!(pass_of(&db, C1), None);
+    assert!(why_not(&db, C1).unwrap().contains("CI job"));
+}
+
+#[test]
+fn a_running_or_abandoned_run_does_not_vouch_for_a_landing() {
+    let db = Db::open_in_memory().unwrap();
+    alloc(&db, head_at(&ago(0)));
+    assert_eq!(pass_of(&db, C1), None);
+    assert!(why_not(&db, C1).unwrap().contains("running"));
+    let db = Db::open_in_memory().unwrap();
+    alloc(&db, head_at(&ago(25 * HOUR)));
+    db.write_txn("t", |c, m| abandon_expired(c, m)).unwrap();
+    assert_eq!(pass_of(&db, C1), None);
+    assert!(why_not(&db, C1).unwrap().contains("abandoned"));
+    // Filled with a pass and a scope, the same allocation vouches.
+    let db = Db::open_in_memory().unwrap();
+    let (id, key) = alloc(&db, head_at(&ago(0)));
+    let tail = CheckRunTail {
+        scope: Some(vec![step("rustfmt (check)", StepStatus::Pass, None)]),
+        ..pass_tail()
+    };
+    fill(&db, id, &key, tail, FinishedVia::Post).unwrap();
+    assert_eq!(pass_of(&db, C1), Some(id));
+}
+
+/// Every `.rs`, `.sh` and `.sql` file under `path`, skipping build output.
+fn walk_sources(path: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    if path.is_file() {
+        if path
+            .extension()
+            .is_some_and(|e| e == "rs" || e == "sh" || e == "sql")
+        {
+            out.push(path.to_path_buf());
+        }
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.file_name()
+            .is_some_and(|n| n == "target" || n == "node_modules")
+        {
+            continue;
+        }
+        walk_sources(&p, out);
+    }
+}
+
+/// A local row decides exactly one thing on a landing path: a `recorded` landing (the operator's
+/// ruling of 2027-01-01, which retired "a local row is advisory"). Pinned here, for the Rust: the
+/// one read of the record on a landing path is [`super::landing_pass`] and its refusal,
+/// [`super::no_landing_pass`], both called from `crates/jkb-api/src/land.rs`, whose qualifying
+/// clauses are this module's and are tested above. Every other file on a landing path names no read
+/// of the record (its core module, its table, its read ops or its row type): the landing carries
+/// only the chosen run's id and base, as `check_run`, a field. Only this module (and its
+/// migrations) names the table (`only_the_check_run_module_names_its_table`), so every check-run
+/// read goes through `check_run`. CI's verdict on a staging branch reaches a landing path only
+/// through `staging`, which reads CI rows alone (a local row never reddens or verifies a branch,
+/// pinned there by `a_local_check_run_on_a_post_neither_reddens_nor_verifies`). It lives in this
+/// crate because the fast tier tests it on every change, and it walks every crate; `jkb-api`'s
+/// `no_landing_script_reads_a_check_run` is the scripts half.
+#[test]
+fn no_landing_crate_reads_a_check_run() {
+    let crates = crate::crates_scan();
+    let landing = [
+        "jkb-land",
+        "jkb-land-host",
+        "jkb-land-trust",
+        "jkb-api/src/land.rs",
+        "jkb-api/src/land",
+        "jkb-api/src/review_gate.rs",
+        "jkb-api/src/sessions.rs",
+        "jkb-core/src/exec/land.rs",
+        "jkb-core/src/exec/land",
+        "jkb-core/src/reviews.rs",
+        "jkb-cli/src/land_cli.rs",
+        "jkb-cli/src/session.rs",
+        "jkb-cli/src/staging.rs",
+        "jkb-cli/src/exec_cli/land_runner.rs",
+        "jkb-cli/src/exec_cli/land_runner",
+    ];
+    let mut files = Vec::new();
+    for p in landing {
+        let path = crates.join(p);
+        assert!(
+            path.exists(),
+            "crates/{p} is gone: update this list to where landing lives now"
+        );
+        walk_sources(&path, &mut files);
+    }
+    let names = ["check_runs", "CheckShow", "CheckReuse", "CheckRun"];
+    let phrases = [
+        "check.show",
+        "check.reuse",
+        "check show",
+        "check reuse",
+        "check_run::",
+    ];
+    // The one landing-path read, and the only file allowed it.
+    let reads = [
+        "jkb_core::check_run::landing_pass(",
+        "jkb_core::check_run::no_landing_pass(",
+    ];
+    let reader = crates.join("jkb-api/src/land.rs");
+    let mut read_seen = [false; 2];
+    for f in &files {
+        let mut text = std::fs::read_to_string(f).unwrap_or_default();
+        if *f == reader {
+            for (i, r) in reads.iter().enumerate() {
+                read_seen[i] = text.contains(r);
+                text = text.replace(r, "");
+            }
+            // Its doc links name the read, with no call.
+            text = text.replace("jkb_core::check_run::landing_pass`", "`");
+        }
+        let tokens: Vec<&str> = text
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .collect();
+        for n in names {
+            assert!(!tokens.contains(&n), "{} names `{n}`", f.display());
+        }
+        for p in phrases {
+            assert!(!text.contains(p), "{} names `{p}`", f.display());
+        }
+    }
+    assert_eq!(
+        read_seen,
+        [true, true],
+        "land.rs no longer makes the one landing-path read of a check run: update this test"
+    );
+}
+
+/// The half of `no_landing_crate_reads_a_check_run` that keeps every read of the record going
+/// through this module: only it (and its migrations) names the table.
+#[test]
+fn only_the_check_run_module_names_its_table() {
+    let crates = crate::crates_scan();
+    let mut all = Vec::new();
+    walk_sources(&crates, &mut all);
+    for f in &all {
+        let rel = format!(
+            "crates/{}",
+            f.strip_prefix(&crates).unwrap_or(f).to_string_lossy()
+        );
+        if rel.starts_with("crates/jkb-core/src/check_run")
+            || rel.ends_with("V045__check_runs.sql")
+            || rel.ends_with("V063__ci_runs.sql")
+            || rel.ends_with("V065__check_run_allocation.sql")
+            || rel.starts_with("crates/jkb-core/src/changelog.rs")
+            || rel.starts_with("crates/jkb-api/src/check/tests.rs")
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(f).unwrap_or_default();
+        for sql in ["FROM check_runs", "JOIN check_runs", "UPDATE check_runs"] {
+            assert!(
+                !text.contains(sql),
+                "{rel} reads the table directly: `{sql}`"
+            );
+        }
+    }
+}

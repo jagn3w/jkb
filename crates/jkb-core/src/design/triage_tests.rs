@@ -923,9 +923,9 @@ proptest! {
 
     /// Test 9: over random containment forests built from raw rows, a new task under P is accepted
     /// exactly when `homes_tasks(P)` — which walks up, and agrees with the downward every-step walk
-    /// `UNPLANNED_SQL` runs, with an independent walk in Rust, and with the unplanned read of each
-    /// task the forest holds — and every task it accepts is one the unplanned read counts as
-    /// planned.
+    /// the unplanned read once ran, with an independent walk in Rust, and with the unplanned read
+    /// (which also walks up) of each task the forest holds — and every task it accepts is one the
+    /// unplanned read counts as planned.
     #[test]
     fn the_guard_agrees_with_the_unplanned_read((kinds, parents) in forest()) {
         let db = db();

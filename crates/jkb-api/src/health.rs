@@ -152,7 +152,8 @@ pub struct Health {
     /// a daemon too old to report it, which `jkb doctor` says rather than reading as healthy.
     #[serde(default)]
     pub unguarded_vector_tables: Option<Vec<String>>,
-    /// Vector rows with no `vector_sources` row: written before `V030` recorded provenance, so
+    /// Vector rows with no `vector_provenance` row for their table: written before `V030` recorded
+    /// provenance, or across more than one table when `V069` keyed it per table, so
     /// every embedding inherited through `V010`'s id reuse is among them, and the next `jkb index`
     /// replaces them all. Not a failure — it is the normal state right after an upgrade. `None`
     /// from a daemon too old to report it.
@@ -347,8 +348,8 @@ mod tests {
         );
     }
 
-    /// A vector with no `vector_sources` row is counted as unprovenanced, across every vec table,
-    /// and one with a sidecar row is not. A stale one — its item gone, or without content — is
+    /// A vector with no `vector_provenance` row for its table is counted as unprovenanced, across
+    /// every vec table, and one with a sidecar row for its table is not. A stale one — its item gone, or without content — is
     /// counted as stale only: `jkb index` never re-embeds it, the sweep deletes it, so the two
     /// counts must not overlap.
     #[test]
@@ -388,10 +389,18 @@ mod tests {
                     rusqlite::params![id, vec![0_u8; dim * 4]],
                 )?;
             }
-            c.execute(
-                "INSERT INTO vector_sources (item_id, content_rev, seq) VALUES (?1, 0, 1)",
-                [ids[2]],
-            )?;
+            // Provenance is per table: `ids[0]`'s row names the other table, where it has no
+            // vector, so its vector in `vec_items_2` is still unprovenanced.
+            for (seq, (id, table)) in [(ids[2], "vec_items_3"), (ids[0], "vec_items_3")]
+                .into_iter()
+                .enumerate()
+            {
+                c.execute(
+                    "INSERT INTO vector_provenance (item_id, table_name, content_rev, seq)
+                     VALUES (?1, ?2, 0, ?3)",
+                    rusqlite::params![id, table, i64::try_from(seq).unwrap() + 1],
+                )?;
+            }
             Ok(())
         })
         .unwrap();

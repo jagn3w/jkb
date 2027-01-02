@@ -99,7 +99,11 @@
           "get.pnpm.io",
           "registry.ollama.ai",
           "rubygems.org",
-          "index.rubygems.org"
+          "index.rubygems.org",
+          "caprover.com",
+          "docs.aws.amazon.com",
+          "opentofu.org",
+          "tailscale.com"
         ]
       },
       "filesystem": {

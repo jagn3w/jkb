@@ -17,13 +17,15 @@
 use std::collections::BTreeMap;
 
 use jkb_core::lifecycle::{self, TaskEvent};
-use jkb_core::location::{set_location_facets, valid_ref, Location, FACET_BRANCH};
+use jkb_core::location::{
+    set_location_facets, valid_ref, Location, FACET_BRANCH, FACET_SWARM_LEAD,
+};
 use jkb_core::{claim, item, ns, tag, task, transition, WriteMeta};
 use jkb_types::AgentId;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::tasks::{check_new_owner, check_owner, no_item, writable, FileRoots};
+use crate::tasks::{check_new_owner, check_owner, no_item, writable, writable_id, FileRoots};
 use crate::{ApiError, ErrorCode};
 
 /// The longest branch, repo key or land target a session op accepts, in bytes. Each is stored as a
@@ -77,6 +79,10 @@ pub struct TaskState {
     /// landing: nothing is then reported already landed. Boxed: `TaskState` rides in `Response`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed: Option<Box<LiveLanding>>,
+    /// The designs granted to it as record edits (`design.grant_record`), by uid: what its designer
+    /// may write though they are not its sprint's. Absent when none, and from an older daemon.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub record_grants: Vec<String>,
 }
 
 /// Where a task's work landed, as far as its history says.
@@ -148,6 +154,7 @@ pub fn facts(
             )
             .map(Box::new),
         start_refusal: state_refusal(&observed, TaskEvent::Start),
+        record_grants: jkb_core::design::record_grant::grants_of(conn, id)?,
     })
 }
 
@@ -356,9 +363,15 @@ pub struct StartAsk {
 /// agent and `from == to`, and `jkb task why` showed one start as two entries. The `note` is written
 /// only when no transition row was: a kept claim, or a re-start the machine found idempotent.
 ///
+/// **Starting a lead starts its group** ([`start_group`]): every unfinished task whose
+/// `swarm-lead=` names this one is started in the same transaction with the same owner and place,
+/// or nothing is written. An ad-hoc swarm run that skipped the per-task starts landed its non-leads
+/// unrecorded twice (2027-01-01); a rule every caller must remember is now the callee's.
+///
 /// # Errors
 /// [`ErrorCode::NotFound`]/[`ErrorCode::Forbidden`] for the task, [`ErrorCode::Invalid`] for a
-/// malformed field or a task the lifecycle will not start, or a failed write.
+/// malformed field, a task the lifecycle will not start, or a group member that cannot be started
+/// with it, or a failed write.
 pub fn start(
     conn: &Connection,
     meta: &WriteMeta,
@@ -368,21 +381,22 @@ pub fn start(
     ask.place.check()?;
     let id = writable(conn, &ask.uid, roots)?;
     let labels = ask.place.labels();
-    let recorded = match (&ask.take, &ask.keep) {
+    let (recorded, owner) = match (&ask.take, &ask.keep) {
         (Some(take), None) => {
             check_new_owner(&take.owner)?;
-            match swap(conn, meta, id, take, &labels)? {
+            let recorded = match swap(conn, meta, id, take, &labels)? {
                 Swapped::Lost => return Ok(false),
                 Swapped::Recorded => true,
                 Swapped::Unmoved => false,
-            }
+            };
+            (recorded, take.owner.as_str())
         }
         (None, Some(kept)) => {
             check_owner(kept)?;
             if claim::holder(conn, id)?.as_deref() != Some(kept.as_str()) {
                 return Ok(false);
             }
-            false
+            (false, kept.as_str())
         }
         _ => {
             return Err(ApiError::with_code(
@@ -398,7 +412,73 @@ pub fn start(
         let facts = task::observe(&jkb_core::Conn::of(conn, meta), id)?;
         transition::note(conn, meta, id, &facts, &labels)?;
     }
+    start_group(conn, meta, id, &ask.uid, owner, &ask.place, roots)?;
     Ok(true)
+}
+
+/// Start every unfinished member of `lead`'s swarm group ([`task::group_members`]) as the lead was
+/// started: claimed by `owner`, at `place`, through the lifecycle's `start`, with a `note` where the
+/// member was already started by that owner — so a member's history reads as if it had been started
+/// by hand. **All or nothing**: a member held by another owner, filed outside `roots`, naming two
+/// leads, or refused by the lifecycle fails the whole op with [`ErrorCode::Invalid`], and the op's
+/// transaction rolls back, the lead's own start with it. A group is never half-started.
+///
+/// The members are written under the authorization of the lead's start: the one dispatch checked the
+/// caller against the lead and the owner against the caller, and a member is in the group only by
+/// naming that lead. No claim is displaced: a member some other owner holds refuses the start.
+fn start_group(
+    conn: &Connection,
+    meta: &WriteMeta,
+    lead: jkb_types::ItemId,
+    lead_ref: &str,
+    owner: &str,
+    place: &Place,
+    roots: Option<&FileRoots>,
+) -> Result<(), ApiError> {
+    let labels = place.labels();
+    let take = Take {
+        owner: owner.to_owned(),
+        displace: None,
+    };
+    for member in task::group_members(conn, lead)? {
+        let uid = item::get(conn, member)?.map(|m| m.uid).unwrap_or_default();
+        let refuse = |why: &str| {
+            ApiError::with_code(
+                ErrorCode::Invalid,
+                format!(
+                    "task {uid} is in {lead_ref}'s group ({FACET_SWARM_LEAD}=) but {why}; nothing \
+                     was changed"
+                ),
+            )
+        };
+        let leads = tag::applications(conn, member)?
+            .into_iter()
+            .filter(|(facet, _)| facet == FACET_SWARM_LEAD)
+            .count();
+        if leads > 1 {
+            return Err(refuse(&format!(
+                "names {leads} group leads, and a task is in one group"
+            )));
+        }
+        if let Err(e) = writable_id(conn, member, &uid, roots) {
+            return Err(refuse(&format!("cannot be written here: {}", e.message)));
+        }
+        if let Some(holder) = claim::holder(conn, member)?.filter(|h| h != owner) {
+            return Err(refuse(&format!("is held by `{holder}`")));
+        }
+        let recorded = match swap(conn, meta, member, &take, &labels) {
+            Ok(Swapped::Recorded) => true,
+            Ok(Swapped::Unmoved) => false,
+            Ok(Swapped::Lost) => return Err(refuse("its claim changed hands")),
+            Err(e) => return Err(refuse(&format!("cannot be started: {}", e.message))),
+        };
+        locate_id(conn, meta, member, place)?;
+        if !recorded {
+            let facts = task::observe(&jkb_core::Conn::of(conn, meta), member)?;
+            transition::note(conn, meta, member, &facts, &labels)?;
+        }
+    }
+    Ok(())
 }
 
 /// What `task.take` was asked.
@@ -642,7 +722,8 @@ pub struct Landed {
     /// namesake branch.
     #[serde(default)]
     pub head: Option<String>,
-    /// The gate the graft ran (`fast`/`full`); absent from a lander that predates tiers.
+    /// The gate the graft ran (`fast`/`full`, or `recorded` from the daemon's own record alone);
+    /// absent from a lander that predates tiers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<jkb_types::Gate>,
     /// The commit the graft left the staging branch at: what CI runs on when it is pushed. A full
@@ -652,6 +733,12 @@ pub struct Landed {
     /// How long the graft's gate ran, in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_secs: Option<u64>,
+    /// The check run that vouched for a [`jkb_types::Gate::Recorded`] landing. Never on the wire: only
+    /// the daemon's own record of a land runner's landing sets it, from the row it admitted
+    /// (`land::record_finish`), so a `task.landed` caller can state neither it nor, without it, the
+    /// `recorded` tier ([`Landed::check`]).
+    #[serde(skip)]
+    pub check_run: Option<i64>,
     /// The retired forge slug a client one build older still sends from its `origin`: accepted and
     /// ignored, never stored (the forge is the operator's pin, `repo.forge`), and never sent.
     #[serde(default, skip_serializing)]
@@ -740,6 +827,7 @@ impl Landed {
             gate: None,
             post: None,
             gate_secs: None,
+            check_run: None,
             forge: RetiredForge,
             bypass: LandBypass::default(),
             repo: None,
@@ -753,6 +841,24 @@ impl Landed {
         valid_ref(&self.onto)?;
         if let Some(repo) = &self.repo {
             check_name("repo key", repo)?;
+        }
+        // The tier and its vouching run come together: `recorded` is the daemon's own record of a
+        // landing it admitted on a check run, never a tier a caller states.
+        match (self.gate, self.check_run) {
+            (Some(jkb_types::Gate::Recorded), None) => {
+                return Err(ApiError::with_code(
+                    ErrorCode::Invalid,
+                    "a `recorded` landing is recorded by jkb's land runner, which names the check \
+                     run it was admitted on; state the gate the graft ran (`fast` or `full`)",
+                ))
+            }
+            (gate, Some(run)) if gate != Some(jkb_types::Gate::Recorded) => {
+                return Err(ApiError::with_code(
+                    ErrorCode::Invalid,
+                    format!("only a recorded landing names a check run, not #{run}"),
+                ))
+            }
+            _ => {}
         }
         if let Some(head) = &self.head {
             if !(4..=64).contains(&head.len()) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -781,6 +887,7 @@ impl Landed {
             gate: self.gate,
             post: self.post.as_deref().map(str::to_ascii_lowercase),
             gate_secs: self.gate_secs,
+            check_run: self.check_run,
             ..transition::Labels::default()
         }
     }

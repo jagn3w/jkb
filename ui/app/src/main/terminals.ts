@@ -21,7 +21,7 @@
 
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, join } from "node:path";
 
@@ -56,6 +56,57 @@ export interface Pty {
   /** Stop reading the PTY (its program blocks once the kernel's buffer fills), and start again. */
   pause(): void;
   resume(): void;
+}
+
+/** One read of a PTY master at its end: what `readToTheEnd` asks the kernel for at a time. */
+export const END_READ_BYTES = 64 * 1024;
+
+/** The most `readToTheEnd` reads at one end, so it can never spin. Measured: 12 KB or less is left. */
+export const END_READ_CAP = 4 * 1024 * 1024;
+
+/**
+ * Read a PTY to its end before its stream ends. libuv ends a stream at POLLHUP after a partial read
+ * without reading again, and a PTY master hands data out in partial reads, so a program that exits
+ * fast left the tail of its output in the kernel, unread (35 of 480 runs under 8-way load, linux-arm64,
+ * node-pty 1.1.0). This wraps node-pty's socket `push`: at `push(null)`, the end, it first reads the
+ * master synchronously until 0, EAGAIN, EIO or any other error (or `END_READ_CAP`), and pushes those
+ * bytes as Buffers, so the socket's own decoder joins a multibyte character split at the seam. Then
+ * the end goes through. It reads only at the first end, and never a destroyed socket, whose fd may
+ * already be closed and reused.
+ *
+ * Duck-typed over node-pty's `UnixTerminal` internals (`_fd`, `_socket.push`), checked at runtime: a
+ * PTY without them (a test double, another platform's) is left as it is. A test pins that node-pty
+ * still has them.
+ */
+export function readToTheEnd(pty: Pty): void {
+  const internals = pty as unknown as { _fd?: unknown; _socket?: { push?: unknown; destroyed?: unknown } };
+  const fd = internals._fd;
+  const socket = internals._socket;
+  if (typeof fd !== "number" || typeof socket !== "object" || socket === null) return;
+  const push = socket.push;
+  if (typeof push !== "function") return;
+  const original = push as (chunk: unknown, encoding?: unknown) => boolean;
+  let ended = false;
+  socket.push = function (this: unknown, chunk: unknown, encoding?: unknown): boolean {
+    if (chunk === null && !ended && socket.destroyed !== true) {
+      ended = true;
+      const buf = Buffer.alloc(END_READ_BYTES);
+      let total = 0;
+      while (total < END_READ_CAP) {
+        let n: number;
+        try {
+          n = readSync(fd, buf, 0, Math.min(buf.length, END_READ_CAP - total), null);
+        } catch {
+          // EAGAIN (nothing left), EIO (the slave is gone and the master empty), or anything else.
+          break;
+        }
+        if (n <= 0) break;
+        total += n;
+        original.call(this, Buffer.from(buf.subarray(0, n)));
+      }
+    }
+    return original.call(this, chunk, encoding);
+  };
 }
 
 /** `node-pty`'s `spawn`, narrowed to what this module passes. */
@@ -738,6 +789,9 @@ export class TerminalHost {
     } catch (e) {
       return failed(`could not start ${command.value.file}: ${e instanceof Error ? e.message : String(e)}`);
     }
+    // Every PTY, a window's or a headless run's, is read to its end before its stream ends, so a
+    // fast program's last output is not left in the kernel.
+    readToTheEnd(pty);
     const id = this.nextId++;
     let markExited = (): void => undefined;
     const exited = new Promise<void>((resolve) => (markExited = resolve));

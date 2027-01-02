@@ -25,12 +25,21 @@ use crate::query::Query;
 use crate::store::WriteMeta;
 use crate::{binding, changelog, edge, item, ns, placement, tag, Error, Result};
 
+// The work extension's own migration sequence, recorded in its own history table. It is
+// machine-generated, so the pedantic lints are relaxed for just this module (as `migrate.rs` does).
+#[allow(clippy::pedantic)]
+mod embedded {
+    refinery::embed_migrations!("src/task/migrations");
+}
+
 /// Work as an extension: tasks' transitions, reviews, roles, workflows, check runs and the CI
 /// ledger, and the message board.
 pub static EXTENSION: crate::extension::Extension = crate::extension::Extension {
     name: "work",
     requires: &[&crate::mq::EXTENSION, &crate::design::EXTENSION],
-    migrations: None,
+    migrations: Some(crate::extension::Migrations {
+        runner: embedded::migrations::runner,
+    }),
     tables: &[
         crate::extension::TableSpec::new("task_transitions"),
         crate::extension::TableSpec::new("reviews"),
@@ -51,6 +60,7 @@ pub static EXTENSION: crate::extension::Extension = crate::extension::Extension 
         crate::extension::TableSpec::new("board_posts"),
         crate::extension::TableSpec::new("board_post_reads"),
     ],
+    retired: &[],
     entities: &[
         &crate::check_run::CHECK_RUNS_SPEC,
         &crate::ci_ledger::CI_RUNS_SPEC,
@@ -137,6 +147,10 @@ impl crate::design::authorship::TaskPassage for Provider {
 
     fn in_scope(&self, conn: &crate::Conn<'_>, scope: ItemId, target: ItemId) -> Result<bool> {
         crate::roles::in_scope(conn, scope, target)
+    }
+
+    fn repo_of_task(&self, conn: &crate::Conn<'_>, task: ItemId) -> Result<Option<String>> {
+        crate::plan::repo_of_task(conn, task)
     }
 
     fn self_approval(
@@ -1060,6 +1074,38 @@ fn state_change(
     }
 }
 
+/// The unfinished members of `lead`'s swarm group, in id order: every task other than `lead`
+/// whose `swarm-lead=` facet names `lead`'s uid. The lead itself is excluded (the swarm tags the
+/// lead with its own uid), and so is a finished task — a cancelled one keeps its facets, and
+/// starting it again would revive it. A member carrying a second `swarm-lead=` value is still
+/// listed: the caller decides what a contradiction means for it.
+///
+/// # Errors
+/// [`jkb_types::Error::NotFound`] if `lead` does not exist, or a database error.
+pub fn group_members(conn: &Connection, lead: ItemId) -> Result<Vec<ItemId>> {
+    let lead_uid = item::get(conn, lead)?
+        .ok_or_else(|| Error::Types(TypeError::NotFound(format!("task {lead}"))))?
+        .uid;
+    let mut out = Vec::new();
+    for id in tag::items_with(conn, crate::location::FACET_SWARM_LEAD, &lead_uid)? {
+        if id == lead {
+            continue;
+        }
+        let Some(meta) = item::get(conn, id)? else {
+            continue;
+        };
+        let finished = meta
+            .status
+            .as_deref()
+            .and_then(TaskStatus::from_db_str)
+            .is_some_and(TaskStatus::is_terminal);
+        if meta.kind == "task" && !finished {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
 /// The facts about a task that can be read from the database alone.
 ///
 /// Everything the outside world knows — git, the filesystem, GitHub — is left
@@ -1356,17 +1402,27 @@ pub fn ready_ids(conn: &Connection, query: Query, limit: Option<usize>) -> Resul
     }
     .evaluate(conn)?;
     let limit = limit.map_or(-1, |l| i64::try_from(l).unwrap_or(i64::MAX));
-    let sql = format!(
-        "SELECT id FROM items WHERE id IN (SELECT value FROM json_each(?1))
-         ORDER BY {READY_ORDER} LIMIT ?2"
-    );
-    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut stmt = conn.prepare_cached(&ready_order_sql())?;
     let rows = stmt
         .query_map(params![ids_json(&ids), limit], |row| {
             Ok(ItemId::new(row.get(0)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+/// [`ready_ids`]'s ordering statement: the frontier's ids `?1`, in [`READY_ORDER`], at most `?2`.
+/// Read from the frontier's own index (`idx_items_ready`, V068), which holds the priority and due
+/// date it orders by, so ordering the frontier reads no task's row. Every id it is given is one
+/// [`crate::query::Query::evaluate`] just read from that index; one a writer claimed or finished
+/// between the two statements is left out, which is the answer a moment later.
+fn ready_order_sql() -> String {
+    format!(
+        "{} WHERE {} AND i.id IN (SELECT value FROM json_each(?1))
+         ORDER BY {READY_ORDER} LIMIT ?2",
+        crate::query::SELECT_TASK_FRONTIER,
+        crate::query::TASK_FRONTIER_ROWS,
+    )
 }
 
 /// The parsed result of the quick-add DSL. Placements/tags/deps preserve their order
@@ -2486,3 +2542,11 @@ mod cap_tests;
 #[cfg(test)]
 #[path = "task_home_repo_tests.rs"]
 mod home_repo_tests;
+
+#[cfg(test)]
+#[path = "task_frontier_tests.rs"]
+mod frontier_tests;
+
+#[cfg(test)]
+#[path = "task_group_tests.rs"]
+mod group_tests;

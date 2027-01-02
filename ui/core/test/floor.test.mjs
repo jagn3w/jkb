@@ -99,3 +99,14 @@ test("a retired branch decodes apart from the lanes, and a malformed one is refu
   g.repos[0].retired = [{ branch: "fleet/old", open: [] }];
   assert.equal(decodeFloorAnswer(g), undefined);
 });
+
+test("a card names its claim's owner, and an older daemon's card reads as unclaimed", () => {
+  const f = floor();
+  f.repos[0].unbranched[0].claimant = "claude-session:s1";
+  const a = decodeFloorAnswer(f);
+  assert.equal(a.floor.repos[0].unbranched[0].claimant, "claude-session:s1");
+  assert.equal(decodeFloorAnswer(floor()).floor.repos[0].lanes[0].stages.design[0].claimant, null, "absent reads as null");
+  const g = floor();
+  g.repos[0].unbranched[0].claimant = 7;
+  assert.equal(decodeFloorAnswer(g), undefined);
+});

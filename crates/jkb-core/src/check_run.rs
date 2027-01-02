@@ -7,10 +7,21 @@
 //! changelogged mark on a failing CI row. Who may call which is `jkb-api`'s `rbac.rs` and its
 //! `check` module; this module takes the recorder and its role as given.
 //!
-//! **A local row is advisory.** An attested agent can record any local row it likes, and that is
-//! acceptable only because nothing that decides a landing reads one: the merge queue and the land
-//! runner always run their own gate. [`reusable`] serves a reviewer deciding whether to run the
-//! check again, never a gate.
+//! **A local row decides one thing: a recorded landing** (the operator's decision of 2027-01-01, to
+//! land on a recorded fast-tier pass the way a merge queue lands on its own). [`landing_pass`] is the
+//! one rule by which a local row admits a landing onto a staging branch with no gate run: a finished,
+//! passing, clean run of `scripts/check.sh --fast` on exactly the admitted head, that recorded its base
+//! and its scope, by one of [`LANDING_RECORDERS`] — never the coordinator, the principal that asks
+//! for the landing, so the requester cannot vouch for its own evidence. The land gate then checks the
+//! run's base against the head and the staging tip with its own git. The pass is an attestation, not
+//! a proof: an attested agent can record any local row it likes. What bounds a false one is the
+//! reviewer's clean last round of exactly that head (which the landing already needs), that it
+//! reaches only a staging branch — the default branch is reached by a pull request after the forge's
+//! CI — and the staging branch's CI ledger, which pauses every landing but a full one while it is red
+//! (`staging::refuse_unverified_if_red`).
+//!
+//! Every other reader is advisory: [`reusable`] serves a reviewer deciding whether to run the check
+//! again, never a gate.
 
 use rusqlite::{params, Connection, OptionalExtension as _, Row};
 use serde_json::{json, Value};
@@ -45,6 +56,15 @@ pub const CHECK_RUNS: Entity = Entity::new(&CHECK_RUNS_SPEC);
 pub const TRUSTED_LOCAL: &[RecorderRole] = &[
     RecorderRole::Operator,
     RecorderRole::Coordinator,
+    RecorderRole::Implementer,
+    RecorderRole::Reviewer,
+    RecorderRole::LandRunner,
+];
+
+/// The recorder roles whose local run may vouch for a landing ([`landing_pass`]): [`TRUSTED_LOCAL`]
+/// less the coordinator, which asks for landings and so may not vouch for its own.
+pub const LANDING_RECORDERS: &[RecorderRole] = &[
+    RecorderRole::Operator,
     RecorderRole::Implementer,
     RecorderRole::Reviewer,
     RecorderRole::LandRunner,
@@ -805,6 +825,100 @@ pub fn show_unfinished(
             StoredRun::Unfinished(r) => Some(*r),
         })
         .collect())
+}
+
+/// Why `run` may not vouch for a landing of `head`, or `None` when it may: **the** row-side rule of
+/// a recorded landing, every clause named.
+///
+/// It must be a local row of exactly `head` (the commit, not only the tree: the review binds the
+/// commit), by one of [`LANDING_RECORDERS`], finished, passing with exit 0, clean before and after,
+/// with a recorded base and scope, and its command must read back as an argv
+/// ([`jkb_types::check::shell_split`]) that runs `scripts/check.sh` with `--fast`
+/// ([`jkb_types::check::is_fast_tier`]).
+#[must_use]
+pub fn landing_refusal(run: &CheckRun, head: &str) -> Option<String> {
+    let r = &run.report;
+    let why = if r.source != CheckSource::Local {
+        "it is a CI job, not a local run".to_owned()
+    } else if !r.commit_sha.eq_ignore_ascii_case(head) {
+        format!("it ran on commit {}, not the head", r.commit_sha)
+    } else if !LANDING_RECORDERS.contains(&run.recorder_role) {
+        format!(
+            "it was recorded by a {}, and only an operator, implementer, reviewer or land runner's \
+             run vouches for a landing",
+            run.recorder_role.as_str()
+        )
+    } else if run.state != RunState::Finished {
+        format!("it is {}, not finished", run.state.as_str())
+    } else if r.outcome != CheckOutcome::Pass {
+        format!("it did not pass ({})", r.outcome.as_str())
+    } else if r.exit_code != Some(0) {
+        "it names no exit 0".to_owned()
+    } else if !r.clean {
+        "its tree was not clean before and after".to_owned()
+    } else if r.base.is_none() {
+        "it recorded no base".to_owned()
+    } else if r.scope.is_none() {
+        "it recorded no scope".to_owned()
+    } else if !jkb_types::check::shell_split(&r.command)
+        .is_some_and(|argv| jkb_types::check::is_fast_tier(&argv))
+    {
+        format!(
+            "its command `{}` is not scripts/check.sh's fast tier (`--fast`)",
+            r.command
+        )
+    } else {
+        return None;
+    };
+    Some(format!("check run #{}: {why}", run.id))
+}
+
+/// The newest run of `repo` on exactly commit `head` that may vouch for a landing of it
+/// ([`landing_refusal`] is `None`), by when it started. The newest QUALIFYING row wins: a later run
+/// that fails some clause does not hide an earlier qualifying pass of the same commit, since both ran
+/// on the same bytes.
+///
+/// # Errors
+/// A database error.
+pub fn landing_pass(conn: &Connection, repo: &str, head: &str) -> Result<Option<CheckRun>> {
+    Ok(landing_candidates(conn, repo, head)?
+        .into_iter()
+        .find(|run| landing_refusal(run, head).is_none()))
+}
+
+/// Why no run of `repo` on `head` vouches for a landing of it: the newest run's refusal, or that
+/// none is recorded. `None` when [`landing_pass`] finds one.
+///
+/// # Errors
+/// A database error.
+pub fn no_landing_pass(conn: &Connection, repo: &str, head: &str) -> Result<Option<String>> {
+    let runs = landing_candidates(conn, repo, head)?;
+    if runs.iter().any(|run| landing_refusal(run, head).is_none()) {
+        return Ok(None);
+    }
+    let unfinished = show_unfinished(conn, repo, &[Selector::Commit(head)])?;
+    Ok(Some(match (runs.first(), unfinished.first()) {
+        (Some(run), _) => landing_refusal(run, head).unwrap_or_default(),
+        (None, Some(u)) => format!(
+            "check run #{}: it is {}, not finished",
+            u.id,
+            u.state.as_str()
+        ),
+        (None, None) => format!("no check run is recorded on {head}"),
+    }))
+}
+
+/// Every finished row of `repo` on commit `head`, newest started first.
+fn landing_candidates(conn: &Connection, repo: &str, head: &str) -> Result<Vec<CheckRun>> {
+    let mut runs = show(conn, repo, &[Selector::Commit(head)])?;
+    runs.retain(|r| r.report.commit_sha.eq_ignore_ascii_case(head));
+    runs.sort_by(|a, b| {
+        b.report
+            .started_at
+            .cmp(&a.report.started_at)
+            .then(b.id.cmp(&a.id))
+    });
+    Ok(runs)
 }
 
 /// Whether a reviewer may reuse a recorded run of `command` in `cwd` on `tree`, measured against

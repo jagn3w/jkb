@@ -873,7 +873,7 @@ fn moves_are_the_graphs_applied_rows_with_the_strategys_verdict() {
                         "{at}"
                     );
                     assert_eq!(m.allowed, m.refusal.is_none(), "{at}");
-                    assert_eq!(m.needs_reason, m.event.needs_reason(), "{at}");
+                    assert_eq!(m.needs_reason, cur.needs_reason(&held, m.event), "{at}");
                 }
                 for &e in WorkflowEvent::ALL {
                     if e.kind() == jkb_fsm::EventKind::Applied
