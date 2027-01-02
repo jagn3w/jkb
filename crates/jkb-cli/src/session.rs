@@ -42,7 +42,20 @@ const SESSION_ROOTS: [[&str; 2]; 2] = [[JKB_DIR, WORK_DIR], CC_WORKTREES];
 /// worktree root, which a repository's own `.gitignore` need not name — an unignored worktree
 /// there makes the main checkout read dirty, which refuses a landing whose target is checked out
 /// in it.
-const EXCLUDED_ROOTS: [&[&str]; 2] = [&[JKB_DIR], &CC_WORKTREES];
+///
+/// The tree pin reads the same list ([`excluded_root_patterns`]): it never reads `info/exclude`,
+/// which the container can write, so it carries these roots as rules built into the binary instead.
+pub(crate) const EXCLUDED_ROOTS: [&[&str]; 2] = [&[JKB_DIR], &CC_WORKTREES];
+
+/// Every [`EXCLUDED_ROOTS`] directory as a gitignore pattern: anchored at the top (the leading `/`)
+/// and matching a directory only (the trailing `/`), as `/.jkb/`. The one form
+/// both [`ensure_excluded`] writes to `info/exclude` and the tree pin applies as its built-in rules.
+pub(crate) fn excluded_root_patterns() -> Vec<String> {
+    EXCLUDED_ROOTS
+        .iter()
+        .map(|parts| format!("/{}/", parts.join("/")))
+        .collect()
+}
 /// The branch prefix Claude Code gives the worktrees it makes for its agents. It removes the
 /// worktree of an agent that changed nothing when the agent stops, and leaves the branch behind.
 pub const AGENT_BRANCH_PREFIX: &str = "worktree-agent-";
@@ -520,9 +533,8 @@ pub fn ensure_excluded(repo_root: &Path) -> Result<()> {
     // marker in its own `exclude_known_markers` — so this marker must never be added to that
     // list, or a `setup.sh` run would retract the rule that keeps every session worktree out
     // of `git status`. `scripts/tests/git-hooks.test.sh` case6i pins that from the other side.
-    let missing: Vec<String> = EXCLUDED_ROOTS
-        .iter()
-        .map(|parts| format!("/{}/", parts.join("/")))
+    let missing: Vec<String> = excluded_root_patterns()
+        .into_iter()
         .filter(|entry| !text.lines().any(|l| l.trim() == entry))
         .collect();
     if missing.is_empty() {

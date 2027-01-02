@@ -3373,7 +3373,7 @@ fn exists(dir: &Path, reference: &str) -> Result<bool> {
 }
 
 /// The framing version a tree pin's hash starts with ([`tree_pin`]).
-const PIN_FRAMING: &[u8] = b"jkb-tree-pin/v3\n";
+const PIN_FRAMING: &[u8] = b"jkb-tree-pin/v4\n";
 
 /// One pinned path's kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -3466,8 +3466,17 @@ pub fn ignore_rules_drift(
 /// `check-ignore` decides what they ignore — so the rules are gitignore's own, from the same git
 /// binary on both sides, and nothing of the request repository's `.git` (its index, its
 /// `info/exclude`, its config) takes part. Deleted with the guard.
+///
+/// Beside those files it applies one more rule set, **built into the binary**: the roots jkb itself
+/// makes session worktrees under ([`crate::session::excluded_root_patterns`]: `/.jkb/` and the
+/// agent worktree root), which jkb writes to `info/exclude` and so no `.gitignore` of another
+/// project names. They are written to a file in the judge's own git directory and given as its
+/// `core.excludesFile`, so git ranks them below every `.gitignore`: a committed `!/.jkb/` turns
+/// the rule off, which pins more, never less.
 struct IgnoreJudge {
     dir: PathBuf,
+    /// The built-in rules file, inside the judge's own `.git`.
+    builtin: PathBuf,
 }
 
 impl IgnoreJudge {
@@ -3480,7 +3489,8 @@ impl IgnoreJudge {
             .collect();
         let dir = std::env::temp_dir().join(format!("jkb-pin-ignore-{name}"));
         fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let judge = Self { dir };
+        let builtin = dir.join(".git").join("jkb-builtin-excludes");
+        let judge = Self { dir, builtin };
         // Not through `checked`: the directory is not a repository until this runs, and it is ours.
         let out = git_cmd(&judge.dir, &["init", "-q"])
             .output()
@@ -3490,6 +3500,10 @@ impl IgnoreJudge {
             "`git init` failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
+        let mut rules = crate::session::excluded_root_patterns().join("\n");
+        rules.push('\n');
+        fs::write(&judge.builtin, rules)
+            .with_context(|| format!("writing {}", judge.builtin.display()))?;
         Ok(judge)
     }
 
@@ -3510,9 +3524,10 @@ impl IgnoreJudge {
         if paths.is_empty() {
             return Ok(std::collections::HashSet::new());
         }
+        let excludes = format!("core.excludesFile={}", self.builtin.display());
         let args = [
             "-c",
-            "core.excludesFile=/dev/null",
+            excludes.as_str(),
             "-c",
             "core.ignoreCase=false",
             "check-ignore",
@@ -3602,7 +3617,7 @@ fn file_digest(path: &Path) -> Result<Vec<u8>> {
     Ok(hasher.finalize().as_bytes().to_vec())
 }
 
-/// [`pin_tree`]'s refusal of a tree it will not pin — a request directory the `.gitignore` files
+/// [`pin_tree`]'s refusal of a tree it will not pin — a request directory the ignore rules
 /// cover, a nested repository, a FIFO or socket, a repository with no commit — as opposed to a fault
 /// on the way (an unreadable file, git not running, no temporary directory). A runner refuses a
 /// request only for this; a fault leaves it pending (`jkb exec pin --json`).
@@ -3683,38 +3698,42 @@ pub fn tree_pin(dir: &Path) -> Result<Option<jkb_core::exec::TreePin>> {
 /// The tree pin of the repository containing `dir`, and the `.gitignore` set it applied — or `None`
 /// when `dir` is in no repository.
 ///
-/// **The pin trusts nothing in `.git`** (framing v3). Five holes in three review rounds — the
+/// **The pin trusts nothing in `.git`** (framing v4). Five holes in three review rounds — the
 /// index's flags, nested repositories, `info/exclude`, attributes, then replace refs and unverified
 /// loose objects — had one shape: the pin learned a fact about the tree by reading git state the
 /// dev container can write, and a forged `HEAD`, `packed-refs` or `objects/info/alternates` would
 /// have been the next. So the pin is computed from the work tree alone:
 ///
-/// - **every path** below the top that the tree's own `.gitignore` files do not ignore, skipping
+/// - **every path** below the top that the ignore rules do not ignore, skipping
 ///   only the top-level `.git`, walked without following a link, is pinned as `(path, kind,
 ///   digest)`: `file` or `exec` (the owner execute bit, as git decides the mode) with the blake3 of
 ///   its bytes, or `link` with its target's text. A link is never followed: a target outside the
 ///   tree is pinned as text, a stated residual.
-/// - **what is ignored** is decided by `git check-ignore` in a throwaway repository holding only
-///   those `.gitignore` files at their paths ([`IgnoreJudge`]), so gitignore's own rules apply and
-///   nothing of the request repository takes part. A directory it ignores is never walked
+/// - **the ignore rules** are the tree's own `.gitignore` files plus jkb's built-in session roots,
+///   `/.jkb/` and the agent worktree root ([`crate::session::excluded_root_patterns`]: the list jkb
+///   writes to `info/exclude`, fixed in the binary), ranked below every `.gitignore`. What they
+///   ignore is decided by `git check-ignore` in a throwaway repository holding only those files at
+///   their paths ([`IgnoreJudge`]), so gitignore's own rules apply and nothing of the request
+///   repository takes part: not `info/exclude`, not `core.excludesFile`. A directory it ignores is never walked
 ///   (`target/`, `node_modules`), and a `.gitignore` inside one is never read, as git does. The set
 ///   applied is returned ([`PinnedTree::gitignores`]) for the host to hold to main's
 ///   ([`ignore_rules_drift`]).
 /// - **`head`** is `rev-parse HEAD`, a label for the operator only: nothing in the digest depends
 ///   on it, or on anything else `.git` says.
 ///
-/// **The framing, version 3** — main and the CLI run this same function, and a change to it is a
-/// new version: blake3 over `jkb-tree-pin/v3\n`, then for each pinned path in byte order three
+/// **The framing, version 4** — main and the CLI run this same function, and a change to it is a
+/// new version (v4 added the built-in session roots): blake3 over `jkb-tree-pin/v4\n`, then for each pinned path in byte order three
 /// frames — the path's bytes, its kind, its digest — where a frame is the length as a
 /// little-endian `u64` followed by the bytes.
 ///
-/// **Not pinnable — refused rather than pinned in part:** a request directory the `.gitignore`
-/// files cover (nothing in it would be pinned); a `.git` below the top that the rules do not ignore
+/// **Not pinnable — refused rather than pinned in part:** a request directory the ignore rules
+/// cover (nothing in it would be pinned); a `.git` below the top that the rules do not ignore
 /// (a nested repository, or a populated submodule — neither's own state is read); and anything that
 /// is not a file, a directory or a link (a FIFO, a socket).
 ///
 /// **What it does not cover**, stated by the design: ignored files (exactly main's rules, once the
-/// host has held the set to main's); `.git` itself; and a change made between the pin check and the
+/// host has held the set to main's, and the files under jkb's session roots, as `target/`'s);
+/// `.git` itself; and a change made between the pin check and the
 /// moment a run reads the file.
 ///
 /// # Errors
@@ -3759,8 +3778,9 @@ pub fn pin_tree(dir: &Path) -> Result<Option<PinnedTree>> {
             prefix.extend_from_slice(&rel[..end]);
             if !walk.walked_dirs.contains(&prefix) {
                 return Err(NotPinnable(format!(
-                    "not pinnable: {} is ignored by the repository's .gitignore, so nothing in it \
-                     would be pinned — run from a directory the repository tracks",
+                    "not pinnable: {} is ignored by the repository's .gitignore or by jkb's own \
+                     session roots, so nothing in it would be pinned — run from a directory the \
+                     repository tracks",
                     dir.display()
                 ))
                 .into());
@@ -3847,8 +3867,10 @@ impl PinWalk<'_> {
                         }
                         return Err(NotPinnable(format!(
                             "not pinnable: {} is a nested repository or a populated submodule, \
-                             whose own state the pin does not read — move it out of the \
-                             repository, or ignore it in the repository's .gitignore",
+                             whose own state the pin does not read. Move it out of the \
+                             repository (`git worktree remove` for a worktree), or ignore it in a \
+                             committed .gitignore: the pin does not read .git/info/exclude or \
+                             core.excludesFile, which the container can write",
                             here.display()
                         ))
                         .into());
@@ -8210,6 +8232,182 @@ mod tests {
         );
         std::fs::write(dir.join("helper.sh"), "echo changed\n").unwrap();
         assert_ne!(pin_of(&dir), hidden, "a change to it did not move the pin");
+    }
+
+    /// Append `line` to the fixture's own `.git/info/exclude`, as `session::ensure_excluded` does.
+    fn exclude_locally(dir: &Path, line: &str) {
+        let exclude = dir.join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        let mut text = std::fs::read_to_string(&exclude).unwrap_or_default();
+        text.push_str(line);
+        text.push('\n');
+        std::fs::write(&exclude, text).unwrap();
+    }
+
+    /// A real linked worktree of the fixture at `rel`, detached at HEAD.
+    fn add_worktree(dir: &Path, rel: &str) -> std::path::PathBuf {
+        assert!(
+            fixture_git(dir, &["worktree", "add", "-q", "--detach", rel])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let wt = dir.join(rel);
+        assert!(wt.join(".git").is_file(), "a linked worktree has a gitfile");
+        wt
+    }
+
+    /// A session worktree jkb made under `/.jkb/`, ignored only through `info/exclude` as jkb
+    /// writes it, is outside the pin by the built-in rule: the tree pins, nothing under `.jkb/` is
+    /// in it, and an edit there does not move it.
+    #[test]
+    fn the_tree_pin_ignores_a_session_worktree_under_jkb() {
+        let (_t, dir) = pin_repo();
+        let clean = pin_of(&dir);
+        exclude_locally(&dir, "/.jkb/");
+        let wt = add_worktree(&dir, ".jkb/base");
+        let pinned = super::pin_tree(&dir).unwrap().unwrap();
+        assert!(
+            !pinned
+                .entries
+                .iter()
+                .any(|(p, _, _)| p.starts_with(b".jkb/")),
+            "nothing under .jkb/ is pinned"
+        );
+        assert!(pinned.ignored.contains(b".jkb".as_slice()));
+        assert_eq!(
+            pinned.pin, clean,
+            "the session worktree left the pin as it was"
+        );
+        std::fs::write(wt.join("run.sh"), "echo edited\n").unwrap();
+        assert_eq!(
+            pin_of(&dir),
+            clean,
+            "an edit in the session worktree moved the pin"
+        );
+    }
+
+    /// The same for the agent worktree root, and the rule is that root, not its parent: a file
+    /// beside it is pinned as usual. The root is read from the built-in list, not spelled here.
+    #[test]
+    fn the_tree_pin_ignores_a_session_worktree_under_the_agent_worktree_root() {
+        let pattern = crate::session::excluded_root_patterns()
+            .into_iter()
+            .find(|p| p != "/.jkb/")
+            .expect("the agent worktree root is built in");
+        let root = pattern.trim_matches('/').to_owned();
+        let (parent, _) = root
+            .split_once('/')
+            .expect("the agent worktree root is nested, so its parent is not ignored");
+        let other = format!("{parent}/other.txt");
+        let (_t, dir) = pin_repo();
+        exclude_locally(&dir, &pattern);
+        std::fs::create_dir_all(dir.join(parent)).unwrap();
+        std::fs::write(dir.join(&other), "one").unwrap();
+        let wt = add_worktree(&dir, &format!("{root}/agent-x"));
+        let pinned = super::pin_tree(&dir).unwrap().unwrap();
+        assert!(
+            !pinned
+                .entries
+                .iter()
+                .any(|(p, _, _)| p.starts_with(root.as_bytes())),
+            "nothing under {root} is pinned"
+        );
+        assert!(
+            pinned
+                .entries
+                .iter()
+                .any(|(p, _, _)| p.as_slice() == other.as_bytes()),
+            "{other} is pinned"
+        );
+        let before = pinned.pin;
+        std::fs::write(wt.join("run.sh"), "echo edited\n").unwrap();
+        assert_eq!(pin_of(&dir), before);
+        std::fs::write(dir.join(&other), "two").unwrap();
+        assert_ne!(
+            pin_of(&dir),
+            before,
+            "an edit beside the worktree root moves the pin"
+        );
+    }
+
+    /// The built-in roots are anchored at the top: a `.jkb` further down is an ordinary directory,
+    /// its files pinned and a repository in it refused.
+    #[test]
+    fn the_builtin_roots_are_anchored_at_the_top() {
+        let (_t, dir) = pin_repo();
+        let nested = dir.join("sub/.jkb");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("f"), "one").unwrap();
+        let pinned = super::pin_tree(&dir).unwrap().unwrap();
+        assert!(
+            pinned
+                .entries
+                .iter()
+                .any(|(p, _, _)| p.as_slice() == b"sub/.jkb/f"),
+            "sub/.jkb/f is pinned"
+        );
+        assert!(fixture_git(&nested, &["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let e = format!("{:#}", super::tree_pin(&dir).unwrap_err());
+        assert!(
+            e.contains("not pinnable") && e.contains("nested repository"),
+            "{e}"
+        );
+    }
+
+    /// git ranks `core.excludesFile` below every `.gitignore`, so a committed `!/.jkb/` turns the
+    /// built-in rule off: the session worktree is then a nested repository, refused as before.
+    /// Measures the precedence the built-in rules rely on rather than assuming it.
+    #[test]
+    fn a_gitignore_negation_outranks_the_builtin_roots() {
+        let (_t, dir) = pin_repo();
+        std::fs::write(dir.join(".gitignore"), "target/\n!/.jkb/\n").unwrap();
+        for args in [&["add", "-A"][..], &["commit", "-qm", "negate"][..]] {
+            assert!(fixture_git(&dir, args).status().unwrap().success());
+        }
+        exclude_locally(&dir, "/.jkb/");
+        add_worktree(&dir, ".jkb/base");
+        let e = format!("{:#}", super::tree_pin(&dir).unwrap_err());
+        assert!(
+            e.contains("not pinnable") && e.contains("nested repository"),
+            "{e}"
+        );
+    }
+
+    /// Any other nested repository is refused even when `info/exclude` ignores it, and the refusal
+    /// says why that ignore does not count and how to remove a worktree.
+    #[test]
+    fn a_nested_repository_ignored_only_by_info_exclude_is_refused() {
+        let (_t, dir) = pin_repo();
+        exclude_locally(&dir, "vendor/");
+        let x = dir.join("vendor/x");
+        std::fs::create_dir_all(&x).unwrap();
+        assert!(fixture_git(&x, &["init", "-q"]).status().unwrap().success());
+        let e = format!("{:#}", super::tree_pin(&dir).unwrap_err());
+        assert!(
+            e.contains("not pinnable") && e.contains("nested repository"),
+            "{e}"
+        );
+        assert!(e.contains("info/exclude"), "{e}");
+        assert!(e.contains("git worktree remove"), "{e}");
+    }
+
+    /// A request directory under a built-in root has nothing in it pinned, so it is refused as
+    /// ignored, the refusal naming jkb's session roots.
+    #[test]
+    fn the_tree_pin_refuses_a_request_directory_under_a_builtin_root() {
+        let (_t, dir) = pin_repo();
+        let jkb = dir.join(".jkb");
+        std::fs::create_dir_all(&jkb).unwrap();
+        std::fs::write(jkb.join("gen.sh"), "echo hi\n").unwrap();
+        let e = format!("{:#}", super::tree_pin(&jkb).unwrap_err());
+        assert!(
+            e.contains("not pinnable") && e.contains("jkb's own session roots"),
+            "{e}"
+        );
     }
 
     /// A request directory the repository ignores has nothing in it pinned, so it is refused —
