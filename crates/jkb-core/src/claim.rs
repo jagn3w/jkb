@@ -338,9 +338,11 @@ pub struct Claimant {
     /// When the claim was taken (ISO-8601), if recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_at: Option<String>,
-    /// The Claude Code sessions the owner speaks for, as the task timeline attributes a claim: the
-    /// one it names for a session's claim, the sessions an `agent:` id is bound to for a subagent's.
-    /// Empty when the owner names none (a `host:pid`, say).
+    /// The Claude Code sessions the owner speaks for, as sessions answers
+    /// [`SessionFacts::claimant_sessions`](crate::workflow::store::SessionFacts::claimant_sessions):
+    /// the one it names for a session's claim, the sessions an `agent:` id is bound to for a
+    /// subagent's. Empty when the owner names none (a `host:pid`, say), and on a database opened
+    /// without sessions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<String>,
     /// The agent id the owner names: an attested subagent's, or an `agent:<id>` claim's.
@@ -348,11 +350,13 @@ pub struct Claimant {
     pub agent: Option<String>,
 }
 
-/// Who holds `item`'s claim, or `None` when it is unclaimed (or does not exist).
+/// Who holds `item`'s claim, or `None` when it is unclaimed (or does not exist). The sessions are
+/// asked of sessions through its [`SESSION_FACTS`](crate::workflow::store::SESSION_FACTS) slot,
+/// the one work reads a claim holder's sessions by.
 ///
 /// # Errors
 /// A database error.
-pub fn claimant(conn: &Connection, item: ItemId) -> Result<Option<Claimant>> {
+pub fn claimant(conn: &crate::Conn<'_>, item: ItemId) -> Result<Option<Claimant>> {
     let Some(Before {
         claimant_id: Some(owner),
         claimed_at,
@@ -366,8 +370,12 @@ pub fn claimant(conn: &Connection, item: ItemId) -> Result<Option<Claimant>> {
         AgentId::Agent { id } => Some(id),
         AgentId::Process { .. } | AgentId::Session { .. } | AgentId::Unrecognized { .. } => None,
     };
+    let sessions = match conn.registry().get(&crate::workflow::store::SESSION_FACTS) {
+        Some(facts) => facts.claimant_sessions(conn, &owner)?,
+        None => Vec::new(),
+    };
     Ok(Some(Claimant {
-        sessions: crate::timeline::claimant_sessions(conn, &owner)?,
+        sessions,
         owner,
         claimed_at,
         agent,

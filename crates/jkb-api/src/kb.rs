@@ -1388,7 +1388,7 @@ impl Embedder for NoEmbedder {
 /// # Errors
 /// [`ErrorCode::NotFound`] when the reference names no item; else a failed read.
 pub fn task_show(
-    conn: &Connection,
+    conn: &jkb_core::Conn<'_>,
     reference: &str,
     budget: &mut Budget,
 ) -> Result<TaskDetail, ApiError> {
