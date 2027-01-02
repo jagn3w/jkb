@@ -21,14 +21,18 @@ repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 ref_roots=(.github/workflows scripts .claude/hooks .container)
 
 # script_refs <repo> — every tracked ./scripts/…sh path the index's content names, one per line,
-# each as "<mode> <path>".
+# each as "<mode> <path>". An untracked match is skipped with an if, not `[ … ] && printf`: as the
+# loop's last command, a false test would be the pipeline's exit status, so an untracked LAST match
+# (a fixture literal sorting after every real script) would fail the scan.
 script_refs() {
     local repo="$1" ref path mode
     git -C "$repo" grep --cached -hoE '\./scripts/[A-Za-z0-9_./-]+\.sh' -- "${ref_roots[@]}" \
         | sort -u | while IFS= read -r ref; do
             path="${ref#./}"
             mode="$(git -C "$repo" ls-files -s -- "$path" | awk '{ print $1 }')"
-            [ -n "$mode" ] && printf '%s %s\n' "$mode" "$path"
+            if [ -n "$mode" ]; then
+                printf '%s %s\n' "$mode" "$path"
+            fi
         done
 }
 
@@ -104,6 +108,28 @@ case_dropped_bit_caught() {
     done
 }
 
-run_cases case_repo_scripts_executable case_dropped_bit_caught
+# A throwaway repository whose LAST sorted reference names a path the index does not hold: the scan
+# still exits 0 and reports only the tracked script.
+case_untracked_last_match() {
+    local r="$work/untracked-last" refs rc
+    mkdir -p "$r/scripts"
+    git_q -C "$r" init -q -b main
+    printf '#!/bin/sh\n' >"$r/scripts/mode-probe-a.sh"
+    printf './scripts/mode-probe-a.sh\n./scripts/zz-mode-probe-absent.sh\n' >"$r/scripts/run.sh"
+    git_q -C "$r" add -A
+    git_q -C "$r" update-index --chmod=+x scripts/mode-probe-a.sh scripts/run.sh
+    git_q -C "$r" commit -qm plant
+
+    refs="$(script_refs "$r")"
+    rc=$?
+    [ "$rc" -eq 0 ] \
+        && ok "an untracked last match leaves the scan's exit status 0" \
+        || fail "untracked-last: exit" "script_refs exited $rc (refs: $refs)"
+    [ "$refs" = "100755 scripts/mode-probe-a.sh" ] \
+        && ok "an untracked last match is skipped and the tracked script reported" \
+        || fail "untracked-last: refs" "got: '$refs'"
+}
+
+run_cases case_repo_scripts_executable case_dropped_bit_caught case_untracked_last_match
 
 finish
