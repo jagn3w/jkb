@@ -55,6 +55,37 @@ pub(crate) fn container_path(wt: &Path, side: TargetArg, home: &Path) -> Result<
     ))
 }
 
+/// The repository a landing is of, resolved from one directory of it.
+struct Landing {
+    /// Its main copy's root, key and trunk.
+    ctx: repo::RepoCtx,
+    /// Its canonical main root as the dev container, where the land runner works, names it.
+    repo_dir: String,
+}
+
+/// The repository `dir` is in, as `jkb staging land` sends it: `dir` is `--repo` or the current
+/// directory, and both go through here, so a directory names one landing whichever form gave it.
+/// Any directory of the repository will do, a session worktree included: the landing names the
+/// canonical main root, which the land runner resolves again itself.
+///
+/// # Errors
+/// `dir` does not exist or is in no git repository, or its root is outside what the container sees.
+fn landing_repo(dir: &Path, side: TargetArg, home: &Path) -> Result<Landing> {
+    let resolved =
+        std::fs::canonicalize(dir).with_context(|| format!("resolving {}", dir.display()))?;
+    let ctx = repo::repo_ctx_at(&resolved).with_context(|| {
+        format!(
+            "{} is not in a git repository: land from, or pass --repo, a directory of the \
+             repository the tasks are in",
+            dir.display()
+        )
+    })?;
+    let root = std::fs::canonicalize(&ctx.root)
+        .with_context(|| format!("resolving {}", ctx.root.display()))?;
+    let repo_dir = container_path(&root, side, home)?;
+    Ok(Landing { ctx, repo_dir })
+}
+
 /// A refusal as this command's error: a landing that already holds the repository (`stale`) in the
 /// daemon's own words, a daemon too old to know the op in the "update the host" words, anything else
 /// as [`crate::ops_cli::op_error`] says it.
@@ -69,8 +100,8 @@ fn refusal(e: jkb_api::ApiError, remote: bool, op: &str) -> anyhow::Error {
 /// `jkb staging land <branch> --onto <staging>`.
 ///
 /// # Errors
-/// Not in a repository, a `--repo` of another repository, a branch with no tip, a refusal from the
-/// daemon, or — waiting — the queue's own status as the exit code.
+/// Not in a repository (the current directory's, or `--repo`'s), a branch with no tip, a refusal
+/// from the daemon, or — waiting — the queue's own status as the exit code.
 pub(crate) fn staging_land(
     backend: &dyn Backend,
     remote: bool,
@@ -79,27 +110,14 @@ pub(crate) fn staging_land(
 ) -> Result<()> {
     gitrepo::valid_ref(&args.branch)?;
     gitrepo::valid_ref(&args.onto)?;
-    let ctx = repo::repo_ctx()?;
-    // The repository the tasks are in, by its canonical main root: `--repo` may name any directory
-    // of it, and the landing names the main root, which the land runner resolves again itself.
-    let canonical = |p: &std::path::Path| std::fs::canonicalize(p).ok();
-    let root = match &args.repo {
-        Some(dir) => {
-            let dir = std::fs::canonicalize(dir)
-                .with_context(|| format!("resolving {}", dir.display()))?;
-            let root = gitrepo::main_root(&dir)?.and_then(|r| canonical(&r));
-            if root.is_none() || root != canonical(&ctx.root) {
-                bail!(
-                    "{} is not in {}: land from the repository the tasks are in",
-                    dir.display(),
-                    ctx.key
-                );
-            }
-            root
-        }
-        None => canonical(&ctx.root),
-    }
-    .with_context(|| format!("resolving {}", ctx.root.display()))?;
+    // `--repo` or, without it, the directory the command runs in: either form reaches the landing
+    // through the one resolution, so they cannot name the same repository differently.
+    let dir = match &args.repo {
+        Some(dir) => dir.clone(),
+        None => std::env::current_dir().context("reading the current directory")?,
+    };
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    let Landing { ctx, repo_dir } = landing_repo(&dir, exec_cli::dir_side(), &home)?;
     let head = match &args.head {
         Some(h) => {
             anyhow::ensure!(
@@ -112,8 +130,6 @@ pub(crate) fn staging_land(
         None => gitrepo::rev_commit(&ctx.root, &format!("refs/heads/{}", args.branch))?
             .with_context(|| format!("no local branch {} in {}", args.branch, ctx.key))?,
     };
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
-    let repo_dir = container_path(&root, exec_cli::dir_side(), &home)?;
     let ask = LandAsk {
         repo: ctx.key.clone(),
         branch: args.branch.clone(),
@@ -466,6 +482,59 @@ mod tests {
             let e = bad.profile().unwrap_err().to_string();
             assert!(e.contains(why), "{e}");
         }
+    }
+
+    /// `--repo` and the current directory are one resolution ([`super::landing_repo`]): any
+    /// directory of a repository (its root, a subdirectory, a session worktree) names the same
+    /// landing whichever form gave it, and never the repository the command happens to run in.
+    /// `--repo` used to be only checked against the current directory's repository, so a
+    /// `--repo` naming another one, run from jkb's checkout, was refused as "not in jkb" while the
+    /// same directory as the current directory was admitted.
+    #[test]
+    fn repo_and_the_current_directory_name_the_same_landing() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = home.path().join("repos/example");
+        let (wt, _, _) = crate::archive::tests::session(&repo, "sess");
+        std::fs::create_dir_all(repo.join("sub/dir")).unwrap();
+        // This test runs in jkb's checkout, a different repository from every directory here.
+        let here = super::landing_repo(
+            &std::env::current_dir().unwrap(),
+            TargetArg::Host,
+            home.path(),
+        );
+        for side in [TargetArg::Host, TargetArg::Container] {
+            let want = super::landing_repo(&repo, side, home.path()).unwrap();
+            assert_eq!(want.ctx.key, "example");
+            for dir in [repo.join("sub/dir"), wt.clone(), repo.join("sub/../sub")] {
+                let got = super::landing_repo(&dir, side, home.path()).unwrap();
+                assert_eq!(
+                    (&got.ctx.key, &got.ctx.root, &got.repo_dir),
+                    (&want.ctx.key, &want.ctx.root, &want.repo_dir),
+                    "{} names another landing",
+                    dir.display()
+                );
+            }
+            if let Ok(here) = &here {
+                assert_ne!(here.ctx.key, want.ctx.key);
+            }
+        }
+        // On the host, the landing names the directory as the container sees it.
+        assert_eq!(
+            super::landing_repo(&wt, TargetArg::Host, home.path())
+                .unwrap()
+                .repo_dir,
+            "/home/vscode/repos/example"
+        );
+        let outside = tempfile::tempdir().unwrap();
+        let e = super::landing_repo(
+            &outside.path().join("missing"),
+            TargetArg::Host,
+            home.path(),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(e.contains("resolving"), "{e}");
     }
 
     #[test]

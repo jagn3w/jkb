@@ -146,8 +146,16 @@ impl RepoCtx {
 
 /// Resolve the repo the current directory belongs to.
 pub(crate) fn repo_ctx() -> Result<RepoCtx> {
-    let cwd = std::env::current_dir()?;
-    let root = gitrepo::main_root(&cwd)?.context(
+    repo_ctx_at(&std::env::current_dir()?)
+}
+
+/// Resolve the repo `dir` belongs to: any directory of it, a session worktree included, names its
+/// main copy.
+///
+/// # Errors
+/// `dir` is in no git repository, or git failed to run.
+pub(crate) fn repo_ctx_at(dir: &std::path::Path) -> Result<RepoCtx> {
+    let root = gitrepo::main_root(dir)?.context(
         "not inside a git repo — a task session is a git worktree, so run this from the repo",
     )?;
     let key = gitrepo::key(&root)?.context("could not determine this repo's name")?;
