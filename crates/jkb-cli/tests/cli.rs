@@ -1108,6 +1108,77 @@ fn task_place_and_bind_are_orthogonal() {
         .stderr(predicate::str::contains("pass --managed"));
 }
 
+/// `jkb task show` names who holds a claim, in both forms, and says nothing of one on an unclaimed
+/// task.
+#[test]
+fn task_show_names_the_claimant_in_both_forms() {
+    let dir = TempDir::new().unwrap();
+    let db = db_path(&dir);
+    let uid = add_task(&db, "held");
+    let show_json = |uid: &str| -> serde_json::Value {
+        let out = jkb(&db)
+            .args(["--json", "task", "show", uid])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    // Unclaimed: a null `claim` and no `claimed:` line.
+    assert!(show_json(&uid)["claim"].is_null(), "{}", show_json(&uid));
+    jkb(&db)
+        .args(["task", "show", &uid])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("claimed:").not());
+
+    jkb(&db)
+        .args(["task", "claim", &uid, "--owner", "agent:ext-9"])
+        .assert()
+        .success();
+    let claim = &show_json(&uid)["claim"];
+    assert_eq!(claim["owner"], "agent:ext-9", "{claim}");
+    assert_eq!(claim["agent"], "ext-9", "{claim}");
+    assert!(claim["claimed_at"].is_string(), "{claim}");
+    jkb(&db)
+        .args(["task", "show", &uid])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "claimed:   agent:ext-9 · agent ext-9 · since ",
+        ));
+
+    // A process owner names no agent or session: the line is the owner and when.
+    let other = add_task(&db, "held by a process");
+    jkb(&db)
+        .args(["task", "claim", &other, "--owner", "host:1234"])
+        .assert()
+        .success();
+    let claim = &show_json(&other)["claim"];
+    assert_eq!(claim["owner"], "host:1234", "{claim}");
+    assert!(
+        claim.get("agent").is_none() && claim.get("sessions").is_none(),
+        "{claim}"
+    );
+    jkb(&db)
+        .args(["task", "show", &other])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("claimed:   host:1234 · since "));
+
+    // Released, the claim is gone from both forms again.
+    jkb(&db)
+        .args(["task", "release", &other, "--owner", "host:1234"])
+        .assert()
+        .success();
+    assert!(show_json(&other)["claim"].is_null());
+    jkb(&db)
+        .args(["task", "show", &other])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("claimed:").not());
+}
+
 #[test]
 fn task_claim_flips_status_and_excludes_from_frontier() {
     let dir = TempDir::new().unwrap();

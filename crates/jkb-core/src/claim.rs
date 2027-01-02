@@ -27,7 +27,8 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::json;
 
-use jkb_types::{Error as TypeError, ItemId};
+use jkb_types::{AgentId, Error as TypeError, ItemId};
+use serde::{Deserialize, Serialize};
 
 use crate::changelog::{Entity, Op};
 use crate::store::WriteMeta;
@@ -328,6 +329,51 @@ pub fn holder(conn: &Connection, item: ItemId) -> Result<Option<String>> {
     Ok(read_before(conn, item)?.and_then(|b| b.claimant_id))
 }
 
+/// Who holds a task's claim, as `jkb task show` names it: the owner as stored, when it was taken, and
+/// whatever the owner says about who is behind it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claimant {
+    /// The owner id, exactly as `items.claimant_id` stores it.
+    pub owner: String,
+    /// When the claim was taken (ISO-8601), if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_at: Option<String>,
+    /// The Claude Code sessions the owner speaks for, as the task timeline attributes a claim: the
+    /// one it names for a session's claim, the sessions an `agent:` id is bound to for a subagent's.
+    /// Empty when the owner names none (a `host:pid`, say).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
+    /// The agent id the owner names: an attested subagent's, or an `agent:<id>` claim's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+/// Who holds `item`'s claim, or `None` when it is unclaimed (or does not exist).
+///
+/// # Errors
+/// A database error.
+pub fn claimant(conn: &Connection, item: ItemId) -> Result<Option<Claimant>> {
+    let Some(Before {
+        claimant_id: Some(owner),
+        claimed_at,
+        ..
+    }) = read_before(conn, item)?
+    else {
+        return Ok(None);
+    };
+    let agent = match AgentId::parse(&owner) {
+        AgentId::ClaudeSession { agent, .. } => agent,
+        AgentId::Agent { id } => Some(id),
+        AgentId::Process { .. } | AgentId::Session { .. } | AgentId::Unrecognized { .. } => None,
+    };
+    Ok(Some(Claimant {
+        sessions: crate::timeline::claimant_sessions(conn, &owner)?,
+        owner,
+        claimed_at,
+        agent,
+    }))
+}
+
 /// Every claimed item, by the partial index `idx_items_claimed` (V055): only the claimed rows are
 /// read. With an `ORDER BY id` the planner preferred walking the table in rowid order to sorting the
 /// few claimed rows, so it planned as `SCAN items` and walked every item's content overflow chain to
@@ -362,7 +408,7 @@ pub fn claimed(conn: &Connection) -> Result<Vec<ClaimInfo>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{claim, claimed, release};
+    use super::{claim, claimant, claimed, release, Claimant};
     use crate::query::Scope;
     use crate::task::{create, ready, NewTask};
     use crate::Db;
@@ -412,6 +458,53 @@ mod tests {
             )
         })
         .unwrap()
+    }
+
+    fn claimant_now(db: &Db, id: jkb_types::ItemId) -> Option<Claimant> {
+        db.read(move |conn| claimant(conn, id)).unwrap()
+    }
+
+    #[test]
+    fn claimant_names_the_owner_and_what_it_speaks_for() {
+        let db = Db::open_in_memory().unwrap();
+        let id = make_task(&db, "task:a");
+        assert_eq!(
+            claimant_now(&db, id),
+            None,
+            "an unclaimed task has no claimant"
+        );
+
+        // A subagent's attested claim names its session and its agent straight from the owner.
+        db.write_txn("t", move |conn, meta| {
+            claim(conn, meta, id, "claude-session:sess-1:agent-7")
+        })
+        .unwrap();
+        let held = claimant_now(&db, id).unwrap();
+        assert_eq!(held.owner, "claude-session:sess-1:agent-7");
+        assert!(held.claimed_at.is_some(), "{held:?}");
+        assert_eq!(held.sessions, ["sess-1"]);
+        assert_eq!(held.agent.as_deref(), Some("agent-7"));
+
+        // An `agent:` claim speaks for the sessions its id is bound to.
+        let b = make_task(&db, "task:b");
+        db.write_txn("t", move |conn, meta| {
+            crate::roles::bind_agent(conn, meta, "sess-2", "ext-9", b)?;
+            claim(conn, meta, b, "agent:ext-9")
+        })
+        .unwrap();
+        let held = claimant_now(&db, b).unwrap();
+        assert_eq!(held.sessions, ["sess-2"]);
+        assert_eq!(held.agent.as_deref(), Some("ext-9"));
+
+        // A process owner names neither; released, the task has no claimant again.
+        let c = make_task(&db, "task:c");
+        db.write_txn("t", move |conn, meta| claim(conn, meta, c, "host:1"))
+            .unwrap();
+        let held = claimant_now(&db, c).unwrap();
+        assert_eq!((held.sessions.len(), held.agent), (0, None));
+        db.write_txn("t", move |conn, meta| release(conn, meta, c, "host:1"))
+            .unwrap();
+        assert_eq!(claimant_now(&db, c), None);
     }
 
     #[test]
