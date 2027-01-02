@@ -918,11 +918,9 @@ mod tests {
             c.with_deadlines(Duration::from_millis(200), Duration::from_millis(600))
                 .unwrap()
         };
-        let closed = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let refused = deadlines(client(&format!("http://{closed}"), &dir, Duration::MAX))
+        let closed = crate::testing::HeldPort::new().unwrap();
+        let closed_url = format!("http://{}", closed.addr());
+        let refused = deadlines(client(&closed_url, &dir, Duration::MAX))
             .call(poll())
             .unwrap_err();
         assert_eq!(refused.code, jkb_api::ErrorCode::Unavailable);
@@ -959,11 +957,8 @@ mod tests {
                 .unwrap()
                 .with_down_marker(marker.clone())
         };
-        let closed = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let refused = hook(&format!("http://{closed}"))
+        let closed = crate::testing::HeldPort::new().unwrap();
+        let refused = hook(&format!("http://{}", closed.addr()))
             .call(Request::NotifyOpenSessions {})
             .unwrap_err();
         assert!(refused.daemon_down, "{refused:?}");

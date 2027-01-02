@@ -3546,17 +3546,14 @@ fn notify_needs_no_database() {
     let dir = TempDir::new().expect("tempdir");
     let not_a_db = dir.path().join("not-a-database");
     std::fs::write(&not_a_db, b"this is not a sqlite file").expect("write");
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let closed = jkb_daemon::testing::HeldPort::new().unwrap();
 
     // Wrapped in `assert_cmd::Command` because the payload arrives on stdin, but built by the
     // `jkb` fixture so the spawn inherits no repository selection.
     assert_cmd::Command::from_std(jkb(&not_a_db))
         .args(["notify", "hook"])
         .env("HOME", dir.path())
-        .env("JKB_REMOTE", closed.to_string())
+        .env("JKB_REMOTE", closed.addr().to_string())
         .write_stdin(r#"{"hook_event_name":"Stop","session_id":"s1"}"#)
         .assert()
         .success()
@@ -3584,10 +3581,7 @@ fn code_reads_need_no_database() {
     std::fs::write(&not_a_db, b"this is not a sqlite file").expect("write");
     let plain = dir.path().join("plain");
     std::fs::create_dir_all(&plain).unwrap();
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let closed = jkb_daemon::testing::HeldPort::new().unwrap();
     let base = "a".repeat(40);
     let verbs: [&[&str]; 3] = [
         &["worktrees"],
@@ -3598,7 +3592,7 @@ fn code_reads_need_no_database() {
         for remote in [false, true] {
             let mut cmd = if remote {
                 let mut c = jkb_bare();
-                c.env("JKB_REMOTE", closed.to_string());
+                c.env("JKB_REMOTE", closed.addr().to_string());
                 c
             } else {
                 jkb(&not_a_db)
@@ -4053,14 +4047,11 @@ fn notify_sweep_ends_and_prints_the_sessions_whose_process_is_gone() {
 #[test]
 fn notify_sweep_reports_an_unreachable_daemon() {
     let dir = TempDir::new().expect("tempdir");
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let closed = jkb_daemon::testing::HeldPort::new().unwrap();
     let out = assert_cmd::Command::from_std(jkb_bare())
         .args(["notify", "sweep"])
         .env("HOME", dir.path())
-        .env("JKB_REMOTE", closed.to_string())
+        .env("JKB_REMOTE", closed.addr().to_string())
         .env_remove("JKB_DB")
         .assert()
         .failure()
@@ -4625,6 +4616,11 @@ fn serve_under_nohup_keeps_sighup_ignored() {
 /// are checked against the real thing: every unit `install` wrote is listed at the path it was written
 /// to, and `jkb serve` with no `--token-file` writes its token exactly where `token-path` says.
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "jkb serve binds a port this test holds (jkb_daemon::testing::HeldPort), which only \
+              Linux's SO_REUSEADDR rule allows"
+)]
 fn service_units_and_token_path_name_what_install_and_serve_actually_write() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
@@ -4697,13 +4693,10 @@ fn service_units_and_token_path_name_what_install_and_serve_actually_write() {
         home.join(format!(".jkb/daemon/{default_port}/token"))
     );
     // ...and a daemon writes where that rule says for ITS port — so two in one home cannot overwrite
-    // each other's live token. The unit's own port is not bound here, so a free one is (port 0 has no
-    // default token path and is refused without --token-file).
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // each other's live token. The unit's own port is not bound here, so a held one is (port 0 has no
+    // default token path and is refused without --token-file), kept until the daemon stops.
+    let held = jkb_daemon::testing::HeldPort::new().unwrap();
+    let port = held.port();
     let mut cmd = jkb(&db);
     cmd.args(["serve", "--addr", &format!("127.0.0.1:{port}")])
         .env("HOME", &home)

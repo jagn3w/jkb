@@ -9416,8 +9416,8 @@ fn a_check_run_records_after_its_ticket_is_released_mid_run() {
     assert_eq!(f.check_reuse(&[], &argv), 0, "the next round reuses it");
 }
 
-/// A `jkb serve` on a port chosen here (free when asked), so a test can stop it and start another
-/// on the same port: a client keys the drop directory by its daemon's port.
+/// A `jkb serve` on a port held by the caller (`jkb_daemon::testing::HeldPort`), so a test can stop it
+/// and start another on the same port: a client keys the drop directory by its daemon's port.
 fn serve_on(f: &Fixture, port: u16, token: &Path) -> Serve {
     use std::io::BufRead as _;
     let mut child = f
@@ -9444,24 +9444,23 @@ fn serve_on(f: &Fixture, port: u16, token: &Path) -> Serve {
     serve
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// **A run whose post fails is collected from its drop.** The daemon the run began on is gone by the
 /// run's end, so its `check.finish` cannot be sent: the run drops its result in the daemon's drop
 /// directory, says so, and keeps the command's exit status; the next `jkb serve` on that port
 /// collects it at its start, and the run reads as finished — collected from its drop file — and is
 /// reused.
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "jkb serve binds a port this test holds (jkb_daemon::testing::HeldPort), which only \
+              Linux's SO_REUSEADDR rule allows"
+)]
 fn a_run_whose_post_fails_is_collected_from_its_drop() {
     let f = Fixture::new();
     let token = f.home.path().join("daemon/token");
-    let port = free_port();
+    // Held for the whole test: both daemons bind it, and nothing else can take it between them.
+    let held = jkb_daemon::testing::HeldPort::new().unwrap();
+    let port = held.port();
     let first = serve_on(&f, port, &token);
     let url = format!("http://127.0.0.1:{port}");
     let gate = f.home.path().join("gate");

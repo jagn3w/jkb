@@ -4222,12 +4222,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("unreachable");
         std::fs::write(&marker, b"").unwrap();
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let closed = jkb_daemon::testing::HeldPort::new().unwrap();
         let backend = jkb_daemon::client::RemoteBackend::new(
-            &format!("http://{closed}"),
+            &format!("http://{}", closed.addr()),
             dir.path().join("t"),
         )
         .unwrap()
