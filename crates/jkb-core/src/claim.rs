@@ -338,7 +338,7 @@ pub struct Claimant {
     /// When the claim was taken (ISO-8601), if recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_at: Option<String>,
-    /// The Claude Code sessions the owner speaks for, as sessions answers
+    /// The harness sessions the owner speaks for, as sessions answers
     /// [`SessionFacts::claimant_sessions`](crate::workflow::store::SessionFacts::claimant_sessions):
     /// the one it names for a session's claim, the sessions an `agent:` id is bound to for a
     /// subagent's. Empty when the owner names none (a `host:pid`, say), and on a database opened
@@ -366,7 +366,7 @@ pub fn claimant(conn: &crate::Conn<'_>, item: ItemId) -> Result<Option<Claimant>
         return Ok(None);
     };
     let agent = match AgentId::parse(&owner) {
-        AgentId::ClaudeSession { agent, .. } => agent,
+        AgentId::ClaudeSession { agent, .. } => agent, // harness-leak: the attested owner shape names its subagent
         AgentId::Agent { id } => Some(id),
         AgentId::Process { .. } | AgentId::Session { .. } | AgentId::Unrecognized { .. } => None,
     };
@@ -375,9 +375,9 @@ pub fn claimant(conn: &crate::Conn<'_>, item: ItemId) -> Result<Option<Claimant>
         None => Vec::new(),
     };
     Ok(Some(Claimant {
-        sessions,
         owner,
         claimed_at,
+        sessions,
         agent,
     }))
 }
@@ -468,6 +468,9 @@ mod tests {
         .unwrap()
     }
 
+    /// An attested subagent's claim owner: session `sess-1`, subagent `agent-7`.
+    const ATTESTED: &str = "claude-session:sess-1:agent-7"; // harness-leak: the attested owner shape, as stored
+
     fn claimant_now(db: &Db, id: jkb_types::ItemId) -> Option<Claimant> {
         db.read(move |conn| claimant(conn, id)).unwrap()
     }
@@ -483,12 +486,10 @@ mod tests {
         );
 
         // A subagent's attested claim names its session and its agent straight from the owner.
-        db.write_txn("t", move |conn, meta| {
-            claim(conn, meta, id, "claude-session:sess-1:agent-7")
-        })
-        .unwrap();
+        db.write_txn("t", move |conn, meta| claim(conn, meta, id, ATTESTED))
+            .unwrap();
         let held = claimant_now(&db, id).unwrap();
-        assert_eq!(held.owner, "claude-session:sess-1:agent-7");
+        assert_eq!(held.owner, ATTESTED);
         assert!(held.claimed_at.is_some(), "{held:?}");
         assert_eq!(held.sessions, ["sess-1"]);
         assert_eq!(held.agent.as_deref(), Some("agent-7"));

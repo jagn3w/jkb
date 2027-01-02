@@ -1608,13 +1608,13 @@ mod tests {
             .get("claim")
             .is_none());
         detail.claim = Some(jkb_core::claim::Claimant {
-            owner: "claude-session:s:a".into(),
+            owner: "agent:a".into(),
             claimed_at: Some("2027-01-01T00:00:00.000Z".into()),
             sessions: vec!["s".into()],
             agent: Some("a".into()),
         });
         let sent = serde_json::to_value(&detail).unwrap();
-        assert_eq!(sent["claim"]["owner"], "claude-session:s:a");
+        assert_eq!(sent["claim"]["owner"], "agent:a");
         assert_eq!(serde_json::from_value::<TaskDetail>(sent).unwrap(), detail);
     }
 
