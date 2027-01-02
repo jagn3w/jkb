@@ -141,16 +141,20 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn checkout() -> PathBuf {
+fn manifest_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
-        .join("../..")
+}
+
+/// The `crates/` directory, whose every crate's source this test walks.
+fn crates_scan() -> PathBuf {
+    manifest_dir().join("..")
 }
 
 #[test]
 fn no_test_binds_a_port_and_drops_it() {
-    let root = checkout();
+    let crates = crates_scan();
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(root.join("crates"))
+    for entry in std::fs::read_dir(&crates)
         .expect("the checkout's crates")
         .flatten()
     {
@@ -168,11 +172,13 @@ fn no_test_binds_a_port_and_drops_it() {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let rel = path
-            .strip_prefix(&root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = format!(
+            "crates/{}",
+            path.strip_prefix(&crates)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
         for line in dropped_binds(&text) {
             found.push(format!("{rel}:{line}"));
         }

@@ -3716,7 +3716,7 @@ read:x:CLAUDE.md read:x:crates/y/src/lib.rs read:x:docs/x.md read:x:ui/fixture.j
     # defined in one file and called from another (C). p17 is no refusal: a relative `../` path
     # `cargo test` resolves against the crate is a read, which must then be declared.
     for p in p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 \
-        p23 p24 p25 p26 p27 p28 p29 p30 p31 p32 p33; do
+        p23 p24 p25 p26 p27 p28 p29 p30 p31 p32 p33 p34 p35 p36; do
         printf 'pub(crate) fn manifest_dir() -> std::path::PathBuf {\n    std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("set"))\n}\n' \
             | _plant22 "$refuse" "$p" lib.rs
     done
@@ -3826,12 +3826,17 @@ RS
     printf 'fn t() { walk("../../crates/"); }\n' >>"$refuse/crates/p31/src/lib.rs"
     printf 'fn t() { walk("../../."); }\n' >>"$refuse/crates/p32/src/lib.rs"
     printf 'fn t() { walk("../e1/../.."); }\n' >>"$refuse/crates/p33/src/lib.rs"
+    # Round 4's: the same climbs spelled with a leading `./` (p34-p35), and one that reads a file
+    # (p36, a read that must be declared like p17's).
+    printf 'fn t() { foo("./../.."); }\n' >>"$refuse/crates/p34/src/lib.rs"
+    printf 'fn t() { std::env::set_current_dir(".//./../.."); }\n' >>"$refuse/crates/p35/src/lib.rs"
+    printf 'fn t() { read(std::fs::read_to_string("./../../scripts/merge-queue.sh")); }\n' >>"$refuse/crates/p36/src/lib.rs"
     _crate_reads "$refuse" "p06 p16" "" >"$found"
     for p in p01 p02 p03 p04 p05 p06 p07 p08 p09 p10 p11 p12 p13 p14 p15 p16 p18 p19 p20 p21 p24 p25 \
-        p26 p27 p28 p29 p30 p31 p32 p33; do
+        p26 p27 p28 p29 p30 p31 p32 p33 p34 p35; do
         grep -q "^refused"$'\t'"$p"$'\t' "$found" || bad="$bad $p"
     done
-    for want in "p17 scripts/merge-queue.sh" "p22 scripts/x.rs" "p23 scripts/x"; do
+    for want in "p17 scripts/merge-queue.sh" "p22 scripts/x.rs" "p23 scripts/x" "p36 scripts/merge-queue.sh"; do
         grep -qx "read"$'\t'"${want/ /$'\t'}" "$found" || bad="$bad [${want%% *} read]"
     done
     if [ -n "$bad" ]; then

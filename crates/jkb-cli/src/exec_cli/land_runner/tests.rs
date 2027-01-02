@@ -1453,7 +1453,7 @@ fn the_firewall_is_raised_once_per_landing_before_its_gate() {
 fn recorded_e2e() -> E2e {
     E2e::with(
         |r| {
-            let ran = r.join("../../ran");
+            let ran = r.join("../../ran"); // fast-tier-inputs: climbs out of the test's temporary repository
             let ran = ran.display();
             for step in [
                 "scripts/build.sh",

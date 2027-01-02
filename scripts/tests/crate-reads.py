@@ -32,7 +32,8 @@ or a concat! of literals; and any `../` literal that climbs above the repository
 crate's, never on a line naming a helper. Any other `../` literal is data, and is counted as a read
 of the path it names from the crate's directory, which `cargo test` makes the working directory;
 one that names the repository root or crates/ itself (`"../.."`, `"../../crates/"`, `"../../."`)
-is refused unless its line is marked, since it is a base a path is built from out of sight.
+is refused unless its line is marked, since it is a base a path is built from out of sight. A
+literal is a `../` literal after any leading `./` segments are dropped: `"./../.."` is `"../.."`.
 
 What this cannot see, and so does not claim: a path built from `std::env::current_dir()` (the
 crate's directory under `cargo test`), from `file!()`, or from `git rev-parse --show-toplevel`; an
@@ -134,6 +135,13 @@ def norm(path):
         else:
             parts.append(p)
     return "/".join(parts)
+
+
+def climbs(v):
+    """Whether the literal `v` starts by climbing out of its directory: `..` or `../`, after any
+    leading `./` segments (`"./../.."` is `"../.."`, which norm() resolves the same way)."""
+    v = re.sub(r"^(?:\./+)+", "", v)
+    return v == ".." or v.startswith("../")
 
 
 def body_of(code, start):
@@ -332,7 +340,7 @@ def scan_file(crate, path, code, lits, raw):
     for m in re.finditer(LIT, code):
         k = int(m.group(1))
         v = lits[k]
-        if k in used or not (v == ".." or v.startswith("../")):
+        if k in used or not climbs(v):
             continue
         before = code[max(0, m.start() - 40):m.start()]
         line = code.count("\n", 0, m.start())
@@ -368,7 +376,7 @@ def scan_exempt(crate, path, code, lits):
     root_reader = False
     for m in re.finditer(r"(\binclude_(?:str|bytes)!\s*\(\s*)?" + LIT, code):
         v = lits[int(m.group(2))]
-        if not (v == ".." or v.startswith("../")):
+        if not climbs(v):
             continue
         base = fdir if m.group(1) else crate.dir
         p = norm(base + "/" + v)
