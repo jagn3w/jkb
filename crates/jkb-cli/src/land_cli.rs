@@ -1,7 +1,7 @@
 //! `jkb staging land` and `jkb repo protect`: the client half of landing on a staging branch as a jkb
 //! op (the "landing on a staging branch" design). Admission is the daemon's (`staging.land`); this
-//! reads git where the command runs — the branch's head and the repository's main root — and then
-//! follows the landing as `jkb exec request` follows a run request. Nothing need be checked out: the
+//! reads git in the repository `--repo` names, or without it the one the command runs in — the
+//! branch's head and the repository's main root — and then follows the landing as `jkb exec request` follows a run request. Nothing need be checked out: the
 //! land runner lands in a clone of its own and moves the staging branch in by a compare-and-swap.
 
 use std::path::{Path, PathBuf};
@@ -73,13 +73,13 @@ struct Landing {
 fn landing_repo(dir: &Path, side: TargetArg, home: &Path) -> Result<Landing> {
     let resolved =
         std::fs::canonicalize(dir).with_context(|| format!("resolving {}", dir.display()))?;
-    let ctx = repo::repo_ctx_at(&resolved).with_context(|| {
-        format!(
+    let Some(ctx) = repo::repo_ctx_at(&resolved)? else {
+        bail!(
             "{} is not in a git repository: land from, or pass --repo, a directory of the \
              repository the tasks are in",
             dir.display()
-        )
-    })?;
+        );
+    };
     let root = std::fs::canonicalize(&ctx.root)
         .with_context(|| format!("resolving {}", ctx.root.display()))?;
     let repo_dir = container_path(&root, side, home)?;
@@ -108,16 +108,43 @@ pub(crate) fn staging_land(
     args: &LandArgs,
     json: bool,
 ) -> Result<()> {
+    let cwd = std::env::current_dir().context("reading the current directory")?;
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    staging_land_from(
+        backend,
+        remote,
+        args,
+        json,
+        &Where {
+            cwd: &cwd,
+            side: exec_cli::dir_side(),
+            home: &home,
+        },
+    )
+}
+
+/// Where `jkb staging land` runs: its directory, and the side and home that name a directory as
+/// the container sees it. Given rather than read, so a test can run the command from one place.
+struct Where<'a> {
+    cwd: &'a Path,
+    side: TargetArg,
+    home: &'a Path,
+}
+
+/// [`staging_land`], run from `at`.
+fn staging_land_from(
+    backend: &dyn Backend,
+    remote: bool,
+    args: &LandArgs,
+    json: bool,
+    at: &Where<'_>,
+) -> Result<()> {
     gitrepo::valid_ref(&args.branch)?;
     gitrepo::valid_ref(&args.onto)?;
     // `--repo` or, without it, the directory the command runs in: either form reaches the landing
     // through the one resolution, so they cannot name the same repository differently.
-    let dir = match &args.repo {
-        Some(dir) => dir.clone(),
-        None => std::env::current_dir().context("reading the current directory")?,
-    };
-    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
-    let Landing { ctx, repo_dir } = landing_repo(&dir, exec_cli::dir_side(), &home)?;
+    let dir = args.repo.as_deref().unwrap_or(at.cwd);
+    let Landing { ctx, repo_dir } = landing_repo(dir, at.side, at.home)?;
     let head = match &args.head {
         Some(h) => {
             anyhow::ensure!(
@@ -535,6 +562,98 @@ mod tests {
         .unwrap()
         .to_string();
         assert!(e.contains("resolving"), "{e}");
+    }
+
+    /// A backend that records every request and answers a `staging.land` as the daemon admits one.
+    #[derive(Default)]
+    struct Recorder(std::cell::RefCell<Vec<jkb_api::Request>>);
+
+    impl jkb_api::Backend for Recorder {
+        fn call(&self, request: jkb_api::Request) -> Result<jkb_api::Response, jkb_api::ApiError> {
+            self.0.borrow_mut().push(request);
+            let request = serde_json::from_value(serde_json::json!({
+                "id": "exec-1", "topic": "exec/1", "state": "pending", "target": "container",
+                "dir": "/r", "dir_side": "container", "argv": [], "reason": "", "session": "s",
+                "role": "operator", "timeout_ms": 1, "created_at": 0, "expires_at": 0,
+                "kind": "land",
+            }))
+            .unwrap();
+            Ok(jkb_api::Response::ExecRequested {
+                request,
+                folded: false,
+            })
+        }
+    }
+
+    /// `jkb staging land --repo <dir>` run from jkb's own checkout asks to land `<dir>`'s
+    /// repository, named as the container sees it, never the checkout's: the whole command, from
+    /// its arguments to the `staging.land` it sends.
+    #[test]
+    fn staging_land_asks_to_land_the_repository_repo_names() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = home.path().join("repos/example");
+        let (wt, _, head) = crate::archive::tests::session(&repo, "sess");
+        let checkout = std::env::current_dir().unwrap();
+        assert_ne!(
+            crate::gitrepo::main_root(&checkout)
+                .unwrap()
+                .map(|r| std::fs::canonicalize(r).unwrap()),
+            Some(std::fs::canonicalize(&repo).unwrap()),
+            "the test must run from a checkout other than the one it lands"
+        );
+        for side in [TargetArg::Host, TargetArg::Container] {
+            // With no `--head`, the branch's tip is read in `--repo`'s repository too.
+            for (given, given_head) in [
+                (repo.clone(), Some(head.clone())),
+                (wt.clone(), Some(head.clone())),
+                (repo.join(".jkb"), None),
+            ] {
+                let backend = Recorder::default();
+                let args = super::LandArgs {
+                    branch: "task/sess".into(),
+                    onto: "staging".into(),
+                    head: given_head,
+                    repo: Some(given.clone()),
+                    timeout: None,
+                    no_wait: true,
+                    gate: None,
+                };
+                let at = super::Where {
+                    cwd: &checkout,
+                    side,
+                    home: home.path(),
+                };
+                super::staging_land_from(&backend, false, &args, true, &at).unwrap();
+                let sent = backend.0.take();
+                let [jkb_api::Request::StagingLand(ask)] = sent.as_slice() else {
+                    panic!("one staging.land, not {sent:?}");
+                };
+                let want =
+                    container_path(&std::fs::canonicalize(&repo).unwrap(), side, home.path())
+                        .unwrap();
+                assert_eq!(
+                    (ask.repo.as_str(), ask.repo_dir.as_str(), ask.head.as_str()),
+                    ("example", want.as_str(), head.as_str()),
+                    "--repo {} on {side:?}",
+                    given.display()
+                );
+            }
+        }
+    }
+
+    /// A directory in no repository is refused as that, and names itself.
+    #[test]
+    fn a_directory_in_no_repository_is_refused_as_that() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        if crate::gitrepo::main_root(outside.path()).unwrap().is_some() {
+            return; // this machine's temporary directory is inside a repository
+        }
+        let e = super::landing_repo(outside.path(), TargetArg::Container, home.path())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("is not in a git repository"), "{e}");
     }
 
     #[test]

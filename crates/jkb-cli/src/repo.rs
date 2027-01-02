@@ -146,21 +146,23 @@ impl RepoCtx {
 
 /// Resolve the repo the current directory belongs to.
 pub(crate) fn repo_ctx() -> Result<RepoCtx> {
-    repo_ctx_at(&std::env::current_dir()?)
+    repo_ctx_at(&std::env::current_dir()?)?.context(
+        "not inside a git repo — a task session is a git worktree, so run this from the repo",
+    )
 }
 
-/// Resolve the repo `dir` belongs to: any directory of it, a session worktree included, names its
-/// main copy.
+/// Resolve the repo `dir` belongs to, `None` when it is in none: any directory of it, a session
+/// worktree included, names its main copy.
 ///
 /// # Errors
-/// `dir` is in no git repository, or git failed to run.
-pub(crate) fn repo_ctx_at(dir: &std::path::Path) -> Result<RepoCtx> {
-    let root = gitrepo::main_root(dir)?.context(
-        "not inside a git repo — a task session is a git worktree, so run this from the repo",
-    )?;
+/// Git failed to run, or the repo's name or trunk could not be read.
+pub(crate) fn repo_ctx_at(dir: &std::path::Path) -> Result<Option<RepoCtx>> {
+    let Some(root) = gitrepo::main_root(dir)? else {
+        return Ok(None);
+    };
     let key = gitrepo::key(&root)?.context("could not determine this repo's name")?;
     let trunk = gitrepo::trunk(&root)?;
-    Ok(RepoCtx { root, key, trunk })
+    Ok(Some(RepoCtx { root, key, trunk }))
 }
 
 #[cfg(test)]
