@@ -10,7 +10,8 @@
 //! - **a session's work** (`sessionWork`): the open rows a resume picks up and the finished rows, which
 //!   the terminal area's Live elsewhere and Ended states draw, and the Ended summary's counts;
 //! - **the needs-you rail**: pending run requests, tasks waiting on the operator, unseen failures —
-//!   nothing else;
+//!   nothing else; its switch between Run requests and Read & decide (every design waiting on you,
+//!   in any session), each position's count, and the position each session shows in the window;
 //! - **the sub-tab each session remembers**, and which sub-tab a jump opens;
 //! - **the request tabs** ("A run request opened for review is a sub-tab of its own"): *Review & run*
 //!   and *Output* open a temporary sub-tab after Settings, at most three per session, each
@@ -1730,8 +1731,10 @@ export function historyWords(b: Pick<StagingBranch, "landed" | "cancelled">): st
 export interface Rail {
   /** The session's pending run requests, oldest first. */
   readonly requests: readonly ExecView[];
-  /** Its tasks waiting on the operator, in row order. */
+  /** Its tasks waiting on the operator for anything but a design (its landings), in row order. */
   readonly tasks: readonly TaskRow[];
+  /** Its tasks whose design waits on the operator (`railOpens` says `design`), in row order: the switch's Read & decide lists them. */
+  readonly designs: readonly TaskRow[];
   /** Its failed runs the operator has not opened, newest first. */
   readonly failures: readonly ExecView[];
   /**
@@ -1780,17 +1783,134 @@ export function railOf(input: {
   });
   const requests = shown.waiting;
   const failures = shown.unseen;
-  const tasks = input.card === undefined ? [] : orderRows(input.card.holds.map((h) => taskRow(h, input.card?.agents ?? []))).filter((r) => r.right.kind === "you");
+  const waiting = input.card === undefined ? [] : orderRows(input.card.holds.map((h) => taskRow(h, input.card?.agents ?? []))).filter((r) => r.right.kind === "you");
+  const designs = waiting.filter((r) => railOpens(r) === "design");
+  const tasks = waiting.filter((r) => railOpens(r) !== "design");
   return {
     requests,
     tasks,
+    designs,
     failures,
-    count: requests.length + tasks.length + failures.length,
+    count: requests.length + tasks.length + designs.length + failures.length,
     landings: shown.landings,
     running: shown.running,
     recent: shown.recent,
     more: shown.more,
   };
+}
+
+// ---- the rail's switch ---------------------------------------------------------------------------
+
+/** The rail's two positions: *Run requests* and *Read & decide*. */
+export type RailPosition = "requests" | "decide";
+
+/** What the switch draws: the position shown and each position's count. */
+export interface RailSwitch {
+  readonly shown: RailPosition;
+  /** This session's pending requests, its other tasks waiting on you, its unseen failures, and the requests waiting in other sessions. */
+  readonly requestsCount: number;
+  /** Every design waiting on you, in any session or none: this session's and `workflow.waiting`'s, each once. */
+  readonly decideCount: number;
+}
+
+/**
+ * The rail's switch (the Sessions tab design's needs-you rail): the position `picked` when one is,
+ * else Run requests when anything is there (a session blocked on a run request cannot move), else
+ * Read & decide when a design waits, else Run requests. Each count is its position's list, so what
+ * waits in the hidden one can still be seen. Pure.
+ */
+export function railSwitch(input: {
+  readonly rail: Pick<Rail, "requests" | "tasks" | "designs" | "failures">;
+  readonly waiting: readonly { readonly task: { readonly uid: string } }[];
+  readonly elsewhere: readonly unknown[];
+  readonly picked: RailPosition | undefined;
+}): RailSwitch {
+  const uids = new Set<string>([...input.rail.designs.map((d) => d.uid), ...input.waiting.map((d) => d.task.uid)]);
+  const decideCount = uids.size;
+  const requestsCount = input.rail.requests.length + input.rail.tasks.length + input.rail.failures.length + input.elsewhere.length;
+  const shown: RailPosition = input.picked ?? (requestsCount > 0 ? "requests" : decideCount > 0 ? "decide" : "requests");
+  return { shown, requestsCount, decideCount };
+}
+
+/**
+ * The rail's position, per window: what each session visited in it shows. A session not visited yet
+ * has none, so `railSwitch` opens it where something waits; `railOpened` then keeps that, so the
+ * switch never flips by itself while it is looked at; `railPickedIn` moves every visited session to
+ * the position the operator picked, the one last picked being the one shown wherever they go. Pure.
+ */
+export type RailPositions = ReadonlyMap<string, RailPosition>;
+
+/** The position `session` is given (`railSwitch`'s `picked`): `undefined` when not visited in this window. */
+export function railPicked(positions: RailPositions, session: string): RailPosition | undefined {
+  return positions.get(session);
+}
+
+/** `session` opened on `p`: kept, unless it already has a position. */
+export function railOpened(positions: RailPositions, session: string, p: RailPosition): RailPositions {
+  return positions.has(session) ? positions : new Map(positions).set(session, p);
+}
+
+/** The operator picked `p` on `session`: every session visited in this window now shows it. */
+export function railPickedIn(positions: RailPositions, session: string, p: RailPosition): RailPositions {
+  const out = new Map<string, RailPosition>();
+  for (const s of positions.keys()) out.set(s, p);
+  return out.set(session, p);
+}
+
+/** A hold's operator-only kinds; none from a card an older daemon sent. */
+function onlyYouKindsOf(hold: Partial<Pick<Hold, "operator_only">>): readonly string[] {
+  return hold.operator_only ?? [];
+}
+
+/** One row of Read & decide: a design waiting on you, as the Decisions page lists it. */
+export interface DecideRow {
+  readonly task: { readonly uid: string; readonly title: string };
+  readonly repo: string | null;
+  /** When it was submitted, `null` when only this session's card names it. */
+  readonly submitted_at: string | null;
+  /** The session its designer spoke for; `null` when none. */
+  readonly session: string | null;
+  /** Why only you may decide it; empty when its strategy names only you. */
+  readonly operator_only: readonly string[];
+  /** This session holds it, or its designer spoke for this session: it sorts first. */
+  readonly here: boolean;
+}
+
+/**
+ * Read & decide's rows: this session's designs waiting on you (`rail.designs`) and every one in any
+ * session (`workflow.waiting`), each once by task uid, this session's first, then newest submission
+ * first. A held design `workflow.waiting` also names takes its facts from there. Pure.
+ */
+export function decideRows(
+  designs: readonly Pick<TaskRow, "uid" | "title" | "hold">[],
+  waiting: readonly {
+    readonly task: { readonly uid: string; readonly title: string };
+    readonly repo: string | null;
+    readonly submitted_at: string;
+    readonly session: string | null;
+    readonly operator_only: readonly string[];
+  }[],
+  session: string,
+): readonly DecideRow[] {
+  const held = new Set(designs.map((d) => d.uid));
+  const out = new Map<string, DecideRow>();
+  for (const w of waiting) {
+    if (out.has(w.task.uid)) continue;
+    out.set(w.task.uid, {
+      task: { uid: w.task.uid, title: w.task.title },
+      repo: w.repo,
+      submitted_at: w.submitted_at,
+      session: w.session,
+      operator_only: w.operator_only,
+      here: held.has(w.task.uid) || w.session === session,
+    });
+  }
+  for (const d of designs) {
+    if (out.has(d.uid)) continue;
+    out.set(d.uid, { task: { uid: d.uid, title: d.title }, repo: null, submitted_at: null, session, operator_only: onlyYouKindsOf(d.hold), here: true });
+  }
+  const at = (r: DecideRow): number => (r.submitted_at === null ? -Infinity : Date.parse(r.submitted_at));
+  return [...out.values()].sort((a, b) => Number(b.here) - Number(a.here) || at(b) - at(a));
 }
 
 /** A sub-tab's count, or a dot, on the sub-tab row: what is new or waiting there. */
@@ -1810,10 +1930,11 @@ export interface PageBadges {
  * without you that you have not seen; Settings, a dot while its draft has unsaved changes; Agents,
  * nothing.
  */
-export function subTabBadges(rail: Rail, pages: PageBadges = {}): Partial<Record<SubTab, Badge>> {
+export function subTabBadges(rail: Pick<Rail, "count" | "tasks" | "designs" | "failures">, pages: PageBadges = {}): Partial<Record<SubTab, Badge>> {
   const out: Partial<Record<SubTab, Badge>> = {};
   if (rail.count > 0) out.terminal = { kind: "count", n: rail.count, alert: true };
-  if (rail.tasks.length > 0) out.work = { kind: "count", n: rail.tasks.length, alert: true };
+  const work = rail.tasks.length + rail.designs.length;
+  if (work > 0) out.work = { kind: "count", n: work, alert: true };
   if (rail.failures.length > 0) out.history = { kind: "dot" };
   if ((pages.approvedUnseen ?? 0) > 0) out.decisions = { kind: "count", n: pages.approvedUnseen ?? 0, alert: true };
   if (pages.settingsDirty === true) out.settings = { kind: "dot" };

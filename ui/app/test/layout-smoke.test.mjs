@@ -22,7 +22,7 @@ import test, { after, before } from "node:test";
 
 import { countOnce, launch, mainEntry, quit, shoot, SMOKE_TEST_MS, smokeSkip, WINDOW } from "./electron-harness.mjs";
 import { LANES_IN_DAY } from "./fixtures/history-lanes.mjs";
-import { DECIDE_TITLE } from "./fixtures/layout/decide.mjs";
+import { DECIDE_TASK, DECIDE_TITLE } from "./fixtures/layout/decide.mjs";
 import {
   answer,
   DECIDE,
@@ -323,6 +323,74 @@ test("Sessions, Work: an open frame draws its branches, buckets, pending items, 
     }),
   ));
 
+/** Show the rail's switch position named `label` ("Run requests" or "Read & decide"), once the rail is drawn. */
+async function railShows(pane, label) {
+  const position = pane.locator(".needs-rail").getByRole("radiogroup", { name: "What the rail shows" }).getByRole("radio", { name: new RegExp(`^${label}`) });
+  await position.waitFor();
+  if ((await position.getAttribute("aria-checked")) !== "true") await position.click();
+  await pane.locator(`.needs-rail .rail-switch [aria-checked="true"]`, { hasText: label }).waitFor();
+}
+
+/**
+ * The rail's switch (the Sessions tab design's needs-you rail): Run requests | Read & decide, each
+ * with its count, on one row within the rail's fixed width, uncovered, in the light scheme and the
+ * dark; the terminal's box is the same with either position shown, so the terminal's size never
+ * depends on the rail. With a design waiting here and in another session, Read & decide lists both,
+ * this session's first, and its count is 2 while Run requests shows.
+ */
+test("Sessions, the rail's switch: one row within the rail's width, either position leaving the terminal's size as it was", opts, () =>
+  restoring(() =>
+    pictured("sessions-rail-switch", async () => {
+      DECIDE.on = true;
+      try {
+        await open("sessions");
+        const pane = page.locator("#pane-sessions");
+        await pane.getByRole("button", { name: "Refresh", exact: true }).click();
+        await pane.locator(".session-chip").first().click();
+        await pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: /^Terminal/ }).click();
+        const rail = pane.locator(".needs-rail");
+        const sw = rail.locator(".rail-switch");
+        await railShows(pane, "Run requests");
+        await page.waitForFunction(() => document.querySelector('.rail-switch [data-position="decide"] .rail-switch-count')?.textContent === "2");
+        assert.equal(await sw.locator('[data-position="decide"] .rail-switch-count').getAttribute("data-alert"), "true", "the hidden count is alert-coloured");
+        const box = (l) => l.evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          return { x: r.x, y: r.y, width: r.width, height: r.height };
+        });
+        const stage = pane.locator(".session-stage");
+        const withRequests = await box(stage);
+        await shootSchemes("sessions-rail-switch-requests");
+        for (const scheme of ["light", "dark"]) {
+          await page.emulateMedia({ colorScheme: scheme });
+          try {
+            const row = await oneRow(sw.locator('[role="radio"]'));
+            assert.ok(row.ok, say(`${scheme}: the switch is one row`, row));
+            for (const p of ["requests", "decide"]) {
+              const one = await oneLine(sw.locator(`[data-position="${p}"]`));
+              assert.ok(one.ok, say(`${scheme}: ${p} is one line`, one));
+              const u = await uncovered(sw.locator(`[data-position="${p}"]`));
+              assert.ok(u.ok, say(`${scheme}: ${p} is uncovered`, u));
+            }
+            const [s, r] = [await box(sw), await box(rail)];
+            assert.ok(s.x >= r.x - 0.5 && s.x + s.width <= r.x + r.width + 0.5, say(`${scheme}: the switch is within the rail`, { s, r }));
+          } finally {
+            await page.emulateMedia({ colorScheme: null });
+          }
+        }
+        await railShows(pane, "Read & decide");
+        const rows = rail.locator("[data-waiting-task]");
+        await rows.nth(1).waitFor();
+        assert.deepEqual(await rows.evaluateAll((els) => els.map((el) => el.getAttribute("data-waiting-task"))), [DECIDE_TASK, "task:d-other"], "this session's first");
+        assert.deepEqual(await box(stage), withRequests, "the terminal's box is the same with either position shown");
+        await shootSchemes("sessions-rail-switch-decide");
+        await railShows(pane, "Run requests");
+        assert.deepEqual(await box(stage), withRequests);
+      } finally {
+        DECIDE.on = false;
+      }
+    }),
+  ));
+
 /**
  * A design waiting on you (fixtures/layout/decide.mjs): the rail's row offers *Read & decide*, which
  * opens the design in a sub-tab of its own, named by the task; its head, summary, declared decisions
@@ -338,7 +406,10 @@ test("Sessions, a design waiting on you: Read & decide opens it in its own tab, 
         await pane.getByRole("button", { name: "Refresh", exact: true }).click();
         await pane.locator(".session-chip").first().click();
         await pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: /^Terminal/ }).click();
-        const decide = pane.locator(".needs-rail").getByRole("button", { name: "Read & decide", exact: true });
+        // The rail is where the window left it (Run requests): a design arriving only moves Read &
+        // decide's count, and the operator switches to it.
+        await railShows(pane, "Read & decide");
+        const decide = pane.locator(`.needs-rail [data-waiting-task="${DECIDE_TASK}"]`).getByRole("button", { name: "Read & decide", exact: true });
         await decide.waitFor();
         await shootSchemes("sessions-design-rail");
         const tab = pane.getByRole("tablist", { name: "Session", exact: true }).getByRole("tab", { name: /· design$/ });
@@ -387,7 +458,8 @@ async function openDecision() {
     await left.waitFor({ state: "detached" });
   }
   await strip.getByRole("tab", { name: /^Terminal/ }).click();
-  await pane.locator(".needs-rail").getByRole("button", { name: "Read & decide", exact: true }).click();
+  await railShows(pane, "Read & decide");
+  await pane.locator(`.needs-rail [data-waiting-task="${DECIDE_TASK}"]`).getByRole("button", { name: "Read & decide", exact: true }).click();
   const view = pane.locator(".design-decision");
   await view.locator(".design-card").waitFor();
   return { pane, view };

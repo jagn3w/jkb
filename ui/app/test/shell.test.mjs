@@ -639,7 +639,8 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
        agents: renderToString(<AgentsPage card={f.card} onTask={() => {}} />),
        settings: renderToString(<SettingsPage card={f.card} name="Write the parser" onChanged={async () => {}} />),
        rail: renderToString(<NeedsRail session={f.row.session} rail={railOf({ session: f.row.session, open: [], ended: [], unseen: () => false, card: f.card })} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
-       empty: renderToString(<NeedsRail session={f.row.session} rail={{ requests: [], tasks: [], failures: [], count: 0, landings: [], running: [], recent: [], more: 0 }} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
+       railRequests: renderToString(<NeedsRail session={f.row.session} rail={railOf({ session: f.row.session, open: [], ended: [], unseen: () => false, card: f.card })} picked="requests" onReview={() => {}} onOutput={() => {}} onTask={() => {}} onDesign={() => {}} onSession={() => {}} />),
+       empty: renderToString(<NeedsRail session={f.row.session} rail={{ requests: [], tasks: [], designs: [], failures: [], count: 0, landings: [], running: [], recent: [], more: 0 }} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
        landing: renderToString(<NeedsRail session={f.row.session} rail={railOf({ session: f.row.session, open: [f.landing], ended: [], unseen: () => false, card: undefined })} onReview={() => {}} onOutput={() => {}} onTask={() => {}} onSession={() => {}} />),
        more: renderToString(<MoreSessions live={[]} stale={[{ ...f.row, session: "quiet", seenAt: Date.UTC(2026, 8, 28, 12) }]} groups={[{ label: "Today", rows: [{ ...f.row, session: "e", live: false, endedAt: 1, endReason: "gone", cwd: "/gone" }] }]} older={[]} cards={new Map()} places={new Map([["/gone", { ok: false, gone: true }]])} name={() => "Ended one"} truncated={false} onFurther={() => {}} onPick={() => {}} onClose={() => {}} />),
        review: renderToString(<ReviewRun request={f.request} onClose={() => {}} />),
@@ -811,9 +812,16 @@ test("the workspace renders a chip, the one-line header, the sub-tabs, Work, Dec
     assert.match(out.agents, /implementer<span class="agent-live"> ←<\/span>/);
     assert.match(out.agents, /Started<span/);
     assert.match(out.agents, /Last active<span/);
-    // The rail: the task waiting on you; with nothing, it says so.
-    assert.match(out.rail, /Approve me<\/button><span class="needs-text"><span class="explained" tabindex="0" aria-describedby="[^"]+">waiting on you<span id="[^"]+" class="explain-text" hidden="">[^<]*<\/span><\/span>: approve its design/, "the rail explains waiting on you, as a Work row does");
+    // The rail: a design waiting on you and no request, so it opens on Read & decide, the design drawn
+    // as the Decisions page draws it; with nothing, it says so.
+    assert.match(out.rail, /role="radiogroup" aria-label="What the rail shows"/);
+    assert.match(out.rail, /role="radio" aria-checked="false"[^>]*data-position="requests"[^>]*>Run requests <span class="explained"[^>]*><span class="rail-switch-count">0<\/span>/);
+    assert.match(out.rail, /role="radio" aria-checked="true"[^>]*data-active="true" data-position="decide"[^>]*>Read &amp; decide <span class="explained"[^>]*><span class="rail-switch-count" data-alert="true">1<\/span>/, "each position carries its count, alert-coloured when not zero");
+    assert.match(out.rail, /data-waiting-task="[^"]+"><p class="approved-head"><button type="button" class="link task-link"[^>]*>Approve me<\/button>/);
+    assert.match(out.rail, /from this session[\s\S]*only you can approve it[\s\S]*>Read &amp; decide<\/button>/);
     assert.doesNotMatch(out.rail, /Write the parser/, "nothing else");
+    assert.doesNotMatch(out.railRequests, /Approve me/, "Run requests holds no design");
+    assert.match(out.railRequests, /Reading run requests…/);
     assert.match(out.empty, /Reading run requests…/, "before the requests are read, it says so rather than that nothing waits");
     assert.doesNotMatch(out.empty, /No pending requests/);
     // A pending landing: its own row under Running and recent, waiting for the land runner, with Stop

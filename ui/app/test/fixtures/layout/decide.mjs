@@ -176,3 +176,32 @@ export function decideShown(uid, long = false) {
     },
   };
 }
+
+/**
+ * `workflow.waiting`'s answer while the design waits: it, submitted by this session's designer an
+ * hour before `drawnAt`, and one another session's designer submitted, so the rail's Read & decide
+ * lists both, this session's first.
+ */
+export function decideWaiting(session, drawnAt) {
+  return {
+    result: "waiting",
+    designs: [
+      {
+        task: { uid: "task:d-other", title: "Split the land gate's preflight" },
+        repo: "jkb",
+        submitted_at: new Date(drawnAt - 600_000).toISOString(),
+        submitted_by: "designer@other",
+        session: "sess-other",
+        operator_only: [],
+      },
+      {
+        task: { uid: DECIDE_TASK, title: DECIDE_TITLE },
+        repo: "jkb",
+        submitted_at: new Date(drawnAt - 3_600_000).toISOString(),
+        submitted_by: "designer@layout",
+        session,
+        operator_only: [],
+      },
+    ],
+  };
+}

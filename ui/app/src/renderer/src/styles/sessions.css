@@ -373,6 +373,60 @@
   margin: var(--space-2) var(--space-3);
 }
 
+/*
+ * The rail's switch, Run requests | Read & decide: the rail's full width, each position an equal
+ * share, on one row. It sits inside the rail's fixed width, so the terminal's size never depends on
+ * which position shows.
+ */
+.rail-switch {
+  display: flex;
+  width: 100%;
+}
+
+.rail-switch .bar-button {
+  flex: 1 1 0;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rail-switch-count {
+  font-size: var(--text-xs);
+  color: inherit;
+}
+
+/* Something waits there: the same yellow block as a sub-tab's count, whichever position shows. */
+.rail-switch-count[data-alert] {
+  padding: 0 var(--space-1);
+  color: var(--on-neon);
+  background: var(--state-waiting);
+  font-weight: 700;
+}
+
+/* The requests waiting in other sessions, folded at the foot of Run requests. */
+.rail-elsewhere > summary {
+  cursor: pointer;
+  padding: var(--space-1) 0;
+}
+
+.rail-elsewhere-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.rail-elsewhere-session {
+  margin: 0 0 var(--space-1);
+}
+
+.rail-decide-list {
+  margin: 0;
+}
+
 .rail-tasks {
   margin: 0;
   padding: 0;

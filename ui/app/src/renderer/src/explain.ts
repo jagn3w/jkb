@@ -794,7 +794,23 @@ export const EXPLAIN = {
       }
     },
     took: "How long the run took, from start to end.",
-    elsewhere: "Run requests other sessions are waiting on. The link opens the oldest one's session.",
+    elsewhere:
+      "Run requests other sessions are waiting on, folded here so they are one click away. Review & run on one picks its session and opens its review there; it runs only from that review.",
+    elsewhereSession: "The session that asked for this run request. Its name opens that session.",
+    /** A position of the rail's switch: what it shows. */
+    switchPosition: (p: "requests" | "decide"): string =>
+      p === "requests"
+        ? "Shows this session's run requests, its landings waiting on you and its failed runs you have not opened, then its running and recent runs and the requests waiting in other sessions."
+        : "Shows every design waiting for your approval, from this session, another session or none, this session's first. Read & decide opens one, with Approve and Reject.",
+    /** A position's count on the rail's switch. */
+    switchCount: (p: "requests" | "decide", n: number): string =>
+      p === "requests"
+        ? n === 0
+          ? "Nothing under Run requests needs you now."
+          : `${n} ${n === 1 ? "thing needs" : "things need"} you under Run requests: this session's run requests, landings and unopened failures, and the run requests waiting in other sessions.`
+        : n === 0
+          ? "No design is waiting for your approval."
+          : `${n} ${n === 1 ? "design is" : "designs are"} waiting for your approval, in every session. The header's "need you" counts only this session's.`,
     landingWaits:
       "A landing on a staging branch. The dev container's land runner takes it, runs the merge queue's checks, and moves the staging branch if they pass. You do not run it. Unclaimed, it expires in a day.",
     landingAge: "How long ago the session asked for this landing.",

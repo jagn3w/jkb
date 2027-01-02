@@ -30,7 +30,9 @@ import {
 import type { ExecChainPreview, ExecLog, ExecPreview, ExecStarted, ExecStepPreview } from "../../../shared/bridge";
 import { useNavigation } from "../navigation";
 import { jumpMorph, useJump } from "../sessions/jump";
-import { openRow, railOpens, type Rail } from "../sessions/work";
+import { decideRows, openRow, railSwitch, type DecideRow, type Rail, type RailPosition, type RowOpeners } from "../sessions/work";
+import type { WaitingRead } from "../sessions/waiting";
+import { WaitingRow } from "../sessions/WaitingForYou";
 import { WaitingOnYou } from "../sessions/WaitingOnYou";
 import { commandLine, dirTailShown, historyStatus, runDuration } from "./command";
 import { DiffPre, EscapedPre, Segments } from "./Escaped";
@@ -140,13 +142,20 @@ export function Peek({ peek }: { readonly peek: ApprovalPeek }): React.JSX.Eleme
 
 /**
  * The needs-you rail beside a session's terminal (the Sessions tab design, "A session is a page of
- * sub-tabs, and a rail keeps what needs you beside the terminal"): only what needs the operator now,
- * in `railOf`'s order — each pending run request as two lines (its command, and where it runs) with
- * *Review & run* opening the full review over the terminal; each task waiting on the operator, a
- * design to approve opening that design in its own tab (*Read & decide*) and anything else the task
- * in the Work sub-tab (`railOpens`); and each failed run not yet opened, with its dot. Finished runs are read
- * in the History sub-tab. With nothing, it says "No pending requests" and keeps its width. A line at the
- * bottom counts requests waiting in other sessions.
+ * sub-tabs, and a rail keeps what needs you beside the terminal"): only what needs the operator now.
+ * A switch at its top moves between two positions, each with its count (`railSwitch`):
+ * - **Run requests**, in `railOf`'s order: each pending run request as two lines (its command, and
+ *   where it runs) with *Review & run* opening the full review over the terminal; each other task
+ *   waiting on the operator (a landing), opening the task in the Work sub-tab; each failed run not yet
+ *   opened, with its dot; then, folded, the requests waiting in other sessions, each naming its
+ *   session, whose *Review & run* picks that session and opens its review there; then, below a quiet
+ *   divider, the running and recent runs.
+ * - **Read & decide**: every design waiting on you, in any session or none (`decideRows`), this
+ *   session's first, each drawn as the Decisions page draws it (`WaitingRow`), *Read & decide* opening
+ *   it in its own tab of the session shown.
+ * Which position shows is the host's (`railPicked`): the one picked, else where something waits;
+ * once shown it is reported (`onOpened`), so it never flips by itself. With nothing, Run requests
+ * says "No pending requests" and the rail keeps its width.
  */
 export function NeedsRail({
   session,
@@ -157,6 +166,14 @@ export function NeedsRail({
   onDesign,
   onSession,
   onMore,
+  waiting = NO_WAITING,
+  kinds,
+  picked,
+  onPick,
+  onOpened,
+  ready = true,
+  sessionName = shortSession,
+  onReviewIn,
 }: {
   readonly session: string;
   readonly rail: Rail;
@@ -168,97 +185,209 @@ export function NeedsRail({
   readonly onSession: (session: string) => void;
   /** *Show N more*: twenty more of the session's finished requests. */
   readonly onMore?: () => void;
+  /** Every design waiting on you (`workflow.waiting`), as the host read it. */
+  readonly waiting?: WaitingRead;
+  /** The strategies listing's operator decision kinds, in words, for a row's hover. */
+  readonly kinds?: readonly { readonly kind: string; readonly describe: string }[] | undefined;
+  /** The position to show (`railPicked`); `undefined` on a session not yet visited in this window. */
+  readonly picked?: RailPosition | undefined;
+  /** The operator picked a position. */
+  readonly onPick?: (p: RailPosition) => void;
+  /** The position shown once what decides it has been read, so the host keeps it. */
+  readonly onOpened?: (p: RailPosition) => void;
+  /** The session's card has been read: until then its tasks are not known. */
+  readonly ready?: boolean;
+  /** A session's name, for the requests waiting in other sessions. */
+  readonly sessionName?: (session: string) => string;
+  /** *Review & run* on another session's request: that session picked, its review opened there. */
+  readonly onReviewIn?: (session: string, id: string) => void;
 }): React.JSX.Element {
   const requests = useRequests();
   const elsewhere = (requests.open ?? []).filter((v) => waitsOnOperator(v) && v.session !== session);
+  const designs = waiting.designs ?? [];
+  const sw = railSwitch({ rail, waiting: designs, elsewhere, picked });
+  // Read enough to say where something waits: the position is then kept, and never flips by itself.
+  const settled = ready && requests.open !== undefined && (waiting.designs !== undefined || waiting.error !== undefined);
+  useEffect(() => {
+    if (picked === undefined && settled) onOpened?.(sw.shown);
+  }, [picked, settled, sw.shown, session, onOpened]);
+  const own = rail.requests.length + rail.tasks.length + rail.failures.length;
+  const reviewIn = (s: string, id: string): void => {
+    if (onReviewIn !== undefined) onReviewIn(s, id);
+    else onSession(s);
+  };
+  const positions: readonly { readonly p: RailPosition; readonly label: string; readonly n: number }[] = [
+    { p: "requests", label: "Run requests", n: sw.requestsCount },
+    { p: "decide", label: "Read & decide", n: sw.decideCount },
+  ];
   return (
     <div className="needs-rail-body">
-      {requests.feed !== undefined && <p className="muted plan-hint">{escapeArg(requests.feed)}</p>}
-      {requests.failed !== undefined && (
-        <p className="requests-failed plan-hint">Cannot read run requests: {escapeArg(requests.failed)}. Whether jkb serve answers is shown in the top bar.</p>
-      )}
-      {requests.openCut && (
-        <p className="request-banner" role="status">
-          More requests are waiting than one read takes; the oldest are shown.
-        </p>
-      )}
-      {requests.open === undefined && requests.failed === undefined && <p className="muted plan-hint">Reading run requests…</p>}
-      {requests.open !== undefined && rail.count === 0 && <p className="muted rail-empty">No pending requests</p>}
-      {rail.requests.map((v) => {
-        const chain = chainOf(v);
-        return chain === undefined ? (
-          <RequestCard key={v.id} request={v} session={session} onReview={() => onReview(v.id)} />
-        ) : (
-          <ChainCard key={chain} chain={chain} first={v} onReview={() => onReview(chain)} />
-        );
-      })}
-      {rail.tasks.length > 0 && (
-        <ul className="rail-tasks" aria-label="Tasks waiting on you">
-          {rail.tasks.map((t) => {
-            const design = railOpens(t) === "design";
-            const open = (): void => openRow(t, { onDesign, onTask });
-            return (
-              <li key={t.uid}>
-                <button type="button" className="link" onClick={open} data-morph={t.uid}>
-                  {t.title}
-                </button>
-                {t.right.kind === "you" && (
-                  <span className="needs-text">
-                    <WaitingOnYou hold={t.hold} />: {t.right.what}
-                  </span>
-                )}
-                {design && (
-                  <span className="request-actions">
-                    <button type="button" className="bar-button primary" data-morph={t.uid} aria-description={EXPLAIN.sessions.decideDesign} onClick={open}>
-                      Read &amp; decide
-                    </button>
-                  </span>
-                )}
-              </li>
+      <div className="segmented rail-switch" role="radiogroup" aria-label="What the rail shows">
+        {positions.map(({ p, label, n }) => (
+          <button
+            key={p}
+            type="button"
+            role="radio"
+            aria-checked={sw.shown === p}
+            className="bar-button"
+            data-active={sw.shown === p ? "true" : undefined}
+            data-position={p}
+            aria-description={EXPLAIN.requests.switchPosition(p)}
+            onClick={() => onPick?.(p)}
+          >
+            {label}{" "}
+            <Explained text={EXPLAIN.requests.switchCount(p, n)} focusable={false}>
+              <span className="rail-switch-count" data-alert={n > 0 ? "true" : undefined}>
+                {n}
+              </span>
+            </Explained>
+          </button>
+        ))}
+      </div>
+      {sw.shown === "decide" ? (
+        <DecideBody rows={decideRows(rail.designs, designs, session)} waiting={waiting} session={session} kinds={kinds} onDesign={onDesign} onTask={onTask} />
+      ) : (
+        <>
+          {requests.feed !== undefined && <p className="muted plan-hint">{escapeArg(requests.feed)}</p>}
+          {requests.failed !== undefined && (
+            <p className="requests-failed plan-hint">Cannot read run requests: {escapeArg(requests.failed)}. Whether jkb serve answers is shown in the top bar.</p>
+          )}
+          {requests.openCut && (
+            <p className="request-banner" role="status">
+              More requests are waiting than one read takes; the oldest are shown.
+            </p>
+          )}
+          {requests.open === undefined && requests.failed === undefined && <p className="muted plan-hint">Reading run requests…</p>}
+          {requests.open !== undefined && own === 0 && <p className="muted rail-empty">No pending requests</p>}
+          {rail.requests.map((v) => {
+            const chain = chainOf(v);
+            return chain === undefined ? (
+              <RequestCard key={v.id} request={v} session={session} onReview={() => onReview(v.id)} />
+            ) : (
+              <ChainCard key={chain} chain={chain} first={v} onReview={() => onReview(chain)} />
             );
           })}
-        </ul>
+          {rail.tasks.length > 0 && (
+            <ul className="rail-tasks" aria-label="Tasks waiting on you">
+              {rail.tasks.map((t) => {
+                const open = (): void => openRow(t, { onDesign, onTask });
+                return (
+                  <li key={t.uid}>
+                    <button type="button" className="link" onClick={open} data-morph={t.uid}>
+                      {t.title}
+                    </button>
+                    {t.right.kind === "you" && (
+                      <span className="needs-text">
+                        <WaitingOnYou hold={t.hold} />: {t.right.what}
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {rail.failures.length > 0 && (
+            <ul className="history-rows" aria-label="Failed runs you have not opened">
+              {rail.failures.map((v) => (
+                <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} unseen />
+              ))}
+            </ul>
+          )}
+          {elsewhere.length > 0 && (
+            <details className="rail-elsewhere">
+              <summary>
+                <Explained text={EXPLAIN.requests.elsewhere} focusable={false}>
+                  {elsewhere.length === 1 ? "1 request waiting in another session" : `${elsewhere.length} requests waiting in other sessions`}
+                </Explained>
+              </summary>
+              <ul className="rail-elsewhere-list" aria-label="Requests waiting in other sessions">
+                {elsewhere.map((v) => {
+                  const chain = chainOf(v);
+                  return (
+                    <li key={chain ?? v.id} data-session={v.session}>
+                      <p className="rail-elsewhere-session">
+                        <Explained text={EXPLAIN.requests.elsewhereSession}>In session</Explained>{" "}
+                        <button type="button" className="link" onClick={() => onSession(v.session)}>
+                          {sessionName(v.session)}
+                        </button>
+                      </p>
+                      {chain === undefined ? (
+                        <RequestCard request={v} session={v.session} onReview={() => reviewIn(v.session, v.id)} />
+                      ) : (
+                        <ChainCard chain={chain} first={v} onReview={() => reviewIn(v.session, chain)} />
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </details>
+          )}
+          {(rail.landings.length > 0 || rail.running.length > 0 || rail.recent.length > 0) && (
+            <div className="rail-runs">
+              <p className="muted rail-divider">
+                <Explained text={EXPLAIN.requests.railRuns}>Running and recent</Explained>
+              </p>
+              <ul className="history-rows" aria-label="Running and recent runs">
+                {rail.landings.map((v) => (
+                  <LandingRow key={v.id} request={v} onOpen={() => onOutput(v.id)} />
+                ))}
+                {rail.running.map((v) => (
+                  <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} />
+                ))}
+                {historyEntries(rail.recent).map((e) =>
+                  e.kind === "run" ? (
+                    <RunRow key={e.request.id} request={e.request} onOpen={() => onOutput(e.request.id)} />
+                  ) : (
+                    <ChainRunRow key={e.chain} chain={e.chain} steps={e.steps} onOutput={onOutput} />
+                  ),
+                )}
+              </ul>
+              {rail.more > 0 && onMore !== undefined && (
+                <button type="button" className="bar-button" aria-description={EXPLAIN.requests.showMore} onClick={onMore}>
+                  Show {rail.more} more
+                </button>
+              )}
+            </div>
+          )}
+        </>
       )}
-      {rail.failures.length > 0 && (
-        <ul className="history-rows" aria-label="Failed runs you have not opened">
-          {rail.failures.map((v) => (
-            <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} unseen />
+    </div>
+  );
+}
+
+const NO_WAITING: WaitingRead = { designs: undefined, error: undefined };
+
+/** A session's short name when the host names none: the first eight characters of its id. */
+function shortSession(s: string): string {
+  return s.slice(0, 8);
+}
+
+/** Read & decide: every design waiting on you, as the Decisions page draws each. */
+function DecideBody({
+  rows,
+  waiting,
+  session,
+  kinds,
+  onDesign,
+  onTask,
+}: {
+  readonly rows: readonly DecideRow[];
+  readonly waiting: WaitingRead;
+  readonly session: string;
+  readonly kinds: readonly { readonly kind: string; readonly describe: string }[] | undefined;
+} & RowOpeners): React.JSX.Element {
+  const now = Date.now();
+  return (
+    <div className="rail-decide" aria-label="Designs waiting for you">
+      {waiting.error !== undefined && <p className="requests-failed plan-hint">Cannot read the designs waiting for you: {escapeArg(waiting.error)}</p>}
+      {rows.length === 0 && waiting.designs === undefined && waiting.error === undefined && <p className="muted plan-hint">Reading the designs waiting for you…</p>}
+      {rows.length === 0 && (waiting.designs !== undefined || waiting.error !== undefined) && <p className="muted rail-empty">No designs are waiting for you</p>}
+      {rows.length > 0 && (
+        <ul className="approved-list rail-decide-list">
+          {rows.map((d) => (
+            <WaitingRow key={d.task.uid} design={d} session={session} now={now} kinds={kinds} onDesign={onDesign} onTask={onTask} />
           ))}
         </ul>
-      )}
-      {(rail.landings.length > 0 || rail.running.length > 0 || rail.recent.length > 0) && (
-        <div className="rail-runs">
-          <p className="muted rail-divider">
-            <Explained text={EXPLAIN.requests.railRuns}>Running and recent</Explained>
-          </p>
-          <ul className="history-rows" aria-label="Running and recent runs">
-            {rail.landings.map((v) => (
-              <LandingRow key={v.id} request={v} onOpen={() => onOutput(v.id)} />
-            ))}
-            {rail.running.map((v) => (
-              <RunRow key={v.id} request={v} onOpen={() => onOutput(v.id)} />
-            ))}
-            {historyEntries(rail.recent).map((e) =>
-              e.kind === "run" ? (
-                <RunRow key={e.request.id} request={e.request} onOpen={() => onOutput(e.request.id)} />
-              ) : (
-                <ChainRunRow key={e.chain} chain={e.chain} steps={e.steps} onOutput={onOutput} />
-              ),
-            )}
-          </ul>
-          {rail.more > 0 && onMore !== undefined && (
-            <button type="button" className="bar-button" aria-description={EXPLAIN.requests.showMore} onClick={onMore}>
-              Show {rail.more} more
-            </button>
-          )}
-        </div>
-      )}
-      {elsewhere.length > 0 && (
-        <p className="requests-elsewhere">
-          <button type="button" className="link" aria-description={EXPLAIN.requests.elsewhere} onClick={() => onSession((elsewhere[0] as ExecView).session)}>
-            {elsewhere.length === 1 ? "1 request waiting in another session" : `${elsewhere.length} requests waiting in other sessions`}
-          </button>
-        </p>
       )}
     </div>
   );
