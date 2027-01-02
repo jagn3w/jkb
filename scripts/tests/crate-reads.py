@@ -48,6 +48,7 @@ top-level entry in a file that resolves the root itself. Its reads must still be
 """
 import os
 import re
+import subprocess
 import sys
 
 
@@ -391,9 +392,33 @@ def scan_exempt(crate, path, code, lits):
                 crate.add_read(p, is_dir)
 
 
+def top_entries(root):
+    """The root's top-level entries a change can name, less crates/ and .git. In a git work tree
+    whose top is `root`, those holding a tracked file or an untracked one the repository does not
+    ignore: an ignored entry is never in a diff, so nothing the fast tier selects from, and counting
+    it made the check depend on the machine. A default cargo build leaves an ignored `target/` at
+    the root (CI's checkout; the dev container builds outside the checkout), and the exempt crate's
+    `at("target")` then read as a read of it. Anywhere else (the planted workspaces of
+    dev-scripts.test.sh case22, no repository of their own), every entry on disk."""
+    on_disk = {e for e in os.listdir(root) if e not in ("crates", ".git")}
+    git = ["git", "-C", root]
+    try:
+        top = subprocess.run(git + ["rev-parse", "--show-toplevel"], capture_output=True,
+                             text=True, check=True).stdout.strip()
+        if os.path.realpath(top) != os.path.realpath(root):
+            return on_disk
+        listed = subprocess.run(git + ["ls-files", "-z", "--cached", "--others",
+                                       "--exclude-standard"],
+                                capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return on_disk
+    named = {p.split(b"/")[0].decode("utf-8", "replace") for p in listed.split(b"\0") if p}
+    return on_disk & named
+
+
 def main():
     root, scanners, exempt = sys.argv[1], set(sys.argv[2].split()), set(sys.argv[3].split())
-    entries = {e for e in os.listdir(root) if e not in ("crates", ".git")}
+    entries = top_entries(root)
     for dirname in sorted(os.listdir(os.path.join(root, "crates"))):
         cdir = os.path.join(root, "crates", dirname)
         if not os.path.isfile(os.path.join(cdir, "Cargo.toml")):

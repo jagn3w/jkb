@@ -3846,6 +3846,30 @@ RS
     fi
     ok "crate-reads.py refuses every planted way to reach the repository root but repo_file()"
 
+    # An entry the repository ignores is no top-level entry: a default cargo build leaves an ignored
+    # target/ at the root (CI's checkout, never the dev container's, which builds elsewhere), and
+    # the exempt crate's `at("target")` read as a read of it on CI alone. A planted repository with
+    # an ignored target/ and an untracked keep/: the exempt crate naming both reads keep/ only.
+    local ign="$work/ignored22"
+    rm -rf "$ign"
+    mkdir -p "$ign/target/debug" "$ign/keep"
+    : >"$ign/target/debug/jkb"
+    : >"$ign/keep/x"
+    printf '/target/\n' >"$ign/.gitignore"
+    git -C "$ign" init -q
+    mkdir -p "$ign/crates/z"
+    printf '[package]\nname = "%s"\n' jkb-z >"$ign/crates/z/Cargo.toml"
+    _plant22 "$ign" z root.rs <<'RS'
+fn h() { let root = manifest_dir().join("../.."); at("target"); read(root.join("keep/x")); }
+RS
+    got="$(_crate_reads "$ign" "" jkb-z | tr '\t\n' ': ')"
+    [ "$got" = "read:jkb-z:keep/x " ] || {
+        fail "crate reads: ignored entries" "the exempt crate's reads in a repository ignoring \
+target/ came out as [$got], wanted [read:jkb-z:keep/x ]"
+        return
+    }
+    ok "crate-reads.py counts no top-level entry the repository ignores (a build's target/)"
+
     _crate_reads "$repo_root" "$_GATE_SCANS_EVERY_CRATE" "$_CASE22_OPERATOR_GATED" >"$found"
     if grep -q '^refused' "$found"; then
         fail "crate reads: forms" "crates/' Rust reaches outside a crate in a way the guard cannot \
